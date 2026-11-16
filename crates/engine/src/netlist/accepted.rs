@@ -4,7 +4,7 @@
 //! and components an update would change.
 
 use super::{
-    Basis, BoardRef, Component, ComponentKind, DefinitionRef, Export, FORMAT, Net, Netlist, PackageRef, ProjectRef, TerminalInfo, TerminalRef,
+    Basis, BoardRef, Component, ComponentKind, DefinitionRef, Export, FORMAT_V2, Net, Netlist, PackageRef, ProjectRef, TerminalInfo, TerminalRef,
 };
 use crate::{
     CommandError, Session,
@@ -159,7 +159,7 @@ impl BoardView<'_> {
         unconnected.sort_by_key(key);
         findings.extend(pending_update(project, &accepted));
         let netlist = Netlist {
-            format: FORMAT.to_owned(),
+            format: FORMAT_V2.to_owned(),
             project: ProjectRef { id: project.id, name: project.name.clone() },
             basis: Basis::Accepted,
             board: Some(BoardRef {

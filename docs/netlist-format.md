@@ -4,10 +4,12 @@
 document, `<project name>-netlist.json`, for other tools to read. The project name is
 made portable the same way as for the fabrication files: ASCII letters, digits and `-`
 stay, every other character becomes `_`, and a name with nothing else left becomes
-`board`. `pcb.export_netlist` writes what one board has accepted in the same format, as
+`board`. `pcb.export_netlist` writes what one board has accepted, as
 `<project name>-<board name>-netlist.json`, with the board name made portable the same
-way. The machine-readable contract is [`schemas/netlist-v1.schema.json`](schemas/netlist-v1.schema.json); this
-page explains what the fields mean and which guarantees a reader can rely on.
+way. The project netlist is format 1, described by
+[`schemas/netlist-v1.schema.json`](schemas/netlist-v1.schema.json); the board netlist is
+format 2, described by [`schemas/netlist-v2.schema.json`](schemas/netlist-v2.schema.json).
+This page explains what the fields mean and which guarantees a reader can rely on.
 
 ## Source of the connections
 
@@ -33,7 +35,7 @@ not consulted here either.
 
 | Field | Meaning |
 | --- | --- |
-| `format` | Always `pcbcraft-netlist/1`. Readers refuse other values. |
+| `format` | `pcbcraft-netlist/1` with `basis: schematic`, `pcbcraft-netlist/2` with `basis: accepted`. The reader refuses any other value and either tag on the other basis. |
 | `project` | The project's UUID and display name. |
 | `basis` | Which connectivity the nets describe: `schematic` or `accepted`. |
 | `board` | Only with `accepted`: the board's UUID, name and the `source` capture (`capture_id`, `content_digest`) of its last accepted update, null before the first. |
@@ -118,6 +120,20 @@ Nothing depends on traversal or editing order, and the text is two-space indente
 JSON ending in a newline. Exporting an unchanged project, including after save
 and reopen, gives identical bytes.
 
+## Format versions
+
+Format 2 widens format 1: it adds `board`, `package`, terminal `pads`, a null
+`electrical_type` and the `accepted` basis, and changes nothing format 1 already
+has. The writer uses the lowest format that carries the content, so the project
+netlist stays format 1 and is byte-identical to what a format 1 writer produces.
+The new fields take a new number rather than widening format 1 in place because
+every object is closed: a format 1 reader refuses fields it does not know, so a
+board netlist tagged format 1 would break it under its own tag. This follows the
+other documents PCBcraft exchanges, which step their number for each addition:
+the board clipboard became `pcbcraft-clipboard/2` for stroked drawings and `/3`
+for locked tracks and vias. PCBcraft's reader reads the tag before anything
+else, so a later format is refused by its number, not by its first unknown field.
+
 ## Commands
 
 `project.export_netlist` reads the open project and `pcb.export_netlist` one board
@@ -129,7 +145,7 @@ undo history.
 
 ## Not yet covered
 
-Board copper connectivity and other file formats are not part of format 1.
+Board copper connectivity and other file formats are not part of format 1 or format 2.
 
 Each sheet appears in the hierarchy once, because the editor refuses repeated sheet
 instances, so each unit has one `occurrence` path. When repeated instances arrive, a

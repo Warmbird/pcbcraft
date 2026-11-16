@@ -240,7 +240,7 @@ sheets with its persistent UUID and joined terminals; see the
 [netlist format](netlist-format.md). Exporting an unchanged project gives the same bytes.
 
 `pcb.export_netlist` takes `board` and `dry_run` and returns the same shape for
-one board: `<project name>-<board name>-netlist.json` with `basis: accepted`, the
+one board: `<project name>-<board name>-netlist.json`, format `pcbcraft-netlist/2` with `basis: accepted`, the
 components, packages, terminal pads and nets the board accepted at its last
 reviewed update. Findings report nets and components the schematic has changed
 since (`pending_net`, `pending_removal`) and a `pending_update` summary matching
