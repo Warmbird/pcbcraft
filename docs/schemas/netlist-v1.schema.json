@@ -276,10 +276,10 @@
             "string",
             "null"
           ],
-          "description": "Null when the terminal has no name or, in an `accepted` netlist, its symbol revision is no longer in the schematic."
+          "description": "Null when the terminal has no name or, in an `accepted` netlist, the component's current symbol is not the accepted revision with the same terminals."
         },
         "electrical_type": {
-          "description": "Null only in an `accepted` netlist, for a component whose symbol revision is no longer in the schematic.",
+          "description": "Null only in an `accepted` netlist, for a component whose current symbol is not the accepted revision with the same terminals.",
           "enum": [
             "passive",
             "input",

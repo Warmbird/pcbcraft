@@ -2006,7 +2006,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: netlist::EXPORT_BOARD_NETLIST,
         title: "Export Board Netlist",
-        summary: "Generate the netlist the board has accepted through reviewed updates, as JSON in the project netlist format: every board component with its footprint, each terminal's pads and every accepted net. Schematic changes not yet applied to the board are absent and reported as findings. Edits nothing; execute returns the file's name and text and any findings.",
+        summary: "Generate the netlist the board has accepted through reviewed updates, as JSON in the project netlist format: each component the board accepted with its footprint, each terminal's pads and each accepted net. Schematic changes not yet applied to the board are absent and reported as findings. Edits nothing; execute returns the file's name and text and any findings.",
         params: &[
             BOARD,
             Param {

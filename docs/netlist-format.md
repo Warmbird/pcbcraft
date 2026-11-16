@@ -18,10 +18,14 @@ through the matching sheet pin; global and power names join anywhere. This is
 A board export has `basis: accepted`: its components, packages and nets are the
 board's [accepted baseline](single-board-update.md), what the board took in at its
 last reviewed update. Schematic edits not yet applied to the board are absent,
-so a board netlist equals the schematic netlist (apart from units, packages,
-pads and `pad_net` nets) exactly when `pcb.preview_update` has nothing to apply, and otherwise
-differs by the nets and components that preview lists. Board copper is not
-consulted here either.
+so a schematic change waiting for an update shows as the nets and components
+`pcb.preview_update` lists. When every part is on the board and the board is in
+sync, the two documents list the same components, terminals, nets and net IDs,
+apart from units, packages, pads and `pad_net` nets. Parts excluded from the
+board, which power ports are by default, appear only in the project netlist. A package or pad
+mapping change shows only in `package` and `pads`. A net named after a terminal
+keeps the reference the board accepted until the next update. Board copper is
+not consulted here either.
 
 ## Document
 
@@ -60,9 +64,10 @@ is empty, and `package` names the accepted footprint (`library`, `id`,
 `revision`), the placement as `footprint` (`footprint-2`, or null before it is
 placed) and `unconnected_pads`, the footprint's pads no terminal uses. Each
 terminal adds `pads`, the footprint pads it maps to. `reference` and `value`
-follow the live component, as the board shows them. When the schematic no longer
-has the accepted symbol revision, for example after the part was deleted, the
-terminals keep their accepted order with `name` and `electrical_type` null.
+follow the live component, as the board shows them. When the component's current
+symbol is not the accepted revision with the same terminals (the part was
+deleted, or its symbol changed and the update is pending), the terminals keep
+their accepted order with `name` and `electrical_type` null.
 
 ### Nets
 

@@ -280,11 +280,12 @@ fn read_edited(text: &str, pointer: &str, value: Option<Value>) -> (Result<Netli
     (Netlist::parse(&document.to_string()), check(&schema, &schema, &document, "$"))
 }
 
-/// Reader and schema agree at the edge of every field the board netlist adds or changes:
-/// required fields may be null but not omitted, revisions stop at the largest u32, the
-/// source capture is a lowercase SHA-256, and the reader refuses fields from the other basis.
+/// Reader and schema agree at the edges of the board netlist's nullable, numeric and
+/// formatted fields: nullable fields may be null but not omitted, revisions stop at the
+/// largest u32, the source digest is a lowercase SHA-256, and the reader refuses the fields of
+/// the other basis.
 #[test]
-fn reader_and_schema_agree_at_every_field_edge() {
+fn reader_and_schema_agree_at_board_field_edges() {
     let Fixture { session, .. } = synced();
     let text = board(&session).netlist.to_text().unwrap();
     let both_accept = |result: (Result<Netlist, String>, Result<(), String>), case: &str| {

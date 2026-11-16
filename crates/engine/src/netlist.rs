@@ -154,7 +154,8 @@ pub struct TerminalInfo {
     /// The terminal's name, or explicit null when it has none.
     #[serde(deserialize_with = "nullable")]
     pub name: Option<String>,
-    /// Null only for a board component whose symbol revision is no longer in the schematic.
+    /// Null only in an `accepted` netlist, for a component whose current symbol is not the
+    /// accepted revision with the same terminals.
     #[serde(deserialize_with = "nullable")]
     pub electrical_type: Option<ElectricalType>,
     /// The footprint pads the terminal maps to; present only in an `accepted` netlist.
