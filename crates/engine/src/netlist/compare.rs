@@ -4,13 +4,13 @@
 //! an identical terminal set, then by the largest number of shared terminals, so an edit that
 //! moves one terminal is reported as that terminal moving rather than as two changed nets.
 
-use super::{Basis, Component, Net, Netlist};
+use super::{Basis, Component, Net, Netlist, TerminalInfo};
 use crate::{CommandError, Session};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
 };
 
 /// Compare a netlist document with what the open project exports now; edits nothing.
@@ -32,9 +32,10 @@ pub struct Comparison {
     pub expected: Counts,
     pub found: Counts,
     /// Connectivity differences; any entry means the documents do not match. In order: project,
-    /// basis and board; then, per expected component, a missing component or its missing, extra
-    /// and re-padded terminals followed by its moved ones; then components only `found` has;
-    /// then expected nets with no counterpart, in expected order; then nets only `found` has.
+    /// basis and board; then, per expected component, a missing component, or its missing and
+    /// re-padded terminals in its terminal order, then its extra terminals, then its moved ones;
+    /// then components only `found` has; then expected nets with no counterpart, in expected
+    /// order; then nets only `found` has.
     pub differences: Vec<Difference>,
     /// Differences that leave connectivity unchanged, such as a renamed net or a new value.
     pub notes: Vec<Difference>,
@@ -194,29 +195,32 @@ fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_
             taken[index] = true;
         }
     }
-    let mut by_members = BTreeMap::<_, Vec<usize>>::new();
+    let mut by_members = BTreeMap::<_, VecDeque<usize>>::new();
     for (index, net) in found.nets.iter().enumerate().filter(|(index, _)| !taken[*index]) {
-        by_members.entry(members(net)).or_default().push(index);
+        by_members.entry(members(net)).or_default().push_back(index);
     }
     for (pair, net) in pairs.iter_mut().zip(&expected.nets).filter(|(pair, _)| pair.is_none()) {
-        if let Some(&index) = by_members.get(&members(net)).and_then(|candidates| candidates.iter().find(|&&index| !taken[index])) {
+        // Only this loop takes from these lists, so the front candidate is still free.
+        if let Some(index) = by_members.get_mut(&members(net)).and_then(VecDeque::pop_front) {
             *pair = Some(index);
             taken[index] = true;
         }
     }
+    let found_sizes: Vec<usize> = found.nets.iter().map(|net| members(net).len()).collect();
     let mut overlaps = Vec::new();
     for (expected_index, net) in expected.nets.iter().enumerate().filter(|(index, _)| pairs[*index].is_none()) {
+        let own = members(net);
+        let size = own.len();
         let mut shared = BTreeMap::<usize, usize>::new();
-        for key in members(net) {
+        for key in own {
             if let Some(&Place::Net(index)) = found_places.get(&key)
                 && !taken[index]
             {
                 *shared.entry(index).or_default() += 1;
             }
         }
-        let size = members(net).len();
         overlaps.extend(shared.into_iter().map(|(found_index, count)| {
-            let union = size + found.nets.get(found_index).map_or(0, |other| members(other).len()) - count;
+            let union = size + found_sizes.get(found_index).copied().unwrap_or(0) - count;
             (Reverse(count), union, expected_index, found_index)
         }));
     }
@@ -301,7 +305,8 @@ pub fn compare(expected: &Netlist, found: &Netlist) -> Comparison {
             continue;
         };
         compare_component(component, other, &mut differences, &mut notes);
-        for terminal in component.terminals.iter().filter(|terminal| other.terminals.iter().any(|t| t.terminal == terminal.terminal)) {
+        let numbers: BTreeSet<&str> = other.terminals.iter().map(|terminal| terminal.terminal.as_str()).collect();
+        for terminal in component.terminals.iter().filter(|terminal| numbers.contains(terminal.terminal.as_str())) {
             let key = (component.id.as_str(), terminal.terminal.as_str());
             let was = expected_places.get(&key).copied().unwrap_or(Place::Unlisted);
             let is = found_places.get(&key).copied().unwrap_or(Place::Unlisted);
@@ -428,8 +433,11 @@ fn compare_component(component: &Component, other: &Component, differences: &mut
     for (field, a, b) in fields.into_iter().filter(|(_, a, b)| a != b) {
         notes.push(Difference::new(Kind::ComponentChanged, format!("{name} has another {field}.")).at(&component.id, None).field(field).values(a, b));
     }
+    let found_terminals: BTreeMap<&str, &TerminalInfo> =
+        other.terminals.iter().rev().map(|terminal| (terminal.terminal.as_str(), terminal)).collect();
+    let own: BTreeSet<&str> = component.terminals.iter().map(|terminal| terminal.terminal.as_str()).collect();
     for terminal in &component.terminals {
-        let Some(found) = other.terminals.iter().find(|t| t.terminal == terminal.terminal) else {
+        let Some(found) = found_terminals.get(terminal.terminal.as_str()) else {
             differences.push(
                 Difference::new(Kind::TerminalMissing, format!("{name} terminal {} is missing.", terminal.terminal))
                     .at(&component.id, Some(&terminal.terminal)),
@@ -457,7 +465,7 @@ fn compare_component(component: &Component, other: &Component, differences: &mut
             }
         }
     }
-    for terminal in other.terminals.iter().filter(|t| !component.terminals.iter().any(|own| own.terminal == t.terminal)) {
+    for terminal in other.terminals.iter().filter(|terminal| !own.contains(terminal.terminal.as_str())) {
         differences.push(
             Difference::new(Kind::TerminalExtra, format!("{name} terminal {} is not expected.", terminal.terminal))
                 .at(&component.id, Some(&terminal.terminal)),

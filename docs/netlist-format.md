@@ -169,7 +169,7 @@ terminals rather than a proof that two nets are the same.
 | `matches` | True when `differences` is empty. |
 | `identical` | True when the file equals the design's export in every field. |
 | `expected`, `found` | Counts for the design and the file: `components`, `terminals` in the components' tables, `nets`, `connections` (terminals listed across all nets) and `unconnected`. |
-| `differences` | Connectivity differences: project, basis and board first; then, for each design component in order, the component missing, or its missing, extra and re-padded terminals followed by its moved ones; then components only the file has; then design nets with no counterpart, in design order; then nets only the file has. |
+| `differences` | Connectivity differences: project, basis and board first; then, for each design component in order, the component missing, or its missing and re-padded terminals in its terminal order, then its extra terminals, then its moved ones; then components only the file has; then design nets with no counterpart, in design order; then nets only the file has. |
 | `notes` | Differences that leave connectivity unchanged. |
 
 Each entry has a `kind` and a `message`, plus `part`, `terminal`, `field`,
