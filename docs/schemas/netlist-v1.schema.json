@@ -98,11 +98,13 @@
               ],
               "properties": {
                 "capture_id": {
+                  "description": "Never the nil UUID.",
                   "$ref": "#/$defs/uuid"
                 },
                 "content_digest": {
                   "description": "Lowercase SHA-256 of the captured source.",
-                  "type": "string"
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
                 }
               }
             },
@@ -160,7 +162,8 @@
             },
             "revision": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "maximum": 4294967295
             }
           }
         },
@@ -179,6 +182,7 @@
           }
         },
         "package": {
+          "description": "Only in an `accepted` netlist; absent there for a component accepted without a package.",
           "$ref": "#/$defs/package"
         }
       }
@@ -236,7 +240,8 @@
         },
         "revision": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 4294967295
         },
         "footprint": {
           "description": "The placement ID, such as `footprint-2`, or null while the footprint is not placed.",
@@ -291,7 +296,7 @@
           ]
         },
         "pads": {
-          "description": "Footprint pads the terminal maps to; only in an `accepted` netlist.",
+          "description": "Footprint pads the terminal maps to, empty when it maps to none; present on every terminal of an `accepted` netlist and absent otherwise.",
           "type": "array",
           "items": {
             "type": "string"

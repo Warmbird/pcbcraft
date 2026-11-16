@@ -76,6 +76,7 @@ pub struct BoardRef {
     pub id: Uuid,
     pub name: String,
     /// The source captured by the board's last accepted update; null before the first one.
+    #[serde(deserialize_with = "required")]
     pub source: Option<crate::board::update::SourceCapture>,
 }
 
@@ -111,10 +112,12 @@ pub struct Component {
 #[serde(deny_unknown_fields)]
 pub struct PackageRef {
     /// Null for a legacy two-pad marker, which has no library.
+    #[serde(deserialize_with = "required")]
     pub library: Option<String>,
     pub id: String,
     pub revision: u32,
     /// The placement ID, such as `footprint-2`, or null while the footprint is not placed.
+    #[serde(deserialize_with = "required")]
     pub footprint: Option<String>,
     /// Pads of the footprint that no terminal uses, sorted.
     pub unconnected_pads: Vec<String>,
@@ -148,8 +151,10 @@ pub struct Unit {
 #[serde(deny_unknown_fields)]
 pub struct TerminalInfo {
     pub terminal: String,
+    #[serde(deserialize_with = "required")]
     pub name: Option<String>,
     /// Null only for a board component whose symbol revision is no longer in the schematic.
+    #[serde(deserialize_with = "required")]
     pub electrical_type: Option<ElectricalType>,
     /// The footprint pads the terminal maps to; present only in an `accepted` netlist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,6 +166,7 @@ pub struct TerminalInfo {
 #[serde(deny_unknown_fields)]
 pub struct Net {
     /// Persistent registry UUID, or null for a net the registry does not identify.
+    #[serde(deserialize_with = "required")]
     pub id: Option<Uuid>,
     /// The name the Net Inspector shows.
     pub name: String,
@@ -180,16 +186,46 @@ pub struct TerminalRef {
 
 impl Netlist {
     /// Read a netlist document, refusing other formats, unknown fields and malformed values.
-    /// An `accepted` netlist must name its board and a `schematic` one must not.
+    /// Omitted fields are refused even where null is allowed, and so are fields that do not
+    /// belong to the document's basis: see [`Netlist::check_basis`].
     pub fn parse(text: &str) -> Result<Self, String> {
         let netlist: Self = serde_json::from_str(text).map_err(|error| format!("invalid netlist: {error}"))?;
         if netlist.format != FORMAT {
             return Err(format!("unsupported netlist format `{}`", netlist.format));
         }
-        if (netlist.basis == Basis::Accepted) != netlist.board.is_some() {
-            return Err("invalid netlist: only an accepted netlist names a board".into());
-        }
+        netlist.check_basis().map_err(|error| format!("invalid netlist: {error}"))?;
         Ok(netlist)
+    }
+
+    /// Check the fields that depend on the basis. An `accepted` netlist names its board (with a
+    /// well-formed source capture when present), lists no units and gives every terminal its
+    /// pads. A `schematic` netlist names no board, packages or pads, and every terminal has an
+    /// electrical type.
+    fn check_basis(&self) -> Result<(), String> {
+        let terminals = || self.components.iter().flat_map(|component| &component.terminals);
+        match self.basis {
+            Basis::Accepted => {
+                let board = self.board.as_ref().ok_or("an accepted netlist names its board")?;
+                if let Some(source) = &board.source {
+                    source.validate()?;
+                }
+                if self.components.iter().any(|component| !component.units.is_empty()) {
+                    return Err("an accepted netlist lists no units".into());
+                }
+                if terminals().any(|terminal| terminal.pads.is_none()) {
+                    return Err("every terminal of an accepted netlist lists its pads".into());
+                }
+            }
+            Basis::Schematic => {
+                if self.board.is_some() || self.components.iter().any(|component| component.package.is_some()) {
+                    return Err("only an accepted netlist names a board or packages".into());
+                }
+                if terminals().any(|terminal| terminal.pads.is_some() || terminal.electrical_type.is_none()) {
+                    return Err("a schematic netlist terminal has an electrical type and no pads".into());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The document text: two-space indented JSON with a final newline.
@@ -198,6 +234,12 @@ impl Netlist {
         text.push('\n');
         Ok(text)
     }
+}
+
+/// Read a field the format requires but allows to be null: an omitted field is refused
+/// instead of being read as null.
+fn required<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    Option::deserialize(deserializer)
 }
 
 /// The netlist and what a reader should know about it, such as nets without a persistent ID.

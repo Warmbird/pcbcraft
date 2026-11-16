@@ -35,7 +35,9 @@ consulted here either.
 | `nets` | Every net with at least one part terminal, ordered by its first terminal. |
 | `unconnected` | Terminals of placed units that are on no net. |
 
-Every object is closed: a reader may reject unknown fields.
+Every object is closed: a reader may reject unknown fields. A field that may be
+null is still required; PCBcraft's reader refuses it when omitted, and refuses
+`board`, `package` or `pads` in a `schematic` netlist.
 
 ### Components
 

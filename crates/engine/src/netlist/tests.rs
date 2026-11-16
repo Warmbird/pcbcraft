@@ -325,10 +325,12 @@ fn named<'a>(reference: &'a BTreeMap<String, String>, net: &'a Net) -> BTreeSet<
     net.terminals.iter().map(|t| (reference[&t.part].as_str(), t.terminal.as_str())).collect()
 }
 
-fn schema() -> Value {
+/// The published netlist schema.
+pub(super) fn schema() -> Value {
     serde_json::from_str(SCHEMA).unwrap()
 }
 
+/// Panic unless the value satisfies the published schema.
 pub(super) fn validate(value: &Value) {
     let schema = schema();
     check(&schema, &schema, value, "$").unwrap();
@@ -336,7 +338,7 @@ pub(super) fn validate(value: &Value) {
 
 /// A small JSON Schema checker covering exactly the keywords the netlist schema uses. Any
 /// other keyword fails, so the schema cannot quietly rely on something this test ignores.
-fn check(root: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), String> {
+pub(super) fn check(root: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), String> {
     let schema = schema.as_object().ok_or(format!("{at}: schema is not an object"))?;
     for (keyword, rule) in schema {
         match keyword.as_str() {
@@ -366,6 +368,14 @@ fn check(root: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), St
             "enum" => {}
             "minimum" if value.as_f64().is_some_and(|n| n < rule.as_f64().unwrap()) => return Err(format!("{at}: below {rule}")),
             "minimum" => {}
+            "maximum" if value.as_f64().is_some_and(|n| n > rule.as_f64().unwrap()) => return Err(format!("{at}: above {rule}")),
+            "maximum" => {}
+            // The only pattern the schema uses: a lowercase SHA-256.
+            "pattern" if rule == "^[0-9a-f]{64}$" => {
+                if value.as_str().is_some_and(|text| text.len() != 64 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+                    return Err(format!("{at}: not a lowercase SHA-256"));
+                }
+            }
             "format" if rule == "uuid" => {
                 if let Some(text) = value.as_str() {
                     Uuid::parse_str(text).map_err(|_| format!("{at}: not a UUID"))?;

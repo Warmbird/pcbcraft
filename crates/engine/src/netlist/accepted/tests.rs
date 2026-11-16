@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     APPLY_UPDATE, ASSIGN_FOOTPRINT, CONNECT_PINS, DELETE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PREVIEW_UPDATE,
     board::definition::basic_components,
-    netlist::tests::{Fixture, apply, fixture, validate},
+    netlist::tests::{Fixture, apply, check, fixture, schema, validate},
     persistence::{decode_documents, encode_documents},
 };
 use std::collections::BTreeSet;
@@ -263,4 +263,78 @@ fn parse_refuses_a_board_on_the_wrong_basis() {
     let mut value: Value = serde_json::from_str(&schematic(&session).to_text().unwrap()).unwrap();
     value["board"] = serde_json::from_str::<Value>(&text).unwrap()["board"].clone();
     assert!(Netlist::parse(&value.to_string()).unwrap_err().contains("board"));
+}
+
+/// Set (`Some`) or remove (`None`) the value at a JSON pointer, then report what the reader
+/// and the published schema each make of the result.
+fn read_edited(text: &str, pointer: &str, value: Option<Value>) -> (Result<Netlist, String>, Result<(), String>) {
+    let mut document: Value = serde_json::from_str(text).unwrap();
+    let (parent, field) = pointer.rsplit_once('/').unwrap();
+    let object = document.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+    assert!(object.contains_key(field), "{pointer} is not in the document");
+    match value {
+        Some(value) => object.insert(field.to_owned(), value),
+        None => object.remove(field),
+    };
+    let schema = schema();
+    (Netlist::parse(&document.to_string()), check(&schema, &schema, &document, "$"))
+}
+
+/// Reader and schema agree at the edge of every field the board netlist adds or changes:
+/// required fields may be null but not omitted, revisions stop at the largest u32, the
+/// source capture is a lowercase SHA-256, and the reader refuses fields from the other basis.
+#[test]
+fn reader_and_schema_agree_at_every_field_edge() {
+    let Fixture { session, .. } = synced();
+    let text = board(&session).netlist.to_text().unwrap();
+    let both_accept = |result: (Result<Netlist, String>, Result<(), String>), case: &str| {
+        assert!(result.0.is_ok() && result.1.is_ok(), "{case}: {result:?}");
+    };
+    let both_refuse = |result: (Result<Netlist, String>, Result<(), String>), case: &str| {
+        assert!(result.0.is_err() && result.1.is_err(), "{case}: {:?} {:?}", result.0.is_ok(), result.1);
+    };
+    for pointer in [
+        "/board/source",
+        "/components/0/package/library",
+        "/components/0/package/footprint",
+        "/components/0/terminals/0/name",
+        "/components/0/terminals/0/electrical_type",
+        "/nets/0/id",
+    ] {
+        both_accept(read_edited(&text, pointer, Some(Value::Null)), pointer);
+        both_refuse(read_edited(&text, pointer, None), pointer);
+    }
+    for pointer in ["/components/0/definition/revision", "/components/0/package/revision"] {
+        both_accept(read_edited(&text, pointer, Some(json!(0))), pointer);
+        both_accept(read_edited(&text, pointer, Some(json!(u32::MAX))), pointer);
+        both_refuse(read_edited(&text, pointer, Some(json!(u64::from(u32::MAX) + 1))), pointer);
+        both_refuse(read_edited(&text, pointer, Some(json!(-1))), pointer);
+    }
+    let digest = "/board/source/content_digest";
+    both_accept(read_edited(&text, digest, Some(json!("0123456789abcdef".repeat(4)))), digest);
+    for bad in ["0123456789ABCDEF".repeat(4), "0".repeat(63), "0".repeat(65)] {
+        both_refuse(read_edited(&text, digest, Some(json!(bad))), digest);
+    }
+    assert!(read_edited(&text, "/board/source/capture_id", Some(json!(Uuid::nil()))).0.is_err());
+    both_accept(read_edited(&text, "/components/0/terminals/0/pads", Some(json!([]))), "empty pads");
+    for pointer in ["/components/0/package/unconnected_pads", "/components/0/terminals/0/pads"] {
+        both_refuse(read_edited(&text, pointer, Some(json!("1"))), pointer);
+    }
+
+    // Fields of the other basis: the schema describes them, the reader enforces them.
+    let refused = |result: (Result<Netlist, String>, Result<(), String>)| result.0.unwrap_err();
+    assert!(refused(read_edited(&text, "/components/0/terminals/0/pads", None)).contains("pads"));
+    let unit = json!([{"unit":"a","symbol":"symbol-1","sheet":Uuid::nil(),"occurrence":[]}]);
+    assert!(refused(read_edited(&text, "/components/0/units", Some(unit))).contains("units"));
+    let plain = schematic(&session).to_text().unwrap();
+    let package = serde_json::from_str::<Value>(&text).unwrap()["components"][0]["package"].clone();
+    let mut with_package: Value = serde_json::from_str(&plain).unwrap();
+    with_package["components"][0]["package"] = package;
+    assert!(Netlist::parse(&with_package.to_string()).unwrap_err().contains("packages"));
+    let mut with_pads: Value = serde_json::from_str(&plain).unwrap();
+    with_pads["components"][0]["terminals"][0]["pads"] = json!(["1"]);
+    assert!(Netlist::parse(&with_pads.to_string()).unwrap_err().contains("pads"));
+    let mut untyped: Value = serde_json::from_str(&plain).unwrap();
+    untyped["components"][0]["terminals"][0]["electrical_type"] = Value::Null;
+    assert!(Netlist::parse(&untyped.to_string()).unwrap_err().contains("electrical type"));
 }
