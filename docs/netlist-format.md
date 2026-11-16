@@ -51,7 +51,7 @@ accepts only that hyphenated form.
 Integers, such as a definition's or a package's `revision`, are written as plain digits, and the
 reader accepts only plain digits, like the other native readers. On this one point the
 schema is wider: its `integer` type counts by value, so it also allows `1.0` or `1e0`,
-which the reader refuses.
+and `-0` for a zero, which the reader refuses.
 
 ### Components
 
