@@ -210,7 +210,8 @@ fn board_export_is_byte_identical_and_edits_nothing() {
     assert_eq!(session.apply(EXPORT_BOARD_NETLIST, &json!({})).unwrap(), revision);
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
-    assert!(session.execute(EXPORT_BOARD_NETLIST, &json!({"board":Uuid::nil().to_string()})).is_err());
+    let unknown = session.execute(EXPORT_BOARD_NETLIST, &json!({"board":Uuid::nil().to_string()}));
+    assert!(matches!(unknown, Err(CommandError::InvalidParams(ref message)) if message == "unknown board ID"), "{unknown:?}");
 
     let text = &first.contents;
     validate_v2(&serde_json::from_str(text).unwrap());
@@ -285,7 +286,8 @@ fn unwired_terminal_on_several_pads_is_a_pad_net() {
 
 /// The project netlist's known difference holds for the board netlist too: each integer in the
 /// document, including the package revision, is valid in the schema as `1.0` or `1e0` but
-/// refused by the reader, and the writer uses plain digits.
+/// refused by the reader, and the writer uses plain digits. The same holds for a zero spelled
+/// `-0`: the schema counts it as the integer 0, and the reader refuses it like `0.0`.
 #[test]
 fn board_integers_spelled_as_decimals_are_valid_in_the_schema_but_refused_by_the_reader() {
     let Fixture { session, .. } = synced();
@@ -295,8 +297,12 @@ fn board_integers_spelled_as_decimals_are_valid_in_the_schema_but_refused_by_the
     assert!(numbers.iter().any(|pointer| pointer.ends_with("/package/revision")), "{numbers:?}");
     for pointer in numbers {
         let plain = original.pointer(&pointer).unwrap().as_u64().unwrap();
-        for spelling in [format!("{plain}.0"), format!("{plain}e0")] {
-            let mut marked = original.clone();
+        let mut zero = original.clone();
+        *zero.pointer_mut(&pointer).unwrap() = json!(0);
+        assert!(Netlist::parse(&zero.to_string()).is_ok_and(|read| serde_json::to_value(read).unwrap() == zero), "reader: {pointer} = 0");
+        let spellings = [(original.clone(), format!("{plain}.0")), (original.clone(), format!("{plain}e0")), (zero, "-0".to_owned())];
+        for (base, spelling) in spellings {
+            let mut marked = base;
             *marked.pointer_mut(&pointer).unwrap() = json!("@integer@");
             let document = marked.to_string().replace("\"@integer@\"", &spelling);
             let value: Value = serde_json::from_str(&document).unwrap();
@@ -317,6 +323,26 @@ fn parse_refuses_a_board_on_the_wrong_basis() {
     let mut value: Value = serde_json::from_str(&schematic(&session).to_text().unwrap()).unwrap();
     value["board"] = serde_json::from_str::<Value>(&text).unwrap()["board"].clone();
     assert!(Netlist::parse(&value.to_string()).unwrap_err().contains("board"));
+}
+
+/// The schema checker's path for a JSON pointer: `/nets/0/id` is `$.nets[0].id`.
+fn schema_path(pointer: &str) -> String {
+    pointer.split('/').skip(1).fold("$".to_owned(), |path, step| match step.parse::<usize>() {
+        Ok(index) => format!("{path}[{index}]"),
+        Err(_) => format!("{path}.{step}"),
+    })
+}
+
+/// Panic unless the reader refuses the document as invalid (not as another format) and the
+/// schema refuses it at `at` or inside it.
+fn assert_both_refuse(result: &(Result<Netlist, String>, Result<(), String>), at: &str, case: &str) {
+    let reader = result.0.as_ref().map(|_| ()).unwrap_err();
+    assert!(reader.starts_with("invalid netlist: "), "{case}: reader said {reader}");
+    let schema = result.1.as_ref().unwrap_err();
+    assert!(
+        schema.starts_with(&format!("{at}:")) || schema.starts_with(&format!("{at}.")) || schema.starts_with(&format!("{at}[")),
+        "{case}: schema said {schema}"
+    );
 }
 
 /// Set (`Some`) or remove (`None`) the value at a JSON pointer, then report what the reader
@@ -345,8 +371,16 @@ fn reader_and_schema_agree_at_board_field_edges() {
     let both_accept = |result: (Result<Netlist, String>, Result<(), String>), case: &str| {
         assert!(result.0.is_ok() && result.1.is_ok(), "{case}: {result:?}");
     };
-    let both_refuse = |result: (Result<Netlist, String>, Result<(), String>), case: &str| {
-        assert!(result.0.is_err() && result.1.is_err(), "{case}: {:?} {:?}", result.0.is_ok(), result.1);
+    // A refused edit is reported by the schema at the edited field's parent: an omitted
+    // field as missing there, a bad value there or below it (`anyOf` reports at the parent).
+    let both_refuse = |result: (Result<Netlist, String>, Result<(), String>), pointer: &str| {
+        let parent = schema_path(pointer.rsplit_once('/').unwrap().0);
+        assert_both_refuse(&result, &parent, pointer);
+    };
+    let omitted_is_missing = |result: (Result<Netlist, String>, Result<(), String>), pointer: &str| {
+        let (parent, field) = pointer.rsplit_once('/').unwrap();
+        assert_eq!(result.1, Err(format!("{}: missing \"{field}\"", schema_path(parent))), "{pointer}");
+        assert!(result.0.unwrap_err().starts_with("invalid netlist: "), "{pointer}");
     };
     for pointer in [
         "/board/source",
@@ -357,7 +391,7 @@ fn reader_and_schema_agree_at_board_field_edges() {
         "/nets/0/id",
     ] {
         both_accept(read_edited(&text, pointer, Some(Value::Null)), pointer);
-        both_refuse(read_edited(&text, pointer, None), pointer);
+        omitted_is_missing(read_edited(&text, pointer, None), pointer);
     }
     for pointer in ["/components/0/definition/revision", "/components/0/package/revision"] {
         both_accept(read_edited(&text, pointer, Some(json!(0))), pointer);
@@ -370,7 +404,8 @@ fn reader_and_schema_agree_at_board_field_edges() {
     for bad in ["0123456789ABCDEF".repeat(4), "0".repeat(63), "0".repeat(65)] {
         both_refuse(read_edited(&text, digest, Some(json!(bad))), digest);
     }
-    assert!(read_edited(&text, "/board/source/capture_id", Some(json!(Uuid::nil()))).0.is_err());
+    let nil_capture = read_edited(&text, "/board/source/capture_id", Some(json!(Uuid::nil()))).0.unwrap_err();
+    assert_eq!(nil_capture, "invalid netlist: invalid board source capture identity");
     // Board UUIDs follow the rest of the document: hyphenated, in either case.
     let document: Value = serde_json::from_str(&text).unwrap();
     for pointer in ["/board/id", "/board/source/capture_id"] {
@@ -385,7 +420,8 @@ fn reader_and_schema_agree_at_board_field_edges() {
         let mut value = document.clone();
         value.pointer_mut(pointer).unwrap().as_object_mut().unwrap().insert("extra".into(), json!(1));
         let value = value.to_string();
-        both_refuse((Netlist::parse(&value), check(&schema_v2(), &schema_v2(), &serde_json::from_str(&value).unwrap(), "$")), pointer);
+        let result = (Netlist::parse(&value), check(&schema_v2(), &schema_v2(), &serde_json::from_str(&value).unwrap(), "$"));
+        assert_both_refuse(&result, &schema_path(pointer), pointer);
     }
     both_accept(read_edited(&text, "/components/0/terminals/0/pads", Some(json!([]))), "empty pads");
     for pointer in ["/components/0/package/unconnected_pads", "/components/0/terminals/0/pads"] {
@@ -393,13 +429,15 @@ fn reader_and_schema_agree_at_board_field_edges() {
     }
 
     // Fields of the other basis: format 2 requires pads on every terminal and lists no units.
-    let refused = |result: (Result<Netlist, String>, Result<(), String>)| {
-        assert!(result.1.is_err(), "schema accepted it");
+    let refused = |result: (Result<Netlist, String>, Result<(), String>), schema: &str| {
+        assert_eq!(result.1.as_ref().unwrap_err(), schema);
         result.0.unwrap_err()
     };
-    assert!(refused(read_edited(&text, "/components/0/terminals/0/pads", None)).contains("pads"));
+    let no_pads = refused(read_edited(&text, "/components/0/terminals/0/pads", None), "$.components[0].terminals[0]: missing \"pads\"");
+    assert!(no_pads.contains("pads"), "{no_pads}");
     let unit = json!([{"unit":"a","symbol":"symbol-1","sheet":Uuid::nil(),"occurrence":[]}]);
-    assert!(refused(read_edited(&text, "/components/0/units", Some(unit))).contains("units"));
+    let units = refused(read_edited(&text, "/components/0/units", Some(unit)), "$.components[0].units: more than 0 items");
+    assert!(units.contains("units"), "{units}");
     let plain = schematic(&session).to_text().unwrap();
     let package = serde_json::from_str::<Value>(&text).unwrap()["components"][0]["package"].clone();
     let mut with_package: Value = serde_json::from_str(&plain).unwrap();
@@ -436,9 +474,10 @@ fn board_netlist_is_format_2_and_schematic_netlist_stays_format_1() {
     assert_eq!(read.to_text().unwrap(), text);
     let value: Value = serde_json::from_str(&text).unwrap();
     validate_v2(&value);
-    assert!(check(&schema(), &schema(), &value, "$").is_err());
+    // The checker visits keywords in key order, so the first finding is the same each run.
+    assert_eq!(check(&schema(), &schema(), &value, "$"), Err("$: unexpected board".to_owned()));
     let value: Value = serde_json::from_str(&plain).unwrap();
-    assert!(check(&schema_v2(), &schema_v2(), &value, "$").is_err());
+    assert_eq!(check(&schema_v2(), &schema_v2(), &value, "$"), Err("$.basis: not \"accepted\"".to_owned()));
 }
 
 /// The reader takes the tag the content needs and no other: format 1 for a schematic
