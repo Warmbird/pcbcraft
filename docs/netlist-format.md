@@ -173,9 +173,14 @@ terminals rather than a proof that two nets are the same.
 | `notes` | Differences that leave connectivity unchanged. |
 
 Each entry has a `kind` and a `message`, plus `part`, `terminal`, `field`,
-`expected` and `found` where they apply. A terminal's place in `expected` and
-`found` is `{"net": {"id", "name"}}`, `"unconnected"` or `"unlisted"` (on no
-net and not unconnected, as for a unit that is not placed).
+`expected` and `found` where they apply. A terminal's place is `"unconnected"`,
+`"unlisted"` (on no net and not unconnected, as for a unit that is not placed)
+or a net: `{"net": {"id", "name"}}` in `expected` and `{"net": {"id", "index"}}`
+in `found`, where `index` is the net's position in the file's `nets`. The
+message names the design net the file's net pairs with, if any. The file's
+net names are reported once each, in `net_renamed` or `net_extra`, never once
+per terminal, so no string from the file appears in more than one entry and
+the result grows linearly with the file.
 
 The difference kinds are `project` (another project ID), `basis`, `board`
 (another board, or a board on one side only), `component_missing`,

@@ -101,8 +101,13 @@ pub enum Kind {
 }
 
 /// One difference between the documents. `expected` and `found` hold the two values, absent
-/// where one side has none: a terminal's place is `{"net": {"id", "name"}}`, `"unconnected"`
-/// or `"unlisted"` (on no net and not unconnected, as for a unit that is not placed).
+/// where one side has none. A terminal's place is `"unconnected"`, `"unlisted"` (on no net and
+/// not unconnected, as for a unit that is not placed) or a net: `{"net": {"id", "name"}}` on the
+/// expected side and `{"net": {"id", "index"}}` on the found side, `index` being the net's
+/// position in the found document's `nets`. No string taken from the found document is copied
+/// once per terminal: each appears in at most one entry, at most three times there (an extra
+/// component's ID is in its message, `part` and `found`), so a comparison grows linearly with
+/// the file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Difference {
     pub kind: Kind,
@@ -264,6 +269,28 @@ fn place_text(netlist: &Netlist, place: Place) -> String {
     }
 }
 
+/// A terminal's place in the found document as a JSON value. A net is named by its persistent
+/// ID and its index in `found.nets`, never by its name, so a long name in the file is not copied
+/// once per terminal: the result stays linear in the file's size.
+fn found_value(found: &Netlist, place: Place) -> Value {
+    match place {
+        Place::Net(index) => found.nets.get(index).map_or(Value::Null, |net| json!({"net": {"id": net.id, "index": index}})),
+        Place::Unconnected | Place::Unlisted => place_value(found, place),
+    }
+}
+
+/// A found terminal's place for a message: a net is named by its index in the file and the
+/// design net it pairs with, if any (`back` maps each found net to its paired expected net).
+fn found_text(expected: &Netlist, back: &[Option<usize>], place: Place) -> String {
+    match place {
+        Place::Net(index) => match back.get(index).copied().flatten().and_then(|pair| expected.nets.get(pair)) {
+            Some(net) => format!("on file net {index}, paired with net {}", net.name),
+            None => format!("on file net {index}, which pairs with no expected net"),
+        },
+        Place::Unconnected | Place::Unlisted => place_text(expected, place),
+    }
+}
+
 /// Compare `found` with `expected`. Edits nothing and never fails. Every field of documents
 /// [`Netlist::parse`] accepts is compared except `format`: connectivity differences go to
 /// `differences` in the order [`Comparison::differences`] gives, the rest to `notes`.
@@ -295,6 +322,12 @@ pub fn compare(expected: &Netlist, found: &Netlist) -> Comparison {
     let expected_places = places(expected);
     let found_places = places(found);
     let pairs = pair_nets(expected, found, &found_places);
+    let mut back = vec![None; found.nets.len()];
+    for (expected_index, pair) in pairs.iter().enumerate() {
+        if let Some(slot) = pair.and_then(|index| back.get_mut(index)) {
+            *slot = Some(expected_index);
+        }
+    }
     for component in &expected.components {
         let Some(other) = found_components.get(component.id.as_str()) else {
             differences.push(
@@ -323,11 +356,11 @@ pub fn compare(expected: &Netlist, found: &Netlist) -> Comparison {
                             label(component),
                             terminal.terminal,
                             place_text(expected, was),
-                            place_text(found, is)
+                            found_text(expected, &back, is)
                         ),
                     )
                     .at(&component.id, Some(&terminal.terminal))
-                    .values(place_value(expected, was), place_value(found, is)),
+                    .values(place_value(expected, was), found_value(found, is)),
                 );
             }
         }
@@ -356,7 +389,7 @@ pub fn compare(expected: &Netlist, found: &Netlist) -> Comparison {
         }
         if net.name != other.name {
             notes.push(
-                Difference::new(Kind::NetRenamed, format!("Net {} is named {}.", net.name, other.name))
+                Difference::new(Kind::NetRenamed, format!("Net {} has another name in the file.", net.name))
                     .field("name")
                     .values(json!(net.name), json!(other.name)),
             );
@@ -369,8 +402,8 @@ pub fn compare(expected: &Netlist, found: &Netlist) -> Comparison {
             );
         }
     }
-    for (net, _) in found.nets.iter().zip(&paired).filter(|(_, seen)| !**seen) {
-        differences.push(Difference::new(Kind::NetExtra, format!("Net {} is not expected.", net.name)).values(Value::Null, net_value(net)));
+    for (index, (net, _)) in found.nets.iter().zip(&paired).enumerate().filter(|(_, (_, seen))| !**seen) {
+        differences.push(Difference::new(Kind::NetExtra, format!("File net {index} is not expected.")).values(Value::Null, net_value(net)));
     }
     Comparison {
         matches: differences.is_empty(),

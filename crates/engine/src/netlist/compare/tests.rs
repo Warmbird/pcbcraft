@@ -77,7 +77,7 @@ fn edited_copy_with_one_terminal_on_another_net_fails_naming_that_terminal() {
     assert_eq!(moved["terminal"], "2");
     let net = |index: usize| json!({"net":{"id":original["nets"][index]["id"],"name":original["nets"][index]["name"]}});
     assert_eq!(moved["expected"], net(from));
-    assert_eq!(moved["found"], net(to));
+    assert_eq!(moved["found"], json!({"net":{"id":original["nets"][to]["id"],"index":to}}));
     let message = moved["message"].as_str().unwrap();
     for part in ["U1", u1.as_str(), "terminal 2", original["nets"][from]["name"].as_str().unwrap(), original["nets"][to]["name"].as_str().unwrap()] {
         assert!(message.contains(part), "{message} names {part}");
@@ -140,7 +140,7 @@ fn connectivity_changes_are_differences() {
     let result = run(&mut session, &joined.to_string());
     assert_eq!(kinds(&result["differences"]), vec!["terminal_moved"]);
     assert_eq!(result["differences"][0]["expected"], "unconnected");
-    assert_eq!(result["differences"][0]["found"]["net"]["name"], original["nets"][0]["name"]);
+    assert_eq!(result["differences"][0]["found"]["net"]["index"], 0);
 
     // R2 is absent from the file along with every terminal it listed; its net keeps U1.6 alone.
     let mut without: Value = original.clone();
@@ -396,4 +396,36 @@ fn format_guide_lists_every_kind() {
         let name = name.as_str().unwrap();
         assert!(guide.contains(&format!("`{name}`")), "docs/netlist-format.md names `{name}`");
     }
+}
+
+/// The file's net names are not copied once per terminal: a file putting every terminal on one
+/// net whose name fills the 8 MiB limit gives a comparison that names it once and is barely
+/// larger than the file, where a copy per moved terminal would be about 18 times the file.
+#[test]
+fn a_long_net_name_in_the_file_is_reported_once() {
+    let Fixture { mut session, .. } = fixture();
+    let original: Value = serde_json::from_str(&exported(&mut session)).unwrap();
+    let mut merged = original.clone();
+    let mut all: Vec<Value> = Vec::new();
+    for net in merged["nets"].as_array().unwrap() {
+        all.extend(net["terminals"].as_array().unwrap().iter().cloned());
+    }
+    all.extend(merged["unconnected"].as_array().unwrap().iter().cloned());
+    merged["unconnected"] = json!([]);
+    let mut net = merged["nets"][0].clone();
+    net["terminals"] = Value::Array(all);
+    net["name"] = json!("");
+    merged["nets"] = json!([net]);
+    let room = MAX_TEXT_BYTES - merged.to_string().len();
+    merged["nets"][0]["name"] = json!("N".repeat(room));
+    let text = merged.to_string();
+    assert_eq!(text.len(), MAX_TEXT_BYTES);
+
+    let result = run(&mut session, &text);
+    let moved = result["differences"].as_array().unwrap().iter().filter(|d| d["kind"] == "terminal_moved").count();
+    assert_eq!(moved, 8, "every terminal off the first net moved: {}", kinds(&result["differences"]).join(","));
+    let serialized = result.to_string();
+    let name = "N".repeat(room);
+    assert_eq!(serialized.matches(name.as_str()).count(), 1, "only the net_renamed note names it");
+    assert!(serialized.len() < text.len() + 16 * 1024, "{} bytes for a {} byte file", serialized.len(), text.len());
 }
