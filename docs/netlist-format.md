@@ -143,15 +143,17 @@ revision or undo history.
 
 Terminals are matched by their `{part, terminal}` address, never by net name or
 position in a list. Nets pair up by persistent `id` first, then by an identical
-terminal set, then by the most shared terminals, so one terminal moved to
-another net is reported as that terminal moving.
+terminal set, then by the most shared terminals (among equal overlaps, the
+fewest unshared ones), so one terminal moved to another net is reported as that
+terminal moving. Without persistent IDs this pairing is a best match by shared
+terminals rather than a proof that two nets are the same.
 
 | Field | Meaning |
 | --- | --- |
 | `matches` | True when `differences` is empty. |
 | `identical` | True when the file equals the design's export in every field. |
 | `expected`, `found` | Counts for the design and the file: `components`, `terminals` in the components' tables, `nets`, `connections` (terminals listed across all nets) and `unconnected`. |
-| `differences` | Connectivity differences, in the design's component and net order, then what only the file has. |
+| `differences` | Connectivity differences: project, basis and board first; then, for each design component in order, the component missing, or its missing, extra and re-padded terminals followed by its moved ones; then components only the file has; then design nets with no counterpart, in design order; then nets only the file has. |
 | `notes` | Differences that leave connectivity unchanged. |
 
 Each entry has a `kind` and a `message`, plus `part`, `terminal`, `field`,

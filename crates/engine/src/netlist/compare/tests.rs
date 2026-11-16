@@ -315,3 +315,85 @@ fn board_files_compare_with_the_accepted_netlist() {
     let schematic = exported(&mut s);
     assert_eq!(run(&mut s, &schematic)["matches"], true);
 }
+
+/// Among equal overlaps the pair with fewer unshared terminals wins: U1.2 moving from a
+/// two-terminal net into a one-terminal net is that one move, whatever order the nets are in.
+#[test]
+fn equal_overlaps_pair_the_closest_nets() {
+    let Fixture { session, u1, r1, r2, .. } = fixture();
+    let mut design = session.project().unwrap().netlist().unwrap().netlist;
+    let has = |net: &Net, part: &str, terminal: &str| net.terminals.iter().any(|t| t.part == part && t.terminal == terminal);
+    let lone = design.nets.iter().position(|net| has(net, &r2, "1")).unwrap();
+    assert_eq!(design.nets[lone].terminals.len(), 2);
+    assert!(has(&design.nets[lone], &u1, "6"));
+    let index = design.nets[lone].terminals.iter().position(|t| t.part == r2 && t.terminal == "1").unwrap();
+    let open = design.nets[lone].terminals.remove(index);
+    design.unconnected.push(open);
+    let pair = design.nets.iter().position(|net| has(net, &u1, "2")).unwrap();
+    assert_eq!(design.nets[pair].terminals.len(), 2);
+    assert!(has(&design.nets[pair], &r1, "1"));
+
+    let mut found = design.clone();
+    let index = found.nets[pair].terminals.iter().position(|t| t.part == u1 && t.terminal == "2").unwrap();
+    let moved = found.nets[pair].terminals.remove(index);
+    found.nets[lone].terminals.push(moved);
+    for net in &mut found.nets {
+        net.id = None;
+    }
+    for order in [false, true] {
+        if order {
+            found.nets.reverse();
+        }
+        let result = compare(&design, &found);
+        let named: Vec<_> = result.differences.iter().map(|d| (d.kind, d.part.as_deref(), d.terminal.as_deref())).collect();
+        assert_eq!(named, vec![(Kind::TerminalMoved, Some(u1.as_str()), Some("2"))], "reversed: {order}");
+    }
+}
+
+/// The format guide names every difference and note kind the comparison reports.
+#[test]
+fn format_guide_lists_every_kind() {
+    let guide = include_str!("../../../../../docs/netlist-format.md");
+    let all = [
+        Kind::Project,
+        Kind::Basis,
+        Kind::Board,
+        Kind::ComponentMissing,
+        Kind::ComponentExtra,
+        Kind::TerminalMissing,
+        Kind::TerminalExtra,
+        Kind::TerminalMoved,
+        Kind::PadsChanged,
+        Kind::NetMissing,
+        Kind::NetExtra,
+        Kind::NetRenamed,
+        Kind::NetIdChanged,
+        Kind::Header,
+        Kind::ComponentChanged,
+        Kind::TerminalChanged,
+    ];
+    for kind in all {
+        // A new variant fails to compile here until it is added to `all` and to the guide.
+        match kind {
+            Kind::Project
+            | Kind::Basis
+            | Kind::Board
+            | Kind::ComponentMissing
+            | Kind::ComponentExtra
+            | Kind::TerminalMissing
+            | Kind::TerminalExtra
+            | Kind::TerminalMoved
+            | Kind::PadsChanged
+            | Kind::NetMissing
+            | Kind::NetExtra
+            | Kind::NetRenamed
+            | Kind::NetIdChanged
+            | Kind::Header
+            | Kind::ComponentChanged
+            | Kind::TerminalChanged => {}
+        }
+        let name = serde_json::to_value(kind).unwrap();
+        let name = name.as_str().unwrap();
+        assert!(guide.contains(&format!("`{name}`")), "docs/netlist-format.md names `{name}`");
+    }
+}

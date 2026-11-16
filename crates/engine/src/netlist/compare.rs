@@ -23,14 +23,18 @@ pub const MAX_TEXT_BYTES: usize = 8 << 20;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Comparison {
     /// No entry in `differences`: the same project, basis and board, the same components with
-    /// the same terminals, every terminal on the corresponding net (or unconnected, or listed
-    /// nowhere) in both, and in `accepted` netlists the same pads for every terminal.
+    /// the same terminals, every terminal on the paired net (or unconnected, or listed nowhere)
+    /// in both, and in `accepted` netlists the same pads for every terminal. Without persistent
+    /// net IDs the pairing is a best match by shared terminals, not a proof of identity.
     pub matches: bool,
     /// The two documents are equal in every field, so they serialize to the same bytes.
     pub identical: bool,
     pub expected: Counts,
     pub found: Counts,
-    /// Connectivity differences; any entry means the documents do not match.
+    /// Connectivity differences; any entry means the documents do not match. In order: project,
+    /// basis and board; then, per expected component, a missing component or its missing, extra
+    /// and re-padded terminals followed by its moved ones; then components only `found` has;
+    /// then expected nets with no counterpart, in expected order; then nets only `found` has.
     pub differences: Vec<Difference>,
     /// Differences that leave connectivity unchanged, such as a renamed net or a new value.
     pub notes: Vec<Difference>,
@@ -49,6 +53,7 @@ pub struct Counts {
 }
 
 impl Counts {
+    /// Count what `netlist` lists; terminals listed twice are counted twice.
     fn of(netlist: &Netlist) -> Self {
         Self {
             components: netlist.components.len(),
@@ -162,13 +167,16 @@ fn places(netlist: &Netlist) -> BTreeMap<Key<'_>, Place> {
     places
 }
 
+/// The `{part, terminal}` addresses a net lists, as a set.
 fn members(net: &Net) -> BTreeSet<Key<'_>> {
     net.terminals.iter().map(|terminal| (terminal.part.as_str(), terminal.terminal.as_str())).collect()
 }
 
 /// Pair each expected net with at most one found net: by equal persistent ID, then by an
-/// identical terminal set, then greedily by the most shared terminals, ties going to the
-/// earlier expected and then the earlier found net. Returns the found index for each expected net.
+/// identical terminal set, then greedily by the most shared terminals. Among equal overlaps the
+/// pair with the fewest unshared terminals wins, then the earlier expected and the earlier found
+/// net, so a terminal moved between two small nets leaves both paired with their remainders.
+/// Returns the found index for each expected net.
 fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_>, Place>) -> Vec<Option<usize>> {
     let mut pairs = vec![None; expected.nets.len()];
     let mut taken = vec![false; found.nets.len()];
@@ -206,10 +214,14 @@ fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_
                 *shared.entry(index).or_default() += 1;
             }
         }
-        overlaps.extend(shared.into_iter().map(|(found_index, count)| (Reverse(count), expected_index, found_index)));
+        let size = members(net).len();
+        overlaps.extend(shared.into_iter().map(|(found_index, count)| {
+            let union = size + found.nets.get(found_index).map_or(0, |other| members(other).len()) - count;
+            (Reverse(count), union, expected_index, found_index)
+        }));
     }
     overlaps.sort_unstable();
-    for (_, expected_index, found_index) in overlaps {
+    for (_, _, expected_index, found_index) in overlaps {
         if pairs[expected_index].is_none() && !taken[found_index] {
             pairs[expected_index] = Some(found_index);
             taken[found_index] = true;
@@ -223,10 +235,13 @@ fn label(component: &Component) -> String {
     format!("{} ({})", component.reference, component.id)
 }
 
+/// A net as a difference names it: its persistent ID (or null) and its name.
 fn net_value(net: &Net) -> Value {
     json!({"net": {"id": net.id, "name": net.name}})
 }
 
+/// A terminal's place as a JSON value: the net it is on, `"unconnected"` or `"unlisted"`.
+/// A net index outside `netlist` gives null.
 fn place_value(netlist: &Netlist, place: Place) -> Value {
     match place {
         Place::Net(index) => netlist.nets.get(index).map_or(Value::Null, net_value),
@@ -235,6 +250,8 @@ fn place_value(netlist: &Netlist, place: Place) -> Value {
     }
 }
 
+/// A terminal's place for a message, such as "on net GND"; a net index outside `netlist` gives
+/// an empty string.
 fn place_text(netlist: &Netlist, place: Place) -> String {
     match place {
         Place::Net(index) => netlist.nets.get(index).map_or_else(String::new, |net| format!("on net {}", net.name)),
@@ -243,9 +260,9 @@ fn place_text(netlist: &Netlist, place: Place) -> String {
     }
 }
 
-/// Compare `found` with `expected`. Edits nothing and never fails: every difference is
-/// reported, connectivity ones in `differences` and the rest in `notes`, each list in
-/// expected document order followed by what only `found` has.
+/// Compare `found` with `expected`. Edits nothing and never fails. Every field of documents
+/// [`Netlist::parse`] accepts is compared except `format`: connectivity differences go to
+/// `differences` in the order [`Comparison::differences`] gives, the rest to `notes`.
 pub fn compare(expected: &Netlist, found: &Netlist) -> Comparison {
     let mut differences = Vec::new();
     let mut notes = Vec::new();
@@ -360,6 +377,7 @@ pub fn compare(expected: &Netlist, found: &Netlist) -> Comparison {
     }
 }
 
+/// The basis as messages spell it, the same word the format uses.
 fn basis(basis: Basis) -> &'static str {
     match basis {
         Basis::Schematic => "schematic",
