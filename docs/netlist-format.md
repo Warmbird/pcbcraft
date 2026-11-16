@@ -37,9 +37,9 @@ not consulted here either.
 | `project` | The project's UUID and display name. |
 | `basis` | Which connectivity the nets describe: `schematic` or `accepted`. |
 | `board` | Only with `accepted`: the board's UUID, name and the `source` capture (`capture_id`, `content_digest`) of its last accepted update, null before the first. |
-| `components` | Every component, ordered by the number in its ID. |
+| `components` | Every component, ordered by the number in its ID. In an `accepted` netlist, each component the board accepted, including one since deleted from the schematic. |
 | `nets` | Every net with at least one part terminal, ordered by its first terminal. |
-| `unconnected` | Terminals of placed units that are on no net. |
+| `unconnected` | Terminals of placed units that are on no net. In an `accepted` netlist, the accepted terminals on no accepted net. |
 
 Every object is closed: a reader may reject unknown fields. A field that may be
 null is still required; PCBcraft's reader refuses it when omitted, and refuses
@@ -100,7 +100,10 @@ board in the schematic, and one `pending_update` with the counts
 `pcb.preview_update` would show (`component_changes`, `removed_nets`,
 `added_nets`, `blockers`) whenever the schematic differs from the accepted state.
 A board with placed footprints but no accepted baseline has no known accepted
-state, and the export fails until the baseline is initialized.
+state, and the export fails until the baseline is initialized. When the schematic
+cannot be compared with the accepted state at all, the export still succeeds and
+reports one `update_unavailable` finding with the reason instead of
+`pending_update`.
 
 ## Determinism
 

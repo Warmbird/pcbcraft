@@ -252,6 +252,36 @@ fn deleted_part_stays_until_the_update() {
     assert_eq!(Netlist::parse(&netlist.to_text().unwrap()).unwrap(), netlist);
 }
 
+/// An unwired terminal mapped to several pads still needs copper between them, so the board keeps
+/// a net of that one terminal. The schematic has no such net: its id is null and a `pad_net`
+/// finding names it, while the board is otherwise in sync.
+#[test]
+fn unwired_terminal_on_several_pads_is_a_pad_net() {
+    let Fixture { mut session, r2, .. } = synced();
+    let s = &mut session;
+    apply(
+        s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":r2,"library":"units","definition":"illustrative-six-pad","definition_revision":1,
+            "mapping":{"1":["1","4","5"],"2":["2","3","6"]}}),
+    );
+    update(s);
+    let Export { netlist, findings } = board(s);
+    let pads_only: Vec<_> = netlist.nets.iter().filter(|net| net.terminals.len() == 1).collect();
+    assert_eq!(pads_only.len(), 1, "{:?}", netlist.nets);
+    let net = pads_only[0];
+    assert_eq!((net.terminals[0].part.as_str(), net.terminals[0].terminal.as_str()), (r2.as_str(), "2"));
+    assert_eq!(net.id, None);
+    assert!(!netlist.unconnected.iter().any(|t| t.part == r2 && t.terminal == "2"));
+    let resistor = netlist.components.iter().find(|component| component.id == r2).unwrap();
+    let pads = resistor.terminals.iter().find(|t| t.terminal == "2").unwrap().pads.clone();
+    assert_eq!(pads, Some(vec!["2".to_owned(), "3".to_owned(), "6".to_owned()]));
+    assert_eq!(findings.iter().map(|f| f["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["pad_net"]);
+    assert_eq!(findings[0]["net"], json!(net.name));
+    assert!(netlist.nets.iter().filter(|other| other.terminals.len() > 1).all(|other| other.id.is_some()));
+    validate(&serde_json::to_value(&netlist).unwrap());
+}
+
 /// Only an accepted netlist names a board.
 #[test]
 fn parse_refuses_a_board_on_the_wrong_basis() {
