@@ -76,7 +76,7 @@ pub struct BoardRef {
     pub id: Uuid,
     pub name: String,
     /// The source captured by the board's last accepted update; null before the first one.
-    #[serde(deserialize_with = "required")]
+    #[serde(deserialize_with = "nullable")]
     pub source: Option<crate::board::update::SourceCapture>,
 }
 
@@ -112,12 +112,12 @@ pub struct Component {
 #[serde(deny_unknown_fields)]
 pub struct PackageRef {
     /// Null for a legacy two-pad marker, which has no library.
-    #[serde(deserialize_with = "required")]
+    #[serde(deserialize_with = "nullable")]
     pub library: Option<String>,
     pub id: String,
     pub revision: u32,
     /// The placement ID, such as `footprint-2`, or null while the footprint is not placed.
-    #[serde(deserialize_with = "required")]
+    #[serde(deserialize_with = "nullable")]
     pub footprint: Option<String>,
     /// Pads of the footprint that no terminal uses, sorted.
     pub unconnected_pads: Vec<String>,
@@ -151,10 +151,11 @@ pub struct Unit {
 #[serde(deny_unknown_fields)]
 pub struct TerminalInfo {
     pub terminal: String,
-    #[serde(deserialize_with = "required")]
+    /// The terminal's name, or explicit null when it has none.
+    #[serde(deserialize_with = "nullable")]
     pub name: Option<String>,
     /// Null only for a board component whose symbol revision is no longer in the schematic.
-    #[serde(deserialize_with = "required")]
+    #[serde(deserialize_with = "nullable")]
     pub electrical_type: Option<ElectricalType>,
     /// The footprint pads the terminal maps to; present only in an `accepted` netlist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,8 +166,8 @@ pub struct TerminalInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Net {
-    /// Persistent registry UUID, or null for a net the registry does not identify.
-    #[serde(deserialize_with = "required")]
+    /// Persistent registry UUID, or explicit null for a net the registry does not identify.
+    #[serde(deserialize_with = "nullable")]
     pub id: Option<Uuid>,
     /// The name the Net Inspector shows.
     pub name: String,
@@ -182,6 +183,12 @@ pub struct Net {
 pub struct TerminalRef {
     pub part: String,
     pub terminal: String,
+}
+
+/// Read an optional value that must still be present: the format writes null rather than
+/// omitting the field, so a missing field is an error instead of a silent `None`.
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+    Option::deserialize(de)
 }
 
 impl Netlist {
@@ -234,12 +241,6 @@ impl Netlist {
         text.push('\n');
         Ok(text)
     }
-}
-
-/// Read a field the format requires but allows to be null: an omitted field is refused
-/// instead of being read as null.
-fn required<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
-    Option::deserialize(deserializer)
 }
 
 /// The netlist and what a reader should know about it, such as nets without a persistent ID.
