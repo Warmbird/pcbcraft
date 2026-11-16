@@ -387,7 +387,7 @@ fn integers_spelled_as_decimals_are_valid_in_the_schema_but_refused_by_the_reade
 }
 
 /// The JSON pointer of every number in a document.
-fn numbers_in(value: &Value, at: String, found: &mut Vec<String>) {
+pub(super) fn numbers_in(value: &Value, at: String, found: &mut Vec<String>) {
     match value {
         Value::Number(_) => found.push(at),
         Value::Object(map) => map.iter().for_each(|(key, child)| numbers_in(child, format!("{at}/{key}"), found)),

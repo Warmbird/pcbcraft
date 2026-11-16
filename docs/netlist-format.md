@@ -46,7 +46,7 @@ null is still required; PCBcraft's reader refuses it when omitted, and refuses
 `board`, `package` or `pads` in a `schematic` netlist.
 UUIDs are written in the lowercase 36-character hyphenated form, and the reader
 accepts only that hyphenated form.
-Integers, such as a definition's `revision`, are written as plain digits, and the
+Integers, such as a definition's or a package's `revision`, are written as plain digits, and the
 reader accepts only plain digits, like the other native readers. On this one point the
 schema is wider: its `integer` type counts by value, so it also allows `1.0` or `1e0`,
 which the reader refuses.

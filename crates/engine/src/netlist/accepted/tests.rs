@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     APPLY_UPDATE, ASSIGN_FOOTPRINT, CONNECT_PINS, DELETE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PREVIEW_UPDATE,
     board::definition::basic_components,
-    netlist::tests::{Fixture, apply, check, fixture, schema, validate},
+    netlist::tests::{Fixture, apply, check, fixture, numbers_in, schema, validate},
     persistence::{decode_documents, encode_documents},
 };
 use std::collections::BTreeSet;
@@ -280,6 +280,29 @@ fn unwired_terminal_on_several_pads_is_a_pad_net() {
     assert_eq!(findings[0]["net"], json!(net.name));
     assert!(netlist.nets.iter().filter(|other| other.terminals.len() > 1).all(|other| other.id.is_some()));
     validate(&serde_json::to_value(&netlist).unwrap());
+}
+
+/// The project netlist's known difference holds for the board netlist too: each integer in the
+/// document, including the package revision, is valid in the schema as `1.0` or `1e0` but
+/// refused by the reader, and the writer uses plain digits.
+#[test]
+fn board_integers_spelled_as_decimals_are_valid_in_the_schema_but_refused_by_the_reader() {
+    let Fixture { session, .. } = synced();
+    let original = serde_json::to_value(&board(&session).netlist).unwrap();
+    let mut numbers = Vec::new();
+    numbers_in(&original, String::new(), &mut numbers);
+    assert!(numbers.iter().any(|pointer| pointer.ends_with("/package/revision")), "{numbers:?}");
+    for pointer in numbers {
+        let plain = original.pointer(&pointer).unwrap().as_u64().unwrap();
+        for spelling in [format!("{plain}.0"), format!("{plain}e0")] {
+            let mut marked = original.clone();
+            *marked.pointer_mut(&pointer).unwrap() = json!("@integer@");
+            let document = marked.to_string().replace("\"@integer@\"", &spelling);
+            let value: Value = serde_json::from_str(&document).unwrap();
+            assert!(check(&schema(), &schema(), &value, "$").is_ok(), "schema: {pointer} = {spelling}");
+            assert!(Netlist::parse(&document).unwrap_err().contains("floating point"), "reader: {pointer} = {spelling}");
+        }
+    }
 }
 
 /// Only an accepted netlist names a board.
