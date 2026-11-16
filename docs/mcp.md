@@ -252,8 +252,8 @@ baseline.
 it with what the open project exports now, the project netlist or, for a board
 file, that board's accepted netlist, without editing anything. `execute` returns
 `comparison`: `matches`, `identical`, the counts on both sides, `differences`
-such as a terminal on another net (named with the net in the design and in the
-file), and `notes` for renamed nets and other changes that leave connectivity
+such as a terminal on another net (named with its net in the design and the
+file's net it is on), and `notes` for renamed nets and other changes that leave connectivity
 alone. Terminals are matched by component and terminal, never by net name or
 position; see [comparing a file with the design](netlist-format.md#comparing-a-file-with-the-design).
 

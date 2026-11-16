@@ -179,8 +179,9 @@ or a net: `{"net": {"id", "name"}}` in `expected` and `{"net": {"id", "index"}}`
 in `found`, where `index` is the net's position in the file's `nets`. The
 message names the design net the file's net pairs with, if any. The file's
 net names are reported once each, in `net_renamed` or `net_extra`, never once
-per terminal, so no string from the file appears in more than one entry and
-the result grows linearly with the file.
+per terminal, and no other string from the file appears in more than one entry.
+What the result copies from the file therefore grows linearly with the file;
+the design's own names are repeated in the entries that concern them.
 
 The difference kinds are `project` (another project ID), `basis`, `board`
 (another board, or a board on one side only), `component_missing`,

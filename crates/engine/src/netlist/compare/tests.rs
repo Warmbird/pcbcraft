@@ -399,8 +399,9 @@ fn format_guide_lists_every_kind() {
 }
 
 /// The file's net names are not copied once per terminal: a file putting every terminal on one
-/// net whose name fills the 8 MiB limit gives a comparison that names it once and is barely
-/// larger than the file, where a copy per moved terminal would be about 18 times the file.
+/// net whose name fills the 8 MiB limit gives a comparison that holds the name once and is
+/// less than 16 KiB larger than the file. Naming the file's net in each moved terminal's
+/// message and `found`, as the comparison once did, would copy it 16 times for these 8 moves.
 #[test]
 fn a_long_net_name_in_the_file_is_reported_once() {
     let Fixture { mut session, .. } = fixture();

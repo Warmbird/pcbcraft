@@ -106,8 +106,8 @@ pub enum Kind {
 /// expected side and `{"net": {"id", "index"}}` on the found side, `index` being the net's
 /// position in the found document's `nets`. No string taken from the found document is copied
 /// once per terminal: each appears in at most one entry, at most three times there (an extra
-/// component's ID is in its message, `part` and `found`), so a comparison grows linearly with
-/// the file.
+/// component's ID is in its message, `part` and `found`), so what a comparison copies from the
+/// file grows linearly with the file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Difference {
     pub kind: Kind,
