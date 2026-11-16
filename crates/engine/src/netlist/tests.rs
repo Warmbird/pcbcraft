@@ -11,7 +11,7 @@ const SYMBOL: &str = include_str!("../../../../examples/native-parts/symbols/dua
 const SCHEMA: &str = include_str!("../../../../docs/schemas/netlist-v1.schema.json");
 
 /// Submit authored changes through the same revision-checked path as GUI and MCP.
-fn apply(s: &mut Session, command: &str, mut params: Value) {
+pub(super) fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
     s.apply(command, &params).unwrap();
 }
@@ -68,17 +68,17 @@ fn wire(s: &mut Session, sheet: SheetTarget, from: WireEndpoint, to: WireEndpoin
 /// - U1.1 on the root sheet to the child's `OUT` port, which reaches U1.5 on the child.
 /// - U1.6 on the child to the grandchild's `IN` port, which reaches R2.1.
 /// - U1.4 and R2.2 stay unconnected.
-struct Fixture {
-    session: Session,
-    sheets: [SheetTarget; 3],
-    u1: String,
-    r1: String,
-    r2: String,
+pub(super) struct Fixture {
+    pub(super) session: Session,
+    pub(super) sheets: [SheetTarget; 3],
+    pub(super) u1: String,
+    pub(super) r1: String,
+    pub(super) r2: String,
     /// The expected nets as `(reference, terminal)` pairs, in export order: by first terminal.
-    expected: Vec<BTreeSet<(&'static str, &'static str)>>,
+    pub(super) expected: Vec<BTreeSet<(&'static str, &'static str)>>,
 }
 
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     let mut s = session();
     let root = s.project().unwrap().sheet_target();
     let unit_a = last_symbol(&s, root);
@@ -313,9 +313,10 @@ fn schema_vocabularies_match_the_types() {
     let listed = |pointer: &str| names(schema.pointer(pointer).unwrap().as_array().unwrap().clone());
     use ElectricalType::*;
     let types = [Passive, Input, Output, Bidirectional, PowerIn, PowerOut, Unspecified, TriState, OpenCollector, OpenEmitter, NoConnect];
-    assert_eq!(listed("/$defs/terminal/properties/electrical_type/enum"), names(types.iter().map(|t| json!(t)).collect()));
+    let types = types.iter().map(|t| json!(t)).chain([Value::Null]).collect();
+    assert_eq!(listed("/$defs/terminal/properties/electrical_type/enum"), names(types));
     assert_eq!(listed("/$defs/component/properties/kind/enum"), names(vec![json!(ComponentKind::Part), json!(ComponentKind::Power)]));
-    assert_eq!(listed("/properties/basis/enum"), names(vec![json!(Basis::Schematic)]));
+    assert_eq!(listed("/properties/basis/enum"), names(vec![json!(Basis::Schematic), json!(Basis::Accepted)]));
     assert_eq!(schema["properties"]["format"]["const"], json!(FORMAT));
 }
 
@@ -328,7 +329,7 @@ fn schema() -> Value {
     serde_json::from_str(SCHEMA).unwrap()
 }
 
-fn validate(value: &Value) {
+pub(super) fn validate(value: &Value) {
     let schema = schema();
     check(&schema, &schema, value, "$").unwrap();
 }

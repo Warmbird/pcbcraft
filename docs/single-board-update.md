@@ -105,6 +105,10 @@ A new board with no placements can preview against an empty accepted predecessor
 An existing placed board without a baseline needs explicit adoption through the
 initialization command below, because its earlier accepted state is unavailable.
 
+`pcb.export_netlist` writes the accepted baseline as a [netlist](netlist-format.md)
+with `basis: accepted`. Compared with the project's schematic netlist it shows the
+same net and component differences this preview lists.
+
 ## Initializing accepted state
 
 The command takes the addressed `board` and `expected_revision`, through the same

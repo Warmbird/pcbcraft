@@ -1,7 +1,9 @@
 # Netlist export format
 
 `project.export_netlist` writes the open project's connectivity as one JSON
-document, `<project name>-netlist.json`, for other tools to read. The machine-readable
+document, `<project name>-netlist.json`, for other tools to read.
+`pcb.export_netlist` writes what one board has accepted in the same format, as
+`<project name>-<board name>-netlist.json`. The machine-readable
 contract is [`schemas/netlist-v1.schema.json`](schemas/netlist-v1.schema.json); this
 page explains what the fields mean and which guarantees a reader can rely on.
 
@@ -10,8 +12,16 @@ page explains what the fields mean and which guarantees a reader can rely on.
 The nets are the schematic's complete electrical connectivity, the same grouping
 the Net Inspector shows: wires, net labels, power ports and the sheet hierarchy
 across every sheet. Hierarchical labels join a child sheet to its parent only
-through the matching sheet pin; global and power names join anywhere. `basis` is
-always `schematic` in format 1. Board copper is not consulted.
+through the matching sheet pin; global and power names join anywhere. This is
+`basis: schematic`, the project export. Board copper is not consulted.
+
+A board export has `basis: accepted`: its components, packages and nets are the
+board's [accepted baseline](single-board-update.md), what the board took in at its
+last reviewed update. Schematic edits not yet applied to the board are absent,
+so a board netlist equals the schematic netlist (apart from units, packages,
+pads and `pad_net` nets) exactly when `pcb.preview_update` has nothing to apply, and otherwise
+differs by the nets and components that preview lists. Board copper is not
+consulted here either.
 
 ## Document
 
@@ -19,7 +29,8 @@ always `schematic` in format 1. Board copper is not consulted.
 | --- | --- |
 | `format` | Always `pcbcraft-netlist/1`. Readers refuse other values. |
 | `project` | The project's UUID and display name. |
-| `basis` | Which connectivity the nets describe; `schematic`. |
+| `basis` | Which connectivity the nets describe: `schematic` or `accepted`. |
+| `board` | Only with `accepted`: the board's UUID, name and the `source` capture (`capture_id`, `content_digest`) of its last accepted update, null before the first. |
 | `components` | Every component, ordered by component ID. |
 | `nets` | Every net with at least one part terminal, ordered by its first terminal. |
 | `unconnected` | Terminals of placed units that are on no net. |
@@ -42,6 +53,15 @@ A unit that is not placed is absent and reported as an `unplaced_unit` finding.
 with each terminal's name and electrical type. A terminal drawn on several units,
 such as a shared supply pin, appears once.
 
+In an `accepted` netlist the components are those the board accepted. `units`
+is empty, and `package` names the accepted footprint (`library`, `id`,
+`revision`), the placement as `footprint` (`footprint-2`, or null before it is
+placed) and `unconnected_pads`, the footprint's pads no terminal uses. Each
+terminal adds `pads`, the footprint pads it maps to. `reference` and `value`
+follow the live component, as the board shows them. When the schematic no longer
+has the accepted symbol revision, for example after the part was deleted, the
+terminals keep their accepted order with `name` and `electrical_type` null.
+
 ### Nets
 
 `id` is the net's persistent UUID from the [net registry](net-registry-storage.md)
@@ -56,6 +76,21 @@ logical address that commands such as `schematic.set_no_connect` accept. Each
 part terminal appears in exactly one net or once in `unconnected`; a terminal of an
 unplaced unit appears in neither.
 
+In an `accepted` netlist a net keeps the persistent `id` of the current schematic
+net with exactly the same board terminals. A net the schematic has changed since
+the update has `id: null` and a `pending_net` finding; a net that only joins the
+pads of one unwired terminal has `id: null` and a `pad_net` finding.
+
+## Board findings
+
+Besides `pending_net`, `pad_net` and `unregistered_net`, a board export reports
+`pending_removal` for an accepted component that was deleted or excluded from the
+board in the schematic, and one `pending_update` with the counts
+`pcb.preview_update` would show (`component_changes`, `removed_nets`,
+`added_nets`, `blockers`) whenever the schematic differs from the accepted state.
+A board with placed footprints but no accepted baseline has no known accepted
+state, and the export fails until the baseline is initialized.
+
 ## Determinism
 
 Components, units, terminals and nets are ordered by IDs and terminal-table
@@ -63,9 +98,10 @@ order, never by traversal or editing order, and the text is two-space indented
 JSON ending in a newline. Exporting an unchanged project, including after save
 and reopen, gives identical bytes.
 
-## Command
+## Commands
 
-`project.export_netlist` reads the open project and edits nothing. `execute`
+`project.export_netlist` reads the open project and `pcb.export_netlist` one board
+(the `board` UUID, optional with a single board); both edit nothing. `execute`
 returns the current `revision` and `netlist` with `files` (one entry with `name`
 and text `contents`) and `findings`. With `dry_run: true` each file has only its
 `name`. `apply` validates the request without changing the project, revision or
@@ -73,5 +109,4 @@ undo history.
 
 ## Not yet covered
 
-Footprint pads per terminal, a board-side netlist after a board update, and other
-formats are not part of format 1.
+Board copper connectivity and other file formats are not part of format 1.

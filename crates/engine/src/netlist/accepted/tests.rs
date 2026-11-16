@@ -1,0 +1,266 @@
+use super::*;
+use crate::{
+    APPLY_UPDATE, ASSIGN_FOOTPRINT, CONNECT_PINS, DELETE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PREVIEW_UPDATE,
+    board::definition::basic_components,
+    netlist::tests::{Fixture, apply, fixture, validate},
+    persistence::{decode_documents, encode_documents},
+};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+const SIX_PAD: &str = include_str!("../../../../../examples/native-parts/footprints/illustrative-six-pad.json");
+
+/// The p1 fixture with every part given a package, the board updated once and U1 placed.
+/// The two resistors use different packages so their pads stay distinguishable.
+fn synced() -> Fixture {
+    let mut fixture = fixture();
+    let s = &mut fixture.session;
+    s.execute(
+        "library.load_source",
+        &json!({"source":"packages","documents":{
+            "library.json":r#"{"format":"pcbcraft-library/1","id":"units","name":"Unit tests","license":"MIT OR Apache-2.0"}"#,
+            "footprints/six-pad.json":SIX_PAD.replace("parts-demo", "units"),
+        }}),
+    )
+    .unwrap();
+    let six: Value = (1..=6).map(|pad| (pad.to_string(), json!(pad.to_string()))).collect::<serde_json::Map<_, _>>().into();
+    apply(
+        s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":fixture.u1,"library":"units","definition":"illustrative-six-pad","definition_revision":1,"mapping":six}),
+    );
+    for (component, package) in [(&fixture.r1, "resistor-0402"), (&fixture.r2, "resistor-0603")] {
+        let definition = basic_components(package).unwrap();
+        apply(
+            s,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+    }
+    update(s);
+    apply(s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":fixture.u1,"x_nm":0,"y_nm":0}));
+    fixture
+}
+
+/// Review and accept the pending board update, returning the reviewed changes.
+fn update(s: &mut Session) -> Value {
+    let preview = s.execute(PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap()["board_update_preview"].clone();
+    s.apply(APPLY_UPDATE, &json!({"plan_token":preview["plan_token"],"expected_revision":s.revision()})).unwrap();
+    preview["changes"].clone()
+}
+
+/// Read the preview's changes without accepting them.
+fn pending(s: &mut Session) -> Value {
+    s.execute(PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap()["board_update_preview"]["changes"].clone()
+}
+
+fn board(s: &Session) -> Export {
+    let project = s.project().unwrap();
+    project.board_view(project.board_target().unwrap()).unwrap().netlist().unwrap()
+}
+
+fn schematic(s: &Session) -> Netlist {
+    s.project().unwrap().netlist().unwrap().netlist
+}
+
+/// The logical content both documents share: components without their schematic units or
+/// physical package, and every net and open terminal.
+fn logical(netlist: &Netlist) -> Value {
+    let mut value = serde_json::to_value(netlist).unwrap();
+    for key in ["basis", "board"] {
+        value.as_object_mut().unwrap().remove(key);
+    }
+    for component in value["components"].as_array_mut().unwrap() {
+        component["units"] = json!([]);
+        component.as_object_mut().unwrap().remove("package");
+        for terminal in component["terminals"].as_array_mut().unwrap() {
+            terminal.as_object_mut().unwrap().remove("pads");
+        }
+    }
+    value
+}
+
+/// Each terminal with the set of terminals sharing its net (only itself when unconnected).
+fn pin_nets(netlist: &Netlist) -> BTreeMap<(String, String), BTreeSet<(String, String)>> {
+    let pair = |t: &TerminalRef| (t.part.clone(), t.terminal.clone());
+    let mut map = BTreeMap::new();
+    for net in &netlist.nets {
+        let members: BTreeSet<_> = net.terminals.iter().map(pair).collect();
+        for terminal in &net.terminals {
+            map.insert(pair(terminal), members.clone());
+        }
+    }
+    for terminal in &netlist.unconnected {
+        map.insert(pair(terminal), BTreeSet::from([pair(terminal)]));
+    }
+    map
+}
+
+fn kinds(findings: &[Value]) -> Vec<&str> {
+    findings.iter().map(|finding| finding["kind"].as_str().unwrap()).collect()
+}
+
+fn net_sets(nets: &Value) -> BTreeSet<BTreeSet<(String, String)>> {
+    nets.as_array()
+        .unwrap()
+        .iter()
+        .map(|net| {
+            net["terminals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| (format!("component-{}", t["component"]), t["terminal"].as_str().unwrap().to_owned()))
+                .collect()
+        })
+        .collect()
+}
+
+fn symbol_of(s: &Session, sheet: crate::SheetTarget, component: &str) -> String {
+    s.project().unwrap().for_sheet(sheet).unwrap().symbols().iter().find(|symbol| symbol.component_id() == component).unwrap().id()
+}
+
+/// Done test: in sync, the board netlist carries the schematic's components, nets and net IDs.
+/// One wire not yet applied to the board is exactly the difference `pcb.preview_update`
+/// reviews; applying it brings the two back together.
+#[test]
+fn board_netlist_matches_schematic_in_sync_and_shows_one_pending_change() {
+    let Fixture { mut session, sheets, u1, r1, .. } = synced();
+    let Export { netlist, findings } = board(&session);
+    assert_eq!(netlist.basis, Basis::Accepted);
+    assert_eq!(logical(&netlist), logical(&schematic(&session)));
+    assert!(netlist.nets.iter().all(|net| net.id.is_some()));
+    assert_eq!(findings, Vec::<Value>::new());
+    validate(&serde_json::to_value(&netlist).unwrap());
+
+    // The package and pads come from the accepted footprint choices and the placement.
+    let amplifier = netlist.components.iter().find(|part| part.id == u1).unwrap();
+    let package = amplifier.package.as_ref().unwrap();
+    assert_eq!((package.library.as_deref(), package.id.as_str(), package.revision), (Some("units"), "illustrative-six-pad", 1));
+    assert!(package.footprint.as_deref().is_some_and(|id| id.starts_with("footprint-")));
+    assert!(amplifier.terminals.iter().all(|t| t.pads.as_deref() == Some(std::slice::from_ref(&t.terminal))));
+    let resistor = netlist.components.iter().find(|part| part.id == r1).unwrap().package.as_ref().unwrap();
+    assert_eq!((resistor.id.as_str(), resistor.footprint.as_deref()), ("resistor-0402", None));
+
+    // Join the open U1.4 to R1.1 without updating the board.
+    let (unit_a, r1_symbol) = (symbol_of(&session, sheets[0], &u1), symbol_of(&session, sheets[0], &r1));
+    apply(
+        &mut session,
+        CONNECT_PINS,
+        json!({"sheet":sheets[0].id(),"from":{"symbol":unit_a,"terminal":"4"},"to":{"symbol":r1_symbol,"terminal":"1"}}),
+    );
+    let Export { netlist: accepted, findings } = board(&session);
+    let current = schematic(&session);
+    let (before, after) = (pin_nets(&accepted), pin_nets(&current));
+    let differing: BTreeSet<_> = after.iter().filter(|(pin, net)| before.get(*pin) != Some(net)).map(|(pin, _)| pin.clone()).collect();
+    let pin = |part: &str, terminal: &str| (part.to_owned(), terminal.to_owned());
+    assert_eq!(differing, BTreeSet::from([pin(&u1, "2"), pin(&u1, "4"), pin(&r1, "1")]));
+    assert_eq!(before.len(), after.len());
+
+    // The nets that differ are the ones the update preview would remove and add.
+    let old_net = BTreeSet::from([pin(&u1, "2"), pin(&r1, "1")]);
+    let new_net = BTreeSet::from([pin(&u1, "2"), pin(&u1, "4"), pin(&r1, "1")]);
+    let joined = |netlist: &Netlist| -> BTreeSet<BTreeSet<_>> {
+        netlist.nets.iter().map(|net| net.terminals.iter().map(|t| (t.part.clone(), t.terminal.clone())).collect()).collect()
+    };
+    let (accepted_nets, current_nets) = (joined(&accepted), joined(&current));
+    assert_eq!(accepted_nets.difference(&current_nets).collect::<Vec<_>>(), vec![&old_net]);
+    assert_eq!(current_nets.difference(&accepted_nets).collect::<Vec<_>>(), vec![&new_net]);
+    let changes = pending(&mut session);
+    assert_eq!(net_sets(&changes["removed_nets"]), BTreeSet::from([old_net.clone()]));
+    assert_eq!(net_sets(&changes["added_nets"]), BTreeSet::from([new_net]));
+    assert_eq!(changes["components"], json!([]));
+
+    // Only the stale net loses its ID; both findings name the difference.
+    for net in &accepted.nets {
+        let members: BTreeSet<_> = net.terminals.iter().map(|t| (t.part.clone(), t.terminal.clone())).collect();
+        assert_eq!(net.id.is_none(), members == old_net, "{}", net.name);
+    }
+    assert_eq!(kinds(&findings), vec!["pending_net", "pending_update"]);
+    assert_eq!((findings[1]["removed_nets"].as_u64(), findings[1]["added_nets"].as_u64()), (Some(1), Some(1)));
+
+    update(&mut session);
+    let Export { netlist, findings } = board(&session);
+    assert_eq!(logical(&netlist), logical(&schematic(&session)));
+    assert_eq!(findings, Vec::<Value>::new());
+}
+
+/// Repeated exports, a save and reopen, and the execute and apply paths give the same bytes
+/// without changing the project or its history.
+#[test]
+fn board_export_is_byte_identical_and_edits_nothing() {
+    let Fixture { mut session, .. } = synced();
+    let first = session.export_board_netlist(&json!({})).unwrap().0;
+    assert_eq!(session.export_board_netlist(&json!({})).unwrap().0, first);
+    let project = session.project().unwrap();
+    assert!(first.name.ends_with("-netlist.json"));
+    assert!(first.name.contains(&file_part(project.board_view(project.board_target().unwrap()).unwrap().name())));
+    let reopened = decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap();
+    let view = reopened.board_view(reopened.board_target().unwrap()).unwrap();
+    assert_eq!(view.netlist().unwrap().netlist.to_text().unwrap(), first.contents);
+
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let result = session.execute(EXPORT_BOARD_NETLIST, &json!({})).unwrap();
+    assert_eq!(result["netlist"]["files"], json!([{"name":first.name,"contents":first.contents}]));
+    let dry = session.execute(EXPORT_BOARD_NETLIST, &json!({"dry_run":true})).unwrap();
+    assert_eq!(dry["netlist"]["files"], json!([{"name":first.name}]));
+    assert_eq!(dry["netlist"]["findings"], result["netlist"]["findings"]);
+    assert_eq!(session.apply(EXPORT_BOARD_NETLIST, &json!({})).unwrap(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    assert!(session.execute(EXPORT_BOARD_NETLIST, &json!({"board":Uuid::nil().to_string()})).is_err());
+
+    let text = &first.contents;
+    validate(&serde_json::from_str(text).unwrap());
+    assert_eq!(Netlist::parse(text).unwrap(), board(&session).netlist);
+}
+
+/// Before its first update a board without placements has accepted nothing; with placements
+/// but no baseline its accepted state is unknown and the export refuses.
+#[test]
+fn board_without_update_is_empty_or_refused() {
+    let Fixture { session, .. } = fixture();
+    let Export { netlist, findings } = board(&session);
+    assert!(netlist.components.is_empty() && netlist.nets.is_empty() && netlist.unconnected.is_empty());
+    assert_eq!(netlist.board.as_ref().unwrap().source, None);
+    assert_eq!(kinds(&findings), vec!["pending_update"]);
+    validate(&serde_json::to_value(&netlist).unwrap());
+
+    let Fixture { session, .. } = synced();
+    let mut project = (*session.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut project.board).baseline = None;
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    assert!(view.netlist().unwrap_err().contains("baseline"));
+}
+
+/// A part deleted from the schematic stays on the board, with its accepted terminals and
+/// pads, until the next update removes it.
+#[test]
+fn deleted_part_stays_until_the_update() {
+    let Fixture { mut session, sheets, r2, .. } = synced();
+    let symbol = symbol_of(&session, sheets[2], &r2);
+    apply(&mut session, DELETE_SYMBOL, json!({"sheet":sheets[2].id(),"symbol":symbol}));
+    let Export { netlist, findings } = board(&session);
+    let load = netlist.components.iter().find(|part| part.id == r2).unwrap();
+    assert_eq!(load.reference, "R2");
+    let terminals: Vec<_> = load.terminals.iter().map(|t| (t.terminal.as_str(), t.name.as_deref(), t.electrical_type, t.pads.clone())).collect();
+    assert_eq!(terminals, vec![("1", None, None, Some(vec!["1".to_owned()])), ("2", None, None, Some(vec!["2".to_owned()]))]);
+    assert_eq!(kinds(&findings), vec!["pending_removal", "pending_net", "pending_update"]);
+    assert_eq!(findings[0]["part"], json!(r2));
+    validate(&serde_json::to_value(&netlist).unwrap());
+    assert_eq!(Netlist::parse(&netlist.to_text().unwrap()).unwrap(), netlist);
+}
+
+/// Only an accepted netlist names a board.
+#[test]
+fn parse_refuses_a_board_on_the_wrong_basis() {
+    let Fixture { session, .. } = synced();
+    let text = board(&session).netlist.to_text().unwrap();
+    let mut value: Value = serde_json::from_str(&text).unwrap();
+    value.as_object_mut().unwrap().remove("board");
+    assert!(Netlist::parse(&value.to_string()).unwrap_err().contains("board"));
+    let mut value: Value = serde_json::from_str(&schematic(&session).to_text().unwrap()).unwrap();
+    value["board"] = serde_json::from_str::<Value>(&text).unwrap()["board"].clone();
+    assert!(Netlist::parse(&value.to_string()).unwrap_err().contains("board"));
+}

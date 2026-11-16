@@ -7,6 +7,10 @@
 //! persistent registry UUID when they have one and the name the Net Inspector shows. Rows are
 //! ordered by component ID and terminal-table order, never by connectivity traversal, so the
 //! same design always gives the same bytes.
+//!
+//! A board's netlist ([`EXPORT_BOARD_NETLIST`]) uses the same document with the `accepted` basis:
+//! the components and connections that board has accepted through reviewed updates, with each
+//! terminal's pads.
 
 use crate::{
     CommandError, Project, Session,
@@ -17,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+
+mod accepted;
+pub use accepted::EXPORT_BOARD_NETLIST;
 
 /// Generate the project's netlist file; edits nothing.
 pub const EXPORT_NETLIST: &str = "project.export_netlist";
@@ -32,6 +39,9 @@ pub struct Netlist {
     pub project: ProjectRef,
     /// Which connectivity the nets describe.
     pub basis: Basis,
+    /// The board whose accepted state an `accepted` netlist describes; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardRef>,
     /// Components in component ID order.
     pub components: Vec<Component>,
     /// Nets with at least one terminal, ordered by their first terminal.
@@ -54,6 +64,19 @@ pub struct ProjectRef {
 pub enum Basis {
     /// The schematic's current wiring, labels and hierarchy across all sheets.
     Schematic,
+    /// What one board has accepted through reviewed updates; schematic edits not yet applied
+    /// to the board are absent.
+    Accepted,
+}
+
+/// The board an accepted netlist describes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardRef {
+    pub id: Uuid,
+    pub name: String,
+    /// The source captured by the board's last accepted update; null before the first one.
+    pub source: Option<crate::board::update::SourceCapture>,
 }
 
 /// Whether a component is an ordinary part or a power port that names its net.
@@ -78,6 +101,23 @@ pub struct Component {
     pub units: Vec<Unit>,
     /// The definition's logical terminals in native terminal order, each listed once.
     pub terminals: Vec<TerminalInfo>,
+    /// The accepted physical package; present only in an `accepted` netlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<PackageRef>,
+}
+
+/// The pinned footprint a board accepted for a component, and where it is placed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageRef {
+    /// Null for a legacy two-pad marker, which has no library.
+    pub library: Option<String>,
+    pub id: String,
+    pub revision: u32,
+    /// The placement ID, such as `footprint-2`, or null while the footprint is not placed.
+    pub footprint: Option<String>,
+    /// Pads of the footprint that no terminal uses, sorted.
+    pub unconnected_pads: Vec<String>,
 }
 
 /// The pinned library definition of a component.
@@ -109,7 +149,11 @@ pub struct Unit {
 pub struct TerminalInfo {
     pub terminal: String,
     pub name: Option<String>,
-    pub electrical_type: ElectricalType,
+    /// Null only for a board component whose symbol revision is no longer in the schematic.
+    pub electrical_type: Option<ElectricalType>,
+    /// The footprint pads the terminal maps to; present only in an `accepted` netlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pads: Option<Vec<String>>,
 }
 
 /// One electrical net and the logical terminals it joins.
@@ -136,10 +180,14 @@ pub struct TerminalRef {
 
 impl Netlist {
     /// Read a netlist document, refusing other formats, unknown fields and malformed values.
+    /// An `accepted` netlist must name its board and a `schematic` one must not.
     pub fn parse(text: &str) -> Result<Self, String> {
         let netlist: Self = serde_json::from_str(text).map_err(|error| format!("invalid netlist: {error}"))?;
         if netlist.format != FORMAT {
             return Err(format!("unsupported netlist format `{}`", netlist.format));
+        }
+        if (netlist.basis == Basis::Accepted) != netlist.board.is_some() {
+            return Err("invalid netlist: only an accepted netlist names a board".into());
         }
         Ok(netlist)
     }
@@ -218,8 +266,14 @@ impl Project {
                         .definition
                         .pins()
                         .iter()
-                        .map(|pin| TerminalInfo { terminal: pin.number.clone(), name: pin.name.clone(), electrical_type: pin.electrical_type })
+                        .map(|pin| TerminalInfo {
+                            terminal: pin.number.clone(),
+                            name: pin.name.clone(),
+                            electrical_type: Some(pin.electrical_type),
+                            pads: None,
+                        })
                         .collect(),
+                    package: None,
                 }
             })
             .collect();
@@ -261,6 +315,7 @@ impl Project {
             format: FORMAT.to_owned(),
             project: ProjectRef { id: self.id, name: self.name.clone() },
             basis: Basis::Schematic,
+            board: None,
             components,
             nets: nets.into_iter().map(|(_, net)| net).collect(),
             unconnected,
@@ -282,9 +337,14 @@ impl Session {
     /// The execute result: the file's name and text (only its name for a dry run) and the findings.
     pub(crate) fn netlist_report(&self, params: &Value) -> Result<Value, CommandError> {
         let (file, findings) = self.export_netlist()?;
-        let file = if params["dry_run"].as_bool() == Some(true) { json!({"name": file.name}) } else { json!(file) };
-        Ok(json!({"files": [file], "findings": findings}))
+        Ok(report(file, findings, params))
     }
+}
+
+/// The shape both netlist commands return; a dry run drops the file text.
+fn report(file: Output, findings: Vec<Value>, params: &Value) -> Value {
+    let file = if params["dry_run"].as_bool() == Some(true) { json!({"name": file.name}) } else { json!(file) };
+    json!({"files": [file], "findings": findings})
 }
 
 #[cfg(test)]
