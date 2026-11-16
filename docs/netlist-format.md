@@ -1,10 +1,12 @@
 # Netlist export format
 
 `project.export_netlist` writes the open project's connectivity as one JSON
-document, `<project name>-netlist.json`, for other tools to read.
-`pcb.export_netlist` writes what one board has accepted in the same format, as
-`<project name>-<board name>-netlist.json`. The machine-readable
-contract is [`schemas/netlist-v1.schema.json`](schemas/netlist-v1.schema.json); this
+document, `<project name>-netlist.json`, for other tools to read. The project name is
+made portable the same way as for the fabrication files: ASCII letters, digits and `-`
+stay, every other character becomes `_`, and a name with nothing else left becomes
+`board`. `pcb.export_netlist` writes what one board has accepted in the same format, as
+`<project name>-<board name>-netlist.json`, with the board name made portable the same
+way. The machine-readable contract is [`schemas/netlist-v1.schema.json`](schemas/netlist-v1.schema.json); this
 page explains what the fields mean and which guarantees a reader can rely on.
 
 ## Source of the connections
@@ -42,6 +44,8 @@ not consulted here either.
 Every object is closed: a reader may reject unknown fields. A field that may be
 null is still required; PCBcraft's reader refuses it when omitted, and refuses
 `board`, `package` or `pads` in a `schematic` netlist.
+UUIDs are written in the lowercase 36-character hyphenated form, and the reader
+accepts only that hyphenated form.
 
 ### Components
 
@@ -117,3 +121,7 @@ undo history.
 ## Not yet covered
 
 Board copper connectivity and other file formats are not part of format 1.
+
+Each sheet appears in the hierarchy once, because the editor refuses repeated sheet
+instances, so each unit has one `occurrence` path. When repeated instances arrive, a
+unit drawn on a reused sheet will need one entry per occurrence.

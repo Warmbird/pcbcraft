@@ -282,8 +282,8 @@ fn read_edited(text: &str, pointer: &str, value: Option<Value>) -> (Result<Netli
 
 /// Reader and schema agree at the edges of the board netlist's nullable, numeric and
 /// formatted fields: nullable fields may be null but not omitted, revisions stop at the
-/// largest u32, the source digest is a lowercase SHA-256, and the reader refuses the fields of
-/// the other basis.
+/// largest u32, the source digest is a lowercase SHA-256, board UUIDs are hyphenated, the
+/// added objects take no extra fields, and the reader refuses the fields of the other basis.
 #[test]
 fn reader_and_schema_agree_at_board_field_edges() {
     let Fixture { session, .. } = synced();
@@ -317,6 +317,22 @@ fn reader_and_schema_agree_at_board_field_edges() {
         both_refuse(read_edited(&text, digest, Some(json!(bad))), digest);
     }
     assert!(read_edited(&text, "/board/source/capture_id", Some(json!(Uuid::nil()))).0.is_err());
+    // Board UUIDs follow the rest of the document: hyphenated, in either case.
+    let document: Value = serde_json::from_str(&text).unwrap();
+    for pointer in ["/board/id", "/board/source/capture_id"] {
+        let id = document.pointer(pointer).unwrap().as_str().unwrap().to_owned();
+        both_accept(read_edited(&text, pointer, Some(json!(id.to_uppercase()))), pointer);
+        for spelling in [id.replace('-', ""), format!("{{{id}}}"), format!("urn:uuid:{id}")] {
+            both_refuse(read_edited(&text, pointer, Some(json!(spelling))), pointer);
+        }
+    }
+    // The objects the board netlist adds are closed on both sides.
+    for pointer in ["/board", "/board/source", "/components/0/package"] {
+        let mut value = document.clone();
+        value.pointer_mut(pointer).unwrap().as_object_mut().unwrap().insert("extra".into(), json!(1));
+        let value = value.to_string();
+        both_refuse((Netlist::parse(&value), check(&schema(), &schema(), &serde_json::from_str(&value).unwrap(), "$")), pointer);
+    }
     both_accept(read_edited(&text, "/components/0/terminals/0/pads", Some(json!([]))), "empty pads");
     for pointer in ["/components/0/package/unconnected_pads", "/components/0/terminals/0/pads"] {
         both_refuse(read_edited(&text, pointer, Some(json!("1"))), pointer);
