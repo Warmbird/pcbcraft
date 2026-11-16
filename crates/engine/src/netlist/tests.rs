@@ -9,6 +9,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 const SYMBOL: &str = include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json");
 const SCHEMA: &str = include_str!("../../../../docs/schemas/netlist-v1.schema.json");
+const SCHEMA_V2: &str = include_str!("../../../../docs/schemas/netlist-v2.schema.json");
 
 /// Submit authored changes through the same revision-checked path as GUI and MCP.
 pub(super) fn apply(s: &mut Session, command: &str, mut params: Value) {
@@ -417,15 +418,15 @@ fn schema_vocabularies_match_the_types() {
             ComponentKind::Part | ComponentKind::Power => {}
         }
     }
-    let bases = [Basis::Schematic, Basis::Accepted];
+    let bases = [Basis::Schematic];
     for value in bases {
         match value {
-            Basis::Schematic | Basis::Accepted => {}
+            Basis::Schematic => {}
+            // Format 2 only: its schema's vocabulary is checked with the board netlist.
+            Basis::Accepted => {}
         }
     }
-    // A board terminal whose symbol revision is gone has a null type.
-    let types = types.iter().map(|t| json!(t)).chain([Value::Null]).collect();
-    assert_eq!(listed("/$defs/terminal/properties/electrical_type/enum"), names(types));
+    assert_eq!(listed("/$defs/terminal/properties/electrical_type/enum"), names(types.iter().map(|t| json!(t)).collect()));
     assert_eq!(listed("/$defs/component/properties/kind/enum"), names(kinds.iter().map(|k| json!(k)).collect()));
     assert_eq!(listed("/properties/basis/enum"), names(bases.iter().map(|b| json!(b)).collect()));
     assert_eq!(schema["properties"]["format"]["const"], json!(FORMAT));
@@ -483,6 +484,11 @@ pub(super) fn schema() -> Value {
     serde_json::from_str(SCHEMA).unwrap()
 }
 
+/// The published format 2 schema, for board netlists.
+pub(super) fn schema_v2() -> Value {
+    serde_json::from_str(SCHEMA_V2).unwrap()
+}
+
 /// Panic unless the document satisfies the published schema.
 pub(super) fn validate(value: &Value) {
     let schema = schema();
@@ -524,6 +530,10 @@ pub(super) fn check(root: &Value, schema: &Value, value: &Value, at: &str) -> Re
             "minimum" => {}
             "maximum" if value.as_f64().is_some_and(|n| n > rule.as_f64().unwrap()) => return Err(format!("{at}: above {rule}")),
             "maximum" => {}
+            "maxItems" if value.as_array().is_some_and(|items| items.len() as u64 > rule.as_u64().unwrap()) => {
+                return Err(format!("{at}: more than {rule} items"));
+            }
+            "maxItems" => {}
             // The only pattern the schema uses: a lowercase SHA-256.
             "pattern" if rule == "^[0-9a-f]{64}$" => {
                 if value.as_str().is_some_and(|text| text.len() != 64 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {

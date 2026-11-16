@@ -30,14 +30,18 @@ pub use compare::{COMPARE_NETLIST, Comparison, compare};
 
 /// Generate the project's netlist file; edits nothing.
 pub const EXPORT_NETLIST: &str = "project.export_netlist";
-/// The format tag written into, and required from, every netlist document.
+/// The format tag of a schematic netlist, the shape `docs/schemas/netlist-v1.schema.json`
+/// describes.
 pub const FORMAT: &str = "pcbcraft-netlist/1";
+/// The format tag of a board's accepted netlist. Format 2 widens format 1 with the board,
+/// packages, pads and null electrical types; `docs/schemas/netlist-v2.schema.json` describes it.
+pub const FORMAT_V2: &str = "pcbcraft-netlist/2";
 
 /// A complete netlist document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Netlist {
-    /// Always [`FORMAT`].
+    /// [`FORMAT`] for a `schematic` netlist, [`FORMAT_V2`] for an `accepted` one.
     pub format: String,
     pub project: ProjectRef,
     /// Which connectivity the nets describe.
@@ -72,6 +76,16 @@ pub enum Basis {
     /// What one board has accepted through reviewed updates; schematic edits not yet applied
     /// to the board are absent.
     Accepted,
+}
+
+impl Basis {
+    /// The basis as the document spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Schematic => "schematic",
+            Self::Accepted => "accepted",
+        }
+    }
 }
 
 /// The board an accepted netlist describes.
@@ -249,13 +263,26 @@ fn nullable_capture<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<cr
 
 impl Netlist {
     /// Read a netlist document, refusing other formats, unknown fields and malformed values.
-    /// Omitted fields are refused even where null is allowed, and so are fields that do not
-    /// belong to the document's basis ([`Netlist::check_basis`]) and terminal lists that do
-    /// not address each terminal at most once ([`Netlist::check_terminals`]).
+    /// The format tag is read first, so a document of a later format is refused by its tag
+    /// rather than by the first field this reader does not know. Omitted fields are refused
+    /// even where null is allowed, and so are fields that do not belong to the document's
+    /// basis ([`Netlist::check_basis`]) and terminal lists that do not address each terminal
+    /// at most once ([`Netlist::check_terminals`]). The tag must be the one the content needs:
+    /// format 1 for a `schematic` netlist and format 2 for an `accepted` one, so a format 1
+    /// reader never meets format 2 fields under its own tag.
     pub fn parse(text: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Header {
+            format: String,
+        }
+        let header: Header = serde_json::from_str(text).map_err(|error| format!("invalid netlist: {error}"))?;
+        if header.format != FORMAT && header.format != FORMAT_V2 {
+            return Err(format!("unsupported netlist format `{}`", header.format));
+        }
         let netlist: Self = serde_json::from_str(text).map_err(|error| format!("invalid netlist: {error}"))?;
-        if netlist.format != FORMAT {
-            return Err(format!("unsupported netlist format `{}`", netlist.format));
+        let expected = Self::format_for(netlist.basis);
+        if netlist.format != expected {
+            return Err(format!("unsupported netlist format `{}` for the {} basis, which takes `{expected}`", netlist.format, netlist.basis.name()));
         }
         netlist.check_basis().map_err(|error| format!("invalid netlist: {error}"))?;
         netlist.check_terminals().map_err(|error| format!("invalid netlist: {error}"))?;
@@ -291,6 +318,14 @@ impl Netlist {
             }
         }
         Ok(())
+    }
+
+    /// The format tag a netlist of this basis is written with: the lowest one that carries it.
+    pub fn format_for(basis: Basis) -> &'static str {
+        match basis {
+            Basis::Schematic => FORMAT,
+            Basis::Accepted => FORMAT_V2,
+        }
     }
 
     /// Check the fields that depend on the basis. An `accepted` netlist names its board (with a

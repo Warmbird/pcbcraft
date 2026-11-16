@@ -2,7 +2,8 @@ use super::*;
 use crate::{
     APPLY_UPDATE, ASSIGN_FOOTPRINT, CONNECT_PINS, DELETE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PREVIEW_UPDATE,
     board::definition::basic_components,
-    netlist::tests::{Fixture, apply, check, fixture, numbers_in, schema, validate},
+    netlist::FORMAT,
+    netlist::tests::{Fixture, apply, check, fixture, numbers_in, schema, schema_v2, validate},
     persistence::{decode_documents, encode_documents},
 };
 use std::collections::BTreeSet;
@@ -65,10 +66,10 @@ fn schematic(s: &Session) -> Netlist {
 }
 
 /// The logical content both documents share: components without their schematic units or
-/// physical package, and every net and open terminal.
+/// physical package, and every net and open terminal. The format tag differs by basis.
 fn logical(netlist: &Netlist) -> Value {
     let mut value = serde_json::to_value(netlist).unwrap();
-    for key in ["basis", "board"] {
+    for key in ["format", "basis", "board"] {
         value.as_object_mut().unwrap().remove(key);
     }
     for component in value["components"].as_array_mut().unwrap() {
@@ -131,7 +132,7 @@ fn board_netlist_matches_schematic_in_sync_and_shows_one_pending_change() {
     assert_eq!(logical(&netlist), logical(&schematic(&session)));
     assert!(netlist.nets.iter().all(|net| net.id.is_some()));
     assert_eq!(findings, Vec::<Value>::new());
-    validate(&serde_json::to_value(&netlist).unwrap());
+    validate_v2(&serde_json::to_value(&netlist).unwrap());
 
     // The package and pads come from the accepted footprint choices and the placement.
     let amplifier = netlist.components.iter().find(|part| part.id == u1).unwrap();
@@ -212,7 +213,7 @@ fn board_export_is_byte_identical_and_edits_nothing() {
     assert!(session.execute(EXPORT_BOARD_NETLIST, &json!({"board":Uuid::nil().to_string()})).is_err());
 
     let text = &first.contents;
-    validate(&serde_json::from_str(text).unwrap());
+    validate_v2(&serde_json::from_str(text).unwrap());
     assert_eq!(Netlist::parse(text).unwrap(), board(&session).netlist);
 }
 
@@ -225,7 +226,7 @@ fn board_without_update_is_empty_or_refused() {
     assert!(netlist.components.is_empty() && netlist.nets.is_empty() && netlist.unconnected.is_empty());
     assert_eq!(netlist.board.as_ref().unwrap().source, None);
     assert_eq!(kinds(&findings), vec!["pending_update"]);
-    validate(&serde_json::to_value(&netlist).unwrap());
+    validate_v2(&serde_json::to_value(&netlist).unwrap());
 
     let Fixture { session, .. } = synced();
     let mut project = (*session.snapshot().unwrap()).clone();
@@ -248,7 +249,7 @@ fn deleted_part_stays_until_the_update() {
     assert_eq!(terminals, vec![("1", None, None, Some(vec!["1".to_owned()])), ("2", None, None, Some(vec!["2".to_owned()]))]);
     assert_eq!(kinds(&findings), vec!["pending_removal", "pending_net", "pending_update"]);
     assert_eq!(findings[0]["part"], json!(r2));
-    validate(&serde_json::to_value(&netlist).unwrap());
+    validate_v2(&serde_json::to_value(&netlist).unwrap());
     assert_eq!(Netlist::parse(&netlist.to_text().unwrap()).unwrap(), netlist);
 }
 
@@ -279,7 +280,7 @@ fn unwired_terminal_on_several_pads_is_a_pad_net() {
     assert_eq!(findings.iter().map(|f| f["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["pad_net"]);
     assert_eq!(findings[0]["net"], json!(net.name));
     assert!(netlist.nets.iter().filter(|other| other.terminals.len() > 1).all(|other| other.id.is_some()));
-    validate(&serde_json::to_value(&netlist).unwrap());
+    validate_v2(&serde_json::to_value(&netlist).unwrap());
 }
 
 /// The project netlist's known difference holds for the board netlist too: each integer in the
@@ -299,7 +300,7 @@ fn board_integers_spelled_as_decimals_are_valid_in_the_schema_but_refused_by_the
             *marked.pointer_mut(&pointer).unwrap() = json!("@integer@");
             let document = marked.to_string().replace("\"@integer@\"", &spelling);
             let value: Value = serde_json::from_str(&document).unwrap();
-            assert!(check(&schema(), &schema(), &value, "$").is_ok(), "schema: {pointer} = {spelling}");
+            assert!(check(&schema_v2(), &schema_v2(), &value, "$").is_ok(), "schema: {pointer} = {spelling}");
             assert!(Netlist::parse(&document).unwrap_err().contains("floating point"), "reader: {pointer} = {spelling}");
         }
     }
@@ -329,7 +330,7 @@ fn read_edited(text: &str, pointer: &str, value: Option<Value>) -> (Result<Netli
         Some(value) => object.insert(field.to_owned(), value),
         None => object.remove(field),
     };
-    let schema = schema();
+    let schema = schema_v2();
     (Netlist::parse(&document.to_string()), check(&schema, &schema, &document, "$"))
 }
 
@@ -384,15 +385,18 @@ fn reader_and_schema_agree_at_board_field_edges() {
         let mut value = document.clone();
         value.pointer_mut(pointer).unwrap().as_object_mut().unwrap().insert("extra".into(), json!(1));
         let value = value.to_string();
-        both_refuse((Netlist::parse(&value), check(&schema(), &schema(), &serde_json::from_str(&value).unwrap(), "$")), pointer);
+        both_refuse((Netlist::parse(&value), check(&schema_v2(), &schema_v2(), &serde_json::from_str(&value).unwrap(), "$")), pointer);
     }
     both_accept(read_edited(&text, "/components/0/terminals/0/pads", Some(json!([]))), "empty pads");
     for pointer in ["/components/0/package/unconnected_pads", "/components/0/terminals/0/pads"] {
         both_refuse(read_edited(&text, pointer, Some(json!("1"))), pointer);
     }
 
-    // Fields of the other basis: the schema describes them, the reader enforces them.
-    let refused = |result: (Result<Netlist, String>, Result<(), String>)| result.0.unwrap_err();
+    // Fields of the other basis: format 2 requires pads on every terminal and lists no units.
+    let refused = |result: (Result<Netlist, String>, Result<(), String>)| {
+        assert!(result.1.is_err(), "schema accepted it");
+        result.0.unwrap_err()
+    };
     assert!(refused(read_edited(&text, "/components/0/terminals/0/pads", None)).contains("pads"));
     let unit = json!([{"unit":"a","symbol":"symbol-1","sheet":Uuid::nil(),"occurrence":[]}]);
     assert!(refused(read_edited(&text, "/components/0/units", Some(unit))).contains("units"));
@@ -407,4 +411,82 @@ fn reader_and_schema_agree_at_board_field_edges() {
     let mut untyped: Value = serde_json::from_str(&plain).unwrap();
     untyped["components"][0]["terminals"][0]["electrical_type"] = Value::Null;
     assert!(Netlist::parse(&untyped.to_string()).unwrap_err().contains("electrical type"));
+}
+
+/// Panic unless the document satisfies the published format 2 schema.
+fn validate_v2(value: &Value) {
+    let schema = schema_v2();
+    check(&schema, &schema, value, "$").unwrap();
+}
+
+/// The board netlist is format 2 and the schematic netlist stays format 1: each reads back
+/// to the same bytes and satisfies its own schema, and neither satisfies the other's.
+#[test]
+fn board_netlist_is_format_2_and_schematic_netlist_stays_format_1() {
+    let Fixture { session, .. } = synced();
+    let plain = schematic(&session).to_text().unwrap();
+    let read = Netlist::parse(&plain).unwrap();
+    assert_eq!(read.format, FORMAT);
+    assert_eq!(read.to_text().unwrap(), plain);
+    validate(&serde_json::from_str(&plain).unwrap());
+
+    let text = board(&session).netlist.to_text().unwrap();
+    let read = Netlist::parse(&text).unwrap();
+    assert_eq!(read.format, FORMAT_V2);
+    assert_eq!(read.to_text().unwrap(), text);
+    let value: Value = serde_json::from_str(&text).unwrap();
+    validate_v2(&value);
+    assert!(check(&schema(), &schema(), &value, "$").is_err());
+    let value: Value = serde_json::from_str(&plain).unwrap();
+    assert!(check(&schema_v2(), &schema_v2(), &value, "$").is_err());
+}
+
+/// The reader takes the tag the content needs and no other: format 1 for a schematic
+/// netlist, format 2 for a board netlist, and refuses any later format by its tag.
+#[test]
+fn reader_checks_the_format_against_the_content() {
+    let Fixture { session, .. } = synced();
+    let retagged = |text: String, format: &str| {
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value["format"] = json!(format);
+        Netlist::parse(&value.to_string()).unwrap_err()
+    };
+    let plain = schematic(&session).to_text().unwrap();
+    let text = board(&session).netlist.to_text().unwrap();
+    assert!(retagged(plain.clone(), FORMAT_V2).contains("for the schematic basis, which takes `pcbcraft-netlist/1`"));
+    assert!(retagged(text.clone(), FORMAT).contains("for the accepted basis, which takes `pcbcraft-netlist/2`"));
+    for later in ["pcbcraft-netlist/3", "pcbcraft-netlist/10"] {
+        assert_eq!(retagged(plain.clone(), later), format!("unsupported netlist format `{later}`"));
+        assert_eq!(retagged(text.clone(), later), format!("unsupported netlist format `{later}`"));
+    }
+    // A later format with fields this reader does not know is still refused by its tag.
+    let mut value: Value = serde_json::from_str(&text).unwrap();
+    value["format"] = json!("pcbcraft-netlist/3");
+    value["added_later"] = json!(true);
+    assert_eq!(Netlist::parse(&value.to_string()).unwrap_err(), "unsupported netlist format `pcbcraft-netlist/3`");
+    // The format 1 schema refuses a schematic netlist tagged format 2 by its tag alone.
+    let mut value: Value = serde_json::from_str(&plain).unwrap();
+    value["format"] = json!(FORMAT_V2);
+    assert!(check(&schema(), &schema(), &value, "$").unwrap_err().starts_with("$.format"));
+}
+
+/// The format 2 schema lists the board netlist's vocabulary: the `accepted` basis only, every
+/// electrical type plus null for a terminal whose symbol revision is gone, and every kind.
+#[test]
+fn format_2_schema_vocabulary_matches_the_types() {
+    let v2 = schema_v2();
+    assert_eq!(v2["properties"]["format"]["const"], json!(FORMAT_V2));
+    assert_eq!(v2["properties"]["basis"]["const"], json!(Basis::Accepted));
+    assert_eq!(Netlist::format_for(Basis::Accepted), FORMAT_V2);
+    assert_eq!(Netlist::format_for(Basis::Schematic), FORMAT);
+    let v1 = schema();
+    let mut types: Vec<Value> = v1["$defs"]["terminal"]["properties"]["electrical_type"]["enum"].as_array().unwrap().clone();
+    types.push(Value::Null);
+    assert_eq!(v2["$defs"]["terminal"]["properties"]["electrical_type"]["enum"], Value::Array(types));
+    assert_eq!(v2["$defs"]["component"]["properties"]["kind"], v1["$defs"]["component"]["properties"]["kind"]);
+    assert_eq!(v2["$defs"]["component"]["properties"]["units"]["maxItems"], json!(0));
+    for required in ["board", "components", "nets", "unconnected"] {
+        assert!(v2["required"].as_array().unwrap().contains(&json!(required)), "{required}");
+    }
+    assert!(v2["$defs"]["terminal"]["required"].as_array().unwrap().contains(&json!("pads")));
 }
