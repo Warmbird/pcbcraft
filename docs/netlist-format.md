@@ -37,7 +37,7 @@ not consulted here either.
 | `project` | The project's UUID and display name. |
 | `basis` | Which connectivity the nets describe: `schematic` or `accepted`. |
 | `board` | Only with `accepted`: the board's UUID, name and the `source` capture (`capture_id`, `content_digest`) of its last accepted update, null before the first. |
-| `components` | Every component, ordered by component ID. |
+| `components` | Every component, ordered by the number in its ID. |
 | `nets` | Every net with at least one part terminal, ordered by its first terminal. |
 | `unconnected` | Terminals of placed units that are on no net. |
 
@@ -104,8 +104,10 @@ state, and the export fails until the baseline is initialized.
 
 ## Determinism
 
-Components, units, terminals and nets are ordered by IDs and terminal-table
-order, never by traversal or editing order, and the text is two-space indented
+Components are ordered by the number in their ID, so `component-9` comes before
+`component-10`. Units follow their unit ID, terminals the definition's terminal
+table, and nets their first terminal in that same component and terminal order.
+Nothing depends on traversal or editing order, and the text is two-space indented
 JSON ending in a newline. Exporting an unchanged project, including after save
 and reopen, gives identical bytes.
 
