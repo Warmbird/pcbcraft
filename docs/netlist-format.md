@@ -44,6 +44,10 @@ not consulted here either.
 Every object is closed: a reader may reject unknown fields. A field that may be
 null is still required; PCBcraft's reader refuses it when omitted, and refuses
 `board`, `package` or `pads` in a `schematic` netlist.
+The reader also refuses a document that lists a component ID twice, a terminal
+number twice in one component, or a terminal in `nets` or `unconnected` that its
+component's `terminals` table lacks or that appears more than once across them.
+The schema cannot express these rules.
 UUIDs are written in the lowercase 36-character hyphenated form, and the reader
 accepts only that hyphenated form.
 Integers, such as a definition's or a package's `revision`, are written as plain digits, and the
@@ -127,9 +131,51 @@ and text `contents`) and `findings`. With `dry_run: true` each file has only its
 `name`. `apply` validates the request without changing the project, revision or
 undo history.
 
+## Comparing a file with the design
+
+`project.compare_netlist` reads a netlist file back, given as its text in
+`netlist` (at most 8 MiB), and compares it with what the open project exports
+now: the project netlist for a `schematic` file, or the accepted netlist of the
+board a file with `basis: accepted` names. A board the project does not have is
+refused. The command edits nothing; `execute` returns the current `revision` and
+`comparison`, and `apply` validates the request without changing the project,
+revision or undo history.
+
+Terminals are matched by their `{part, terminal}` address, never by net name or
+position in a list. Nets pair up by persistent `id` first, then by an identical
+terminal set, then by the most shared terminals, so one terminal moved to
+another net is reported as that terminal moving.
+
+| Field | Meaning |
+| --- | --- |
+| `matches` | True when `differences` is empty. |
+| `identical` | True when the file equals the design's export in every field. |
+| `expected`, `found` | Counts for the design and the file: `components`, `terminals` in the components' tables, `nets`, `connections` (terminals listed across all nets) and `unconnected`. |
+| `differences` | Connectivity differences, in the design's component and net order, then what only the file has. |
+| `notes` | Differences that leave connectivity unchanged. |
+
+Each entry has a `kind` and a `message`, plus `part`, `terminal`, `field`,
+`expected` and `found` where they apply. A terminal's place in `expected` and
+`found` is `{"net": {"id", "name"}}`, `"unconnected"` or `"unlisted"` (on no
+net and not unconnected, as for a unit that is not placed).
+
+The difference kinds are `project` (another project ID), `basis`, `board`
+(another board, or a board on one side only), `component_missing`,
+`component_extra`, `terminal_missing`, `terminal_extra`, `terminal_moved` (on
+another net, or between a net and `unconnected`), `pads_changed`, `net_missing`
+(a design net with no counterpart in the file) and `net_extra`. The note kinds
+are `net_renamed` (`field` is `name` or `names`), `net_id_changed`, `header`
+(`project.name`, `board.name` or `board.source`), `component_changed`
+(`reference`, `value`, `kind`, `definition`, `units` or `package`) and
+`terminal_changed` (`name` or `electrical_type`). A file whose nets were only
+renamed or reordered therefore matches, with the renames as notes.
+
 ## Not yet covered
 
 Board copper connectivity and other file formats are not part of format 1.
+
+`project.compare_netlist` always takes the open design as the expected side. Comparing
+two files with each other, or a project file with a board file, has no command.
 
 Each sheet appears in the hierarchy once, because the editor refuses repeated sheet
 instances, so each unit has one `occurrence` path. When repeated instances arrive, a

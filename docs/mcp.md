@@ -247,6 +247,15 @@ since (`pending_net`, `pending_removal`) and a `pending_update` summary matching
 `pcb.preview_update`. It fails for a board with footprints but no accepted
 baseline.
 
+`project.compare_netlist` takes a netlist file's text as `netlist` and compares
+it with what the open project exports now, the project netlist or, for a board
+file, that board's accepted netlist, without editing anything. `execute` returns
+`comparison`: `matches`, `identical`, the counts on both sides, `differences`
+such as a terminal on another net (named with the net in the design and in the
+file), and `notes` for renamed nets and other changes that leave connectivity
+alone. Terminals are matched by component and terminal, never by net name or
+position; see [comparing a file with the design](netlist-format.md#comparing-a-file-with-the-design).
+
 `pcb.set_copper_locked` requires an explicit `board` UUID, `expected_revision`,
 `locked` boolean and at least one of `tracks`/`vias` (unique UUID arrays). It locks
 or unlocks the whole selection in one undo step, with no geometry or connectivity

@@ -24,7 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 mod accepted;
+pub mod compare;
 pub use accepted::EXPORT_BOARD_NETLIST;
+pub use compare::{COMPARE_NETLIST, Comparison, compare};
 
 /// Generate the project's netlist file; edits nothing.
 pub const EXPORT_NETLIST: &str = "project.export_netlist";
@@ -248,14 +250,47 @@ fn nullable_capture<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<cr
 impl Netlist {
     /// Read a netlist document, refusing other formats, unknown fields and malformed values.
     /// Omitted fields are refused even where null is allowed, and so are fields that do not
-    /// belong to the document's basis: see [`Netlist::check_basis`].
+    /// belong to the document's basis ([`Netlist::check_basis`]) and terminal lists that do
+    /// not address each terminal at most once ([`Netlist::check_terminals`]).
     pub fn parse(text: &str) -> Result<Self, String> {
         let netlist: Self = serde_json::from_str(text).map_err(|error| format!("invalid netlist: {error}"))?;
         if netlist.format != FORMAT {
             return Err(format!("unsupported netlist format `{}`", netlist.format));
         }
         netlist.check_basis().map_err(|error| format!("invalid netlist: {error}"))?;
+        netlist.check_terminals().map_err(|error| format!("invalid netlist: {error}"))?;
         Ok(netlist)
+    }
+
+    /// Check that component IDs and each component's terminal numbers are unique, and that
+    /// every terminal a net or `unconnected` lists is in its component's terminal table and is
+    /// listed only once across all nets and `unconnected`.
+    fn check_terminals(&self) -> Result<(), String> {
+        let mut ids = BTreeSet::new();
+        let mut table = BTreeSet::new();
+        for component in &self.components {
+            if !ids.insert(component.id.as_str()) {
+                return Err(format!("component {} is listed twice", component.id));
+            }
+            let mut numbers = BTreeSet::new();
+            for terminal in &component.terminals {
+                if !numbers.insert(terminal.terminal.as_str()) {
+                    return Err(format!("component {} lists terminal {} twice", component.id, terminal.terminal));
+                }
+            }
+            table.extend(numbers.into_iter().map(|number| (component.id.as_str(), number)));
+        }
+        let mut listed = BTreeSet::new();
+        for terminal in self.nets.iter().flat_map(|net| &net.terminals).chain(&self.unconnected) {
+            let key = (terminal.part.as_str(), terminal.terminal.as_str());
+            if !table.contains(&key) {
+                return Err(format!("{} terminal {} is not in its component's terminal table", terminal.part, terminal.terminal));
+            }
+            if !listed.insert(key) {
+                return Err(format!("{} terminal {} is listed more than once", terminal.part, terminal.terminal));
+            }
+        }
+        Ok(())
     }
 
     /// Check the fields that depend on the basis. An `accepted` netlist names its board (with a
