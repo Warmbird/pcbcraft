@@ -332,7 +332,7 @@ fn board_integer_spellings_agree_with_the_schema() {
 fn optional_nonnullable_fields_distinguish_absence_null_and_value_on_both_bases() {
     let Fixture { session, .. } = synced();
     let accepted = serde_json::to_value(&board(&session).netlist).unwrap();
-    let plain = serde_json::to_value(&schematic(&session)).unwrap();
+    let plain = serde_json::to_value(schematic(&session)).unwrap();
     for (base, schema, is_board) in [(&plain, schema(), false), (&accepted, schema_v2(), true)] {
         for pointer in ["/board", "/components/0/package", "/components/0/terminals/0/pads"] {
             let (parent, field) = pointer.rsplit_once('/').unwrap();
