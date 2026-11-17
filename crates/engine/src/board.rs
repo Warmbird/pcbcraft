@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+pub mod assembly_profile;
 pub mod assignment;
 pub mod class_rules;
 pub mod clearance;
@@ -19,10 +20,12 @@ pub mod geometry;
 pub mod identity;
 mod library_migration;
 pub mod materials;
+pub mod movement;
 pub mod origin;
 pub mod outline;
 pub mod ratsnest;
 pub mod reference;
+pub mod route;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
@@ -33,6 +36,7 @@ pub(crate) mod transform;
 pub mod update;
 pub mod view;
 pub mod work;
+pub mod zones;
 
 pub(crate) const FOOTPRINT_DEFINITION: &str = "generic-through-hole-2";
 pub(crate) const FOOTPRINT_REVISION: u32 = 1;
@@ -285,6 +289,7 @@ pub fn rotate(x: i64, y: i64, degrees: u16) -> (i64, i64) {
 /// Board-local placements and immutable definitions, indexed independently from view state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
+    pub(crate) zones: Vec<zones::Zone>,
     pub(crate) ownership: identity::Ownership,
     pub(crate) baseline: Option<Arc<update::Baseline>>,
     pub(crate) assignments: BTreeMap<u64, assignment::Assignment>,
@@ -295,6 +300,8 @@ pub(crate) struct Board {
     pub(crate) rules: Option<rules::Settings>,
     /// The named origin outputs are measured from; absent boards use board zero.
     pub(crate) placement_origin: Option<origin::Origin>,
+    /// Explicit pinned assembly output profile revisions, sorted by profile identity.
+    pub(crate) assembly_profiles: Vec<assembly_profile::Adoption>,
     /// Copper segments in stable ID order; empty boards keep their earlier saved format.
     pub(crate) tracks: Vec<track::Track>,
     /// Through vias in stable ID order, saved beside tracks.
@@ -443,3 +450,6 @@ pub(crate) fn parse_mapping(value: &Value) -> Option<BTreeMap<String, crate::lib
         })
         .collect()
 }
+
+/// Explicit via assignments and accepted physical membership projection.
+pub mod via_nets;

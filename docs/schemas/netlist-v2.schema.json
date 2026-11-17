@@ -57,7 +57,7 @@
       }
     },
     "unconnected": {
-      "description": "Accepted terminals on no accepted net, in numeric component ID and then terminal-table order.",
+      "description": "Accepted terminals on no accepted net, in numeric component ID and then exported terminal order.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/terminal_ref"
@@ -97,7 +97,10 @@
               "properties": {
                 "capture_id": {
                   "description": "Never the nil UUID.",
-                  "$ref": "#/$defs/uuid"
+                  "$ref": "#/$defs/uuid",
+                  "not": {
+                    "const": "00000000-0000-0000-0000-000000000000"
+                  }
                 },
                 "content_digest": {
                   "description": "Lowercase SHA-256 of the captured source.",
@@ -174,7 +177,7 @@
           "maxItems": 0
         },
         "terminals": {
-          "description": "The definition's logical terminals in native terminal order, each listed once.",
+          "description": "Logical terminals, each listed once: native order while the current symbol matches the accepted revision and terminals, otherwise lexical order from the accepted baseline.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/terminal"
@@ -326,18 +329,18 @@
           ]
         },
         "name": {
-          "description": "The name the Net Inspector shows.",
+          "description": "The display name captured in the board's accepted baseline.",
           "type": "string"
         },
         "names": {
-          "description": "Every authored name on the net, sorted.",
+          "description": "The authored names captured in the board's accepted baseline, sorted.",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
         "terminals": {
-          "description": "Joined terminals in numeric component ID and then terminal-table order.",
+          "description": "Joined terminals in numeric component ID and then exported terminal order.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/terminal_ref"

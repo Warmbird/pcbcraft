@@ -74,6 +74,7 @@ enum Action {
     Relocate,
     Remove,
     Delete,
+    Export,
     Split,
     Detach,
     Window,
@@ -117,10 +118,18 @@ impl PcbApp {
     pub(super) fn library_workspace_frame(&mut self, ui: &mut egui::Ui, integrated: bool) {
         ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().canvas);
         let ctx = ui.ctx().clone();
+        let main = self.views.host == self.views.main;
+        // Assistant focus only withholds editing keys, so Ctrl+, below stays available.
+        #[cfg(not(target_arch = "wasm32"))]
+        if main {
+            self.assistant_shortcuts(&ctx);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = main;
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
         let home = std::cell::Cell::new(false);
-        let mut preferences = false;
-        let mut help = None;
+        let mut picked = crate::Utilities::default();
+        let assistant = self.assistant_toolbar();
         shell::app_bar(
             ui,
             Some(("Parts Library", false)),
@@ -137,19 +146,14 @@ impl PcbApp {
                 });
             },
             |_| {},
-            |ui, _| {
-                help = menu::help(ui, crate::help_menu).flatten();
-                preferences = menu::quick_action(ui, menu::MenuIcon::Settings, "Preferences", "", true).clicked();
-            },
+            |ui, width| picked = crate::utilities(ui, width, assistant),
         );
         if home.get() {
             self.show_home();
         }
-        if preferences {
+        self.apply_utilities(&ctx, picked);
+        if enabled && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_COMMA)) {
             self.open_preferences();
-        }
-        if let Some(help) = help {
-            self.help_action(&ctx, help);
         }
         ui.add_enabled_ui(enabled, |ui| {
             self.library_workspace_ribbon(ui);
@@ -172,6 +176,12 @@ impl PcbApp {
             }
             let area = ui.available_rect_before_wrap();
             self.editor_workspace(ui, area);
+            #[cfg(not(target_arch = "wasm32"))]
+            if main {
+                // An open part document gives the Assistant a document without a project.
+                let part = self.views.active.library.as_ref().is_some_and(|state| state.part_document.is_some());
+                self.host_assistant(&ctx, Some(area), enabled, part || self.session.project().is_some());
+            }
         });
         let dialog_host = self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).unwrap_or(self.views.main);
         if self.views.host == dialog_host {
@@ -183,6 +193,7 @@ impl PcbApp {
         let entries = self.workspace_entries();
         let mut tab = self.views.active.library.as_ref().map_or(0, |s| s.tab);
         let source = self.views.active.library.as_ref().and_then(|s| s.source.as_deref());
+        let project = self.views.active.library.as_ref().and_then(|s| s.project);
         let loaded = self.session.libraries().inspect();
         let builtin = source.is_some_and(|id| loaded.as_array().into_iter().flatten().any(|s| s["source"] == id && s["builtin"] == true));
         let folder = source.is_some_and(|id| self.library_sources.registered.iter().any(|r| r.source == id && !r.path.is_empty()));
@@ -320,7 +331,16 @@ impl PcbApp {
                                 ("Compare", ToolIcon::Shared("compare"), "Compare items · Planned", false),
                             ],
                         ),
-                        (2, "Share", vec![("Export", ToolIcon::Shared("export"), "Export library item · Planned", false)]),
+                        (
+                            2,
+                            "Share",
+                            vec![(
+                                "Export",
+                                ToolIcon::Shared("export"),
+                                "Export library as a bundle file",
+                                idle && project.is_none() && source.is_some(),
+                            )],
+                        ),
                     ] {
                         workspace::ribbon_separator(ui);
                         let entries: Vec<_> = labels
@@ -336,7 +356,7 @@ impl PcbApp {
                             })
                             .collect();
                         if let Some(index) = workspace::ribbon_group(ui, title, &entries) {
-                            authoring_action = Some(if group == 0 { index } else { index + 4 });
+                            authoring_action = Some(group * 4 + index);
                         }
                     }
                 }
@@ -350,6 +370,9 @@ impl PcbApp {
         }
         if let Some(folder) = acquisition {
             self.message = self.acquire_library(ui.ctx(), None, folder).err();
+        }
+        if authoring_action == Some(8) {
+            action = Some(Action::Export);
         }
         if let Some(action) = authoring_action {
             match action {
@@ -456,6 +479,9 @@ impl PcbApp {
                 }
             }
             Action::Delete => self.begin_library_delete(ctx, source.as_deref()),
+            Action::Export => {
+                self.library_editors.export_library(ctx, self.session.libraries().export_bundle(source.as_deref().unwrap_or_default())?)
+            }
         }
     }
 
@@ -493,6 +519,7 @@ impl PcbApp {
                 Some("relocate") => Action::Relocate,
                 Some("remove") => Action::Remove,
                 Some("delete") => Action::Delete,
+                Some("export") => Action::Export,
                 _ => return Err("Unknown library action".into()),
             };
             let source = params["source"]

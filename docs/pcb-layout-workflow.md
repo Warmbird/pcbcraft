@@ -107,8 +107,10 @@ explicit local tool sizes remain a per-view choice. Changing rules invalidates
 previous checks and unfinished route authority without resizing existing copper.
 
 `pcb.set_rules` requires the board ID and revision and creates one undo step.
-Authored defaults have a stable rule UUID and use board format 19; removing the
-record restores built-in resolution and the format required by the remaining
+Authored defaults have a stable rule UUID and use board format 19 or later
+(20 with zone outlines, 21 with a placement origin, 23 when the board setup uses the
+copper or board thickness fields); removing the record restores built-in resolution
+and the format required by the remaining
 board data. A board without rules retains its current bytes. Request-local DRC
 limits may tighten authored constraints without modifying the saved record.
 
@@ -162,8 +164,10 @@ clearance enforcement and gesture integration remain later work.
 
 This is #57.
 
-**Problem.** **Place › Zone** and **Design › Refill zones** are planned. Ground
-planes and power pours are not possible.
+**Implemented first slice.** [Zone outline authoring](copper-zone-outlines.md)
+(#231) draws and edits single-layer, net-addressed outlines with saved fill intent.
+It creates no conductive fill. The fill, thermal, DRC and output behavior below
+remains the proposal for #232/#233; **Refill zones** is still planned.
 
 **Behavior.**
 - Drawing a zone works like a Board Outline rectangle or polygon on a copper
@@ -297,3 +301,7 @@ carry it for later walkaround/shove consumers. No routing solver is added here.
 Each format step follows the existing ladder: a superset of the previous format,
 empty collections refused, older readers rejecting the new format, and
 byte-identical round trips.
+
+Standalone vias can retain an explicit net through placement and Properties; see
+[via net assignments](via-net-assignments.md) for automatic inheritance, physical
+connectivity and unresolved-target behavior.

@@ -1,7 +1,7 @@
 //! A board's netlist: the components, pads and connections the board has accepted through
-//! reviewed updates. Schematic edits the board has not accepted yet stay out of the document
-//! and are reported as findings, so comparing it with the schematic netlist shows the nets
-//! and components an update would change.
+//! reviewed updates. Unapplied connectivity changes are reported as findings; reference and
+//! value follow the live component. Comparing with the schematic netlist exposes pending
+//! connection changes, apart from the board-only nets joining pads of one unwired terminal.
 
 use super::{
     Basis, BoardRef, Component, ComponentKind, DefinitionRef, Export, FORMAT_V2, Net, Netlist, PackageRef, ProjectRef, TerminalInfo, TerminalRef,

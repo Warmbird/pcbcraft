@@ -3,7 +3,7 @@ use crate::{
     APPLY_UPDATE, ASSIGN_FOOTPRINT, CONNECT_PINS, DELETE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PREVIEW_UPDATE,
     board::definition::basic_components,
     netlist::FORMAT,
-    netlist::tests::{Fixture, apply, check, fixture, numbers_in, schema, schema_v2, validate},
+    netlist::tests::{Fixture, apply, check, fixture, fixture_with_symbol, integer_spellings, schema, schema_v2, validate},
     persistence::{decode_documents, encode_documents},
 };
 use std::collections::BTreeSet;
@@ -11,10 +11,14 @@ use uuid::Uuid;
 
 const SIX_PAD: &str = include_str!("../../../../../examples/native-parts/footprints/illustrative-six-pad.json");
 
-/// The p1 fixture with every part given a package, the board updated once and U1 placed.
+/// The schematic fixture with every part given a package, the board updated once and U1 placed.
 /// The two resistors use different packages so their pads stay distinguishable.
 fn synced() -> Fixture {
-    let mut fixture = fixture();
+    with_packages(fixture())
+}
+
+/// Assign every component's package, accept the update and place U1 on the board.
+fn with_packages(mut fixture: Fixture) -> Fixture {
     let s = &mut fixture.session;
     s.execute(
         "library.load_source",
@@ -254,6 +258,34 @@ fn deleted_part_stays_until_the_update() {
     assert_eq!(Netlist::parse(&netlist.to_text().unwrap()).unwrap(), netlist);
 }
 
+/// A matching live symbol supplies native terminal order. After pending deletion, the
+/// accepted baseline supplies lexical order and no longer has terminal names or types.
+#[test]
+fn nonlexical_native_terminal_order_falls_back_to_lexical_after_pending_deletion() {
+    let mut symbol: Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
+    symbol["terminals"].as_array_mut().unwrap().rotate_right(1);
+    let Fixture { mut session, sheets, u1, .. } = with_packages(fixture_with_symbol(&symbol.to_string()));
+    let before = board(&session).netlist;
+    let component = before.components.iter().find(|part| part.id == u1).unwrap();
+    assert_eq!(component.terminals.iter().map(|pin| pin.terminal.as_str()).collect::<Vec<_>>(), ["6", "1", "2", "3", "4", "5"]);
+    assert!(component.terminals.iter().all(|pin| pin.electrical_type.is_some()));
+    assert_eq!(logical(&before), logical(&schematic(&session)));
+    for sheet in [sheets[0], sheets[1]] {
+        let symbol = symbol_of(&session, sheet, &u1);
+        apply(&mut session, DELETE_SYMBOL, json!({"sheet":sheet.id(),"symbol":symbol}));
+    }
+    let Export { netlist, findings } = board(&session);
+    let component = netlist.components.iter().find(|part| part.id == u1).unwrap();
+    assert_eq!(component.terminals.iter().map(|pin| pin.terminal.as_str()).collect::<Vec<_>>(), ["1", "2", "3", "4", "5", "6"]);
+    assert!(component.terminals.iter().all(|pin| pin.name.is_none() && pin.electrical_type.is_none()));
+    assert!(findings.iter().any(|finding| finding["kind"] == "pending_removal" && finding["part"] == u1));
+    validate_v2(&serde_json::to_value(&netlist).unwrap());
+    let text = netlist.to_text().unwrap();
+    assert_eq!(Netlist::parse(&text).unwrap().to_text().unwrap(), text);
+    let reopened = decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap();
+    assert_eq!(reopened.board_view(reopened.board_target().unwrap()).unwrap().netlist().unwrap().netlist.to_text().unwrap(), text);
+}
+
 /// An unwired terminal mapped to several pads still needs copper between them, so the board keeps
 /// a net of that one terminal. The schematic has no such net: its id is null and a `pad_net`
 /// finding names it, while the board is otherwise in sync.
@@ -284,30 +316,53 @@ fn unwired_terminal_on_several_pads_is_a_pad_net() {
     validate_v2(&serde_json::to_value(&netlist).unwrap());
 }
 
-/// The project netlist's known difference holds for the board netlist too: each integer in the
-/// document, including the package revision, is valid in the schema as `1.0` or `1e0` but
-/// refused by the reader, and the writer uses plain digits. The same holds for a zero spelled
-/// `-0`: the schema counts it as the integer 0, and the reader refuses it like `0.0`.
+/// The board's definition and package revisions accept integral JSON number spellings
+/// through u32::MAX, reject fractions and overflow exactly, and write plain digits.
 #[test]
-fn board_integers_spelled_as_decimals_are_valid_in_the_schema_but_refused_by_the_reader() {
+fn board_integer_spellings_agree_with_the_schema() {
     let Fixture { session, .. } = synced();
-    let original = serde_json::to_value(&board(&session).netlist).unwrap();
-    let mut numbers = Vec::new();
-    numbers_in(&original, String::new(), &mut numbers);
-    assert!(numbers.iter().any(|pointer| pointer.ends_with("/package/revision")), "{numbers:?}");
-    for pointer in numbers {
-        let plain = original.pointer(&pointer).unwrap().as_u64().unwrap();
-        let mut zero = original.clone();
-        *zero.pointer_mut(&pointer).unwrap() = json!(0);
-        assert!(Netlist::parse(&zero.to_string()).is_ok_and(|read| serde_json::to_value(read).unwrap() == zero), "reader: {pointer} = 0");
-        let spellings = [(original.clone(), format!("{plain}.0")), (original.clone(), format!("{plain}e0")), (zero, "-0".to_owned())];
-        for (base, spelling) in spellings {
-            let mut marked = base;
-            *marked.pointer_mut(&pointer).unwrap() = json!("@integer@");
-            let document = marked.to_string().replace("\"@integer@\"", &spelling);
-            let value: Value = serde_json::from_str(&document).unwrap();
-            assert!(check(&schema_v2(), &schema_v2(), &value, "$").is_ok(), "schema: {pointer} = {spelling}");
-            assert!(Netlist::parse(&document).unwrap_err().contains("floating point"), "reader: {pointer} = {spelling}");
+    let text = board(&session).netlist.to_text().unwrap();
+    assert!(text.contains("\"package\""));
+    integer_spellings(&text, &schema_v2());
+}
+
+/// Optional board/package/pads fields cannot be null. Omission is valid only where that
+/// basis permits it: all three on a schematic, only the package on an accepted component.
+#[test]
+fn optional_nonnullable_fields_distinguish_absence_null_and_value_on_both_bases() {
+    let Fixture { session, .. } = synced();
+    let accepted = serde_json::to_value(&board(&session).netlist).unwrap();
+    let plain = serde_json::to_value(schematic(&session)).unwrap();
+    for (base, schema, is_board) in [(&plain, schema(), false), (&accepted, schema_v2(), true)] {
+        for pointer in ["/board", "/components/0/package", "/components/0/terminals/0/pads"] {
+            let (parent, field) = pointer.rsplit_once('/').unwrap();
+            let mut absent = base.clone();
+            absent.pointer_mut(parent).unwrap().as_object_mut().unwrap().remove(field);
+            let omission_allowed = !is_board || field == "package";
+            assert_eq!(Netlist::parse(&absent.to_string()).is_ok(), omission_allowed, "{pointer} omitted on board={is_board}");
+            assert_eq!(check(&schema, &schema, &absent, "$").is_ok(), omission_allowed, "{pointer} omitted on board={is_board}");
+            if !omission_allowed {
+                let error = Netlist::parse(&absent.to_string()).unwrap_err();
+                assert!(error.contains(if field == "board" { "names its board" } else { "lists its pads" }), "{error}");
+            }
+            let mut null = absent.clone();
+            null.pointer_mut(parent).unwrap()[field] = Value::Null;
+            let error = Netlist::parse(&null.to_string()).unwrap_err();
+            assert!(error.starts_with("invalid netlist: invalid type: null"), "{pointer}, board={is_board}: {error}");
+            let schema_error = check(&schema, &schema, &null, "$").unwrap_err();
+            if is_board {
+                assert!(schema_error.starts_with(&format!("{}: null is not", schema_path(pointer))), "{schema_error}");
+            } else {
+                assert_eq!(schema_error, format!("{}: unexpected {field}", schema_path(parent)));
+            }
+            let mut present = absent;
+            present.pointer_mut(parent).unwrap()[field] = accepted.pointer(pointer).unwrap().clone();
+            assert_eq!(check(&schema, &schema, &present, "$").is_ok(), is_board, "{pointer}");
+            let result = Netlist::parse(&present.to_string());
+            assert_eq!(result.is_ok(), is_board, "{pointer}: {result:?}");
+            if !is_board {
+                assert!(result.unwrap_err().contains(if field == "pads" { "no pads" } else { "names a board or packages" }));
+            }
         }
     }
 }
@@ -404,8 +459,14 @@ fn reader_and_schema_agree_at_board_field_edges() {
     for bad in ["0123456789ABCDEF".repeat(4), "0".repeat(63), "0".repeat(65)] {
         both_refuse(read_edited(&text, digest, Some(json!(bad))), digest);
     }
-    let nil_capture = read_edited(&text, "/board/source/capture_id", Some(json!(Uuid::nil()))).0.unwrap_err();
-    assert_eq!(nil_capture, "invalid netlist: invalid board source capture identity");
+    let nil_capture = read_edited(&text, "/board/source/capture_id", Some(json!(Uuid::nil())));
+    assert_eq!(nil_capture.0.unwrap_err(), "invalid netlist: invalid board source capture identity");
+    assert_eq!(nil_capture.1, Err("$.board.source: matches no alternative".to_owned()));
+    let schema = schema_v2();
+    let capture_rule = &schema["$defs"]["board"]["properties"]["source"]["anyOf"][0]["properties"]["capture_id"];
+    assert_eq!(check(&schema, capture_rule, &json!(Uuid::nil()), "capture_id"), Err("capture_id: matches excluded value".to_owned()));
+    check(&schema, capture_rule, &json!(Uuid::from_u128(1)), "capture_id").unwrap();
+    both_accept(read_edited(&text, "/board/source/capture_id", Some(json!(Uuid::from_u128(1)))), "last nonnil capture");
     // Board UUIDs follow the rest of the document: hyphenated, in either case.
     let document: Value = serde_json::from_str(&text).unwrap();
     for pointer in ["/board/id", "/board/source/capture_id"] {
