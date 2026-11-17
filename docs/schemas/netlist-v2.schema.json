@@ -329,11 +329,11 @@
           ]
         },
         "name": {
-          "description": "The name the Net Inspector shows.",
+          "description": "The display name captured in the board's accepted baseline.",
           "type": "string"
         },
         "names": {
-          "description": "Every authored name on the net, sorted.",
+          "description": "The authored names captured in the board's accepted baseline, sorted.",
           "type": "array",
           "items": {
             "type": "string"

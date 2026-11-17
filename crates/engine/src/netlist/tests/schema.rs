@@ -1,0 +1,262 @@
+//! Test the published netlist schemas without converting JSON numbers to floating point.
+
+use serde_json::{Value, value::RawValue};
+use std::{cmp::Ordering, collections::BTreeMap};
+
+/// Significant decimal digits and their power of ten; zero has no sign or scale.
+struct Decimal {
+    negative: bool,
+    digits: String,
+    scale: i128,
+}
+
+impl Decimal {
+    /// Normalize a syntactically valid JSON number. Saturated exponents retain their ordering
+    /// against the finite u64 bounds used by these schemas, without expanding powers of ten.
+    fn read(text: &str) -> Self {
+        let negative = text.starts_with('-');
+        let text = text.trim_start_matches('-');
+        let (coefficient, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+        let fractional = coefficient.split_once('.').map_or(0, |(_, fraction)| fraction.len());
+        let digits = coefficient.replace('.', "");
+        let digits = digits.trim_start_matches('0');
+        if digits.is_empty() {
+            return Self { negative: false, digits: String::new(), scale: 0 };
+        }
+        let significant = digits.trim_end_matches('0');
+        let exponent = exponent.parse::<i128>().unwrap_or(if exponent.starts_with('-') { i128::MIN } else { i128::MAX });
+        let scale = exponent.saturating_sub(fractional as i128).saturating_add((digits.len() - significant.len()) as i128);
+        Self { negative, digits: significant.to_owned(), scale }
+    }
+
+    /// Compare exactly with a nonnegative integral schema bound, including fractional inputs.
+    fn compare_bound(&self, bound: u64) -> Ordering {
+        if self.digits.is_empty() {
+            return 0.cmp(&bound);
+        }
+        if self.negative {
+            return Ordering::Less;
+        }
+        if bound == 0 {
+            return Ordering::Greater;
+        }
+        let bound = bound.to_string();
+        let order = (self.digits.len() as i128).saturating_add(self.scale).cmp(&(bound.len() as i128));
+        if order != Ordering::Equal {
+            return order;
+        }
+        let count = self.digits.len().max(bound.len());
+        self.digits.bytes().chain(std::iter::repeat(b'0')).take(count).cmp(bound.bytes().chain(std::iter::repeat(b'0')).take(count))
+    }
+}
+
+/// A JSON instance whose object and array children retain their raw numeric tokens.
+struct Instance<'a> {
+    raw: &'a RawValue,
+    number: Option<Decimal>,
+    object: Option<BTreeMap<String, Box<RawValue>>>,
+    array: Option<Vec<Box<RawValue>>>,
+}
+
+impl<'a> Instance<'a> {
+    /// Decode only this node's container; numbers remain exact at every nested path.
+    fn read(raw: &'a RawValue) -> Self {
+        let first = raw.get().as_bytes()[0];
+        Self {
+            raw,
+            number: matches!(first, b'-' | b'0'..=b'9').then(|| Decimal::read(raw.get())),
+            object: (first == b'{').then(|| serde_json::from_str(raw.get()).unwrap()),
+            array: (first == b'[').then(|| serde_json::from_str(raw.get()).unwrap()),
+        }
+    }
+
+    /// JSON Schema's mathematical type, including decimal and exponent integer spellings.
+    fn kind(&self) -> &'static str {
+        if let Some(number) = &self.number {
+            return if number.scale >= 0 { "integer" } else { "number" };
+        }
+        match self.raw.get().as_bytes()[0] {
+            b'n' => "null",
+            b't' | b'f' => "boolean",
+            b'"' => "string",
+            b'[' => "array",
+            b'{' => "object",
+            _ => unreachable!(),
+        }
+    }
+
+    /// Compare constants recursively. Numeric schema constants must be finite u64 values;
+    /// an unsupported numeric rule fails instead of silently rounding it.
+    fn equals(&self, rule: &Value) -> Result<bool, String> {
+        if let Some(number) = &self.number {
+            return match rule {
+                Value::Number(bound) => Ok(number.compare_bound(bound.as_u64().ok_or("unsupported numeric schema constant")?) == Ordering::Equal),
+                _ => Ok(false),
+            };
+        }
+        match rule {
+            Value::Object(properties) => {
+                let Some(object) = &self.object else { return Ok(false) };
+                if object.len() != properties.len() {
+                    return Ok(false);
+                }
+                for (key, value) in properties {
+                    let Some(child) = object.get(key) else { return Ok(false) };
+                    if !Self::read(child).equals(value)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Value::Array(items) => {
+                let Some(array) = &self.array else { return Ok(false) };
+                if array.len() != items.len() {
+                    return Ok(false);
+                }
+                for (child, rule) in array.iter().zip(items) {
+                    if !Self::read(child).equals(rule)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ if self.object.is_some() || self.array.is_some() => Ok(false),
+            _ => Ok(serde_json::from_str::<Value>(self.raw.get()).unwrap() == *rule),
+        }
+    }
+}
+
+/// Validate raw JSON against the keywords used by the published schemas; unsupported rules fail.
+pub(super) fn check_text(root: &Value, schema: &Value, text: &str, at: &str) -> Result<(), String> {
+    let raw: Box<RawValue> = serde_json::from_str(text).map_err(|error| format!("{at}: {error}"))?;
+    check(root, schema, &Instance::read(&raw), at)
+}
+
+/// Walk schema references and instance containers together without losing number spellings.
+fn check(root: &Value, schema: &Value, value: &Instance<'_>, at: &str) -> Result<(), String> {
+    let schema = schema.as_object().ok_or(format!("{at}: schema is not an object"))?;
+    for (keyword, rule) in schema {
+        match keyword.as_str() {
+            "$schema" | "$id" | "title" | "description" | "$defs" => {}
+            "$ref" => {
+                let pointer = rule.as_str().and_then(|r| r.strip_prefix('#')).ok_or(format!("{at}: only local references"))?;
+                check(root, root.pointer(pointer).ok_or(format!("{at}: missing {pointer}"))?, value, at)?;
+            }
+            "type" => {
+                let allowed = rule.as_array().cloned().unwrap_or_else(|| vec![rule.clone()]);
+                let actual = value.kind();
+                if !allowed.iter().any(|t| t == actual || (t == "number" && actual == "integer")) {
+                    return Err(format!("{at}: {actual} is not {rule}"));
+                }
+            }
+            "const" => {
+                if !value.equals(rule)? {
+                    return Err(format!("{at}: not {rule}"));
+                }
+            }
+            "enum" => {
+                let mut found = false;
+                for rule in rule.as_array().unwrap() {
+                    found |= value.equals(rule)?;
+                }
+                if !found {
+                    return Err(format!("{at}: {} not in {rule}", value.raw.get()));
+                }
+            }
+            "minimum" | "maximum" => {
+                let bound = rule.as_u64().ok_or(format!("{at}: unsupported numeric schema bound"))?;
+                if let Some(number) = &value.number {
+                    let order = number.compare_bound(bound);
+                    if keyword == "minimum" && order == Ordering::Less {
+                        return Err(format!("{at}: below {rule}"));
+                    }
+                    if keyword == "maximum" && order == Ordering::Greater {
+                        return Err(format!("{at}: above {rule}"));
+                    }
+                }
+            }
+            "maxItems" => {
+                if value.array.as_ref().is_some_and(|items| items.len() as u64 > rule.as_u64().unwrap()) {
+                    return Err(format!("{at}: more than {rule} items"));
+                }
+            }
+            "pattern" if rule == "^[0-9a-f]{64}$" => {
+                if value.kind() == "string" {
+                    let text: String = serde_json::from_str(value.raw.get()).unwrap();
+                    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                        return Err(format!("{at}: not a lowercase SHA-256"));
+                    }
+                }
+            }
+            "format" if rule == "uuid" => {
+                if value.kind() == "string" {
+                    let text: String = serde_json::from_str(value.raw.get()).unwrap();
+                    super::super::parse_hyphenated(&text).ok_or_else(|| format!("{at}: not a hyphenated UUID"))?;
+                }
+            }
+            "required" => {
+                for name in rule.as_array().unwrap() {
+                    if value.object.as_ref().is_some_and(|object| !object.contains_key(name.as_str().unwrap())) {
+                        return Err(format!("{at}: missing {name}"));
+                    }
+                }
+            }
+            "properties" => {
+                if let Some(object) = &value.object {
+                    for (name, property) in rule.as_object().unwrap() {
+                        if let Some(child) = object.get(name) {
+                            check(root, property, &Instance::read(child), &format!("{at}.{name}"))?;
+                        }
+                    }
+                }
+            }
+            "additionalProperties" if rule == false => {
+                if let Some(object) = &value.object {
+                    let known = schema.get("properties").and_then(Value::as_object);
+                    if let Some(extra) = object.keys().find(|name| !known.is_some_and(|known| known.contains_key(*name))) {
+                        return Err(format!("{at}: unexpected {extra}"));
+                    }
+                }
+            }
+            "items" => {
+                for (index, item) in value.array.iter().flatten().enumerate() {
+                    check(root, rule, &Instance::read(item), &format!("{at}[{index}]"))?;
+                }
+            }
+            "not" => {
+                if check(root, rule, value, at).is_ok() {
+                    return Err(format!("{at}: matches excluded value"));
+                }
+            }
+            "anyOf" => {
+                if !rule.as_array().unwrap().iter().any(|option| check(root, option, value, at).is_ok()) {
+                    return Err(format!("{at}: matches no alternative"));
+                }
+            }
+            other => return Err(format!("{at}: unsupported schema keyword {other}")),
+        }
+    }
+    Ok(())
+}
+
+/// Adjacent large integers and tiny fractional residues remain distinct at integer bounds.
+#[test]
+fn raw_numbers_preserve_integer_and_bound_semantics() {
+    let schema = serde_json::json!({"type":"integer","minimum":0,"maximum":u64::MAX});
+    for text in ["0", "-0", "1.0", "1e0", "9007199254740993", "18446744073709551615", "18446744073709551615.0"] {
+        check_text(&schema, &schema, text, "$").unwrap_or_else(|error| panic!("{text}: {error}"));
+    }
+    for (text, reason) in [
+        ("18446744073709551616", "above 18446744073709551615"),
+        ("18446744073709551615.0000000001", "above 18446744073709551615"),
+        ("9007199254740993.0000000001", "number is not \"integer\""),
+        ("0.9999999999999999999", "number is not \"integer\""),
+        ("-0.0000000000000000001", "below 0"),
+    ] {
+        let error = check_text(&schema, &schema, text, "$").unwrap_err();
+        assert!(error.ends_with(reason), "{text}: {error}");
+    }
+    let fractional = serde_json::json!({"not":{"type":"integer"}});
+    assert!(check_text(&fractional, &fractional, "1.0000000000000000001", "$").is_ok());
+    assert_eq!(check_text(&fractional, &fractional, "1.0", "$"), Err("$: matches excluded value".to_owned()));
+}

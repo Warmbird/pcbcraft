@@ -26,10 +26,11 @@ findings report the pending update. Reference and value follow the live componen
 rather than waiting for that update. When every part is on the board and the board is in
 sync, the two documents list the same components, terminals, nets and net IDs,
 apart from units, packages, pads and `pad_net` nets. Parts excluded from the
-board, which power ports are by default, appear only in the project netlist. A package or pad
-mapping change shows only in `package` and `pads`. A net named after a terminal
-keeps the reference the board accepted until the next update. Board copper is
-not consulted here either.
+board, which power ports are by default, appear only in the project netlist. Package
+and pad mappings are recorded in `package` and `pads`; accepting a mapping of one
+unwired terminal to several pads can also introduce a board-only `pad_net`, moving
+that terminal from `unconnected` into `nets`. Pending mapping changes stay outside
+the baseline until accepted. Board copper is not consulted here either.
 
 ## Document
 
@@ -87,8 +88,12 @@ Otherwise they follow the current symbol's native terminal order.
 and stays the same across edits that keep the net. A net without a persistent
 record has `id: null` and an `unregistered_net` finding; the export never
 substitutes the Net Inspector's row number, which changes as the design changes.
-`name` is the name the Net Inspector shows and `names` every authored name on the
-net, sorted.
+With `basis: schematic`, `name` is the current Net Inspector display name and
+`names` every authored name on the net, sorted. With `basis: accepted`, these are
+the display name and sorted authored names captured in the board's accepted
+baseline. A pending label or reference rename does not change those accepted net
+names until the next update, even when terminal membership and the net ID stay
+the same.
 
 `terminals` lists the joined part terminals as `{part, terminal}`, the same
 logical address that commands such as `schematic.set_no_connect` accept. Each

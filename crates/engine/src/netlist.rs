@@ -72,8 +72,8 @@ pub struct ProjectRef {
 pub enum Basis {
     /// The schematic's current wiring, labels and hierarchy across all sheets.
     Schematic,
-    /// What one board has accepted through reviewed updates; schematic edits not yet applied
-    /// to the board are absent.
+    /// The board's accepted connectivity and packages. Reference and value follow the live
+    /// component; unapplied wiring changes stay out of the accepted connections.
     Accepted,
 }
 

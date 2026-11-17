@@ -380,8 +380,7 @@ fn schematic_integer_spellings_agree_with_the_schema() {
 }
 
 /// Exercise every integer field through the production reader and published schema at
-/// zero, u32::MAX and adjacent invalid values. The test checker uses f64, so decimal
-/// residues below its precision are tested separately against the reader, not this proxy.
+/// zero, u32::MAX and adjacent invalid values, preserving raw decimal and exponent tokens.
 pub(super) fn integer_spellings(text: &str, schema: &Value) {
     let original: Value = serde_json::from_str(text).unwrap();
     let mut numbers = Vec::new();
@@ -407,8 +406,7 @@ pub(super) fn integer_spellings(text: &str, schema: &Value) {
             ("4.294967295e9", u32::MAX),
         ] {
             let text = document(spelling);
-            let value: Value = serde_json::from_str(&text).unwrap();
-            check(schema, schema, &value, "$").unwrap_or_else(|error| panic!("{pointer} = {spelling}: {error}"));
+            schema::check_text(schema, schema, &text, "$").unwrap_or_else(|error| panic!("{pointer} = {spelling}: {error}"));
             let read = Netlist::parse(&text).unwrap();
             let mut expected_document = original.clone();
             *expected_document.pointer_mut(&pointer).unwrap() = json!(expected);
@@ -422,22 +420,22 @@ pub(super) fn integer_spellings(text: &str, schema: &Value) {
             ("-1", "below 0"),
             ("0.5", "number is not \"integer\""),
             ("1e-1", "number is not \"integer\""),
+            ("4294967295.0000000001", "above 4294967295"),
+            ("1.0000000000000000001", "number is not \"integer\""),
+            ("0.9999999999999999999", "number is not \"integer\""),
+            ("1e-999999999999999999999", "number is not \"integer\""),
+            ("1e999999999999999999999", "above 4294967295"),
         ] {
             let text = document(spelling);
-            let value: Value = serde_json::from_str(&text).unwrap();
-            let error = check(schema, schema, &value, "$").unwrap_err();
+            let error = schema::check_text(schema, schema, &text, "$").unwrap_err();
             assert!(error.ends_with(reason), "schema: {pointer} = {spelling}: {error}");
             let error = Netlist::parse(&text).unwrap_err();
             assert!(error.starts_with("invalid netlist: revision must be an integer from 0 to 4294967295"), "{pointer} = {spelling}: {error}");
         }
         for spelling in ["0.000e9999999999999999999999", "-0e-9999999999999999999999", "1e000000000000000000000000000"] {
-            assert!(Netlist::parse(&document(spelling)).is_ok(), "{pointer} = {spelling}");
-        }
-        for spelling in
-            ["4294967295.0000000001", "1.0000000000000000001", "0.9999999999999999999", "1e-999999999999999999999", "1e999999999999999999999"]
-        {
-            let error = Netlist::parse(&document(spelling)).unwrap_err();
-            assert!(error.starts_with("invalid netlist: revision must be an integer from 0 to 4294967295"), "{pointer} = {spelling}: {error}");
+            let text = document(spelling);
+            schema::check_text(schema, schema, &text, "$").unwrap_or_else(|error| panic!("{pointer} = {spelling}: {error}"));
+            assert!(Netlist::parse(&text).is_ok(), "{pointer} = {spelling}");
         }
     }
 }
@@ -550,99 +548,12 @@ pub(super) fn validate(value: &Value) {
     check(&schema, &schema, value, "$").unwrap();
 }
 
-/// A small JSON Schema checker covering exactly the keywords the netlist schema uses. Any
-/// other keyword fails, so the schema cannot quietly rely on something this test ignores.
+mod schema;
+
+/// Validate an already-decoded fixture. Raw number-spelling tests call `check_text` directly
+/// so their input never passes through the floating-point representation in `Value`.
 pub(super) fn check(root: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), String> {
-    let schema = schema.as_object().ok_or(format!("{at}: schema is not an object"))?;
-    for (keyword, rule) in schema {
-        match keyword.as_str() {
-            "$schema" | "$id" | "title" | "description" | "$defs" => {}
-            "$ref" => {
-                let pointer = rule.as_str().and_then(|r| r.strip_prefix('#')).ok_or(format!("{at}: only local references"))?;
-                check(root, root.pointer(pointer).ok_or(format!("{at}: missing {pointer}"))?, value, at)?;
-            }
-            "type" => {
-                let allowed: Vec<_> = rule.as_array().cloned().unwrap_or_else(|| vec![rule.clone()]);
-                let actual = match value {
-                    Value::Null => "null",
-                    Value::Bool(_) => "boolean",
-                    // JSON Schema counts integers by value, so 1.0 and 1e0 are integers too.
-                    Value::Number(n) if n.is_u64() || n.is_i64() || n.as_f64().is_some_and(|f| f.fract() == 0.0) => "integer",
-                    Value::Number(_) => "number",
-                    Value::String(_) => "string",
-                    Value::Array(_) => "array",
-                    Value::Object(_) => "object",
-                };
-                if !allowed.iter().any(|t| t == actual || (t == "number" && actual == "integer")) {
-                    return Err(format!("{at}: {actual} is not {rule}"));
-                }
-            }
-            "const" if value != rule => return Err(format!("{at}: not {rule}")),
-            "const" => {}
-            "enum" if !rule.as_array().unwrap().contains(value) => return Err(format!("{at}: {value} not in {rule}")),
-            "enum" => {}
-            "minimum" if value.as_f64().is_some_and(|n| n < rule.as_f64().unwrap()) => return Err(format!("{at}: below {rule}")),
-            "minimum" => {}
-            "maximum" if value.as_f64().is_some_and(|n| n > rule.as_f64().unwrap()) => return Err(format!("{at}: above {rule}")),
-            "maximum" => {}
-            "maxItems" if value.as_array().is_some_and(|items| items.len() as u64 > rule.as_u64().unwrap()) => {
-                return Err(format!("{at}: more than {rule} items"));
-            }
-            "maxItems" => {}
-            // The only pattern the schema uses: a lowercase SHA-256.
-            "pattern" if rule == "^[0-9a-f]{64}$" => {
-                if value.as_str().is_some_and(|text| text.len() != 64 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
-                    return Err(format!("{at}: not a lowercase SHA-256"));
-                }
-            }
-            "format" if rule == "uuid" => {
-                if let Some(text) = value.as_str() {
-                    super::parse_hyphenated(text).ok_or_else(|| format!("{at}: not a hyphenated UUID"))?;
-                }
-            }
-            "required" => {
-                for name in rule.as_array().unwrap() {
-                    if value.is_object() && value.get(name.as_str().unwrap()).is_none() {
-                        return Err(format!("{at}: missing {name}"));
-                    }
-                }
-            }
-            "properties" => {
-                if let Some(object) = value.as_object() {
-                    for (name, property) in rule.as_object().unwrap() {
-                        if let Some(child) = object.get(name) {
-                            check(root, property, child, &format!("{at}.{name}"))?;
-                        }
-                    }
-                }
-            }
-            "additionalProperties" if rule == false => {
-                if let Some(object) = value.as_object() {
-                    let known = schema.get("properties").and_then(Value::as_object);
-                    if let Some(extra) = object.keys().find(|name| !known.is_some_and(|known| known.contains_key(*name))) {
-                        return Err(format!("{at}: unexpected {extra}"));
-                    }
-                }
-            }
-            "items" => {
-                for (index, item) in value.as_array().into_iter().flatten().enumerate() {
-                    check(root, rule, item, &format!("{at}[{index}]"))?;
-                }
-            }
-            "not" => {
-                if check(root, rule, value, at).is_ok() {
-                    return Err(format!("{at}: matches excluded value"));
-                }
-            }
-            "anyOf" => {
-                if !rule.as_array().unwrap().iter().any(|option| check(root, option, value, at).is_ok()) {
-                    return Err(format!("{at}: matches no alternative"));
-                }
-            }
-            other => return Err(format!("{at}: unsupported schema keyword {other}")),
-        }
-    }
-    Ok(())
+    schema::check_text(root, schema, &value.to_string(), at)
 }
 
 /// A terminal drawn on two units is one logical terminal: wiring its second appearance joins
