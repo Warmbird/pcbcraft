@@ -128,8 +128,40 @@ impl<'a> Instance<'a> {
 
 /// Validate raw JSON against the keywords used by the published schemas; unsupported rules fail.
 pub(super) fn check_text(root: &Value, schema: &Value, text: &str, at: &str) -> Result<(), String> {
+    supported(root)?;
+    supported(schema)?;
     let raw: Box<RawValue> = serde_json::from_str(text).map_err(|error| format!("{at}: {error}"))?;
     check(root, schema, &Instance::read(&raw), at)
+}
+
+/// Reject unknown rules before matching alternatives or negations, where an unsupported
+/// rule must not be mistaken for an instance that simply fails to match.
+fn supported(schema: &Value) -> Result<(), String> {
+    let schema = schema.as_object().ok_or("unsupported non-object schema")?;
+    for (keyword, rule) in schema {
+        match keyword.as_str() {
+            "$schema" | "$id" | "title" | "description" | "$ref" | "type" | "const" | "enum" | "maxItems" | "required" => {}
+            "minimum" | "maximum" => {
+                rule.as_u64().ok_or("unsupported numeric schema bound")?;
+            }
+            "$defs" | "properties" => {
+                for child in rule.as_object().ok_or("unsupported schema map")?.values() {
+                    supported(child)?;
+                }
+            }
+            "items" | "not" => supported(rule)?,
+            "anyOf" => {
+                for child in rule.as_array().ok_or("unsupported schema alternatives")? {
+                    supported(child)?;
+                }
+            }
+            "additionalProperties" if rule == false => {}
+            "pattern" if rule == "^[0-9a-f]{64}$" => {}
+            "format" if rule == "uuid" => {}
+            other => return Err(format!("unsupported schema keyword {other}")),
+        }
+    }
+    Ok(())
 }
 
 /// Walk schema references and instance containers together without losing number spellings.
@@ -259,4 +291,16 @@ fn raw_numbers_preserve_integer_and_bound_semantics() {
     let fractional = serde_json::json!({"not":{"type":"integer"}});
     assert!(check_text(&fractional, &fractional, "1.0000000000000000001", "$").is_ok());
     assert_eq!(check_text(&fractional, &fractional, "1.0", "$"), Err("$: matches excluded value".to_owned()));
+}
+
+/// An unsupported keyword cannot disappear inside a nonmatching alternative or negation.
+#[test]
+fn unsupported_rules_are_not_instance_mismatches() {
+    for schema in [
+        serde_json::json!({"not":{"multipleOf":2}}),
+        serde_json::json!({"anyOf":[{"type":"integer"},{"multipleOf":2}]}),
+        serde_json::json!({"$defs":{"unused":{"multipleOf":2}},"type":"integer"}),
+    ] {
+        assert_eq!(check_text(&schema, &schema, "1", "$"), Err("unsupported schema keyword multipleOf".to_owned()));
+    }
 }

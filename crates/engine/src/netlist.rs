@@ -196,9 +196,10 @@ pub struct Net {
     /// Persistent registry UUID, or explicit null for a net the registry does not identify.
     #[serde(deserialize_with = "nullable_hyphenated")]
     pub id: Option<Uuid>,
-    /// The name the Net Inspector shows.
+    /// The current Net Inspector display name for the schematic basis, or the display name
+    /// captured in the board's accepted baseline for the accepted basis.
     pub name: String,
-    /// Every authored name on the net, sorted.
+    /// Authored names on the net, sorted; captured at the accepted update for the accepted basis.
     pub names: Vec<String>,
     /// Joined terminals in numeric component ID and then exported terminal order.
     pub terminals: Vec<TerminalRef>,
