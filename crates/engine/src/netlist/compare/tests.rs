@@ -117,7 +117,7 @@ fn names_and_order_alone_are_notes() {
     assert_eq!(result["matches"], true);
     assert_eq!(result["identical"], false);
     assert_eq!(result["differences"], json!([]));
-    assert_eq!(kinds(&result["notes"]), vec!["component_changed", "net_renamed", "net_renamed"]);
+    assert_eq!(kinds(&result["notes"]), vec!["part_changed", "net_renamed", "net_renamed"]);
     assert_eq!(result["notes"][0]["field"], "value");
     assert_eq!((&result["notes"][1]["expected"], &result["notes"][1]["found"]), (&old, &json!("RENAMED")));
     assert_eq!(result["notes"][2]["field"], "names");
@@ -150,7 +150,7 @@ fn connectivity_changes_are_differences() {
     }
     without["unconnected"].as_array_mut().unwrap().retain(|t| t["part"] != r2.as_str());
     let result = run(&mut session, &without.to_string());
-    assert_eq!(kinds(&result["differences"]), vec!["component_missing"]);
+    assert_eq!(kinds(&result["differences"]), vec!["part_missing"]);
     assert_eq!(result["differences"][0]["part"], json!(r2));
     assert_eq!(result["found"]["components"], 2);
 
@@ -358,8 +358,8 @@ fn format_guide_lists_every_kind() {
         Kind::Project,
         Kind::Basis,
         Kind::Board,
-        Kind::ComponentMissing,
-        Kind::ComponentExtra,
+        Kind::PartMissing,
+        Kind::PartExtra,
         Kind::TerminalMissing,
         Kind::TerminalExtra,
         Kind::TerminalMoved,
@@ -369,7 +369,7 @@ fn format_guide_lists_every_kind() {
         Kind::NetRenamed,
         Kind::NetIdChanged,
         Kind::Header,
-        Kind::ComponentChanged,
+        Kind::PartChanged,
         Kind::TerminalChanged,
     ];
     for kind in all {
@@ -378,8 +378,8 @@ fn format_guide_lists_every_kind() {
             Kind::Project
             | Kind::Basis
             | Kind::Board
-            | Kind::ComponentMissing
-            | Kind::ComponentExtra
+            | Kind::PartMissing
+            | Kind::PartExtra
             | Kind::TerminalMissing
             | Kind::TerminalExtra
             | Kind::TerminalMoved
@@ -389,7 +389,7 @@ fn format_guide_lists_every_kind() {
             | Kind::NetRenamed
             | Kind::NetIdChanged
             | Kind::Header
-            | Kind::ComponentChanged
+            | Kind::PartChanged
             | Kind::TerminalChanged => {}
         }
         let name = serde_json::to_value(kind).unwrap();

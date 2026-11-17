@@ -192,12 +192,12 @@ What the result copies from the file therefore grows linearly with the file;
 the design's own names are repeated in the entries that concern them.
 
 The difference kinds are `project` (another project ID), `basis`, `board`
-(another board, or a board on one side only), `component_missing`,
-`component_extra`, `terminal_missing`, `terminal_extra`, `terminal_moved` (on
+(another board, or a board on one side only), `part_missing`,
+`part_extra`, `terminal_missing`, `terminal_extra`, `terminal_moved` (on
 another net, or between a net and `unconnected`), `pads_changed`, `net_missing`
 (a design net with no counterpart in the file) and `net_extra`. The note kinds
 are `net_renamed` (`field` is `name` or `names`), `net_id_changed`, `header`
-(`project.name`, `board.name` or `board.source`), `component_changed`
+(`project.name`, `board.name` or `board.source`), `part_changed`
 (`reference`, `value`, `kind`, `definition`, `units` or `package`) and
 `terminal_changed` (`name` or `electrical_type`). A file whose nets were only
 renamed or reordered therefore matches, with the renames as notes.

@@ -76,8 +76,8 @@ pub enum Kind {
     Basis,
     /// The accepted netlists describe different boards.
     Board,
-    ComponentMissing,
-    ComponentExtra,
+    PartMissing,
+    PartExtra,
     TerminalMissing,
     TerminalExtra,
     /// A terminal is on a different net, or unconnected in one document and on a net in the other.
@@ -95,7 +95,7 @@ pub enum Kind {
     /// Notes only: another project name, board name or board source.
     Header,
     /// Notes only: another reference, value, kind, definition, unit placement or package.
-    ComponentChanged,
+    PartChanged,
     /// Notes only: another terminal name or electrical type.
     TerminalChanged,
 }
@@ -317,7 +317,7 @@ pub fn compare(expected: &Netlist, found: &Netlist) -> Comparison {
     }
     compare_boards(expected, found, &mut differences, &mut notes);
 
-    let found_components: BTreeMap<_, _> = found.components.iter().rev().map(|component| (component.id.as_str(), component)).collect();
+    let found_parts: BTreeMap<_, _> = found.components.iter().rev().map(|component| (component.id.as_str(), component)).collect();
     let expected_ids: BTreeSet<_> = expected.components.iter().map(|component| component.id.as_str()).collect();
     let expected_places = places(expected);
     let found_places = places(found);
@@ -329,15 +329,15 @@ pub fn compare(expected: &Netlist, found: &Netlist) -> Comparison {
         }
     }
     for component in &expected.components {
-        let Some(other) = found_components.get(component.id.as_str()) else {
+        let Some(other) = found_parts.get(component.id.as_str()) else {
             differences.push(
-                Difference::new(Kind::ComponentMissing, format!("{} is missing.", label(component)))
+                Difference::new(Kind::PartMissing, format!("{} is missing.", label(component)))
                     .at(&component.id, None)
                     .values(json!(component.id), Value::Null),
             );
             continue;
         };
-        compare_component(component, other, &mut differences, &mut notes);
+        compare_part(component, other, &mut differences, &mut notes);
         let numbers: BTreeSet<&str> = other.terminals.iter().map(|terminal| terminal.terminal.as_str()).collect();
         for terminal in component.terminals.iter().filter(|terminal| numbers.contains(terminal.terminal.as_str())) {
             let key = (component.id.as_str(), terminal.terminal.as_str());
@@ -367,7 +367,7 @@ pub fn compare(expected: &Netlist, found: &Netlist) -> Comparison {
     }
     for component in found.components.iter().filter(|component| !expected_ids.contains(component.id.as_str())) {
         differences.push(
-            Difference::new(Kind::ComponentExtra, format!("{} is not expected.", label(component)))
+            Difference::new(Kind::PartExtra, format!("{} is not expected.", label(component)))
                 .at(&component.id, None)
                 .values(Value::Null, json!(component.id)),
         );
@@ -453,7 +453,7 @@ fn compare_boards(expected: &Netlist, found: &Netlist, differences: &mut Vec<Dif
 
 /// Report terminals only one side lists and different pads as differences, and changed
 /// annotation, definition, units, package, terminal names and electrical types as notes.
-fn compare_component(component: &Component, other: &Component, differences: &mut Vec<Difference>, notes: &mut Vec<Difference>) {
+fn compare_part(component: &Component, other: &Component, differences: &mut Vec<Difference>, notes: &mut Vec<Difference>) {
     let name = label(component);
     let fields = [
         ("reference", json!(component.reference), json!(other.reference)),
@@ -464,7 +464,7 @@ fn compare_component(component: &Component, other: &Component, differences: &mut
         ("package", json!(component.package), json!(other.package)),
     ];
     for (field, a, b) in fields.into_iter().filter(|(_, a, b)| a != b) {
-        notes.push(Difference::new(Kind::ComponentChanged, format!("{name} has another {field}.")).at(&component.id, None).field(field).values(a, b));
+        notes.push(Difference::new(Kind::PartChanged, format!("{name} has another {field}.")).at(&component.id, None).field(field).values(a, b));
     }
     let found_terminals: BTreeMap<&str, &TerminalInfo> =
         other.terminals.iter().rev().map(|terminal| (terminal.terminal.as_str(), terminal)).collect();
