@@ -262,8 +262,8 @@ one board: `<project name>-<board name>-netlist.json`, format `pcbcraft-netlist/
 components, packages, terminal pads and nets the board accepted at its last
 reviewed update. Findings report nets and components the schematic has changed
 since (`pending_net`, `pending_removal`) and a `pending_update` summary matching
-`pcb.preview_update`. It fails for a board with footprints but no accepted
-baseline.
+`pcb.preview_update` when comparison is available, or `update_unavailable` otherwise.
+It fails for a board with footprints but no accepted baseline.
 
 `pcb.set_copper_locked` requires an explicit `board` UUID, `expected_revision`,
 `locked` boolean and at least one of `tracks`/`vias` (unique UUID arrays). It locks
