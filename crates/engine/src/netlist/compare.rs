@@ -1,8 +1,8 @@
 //! Read-back comparison of netlist documents. Terminals are matched by their logical address
 //! (component ID and terminal number), never by net name or list position, because both can
 //! change without any change in connectivity. Nets are paired by persistent ID first, then by
-//! an identical terminal set, then by the largest number of shared terminals, so an edit that
-//! moves one terminal is reported as that terminal moving rather than as two changed nets.
+//! an identical terminal set, then by the largest number of shared terminals. Without
+//! persistent IDs, ambiguous edits need not identify which net or terminal originally moved.
 
 use super::{Basis, Component, Net, Netlist, TerminalInfo};
 use crate::{CommandError, Session};
@@ -181,7 +181,7 @@ fn members(net: &Net) -> BTreeSet<Key<'_>> {
 /// Pair each expected net with at most one found net: by equal persistent ID, then by an
 /// identical terminal set, then greedily by the most shared terminals. Among equal overlaps the
 /// pair with the fewest unshared terminals wins, then the earlier expected and the earlier found
-/// net, so a terminal moved between two small nets leaves both paired with their remainders.
+/// net. This is deterministic tie-breaking, not a recovery of missing net identity.
 /// Returns the found index for each expected net.
 fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_>, Place>) -> Vec<Option<usize>> {
     let mut pairs = vec![None; expected.nets.len()];
@@ -271,7 +271,7 @@ fn place_text(netlist: &Netlist, place: Place) -> String {
 
 /// A terminal's place in the found document as a JSON value. A net is named by its persistent
 /// ID and its index in `found.nets`, never by its name, so a long name in the file is not copied
-/// once per terminal: the result stays linear in the file's size.
+/// once per terminal. Design-side names can still repeat in moved-terminal messages.
 fn found_value(found: &Netlist, place: Place) -> Value {
     match place {
         Place::Net(index) => found.nets.get(index).map_or(Value::Null, |net| json!({"net": {"id": net.id, "index": index}})),
@@ -291,9 +291,10 @@ fn found_text(expected: &Netlist, back: &[Option<usize>], place: Place) -> Strin
     }
 }
 
-/// Compare `found` with `expected`. Edits nothing and never fails. Every field of documents
-/// [`Netlist::parse`] accepts is compared except `format`: connectivity differences go to
-/// `differences` in the order [`Comparison::differences`] gives, the rest to `notes`.
+/// Compare `found` with `expected`. Edits nothing and never fails. Connectivity differences go
+/// to `differences` in the order [`Comparison::differences`] gives; changed annotations and net
+/// metadata go to `notes`. Order-only changes can leave both lists empty while `identical` is
+/// false. The pure function does not validate its inputs; use [`Netlist::parse`] for file text.
 pub fn compare(expected: &Netlist, found: &Netlist) -> Comparison {
     let mut differences = Vec::new();
     let mut notes = Vec::new();

@@ -98,7 +98,7 @@ fn edited_copy_with_one_terminal_on_another_net_fails_naming_that_terminal() {
 }
 
 /// Renamed nets and reordered lists leave connectivity alone: the copy matches, is not
-/// identical, and the renames are notes.
+/// identical, and the renames and changed value are notes.
 #[test]
 fn names_and_order_alone_are_notes() {
     let Fixture { mut session, .. } = fixture();
@@ -251,7 +251,9 @@ fn reader_refuses_terminals_listed_twice_or_unknown() {
 #[test]
 fn command_parameters_are_checked_at_their_edges() {
     let mut empty = Session::default();
-    assert!(empty.execute(COMPARE_NETLIST, &json!({"netlist":"{}"})).unwrap_err().to_string().contains("no project is open"));
+    let error = empty.execute(COMPARE_NETLIST, &json!({"netlist":"{}"})).unwrap_err();
+    assert!(matches!(error, CommandError::Unavailable(_)), "{error}");
+    assert!(error.to_string().contains("no project is open"));
     let Fixture { mut session, .. } = fixture();
     let text = exported(&mut session);
     let before = session.snapshot().unwrap();
@@ -265,14 +267,61 @@ fn command_parameters_are_checked_at_their_edges() {
         (json!({"netlist":"{}"}), "invalid netlist"),
         (json!({"netlist":text,"extra":true}), "no parameter `extra`"),
     ] {
-        let applied = session.apply(COMPARE_NETLIST, &params).unwrap_err().to_string();
-        assert!(applied.contains(says), "{applied} for {params}");
-        assert_eq!(session.execute(COMPARE_NETLIST, &params).unwrap_err().to_string(), applied);
+        let applied = session.apply(COMPARE_NETLIST, &params).unwrap_err();
+        assert!(matches!(applied, CommandError::InvalidParams(_)), "{applied}");
+        assert!(applied.to_string().contains(says), "{applied} for {params}");
+        assert_eq!(session.execute(COMPARE_NETLIST, &params).unwrap_err(), applied);
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     }
     let largest = format!("{text}{}", " ".repeat(MAX_TEXT_BYTES - text.len()));
     assert_eq!(largest.len(), MAX_TEXT_BYTES);
     assert_eq!(run(&mut session, &largest)["matches"], true);
+}
+
+/// UTF-8 byte length, rather than character count, bounds input: a valid multibyte document
+/// of exactly 8 MiB is accepted, and adding one ASCII whitespace byte is refused before parsing.
+#[test]
+fn multibyte_text_is_bounded_by_encoded_bytes() {
+    let Fixture { mut session, .. } = fixture();
+    let mut file: Value = serde_json::from_str(&exported(&mut session)).unwrap();
+    file["project"]["name"] = json!("");
+    let room = MAX_TEXT_BYTES - file.to_string().len();
+    file["project"]["name"] = json!(format!("{}{}", "é".repeat(room / 2), " ".repeat(room % 2)));
+    let mut text = file.to_string();
+    assert_eq!(text.len(), MAX_TEXT_BYTES);
+    assert!(text.chars().count() < MAX_TEXT_BYTES);
+    assert_eq!(run(&mut session, &text)["matches"], true);
+    text.push(' ');
+    assert_eq!(text.len(), MAX_TEXT_BYTES + 1);
+    assert!(text.chars().count() < MAX_TEXT_BYTES);
+    let before = session.snapshot().unwrap();
+    let params = json!({"netlist":text});
+    let error = session.execute(COMPARE_NETLIST, &params).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+    assert!(error.to_string().contains("at most 8 MiB"), "{error}");
+    assert_eq!(session.apply(COMPARE_NETLIST, &params).unwrap_err(), error);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// List order alone is not a connectivity change or annotation note, but changes field equality.
+#[test]
+fn list_order_alone_leaves_no_differences_or_notes() {
+    let Fixture { mut session, .. } = fixture();
+    let mut file: Value = serde_json::from_str(&exported(&mut session)).unwrap();
+    file["components"].as_array_mut().unwrap().reverse();
+    for part in file["components"].as_array_mut().unwrap() {
+        part["terminals"].as_array_mut().unwrap().reverse();
+    }
+    file["nets"].as_array_mut().unwrap().reverse();
+    for net in file["nets"].as_array_mut().unwrap() {
+        net["terminals"].as_array_mut().unwrap().reverse();
+    }
+    file["unconnected"].as_array_mut().unwrap().reverse();
+    let result = run(&mut session, &file.to_string());
+    assert_eq!(result["matches"], true);
+    assert_eq!(result["identical"], false);
+    assert_eq!(result["differences"], json!([]));
+    assert_eq!(result["notes"], json!([]));
 }
 
 /// A board's file is compared with that board's accepted netlist: it matches as exported, a
@@ -308,8 +357,9 @@ fn board_files_compare_with_the_accepted_netlist() {
 
     let mut elsewhere = original;
     elsewhere["board"]["id"] = json!(uuid::Uuid::nil());
-    let error = s.execute(COMPARE_NETLIST, &json!({"netlist":elsewhere.to_string()})).unwrap_err().to_string();
-    assert!(error.contains("not in the open project"), "{error}");
+    let error = s.execute(COMPARE_NETLIST, &json!({"netlist":elsewhere.to_string()})).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+    assert!(error.to_string().contains("not in the open project"), "{error}");
 
     // The schematic file of the same project is compared with the schematic, not the board.
     let schematic = exported(&mut s);

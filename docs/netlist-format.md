@@ -158,19 +158,22 @@ undo history.
 ## Comparing a file with the design
 
 `project.compare_netlist` reads a netlist file back, given as its text in
-`netlist` (at most 8 MiB), and compares it with what the open project exports
+`netlist` (at most 8 MiB of UTF-8 bytes), and compares it with what the open project exports
 now: the project netlist for a `schematic` file, or the accepted netlist of the
 board a file with `basis: accepted` names. A board the project does not have is
 refused. The command edits nothing; `execute` returns the current `revision` and
 `comparison`, and `apply` validates the request without changing the project,
-revision or undo history.
+revision or undo history. The byte limit is checked before parsing. The discovery schema's
+`maxLength` counts Unicode characters and is only a coarse upper bound; the command also
+checks the encoded byte length, so multibyte text can reach the limit sooner.
 
 Terminals are matched by their `{part, terminal}` address, never by net name or
 position in a list. Nets pair up by persistent `id` first, then by an identical
 terminal set, then by the most shared terminals (among equal overlaps, the
-fewest unshared ones), so one terminal moved to another net is reported as that
-terminal moving. Without persistent IDs this pairing is a best match by shared
-terminals rather than a proof that two nets are the same.
+fewest unshared ones). Persistent IDs let the comparison identify a terminal moved
+between those nets. Without persistent IDs this pairing is a best match by shared
+terminals rather than a proof that two nets are the same; ambiguous edits need not
+identify which net or terminal originally moved.
 
 | Field | Meaning |
 | --- | --- |
@@ -200,7 +203,9 @@ are `net_renamed` (`field` is `name` or `names`), `net_id_changed`, `header`
 (`project.name`, `board.name` or `board.source`), `part_changed`
 (`reference`, `value`, `kind`, `definition`, `units` or `package`) and
 `terminal_changed` (`name` or `electrical_type`). A file whose nets were only
-renamed or reordered therefore matches, with the renames as notes.
+renamed or reordered therefore matches, with the renames as notes. Reordering the
+component, terminal or net lists alone can leave both result lists empty while
+`identical` is false.
 
 ## Not yet covered
 

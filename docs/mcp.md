@@ -370,7 +370,7 @@ file, that board's accepted netlist, without editing anything. `execute` returns
 `comparison`: `matches`, `identical`, the counts on both sides, `differences`
 such as a terminal on another net (named with its net in the design and the
 file's net it is on), and `notes` for renamed nets and other changes that leave connectivity
-alone. Terminals are matched by component and terminal, never by net name or
+alone. Terminals are matched by part and terminal, never by net name or
 position; see [comparing a file with the design](netlist-format.md#comparing-a-file-with-the-design).
 
 `pcb.set_copper_locked` requires an explicit `board` UUID, `expected_revision`,
