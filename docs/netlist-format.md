@@ -21,9 +21,9 @@ through the matching sheet pin; global and power names join anywhere. This is
 
 A board export has `basis: accepted`: its components, packages and nets are the
 board's [accepted baseline](single-board-update.md), what the board took in at its
-last reviewed update. Schematic edits not yet applied to the board are absent,
-so a schematic change waiting for an update shows as the nets and components
-`pcb.preview_update` lists. When every part is on the board and the board is in
+last reviewed update. Unapplied connectivity changes stay out of those connections;
+findings report the pending update. Reference and value follow the live component,
+rather than waiting for that update. When every part is on the board and the board is in
 sync, the two documents list the same components, terminals, nets and net IDs,
 apart from units, packages, pads and `pad_net` nets. Parts excluded from the
 board, which power ports are by default, appear only in the project netlist. A package or pad
@@ -48,10 +48,11 @@ null is still required; PCBcraft's reader refuses it when omitted, and refuses
 `board`, `package` or `pads` in a `schematic` netlist.
 UUIDs are written in the lowercase 36-character hyphenated form, and the reader
 accepts only that hyphenated form.
-Integers, such as a definition's or a package's `revision`, are written as plain digits, and the
-reader accepts only plain digits, like the other native readers. On this one point the
-schema is wider: its `integer` type counts by value, so it also allows `1.0` or `1e0`,
-and `-0` for a zero, which the reader refuses.
+Integers, such as a definition's or a package's `revision`, are written as plain digits.
+The reader accepts integral decimal and exponent spellings too, including `1.0`,
+`1e0` and zero as `-0`, within the schema's range of 0 through 4294967295.
+Fractions and overflow are refused without rounding, even when a float would round
+them to an integer.
 
 ### Components
 
@@ -65,9 +66,9 @@ its revision.
 `occurrence`, the sheet occurrence UUIDs from the root sheet down to that sheet.
 A unit that is not placed is absent and reported as an `unplaced_unit` finding.
 
-`terminals` is the definition's complete logical terminal table in native order,
-with each terminal's name and electrical type. A terminal drawn on several units,
-such as a shared supply pin, appears once.
+In a `schematic` netlist, `terminals` is the definition's complete logical terminal
+table in native order, with each terminal's name and electrical type. A terminal
+drawn on several units, such as a shared supply pin, appears once.
 
 In an `accepted` netlist the components are those the board accepted. `units`
 is empty, and `package` names the accepted footprint (`library`, `id`,
@@ -76,8 +77,9 @@ placed) and `unconnected_pads`, the footprint's pads no terminal uses. Each
 terminal adds `pads`, the footprint pads it maps to. `reference` and `value`
 follow the live component, as the board shows them. When the component's current
 symbol is not the accepted revision with the same terminals (the part was
-deleted, or its symbol changed and the update is pending), the terminals keep
-their accepted order with `name` and `electrical_type` null.
+deleted, or its symbol changed and the update is pending), terminals use the
+accepted baseline's lexical order with `name` and `electrical_type` null.
+Otherwise they follow the current symbol's native terminal order.
 
 ### Nets
 
@@ -114,8 +116,9 @@ reports one `update_unavailable` finding with the reason instead of
 ## Determinism
 
 Components are ordered by the number in their ID, so `component-9` comes before
-`component-10`. Units follow their unit ID, terminals the definition's terminal
-table, and nets their first terminal in that same component and terminal order.
+`component-10`. Units follow their unit ID. Terminals follow the definition's
+native table except for the accepted fallback described above; nets follow their
+first terminal in that same exported component and terminal order.
 Nothing depends on traversal or editing order, and the text is two-space indented
 JSON ending in a newline. Exporting an unchanged project, including after save
 and reopen, gives identical bytes.

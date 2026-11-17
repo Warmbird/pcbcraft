@@ -19,13 +19,18 @@ pub(super) fn apply(s: &mut Session, command: &str, mut params: Value) {
 
 /// A new project with the dual amplifier's unit `a` placed on the root sheet.
 fn session() -> Session {
+    session_with_symbol(SYMBOL)
+}
+
+/// Load a supplied symbol definition through the library command before placing unit `a`.
+fn session_with_symbol(symbol: &str) -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.execute(
         "library.load_source",
         &json!({"source":"units", "documents":{
             "library.json":r#"{"format":"pcbcraft-library/1","id":"units","name":"Unit tests","license":"MIT OR Apache-2.0"}"#,
-            "symbols/dual.json":SYMBOL,
+            "symbols/dual.json":symbol,
         }}),
     )
     .unwrap();
@@ -80,7 +85,12 @@ pub(super) struct Fixture {
 }
 
 pub(super) fn fixture() -> Fixture {
-    let mut s = session();
+    fixture_with_symbol(SYMBOL)
+}
+
+/// Build the hierarchical fixture with a supplied dual-amplifier terminal table.
+pub(super) fn fixture_with_symbol(symbol: &str) -> Fixture {
+    let mut s = session_with_symbol(symbol);
     let root = s.project().unwrap().sheet_target();
     let unit_a = last_symbol(&s, root);
     let u1 = s.project().unwrap().symbols()[0].component_id();
@@ -361,28 +371,73 @@ fn reader_and_schema_agree_on_field_edges() {
     }
 }
 
-/// Known difference: the schema's `integer` type counts by value, so `1.0` and `1e0` are valid
-/// integers there, but the reader, like the other native readers, takes integers only as plain
-/// digits. Every integer in the exported document is tried in both spellings; the writer never
-/// produces them.
+/// Integral decimal and exponent spellings read back as the same u32 values and are
+/// rewritten as plain digits, without widening the published schematic schema.
 #[test]
-fn integers_spelled_as_decimals_are_valid_in_the_schema_but_refused_by_the_reader() {
+fn schematic_integer_spellings_agree_with_the_schema() {
     let Fixture { session, .. } = fixture();
-    let text = session.export_netlist().unwrap().0.contents;
-    let original: Value = serde_json::from_str(&text).unwrap();
+    integer_spellings(&session.export_netlist().unwrap().0.contents, &schema());
+}
+
+/// Exercise every integer field through the production reader and published schema at
+/// zero, u32::MAX and adjacent invalid values. The test checker uses f64, so decimal
+/// residues below its precision are tested separately against the reader, not this proxy.
+pub(super) fn integer_spellings(text: &str, schema: &Value) {
+    let original: Value = serde_json::from_str(text).unwrap();
     let mut numbers = Vec::new();
     numbers_in(&original, String::new(), &mut numbers);
-    assert!(!numbers.is_empty());
+    assert!(numbers.iter().any(|pointer| pointer.ends_with("/definition/revision")), "{numbers:?}");
+    if original["basis"] == "accepted" {
+        assert!(numbers.iter().any(|pointer| pointer.ends_with("/package/revision")), "{numbers:?}");
+    }
     for pointer in numbers {
-        // The writer uses plain digits for every integer.
-        let plain = original.pointer(&pointer).unwrap().as_u64().unwrap();
-        for spelling in [format!("{plain}.0"), format!("{plain}e0")] {
-            let mut marked = original.clone();
-            *marked.pointer_mut(&pointer).unwrap() = json!("@integer@");
-            let document = marked.to_string().replace("\"@integer@\"", &spelling);
-            let value: Value = serde_json::from_str(&document).unwrap();
-            assert!(check(&schema(), &schema(), &value, "$").is_ok(), "schema: {pointer} = {spelling}");
-            assert!(Netlist::parse(&document).unwrap_err().contains("floating point"), "reader: {pointer} = {spelling}");
+        let mut marked = original.clone();
+        *marked.pointer_mut(&pointer).unwrap() = json!("@integer@");
+        let document = |spelling: &str| marked.to_string().replace("\"@integer@\"", spelling);
+        for (spelling, expected) in [
+            ("0", 0),
+            ("-0", 0),
+            ("1.0", 1),
+            ("1e0", 1),
+            ("10e-1", 1),
+            ("100.000e-2", 1),
+            ("4294967295", u32::MAX),
+            ("4294967295.0", u32::MAX),
+            ("429496729500e-2", u32::MAX),
+            ("4.294967295e9", u32::MAX),
+        ] {
+            let text = document(spelling);
+            let value: Value = serde_json::from_str(&text).unwrap();
+            check(schema, schema, &value, "$").unwrap_or_else(|error| panic!("{pointer} = {spelling}: {error}"));
+            let read = Netlist::parse(&text).unwrap();
+            let mut expected_document = original.clone();
+            *expected_document.pointer_mut(&pointer).unwrap() = json!(expected);
+            assert_eq!(serde_json::to_value(&read).unwrap(), expected_document, "{pointer} = {spelling}");
+            assert_eq!(read.to_text().unwrap(), Netlist::parse(&expected_document.to_string()).unwrap().to_text().unwrap());
+        }
+        for (spelling, reason) in [
+            ("4294967296", "above 4294967295"),
+            ("4294967296.0", "above 4294967295"),
+            ("4.294967296e9", "above 4294967295"),
+            ("-1", "below 0"),
+            ("0.5", "number is not \"integer\""),
+            ("1e-1", "number is not \"integer\""),
+        ] {
+            let text = document(spelling);
+            let value: Value = serde_json::from_str(&text).unwrap();
+            let error = check(schema, schema, &value, "$").unwrap_err();
+            assert!(error.ends_with(reason), "schema: {pointer} = {spelling}: {error}");
+            let error = Netlist::parse(&text).unwrap_err();
+            assert!(error.starts_with("invalid netlist: revision must be an integer from 0 to 4294967295"), "{pointer} = {spelling}: {error}");
+        }
+        for spelling in ["0.000e9999999999999999999999", "-0e-9999999999999999999999", "1e000000000000000000000000000"] {
+            assert!(Netlist::parse(&document(spelling)).is_ok(), "{pointer} = {spelling}");
+        }
+        for spelling in
+            ["4294967295.0000000001", "1.0000000000000000001", "0.9999999999999999999", "1e-999999999999999999999", "1e999999999999999999999"]
+        {
+            let error = Netlist::parse(&document(spelling)).unwrap_err();
+            assert!(error.starts_with("invalid netlist: revision must be an integer from 0 to 4294967295"), "{pointer} = {spelling}: {error}");
         }
     }
 }
@@ -572,6 +627,11 @@ pub(super) fn check(root: &Value, schema: &Value, value: &Value, at: &str) -> Re
             "items" => {
                 for (index, item) in value.as_array().into_iter().flatten().enumerate() {
                     check(root, rule, item, &format!("{at}[{index}]"))?;
+                }
+            }
+            "not" => {
+                if check(root, rule, value, at).is_ok() {
+                    return Err(format!("{at}: matches excluded value"));
                 }
             }
             "anyOf" => {

@@ -9,9 +9,10 @@
 //! terminal-table order, never by connectivity traversal, so the same design always gives the
 //! same bytes.
 //!
-//! A board's netlist ([`EXPORT_BOARD_NETLIST`]) uses the same document with the `accepted` basis:
+//! A board's netlist ([`EXPORT_BOARD_NETLIST`]) uses format 2 with the `accepted` basis:
 //! the components and connections that board has accepted through reviewed updates, with each
-//! terminal's pads.
+//! terminal's pads. Its terminal order is native while the live symbol matches the accepted
+//! revision and terminal table, otherwise lexical from the accepted baseline.
 
 use crate::{
     CommandError, Project, Session,
@@ -24,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 mod accepted;
+mod integer;
 pub use accepted::EXPORT_BOARD_NETLIST;
 
 /// Generate the project's netlist file; edits nothing.
@@ -45,14 +47,13 @@ pub struct Netlist {
     /// Which connectivity the nets describe.
     pub basis: Basis,
     /// The board whose accepted state an `accepted` netlist describes; absent otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_nonnull", skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardRef>,
     /// Components in numeric component ID order: `component-9` before `component-10`.
     pub components: Vec<Component>,
     /// Nets with at least one terminal, ordered by their first terminal.
     pub nets: Vec<Net>,
-    /// Terminals of placed units that are on no net, in numeric component ID and then
-    /// terminal-table order.
+    /// Terminals on no net, in numeric component ID and then exported terminal order.
     pub unconnected: Vec<TerminalRef>,
 }
 
@@ -118,10 +119,11 @@ pub struct Component {
     pub definition: DefinitionRef,
     /// Placed units in unit ID order. Units not placed on any sheet are absent.
     pub units: Vec<Unit>,
-    /// The definition's logical terminals in native terminal order, each listed once.
+    /// Logical terminals, each listed once. Native order for the schematic or a matching
+    /// accepted symbol revision and terminal table; lexical order for an accepted fallback.
     pub terminals: Vec<TerminalInfo>,
     /// The accepted physical package; present only in an `accepted` netlist.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_nonnull", skip_serializing_if = "Option::is_none")]
     pub package: Option<PackageRef>,
 }
 
@@ -133,6 +135,7 @@ pub struct PackageRef {
     #[serde(deserialize_with = "nullable")]
     pub library: Option<String>,
     pub id: String,
+    #[serde(deserialize_with = "integer::revision")]
     pub revision: u32,
     /// The placement ID, such as `footprint-2`, or null while the footprint is not placed.
     #[serde(deserialize_with = "nullable")]
@@ -147,6 +150,7 @@ pub struct PackageRef {
 pub struct DefinitionRef {
     pub library: String,
     pub id: String,
+    #[serde(deserialize_with = "integer::revision")]
     pub revision: u32,
 }
 
@@ -179,7 +183,7 @@ pub struct TerminalInfo {
     #[serde(deserialize_with = "nullable")]
     pub electrical_type: Option<ElectricalType>,
     /// The footprint pads the terminal maps to; present only in an `accepted` netlist.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_nonnull", skip_serializing_if = "Option::is_none")]
     pub pads: Option<Vec<String>>,
 }
 
@@ -194,7 +198,7 @@ pub struct Net {
     pub name: String,
     /// Every authored name on the net, sorted.
     pub names: Vec<String>,
-    /// Joined terminals in numeric component ID and then terminal-table order.
+    /// Joined terminals in numeric component ID and then exported terminal order.
     pub terminals: Vec<TerminalRef>,
 }
 
@@ -204,6 +208,12 @@ pub struct Net {
 pub struct TerminalRef {
     pub part: String,
     pub terminal: String,
+}
+
+/// Read a value only when the field is present, refusing explicit null. Paired with
+/// `serde(default)`, omission stays `None` without confusing it with a null value.
+fn present_nonnull<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
 }
 
 /// Read an optional value that must still be present: the format writes null rather than
