@@ -123,6 +123,38 @@ fn names_and_order_alone_are_notes() {
     assert_eq!(result["notes"][2]["field"], "names");
 }
 
+/// Each schematic annotation row in the format guide is a note, with its own field name;
+/// changing annotation alone preserves counts and connectivity.
+#[test]
+fn schematic_annotation_rows_are_notes() {
+    let Fixture { mut session, .. } = fixture();
+    let original: Value = serde_json::from_str(&exported(&mut session)).unwrap();
+    let electrical_type = if original["components"][0]["terminals"][0]["electrical_type"] == "input" { "output" } else { "input" };
+    let revision = original["components"][0]["definition"]["revision"].as_u64().unwrap() + 1;
+    for (path, kind, field, value) in [
+        ("/project/name", "header", "project.name", json!("Another project name")),
+        ("/components/0/reference", "part_changed", "reference", json!("RENAMED")),
+        ("/components/0/value", "part_changed", "value", json!("Another value")),
+        ("/components/0/kind", "part_changed", "kind", json!("power")),
+        ("/components/0/definition/revision", "part_changed", "definition", json!(revision)),
+        ("/components/0/units", "part_changed", "units", json!([])),
+        ("/components/0/terminals/0/name", "terminal_changed", "name", json!("Another terminal name")),
+        ("/components/0/terminals/0/electrical_type", "terminal_changed", "electrical_type", json!(electrical_type)),
+    ] {
+        let mut file = original.clone();
+        let slot = file.pointer_mut(path).unwrap();
+        assert_ne!(*slot, value, "{path} exercises a change");
+        *slot = value;
+        let result = run(&mut session, &file.to_string());
+        assert_eq!(result["matches"], true, "{path}: {result}");
+        assert_eq!(result["identical"], false, "{path}");
+        assert_eq!(result["expected"], result["found"], "{path}");
+        assert_eq!(result["differences"], json!([]), "{path}");
+        assert_eq!(kinds(&result["notes"]), vec![kind], "{path}");
+        assert_eq!(result["notes"][0]["field"], field, "{path}");
+    }
+}
+
 /// A terminal moving between a net and `unconnected`, a missing or extra component, terminal or
 /// net, and a different project are each differences, named by what changed.
 #[test]
@@ -153,6 +185,16 @@ fn connectivity_changes_are_differences() {
     assert_eq!(kinds(&result["differences"]), vec!["part_missing"]);
     assert_eq!(result["differences"][0]["part"], json!(r2));
     assert_eq!(result["found"]["components"], 2);
+
+    // An extra part has its own identity even when its terminal numbers already exist elsewhere.
+    let mut with_extra = original.clone();
+    let mut part = with_extra["components"][0].clone();
+    part["id"] = json!("component-99");
+    part["units"] = json!([]);
+    with_extra["components"].as_array_mut().unwrap().push(part);
+    let result = run(&mut session, &with_extra.to_string());
+    assert_eq!(kinds(&result["differences"]), vec!["part_extra"]);
+    assert_eq!(result["differences"][0]["part"], "component-99");
 
     // A terminal only the file lists.
     let mut extra = original.clone();
@@ -262,6 +304,9 @@ fn command_parameters_are_checked_at_their_edges() {
         (json!({}), "needs `netlist`"),
         (json!({"netlist":null}), "at most 8 MiB"),
         (json!({"netlist":1}), "at most 8 MiB"),
+        (json!({"netlist":true}), "at most 8 MiB"),
+        (json!({"netlist":[]}), "at most 8 MiB"),
+        (json!({"netlist":{}}), "at most 8 MiB"),
         (json!({"netlist":oversized}), "at most 8 MiB"),
         (json!({"netlist":""}), "invalid netlist"),
         (json!({"netlist":"{}"}), "invalid netlist"),
@@ -348,6 +393,29 @@ fn board_files_compare_with_the_accepted_netlist() {
     assert_eq!(same["expected"]["terminals"], 2);
 
     let original: Value = serde_json::from_str(&text).unwrap();
+    assert!(original["board"]["source"].is_object());
+    let revision = original["components"][0]["package"]["revision"].as_u64().unwrap() + 1;
+    for (path, kind, field, value) in [
+        ("/board/name", "header", "board.name", json!("Another board name")),
+        ("/board/source", "header", "board.source", Value::Null),
+        ("/components/0/package/revision", "part_changed", "package", json!(revision)),
+    ] {
+        let mut file = original.clone();
+        let slot = file.pointer_mut(path).unwrap();
+        assert_ne!(*slot, value, "{path} exercises a change");
+        *slot = value;
+        let result = run(&mut s, &file.to_string());
+        assert_eq!(result["matches"], true, "{path}: {result}");
+        assert_eq!(result["identical"], false, "{path}");
+        assert_eq!(kinds(&result["notes"]), vec![kind], "{path}");
+        assert_eq!(result["notes"][0]["field"], field, "{path}");
+        assert_eq!(result["differences"], json!([]), "{path}");
+    }
+    let mut other_board = Netlist::parse(&text).unwrap();
+    other_board.board.as_mut().unwrap().id = uuid::Uuid::nil();
+    let compared = compare(&Netlist::parse(&text).unwrap(), &other_board);
+    assert_eq!(compared.differences.iter().map(|entry| entry.kind).collect::<Vec<_>>(), vec![Kind::Board]);
+
     let mut swapped = original.clone();
     swapped["components"][0]["terminals"][0]["pads"] = json!(["2"]);
     swapped["components"][0]["terminals"][1]["pads"] = json!(["1"]);
