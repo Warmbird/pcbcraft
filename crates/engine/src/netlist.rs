@@ -73,7 +73,7 @@ struct NetlistText {
 impl Serialize for Netlist {
     /// Write the document without admitting an unknown kind into the schematic format.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.check_component_kinds().map_err(serde::ser::Error::custom)?;
+        self.check_part_kinds().map_err(serde::ser::Error::custom)?;
         NetlistText::serialize(self, serializer)
     }
 }
@@ -82,7 +82,7 @@ impl<'de> Deserialize<'de> for Netlist {
     /// Read the document's fields, refusing unknown kinds outside accepted format 2.
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         let netlist = NetlistText::deserialize(de)?;
-        netlist.check_component_kinds().map_err(serde::de::Error::custom)?;
+        netlist.check_part_kinds().map_err(serde::de::Error::custom)?;
         Ok(netlist)
     }
 }
@@ -337,7 +337,7 @@ impl Netlist {
     }
 
     /// Refuse the accepted-only kind on other bases or tags, including direct serde calls.
-    fn check_component_kinds(&self) -> Result<(), String> {
+    fn check_part_kinds(&self) -> Result<(), String> {
         if (self.basis != Basis::Accepted || self.format != FORMAT_V2)
             && self.components.iter().any(|component| component.kind == ComponentKind::Unknown)
         {
