@@ -134,10 +134,11 @@
           "type": "string"
         },
         "kind": {
-          "description": "`power` marks a power port that names its net.",
+          "description": "`power` marks a power port that names its net. `unknown` means no live definition matches the accepted library, symbol, revision and terminal table; the baseline does not retain the role.",
           "enum": [
             "part",
-            "power"
+            "power",
+            "unknown"
           ]
         },
         "reference": {

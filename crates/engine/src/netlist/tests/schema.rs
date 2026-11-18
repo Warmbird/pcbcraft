@@ -102,7 +102,7 @@ impl<'a> Instance<'a> {
                 }
                 for (key, value) in properties {
                     let Some(child) = object.get(key) else { return Ok(false) };
-                    if !Self::read(child).equals(value)? {
+                    if !Instance::read(child).equals(value)? {
                         return Ok(false);
                     }
                 }
@@ -114,7 +114,7 @@ impl<'a> Instance<'a> {
                     return Ok(false);
                 }
                 for (child, rule) in array.iter().zip(items) {
-                    if !Self::read(child).equals(rule)? {
+                    if !Instance::read(child).equals(rule)? {
                         return Ok(false);
                     }
                 }
@@ -126,7 +126,7 @@ impl<'a> Instance<'a> {
     }
 }
 
-/// Validate raw JSON against the keywords used by the published schemas; unsupported rules fail.
+/// Validate raw JSON against the keyword forms used by the published schemas.
 pub(super) fn check_text(root: &Value, schema: &Value, text: &str, at: &str) -> Result<(), String> {
     supported(root)?;
     supported(schema)?;
@@ -134,13 +134,41 @@ pub(super) fn check_text(root: &Value, schema: &Value, text: &str, at: &str) -> 
     check(root, schema, &Instance::read(&raw), at)
 }
 
-/// Reject unknown rules before matching alternatives or negations, where an unsupported
-/// rule must not be mistaken for an instance that simply fails to match.
+/// Check the unsigned numeric domain of schema constants, including nested containers,
+/// before alternatives or negations can turn an unsupported rule into an instance mismatch.
+fn supported_constant(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Number(number) => {
+            number.as_u64().ok_or("unsupported numeric schema constant")?;
+        }
+        Value::Object(properties) => {
+            for child in properties.values() {
+                supported_constant(child)?;
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                supported_constant(child)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Reject unknown keywords and unsupported numeric rules before matching alternatives or
+/// negations, where a schema error must not be mistaken for an instance mismatch.
 fn supported(schema: &Value) -> Result<(), String> {
     let schema = schema.as_object().ok_or("unsupported non-object schema")?;
     for (keyword, rule) in schema {
         match keyword.as_str() {
-            "$schema" | "$id" | "title" | "description" | "$ref" | "type" | "const" | "enum" | "maxItems" | "required" => {}
+            "$schema" | "$id" | "title" | "description" | "$ref" | "type" | "maxItems" | "required" => {}
+            "const" => supported_constant(rule)?,
+            "enum" => {
+                for value in rule.as_array().ok_or("unsupported schema enum")? {
+                    supported_constant(value)?;
+                }
+            }
             "minimum" | "maximum" => {
                 rule.as_u64().ok_or("unsupported numeric schema bound")?;
             }
@@ -302,5 +330,42 @@ fn unsupported_rules_are_not_instance_mismatches() {
         serde_json::json!({"$defs":{"unused":{"multipleOf":2}},"type":"integer"}),
     ] {
         assert_eq!(check_text(&schema, &schema, "1", "$"), Err("unsupported schema keyword multipleOf".to_owned()));
+    }
+}
+
+/// Unsupported numeric constants fail before matching, including nested const/enum values
+/// under negation, a matching alternative or an unused definition.
+#[test]
+fn unsupported_numeric_constants_are_not_instance_mismatches() {
+    for value in [serde_json::json!(-1), serde_json::json!(0.5), serde_json::json!({"nested":[-1]}), serde_json::json!([{"nested":0.5}])] {
+        for rule in [serde_json::json!({"const":value}), serde_json::json!({"enum":["other",value]})] {
+            for schema in [
+                serde_json::json!({"not":rule}),
+                serde_json::json!({"anyOf":[{"type":"integer"},rule]}),
+                serde_json::json!({"$defs":{"unused":rule},"type":"integer"}),
+            ] {
+                assert_eq!(check_text(&schema, &schema, "-1", "$"), Err("unsupported numeric schema constant".to_owned()), "{schema}");
+            }
+        }
+    }
+}
+
+/// Nested object/array constants retain exact numeric equality through const and enum,
+/// including integral exponent spellings above f64's consecutive-integer range.
+#[test]
+fn supported_numeric_constants_compare_recursively() {
+    let value = serde_json::json!({"array":[u64::MAX,{"integer":9_007_199_254_740_993_u64}],"other":[true,null,"text"]});
+    let exact = r#"{"array":[18446744073709551615.0,{"integer":9007199254740993e0}],"other":[true,null,"text"]}"#;
+    let different = exact.replace("9007199254740993e0", "9007199254740992e0");
+    for schema in [serde_json::json!({"const":value}), serde_json::json!({"enum":["other",value]})] {
+        check_text(&schema, &schema, exact, "$").unwrap();
+        let reason =
+            if let Some(rule) = schema.get("const") { format!("$: not {rule}") } else { format!("$: {different} not in {}", schema["enum"]) };
+        assert_eq!(check_text(&schema, &schema, &different, "$"), Err(reason));
+        let excluded = serde_json::json!({"not":schema});
+        assert_eq!(check_text(&excluded, &excluded, exact, "$"), Err("$: matches excluded value".to_owned()));
+        check_text(&excluded, &excluded, &different, "$").unwrap();
+        let unused = serde_json::json!({"$defs":{"unused":schema},"type":"integer"});
+        check_text(&unused, &unused, "0", "$").unwrap();
     }
 }

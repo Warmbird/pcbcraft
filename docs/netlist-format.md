@@ -23,8 +23,9 @@ A board export has `basis: accepted`: its components, packages and nets are the
 board's [accepted baseline](single-board-update.md), what the board took in at its
 last reviewed update. Unapplied connectivity changes stay out of those connections;
 findings report the pending update. Reference and value follow the live component,
-rather than waiting for that update. When every part is on the board and the board is in
-sync, the two documents list the same components, terminals, nets and net IDs,
+rather than waiting for that update. When every part is on the board, all schematic
+units are placed and the board is in sync, the two documents list the same components,
+terminals, nets and net IDs,
 apart from units, packages, pads and `pad_net` nets. Parts excluded from the
 board, which power ports are by default, appear only in the project netlist. Package
 and pad mappings are recorded in `package` and `pads`; accepting a mapping of one
@@ -60,11 +61,18 @@ them to an integer.
 A component is one logical part, however many units it has. `id` is the
 component ID commands use (`component-3`); `reference` and `value` are its current
 annotation. `kind` is `power` for a power port, whose terminal names the net it
-sits on, and `part` otherwise. `definition` names the pinned library symbol and
-its revision.
+sits on, and `part` for an ordinary part. In an `accepted` netlist, `kind` is
+`unknown` when no live definition matches the accepted library, symbol ID,
+revision and terminal table. The accepted baseline does not retain that role;
+a changed live definition cannot supply it. This match uses the baseline's
+available metadata, not a retained symbol asset or digest attestation.
+The schematic format permits only `part` and `power`; both document readers and
+writers refuse `unknown` outside accepted format 2. `definition` names the pinned
+library symbol and its revision.
 
-`units` lists each placed unit with its symbol ID, the sheet it is drawn on and
-`occurrence`, the sheet occurrence UUIDs from the root sheet down to that sheet.
+In a `schematic` netlist, `units` lists each placed unit with its symbol ID, the
+sheet it is drawn on and `occurrence`, the sheet occurrence UUIDs from the root
+sheet down to that sheet.
 A unit that is not placed is absent and reported as an `unplaced_unit` finding.
 
 In a `schematic` netlist, `terminals` is the definition's complete logical terminal
@@ -97,8 +105,11 @@ the same.
 
 `terminals` lists the joined part terminals as `{part, terminal}`, the same
 logical address that commands such as `schematic.set_no_connect` accept. Each
-part terminal appears in exactly one net or once in `unconnected`; a terminal of an
-unplaced unit appears in neither.
+terminal of a placed unit appears in exactly one net or once in `unconnected` in a
+`schematic` netlist. Terminals belonging only to unplaced units appear in neither;
+a shared terminal drawn on a placed unit is still included. In an `accepted`
+netlist, every accepted terminal appears in one accepted net or in `unconnected`,
+whether its schematic unit is currently placed or not.
 
 In an `accepted` netlist a net keeps the persistent `id` of the current schematic
 net with exactly the same board terminals. A net the schematic has changed since
