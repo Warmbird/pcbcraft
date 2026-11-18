@@ -343,30 +343,36 @@ fn mismatching_live_definitions_do_not_supply_the_accepted_role() {
     let snapshot = session.snapshot().unwrap();
     let ordinal = snapshot.components.values().find(|part| part.id() == id).unwrap().ordinal;
     let before = board(&session).netlist;
-    for mismatch in ["library", "id", "revision", "terminals"] {
+    #[derive(Clone, Copy, Debug)]
+    enum Mismatch {
+        Library,
+        Id,
+        Revision,
+        Terminals,
+    }
+    for mismatch in [Mismatch::Library, Mismatch::Id, Mismatch::Revision, Mismatch::Terminals] {
         let mut definition = crate::library::parse_symbol(include_str!("../../../../../libraries/power/symbols/gnd.json")).unwrap();
         definition.library = "power".to_owned();
         definition.behavior = None;
         match mismatch {
-            "library" => definition.library = "different".to_owned(),
-            "id" => definition.id = "different".to_owned(),
-            "revision" => definition.revision += 1,
-            "terminals" => {
+            Mismatch::Library => definition.library = "different".to_owned(),
+            Mismatch::Id => definition.id = "different".to_owned(),
+            Mismatch::Revision => definition.revision += 1,
+            Mismatch::Terminals => {
                 definition.pins[0].number = "2".to_owned();
                 definition.units[0].pins[0].number = "2".to_owned();
             }
-            _ => unreachable!(),
         }
         assert!(definition.power_terminal().is_none());
         let mut project = (*snapshot).clone();
         Arc::make_mut(&mut project.components).get_mut(&ordinal).unwrap().definition = Arc::new(definition);
         let export = project.board_view(project.board_target().unwrap()).unwrap().netlist().unwrap();
         let component = &export.netlist.components[0];
-        assert_eq!(component.kind, ComponentKind::Unknown, "{mismatch}");
-        assert_eq!(component.definition, before.components[0].definition, "{mismatch}");
-        assert_eq!(component.package, before.components[0].package, "{mismatch}");
-        assert_eq!(component.terminals[0].terminal, "1", "{mismatch}");
-        assert!(component.terminals[0].name.is_none() && component.terminals[0].electrical_type.is_none(), "{mismatch}");
+        assert_eq!(component.kind, ComponentKind::Unknown, "{mismatch:?}");
+        assert_eq!(component.definition, before.components[0].definition, "{mismatch:?}");
+        assert_eq!(component.package, before.components[0].package, "{mismatch:?}");
+        assert_eq!(component.terminals[0].terminal, "1", "{mismatch:?}");
+        assert!(component.terminals[0].name.is_none() && component.terminals[0].electrical_type.is_none(), "{mismatch:?}");
         validate_v2(&serde_json::to_value(&export.netlist).unwrap());
     }
 }
