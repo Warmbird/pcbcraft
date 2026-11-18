@@ -469,6 +469,8 @@ fn schema_vocabularies_match_the_types() {
     for value in kinds {
         match value {
             ComponentKind::Part | ComponentKind::Power => {}
+            // Accepted format 2 only; schematic readers and writers refuse it.
+            ComponentKind::Unknown => {}
         }
     }
     let bases = [Basis::Schematic];

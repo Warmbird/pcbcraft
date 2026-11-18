@@ -36,12 +36,12 @@ pub const EXPORT_NETLIST: &str = "project.export_netlist";
 /// describes.
 pub const FORMAT: &str = "pcbcraft-netlist/1";
 /// The format tag of a board's accepted netlist. Format 2 widens format 1 with the board,
-/// packages, pads and null electrical types; `docs/schemas/netlist-v2.schema.json` describes it.
+/// packages, pads, unknown component kinds and null electrical types;
+/// `docs/schemas/netlist-v2.schema.json` describes it.
 pub const FORMAT_V2: &str = "pcbcraft-netlist/2";
 
 /// A complete netlist document.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Netlist {
     /// [`FORMAT`] for a `schematic` netlist, [`FORMAT_V2`] for an `accepted` one.
     pub format: String,
@@ -49,7 +49,6 @@ pub struct Netlist {
     /// Which connectivity the nets describe.
     pub basis: Basis,
     /// The board whose accepted state an `accepted` netlist describes; absent otherwise.
-    #[serde(default, deserialize_with = "present_nonnull", skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardRef>,
     /// Components in numeric component ID order: `component-9` before `component-10`.
     pub components: Vec<Component>,
@@ -57,6 +56,37 @@ pub struct Netlist {
     pub nets: Vec<Net>,
     /// Terminals on no net, in numeric component ID and then exported terminal order.
     pub unconnected: Vec<TerminalRef>,
+}
+
+/// The document's field order and field-level rules, shared by both serde entry points.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Netlist", rename = "Netlist", deny_unknown_fields)]
+struct NetlistText {
+    format: String,
+    project: ProjectRef,
+    basis: Basis,
+    #[serde(default, deserialize_with = "present_nonnull", skip_serializing_if = "Option::is_none")]
+    board: Option<BoardRef>,
+    components: Vec<Component>,
+    nets: Vec<Net>,
+    unconnected: Vec<TerminalRef>,
+}
+
+impl Serialize for Netlist {
+    /// Write the document without admitting an unknown kind into the schematic format.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.check_part_kinds().map_err(serde::ser::Error::custom)?;
+        NetlistText::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Netlist {
+    /// Read the document's fields, refusing unknown kinds outside accepted format 2.
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let netlist = NetlistText::deserialize(de)?;
+        netlist.check_part_kinds().map_err(serde::de::Error::custom)?;
+        Ok(netlist)
+    }
 }
 
 /// The exported project's identity and display name.
@@ -101,12 +131,14 @@ pub struct BoardRef {
     pub source: Option<crate::board::update::SourceCapture>,
 }
 
-/// Whether a component is an ordinary part or a power port that names its net.
+/// The component's role when known from the definition matching the exported state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComponentKind {
     Part,
     Power,
+    /// An accepted component with no matching live definition to supply its role.
+    Unknown,
 }
 
 /// One logical component and every terminal of its definition.
@@ -337,6 +369,16 @@ impl Netlist {
             Basis::Schematic => FORMAT,
             Basis::Accepted => FORMAT_V2,
         }
+    }
+
+    /// Refuse the accepted-only kind on other bases or tags, including direct serde calls.
+    fn check_part_kinds(&self) -> Result<(), String> {
+        if (self.basis != Basis::Accepted || self.format != FORMAT_V2)
+            && self.components.iter().any(|component| component.kind == ComponentKind::Unknown)
+        {
+            return Err("unknown component kinds require an accepted format 2 netlist".into());
+        }
+        Ok(())
     }
 
     /// Check the fields that depend on the basis. An `accepted` netlist names its board (with a

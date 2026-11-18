@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    APPLY_UPDATE, ASSIGN_FOOTPRINT, CONNECT_PINS, DELETE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PREVIEW_UPDATE,
+    APPLY_UPDATE, ASSIGN_FOOTPRINT, CONNECT_PINS, DELETE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL, PREVIEW_UPDATE, SET_SYMBOL_FIELDS,
     board::definition::basic_components,
     netlist::FORMAT,
     netlist::tests::{Fixture, apply, check, fixture, fixture_with_symbol, integer_spellings, schema, schema_v2, validate},
@@ -245,17 +245,130 @@ fn board_without_update_is_empty_or_refused() {
 #[test]
 fn deleted_part_stays_until_the_update() {
     let Fixture { mut session, sheets, r2, .. } = synced();
+    assert_eq!(board(&session).netlist.components.iter().find(|part| part.id == r2).unwrap().kind, ComponentKind::Part);
     let symbol = symbol_of(&session, sheets[2], &r2);
     apply(&mut session, DELETE_SYMBOL, json!({"sheet":sheets[2].id(),"symbol":symbol}));
     let Export { netlist, findings } = board(&session);
     let load = netlist.components.iter().find(|part| part.id == r2).unwrap();
     assert_eq!(load.reference, "R2");
+    assert_eq!(load.kind, ComponentKind::Unknown);
     let terminals: Vec<_> = load.terminals.iter().map(|t| (t.terminal.as_str(), t.name.as_deref(), t.electrical_type, t.pads.clone())).collect();
     assert_eq!(terminals, vec![("1", None, None, Some(vec!["1".to_owned()])), ("2", None, None, Some(vec!["2".to_owned()]))]);
     assert_eq!(kinds(&findings), vec!["pending_removal", "pending_net", "pending_update"]);
     assert_eq!(findings[0]["part"], json!(r2));
     validate_v2(&serde_json::to_value(&netlist).unwrap());
     assert_eq!(Netlist::parse(&netlist.to_text().unwrap()).unwrap(), netlist);
+}
+
+/// Include a power port in the board explicitly and accept its two-pad package through
+/// the shared commands. Power ports are excluded from boards by default.
+fn included_power() -> (Session, String, String) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let definition = session.libraries().symbol("power", "gnd", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    apply(
+        &mut session,
+        PLACE_SYMBOL,
+        json!({"library":"power","definition":"gnd","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0}),
+    );
+    let project = session.project().unwrap();
+    let symbol = &project.symbols()[0];
+    let component = project.component(symbol).unwrap();
+    let (symbol, id, reference, value, mut metadata) =
+        (symbol.id(), component.id(), component.reference().to_owned(), component.value().to_owned(), component.metadata.clone());
+    assert!(metadata.attributes.exclude_from_board);
+    metadata.attributes.exclude_from_board = false;
+    apply(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":value,"metadata":metadata}));
+    let package = basic_components("resistor-0603").unwrap();
+    apply(
+        &mut session,
+        ASSIGN_FOOTPRINT,
+        json!({"component":id,"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":["1","2"]}}),
+    );
+    update(&mut session);
+    (session, id, symbol)
+}
+
+/// Deleting an included power port cannot invent an ordinary-part role. The baseline
+/// retains its terminals, pads and authored net through save/reopen until removal is accepted.
+#[test]
+fn included_power_role_is_unknown_until_pending_removal_is_accepted() {
+    let (mut session, id, symbol) = included_power();
+    let Export { netlist: before, findings } = board(&session);
+    assert!(findings.is_empty(), "{findings:?}");
+    assert_eq!(before.components.len(), 1);
+    assert_eq!(before.components[0].kind, ComponentKind::Power);
+    assert_eq!(schematic(&session).components[0].kind, ComponentKind::Power);
+    assert!(before.components[0].terminals[0].electrical_type.is_some());
+    assert_eq!(before.nets.len(), 1);
+    assert_eq!(before.nets[0].names, ["GND"]);
+    assert!(before.nets[0].id.is_some());
+    apply(&mut session, DELETE_SYMBOL, json!({"symbol":symbol}));
+    let Export { netlist, findings } = board(&session);
+    assert_eq!(netlist.components.len(), 1);
+    let component = &netlist.components[0];
+    assert_eq!((component.id.as_str(), component.kind), (id.as_str(), ComponentKind::Unknown));
+    assert_eq!(component.definition, before.components[0].definition);
+    assert_eq!(component.package, before.components[0].package);
+    assert_eq!(component.terminals.len(), 1);
+    let terminal = &component.terminals[0];
+    assert_eq!((terminal.terminal.as_str(), terminal.name.as_deref(), terminal.electrical_type), ("1", None, None));
+    assert_eq!(terminal.pads, Some(vec!["1".to_owned(), "2".to_owned()]));
+    assert_eq!(netlist.nets[0].terminals, before.nets[0].terminals);
+    assert_eq!(netlist.nets[0].names, before.nets[0].names);
+    assert_eq!(netlist.nets[0].id, None);
+    assert_eq!(kinds(&findings), ["pending_removal", "pending_net", "pending_update"]);
+    assert!(schematic(&session).components.is_empty());
+    let text = netlist.to_text().unwrap();
+    validate_v2(&serde_json::from_str(&text).unwrap());
+    assert_eq!(Netlist::parse(&text).unwrap(), netlist);
+    let reopened = decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap();
+    let reopened_export = reopened.board_view(reopened.board_target().unwrap()).unwrap().netlist().unwrap();
+    assert_eq!(reopened_export.netlist.to_text().unwrap(), text);
+    assert_eq!(reopened_export.findings, findings);
+    session.open_snapshot(reopened);
+    update(&mut session);
+    let Export { netlist, findings } = board(&session);
+    assert!(netlist.components.is_empty() && netlist.nets.is_empty() && netlist.unconnected.is_empty());
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+/// Fault-inject each accepted-definition mismatch into the live component of a command-built
+/// snapshot. The live role must not replace the unknown accepted role. This is not a symbol
+/// replacement command or a native-file fixture; the baseline and stored history are unchanged.
+#[test]
+fn mismatching_live_definitions_do_not_supply_the_accepted_role() {
+    let (session, id, _) = included_power();
+    let snapshot = session.snapshot().unwrap();
+    let ordinal = snapshot.components.values().find(|part| part.id() == id).unwrap().ordinal;
+    let before = board(&session).netlist;
+    for mismatch in ["library", "id", "revision", "terminals"] {
+        let mut definition = crate::library::parse_symbol(include_str!("../../../../../libraries/power/symbols/gnd.json")).unwrap();
+        definition.library = "power".to_owned();
+        definition.behavior = None;
+        match mismatch {
+            "library" => definition.library = "different".to_owned(),
+            "id" => definition.id = "different".to_owned(),
+            "revision" => definition.revision += 1,
+            "terminals" => {
+                definition.pins[0].number = "2".to_owned();
+                definition.units[0].pins[0].number = "2".to_owned();
+            }
+            _ => unreachable!(),
+        }
+        assert!(definition.power_terminal().is_none());
+        let mut project = (*snapshot).clone();
+        Arc::make_mut(&mut project.components).get_mut(&ordinal).unwrap().definition = Arc::new(definition);
+        let export = project.board_view(project.board_target().unwrap()).unwrap().netlist().unwrap();
+        let component = &export.netlist.components[0];
+        assert_eq!(component.kind, ComponentKind::Unknown, "{mismatch}");
+        assert_eq!(component.definition, before.components[0].definition, "{mismatch}");
+        assert_eq!(component.package, before.components[0].package, "{mismatch}");
+        assert_eq!(component.terminals[0].terminal, "1", "{mismatch}");
+        assert!(component.terminals[0].name.is_none() && component.terminals[0].electrical_type.is_none(), "{mismatch}");
+        validate_v2(&serde_json::to_value(&export.netlist).unwrap());
+    }
 }
 
 /// A matching live symbol supplies native terminal order. After pending deletion, the
@@ -314,6 +427,35 @@ fn unwired_terminal_on_several_pads_is_a_pad_net() {
     assert_eq!(findings[0]["net"], json!(net.name));
     assert!(netlist.nets.iter().filter(|other| other.terminals.len() > 1).all(|other| other.id.is_some()));
     validate_v2(&serde_json::to_value(&netlist).unwrap());
+}
+
+/// The accepted partition includes terminals belonging only to an unplaced unit, while
+/// the schematic partition keeps shared terminals drawn on the remaining placed unit.
+#[test]
+fn accepted_terminals_include_unplaced_units() {
+    let mut fixture = fixture();
+    let unit_b = symbol_of(&fixture.session, fixture.sheets[1], &fixture.u1);
+    apply(&mut fixture.session, DELETE_SYMBOL, json!({"sheet":fixture.sheets[1].id(),"symbol":unit_b}));
+    let Fixture { session, u1, .. } = with_packages(fixture);
+    let accepted = board(&session).netlist;
+    let schematic = schematic(&session);
+    let partition = |netlist: &Netlist| {
+        let mut counts = BTreeMap::<String, usize>::new();
+        for terminal in netlist.nets.iter().flat_map(|net| &net.terminals).chain(&netlist.unconnected).filter(|terminal| terminal.part == u1) {
+            *counts.entry(terminal.terminal.clone()).or_default() += 1;
+        }
+        counts
+    };
+    assert_eq!(partition(&accepted), BTreeMap::from(["1", "2", "3", "4", "5", "6"].map(|terminal| (terminal.to_owned(), 1))));
+    assert_eq!(partition(&schematic), BTreeMap::from(["1", "2", "3", "4"].map(|terminal| (terminal.to_owned(), 1))));
+    let unconnected: BTreeSet<_> =
+        accepted.unconnected.iter().filter(|terminal| terminal.part == u1).map(|terminal| terminal.terminal.as_str()).collect();
+    assert!(unconnected.contains("5") && unconnected.contains("6"), "{unconnected:?}");
+    let component = schematic.components.iter().find(|part| part.id == u1).unwrap();
+    assert_eq!(component.units.iter().map(|unit| unit.unit.as_str()).collect::<Vec<_>>(), ["a"]);
+    assert_eq!(component.terminals.iter().filter(|terminal| terminal.terminal == "3" || terminal.terminal == "4").count(), 2);
+    validate_v2(&serde_json::to_value(&accepted).unwrap());
+    assert_eq!(Netlist::parse(&accepted.to_text().unwrap()).unwrap(), accepted);
 }
 
 /// The board's definition and package revisions accept integral JSON number spellings
@@ -570,6 +712,70 @@ fn reader_checks_the_format_against_the_content() {
     assert!(check(&schema(), &schema(), &value, "$").unwrap_err().starts_with("$.format"));
 }
 
+/// The schematic writer retains the format 1 field order and bytes for ordinary parts and
+/// power ports. Unknown kinds belong to accepted format 2, including through direct serde.
+#[test]
+fn unknown_kinds_are_scoped_in_schema_reader_and_serde() {
+    #[derive(serde::Serialize)]
+    struct SchematicText<'a> {
+        format: &'a str,
+        project: &'a ProjectRef,
+        basis: Basis,
+        components: &'a [Component],
+        nets: &'a [Net],
+        unconnected: &'a [TerminalRef],
+    }
+    let reason = "unknown component kinds require an accepted format 2 netlist";
+    for session in [fixture().session, included_power().0] {
+        let plain = schematic(&session);
+        let legacy = SchematicText {
+            format: &plain.format,
+            project: &plain.project,
+            basis: plain.basis,
+            components: &plain.components,
+            nets: &plain.nets,
+            unconnected: &plain.unconnected,
+        };
+        let expected = format!("{}\n", serde_json::to_string_pretty(&legacy).unwrap());
+        assert_eq!(plain.to_text().unwrap(), expected);
+        assert_eq!(Netlist::parse(&expected).unwrap(), plain);
+        validate(&serde_json::from_str(&expected).unwrap());
+        for (basis, format) in [(Basis::Schematic, FORMAT), (Basis::Schematic, FORMAT_V2), (Basis::Accepted, FORMAT)] {
+            let mut bad = plain.clone();
+            bad.basis = basis;
+            bad.format = format.to_owned();
+            bad.components[0].kind = ComponentKind::Unknown;
+            assert_eq!(bad.to_text().unwrap_err(), reason);
+            assert_eq!(serde_json::to_string(&bad).unwrap_err().to_string(), reason);
+            assert_eq!(serde_json::to_value(&bad).unwrap_err().to_string(), reason);
+            let mut output = Vec::new();
+            assert_eq!(serde_json::to_writer(&mut output, &bad).unwrap_err().to_string(), reason);
+            assert!(output.is_empty());
+            let mut raw = serde_json::to_value(&plain).unwrap();
+            raw["basis"] = json!(basis);
+            raw["format"] = json!(format);
+            raw["components"][0]["kind"] = json!("unknown");
+            let text = raw.to_string();
+            assert!(Netlist::parse(&text).unwrap_err().contains(reason));
+            assert!(serde_json::from_str::<Netlist>(&text).unwrap_err().to_string().contains(reason));
+            assert!(serde_json::from_slice::<Netlist>(text.as_bytes()).unwrap_err().to_string().contains(reason));
+            assert!(serde_json::from_value::<Netlist>(raw.clone()).unwrap_err().to_string().contains(reason));
+            if basis == Basis::Schematic && format == FORMAT {
+                assert!(check(&schema(), &schema(), &raw, "$").unwrap_err().starts_with("$.components[0].kind:"));
+            }
+        }
+    }
+    let Fixture { session, .. } = synced();
+    let mut accepted = board(&session).netlist;
+    accepted.components[0].kind = ComponentKind::Unknown;
+    let text = accepted.to_text().unwrap();
+    let raw = serde_json::to_value(&accepted).unwrap();
+    validate_v2(&raw);
+    assert_eq!(Netlist::parse(&text).unwrap(), accepted);
+    assert_eq!(serde_json::from_str::<Netlist>(&text).unwrap(), accepted);
+    assert_eq!(serde_json::from_value::<Netlist>(raw).unwrap(), accepted);
+}
+
 /// The format 2 schema lists the board netlist's vocabulary: the `accepted` basis only, every
 /// electrical type plus null for a terminal whose symbol revision is gone, and every kind.
 #[test]
@@ -583,7 +789,14 @@ fn format_2_schema_vocabulary_matches_the_types() {
     let mut types: Vec<Value> = v1["$defs"]["terminal"]["properties"]["electrical_type"]["enum"].as_array().unwrap().clone();
     types.push(Value::Null);
     assert_eq!(v2["$defs"]["terminal"]["properties"]["electrical_type"]["enum"], Value::Array(types));
-    assert_eq!(v2["$defs"]["component"]["properties"]["kind"], v1["$defs"]["component"]["properties"]["kind"]);
+    let kinds = [ComponentKind::Part, ComponentKind::Power, ComponentKind::Unknown];
+    for kind in kinds {
+        match kind {
+            ComponentKind::Part | ComponentKind::Power | ComponentKind::Unknown => {}
+        }
+    }
+    assert_eq!(v2["$defs"]["component"]["properties"]["kind"]["enum"], json!(kinds));
+    assert_eq!(v1["$defs"]["component"]["properties"]["kind"]["enum"], json!(["part", "power"]));
     assert_eq!(v2["$defs"]["component"]["properties"]["units"]["maxItems"], json!(0));
     for required in ["board", "components", "nets", "unconnected"] {
         assert!(v2["required"].as_array().unwrap().contains(&json!(required)), "{required}");

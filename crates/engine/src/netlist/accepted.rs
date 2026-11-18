@@ -30,7 +30,9 @@ impl BoardView<'_> {
     ///
     /// A net keeps the persistent ID of the current schematic net with exactly the same board
     /// terminals; a net the schematic has since changed has none and is reported. Reference
-    /// and value follow the live component, as on the board itself.
+    /// and value follow the live component, as on the board itself. Role and terminal metadata
+    /// require a live definition matching the accepted library, symbol, revision and terminal
+    /// table; without that match the role is unknown and terminal names and types are null.
     pub fn netlist(self) -> Result<Export, String> {
         let project = self.project();
         let accepted = match &project.board.baseline {
@@ -85,7 +87,11 @@ impl BoardView<'_> {
             }
             components.push(Component {
                 id: format!("component-{id}"),
-                kind: if live.is_some_and(|part| part.definition.power_terminal().is_some()) { ComponentKind::Power } else { ComponentKind::Part },
+                kind: match current {
+                    Some(part) if part.definition.power_terminal().is_some() => ComponentKind::Power,
+                    Some(_) => ComponentKind::Part,
+                    None => ComponentKind::Unknown,
+                },
                 reference: live.map_or(state.reference.as_str(), |part| part.reference()).to_owned(),
                 value: live.map_or(state.value.as_str(), |part| part.value()).to_owned(),
                 definition: DefinitionRef { library: state.library.clone(), id: state.definition.clone(), revision: state.revision },
