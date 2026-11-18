@@ -75,14 +75,11 @@ impl<'a> Instance<'a> {
         if let Some(number) = &self.number {
             return if number.scale >= 0 { "integer" } else { "number" };
         }
-        match self.raw.get().as_bytes()[0] {
-            b'n' => "null",
-            b't' | b'f' => "boolean",
-            b'"' => "string",
-            b'[' => "array",
-            b'{' => "object",
-            _ => unreachable!(),
-        }
+        let first = self.raw.get().as_bytes()[0];
+        [(b'n', "null"), (b't', "boolean"), (b'f', "boolean"), (b'"', "string"), (b'[', "array"), (b'{', "object")]
+            .into_iter()
+            .find_map(|(start, kind)| (start == first).then_some(kind))
+            .expect("a validated nonnumeric JSON value has a recognized leading token")
     }
 
     /// Compare constants recursively. Numeric schema constants must be finite u64 values;
@@ -297,6 +294,29 @@ fn check(root: &Value, schema: &Value, value: &Instance<'_>, at: &str) -> Result
         }
     }
     Ok(())
+}
+
+/// Scalar and container kinds preserve raw numeric tokens, including nested exponents
+/// that cannot be represented by a floating-point JSON value.
+#[test]
+fn raw_instance_kinds_preserve_numeric_tokens() {
+    for (text, kind) in [
+        ("null", "null"),
+        ("true", "boolean"),
+        ("false", "boolean"),
+        (r#""text""#, "string"),
+        ("[]", "array"),
+        ("{}", "object"),
+        ("0", "integer"),
+        ("1.0", "integer"),
+        ("1e-1", "number"),
+        ("9007199254740993.0000000001", "number"),
+        ("[1e999999999999999999999]", "array"),
+        (r#"{"nested":1e999999999999999999999}"#, "object"),
+    ] {
+        let schema = serde_json::json!({"type":kind});
+        check_text(&schema, &schema, text, "$").unwrap_or_else(|error| panic!("{text}: {error}"));
+    }
 }
 
 /// Adjacent large integers and tiny fractional residues remain distinct at integer bounds.
