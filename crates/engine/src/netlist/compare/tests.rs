@@ -398,6 +398,7 @@ fn board_files_compare_with_the_accepted_netlist() {
     for (path, kind, field, value) in [
         ("/board/name", "header", "board.name", json!("Another board name")),
         ("/board/source", "header", "board.source", Value::Null),
+        ("/components/0/kind", "part_changed", "kind", json!("unknown")),
         ("/components/0/package/revision", "part_changed", "package", json!(revision)),
     ] {
         let mut file = original.clone();
