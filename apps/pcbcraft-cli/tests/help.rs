@@ -49,7 +49,6 @@ fn unknown_arguments_keep_usage_on_stderr_and_status_two() {
         &["compare", "only-before"][..],
         &["compare", "before", "after", "extra"][..],
         &["compare", "--png"][..],
-        &["compare", "--png", "only-before"][..],
         &["compare", "--png", "before", "after", "extra"][..],
         &["mcp", "--compare", "only-before"][..],
     ] {

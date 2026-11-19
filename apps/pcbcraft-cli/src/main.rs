@@ -59,7 +59,7 @@ fn main() -> ExitCode {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
         [command, flag, before, after] if command == "compare" && flag == "--png" => compare::run_picture(Path::new(before), Path::new(after)),
-        [command, before, after] if command == "compare" && before != "--png" => compare::run(Path::new(before), Path::new(after)),
+        [command, before, after] if command == "compare" => compare::run(Path::new(before), Path::new(after)),
         [command, board, schematic] if command == "compare-design" => compare::run_design(Path::new(board), Path::new(schematic)),
         [command, flag, before, after] if command == "mcp" && flag == "--compare" => {
             compare::SavedBoards::open(Path::new(before), Path::new(after)).and_then(|boards| serve(Box::new(boards)))

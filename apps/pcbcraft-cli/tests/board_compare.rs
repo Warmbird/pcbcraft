@@ -40,6 +40,22 @@ fn compare(before: &Path, after: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("compare").args([before, after]).output().unwrap()
 }
 
+/// Preserve the existing two-path JSON invocation when the before filename equals the PNG flag.
+#[test]
+fn board_compare_accepts_a_literal_png_flag_as_the_before_filename() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = project(true);
+    let before = dir.path().join("--png");
+    let before_bytes = save(&session, &before);
+    save(&session, &dir.path().join("after.pc"));
+    let output = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).current_dir(dir.path()).args(["compare", "--png", "after.pc"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["objects"]["counts"], json!({"added":0,"removed":0,"changed":0}));
+    assert_eq!(fs::read(before).unwrap(), before_bytes);
+}
+
 /// Capture the raw PNG stream from the actual command, not an internal helper.
 fn compare_png(before: &Path, after: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).args(["compare", "--png"]).args([before, after]).output().unwrap()
