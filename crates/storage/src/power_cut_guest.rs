@@ -58,7 +58,7 @@ fn seed(root: &Path) {
     session.apply("project.new", &json!({"name":"Synthetic saved project"})).unwrap();
     let old = encode_documents(session.snapshot().unwrap()).unwrap();
     session.apply("project.rename", &json!({"name":"Synthetic newer project"})).unwrap();
-    session.apply("sheet.create", &json!({"name":"Added during replacement"})).unwrap();
+    session.apply("sheet.create", &json!({"name":"Added during replacement","expected_revision":session.revision()})).unwrap();
     let new = encode_documents(session.snapshot().unwrap()).unwrap();
     assert_ne!(old, new);
     for (name, docs) in [("old.pc", &old), ("new.pc", &new)] {

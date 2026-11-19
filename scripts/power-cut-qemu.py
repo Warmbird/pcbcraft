@@ -87,19 +87,22 @@ class Guest:
         """Do not cut a boot or failed save. Require the exact marker from this guest run."""
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
+            status = self.status(pid)
+            if status["exited"]:
+                raise RuntimeError(f"Writer exited before its cut: {self.output(status)}")
             try:
                 handle = self.request("guest-file-open", path=MARKER, mode="r")
             except AgentError:
-                status = self.status(pid)
-                if status["exited"]:
-                    raise RuntimeError(f"Writer exited before its cut: {self.output(status)}")
                 time.sleep(0.10)
                 continue
             try:
                 data = self.request("guest-file-read", handle=handle, count=256)
             finally:
                 self.request("guest-file-close", handle=handle)
-            if base64.b64decode(data.get("buf-b64", "")).decode() == phase:
+            if base64.b64decode(data.get("buf-b64", "")) == phase.encode():
+                status = self.status(pid)
+                if status["exited"]:
+                    raise RuntimeError(f"Writer exited before its cut: {self.output(status)}")
                 return
             time.sleep(0.10)
         raise RuntimeError(f"Guest never reached exact checkpoint {phase}")

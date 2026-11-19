@@ -79,7 +79,7 @@ impl Trace {
                 assert!(kind.is_file(), "nonregular fixture entry: {:?}", entry.path());
                 self.nodes.push(Node::File { durable: fs::read(entry.path()).unwrap().into(), pending: None });
             }
-            let Node::Dir { live, durable } = &mut self.nodes[parent] else { unreachable!("seed parent is not a directory") };
+            let Node::Dir { live, durable } = &mut self.nodes[parent] else { panic!("seed parent is not a directory") };
             live.insert(entry.file_name(), id);
             durable.insert(entry.file_name(), id);
         }
@@ -88,7 +88,7 @@ impl Trace {
     /// Resolve the working, not durable, name for the next operation in the save trace.
     fn live_id(&self, relative: &Path) -> Inode {
         relative.components().fold(0, |parent, component| {
-            let Node::Dir { live, .. } = &self.nodes[parent] else { unreachable!("file cannot contain a child") };
+            let Node::Dir { live, .. } = &self.nodes[parent] else { panic!("file cannot contain a child") };
             live[component.as_os_str()]
         })
     }
@@ -96,7 +96,7 @@ impl Trace {
     /// Return the working parent map used by one create, rename or unlink.
     fn live_parent(&mut self, relative: &Path) -> &mut Entries {
         let parent = self.live_id(relative.parent().unwrap());
-        let Node::Dir { live, .. } = &mut self.nodes[parent] else { unreachable!("file cannot contain a child") };
+        let Node::Dir { live, .. } = &mut self.nodes[parent] else { panic!("file cannot contain a child") };
         live
     }
 
@@ -124,13 +124,13 @@ impl Trace {
             }
             Op::Write(_, bytes) => {
                 let id = self.live_id(&relative);
-                let Node::File { pending, .. } = &mut self.nodes[id] else { unreachable!("write requires a file") };
+                let Node::File { pending, .. } = &mut self.nodes[id] else { panic!("write requires a file") };
                 assert!(pending.replace(Arc::from(bytes)).is_none(), "folder publication stages each file with one write");
                 self.last_write = Some(id);
             }
             Op::SyncFile(_) => {
                 let id = self.live_id(&relative);
-                let Node::File { durable, pending } = &mut self.nodes[id] else { unreachable!("file sync requires a file") };
+                let Node::File { durable, pending } = &mut self.nodes[id] else { panic!("file sync requires a file") };
                 *durable = pending.take().unwrap();
             }
             Op::Rename(from, _) => {
@@ -143,7 +143,7 @@ impl Trace {
             }
             Op::SyncDir(_) => {
                 let id = self.live_id(&relative);
-                let Node::Dir { live, durable } = &mut self.nodes[id] else { unreachable!("directory sync requires a directory") };
+                let Node::Dir { live, durable } = &mut self.nodes[id] else { panic!("directory sync requires a directory") };
                 durable.clone_from(live);
             }
         }
@@ -227,13 +227,13 @@ fn folder_save_opens_a_complete_project_after_every_simulated_power_cut() {
     let root = work.path().join("project");
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Saved project"})).unwrap();
-    session.apply("sheet.create", &json!({"name":"Old sheet"})).unwrap();
+    session.apply("sheet.create", &json!({"name":"Old sheet","expected_revision":session.revision()})).unwrap();
     let original = session.snapshot().unwrap();
     let old = encode_documents(original.clone()).unwrap();
     let old_sheet = original.sheets().find(|sheet| sheet.name == "Old sheet").unwrap().target.id();
-    session.apply("sheet.delete", &json!({"sheet":old_sheet.to_string()})).unwrap();
+    session.apply("sheet.delete", &json!({"sheet":old_sheet.to_string(),"expected_revision":session.revision()})).unwrap();
     session.apply("project.rename", &json!({"name":"New project"})).unwrap();
-    session.apply("sheet.create", &json!({"name":"New sheet"})).unwrap();
+    session.apply("sheet.create", &json!({"name":"New sheet","expected_revision":session.revision()})).unwrap();
     let new = encode_documents(session.snapshot().unwrap()).unwrap();
     assert!(old.keys().any(|key| !new.contains_key(key)));
     assert!(new.keys().any(|key| !old.contains_key(key)));
