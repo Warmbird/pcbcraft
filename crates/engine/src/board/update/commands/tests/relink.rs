@@ -1,0 +1,203 @@
+use super::*;
+use crate::SET_SYMBOL_FIELDS;
+
+/// Stable IDs win; only exact, unique, annotated references can recover a lost link.
+#[test]
+fn designator_pairing_distinguishes_ambiguous_and_ineligible_links() {
+    use crate::board::update::relink::unique_designators;
+    for (entries, expected) in [
+        (vec![(1, "R1")], vec![("R1", Some(1))]),
+        (vec![(1, "R1"), (2, "R1"), (3, "R1")], vec![("R1", None)]),
+        (vec![(1, "R1"), (2, "r1")], vec![("R1", Some(1)), ("r1", Some(2))]),
+        (vec![(1, "R?")], vec![]),
+    ] {
+        assert_eq!(unique_designators(entries), expected.into_iter().collect());
+    }
+    for (reference, relink) in [("R1", true), ("r1", false), ("R9", false)] {
+        let mut session = initialized();
+        let [old, stable]: [u64; 2] = session.project().unwrap().components.keys().copied().collect::<Vec<_>>().try_into().unwrap();
+        let new = replace_part(&mut session, old, reference);
+        let report = recovery(&mut session);
+        let changes = report["changes"]["components"].as_array().unwrap();
+        assert!(!changes.iter().any(|row| row["component"] == stable));
+        assert_eq!(changes.iter().any(|row| row["kind"] == "relinked" && row["component"] == new), relink);
+        assert_eq!(changes.iter().any(|row| row["kind"] == "removed" && row["component"] == old), !relink);
+    }
+}
+
+/// Recreate a captured part through ordinary commands with the same annotation but a fresh ID.
+fn replace_part(session: &mut Session, old: u64, reference: &str) -> u64 {
+    let symbol = session.project().unwrap().symbols.iter().find(|symbol| symbol.component == old).unwrap();
+    let (id, x_nm, y_nm) = (symbol.id(), symbol.position.x_nm, symbol.position.y_nm);
+    edit(session, DELETE_SYMBOL, json!({"symbol":id}));
+    edit(session, PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":y_nm}));
+    let new = *session.project().unwrap().components.last_key_value().unwrap().0;
+    let symbol = session.project().unwrap().symbols.iter().find(|symbol| symbol.component == new).unwrap().id();
+    edit(session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":"1k","rotation":0}));
+    new
+}
+
+/// Review the opt-in recovery mode and prove that its response is a dry run.
+fn recovery(session: &mut Session) -> Value {
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let report = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"relink_by_designator":true})).unwrap();
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    report["board_update_preview"].clone()
+}
+
+/// Connect two live parts through their actual stable symbol IDs.
+fn connect(session: &mut Session, ids: [u64; 2]) {
+    let [first, second] = ids.map(|id| session.project().unwrap().symbols.iter().find(|symbol| symbol.component == id).unwrap().id());
+    edit(session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+}
+
+/// Attach an authored net label to a real terminal, not a generated display name.
+fn name_net(session: &mut Session, id: u64) {
+    let project = session.project().unwrap();
+    let symbol = project.symbols.iter().find(|symbol| symbol.component == id).unwrap();
+    let terminal = symbol.terminals().into_iter().find(|terminal| terminal.number() == "1").unwrap();
+    let at = project.terminal_position(terminal).unwrap();
+    edit(session, crate::net_labels::ADD, json!({"name":"RECOVERED","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+}
+
+/// Both stripped links recover without add/remove rows; placement, accepted nets and undo survive.
+#[test]
+fn relink_recovers_every_stripped_id_without_additions_or_removals() {
+    let mut session = super::super::super::tests::fixture();
+    let old: [u64; 2] = session.project().unwrap().components.keys().copied().collect::<Vec<_>>().try_into().unwrap();
+    connect(&mut session, old);
+    name_net(&mut session, old[0]);
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    assert_eq!(session.project().unwrap().board.baseline.as_ref().unwrap().net_name(0).as_deref(), Some("RECOVERED"));
+    let physical = session.project().unwrap().board.footprints().to_vec();
+    let new = [replace_part(&mut session, old[0], "R1"), replace_part(&mut session, old[1], "R2")];
+    connect(&mut session, new);
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&before).unwrap());
+    let ordinary = plan(&mut session);
+    assert_eq!(ordinary["changes"]["components"].as_array().unwrap().len(), 4);
+    assert_eq!(ordinary["changes"]["components"][0]["kind"], "added");
+    assert_eq!(ordinary["changes"]["components"][3]["kind"], "removed");
+    let report = recovery(&mut session);
+    assert_eq!(
+        report["changes"]["components"],
+        json!([
+            {"kind":"relinked","previous_part_instance":old[0],"component":new[0]},
+            {"kind":"relinked","previous_part_instance":old[1],"component":new[1]}
+        ])
+    );
+    assert_eq!(report["changes"]["removed_nets"], json!([]));
+    assert_eq!(report["changes"]["added_nets"], json!([]));
+    assert_eq!(report["changes"]["blockers"], json!([]));
+    assert_eq!(report["removal_safety"]["unblocked_removals"], 0);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    let revision = session.revision();
+    let replaced = session.apply(APPLY_UPDATE, &json!({"plan_token":ordinary["plan_token"],"expected_revision":revision})).unwrap_err();
+    assert!(replaced.to_string().contains("unknown or replaced board update preview"), "{replaced}");
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    assert_eq!(session.revision(), revision + 1);
+    let next = session.snapshot().unwrap();
+    for (mut expected, id) in physical.into_iter().zip(new) {
+        expected.component = id;
+        let actual = next.board.footprints().iter().find(|footprint| footprint.component == id).unwrap();
+        assert_eq!(actual, &expected);
+    }
+    assert_eq!(next.board.baseline.as_ref().unwrap().nets[0].terminals.iter().map(|terminal| terminal.component).collect::<Vec<_>>(), new);
+    let after = encode_documents(next).unwrap();
+    assert_eq!(encode_documents(decode_documents(&after).unwrap()).unwrap(), after);
+    assert_eq!(plan(&mut session)["changes"]["components"], json!([]));
+    edit(&mut session, "edit.undo", json!({}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A regenerated display name remains a separately reported net difference,
+/// grouped with the recovered links so deferring it keeps accepted names intact.
+#[test]
+fn relink_preserves_review_of_regenerated_net_display_names() {
+    let mut session = super::super::super::tests::fixture();
+    let old: [u64; 2] = session.project().unwrap().components.keys().copied().collect::<Vec<_>>().try_into().unwrap();
+    connect(&mut session, old);
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let new = [replace_part(&mut session, old[0], "R1"), replace_part(&mut session, old[1], "R2")];
+    connect(&mut session, new);
+    let report = recovery(&mut session);
+    let removed = report["changes"]["removed_nets"].as_array().unwrap();
+    let added = report["changes"]["added_nets"].as_array().unwrap();
+    assert_eq!((removed.len(), added.len()), (1, 1));
+    assert_eq!(removed[0]["terminals"], added[0]["terminals"]);
+    assert_eq!(removed[0]["names"], json!([]));
+    assert_eq!(added[0]["names"], json!([]));
+    assert_ne!(removed[0]["display_name"], added[0]["display_name"]);
+    let choices = report["change_choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 4);
+    assert!(choices.iter().all(|choice| choice["id"] == choices[0]["id"]));
+}
+
+/// Explicit conflicting package intent does not establish correspondence by name.
+#[test]
+fn relink_does_not_adopt_a_different_pinned_package() {
+    let mut session = initialized();
+    let old = *session.project().unwrap().components.first_key_value().unwrap().0;
+    let new = replace_part(&mut session, old, "R1");
+    let package = crate::board::definition::basic_components("resistor-0603").unwrap();
+    edit(
+        &mut session,
+        ASSIGN_FOOTPRINT,
+        json!({"component":format!("component-{new}"),"library":package.library,
+            "definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+    );
+    let report = recovery(&mut session);
+    assert_eq!(report["changes"]["components"], json!([{"kind":"added","component":new},{"kind":"removed","component":old}]));
+}
+
+/// Bound the opt-in plan to one row per recovered part on a populated synthetic board.
+#[test]
+fn relink_review_stays_one_row_per_part_on_a_populated_board() {
+    let mut session = removal_fixture(80, false);
+    let old: Vec<_> = session.project().unwrap().components.iter().map(|(&id, part)| (id, part.reference.clone())).collect();
+    for (id, reference) in old {
+        replace_part(&mut session, id, &reference);
+    }
+    let report = recovery(&mut session);
+    let rows = report["changes"]["components"].as_array().unwrap();
+    assert_eq!(rows.len(), 80);
+    assert!(rows.iter().all(|row| row["kind"] == "relinked"));
+    assert_eq!(report["change_choices"].as_array().unwrap().len(), rows.len());
+    assert_eq!(report["removal_safety"]["unblocked_removals"], 0);
+}
+
+/// Turning off a relink leaves its prior ID, package and accepted connectivity intact.
+#[test]
+fn relink_choice_can_be_deferred_with_dependent_net_changes() {
+    let mut session = super::super::super::tests::fixture();
+    let old: [u64; 2] = session.project().unwrap().components.keys().copied().collect::<Vec<_>>().try_into().unwrap();
+    connect(&mut session, old);
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let new = [replace_part(&mut session, old[0], "R1"), replace_part(&mut session, old[1], "R2")];
+    let independent = stage_parts(&mut session, 1, true)[0];
+    let report = recovery(&mut session);
+    let changes = report["changes"]["components"].as_array().unwrap();
+    assert_eq!(changes[0]["component"], independent);
+    assert_eq!(changes[1]["component"], new[0]);
+    assert_eq!(changes[2]["component"], new[1]);
+    let group = &report["change_choices"][1]["id"];
+    assert_eq!(group, &report["change_choices"][2]["id"]);
+    assert_eq!(group, &report["change_choices"][3]["id"]);
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[group,report["change_choices"][0]["id"]]}));
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    let report = recovery(&mut session);
+    let group = &report["change_choices"][1]["id"];
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[group]}));
+    let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert!(baseline.components.contains_key(&independent));
+    assert!(old.iter().all(|id| baseline.components.contains_key(id)));
+    assert!(new.iter().all(|id| !baseline.components.contains_key(id)));
+    assert_eq!(baseline.nets[0].terminals.iter().map(|key| key.component).collect::<Vec<_>>(), old);
+    let residual = recovery(&mut session);
+    assert_eq!(residual["changes"]["components"].as_array().unwrap().len(), 2);
+}

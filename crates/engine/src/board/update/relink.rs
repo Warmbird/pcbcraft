@@ -1,0 +1,80 @@
+//! Opt-in recovery of missing correspondence without inferring new physical package intent.
+
+use super::{Baseline, Package};
+use crate::Project;
+use std::collections::BTreeMap;
+
+/// Index exact, annotated references; a duplicate poisons the key on that side.
+pub(super) fn unique_designators<'a>(parts: impl IntoIterator<Item = (u64, &'a str)>) -> BTreeMap<&'a str, Option<u64>> {
+    let mut unique = BTreeMap::new();
+    for (id, reference) in parts {
+        if !reference.contains('?') {
+            unique.entry(reference).and_modify(|entry| *entry = None).or_insert(Some(id));
+        }
+    }
+    unique
+}
+
+/// Match only orphaned accepted parts to unmatched live parts. Both designators
+/// must be unique in their whole source, and recovery must preserve the pinned
+/// symbol, package and mapping. An explicit different package remains ordinary
+/// update work, not authority to move the old physical correspondence.
+pub(super) fn pairs(project: &Project, accepted: &Baseline, desired: &mut BTreeMap<u64, Package>) -> BTreeMap<u64, u64> {
+    // Relinking requires captured display names; do not derive them from remapped IDs.
+    if accepted.nets.iter().any(|net| net.display_name.is_none()) {
+        return BTreeMap::new();
+    }
+    let old = unique_designators(accepted.components.iter().map(|(&id, part)| (id, part.reference.as_str())));
+    let live = unique_designators(project.components.iter().map(|(&id, part)| (id, part.reference.as_str())));
+    let mut pairs = BTreeMap::new();
+    for (reference, old) in old {
+        let (Some(old), Some(&Some(new))) = (old, live.get(reference)) else { continue };
+        if project.components.contains_key(&old)
+            || accepted.components.contains_key(&new)
+            || !project.component_is_board_eligible(new)
+            || project.board.by_component.contains_key(&new)
+        {
+            continue;
+        }
+        let previous = &accepted.components[&old];
+        let current = &project.components[&new].definition;
+        let Some(package) = &previous.package else { continue };
+        if package.library.is_none()
+            || previous.library != current.library
+            || previous.definition != current.id
+            || previous.revision != current.revision()
+            || desired.get(&new).is_some_and(|choice| choice != package)
+        {
+            continue;
+        }
+        desired.entry(new).or_insert_with(|| package.clone());
+        pairs.insert(old, new);
+    }
+    pairs
+}
+
+/// Re-key accepted membership in a disposable baseline. The caller supplies a
+/// one-to-one map between disjoint ID sets, including when reversing skipped pairs.
+pub(super) fn remap(baseline: &mut Baseline, pairs: &BTreeMap<u64, u64>) {
+    if pairs.is_empty() {
+        return;
+    }
+    for (old, new) in pairs {
+        if let Some(part) = baseline.components.remove(old) {
+            baseline.components.insert(*new, part);
+        }
+    }
+    for net in &mut baseline.nets {
+        let mut changed = false;
+        for terminal in &mut net.terminals {
+            if let Some(&new) = pairs.get(&terminal.component) {
+                terminal.component = new;
+                changed = true;
+            }
+        }
+        if changed {
+            net.terminals.sort_unstable();
+        }
+    }
+    baseline.nets.sort_unstable_by(|left, right| left.terminals.cmp(&right.terminals));
+}

@@ -663,7 +663,7 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
         Backend,
         live::{Editor, call_editor},
     };
-    use pcbcraft_engine::{APPLY_UPDATE, ASSIGN_FOOTPRINT, PREVIEW_UPDATE};
+    use pcbcraft_engine::{APPLY_UPDATE, ASSIGN_FOOTPRINT, DELETE_SYMBOL, INITIALIZE_UPDATE_BASELINE, PREVIEW_UPDATE, SET_SYMBOL_FIELDS};
     struct OpenEditor {
         session: Session,
         blocked: bool,
@@ -691,6 +691,12 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let component = setup.inspect()["project"]["components"][0]["id"].clone();
     let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
     setup.apply(ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()})).unwrap();
+    setup.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":setup.revision()})).unwrap();
+    let old = setup.project().unwrap().symbols()[0].id();
+    setup.apply(DELETE_SYMBOL, &json!({"symbol":old,"expected_revision":setup.revision()})).unwrap();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let new = setup.project().unwrap().symbols()[0].id();
+    setup.apply(SET_SYMBOL_FIELDS, &json!({"symbol":new,"reference":"R1","value":"1k","expected_revision":setup.revision()})).unwrap();
     let snapshot = setup.snapshot().unwrap();
     let mut headless = Headless::with_project(snapshot.clone());
     let mut session = Session::default();
@@ -699,9 +705,11 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let before = headless.call("project.inspect", json!({})).unwrap();
     let revision = before["revision"].clone();
     assert_eq!(editor.session.revision(), revision.as_u64().unwrap());
-    let params = json!({"command":PREVIEW_UPDATE,"params":{"expected_revision":revision},"inspect":false});
+    let params = json!({"command":PREVIEW_UPDATE,"params":{"expected_revision":revision,"relink_by_designator":true},"inspect":false});
     let headless_report = headless.call("engine.execute", params.clone()).unwrap()["board_update_preview"].clone();
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap()["board_update_preview"].clone();
+    assert_eq!(headless_report["changes"]["components"].as_array().unwrap().len(), 1);
+    assert_eq!(headless_report["changes"]["components"][0]["kind"], "relinked");
     assert_eq!(headless_report["changes"], live_report["changes"]);
     assert_eq!(headless_report["change_choices"], live_report["change_choices"]);
     assert_eq!(headless_report["source"]["content_digest"], live_report["source"]["content_digest"]);

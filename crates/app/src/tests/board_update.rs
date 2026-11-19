@@ -179,6 +179,34 @@ fn selective_apply_checkbox_leaves_assignment_pending() {
     assert_eq!(h.state().session.project().unwrap().footprint_assignments()[1]["pending_update"], true);
 }
 
+/// Toggle recovery in a short real dialog, review its selectable row and Apply once.
+#[test]
+fn relink_by_designator_is_an_opt_in_review_in_the_dialog() {
+    let mut h = fixture(true);
+    place_first(&mut h, 3_000_000, 4_000_000);
+    edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let old = h.state().session.project().unwrap().symbols()[0].id();
+    edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":old}));
+    edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"1k"}));
+    h.set_size(egui::vec2(1150.0, 570.0));
+    let before = h.state().session.revision();
+    open(&mut h);
+    let ordinary = h.state().session.cached_board_update().unwrap().plan_token;
+    click(&mut h, "Relink by designator");
+    assert_ne!(h.state().session.cached_board_update().unwrap().plan_token, ordinary);
+    assert_eq!(h.state().session.revision(), before);
+    let row = "Relink footprint for R1: basic-components / resistor-0402 · r4.";
+    click(&mut h, row);
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    click(&mut h, row);
+    click(&mut h, "Place new footprints after updating");
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), before + 1);
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().footprints().count(), 1);
+}
+
 /// Require explicit confirmation in a short host and clear it after changing checked rows.
 #[test]
 fn over_limit_removals_require_fresh_dialog_confirmation() {

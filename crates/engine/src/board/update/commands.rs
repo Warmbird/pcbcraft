@@ -1,7 +1,7 @@
 //! Session-owned authority for bounded, nonpersistent board-update previews.
 
 use super::{
-    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_selected_candidate, preview,
+    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_selected_candidate, preview, relink,
     selection::Selection,
 };
 use crate::{CommandError, Project, Session};
@@ -30,8 +30,10 @@ pub(crate) struct CachedPlan {
     revision: u64,
     opening: u64,
     snapshot: Arc<Project>,
+    // Compared in the proposed ID space; original authority stays in snapshot.
     accepted: Arc<Baseline>,
     proposed: Baseline,
+    has_relinks: bool,
     changes: Preview,
     selection: Selection,
     removal_safety: RemovalSafety,
@@ -149,6 +151,28 @@ impl CachedPlan {
             && session.project.as_ref().is_some_and(|project| Arc::ptr_eq(project, &self.snapshot))
     }
 
+    /// Build the selected input, reversing only the skipped pairs. Changed nets
+    /// touching a pair share its choice; unchanged nets can retain either address.
+    fn accept_relinks(&self, excluded: &BTreeSet<u32>) -> Result<Option<Project>, String> {
+        let accepted = self.snapshot.board.baseline.as_deref().ok_or("relinked update requires the original accepted board baseline")?;
+        let mut recovered = BTreeMap::new();
+        let mut skipped = BTreeMap::new();
+        for (row, change) in self.changes.components.iter().enumerate() {
+            if let ComponentChange::Relinked { previous_part_instance, component } = *change {
+                if self.selection.includes(row, excluded) {
+                    recovered.insert(previous_part_instance, component);
+                } else {
+                    skipped.insert(component, previous_part_instance);
+                }
+            }
+        }
+        let selected = self.selection.baseline(&self.accepted, &self.proposed, &self.changes, excluded)?;
+        let Some(mut selected) = selected else { return Ok(None) };
+        let preserve_intent = !skipped.is_empty() || selected != self.proposed;
+        relink::remap(&mut selected, &skipped);
+        apply_selected_candidate(&self.snapshot, accepted, &selected, preserve_intent, &recovered).map(Some)
+    }
+
     /// Borrow the complete report for size checking or explicit preview inspection.
     fn report(&self) -> BoardUpdatePreview<'_> {
         BoardUpdatePreview {
@@ -194,7 +218,7 @@ impl Session {
         self.check_revision(params)?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let source = super::capture_source(&snapshot)?;
-        let accepted = if let Some(baseline) = &snapshot.board.baseline {
+        let mut accepted = if let Some(baseline) = &snapshot.board.baseline {
             Arc::clone(baseline)
         } else if snapshot.board.footprints().is_empty() {
             let target = snapshot.board_target().ok_or_else(|| CommandError::Unavailable("no physical board is available".into()))?;
@@ -204,8 +228,21 @@ impl Session {
                 "Initialize the existing board's accepted baseline before previewing changes; its earlier accepted history is unavailable.".into(),
             ));
         };
-        let proposed = Baseline::proposed(&snapshot, &Baseline::current_choices(&snapshot), source).map_err(CommandError::InvalidParams)?;
-        let changes = preview(&accepted, &proposed).map_err(CommandError::InvalidParams)?;
+        let mut desired = Baseline::current_choices(&snapshot);
+        let recovered = if params.get("relink_by_designator").and_then(Value::as_bool) == Some(true) && !accepted.components.is_empty() {
+            relink::pairs(&snapshot, &accepted, &mut desired)
+        } else {
+            BTreeMap::new()
+        };
+        let has_relinks = !recovered.is_empty();
+        let proposed = Baseline::proposed(&snapshot, &desired, source).map_err(CommandError::InvalidParams)?;
+        if has_relinks {
+            relink::remap(Arc::make_mut(&mut accepted), &recovered);
+        }
+        let mut changes = preview(&accepted, &proposed).map_err(CommandError::InvalidParams)?;
+        changes
+            .components
+            .extend(recovered.iter().map(|(&previous_part_instance, &component)| ComponentChange::Relinked { previous_part_instance, component }));
         let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
         let removal_safety = RemovalSafety::new(accepted.components.len(), &changes, &selection);
         let plan = CachedPlan {
@@ -215,6 +252,7 @@ impl Session {
             snapshot,
             accepted,
             proposed,
+            has_relinks,
             changes,
             selection,
             removal_safety,
@@ -253,11 +291,18 @@ impl Session {
                 safety.accepted_parts, safety.limit
             )));
         }
-        let next = if let Some(excluded) = &excluded {
+        let next = if plan.has_relinks {
+            let empty = BTreeSet::new();
+            let Some(next) = plan.accept_relinks(excluded.as_ref().unwrap_or(&empty)).map_err(CommandError::InvalidParams)? else {
+                self.update_plan = None;
+                return Ok(());
+            };
+            Ok(next)
+        } else if let Some(excluded) = &excluded {
             let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, excluded).map_err(CommandError::InvalidParams)?;
             match selected {
                 Some(selected) if selected == plan.proposed => apply_candidate(&plan.snapshot, &plan.accepted, &selected).map(|(next, _)| next),
-                Some(selected) => apply_selected_candidate(&plan.snapshot, &plan.accepted, &selected),
+                Some(selected) => apply_selected_candidate(&plan.snapshot, &plan.accepted, &selected, true, &BTreeMap::new()),
                 None => {
                     self.update_plan = None;
                     return Ok(());

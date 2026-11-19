@@ -48,9 +48,14 @@ selected package take precedence, and every default remains editable. Terminal
 functions stay visible beside the controls.
 The current placement option controls whether acceptance starts the cursor tool;
 turning it off leaves the updated report open so placement can resume later.
-Reference/value fields remain shared project data. Reference-based relinking,
-group transfer and selective field synchronization are not options in this dialog.
-It does not remove locked footprints.
+Reference/value fields remain shared project data. Group transfer and selective
+field synchronization are not options in this dialog. It does not remove locked
+footprints.
+
+Use **Relink by designator** only to recover lost part IDs. It is off whenever
+the dialog opens. Changing the option starts a fresh preview and resets earlier
+checkbox choices and removal confirmation. Review the proposed relinks before
+applying them.
 
 If the checked changes would exceed the removal limit, the dialog shows the
 count and disables **Update PCB** until you uncheck enough removals or check
@@ -84,7 +89,8 @@ altering history or consuming an update preview token.
 
 ## Preview and Apply
 
-`pcb.preview_update` takes `board` and `expected_revision`. It freezes the
+`pcb.preview_update` takes `board`, `expected_revision` and optional
+`relink_by_designator` (default `false`). It freezes the
 current authored input and returns `board_update_preview` with an opaque
 `plan_token`, captured source identity, complete component/connectivity changes
 and package blockers. `removal_safety` gives the count of previously `accepted_parts`, the
@@ -101,6 +107,21 @@ blocker in the report, such as a missing package.
 Nets compare by membership, authored names, origin and the name the board shows.
 A baseline saved before `/4` shows each net under its smallest authored name, so a
 named net whose membership is unchanged is not proposed again after reopening.
+
+Stable IDs always win. In recovery mode an accepted part whose ID is missing
+from the live project can pair with a board-eligible live part not already in
+accepted state. The designator must match exactly (including case), be unique
+on both sides and have no `?` placeholder. The pinned symbol revision must
+match and any explicitly chosen package and mapping must equal the accepted
+ones. Recovery requires pinned packages and captured net display names.
+Other parts remain ordinary update rows; recovery does not infer a new
+package or guess between duplicate matches. A `relinked` change gives
+`previous_part_instance` and the live `component`; its accepted metadata is
+shown under the live component key for comparison. Changed nets that touch
+that link share its choice. Apply retains the existing footprint ID, pose,
+package, lock and board-local geometry, and adopts the new schematic address.
+The accepted links use the existing saved records; the recovery option itself
+is not saved.
 
 `pcb.apply_update` takes the same board, current `expected_revision` and the
 preview's `plan_token`. It revalidates the immutable input, constructs the complete

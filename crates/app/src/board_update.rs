@@ -34,6 +34,7 @@ pub(super) struct Edit {
     stale: bool,
     error: Option<String>,
     place_new_footprints: bool,
+    relink_by_designator: bool,
     filters: form::Filters,
     excluded: BTreeSet<u32>,
     selected_removals: usize,
@@ -135,6 +136,7 @@ impl PcbApp {
             stale: false,
             error: None,
             place_new_footprints: true,
+            relink_by_designator: false,
             filters: form::Filters::default(),
             excluded: BTreeSet::new(),
             selected_removals: 0,
@@ -166,7 +168,9 @@ impl PcbApp {
         }
         let board = edit.board.ok_or("Create a board before reviewing changes.")?;
         let source = self.views.view(edit.source.view()).and_then(|view| view.input(&self.session)).ok_or("The source pane is unavailable.")?;
-        self.session.apply(PREVIEW_UPDATE, &json!({"board":board.board,"expected_revision":source.revision})).map_err(|error| error.to_string())?;
+        self.session
+            .apply(PREVIEW_UPDATE, &json!({"board":board.board,"expected_revision":source.revision,"relink_by_designator":edit.relink_by_designator}))
+            .map_err(|error| error.to_string())?;
         let preview = self.session.cached_board_update().ok_or("The update preview is unavailable. Review again.")?;
         edit.plan = Some(preview.plan_token);
         edit.source = source;
@@ -286,6 +290,10 @@ impl PcbApp {
                         }
                     }
                     Phase::Review => {
+                        if pcbcraft_chrome::controls::checkbox(ui, &mut edit.relink_by_designator, "Relink by designator").changed() {
+                            action = Action::Review;
+                        }
+                        ui.label("For lost IDs only. Changing this option starts a fresh review and resets unchecked choices.");
                         if let Some(preview) = preview.as_ref().filter(|_| current_plan) {
                             form::options(ui, &mut edit.place_new_footprints);
                             if !preview.changes.is_noop() {
@@ -336,7 +344,7 @@ impl PcbApp {
                 ui.label(shell::error(error));
             }
         });
-        if response.primary {
+        if response.primary && !matches!(action, Action::Review) {
             action = match edit.phase {
                 Phase::Create => Action::Create,
                 Phase::Initialize => Action::Initialize,
@@ -560,6 +568,7 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
         let (id, verb) = match change {
             ComponentChange::Added { component } => (*component, "Add footprint"),
             ComponentChange::Removed { component } => (*component, "Remove footprint"),
+            ComponentChange::Relinked { component, .. } => (*component, "Relink footprint for"),
             ComponentChange::Definition { component } => (*component, "Update symbol definition for"),
             ComponentChange::Package { component } => (*component, "Replace footprint for"),
             ComponentChange::Mapping { component } => (*component, "Update pin mapping for"),

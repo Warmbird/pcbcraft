@@ -101,6 +101,10 @@ remove more than ten previously accepted parts or a quarter of them, whichever
 limit is higher. `pcb.apply_update` requires `confirm_removals: true` in that
 case (command API version 2); confirmation does not override footprint locks.
 
+Update PCB can also review opt-in recovery of missing part links by exact,
+unique designator, keeping compatible footprints in place. The same option is
+available as `relink_by_designator` on `pcb.preview_update`.
+
 Agents can plan a route before adding it: `pcb.plan_route` returns H/V/45° points
 on one copper layer that go round existing pads, tracks and vias, locked or not,
 keeping the effective track width, net-class clearances and board-edge clearance.

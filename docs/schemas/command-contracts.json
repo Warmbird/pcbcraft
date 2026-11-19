@@ -8452,6 +8452,9 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "relink_by_designator": {
+            "type": "boolean"
           }
         },
         "required": [

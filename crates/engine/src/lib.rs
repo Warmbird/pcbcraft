@@ -2213,7 +2213,16 @@ const CATALOG: &[Command] = &[
         id: PREVIEW_UPDATE,
         title: "Preview Board Update",
         summary: "Freeze a complete schematic-to-board change list and issue a session-local Apply token without changing the design or history.",
-        params: &[BOARD, EXPECTED_REVISION],
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                required: false,
+                name: "relink_by_designator",
+                summary: "Offer recovery of missing correspondence using exact, unique designators and compatible packages; default false",
+                kind: ParamKind::Flag,
+            },
+        ],
     },
     Command {
         id: APPLY_UPDATE,

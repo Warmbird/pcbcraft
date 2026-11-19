@@ -28,6 +28,7 @@ mod commands;
 pub(crate) use codec::BaselineEncoding;
 pub(crate) use commands::CachedPlan;
 pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE, RemovalSafety};
+mod relink;
 mod selection;
 pub use selection::ChangeChoice;
 
@@ -662,11 +663,26 @@ pub(crate) fn capture_source(project: &Project) -> Result<SourceCapture, crate::
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ComponentChange {
-    Added { component: u64 },
-    Removed { component: u64 },
-    Definition { component: u64 },
-    Package { component: u64 },
-    Mapping { component: u64 },
+    Added {
+        component: u64,
+    },
+    Removed {
+        component: u64,
+    },
+    /// Recover correspondence without replacing the physical footprint.
+    Relinked {
+        previous_part_instance: u64,
+        component: u64,
+    },
+    Definition {
+        component: u64,
+    },
+    Package {
+        component: u64,
+    },
+    Mapping {
+        component: u64,
+    },
 }
 
 impl ComponentChange {
@@ -675,6 +691,7 @@ impl ComponentChange {
         match *self {
             Self::Added { component }
             | Self::Removed { component }
+            | Self::Relinked { component, .. }
             | Self::Definition { component }
             | Self::Package { component }
             | Self::Mapping { component } => component,
@@ -800,22 +817,30 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
         project.board.footprints().get(*project.board.by_component.get(component)?)
     });
     super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())?;
-    Ok((install_candidate(project, proposed, false)?, proposed.clone()))
+    Ok((install_candidate(project, proposed, false, &BTreeMap::new())?, proposed.clone()))
 }
 
-/// Build a detached subset of a current, session-owned plan and check its pinned assets.
-/// The Apply command checks the bounded native encoding before publishing the candidate.
-fn apply_selected_candidate(project: &Project, accepted: &Baseline, selected: &Baseline) -> Result<Project, String> {
+/// Validate the actual predecessor and build a detached candidate from the current plan.
+/// Apply checks the bounded native encoding before publishing the candidate.
+fn apply_selected_candidate(
+    project: &Project,
+    accepted: &Baseline,
+    selected: &Baseline,
+    preserve_intent: bool,
+    recovered: &BTreeMap<u64, u64>,
+) -> Result<Project, String> {
     validate_predecessor(project, accepted)?;
     selected.validate_assets(project)?;
-    // Selected removals follow the same Apply-time lock rule as a complete update.
-    let removed_placements = project
-        .board
-        .footprints()
-        .iter()
-        .filter(|footprint| footprint.schematic_owner().is_some_and(|owner| !selected.components.contains_key(&owner)));
+    // Selected removals follow the same Apply-time lock rule as a complete
+    // update. A recovered placement is retained under its new address.
+    let removed_placements = project.board.footprints().iter().filter(|footprint| {
+        footprint.schematic_owner().is_some_and(|owner| {
+            let component = recovered.get(&owner).unwrap_or(&owner);
+            !selected.components.contains_key(component)
+        })
+    });
     super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())?;
-    install_candidate(project, selected, true)
+    install_candidate(project, selected, preserve_intent, recovered)
 }
 
 /// An update must not overwrite geometry whose package contradicts its predecessor.
@@ -826,11 +851,20 @@ fn validate_predecessor(project: &Project, accepted: &Baseline) -> Result<(), St
     Ok(())
 }
 
-/// Publish physical changes into a detached project. A selective acceptance
-/// leaves any unaccepted live package intent in place for the next review.
-fn install_candidate(project: &Project, proposed: &Baseline, preserve_intent: bool) -> Result<Project, String> {
+/// Publish physical changes into a detached project. Recovered links keep the
+/// footprint IDs used by board-local geometry; a subset retains deferred intent.
+fn install_candidate(project: &Project, proposed: &Baseline, preserve_intent: bool, recovered: &BTreeMap<u64, u64>) -> Result<Project, String> {
     let mut next = project.clone();
     let board = Arc::make_mut(&mut next.board);
+    if !recovered.is_empty() {
+        for footprint in &mut board.footprints {
+            if let Some(owner) = footprint.schematic_owner()
+                && let Some(&component) = recovered.get(&owner)
+            {
+                footprint.component = component;
+            }
+        }
+    }
     board.footprints.retain(|footprint| footprint.schematic_owner().is_none_or(|owner| proposed.components.contains_key(&owner)));
     board.reindex_footprints();
     for footprint in &mut board.footprints {

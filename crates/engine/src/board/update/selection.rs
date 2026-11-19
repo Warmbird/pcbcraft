@@ -1,6 +1,6 @@
 //! Token-local choices for the changes already reported by the board update planner.
 
-use super::{Baseline, NetState, Preview};
+use super::{Baseline, ComponentChange, NetState, Preview};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,8 +31,12 @@ impl Selection {
         let count = added_start + changes.added_nets.len();
         let mut groups = Groups((0..count).collect());
         let mut parts = BTreeMap::new();
+        let mut relinked = BTreeSet::new();
         for (row, change) in changes.components.iter().enumerate() {
             let component = change.component();
+            if matches!(change, ComponentChange::Relinked { .. }) {
+                relinked.insert(component);
+            }
             if let Some(other) = parts.insert(component, row) {
                 groups.join(row, other);
             }
@@ -48,9 +52,12 @@ impl Selection {
                     let has_terminal = |baseline: &Baseline| {
                         baseline.components.get(&key.component).is_some_and(|part| part.terminals.binary_search(&key.terminal).is_ok())
                     };
-                    // An unnamed singleton exists only for a multi-land pin, so
-                    // its validity can also depend on the package mapping row.
-                    if has_terminal(before) != has_terminal(after) || (net.terminals.len() == 1 && net.names.is_empty()) {
+                    // A deferred relink retains old accepted connectivity. An unnamed
+                    // singleton can also depend on a multi-land package mapping.
+                    if relinked.contains(&key.component)
+                        || has_terminal(before) != has_terminal(after)
+                        || (net.terminals.len() == 1 && net.names.is_empty())
+                    {
                         groups.join(row, part_row);
                     }
                 }
@@ -90,6 +97,11 @@ impl Selection {
         Ok(())
     }
 
+    /// Whether this row's whole dependency group may be accepted.
+    pub(super) fn includes(&self, row: usize, excluded: &BTreeSet<u32>) -> bool {
+        self.choices.get(row).is_some_and(|choice| choice.blocked_by.is_none() && !excluded.contains(&choice.id))
+    }
+
     /// Build the accepted subset from the frozen predecessor and proposal using
     /// validated choice IDs. The physical transaction still validates the candidate.
     pub(super) fn baseline(
@@ -99,7 +111,7 @@ impl Selection {
         changes: &Preview,
         excluded: &BTreeSet<u32>,
     ) -> Result<Option<Baseline>, String> {
-        let included = |row: usize| self.choices.get(row).is_some_and(|choice| choice.blocked_by.is_none() && !excluded.contains(&choice.id));
+        let included = |row: usize| self.includes(row, excluded);
         if !(0..self.choices.len()).any(included) {
             return Ok(None);
         }
