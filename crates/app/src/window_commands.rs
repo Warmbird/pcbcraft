@@ -1918,7 +1918,7 @@ mod live {
                 return Err(Failure::from("Use app.library_view for definition selection and navigation."));
             }
             self.reveal_schematic_object(view, object, revision)?;
-            self.repaint_editors(ctx);
+            self.finish_window_command(ctx);
             Ok(())
         }
 
@@ -2449,11 +2449,16 @@ mod live {
                 }
                 _ => return Err(format!("`{id}` can't run now")),
             }
+            self.finish_window_command(ctx);
+            Ok(())
+        }
+
+        /// Synchronize focus for immediate inspection and repaint after a successful view change.
+        fn finish_window_command(&mut self, ctx: &Context) {
             debug_assert!(self.views.host == self.views.main);
             self.sync_library_focus();
             self.repaint_editors(ctx);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
-            Ok(())
         }
     }
 

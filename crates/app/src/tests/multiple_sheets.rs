@@ -22,8 +22,8 @@ fn sheet_harness(width: f32) -> Harness<'static, PcbApp> {
 }
 
 /// Reveal twelve known result IDs across three sheets through live dispatch, without changing
-/// the document or history. Refusals are typed, and a hidden canvas waits to pan until it paints.
-/// This fixture supplies the IDs directly; it does not test finding them.
+/// the document or history. A hidden canvas waits to pan until it paints, but focus is reported
+/// immediately and refusals are typed. The fixture supplies IDs directly; it does not test finding them.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn reveal_schematic_objects_across_three_sheets_preserves_history() {
@@ -116,6 +116,21 @@ fn reveal_schematic_objects_across_three_sheets_preserves_history() {
         assert!(center["x_nm"].as_i64().unwrap().abs_diff(*x_nm) <= 8, "{center}");
         assert!(center["y_nm"].as_i64().unwrap().abs_diff(*y_nm) <= 8, "{center}");
     }
+    let project_view = h.state().views.active.id();
+    let split = live(
+        h.state_mut(),
+        "engine.execute",
+        json!({"command":"app.set_workspace","params":{"view":project_view.0,"workspace":"symbol_editor","placement":"beside"}}),
+    )
+    .unwrap();
+    assert_eq!(split["windows"][0]["main"], true);
+    assert_eq!(split["windows"][0]["split"], true);
+    assert_ne!(split["windows"][0]["focused_view"], project_view.0);
+    assert!(split["library_editors"]["active"].as_u64().is_some());
+    let reply = reveal(h.state_mut(), &results.last().unwrap().1, revision).unwrap();
+    assert_eq!(reply["windows"][0]["focused_view"], project_view.0);
+    assert_eq!(reply["library_editors"].get("active"), Some(&Value::Null));
+
     let before_refusals = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
     for (uuid, expected_revision, code, details) in [
         (results[0].1.as_str(), revision - 1, "stale_revision", json!({"current_revision":revision})),
