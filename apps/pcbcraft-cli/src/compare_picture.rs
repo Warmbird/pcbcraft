@@ -8,7 +8,7 @@ use pcbcraft_engine::{
         view::BoardView,
     },
 };
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 180;
@@ -90,9 +90,14 @@ impl<'a> Geometry<'a> {
         let (points, width_nm) = self.extent();
         let Some((first, rest)) = points.split_first() else { return };
         let (x, y) = frame.pixel(*first);
+        let (mut left, mut right, mut top, mut bottom) = (x, x, y, y);
         builder.move_to(x, y);
         for point in rest {
             let (x, y) = frame.pixel(*point);
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
             builder.line_to(x, y);
         }
         if matches!(self, Self::Path { closed: true, .. }) {
@@ -101,6 +106,14 @@ impl<'a> Geometry<'a> {
         if let Some(path) = builder.finish() {
             let stroke = Stroke { width: frame.pixels(width_nm).max(1.0), line_cap: LineCap::Butt, line_join: LineJoin::Round, ..Stroke::default() };
             image.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+        // A butt cap can round both ends to the same pixel edge, and projected vertices
+        // can even coincide. Guarantee one pixel at the center of a subpixel centerline.
+        if right - left < 1.0
+            && bottom - top < 1.0
+            && let Some(pixel) = Rect::from_xywh(((left + right) * 0.5).floor(), ((top + bottom) * 0.5).floor(), 1.0, 1.0)
+        {
+            image.fill_rect(pixel, &paint, Transform::identity(), None);
         }
     }
 }

@@ -118,6 +118,40 @@ fn board_comparison_png_matches_reference_without_writing_inputs() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
+/// An isolated short addition still paints a pixel when a long changed track controls the fit.
+#[test]
+fn board_comparison_png_keeps_isolated_subpixel_additions_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = dir.path().join("before.pc");
+    let after = dir.path().join("after.pc");
+    let mut session = project(true);
+    let snapshot = session.snapshot().unwrap();
+    let board = snapshot.board_target().unwrap();
+    let layer = snapshot.board_view(board).unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let route = |session: &mut Session, x1: i64, x2: i64, y: i64| {
+        session
+            .apply(
+                track::ADD_TRACKS,
+                &json!({"layer":layer,"width_nm":200_000,
+            "points":[{"x_nm":x1,"y_nm":y},{"x_nm":x2,"y_nm":y}],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    };
+    route(&mut session, 0, 287_800_000, 0);
+    save(&session, &before);
+    let id = session.project().unwrap().board_view(board).unwrap().tracks()[0].id;
+    session.apply(track::MOVE_TRACKS, &json!({"tracks":[id],"dx_nm":0,"dy_nm":10_000_000,"expected_revision":session.revision()})).unwrap();
+    route(&mut session, 10_050_000, 10_200_000, 30_000_000);
+    save(&session, &after);
+
+    let output = compare_png(&before, &after);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let png = tiny_skia::Pixmap::decode_png(&output.stdout).unwrap();
+    assert_eq!((png.width(), png.height()), (320, 180));
+    // At 1 px/mm both ends (26.15–26.30 px) round to the same scanline edge.
+    assert_eq!(png.pixel(26, 105).map(|p| (p.red(), p.green(), p.blue(), p.alpha())), Some((73, 218, 169, 255)));
+}
+
 /// PNG refuses incomplete pictures; bad paths and mismatched board identity also write no bytes.
 #[test]
 fn board_comparison_png_refuses_invalid_inputs_and_over_limit_pictures() {
