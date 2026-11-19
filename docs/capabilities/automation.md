@@ -17,6 +17,8 @@
   permission modes and approvals.
 - [Edit transactions](../mcp.md#edit-transactions) apply 1–256 supported edits as one Undo step
   in live and headless sessions. If a step fails, the response identifies its index and nothing changes.
+- [Explicit part value edits](../mcp.md#edit-values-of-known-part-instances) preview and apply
+  primary values across sheets in one undoable batch, addressed by permanent part UUIDs.
 - Endpoint keys in the system keychain.
 - Read-only `project.export_netlist` writes the schematic's components, logical terminals and nets
   across all sheets as a deterministic [JSON netlist](../formats/netlist-format.md), `project.compare_netlist`

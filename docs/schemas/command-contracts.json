@@ -2846,6 +2846,7 @@
         "type": "object"
       }
     },
+    "part_instances.edit_values": {"params":{"additionalProperties":false,"properties":{"dry_run":{"type":"boolean"},"edits":{"items":{"additionalProperties":false,"properties":{"part":{"format":"uuid","maxLength":36,"minLength":36,"pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$","type":"string"},"value":{"type":"string"}},"required":["part","value"],"type":"object"},"maxItems":256,"minItems":1,"type":"array"},"expected_revision":{"minimum":0,"type":"integer"},"project":{"format":"uuid","maxLength":36,"minLength":36,"pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$","type":"string"}},"required":["project","expected_revision","edits","dry_run"],"type":"object"}},
     "part_instances.inspect_groups": {
       "params": {
         "additionalProperties": false,

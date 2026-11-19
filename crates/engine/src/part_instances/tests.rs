@@ -316,6 +316,49 @@ fn displayed_primary_value_survives_history_and_reopen() {
     assert_eq!(shown(&session), "4.7 kΩ");
 }
 
+/// Bulk preview uses the pinned category offline and reports the authored requirement as well as
+/// the canonical Value. Apply matches that preview and one Undo restores both fields.
+#[test]
+fn bulk_primary_value_preview_reports_the_pinned_requirement() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents()})).unwrap();
+    let params = placement(&session, false);
+    apply(&mut session, PLACE_PART, params);
+    let project = session.project().unwrap();
+    let symbol = project.object_uuid(crate::identity::Kind::Symbol, project.symbols()[0].ordinal).unwrap();
+    session
+        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R1","value":"4.7k","expected_revision":session.revision()}))
+        .unwrap();
+    session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    session.open_snapshot(session.snapshot().unwrap());
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let part = session.inspect()["project"]["components"][0]["uuid"].clone();
+    let prior = json!({"operator":"exact","value":{"type":"quantity","value":"4700","unit":"Ohm"}});
+    let next = json!({"operator":"exact","value":{"type":"quantity","value":"12000","unit":"Ohm"}});
+    let mut params = json!({"project":before.id(),"expected_revision":revision,"dry_run":true,"edits":[{"part":part,"value":"12 kΩ"}]});
+    let preview = session.execute(EDIT_VALUES, &params).unwrap();
+    assert_eq!(preview["revision"], revision);
+    assert_eq!(preview["count"], 1);
+    assert_eq!(
+        preview["changes"],
+        json!([{"part":part,"before":"4700 Ohm","after":"12000 Ohm",
+        "primary_requirement":{"before":prior,"after":next}}])
+    );
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    params["dry_run"] = json!(false);
+    let applied = session.execute(EDIT_VALUES, &params).unwrap();
+    assert_eq!(applied["changes"], preview["changes"]);
+    assert_eq!(applied["revision"], revision + 1);
+    let instance = session.project().unwrap().components().next().unwrap();
+    assert_eq!(instance.value(), "12000 Ohm");
+    assert_eq!(json!(instance.part.as_ref().unwrap().requirements["pcbcraft:resistance"]), next);
+    session.apply("edit.undo", &Json::Null).unwrap();
+    crate::assert_same_content(&before, &session.snapshot().unwrap());
+    assert!(session.undo.is_empty());
+}
+
 /// Every mapped land participates in accepted copper connectivity, including a terminal with no wire.
 #[test]
 fn multipad_and_nc_packages_are_versioned_and_preserved_offline() {

@@ -348,6 +348,26 @@ and each command with its arguments in order. **Allow** applies to this request
 only; **Deny** runs none of its steps. The Assistant does not remember grants
 for `edit.transaction`.
 
+### Edit values of known part instances
+
+Use `part_instances.edit_values` with the current `project` UUID and
+`expected_revision` from `inspect_project`, plus `edits` containing 1–256
+`{"part": "…", "value": "…"}` cells. Use the part UUIDs in
+`project.components`, not symbol placement UUIDs. Each part may appear once;
+a multi-unit part still has one primary value.
+
+Pass `dry_run: true` to validate the complete edit and list the canonical before
+and after values without changing the project or its history. When a pinned
+primary requirement changes, the same row also reports its old and new authored
+requirement (`null` means unset). Apply the same request with `dry_run: false`
+and the same revision. The response contains `revision`, `dry_run`, `count`
+and `changes` in input order, even when `inspect: false`. Unchanged rows are
+omitted. Apply writes one Undo entry or none for a no-op; a refused edit writes
+nothing. A refused cell carries its zero-based `details.failed_index`, including
+malformed cells, duplicate or unknown part IDs, and invalid values. Power-marker
+rows are refused because their values name global nets. This command edits
+primary values only; it does not search for parts or open a table in the editor.
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

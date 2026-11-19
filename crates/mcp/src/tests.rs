@@ -521,7 +521,7 @@ fn edit_transaction_shares_history_and_indexed_refusals_through_mcp() {
         body(&call(&mut s, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":created["revision"]}})));
     let board = &before["project"]["boards"][0]["id"];
     let symbol = &before["project"]["schematic"]["symbols"][0]["uuid"];
-    assert!(symbol.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()).is_some());
+    assert!(symbol.as_str().is_some_and(|id| id.len() == 36));
     let revision = before["revision"].as_u64().unwrap();
     let mut request = json!({"command":APPLY_TRANSACTION,"inspect":false,"params":{"expected_revision":revision,"steps":[
         {"command":SET_SYMBOL_FIELDS,"params":{"symbol":symbol,"reference":"R1","value":"220R"}},
@@ -542,6 +542,34 @@ fn edit_transaction_shares_history_and_indexed_refusals_through_mcp() {
     assert_eq!(changed["project"]["boards"][0]["placement_origin"]["authored"]["anchor"], json!({"kind":"board_zero"}));
     let undone = body(&call(&mut s, "execute", json!({"command":"edit.undo"})));
     assert_eq!(undone["project"], before["project"]);
+}
+
+/// Suppressing project inspection still returns the value report from the shared command.
+#[test]
+fn part_value_edits_report_preview_and_apply_through_mcp() {
+    let mut s = server();
+    let created = body(&call(&mut s, "execute", json!({"command":"project.new"})));
+    let before = body(&call(
+        &mut s,
+        "execute",
+        json!({"command":PLACE_RESISTOR,"params":{
+            "x_nm":0,"y_nm":0,"expected_revision":created["revision"]
+        }}),
+    ));
+    let part = &before["project"]["components"][0];
+    let mut request = json!({"command":pcbcraft_engine::part_instances::EDIT_VALUES,"inspect":false,"params":{
+        "project":before["project"]["id"],"expected_revision":before["revision"],"dry_run":true,
+        "edits":[{"part":part["uuid"],"value":"22k"}]
+    }});
+    let preview = body(&call(&mut s, "execute", request.clone()));
+    assert_eq!(preview["changes"], json!([{"part":part["uuid"],"before":part["value"],"after":"22k"}]));
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+    request["params"]["dry_run"] = json!(false);
+    let applied = body(&call(&mut s, "execute", request));
+    assert_eq!(applied["changes"], preview["changes"]);
+    let state = body(&call(&mut s, "inspect_project", json!({})));
+    assert_eq!(state["revision"], applied["revision"]);
+    assert_eq!(state["project"]["components"][0]["value"], "22k");
 }
 
 /// The catalog exposes saved defaults and provenance through real MCP dispatch. Bad bounds

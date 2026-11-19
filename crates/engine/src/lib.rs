@@ -267,6 +267,10 @@ enum ParamKind {
     PinTableMapping,
     /// An ordered list of existing document edits.
     TransactionSteps,
+    /// Explicit part-instance UUIDs and their replacement primary values.
+    PartValueEdits,
+    /// A canonical UUID that does not undergo object-address translation.
+    CanonicalUuid,
 }
 
 impl ParamKind {
@@ -416,6 +420,8 @@ impl ParamKind {
             Self::ParameterValue => json!({"type":["string","null"], "maxLength":parameters::MAX_VALUE_LEN}),
             Self::ParameterText => json!({"type":"string", "maxLength":parameters::MAX_TEXT_LEN}),
             Self::TransactionSteps => transaction::steps_schema(),
+            Self::PartValueEdits => part_instances::value_edits::edits_schema(),
+            Self::CanonicalUuid => json!({"type":"string","format":"uuid","minLength":36,"maxLength":36,"pattern":identity::UUID_PATTERN}),
             Self::BoardSetup => board::setup::BoardSetup::schema(),
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
@@ -518,6 +524,10 @@ impl ParamKind {
         match self {
             Self::TransactionSteps if value.as_array().is_some_and(|steps| !steps.is_empty()) => Ok(()),
             Self::TransactionSteps => Err("must be a nonempty array"),
+            Self::PartValueEdits if value.as_array().is_some_and(|edits| (1..=transaction::MAX_STEPS).contains(&edits.len())) => Ok(()),
+            Self::PartValueEdits => Err("must be a nonempty array within the edit transaction step limit"),
+            Self::CanonicalUuid if value.as_str().and_then(identity::parse_uuid).is_some() => Ok(()),
+            Self::CanonicalUuid => Err("must be a canonical UUID"),
             Self::Flag => {
                 if value.is_boolean() {
                     Ok(())
@@ -2272,6 +2282,7 @@ const CATALOG: &[Command] = &[
     part_instances::commands::COMMANDS[0],
     part_instances::commands::COMMANDS[1],
     part_instances::fields::COMMAND,
+    part_instances::value_edits::COMMAND,
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
@@ -3949,6 +3960,7 @@ impl Session {
             | parameters::RESOLVE
             | "project.rename"
             | APPLY_TRANSACTION
+            | part_instances::EDIT_VALUES
             | netlist::EXPORT_NETLIST
             | netlist::COMPARE_NETLIST
             | library::sources::AVAILABLE_REVISIONS
@@ -4211,6 +4223,14 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
+        if id == part_instances::EDIT_VALUES {
+            let before = self.revision;
+            let result = self.run_part_value_edits(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(result);
+        }
         let request_params = params;
         let resolved = self.resolve_object_uuids(id, params)?;
         let params = resolved.as_ref();
@@ -4456,6 +4476,10 @@ impl Session {
             self.edit_teardrops(params)?;
             return Ok(self.revision());
         }
+        if id == part_instances::EDIT_VALUES {
+            self.run_part_value_edits(params)?;
+            return Ok(self.revision);
+        }
         // A read-only query that needs no project: accepted like `execute`, changing nothing.
         if id == sheets::page::LIST_TEMPLATES {
             check_params(command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?, params)?;
@@ -4587,6 +4611,7 @@ impl Session {
                 | sheets::DELETE_SHEET
                 | "project.rename"
                 | APPLY_TRANSACTION
+                | part_instances::EDIT_VALUES
                 | netlist::EXPORT_NETLIST
                 | netlist::COMPARE_NETLIST
                 | pin_functions::SET

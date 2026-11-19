@@ -1,15 +1,16 @@
 //! Ordered document edits staged away from live history, then published together.
 
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use crate::{
-    ADD_DRAWING, ASSIGN_FOOTPRINT, Command, CommandError, DELETE_DRAWING, EXPECTED_REVISION, Param, ParamKind, SET_DRAWING,
+    ADD_DRAWING, ASSIGN_FOOTPRINT, Command, CommandError, DELETE_DRAWING, EXPECTED_REVISION, Param, ParamKind, Project, SET_DRAWING,
     SET_FOOTPRINT_REFERENCE_OFFSET, SET_FOOTPRINT_REFERENCE_TEXT, SET_PLACEMENT_ORIGIN, SET_SYMBOL_FIELDS, Session, command,
 };
 
 /// Apply an ordered list of existing document edits as one undoable command.
 pub const APPLY_TRANSACTION: &str = "edit.transaction";
-const MAX_STEPS: usize = 256;
+pub(crate) const MAX_STEPS: usize = 256;
 // Leave room within the live control frame for authentication and the request envelope.
 const MAX_PARAMS_BYTES: usize = 48 * 1024;
 
@@ -67,14 +68,24 @@ pub(super) fn steps_schema() -> Value {
 }
 
 impl Session {
-    /// Stage each child using ordinary command validation against the preceding candidate. A
-    /// refusal drops the staging session, including its history and any allocated objects.
-    /// The final snapshot has already been prepared and needs only one live history publication.
+    /// Publish the prepared snapshot as one live history entry, unless every step was a no-op.
     pub(super) fn apply_transaction(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         check_transaction_budget(params)?;
         let steps =
             params.get("steps").and_then(Value::as_array).ok_or_else(|| CommandError::InvalidParams("steps must be a nonempty array".into()))?;
+        if let Some(project) = self.stage_transaction(steps)? {
+            self.publish_staged_transaction(project);
+        }
+        Ok(())
+    }
+
+    /// Use ordinary command validation against each preceding candidate, without publishing.
+    /// Return the final snapshot for a preview or apply. A refusal drops all staging state.
+    pub(crate) fn stage_transaction(&self, steps: &[Value]) -> Result<Option<Arc<Project>>, CommandError> {
+        if steps.len() > MAX_STEPS {
+            return Err(CommandError::CapExceeded(format!("a transaction takes at most {MAX_STEPS} steps")));
+        }
         let mut staged = Self {
             project: self.project.clone(),
             revision: self.revision,
@@ -86,12 +97,16 @@ impl Session {
             // Keep only the current staging snapshot, not a history of intermediate candidates.
             staged.undo.clear();
         }
-        if staged.revision != self.revision {
-            let project = staged.project.ok_or_else(|| CommandError::Unavailable("transaction has no project".into()))?;
-            let highest = project.highest_id();
-            self.publish_change(project, highest);
+        if staged.revision == self.revision {
+            return Ok(None);
         }
-        Ok(())
+        staged.project.map(Some).ok_or_else(|| CommandError::Unavailable("transaction has no project".into()))
+    }
+
+    /// Publish a final snapshot prepared by `stage_transaction` as one live Undo entry.
+    pub(crate) fn publish_staged_transaction(&mut self, project: Arc<Project>) {
+        let highest = project.highest_id();
+        self.publish_change(project, highest);
     }
 
     /// Reject malformed, unknown or ineligible steps before dispatch. The outer guard is the
