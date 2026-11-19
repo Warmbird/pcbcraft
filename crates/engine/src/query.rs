@@ -37,12 +37,13 @@ pub enum ExpressionKind {
     Or(Vec<Expression>),
 }
 
-/// Text selectors use exact text; numeric properties retain normalized decimal digits.
-/// Resolution, property availability and type checking belong to a future snapshot consumer.
+/// Quoted operands remain exact text; numeric properties retain normalized decimal digits.
+/// Snapshot evaluators bind the property identifier and confirm its supported operand type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Predicate {
     Text { field: TextField, comparison: Comparison, value: String },
+    StringProperty { property: String, comparison: Comparison, value: String },
     Number { property: String, comparison: Comparison, value: String },
 }
 
@@ -59,6 +60,7 @@ pub enum TextField {
     PartReference,
     PartGroup,
     Footprint,
+    Value,
 }
 
 /// Comparisons of numeric values; text predicates permit only equality and inequality.
@@ -286,7 +288,7 @@ impl<'a> Parser<'a> {
         self.predicate()
     }
 
-    /// Parse text equality or a numeric property comparison; field and operator errors are
+    /// Parse text equality or a typed property comparison; field and operator errors are
     /// distinguished from missing operands. This does not resolve names against a project.
     fn predicate(&mut self) -> Result<Expression, ParseError> {
         let start = self.current.span.start;
@@ -306,6 +308,7 @@ impl<'a> Parser<'a> {
             "part_reference" => Some(TextField::PartReference),
             "part_group" => Some(TextField::PartGroup),
             "footprint" => Some(TextField::Footprint),
+            "value" => Some(TextField::Value),
             "property" => None,
             _ => return Err(error(ParseErrorKind::UnknownField, start, "Unknown selector.")),
         };
@@ -338,9 +341,15 @@ impl<'a> Parser<'a> {
         let (predicate, end) = if let Some(field) = field {
             let (value, end) = self.text_value()?;
             (Predicate::Text { field, comparison, value }, end)
+        } else if matches!(self.current.kind, TokenKind::Text(_)) {
+            if !matches!(comparison, Comparison::Equal | Comparison::NotEqual) {
+                return Err(error(ParseErrorKind::InvalidComparison, operator_offset, "Text properties accept only '=' and '!='."));
+            }
+            let (value, end) = self.text_value()?;
+            (Predicate::StringProperty { property, comparison, value }, end)
         } else {
             let TokenKind::Number(number) = self.current.kind else {
-                return Err(self.expected("Expected a decimal number."));
+                return Err(self.expected("Expected a quoted string or a decimal number."));
             };
             let offset = self.current.span.start;
             let value = number_value(number).map_err(|message| error(ParseErrorKind::InvalidNumber, offset, message))?;

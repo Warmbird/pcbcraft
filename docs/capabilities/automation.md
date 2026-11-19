@@ -30,10 +30,11 @@
 
 The engine's [object-query API](../design/object-queries.md) provides bounded boolean
 syntax and read-only filtering of straight tracks, circular arcs and through vias
-by kind, layer, or net on an explicitly addressed board snapshot. Parsing also
-accepts other selectors and exact numeric property comparisons; this evaluator
-does not apply them. The Rust API does not expose object selection, paging, area
-predicates or search UI.
+by kind, layer, or net on an explicitly addressed board snapshot. A project or sheet
+query filters schematic parts by kind, value, reference or footprint definition ID and
+groups their placed units under one part UUID. The parser accepts numeric property
+comparisons, but neither evaluator applies them. These Rust APIs do not expose
+object selection, paging, area predicates or search UI.
 
 Native live MCP also provides [named UI targets and queued input](../automation/ui-automation.md)
 for demonstrations and interaction automation. Common chrome adapters and project

@@ -8,6 +8,7 @@ pub(crate) mod wiring;
 
 pub mod fields;
 pub mod pins;
+pub mod query;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
 
 pub use wiring::{Connectivity, PinNumber, Terminal, Wire, WireEndpoint, orthogonal_path};
