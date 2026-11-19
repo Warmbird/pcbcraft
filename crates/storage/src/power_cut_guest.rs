@@ -1,0 +1,130 @@
+//! Guest-side fixture for the opt-in QEMU power-cut harness. Not used by ordinary tests.
+
+use std::{
+    cell::RefCell,
+    fs,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
+
+use pcbcraft_engine::{
+    Session,
+    persistence::{Documents, decode_packed, encode_documents, encode_packed_documents},
+};
+use serde_json::json;
+
+const ENTRY: &str = "power-cut";
+const MARKER: &str = "/run/pcbcraft-power-cut-ready";
+const ROOT: &str = "/var/tmp/pcbcraft-power-cut-fixture";
+
+struct Gate {
+    store: PathBuf,
+    phase: String,
+}
+
+thread_local! {
+    static SNAPSHOT_GATE: RefCell<Option<Gate>> = const { RefCell::new(None) };
+}
+
+/// Block the writer after telling the host which boundary it reached. The marker is in tmpfs
+/// so producing it does not flush the destination filesystem. Fail if the host does not cut.
+fn reached(phase: &str, target: &str) -> Result<(), String> {
+    if phase == target {
+        fs::write(MARKER, phase).map_err(|error| error.to_string())?;
+        thread::sleep(Duration::from_secs(120));
+        return Err("Host did not cut the VM at the selected checkpoint.".into());
+    }
+    Ok(())
+}
+
+/// Expose a rebase's rename boundaries only in this Linux test binary. Other tests neither
+/// arm this thread-local gate nor touch the marker.
+pub(crate) fn snapshot_checkpoint(dir: &Path, path: &Path, side: &str) -> Result<(), String> {
+    SNAPSHOT_GATE.with_borrow(|gate| match gate {
+        Some(gate) if gate.store == dir => {
+            let extension = path.extension().and_then(|ext| ext.to_str()).ok_or("Missing recovery extension")?;
+            reached(&format!("{side}-{extension}"), &gate.phase)
+        }
+        _ => Ok(()),
+    })
+}
+
+/// Prepare distinct command-generated states once per overlay. Oracles are stored outside
+/// both targets and flushed by the host before the interrupted write starts.
+fn seed(root: &Path) {
+    fs::create_dir(root).unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Synthetic saved project"})).unwrap();
+    let old = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.apply("project.rename", &json!({"name":"Synthetic newer project"})).unwrap();
+    session.apply("sheet.create", &json!({"name":"Added during replacement"})).unwrap();
+    let new = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_ne!(old, new);
+    for (name, docs) in [("old.pc", &old), ("new.pc", &new)] {
+        fs::write(root.join(name), encode_packed_documents(docs.clone()).unwrap()).unwrap();
+    }
+    crate::save(&root.join("project"), None, &old, &mut |_| Ok(())).unwrap();
+    drop(crate::recovery::EditJournal::create(&root.join("recovery"), ENTRY, old).unwrap());
+}
+
+/// Load a pre-flushed oracle with the regular archive codec.
+fn oracle(root: &Path, name: &str) -> Documents {
+    decode_packed(&fs::read(root.join(name)).unwrap()).unwrap().documents
+}
+
+/// Start a publication and wait for the host's power cut inside its selected checkpoint.
+fn interrupt(root: &Path, mode: &str, phase: &str, old: &Documents, new: Documents) -> Result<(), String> {
+    match mode {
+        "folder" => crate::save(&root.join("project"), Some(old), &new, &mut |current| reached(current, phase)),
+        "snapshot" => {
+            let store = root.join("recovery");
+            let mut journal = crate::recovery::EditJournal::create(&store, ENTRY, old.clone())?;
+            // Reuse the ordinary rebase, with a same-thread gate scoped to this store.
+            SNAPSHOT_GATE.with_borrow_mut(|slot| *slot = Some(Gate { store, phase: phase.to_owned() }));
+            let result = journal.snapshot(new).map(drop);
+            SNAPSHOT_GATE.with_borrow_mut(|slot| *slot = None);
+            result
+        }
+        _ => Err("Unknown power-cut fixture mode.".into()),
+    }
+}
+
+/// Recover and validate through the normal readers. The selected target must hold a whole old
+/// or whole new project; the independent target must still be at the old state.
+fn verify(root: &Path, mode: &str, old: Documents, new: Documents) {
+    let folder = encode_documents(crate::open(&root.join("project")).unwrap()).unwrap();
+    let (_lock, entry) = crate::recovery::offer::recover(&root.join("recovery"), ENTRY).unwrap();
+    let recovered = encode_documents(entry.project).unwrap();
+    let (affected, independent) = if mode == "folder" { (folder, recovered) } else { (recovered, folder) };
+    assert!(affected == old || affected == new, "affected target contains neither complete state");
+    assert_eq!(independent, old, "independent target changed");
+}
+
+/// The QEMU host driver invokes this ignored test in a disposable Linux guest. Build the
+/// storage test binary on a compatible system, install it in the guest, and follow the
+/// opt-in instructions in `docs/native-project-storage.md`. No real VM cut has been run.
+#[test]
+#[ignore = "requires the disposable QEMU guest and host power-cut driver"]
+fn power_cut_fixture() {
+    assert_eq!(std::env::var("PCBCRAFT_POWER_CUT_GUEST").as_deref(), Ok("disposable-qemu-guest"));
+    let root = Path::new(ROOT);
+    let action = std::env::var("PCBCRAFT_POWER_CUT_ACTION").unwrap();
+    if action == "seed" {
+        seed(root);
+        return;
+    }
+    let mode = std::env::var("PCBCRAFT_POWER_CUT_MODE").unwrap();
+    assert!(matches!(mode.as_str(), "folder" | "snapshot"));
+    let old = oracle(root, "old.pc");
+    let new = oracle(root, "new.pc");
+    match action.as_str() {
+        "cut" => {
+            let phase = std::env::var("PCBCRAFT_POWER_CUT_PHASE").unwrap();
+            let result = interrupt(root, &mode, &phase, &old, new);
+            panic!("host did not stop the guest: {result:?}");
+        }
+        "verify" => verify(root, &mode, old, new),
+        _ => panic!("Unknown power-cut fixture action: {action}"),
+    }
+}

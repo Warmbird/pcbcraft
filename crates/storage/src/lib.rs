@@ -126,6 +126,11 @@ fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::p
     decode_packed(&bytes).map(|packed| packed.project)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod power_cut_guest;
+#[cfg(test)]
+mod power_loss;
+
 #[cfg(test)]
 mod tests {
     use super::*;

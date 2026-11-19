@@ -5,8 +5,11 @@
 use rustix::fs::{AtFlags, Mode, OFlags};
 #[cfg(not(unix))]
 use std::fs;
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 use std::path::PathBuf;
+
+#[cfg(test)]
+use crate::power_loss::{Op, observe};
 
 use std::{
     fs::File,
@@ -18,7 +21,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub(super) struct Directory {
     file: Arc<File>,
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), test))]
     path: PathBuf,
     // Windows forbids renaming/deleting any captured ancestor while these handles live.
     #[cfg(windows)]
@@ -36,7 +39,7 @@ impl Directory {
         let file = File::open(path)?;
         Ok(Self {
             file: Arc::new(file),
-            #[cfg(not(unix))]
+            #[cfg(any(not(unix), test))]
             path: path.to_owned(),
             #[cfg(windows)]
             ancestors: Vec::new(),
@@ -115,7 +118,11 @@ impl Directory {
                 #[cfg(not(unix))]
                 let created = fs::create_dir(self.path.join(name));
                 match created {
-                    Ok(()) => self.sync()?,
+                    Ok(()) => {
+                        #[cfg(test)]
+                        observe(Op::Directory(&self.path.join(name)));
+                        self.sync()?;
+                    }
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(error),
                 }
@@ -125,7 +132,7 @@ impl Directory {
         };
         Ok(Some(Self {
             file: Arc::new(file),
-            #[cfg(not(unix))]
+            #[cfg(any(not(unix), test))]
             path: self.path.join(name),
             #[cfg(windows)]
             ancestors: self.ancestors.iter().cloned().chain(std::iter::once(self.file.clone())).collect(),
@@ -208,16 +215,17 @@ impl Directory {
     pub(super) fn create(&self, name: &str) -> io::Result<File> {
         component(name)?;
         #[cfg(unix)]
-        return rustix::fs::openat(
+        let file = File::from(rustix::fs::openat(
             self.file.as_ref(),
             name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
-        )
-        .map(File::from)
-        .map_err(io::Error::from);
+        )?);
         #[cfg(not(unix))]
-        return fs::OpenOptions::new().write(true).create_new(true).open(self.path.join(name));
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(self.path.join(name))?;
+        #[cfg(test)]
+        observe(Op::File(&self.path.join(name)));
+        Ok(file)
     }
 
     /// Atomically rename a leaf between captured parents. A final symlink is replaced, never followed.
@@ -225,9 +233,12 @@ impl Directory {
         component(name)?;
         component(new_name)?;
         #[cfg(unix)]
-        return rustix::fs::renameat(self.file.as_ref(), name, destination.file.as_ref(), new_name).map_err(io::Error::from);
+        rustix::fs::renameat(self.file.as_ref(), name, destination.file.as_ref(), new_name)?;
         #[cfg(not(unix))]
-        return fs::rename(self.path.join(name), destination.path.join(new_name));
+        fs::rename(self.path.join(name), destination.path.join(new_name))?;
+        #[cfg(test)]
+        observe(Op::Rename(&self.path.join(name), &destination.path.join(new_name)));
+        Ok(())
     }
 
     /// Publish a complete staged file under an unused name. Hard-link creation is atomic and
@@ -283,6 +294,10 @@ impl Directory {
         let removed = rustix::fs::unlinkat(self.file.as_ref(), name, AtFlags::empty()).map_err(io::Error::from);
         #[cfg(not(unix))]
         let removed = fs::remove_file(self.path.join(name));
+        #[cfg(test)]
+        if removed.is_ok() {
+            observe(Op::Remove(&self.path.join(name)));
+        }
         match removed {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
@@ -293,15 +308,20 @@ impl Directory {
     pub(super) fn remove_dir(&self, name: &str) -> io::Result<()> {
         component(name)?;
         #[cfg(unix)]
-        return rustix::fs::unlinkat(self.file.as_ref(), name, AtFlags::REMOVEDIR).map_err(io::Error::from);
+        rustix::fs::unlinkat(self.file.as_ref(), name, AtFlags::REMOVEDIR)?;
         #[cfg(not(unix))]
-        return fs::remove_dir(self.path.join(name));
+        fs::remove_dir(self.path.join(name))?;
+        #[cfg(test)]
+        observe(Op::Remove(&self.path.join(name)));
+        Ok(())
     }
 
     /// Flush the captured directory where supported, without resolving its pathname again.
     pub(super) fn sync(&self) -> io::Result<()> {
         #[cfg(unix)]
         self.file.sync_all()?;
+        #[cfg(test)]
+        observe(Op::SyncDir(&self.path));
         Ok(())
     }
 }
