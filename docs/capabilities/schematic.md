@@ -151,6 +151,10 @@ or all project sheets in hierarchy order, with searchable text at each sheet's
 saved paper size. A project PDF includes hierarchy bookmarks and internal
 sheet and net navigation links. There is no export action in the UI or MCP yet.
 
+Desktop live MCP can [reveal a known schematic object](../mcp.md#reveal-a-known-schematic-object)
+by UUID and revision; this opens its sheet and pans to the anchor without changing
+project data or history. It does not find matching objects.
+
 [Intentional no-connect markers](../schematic/no-connect-markers.md) attach to logical part
 terminals and open wire ends through Q, Capture and context actions. They follow
 placed units and endpoints, support ordinary click/marquee selection and

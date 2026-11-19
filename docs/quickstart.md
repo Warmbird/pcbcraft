@@ -730,6 +730,9 @@ to see which tracks and vias would be removed.
 
 ## Try the same project through MCP
 
+In the open desktop editor, [reveal a known symbol, net label or port](mcp.md#reveal-a-known-schematic-object)
+by UUID to open its sheet and pan to it without editing the project.
+
 For repeatable UI demonstrations in the native app, the live connection can
 [locate controls and send ordinary input](automation/ui-automation.md). Start with
 `ui.handles` for the intended window, send a named `ui.click`, and wait for its

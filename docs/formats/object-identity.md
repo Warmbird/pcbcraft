@@ -159,7 +159,8 @@ still give the counter patterns; a UUID there is resolved to the same object
 before selection. Pad `footprint` targets keep footprint IDs. `cross_probe`
 likewise accepts a symbol's UUID or display ID. Project commands such as
 `schematic.delete_items` and `schematic.set_no_connect` require UUIDs under
-command API 2.
+command API 2. The live-window command `view.reveal_schematic_object` requires
+a UUID at every API version.
 
 The kinds without a persistent UUID are footprint instance and library item, plus
 pad, whose token rests on the footprint counter. Footprint counters will follow the
