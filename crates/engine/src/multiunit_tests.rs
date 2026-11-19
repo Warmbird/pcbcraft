@@ -15,8 +15,8 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
     session.apply_fixture(command, &params).unwrap();
 }
 
-/// Install original native data and place the first drawing of one part.
-fn session() -> Session {
+/// Install original native test data and place the first drawing of one part.
+pub(crate) fn session() -> Session {
     session_with_symbol(SYMBOL)
 }
 

@@ -1,0 +1,155 @@
+use super::*;
+use crate::{ASSIGN_FOOTPRINT, PLACE_RESISTOR, PLACE_UNIT, SET_SYMBOL_FIELDS, persistence::encode_documents};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+/// Construct fixtures with revision-checked edits and test-only numeric handles.
+fn edit(session: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(session.revision());
+    session.apply_fixture(command, &params).unwrap();
+}
+
+/// Six instances on two sheets, including two placements of one multi-unit instance.
+/// Keep controls with the wrong value, wrong case, or an unassigned package.
+fn fixture() -> (Session, SheetTarget, SheetTarget) {
+    let mut s = crate::multiunit_tests::session();
+    let project = s.snapshot().unwrap();
+    let root = project.sheet_target();
+    let dual = &project.symbols()[0];
+    edit(&mut s, SET_SYMBOL_FIELDS, json!({"sheet":root.id(),"symbol":dual.id(),"reference":project.reference(dual),"value":"10k"}));
+    let package = s.libraries.footprint("units", "illustrative-six-pad", 1).unwrap();
+    edit(
+        &mut s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":dual.component_id(),"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"}}),
+    );
+    edit(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let other = s.project().unwrap().sheets().nth(1).unwrap().target;
+    edit(&mut s, PLACE_UNIT, json!({"sheet":other.id(),"component":dual.component_id(),"unit":"b","x_nm":0,"y_nm":0}));
+    for (i, (sheet, value, assign)) in
+        [(root, "10k", true), (root, "1k", true), (other, "10k", true), (other, "10K", true), (other, "10k", false)].into_iter().enumerate()
+    {
+        edit(&mut s, PLACE_RESISTOR, json!({"sheet":sheet.id(),"x_nm":(i as i64 + 1)*10_000_000,"y_nm":0}));
+        let view = s.project().unwrap().for_sheet(sheet).unwrap();
+        let symbol = view.symbols().last().unwrap();
+        edit(&mut s, SET_SYMBOL_FIELDS, json!({"sheet":sheet.id(),"symbol":symbol.id(),"reference":view.reference(symbol),"value":value}));
+        if assign {
+            let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+            edit(
+                &mut s,
+                ASSIGN_FOOTPRINT,
+                json!({"component":symbol.component_id(),"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+            );
+        }
+    }
+    assert_eq!(s.project().unwrap().components().count(), 6);
+    assert_eq!(s.project().unwrap().all_symbols().count(), 7);
+    (s, root, other)
+}
+
+/// The expected UUIDs come from independently selected placements, not query text resolution.
+#[test]
+fn value_and_footprint_match_symbol_ids_across_two_sheets() {
+    let (s, root, other) = fixture();
+    let p = s.project().unwrap();
+    let target = Target::Project(p.id());
+    let mut expected = BTreeSet::new();
+    for (sheet, x) in [(root, 10_000_000), (other, 30_000_000)] {
+        let view = p.for_sheet(sheet).unwrap();
+        let unit = view.symbols().iter().find(|unit| unit.position.x_nm == x).unwrap();
+        expected.insert(p.object_uuid(Kind::Symbol, unit.ordinal).unwrap());
+    }
+    for text in [r#"value = "10k" and footprint = "resistor-0402""#, r#"property("value") = "10k" and property("footprint") = "resistor-0402""#] {
+        let result = s.query_schematic_parts(target, text).unwrap();
+        assert_eq!(result.target(), target);
+        assert_eq!(result.revision(), s.revision());
+        assert_eq!(result.parts.len(), 2);
+        assert_eq!(result.parts.iter().flat_map(|part| part.units.iter().map(|unit| unit.id)).collect::<BTreeSet<_>>(), expected);
+    }
+    let result = s.query_schematic_parts(target, r#"kind = "part" and value = "10K" and footprint = "resistor-0402""#).unwrap();
+    assert_eq!(result.parts.len(), 1);
+    assert_eq!(result.parts[0].units[0].sheet, other);
+    assert!(s.query_schematic_parts(target, r#"value = "10k" and footprint = "RESISTOR-0402""#).unwrap().parts.is_empty());
+}
+
+/// Units on separate authored sheets return one part identity, not duplicate instances.
+#[test]
+fn multiunit_results_group_placed_units_in_scope() {
+    let (s, root, other) = fixture();
+    let p = s.project().unwrap();
+    let text = r#"value = "10k" and footprint = "illustrative-six-pad""#;
+    let full = s.query_schematic_parts(Target::Project(p.id()), text).unwrap();
+    assert_eq!(full.parts.len(), 1);
+    assert_eq!(full.parts[0].units.len(), 2);
+    let mut expected = Vec::new();
+    for sheet in [root, other] {
+        let view = p.for_sheet(sheet).unwrap();
+        let unit = view.symbols().iter().find(|symbol| symbol.definition.id == "dual-amplifier").unwrap();
+        let matched = UnitMatch { sheet, id: p.object_uuid(Kind::Symbol, unit.ordinal).unwrap() };
+        expected.push(matched);
+        let local = s.query_schematic_parts(Target::Sheet(sheet), text).unwrap();
+        assert_eq!(local.parts, vec![PartMatch { id: p.object_uuid(Kind::PartInstance, unit.component).unwrap(), units: vec![matched] }]);
+        assert_eq!(full.parts[0].id, local.parts[0].id);
+    }
+    for unit in expected {
+        assert!(full.parts[0].units.contains(&unit));
+    }
+}
+
+/// Semantic errors are typed and atomic, even inside a branch that cannot be matched.
+#[test]
+fn refuses_unknown_scope_and_unsupported_or_mistyped_predicates() {
+    let (s, root, _) = fixture();
+    let target = Target::Sheet(root);
+    let foreign = Target::Project(Uuid::nil());
+    let missing = Target::Sheet(SheetTarget { sheet: Uuid::nil(), ..root });
+    assert_eq!(Session::default().query_schematic_parts(target, "true").unwrap_err(), Error::UnknownTarget);
+    for bad in [foreign, missing] {
+        assert_eq!(s.query_schematic_parts(bad, "true").unwrap_err(), Error::UnknownTarget);
+    }
+    for (bad, error) in [
+        (r#"true or property("width_nm") = "1""#, Error::UnknownProperty { property: "width_nm".into(), offset: 8 }),
+        (r#"true or property("value") = 1"#, Error::WrongPropertyType { property: "value".into(), offset: 8 }),
+        (r#"true or kind = "wire""#, Error::UnknownKind { value: "wire".into(), offset: 8 }),
+        (r#"true or net = "GND""#, Error::UnsupportedPredicate { offset: 8 }),
+    ] {
+        assert_eq!(s.query_schematic_parts(target, bad).unwrap_err(), error);
+    }
+    let bad = format!("{}true", "!".repeat(query::MAX_QUERY_DEPTH + 1));
+    assert!(matches!(s.query_schematic_parts(target, &bad), Err(Error::Syntax(ParseError { kind: query::ParseErrorKind::LimitExceeded, .. }))));
+}
+
+/// Raw snapshots cannot supply permanent IDs; do not invent IDs or return incomplete rows.
+#[test]
+fn refuses_matching_objects_without_permanent_uuids() {
+    let (mut s, root, _) = fixture();
+    let mut raw = s.project().unwrap().clone();
+    raw.object_ids = Arc::default();
+    s.open_snapshot(Arc::new(raw));
+    let target = Target::Sheet(root);
+    assert_eq!(s.query_schematic_parts(target, "true").unwrap_err(), Error::MissingObjectIdentity);
+    assert!(s.query_schematic_parts(target, "false").unwrap().parts.is_empty());
+}
+
+/// Reads and refusals preserve the exact snapshot, encoded documents, revision and redo.
+#[test]
+fn schematic_query_is_read_only_and_stale_after_redo() {
+    let (mut s, root, _) = fixture();
+    let after = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let before = s.snapshot().unwrap();
+    let bytes = encode_documents(before.clone()).unwrap();
+    let revision = s.revision();
+    let result = s.query_schematic_parts(Target::Sheet(root), r#"value = "10k""#).unwrap();
+    assert!(s.query_schematic_parts(Target::Sheet(root), r#"property("value") = 1"#).is_err());
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    assert!(result.is_current(&s));
+    let mut separate = Session::default();
+    separate.open_snapshot(before);
+    assert!(!result.is_current(&separate));
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+    assert!(!result.is_current(&s));
+}

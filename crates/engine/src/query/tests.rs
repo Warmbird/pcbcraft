@@ -12,6 +12,9 @@ fn canonical(expression: &Expression) -> String {
         ExpressionKind::Predicate(Predicate::Text { field, comparison, value }) => {
             format!("{field:?}{comparison:?}{value:?}")
         }
+        ExpressionKind::Predicate(Predicate::StringProperty { property, comparison, value }) => {
+            format!("property({property:?}){comparison:?}{value:?}")
+        }
         ExpressionKind::Predicate(Predicate::Number { property, comparison, value }) => {
             format!("property({property:?}){comparison:?}{value}")
         }
@@ -93,7 +96,7 @@ fn twenty_invalid_queries_have_the_listed_diagnostics() {
         (r#"net = "\q""#, InvalidString, 6, "Invalid quoted text"),
         (r#"property "x" = 1"#, UnexpectedToken, 9, "Expected '('"),
         (r#"property("x" = 1"#, UnexpectedToken, 13, "Expected ')'"),
-        (r#"property("x") = "1""#, UnexpectedToken, 16, "Expected a decimal"),
+        (r#"property("x") = true"#, UnexpectedToken, 16, "Expected a quoted string or a decimal"),
         (r#"property("x") = 1e"#, InvalidNumber, 16, "Expected exponent digits"),
         (r#"net = "電源" and )"#, UnexpectedToken, 19, "Expected a selector"),
         ("true & false", UnexpectedToken, 5, "Unexpected character"),
@@ -105,6 +108,29 @@ fn twenty_invalid_queries_have_the_listed_diagnostics() {
         assert_eq!(failure.offset, offset, "{input}: {failure}");
         assert!(failure.message.starts_with(reason), "{input}: {failure}");
         assert!(input.is_char_boundary(failure.offset));
+    }
+}
+
+/// Quoted text keeps its type and spelling; ordering remains exclusive to numbers.
+#[test]
+fn typed_text_property_and_value_syntax() {
+    for (text, tree) in [
+        (r#"value = "10k""#, r#"ValueEqual"10k""#),
+        (r#"property("value") = "10k""#, r#"property("value")Equal"10k""#),
+        (r#"property("value") != "\u0031""#, r#"property("value")NotEqual"1""#),
+        (r#"property("value") = 1"#, r#"property("value")Equal1"#),
+    ] {
+        let expr = parse(text).unwrap().expression;
+        assert_eq!(canonical(&expr), tree);
+        assert_eq!(expr.span, 0..text.len());
+    }
+    for (text, offset, kind) in [
+        (r#"property("value") < "10k""#, 18, ParseErrorKind::InvalidComparison),
+        (r#"value < "10k""#, 6, ParseErrorKind::InvalidComparison),
+        ("value = 10", 8, ParseErrorKind::UnexpectedToken),
+    ] {
+        let error = parse(text).unwrap_err();
+        assert_eq!((error.offset, error.kind), (offset, kind));
     }
 }
 

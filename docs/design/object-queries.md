@@ -2,8 +2,9 @@
 
 `pcbcraft_engine::query::parse` parses text into an owned syntax tree or a typed
 error. Parsing requires no project and does not read or modify documents,
-revision, selection or undo. `Session::query_board_objects` also evaluates a
-subset against addressed board copper; neither API is a selection command.
+revision, selection or undo. `Session::query_board_objects` and
+`Session::query_schematic_parts` evaluate subsets against addressed authored data.
+Neither is a selection command.
 
 ## Grammar
 
@@ -13,9 +14,10 @@ query       = disjunction EOF
  conjunction = unary ( ("and" | "&&") unary )*
  unary       = ("not" | "!") unary | "(" disjunction ")" | predicate
  predicate   = "true" | "false" | selector text_op string
+             | "property" "(" string ")" text_op string
              | "property" "(" string ")" number_op number
  selector    = "kind" | "layer" | "net" | "net_class"
-             | "part_reference" | "part_group" | "footprint"
+             | "part_reference" | "part_group" | "footprint" | "value"
  text_op     = "=" | "!="
  number_op   = text_op | "<" | "<=" | ">" | ">="
  number      = [sign] digits ["." digits] [("e" | "E") [sign] digits]
@@ -46,10 +48,12 @@ property("width_nm") >= 254000 and kind = "track"
 
 `kind` addresses an object kind, `layer` a layer name, `net` a net name,
 `net_class` a net-class name, `part_reference` a placed part instance's reference,
-`part_group` a part-group name and `footprint` a footprint definition identifier.
+`part_group` a part-group name, `footprint` a footprint definition identifier,
+and `value` the authored part value. A quoted property operand is retained as
+text even when it looks like a number; it accepts only `=` or `!=`.
 The parser retains their strings without resolving them. A syntactically valid
-query need not name an existing kind, layer, part group or property. The board
-API resolves supported values against its addressed snapshot, not during parsing.
+query need not name an existing kind, layer, part group or property. The
+board and schematic APIs resolve supported values at evaluation, not during parsing.
 Selector values are filters, not object addresses. A value that looks like a
 UUID or a display id such as `symbol-3` is compared as text, like any other
 name; see [Object identity](../formats/object-identity.md#identity-forms).
@@ -133,24 +137,38 @@ same parser bounds and visits only the addressed board's model-bounded objects.
 Only a net predicate requests copper membership. There is no new saved netlist
 or query cache. Net class, part and numeric property selectors remain syntax-only.
 
+## Schematic part evaluation
+
+`Session::query_schematic_parts` searches an explicitly addressed project or
+sheet document. `value = "10k" and footprint = "resistor-0402"` matches authored
+part text and the assigned footprint definition ID, without looking up a live
+library, formatting quantities, or using board pose. `kind = "part"` and
+`part_reference` are also supported. `property("value")`,
+`property("part_reference")`, and `property("footprint")` take quoted operands;
+unknown property keys, numeric operands on these keys and unsupported selectors
+refuse the entire request. String equality is case-sensitive. A missing footprint
+is unequal to every quoted string, including the empty string.
+
+One result row carries the part instance UUID and all matching-scope placed
+unit UUIDs with their sheet addresses. If a matched part or unit has no permanent
+UUID, the query refuses the entire request. A multi-unit part contributes one row
+even when its placements span sheets; a sheet query lists only placements on that
+sheet. The project search inspects authored sheets, not generated occurrences of
+reused sheets. Results carry source scope and revision, and `is_current` detects
+stale or foreign results. No order is promised; no selection, edit or undo step
+is created.
+
 ## Extension and compatibility boundary
 
 The syntax layer owns no object identity or revision. An evaluator must
 resolve against an explicit immutable project/board/sheet snapshot and carry
-the source revision in results. Each matched object carries the id that the
-[identity inventory](../formats/object-identity.md#current-inventory) lists for its kind
-today, and the result names that id's form: a UUID for boards, sheets, sheet
-occurrences, nets, net classes, part groups, tracks, vias, zones, board drawing
-items, layers and rule sets; a counter display id such as `component-3`,
-`symbol-3`, `wire-2` or `footprint-2` for components, symbol units, power ports,
-wires, junctions, net labels, ports, sheet symbols and footprint instances; an
-owner token for pins and pads; and the authored library, id and revision for
-library items. A counter id is meaningful only with its project and source
-revision, because separately edited copies of a project can reuse it. If the
-identity inventory changes, results follow it. A result position, a display
-name or a path is never an identity, and a parsed reference or name is a
-selector, not an object ID. Rule-scope resolution, rectangle and
-polygon predicates, deterministic paging and bulk commands remain separate work.
+the source revision in results. Use the [identity inventory](../formats/object-identity.md#current-inventory)
+for the matching object kind. Board copper and schematic part/unit results use
+native UUIDs, not display handles such as `symbol-3`. A footprint definition ID
+used in a filter is not the UUID of a placed object. A result position, name or
+path is never an object identity. Rule-scope resolution, area predicates,
+deterministic paging, search UI and CLI/MCP or bulk command wiring remain
+separate work.
 The non-exhaustive expression/predicate/selector enums leave room for those
 predicates without adding a second parser or changing saved documents.
 
