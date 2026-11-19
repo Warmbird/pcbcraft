@@ -66,6 +66,7 @@ class PowerCutDriverTests(unittest.TestCase):
                 proc_scope.__enter__.return_value = child
                 with (
                     patch.object(driver.tempfile, "TemporaryDirectory", return_value=contextlib.nullcontext("fake-guest-dir")),
+                    patch.object(driver.Path, "unlink", autospec=True) as remove_endpoint,
                     patch.object(driver.subprocess, "Popen", return_value=proc_scope) as launched,
                     patch.object(driver.subprocess, "run"),
                     patch.object(driver.Guest, "booted"),
@@ -78,6 +79,7 @@ class PowerCutDriverTests(unittest.TestCase):
                 ):
                     with self.assertRaisesRegex(RuntimeError, error):
                         driver.run_cut(Path("offline.qcow2"), "test-binary", "folder", "journal")
+                remove_endpoint.assert_called_once_with(Path("fake-guest-dir/ga.sock"), missing_ok=True)
                 launched.assert_called_once()
                 child.terminate.assert_called_once_with()
                 child.wait.assert_called_once_with(timeout=10)
