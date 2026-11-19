@@ -39,6 +39,15 @@ impl SavedBoards {
         Ok(json!({"objects": objects, "electrical": electrical}))
     }
 
+    /// Render the same bounded authored-object diff without running electrical comparison.
+    fn picture(&self) -> Result<Vec<u8>, String> {
+        let board = self.before.resolve_board(None).map_err(|error| format!("before revision: {error}"))?;
+        let report = diff::compare(&self.before, &self.after, board, diff::MAX_REPORTED_CHANGES).map_err(|error| error.to_string())?;
+        let before = self.before.board_view(board).ok_or("the before board is absent")?;
+        let after = self.after.board_view(board).ok_or("the after board is absent")?;
+        crate::compare_picture::render(before, after, &report)
+    }
+
     /// Compare accepted board input with the selected schematic and its saved library.
     fn design_report(&self) -> Result<Value, String> {
         let board = self.before.resolve_board(None).map_err(|error| format!("board revision: {error}"))?;
@@ -70,6 +79,13 @@ impl Backend for SavedBoards {
 pub(crate) fn run(before: &Path, after: &Path) -> Result<(), String> {
     let report = SavedBoards::open(before, after)?.report()?;
     writeln!(std::io::stdout().lock(), "{report}").map_err(|error| format!("could not write comparison: {error}"))
+}
+
+/// Encode the entire picture before writing binary stdout, never an input file.
+pub(crate) fn run_picture(before: &Path, after: &Path) -> Result<(), String> {
+    let png = SavedBoards::open(before, after)?.picture()?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&png).and_then(|()| out.flush()).map_err(|error| format!("could not write comparison PNG: {error}"))
 }
 
 /// Run the same design comparison as the read-only MCP tool.

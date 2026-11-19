@@ -43,6 +43,26 @@ both snapshots at launch; restart it to select different revisions or pick up
 new saves. The [comparison session](../mcp.md#compare-two-saved-board-revisions)
 has no edit tools or open project.
 
+## Render a headless comparison picture
+
+```sh
+pcbcraft-cli compare --png before.pc after.pc > comparison.png
+```
+
+Use binary-safe stdout redirection to a **separate** output file, never to
+either of the input paths. The same read-only path and board identity checks
+apply as for JSON. The output is one 320 × 180 PNG with all layers combined,
+framed around the changed geometry only. It shows the same authored object
+kinds as the desktop overlay: green for added, pink for removed, yellow for
+changed, and muted amber for a changed object's previous geometry if it moved
+or changed shape. Current marks are drawn over prior marks where they overlap.
+An unchanged pair returns a plain background. Electrical changes are available
+in the JSON report, not the picture.
+
+If the comparison exceeds 256 object changes, the PNG command exits with
+status 1 and no image instead of rendering just the prefix. Use JSON for the
+full counts. There is no per-layer output or PNG export from the app or MCP.
+
 ## Compare a board with a schematic and its saved library
 
 ```sh

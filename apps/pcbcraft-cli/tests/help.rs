@@ -26,6 +26,7 @@ fn help_aliases_print_usage_to_stdout_and_succeed() {
         assert!(stdout.starts_with("Usage: pcbcraft-cli"), "{flag}: {stdout}");
         assert!(stdout.contains("--help") && stdout.contains("-h"), "{flag}: {stdout}");
         assert!(stdout.contains("pcbcraft-cli compare BEFORE AFTER"), "{flag}: {stdout}");
+        assert!(stdout.contains("pcbcraft-cli compare --png BEFORE AFTER"), "{flag}: {stdout}");
         assert!(stdout.contains("pcbcraft-cli mcp --compare BEFORE AFTER"), "{flag}: {stdout}");
         assert!(
             stdout.trim_end().ends_with(
@@ -47,6 +48,9 @@ fn unknown_arguments_keep_usage_on_stderr_and_status_two() {
         &["convert", "only-source"][..],
         &["compare", "only-before"][..],
         &["compare", "before", "after", "extra"][..],
+        &["compare", "--png"][..],
+        &["compare", "--png", "only-before"][..],
+        &["compare", "--png", "before", "after", "extra"][..],
         &["mcp", "--compare", "only-before"][..],
     ] {
         let output = run(args);

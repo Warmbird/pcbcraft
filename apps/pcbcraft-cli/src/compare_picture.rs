@@ -1,0 +1,182 @@
+//! CPU projection of the shared stable-ID board difference. No renderer or editor session.
+
+use pcbcraft_engine::{
+    Point,
+    board::{
+        diff::{BoardDiff, Change, MAX_REPORTED_CHANGES, ObjectChange, ObjectKind},
+        drawing::Drawing,
+        view::BoardView,
+    },
+};
+use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+
+const WIDTH: u32 = 320;
+const HEIGHT: u32 = 180;
+const PADDING: f64 = 16.0;
+
+// Same change palette as the desktop overlay; PNG has no desktop theme dependency.
+const BACKGROUND: [u8; 3] = [23, 28, 36];
+const ADDED: [u8; 3] = [73, 218, 169];
+const REMOVED: [u8; 3] = [255, 118, 150];
+const CHANGED: [u8; 3] = [255, 208, 94];
+const PREVIOUS: [u8; 3] = [175, 126, 52];
+
+fn opaque([r, g, b]: [u8; 3]) -> Color {
+    Color::from_rgba8(r, g, b, 255)
+}
+
+#[derive(PartialEq, Eq)]
+enum Geometry<'a> {
+    Track { points: [Point; 2], width_nm: i64 },
+    Via { at: Point, diameter_nm: i64, drill_nm: i64 },
+    Path { points: &'a [Point], closed: bool, width_nm: i64 },
+}
+
+impl<'a> Geometry<'a> {
+    /// Resolve only the rows in the shared report, by both kind and UUID.
+    fn find(view: BoardView<'a>, drawings: &'a [Drawing], row: &ObjectChange) -> Result<Self, String> {
+        let id = row.id;
+        let missing = || format!("missing geometry for {:?} {id}", row.kind);
+        Ok(match row.kind {
+            ObjectKind::Track => {
+                let tracks = view.tracks();
+                let t = &tracks[tracks.binary_search_by_key(&id, |t| t.id).map_err(|_| missing())?];
+                Self::Track { points: [t.start, t.end], width_nm: t.width_nm }
+            }
+            ObjectKind::Via => {
+                let vias = view.vias();
+                let v = &vias[vias.binary_search_by_key(&id, |v| v.id).map_err(|_| missing())?];
+                Self::Via { at: v.at, diameter_nm: v.diameter_nm, drill_nm: v.drill_nm }
+            }
+            ObjectKind::Drawing => {
+                let d = &drawings[drawings.binary_search_by_key(&id, |d| d.id).map_err(|_| missing())?];
+                Self::Path { points: &d.points, closed: d.closed, width_nm: d.stroke_nm.unwrap_or(0) }
+            }
+            ObjectKind::Zone => {
+                let zones = view.zones();
+                let z = &zones[zones.binary_search_by_key(&id, |z| z.id).map_err(|_| missing())?];
+                Self::Path { points: &z.points, closed: true, width_nm: 0 }
+            }
+        })
+    }
+
+    /// Return centerline vertices and the full stroke width (outer diameter for vias).
+    fn extent(&self) -> (&[Point], i64) {
+        match self {
+            Self::Track { points, width_nm } => (points, *width_nm),
+            Self::Via { at, diameter_nm, .. } => (std::slice::from_ref(at), *diameter_nm),
+            Self::Path { points, width_nm, .. } => (points, *width_nm),
+        }
+    }
+
+    /// Paint opaque marks on the common frame; hold thin strokes and via rims at one pixel.
+    fn paint(&self, frame: Frame, color: Color, image: &mut Pixmap) {
+        let mut paint = Paint { anti_alias: false, ..Paint::default() };
+        paint.set_color(color);
+        let mut builder = PathBuilder::new();
+        if let Self::Via { at, diameter_nm, drill_nm } = self {
+            let (x, y) = frame.pixel(*at);
+            let outer = (frame.pixels(*diameter_nm) * 0.5).max(1.0);
+            let hole = (frame.pixels(*drill_nm) * 0.5).min(outer - 1.0);
+            builder.push_circle(x, y, outer);
+            if hole > 0.0 {
+                builder.push_circle(x, y, hole);
+            }
+            if let Some(path) = builder.finish() {
+                image.fill_path(&path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+            }
+            return;
+        }
+        let (points, width_nm) = self.extent();
+        let Some((first, rest)) = points.split_first() else { return };
+        let (x, y) = frame.pixel(*first);
+        builder.move_to(x, y);
+        for point in rest {
+            let (x, y) = frame.pixel(*point);
+            builder.line_to(x, y);
+        }
+        if matches!(self, Self::Path { closed: true, .. }) {
+            builder.close();
+        }
+        if let Some(path) = builder.finish() {
+            let stroke = Stroke { width: frame.pixels(width_nm).max(1.0), line_cap: LineCap::Butt, line_join: LineJoin::Round, ..Stroke::default() };
+            image.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    center: [f64; 2],
+    scale: f64,
+}
+
+impl Frame {
+    /// Fit both revisions with one transform and room for physical stroke widths. Keep the
+    /// transform in f64 until screen coordinates so that large absolute offsets do not erase detail.
+    fn fit<'a, 'geom: 'a>(shapes: impl Iterator<Item = &'a Geometry<'geom>>) -> Self {
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for shape in shapes {
+            let (points, width_nm) = shape.extent();
+            let radius = width_nm as f64 * 0.5;
+            for point in points {
+                for (axis, value) in [point.x_nm, point.y_nm].into_iter().enumerate() {
+                    min[axis] = min[axis].min(value as f64 - radius);
+                    max[axis] = max[axis].max(value as f64 + radius);
+                }
+            }
+        }
+        if !min[0].is_finite() {
+            return Self { center: [0.0; 2], scale: 1.0 };
+        }
+        let center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5];
+        let scale =
+            ((f64::from(WIDTH) - 2.0 * PADDING) / (max[0] - min[0]).max(1.0)).min((f64::from(HEIGHT) - 2.0 * PADDING) / (max[1] - min[1]).max(1.0));
+        Self { center, scale }
+    }
+
+    fn pixel(self, point: Point) -> (f32, f32) {
+        let x = (point.x_nm as f64 - self.center[0]) * self.scale + f64::from(WIDTH) * 0.5;
+        let y = (point.y_nm as f64 - self.center[1]) * self.scale + f64::from(HEIGHT) * 0.5;
+        (x as f32, y as f32)
+    }
+
+    fn pixels(self, distance_nm: i64) -> f32 {
+        (distance_nm as f64 * self.scale) as f32
+    }
+}
+
+/// Paint prior/removed marks underneath current changes, preserving report order within each pass.
+/// Never return an image of a truncated report: it would silently omit objects.
+pub(crate) fn render(before: BoardView<'_>, after: BoardView<'_>, report: &BoardDiff) -> Result<Vec<u8>, String> {
+    if report.truncated {
+        return Err(format!("comparison PNG is limited to {MAX_REPORTED_CHANGES} object changes; use JSON comparison for totals"));
+    }
+    let drawings = report.changes.iter().any(|row| row.kind == ObjectKind::Drawing);
+    let old_drawings = if drawings { before.drawings() } else { Vec::new() };
+    let new_drawings = if drawings { after.drawings() } else { Vec::new() };
+    let mut past = Vec::new();
+    let mut current = Vec::new();
+    for row in &report.changes {
+        match &row.change {
+            Change::Removed { .. } => past.push((Geometry::find(before, &old_drawings, row)?, REMOVED)),
+            Change::Added { .. } => current.push((Geometry::find(after, &new_drawings, row)?, ADDED)),
+            Change::Changed { .. } => {
+                let old = Geometry::find(before, &old_drawings, row)?;
+                let new = Geometry::find(after, &new_drawings, row)?;
+                if old != new {
+                    past.push((old, PREVIOUS));
+                }
+                current.push((new, CHANGED));
+            }
+        }
+    }
+    let frame = Frame::fit(past.iter().chain(&current).map(|(shape, _)| shape));
+    let mut image = Pixmap::new(WIDTH, HEIGHT).ok_or("could not allocate comparison picture")?;
+    image.fill(opaque(BACKGROUND));
+    for (shape, color) in past.into_iter().chain(current) {
+        shape.paint(frame, opaque(color), &mut image);
+    }
+    image.encode_png().map_err(|error| format!("could not encode comparison PNG: {error}"))
+}

@@ -9,6 +9,7 @@ use pcbcraft_mcp::{
 };
 
 mod compare;
+mod compare_picture;
 
 const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FOLDER]
        pcbcraft-cli mcp --connect PORT [--token-file FILE] [--wait SECONDS]
@@ -19,6 +20,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Serve a read-only comparison of two packed .pc archives over MCP.
        pcbcraft-cli compare BEFORE AFTER
                         Compare two packed .pc archives and print the JSON report.
+       pcbcraft-cli compare --png BEFORE AFTER
+                        Print the comparison of two packed .pc archives as a PNG stream.
        pcbcraft-cli compare-design BOARD SCHEMATIC
                         Compare accepted board design with schematic intent and its library in two packed archives.
        pcbcraft-cli convert SOURCE DESTINATION
@@ -55,7 +58,8 @@ fn main() -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
-        [command, before, after] if command == "compare" => compare::run(Path::new(before), Path::new(after)),
+        [command, flag, before, after] if command == "compare" && flag == "--png" => compare::run_picture(Path::new(before), Path::new(after)),
+        [command, before, after] if command == "compare" && before != "--png" => compare::run(Path::new(before), Path::new(after)),
         [command, board, schematic] if command == "compare-design" => compare::run_design(Path::new(board), Path::new(schematic)),
         [command, flag, before, after] if command == "mcp" && flag == "--compare" => {
             compare::SavedBoards::open(Path::new(before), Path::new(after)).and_then(|boards| serve(Box::new(boards)))

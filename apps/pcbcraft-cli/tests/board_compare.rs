@@ -40,6 +40,111 @@ fn compare(before: &Path, after: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("compare").args([before, after]).output().unwrap()
 }
 
+/// Capture the raw PNG stream from the actual command, not an internal helper.
+fn compare_png(before: &Path, after: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).args(["compare", "--png"]).args([before, after]).output().unwrap()
+}
+
+/// Exercise the four colors with three UUID-based changes, including a track moved in place.
+#[test]
+fn board_comparison_png_matches_reference_without_writing_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = dir.path().join("before board.pc");
+    let after = dir.path().join("after board.pc");
+    let mut session = project(true);
+    let snapshot = session.snapshot().unwrap();
+    let board = snapshot.board_target().unwrap();
+    let layer = snapshot.board_view(board).unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let route = |session: &mut Session, y_nm: i64| {
+        session
+            .apply(
+                track::ADD_TRACKS,
+                &json!({"layer":layer,"width_nm":2_000_000,
+            "points":[{"x_nm":0,"y_nm":y_nm},{"x_nm":22_000_000,"y_nm":y_nm}],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    };
+    route(&mut session, 0);
+    route(&mut session, 3_000_000);
+    let before_bytes = save(&session, &before);
+    let snapshot = session.snapshot().unwrap();
+    let tracks = snapshot.board_view(board).unwrap().tracks();
+    let removed = tracks.iter().find(|t| t.start.y_nm == 0).unwrap().id;
+    let moved = tracks.iter().find(|t| t.start.y_nm == 3_000_000).unwrap().id;
+    session.apply(track::DELETE_TRACKS, &json!({"tracks":[removed],"expected_revision":session.revision()})).unwrap();
+    session.apply(track::MOVE_TRACKS, &json!({"tracks":[moved],"dx_nm":0,"dy_nm":3_000_000,"expected_revision":session.revision()})).unwrap();
+    route(&mut session, 9_000_000);
+    let after_bytes = save(&session, &after);
+
+    let output = compare_png(&before, &after);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stderr.is_empty());
+    let repeat = compare_png(&before, &after);
+    assert!(repeat.status.success());
+    assert_eq!(repeat.stdout, output.stdout);
+    let actual = tiny_skia::Pixmap::decode_png(&output.stdout).unwrap();
+    // Independent oracle: background plus four 264×24 px rectangles. At 12 px/mm their
+    // half-open x range is [28,292), with centers at y=36,72,108,144 in palette order
+    // removed, previous, changed, added. The reference was not made by the renderer.
+    let expected = tiny_skia::Pixmap::decode_png(include_bytes!("fixtures/board-compare.png")).unwrap();
+    assert_eq!((actual.width(), actual.height()), (320, 180));
+    assert_eq!((actual.width(), actual.height()), (expected.width(), expected.height()));
+    let different = actual.pixels().iter().zip(expected.pixels()).filter(|(a, b)| a != b).count();
+    assert!(different * 1000 <= expected.pixels().len(), "{different} pixels differ (0.1% maximum)");
+
+    let same = compare_png(&after, &after);
+    assert!(same.status.success());
+    let same = tiny_skia::Pixmap::decode_png(&same.stdout).unwrap();
+    assert_eq!((same.width(), same.height()), (320, 180));
+    assert!(same.data().chunks_exact(4).all(|pixel| pixel == [23, 28, 36, 255]));
+    assert_eq!(fs::read(before).unwrap(), before_bytes);
+    assert_eq!(fs::read(after).unwrap(), after_bytes);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+/// PNG refuses incomplete pictures; bad paths and mismatched board identity also write no bytes.
+#[test]
+fn board_comparison_png_refuses_invalid_inputs_and_over_limit_pictures() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = dir.path().join("before.pc");
+    let after = dir.path().join("after.pc");
+    let wrong = dir.path().join("different.pc");
+    let missing = dir.path().join("missing.pc");
+    let mut session = project(true);
+    save(&session, &before);
+    save(&project(true), &wrong);
+    let assert_refused = |after: &Path, diagnostic: &str| {
+        let output = compare_png(&before, after);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    };
+    assert_refused(&missing, "after revision");
+    assert_refused(&wrong, "absent from the after revision");
+
+    let snapshot = session.snapshot().unwrap();
+    let board = snapshot.board_target().unwrap();
+    let layer = snapshot.board_view(board).unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let route = |session: &mut Session, segments: usize, y_nm: i64| {
+        let points: Vec<_> = (0..=segments).map(|x| json!({"x_nm":x * 1_000_000,"y_nm":y_nm})).collect();
+        session.apply(track::ADD_TRACKS, &json!({"layer":layer,"points":points,"expected_revision":session.revision()})).unwrap();
+    };
+    let first_batch = track::MAX_PATH_POINTS - 1;
+    let limit = pcbcraft_engine::board::diff::MAX_REPORTED_CHANGES;
+    route(&mut session, first_batch, 0);
+    route(&mut session, limit - first_batch, 3_000_000);
+    save(&session, &after);
+    let output = compare_png(&before, &after);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(tiny_skia::Pixmap::decode_png(&output.stdout).is_ok());
+
+    route(&mut session, 1, 6_000_000);
+    let bytes = save(&session, &after);
+    assert_refused(&after, "comparison PNG is limited to 256 object changes");
+    assert_eq!(fs::read(after).unwrap(), bytes);
+}
+
 /// Drive the built MCP stdio server with a short request stream and close stdin on exit.
 fn mcp(options: &[&OsStr], requests: &[Value]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
