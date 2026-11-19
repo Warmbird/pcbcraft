@@ -1613,19 +1613,25 @@ impl PcbApp {
         self.views.bind_main();
     }
 
-    /// Jump to an identified schematic object in the originating pane's tab group. Refuse
-    /// stale results before opening a sheet or changing the camera; never edit the document.
+    /// Open an identified schematic object's sheet in the originating pane's tab group and
+    /// request centering on its next visible paint. Stale or missing results leave the views and
+    /// document untouched and report distinct errors.
     #[cfg(not(target_arch = "wasm32"))]
-    fn reveal_schematic_object(&mut self, source: ViewId, object: uuid::Uuid, expected_revision: u64) -> Result<(), &'static str> {
-        let project = self.session.project().ok_or("No project is open.")?;
-        if expected_revision != self.session.revision() {
-            return Err("The project changed since this result was collected. Refresh the results.");
+    fn reveal_schematic_object(&mut self, source: ViewId, object: uuid::Uuid, expected_revision: u64) -> Result<(), pcbcraft_engine::CommandError> {
+        use pcbcraft_engine::CommandError;
+        let project = self.session.project().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
+        let current = self.session.revision();
+        if expected_revision != current {
+            return Err(CommandError::StaleRevision { current });
         }
-        let (sheet, at) =
-            pcbcraft_engine::schematic::navigation::locate(project, object).ok_or("No live symbol, net label or port has this UUID.")?;
+        let (sheet, at) = pcbcraft_engine::schematic::navigation::locate(project, object)
+            .ok_or_else(|| CommandError::NotFound("No live symbol, net label or port has this UUID.".into()))?;
         let target = crate::editor_view::DocumentTarget::Sheet(sheet);
-        let view = self.views.open_document(source, target, &self.session).ok_or("The destination sheet could not be opened in this pane.")?;
-        self.views.view_mut(view).ok_or("The destination view is unavailable.")?.camera.request_center(at);
+        let view = self
+            .views
+            .open_document(source, target, &self.session)
+            .ok_or_else(|| CommandError::Unavailable("The destination sheet could not be opened in this pane.".into()))?;
+        self.views.view_mut(view).ok_or_else(|| CommandError::Unavailable("The destination view is unavailable.".into()))?.camera.request_center(at);
         Ok(())
     }
 

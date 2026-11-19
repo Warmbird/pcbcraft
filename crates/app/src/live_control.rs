@@ -914,11 +914,9 @@ impl Editor for LiveEditor<'_> {
         window_commands::inspect_editor(self.app)
     }
 
-    /// An unknown id or parameters the window catalog refuses fail with their own codes;
-    /// a handler's refusal reads as unavailable.
+    /// The catalog and typed window handlers supply live failure codes and details.
     fn run_window_command(&mut self, id: &str, params: &Value) -> Result<(), Failure> {
-        window_commands::check_command(id, params)?;
-        self.app.run_window_command(self.ctx, id, params).map_err(Failure::from)
+        self.app.run_live_window_command(self.ctx, id, params)
     }
 }
 

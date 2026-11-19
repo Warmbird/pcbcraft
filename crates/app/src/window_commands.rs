@@ -7,7 +7,7 @@ use egui::Context;
 
 use crate::PcbApp;
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) use live::{check_command, inspect_editor, inspect_editor_with_remap, window_catalog};
+pub(super) use live::{inspect_editor, inspect_editor_with_remap, window_catalog};
 
 /// A contextual panel that a window shows or hides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,9 +181,11 @@ mod live {
     use egui::Context;
     use pcbcraft_chrome::{grid, units::Unit, workspace::Placement};
     use pcbcraft_engine::{
+        error_codes::ErrorCode,
         schematic::{MAX_CENTER_NM, Point},
         selection::Selection,
     };
+    use pcbcraft_mcp::Failure;
     use serde_json::{Map, Value, json};
 
     use super::Panel;
@@ -197,6 +199,16 @@ mod live {
         schematic_canvas::Tool,
     };
     use pcbcraft_chrome::workspace::PanelStyle;
+
+    const REVEAL_SCHEMATIC_OBJECT: &str = "view.reveal_schematic_object";
+    const CANONICAL_UUID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
+    /// Read only the lowercase, hyphenated form that schematic inspection reports.
+    fn canonical_uuid(value: &Value) -> Option<uuid::Uuid> {
+        let text = value.as_str()?;
+        let id = uuid::Uuid::parse_str(text).ok()?;
+        (id.hyphenated().to_string() == text).then_some(id)
+    }
 
     /// Read one offered interval, including JSON's whole-number float spellings. Integer
     /// numbers are checked exactly before floating-point values; only 0, 1, 5 and 10 match.
@@ -267,6 +279,8 @@ mod live {
         Object,
         /// A flat filename of up to 65,535 bytes, as allowed in a ZIP directory entry.
         ZipMember,
+        /// The lowercase, hyphenated UUID of a schematic object.
+        CanonicalUuid,
         /// An absolute file system path of at most 4096 characters, the unit schema `maxLength` uses.
         Path,
     }
@@ -363,6 +377,7 @@ mod live {
                 }
                 Self::Object => json!({"type":"string","format":"uuid"}),
                 Self::ZipMember => json!({"type":"string","minLength":1,"maxLength":65_535}),
+                Self::CanonicalUuid => json!({"type":"string","format":"uuid","maxLength":36,"pattern":CANONICAL_UUID_PATTERN}),
                 Self::Path => json!({"type":"string","minLength":1,"maxLength":4096}),
                 Self::Query => json!({"type":"string","maxLength":512}),
                 Self::Name => json!({"type": "string", "minLength": 1, "maxLength": 80}),
@@ -436,6 +451,7 @@ mod live {
                 Self::Point => point(value).is_some(),
                 Self::Object => value.as_str().is_some_and(|id| !id.is_empty() && id.len() <= 64),
                 Self::ZipMember => value.as_str().is_some_and(|name| !name.is_empty() && name.len() <= 65_535),
+                Self::CanonicalUuid => canonical_uuid(value).is_some(),
                 Self::Path => value.as_str().is_some_and(|path| path.chars().count() <= 4096 && std::path::Path::new(path).is_absolute()),
                 Self::Inspection => crate::inspection_selection::parse(value).is_ok(),
                 Self::NetHighlight => return crate::net_highlight::Request::parse(value).map(|_| ()),
@@ -463,6 +479,7 @@ mod live {
                 Self::Arrangement => "must be an arrangement ID from inspect_editor".to_owned(),
                 Self::Object => "must be an object UUID from project inspection".to_owned(),
                 Self::ZipMember => "must be the exact ZIP member name".to_owned(),
+                Self::CanonicalUuid => "must be a lowercase, hyphenated UUID from schematic inspection".into(),
                 Self::Path => "must be an absolute path of at most 4096 characters".to_owned(),
                 Self::Query => "must be library search text of at most 512 bytes".into(),
                 Self::Name => "must be a name".to_owned(),
@@ -1073,12 +1090,12 @@ mod live {
             params: &[VIEW, Param { name: "at", summary: "The point to center on", required: true, kind: Kind::Point }],
         },
         WindowCommand {
-            id: "view.reveal_schematic_object",
+            id: REVEAL_SCHEMATIC_OBJECT,
             title: "Reveal Schematic Object",
-            summary: "Open the identified symbol, net label or port's sheet in this pane and pan to its anchor without editing the project.",
+            summary: "Open the object's sheet and pan on its next visible canvas paint. The reply may show the previous center.",
             params: &[
                 VIEW,
-                Param { name: "uuid", summary: "Canonical UUID of the schematic object", required: true, kind: Kind::Object },
+                Param { name: "uuid", summary: "Lowercase, hyphenated UUID of the schematic object", required: true, kind: Kind::CanonicalUuid },
                 Param {
                     name: "expected_revision",
                     summary: "Project revision that produced the result",
@@ -1521,13 +1538,12 @@ mod live {
 
     /// Refuse an unknown window command or parameters its description rules out, with the
     /// codes engine commands use, before any handler runs.
-    pub(crate) fn check_command(id: &str, params: &Value) -> Result<(), pcbcraft_mcp::Failure> {
-        use pcbcraft_engine::error_codes::ErrorCode;
+    fn check_command(id: &str, params: &Value) -> Result<(), Failure> {
         let command = CATALOG
             .iter()
             .find(|command| command.id == id)
-            .ok_or_else(|| pcbcraft_mcp::Failure::new(ErrorCode::UnknownCommand, format!("unknown command `{id}`")))?;
-        command.check(params).map_err(|message| pcbcraft_mcp::Failure::new(ErrorCode::InvalidParams, message))
+            .ok_or_else(|| Failure::new(ErrorCode::UnknownCommand, format!("unknown command `{id}`")))?;
+        command.check(params).map_err(|message| Failure::new(ErrorCode::InvalidParams, message))
     }
 
     /// Show a theme the way window commands name it.
@@ -1886,10 +1902,34 @@ mod live {
         /// Validate and run one window command through the handler its control uses. Call it on
         /// the editor thread with the main window bound. The live refusal normally requires no
         /// dialog/file operation; addressed remap and item-deletion phases are modal exceptions.
-        /// A refused command changes nothing.
+        /// A refused command changes nothing. The schematic jump keeps its typed refusal; older
+        /// presentation handlers still report plain refusals as unavailable.
+        pub(crate) fn run_live_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), Failure> {
+            check_command(id, params)?;
+            if id != REVEAL_SCHEMATIC_OBJECT {
+                return self.run_checked_window_command(ctx, id, params).map_err(Failure::from);
+            }
+            let invalid = |name| Failure::new(ErrorCode::InvalidParams, format!("Invalid `{name}` for `{id}`"));
+            let view = ViewId(params["view"].as_u64().ok_or_else(|| invalid("view"))?);
+            let object = canonical_uuid(&params["uuid"]).ok_or_else(|| invalid("uuid"))?;
+            let revision = params["expected_revision"].as_u64().ok_or_else(|| invalid("expected_revision"))?;
+            self.view_window(view)?;
+            if self.views.view(view).is_some_and(|view| view.auxiliary()) {
+                return Err(Failure::from("Use app.library_view for definition selection and navigation."));
+            }
+            self.reveal_schematic_object(view, object, revision)?;
+            self.repaint_editors(ctx);
+            Ok(())
+        }
+
+        /// Exercise the window handlers directly in UI tests that assert refusal messages.
+        #[cfg(test)]
         pub(crate) fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
-            let command = CATALOG.iter().find(|command| command.id == id).ok_or_else(|| format!("unknown command `{id}`"))?;
-            command.check(params)?;
+            self.run_live_window_command(ctx, id, params).map_err(|error| error.to_string())
+        }
+
+        /// Run a validated presentation command through the same handler as the GUI control.
+        fn run_checked_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
             if id == "app.open_fabrication_package" || id == "app.set_fabrication_layer" {
                 let id_view = ViewId(params["view"].as_u64().ok_or("Choose a Manufacturing pane.")?);
                 self.view_window(id_view)?;
@@ -2083,15 +2123,6 @@ mod live {
                     if let Some(view) = self.views.view_mut(view) {
                         view.camera.center_on(at);
                     }
-                }
-                ("view.reveal_schematic_object", Some((view, _)), _) => {
-                    let text = params["uuid"].as_str().ok_or("Expected a schematic object UUID.")?;
-                    let object = uuid::Uuid::parse_str(text).map_err(|_| "Expected a schematic object UUID.")?;
-                    if object.hyphenated().to_string() != text {
-                        return Err("Expected a canonical schematic object UUID.".into());
-                    }
-                    let revision = params["expected_revision"].as_u64().ok_or("Expected the project revision that produced the result.")?;
-                    self.reveal_schematic_object(view, object, revision)?;
                 }
                 ("view.zoom", Some((view, _)), _) => {
                     let percent = params["zoom_percent"].as_u64().unwrap_or(100);
