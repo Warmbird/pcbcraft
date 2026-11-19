@@ -63,13 +63,13 @@ fn value_and_footprint_match_symbol_ids_across_two_sheets() {
         let result = s.query_schematic_parts(target, text).unwrap();
         assert_eq!(result.target(), target);
         assert_eq!(result.revision(), s.revision());
-        assert_eq!(result.parts.len(), 2);
-        assert_eq!(result.parts.iter().flat_map(|part| part.units.iter().map(|unit| unit.id)).collect::<BTreeSet<_>>(), expected);
+        assert_eq!(result.parts().len(), 2);
+        assert_eq!(result.parts().iter().flat_map(|part| part.units.iter().map(|unit| unit.id)).collect::<BTreeSet<_>>(), expected);
     }
     let result = s.query_schematic_parts(target, r#"kind = "part" and value = "10K" and footprint = "resistor-0402""#).unwrap();
-    assert_eq!(result.parts.len(), 1);
-    assert_eq!(result.parts[0].units[0].sheet, other);
-    assert!(s.query_schematic_parts(target, r#"value = "10k" and footprint = "RESISTOR-0402""#).unwrap().parts.is_empty());
+    assert_eq!(result.parts().len(), 1);
+    assert_eq!(result.parts()[0].units[0].sheet, other);
+    assert!(s.query_schematic_parts(target, r#"value = "10k" and footprint = "RESISTOR-0402""#).unwrap().parts().is_empty());
 }
 
 /// Units on separate authored sheets return one part identity, not duplicate instances.
@@ -79,8 +79,8 @@ fn multiunit_results_group_placed_units_in_scope() {
     let p = s.project().unwrap();
     let text = r#"value = "10k" and footprint = "illustrative-six-pad""#;
     let full = s.query_schematic_parts(Target::Project(p.id()), text).unwrap();
-    assert_eq!(full.parts.len(), 1);
-    assert_eq!(full.parts[0].units.len(), 2);
+    assert_eq!(full.parts().len(), 1);
+    assert_eq!(full.parts()[0].units.len(), 2);
     let mut expected = Vec::new();
     for sheet in [root, other] {
         let view = p.for_sheet(sheet).unwrap();
@@ -88,11 +88,11 @@ fn multiunit_results_group_placed_units_in_scope() {
         let matched = UnitMatch { sheet, id: p.object_uuid(Kind::Symbol, unit.ordinal).unwrap() };
         expected.push(matched);
         let local = s.query_schematic_parts(Target::Sheet(sheet), text).unwrap();
-        assert_eq!(local.parts, vec![PartMatch { id: p.object_uuid(Kind::PartInstance, unit.component).unwrap(), units: vec![matched] }]);
-        assert_eq!(full.parts[0].id, local.parts[0].id);
+        assert_eq!(local.parts(), &[PartMatch { id: p.object_uuid(Kind::PartInstance, unit.component).unwrap(), units: vec![matched] }]);
+        assert_eq!(full.parts()[0].id, local.parts()[0].id);
     }
     for unit in expected {
-        assert!(full.parts[0].units.contains(&unit));
+        assert!(full.parts()[0].units.contains(&unit));
     }
 }
 
@@ -128,7 +128,27 @@ fn refuses_matching_objects_without_permanent_uuids() {
     s.open_snapshot(Arc::new(raw));
     let target = Target::Sheet(root);
     assert_eq!(s.query_schematic_parts(target, "true").unwrap_err(), Error::MissingObjectIdentity);
-    assert!(s.query_schematic_parts(target, "false").unwrap().parts.is_empty());
+    assert!(s.query_schematic_parts(target, "false").unwrap().parts().is_empty());
+}
+
+/// Project pages preserve grouped units and refuse an old continuation after a shared edit.
+#[test]
+fn schematic_matches_page_and_refuse_after_shared_edit() {
+    let (mut s, root, _) = fixture();
+    let target = Target::Project(s.project().unwrap().id());
+    let result = s.query_schematic_parts(target, "true").unwrap();
+    let first = result.page(&s, 3, None).unwrap();
+    let second = result.page(&s, 3, first.next.as_ref()).unwrap();
+    assert_eq!((first.total_count, second.total_count), (6, 6));
+    assert_eq!((first.rows.len(), second.rows.len()), (3, 3));
+    assert!(second.next.is_none());
+    let rows = first.rows.iter().chain(second.rows);
+    assert!(rows.clone().eq(result.parts()));
+    assert_eq!(rows.filter(|part| part.units.len() == 2).count(), 1);
+    assert!(result.parts().windows(2).all(|pair| pair[0].id < pair[1].id));
+    assert!(result.parts().iter().all(|part| part.units.windows(2).all(|pair| pair[0].id < pair[1].id)));
+    edit(&mut s, PLACE_RESISTOR, json!({"sheet":root.id(),"x_nm":80_000_000,"y_nm":0}));
+    assert_eq!(result.page(&s, 3, first.next.as_ref()).unwrap_err(), query::paging::Error::StaleRevision);
 }
 
 /// Reads and refusals preserve the exact snapshot, encoded documents, revision and redo.

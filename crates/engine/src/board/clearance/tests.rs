@@ -460,7 +460,7 @@ fn board_net_query_omits_pad_contact_short_with_or_without_assigned_via() {
     let mut s = routed_pad_contact_short();
     let target = view(&s).target;
     let track = view(&s).tracks()[0].id;
-    assert!(s.query_board_objects(target, "kind = \"track\"").unwrap().objects.iter().any(|object| object.id == track));
+    assert!(s.query_board_objects(target, "kind = \"track\"").unwrap().objects().iter().any(|object| object.id == track));
     assert!(view(&s).vias().is_empty());
     for expected_via in [false, true] {
         if expected_via {
@@ -475,9 +475,9 @@ fn board_net_query_omits_pad_contact_short_with_or_without_assigned_via() {
         }
         for name in ["LOCAL", "OTHER"] {
             let result = s.query_board_objects(target, &format!("net = {}", json!(name))).unwrap();
-            assert!(!result.objects.iter().any(|object| object.id == track), "shorted track matched {name} (remote via: {expected_via})");
+            assert!(!result.objects().iter().any(|object| object.id == track), "shorted track matched {name} (remote via: {expected_via})");
             if expected_via && name == "LOCAL" {
-                assert!(result.objects.iter().any(|object| object.id == view(&s).vias()[0].id));
+                assert!(result.objects().iter().any(|object| object.id == view(&s).vias()[0].id));
             }
         }
     }

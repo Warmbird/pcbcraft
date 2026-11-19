@@ -44,7 +44,7 @@ fn board_query_refuses_arcs_without_returning_partial_matches() {
     let mut session = fixture();
     let target = view(&session).target;
     let layer = copper_layers(&session)[0];
-    assert!(!session.query_board_objects(target, "true").unwrap().objects.is_empty());
+    assert!(!session.query_board_objects(target, "true").unwrap().objects().is_empty());
     edit(
         &mut session,
         super::super::arc::SET_ARCS,
@@ -89,8 +89,8 @@ fn assigned_copper(session: &mut Session, name: &str, x_nm: i64) -> BTreeSet<Obj
 /// Compare the complete match list with exact authored identities, including duplicate refusal.
 fn assert_net(session: &Session, name: &str, expected: &BTreeSet<ObjectMatch>) {
     let result = session.query_board_objects(view(session).target, &format!("net = {}", json!(name))).unwrap();
-    assert_eq!(result.objects.len(), expected.len());
-    assert_eq!(&result.objects.into_iter().collect::<BTreeSet<_>>(), expected);
+    assert_eq!(result.objects().len(), expected.len());
+    assert_eq!(&result.objects().iter().copied().collect::<BTreeSet<_>>(), expected);
 }
 
 /// Before acceptance, label-only intent shares its electrical row and remains selectable for classes.
@@ -185,10 +185,10 @@ fn query_by_net_and_layer_matches_hand_filtered_board() {
             BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: track.id }, ObjectMatch { kind: ObjectKind::Via, id: via.id }])
         );
         assert_eq!((read.board(), read.revision()), (board.target, session.revision()));
-        assert_eq!(read.objects.len(), expected.len());
-        assert_eq!(read.objects.into_iter().collect::<BTreeSet<_>>(), expected);
+        assert_eq!(read.objects().len(), expected.len());
+        assert_eq!(read.objects().iter().copied().collect::<BTreeSet<_>>(), expected);
     }
-    assert!(session.query_board_objects(board.target, "kind = \"arc\"").unwrap().objects.is_empty());
+    assert!(session.query_board_objects(board.target, "kind = \"arc\"").unwrap().objects().is_empty());
 }
 
 /// At this baseline no command creates native arcs. Probe the same bound filter with positive
@@ -287,6 +287,28 @@ fn engine_entry_keeps_the_parser_bounds() {
     }
 }
 
+/// Real engine rows page in kind/UUID order and a board edit revokes continuation.
+#[test]
+fn board_matches_page_and_refuse_after_shared_edit() {
+    let mut session = fixture();
+    let target = view(&session).target;
+    let result = session.query_board_objects(target, "true").unwrap();
+    let first = result.page(&session, 2, None).unwrap();
+    let second = result.page(&session, 2, first.next.as_ref()).unwrap();
+    let third = result.page(&session, 2, second.next.as_ref()).unwrap();
+    assert_eq!((first.total_count, second.total_count, third.total_count), (6, 6, 6));
+    assert!(third.next.is_none());
+    let actual = [first.rows, second.rows, third.rows].concat();
+    assert_eq!(actual, result.objects());
+    assert!(actual.windows(2).all(|pair| pair[0] < pair[1]));
+    let again = session.query_board_objects(target, "true").unwrap();
+    assert_eq!(again.page(&session, 2, None).unwrap().rows, first.rows);
+    assert_eq!(again.page(&session, 2, first.next.as_ref()).unwrap_err(), query::paging::Error::ForeignCursor);
+    let revision = session.revision();
+    session.apply(crate::ADD_VIA, &json!({"at":{"x_nm":-15_000_000,"y_nm":-30_000_000},"expected_revision":revision})).unwrap();
+    assert_eq!(result.page(&session, 2, first.next.as_ref()).unwrap_err(), query::paging::Error::StaleRevision);
+}
+
 /// A read or refusal cannot alter identity, revision, encoded documents or existing redo.
 #[test]
 fn query_keeps_history_and_snapshot_read_only() {
@@ -298,7 +320,7 @@ fn query_keeps_history_and_snapshot_read_only() {
     let bytes = encode_documents(before.clone()).unwrap();
     let revision = session.revision();
     let result = session.query_board_objects(target, "net != \"ACCEPTED\" and kind = \"via\"").unwrap();
-    assert_eq!(result.objects.len(), 2, "different-net and unassigned vias match the complement");
+    assert_eq!(result.objects().len(), 2, "different-net and unassigned vias match the complement");
     assert_eq!(
         session.query_board_objects(target, "net = \"missing\"").unwrap_err(),
         Error::UnknownValue { field: TextField::Net, value: "missing".into(), offset: 0 }

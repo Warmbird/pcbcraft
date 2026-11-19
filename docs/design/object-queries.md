@@ -113,10 +113,10 @@ address, source revision and matched native object UUIDs without changing
 selection, saved bytes, revision or undo. A track occupies one copper layer;
 a through via matches each copper layer and appears at most once per result.
 `arc` is a recognized kind value, but after parsing and binding, a board with
-circular copper or via teardrops returns a geometry error instead of partial
-matches. The result has no paging or order guarantee. `Matches::is_current`
-rejects results from another session, an older revision or a replaced snapshot;
-a match is not authorization to edit.
+circular copper returns a geometry error instead of partial matches. Supported
+rows are ordered by kind (track, then via), then UUID bytes.
+`Matches::is_current` rejects results from another session, an older revision or
+a replaced snapshot; a match is not authorization to edit.
 
 Boolean expressions, `kind`, `layer` and `net` are supported. Values are
 case-sensitive. Layer names resolve to layer UUIDs. Net names and aliases resolve
@@ -155,8 +155,22 @@ UUID, the query refuses the entire request. A multi-unit part contributes one ro
 even when its placements span sheets; a sheet query lists only placements on that
 sheet. The project search inspects authored sheets, not generated occurrences of
 reused sheets. Results carry source scope and revision, and `is_current` detects
-stale or foreign results. No order is promised; no selection, edit or undo step
-is created.
+stale or foreign results. Parts and the units within each part are ordered by
+ascending UUID bytes. No selection, edit or undo step is created.
+
+## Paging
+
+For either engine query, keep its `Matches` result and call
+`page(&session, size, None)`. Choose a size from 1 through 10,000. Each page
+contains a borrowed row slice, the exact unpaged count, and a `next` cursor
+only when rows remain. Pass the cursor to the same result for the next page;
+changing the page size does not skip rows. Pages do not rerun the filter.
+
+The cursor is tied to the exact prepared result, its query text and revision.
+It cannot be serialized, used against another result (even for identical
+query text), or used after the result is dropped. An edit, Undo/Redo, reopen
+or different session refuses paging as stale; rerun the query to restart.
+Page limits do not increase any current board or schematic object cap.
 
 ## Extension and compatibility boundary
 
@@ -166,9 +180,8 @@ the source revision in results. Use the [identity inventory](../formats/object-i
 for the matching object kind. Board copper and schematic part/unit results use
 native UUIDs, not display handles such as `symbol-3`. A footprint definition ID
 used in a filter is not the UUID of a placed object. A result position, name or
-path is never an object identity. Rule-scope resolution, area predicates,
-deterministic paging, search UI and CLI/MCP or bulk command wiring remain
-separate work.
+path is never an object identity. Rule-scope resolution, area predicates, search
+UI and CLI/MCP or bulk command wiring remain separate work.
 The non-exhaustive expression/predicate/selector enums leave room for those
 predicates without adding a second parser or changing saved documents.
 

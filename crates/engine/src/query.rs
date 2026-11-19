@@ -6,6 +6,8 @@ use std::{fmt, ops::Range};
 
 use pcbcraft_units::quantity::Quantity;
 
+pub mod paging;
+
 /// Maximum UTF-8 input size, including whitespace and quoted text.
 pub const MAX_QUERY_BYTES: usize = 16_384;
 /// Maximum number of non-end tokens consumed by a parse.

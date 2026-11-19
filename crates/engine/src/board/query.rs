@@ -37,7 +37,7 @@ pub struct ObjectMatch {
 pub struct Matches {
     board: BoardTarget,
     revision: u64,
-    pub objects: Vec<ObjectMatch>,
+    objects: query::paging::Pages<ObjectMatch>,
     snapshot: Weak<Project>,
     session: Weak<()>,
 }
@@ -51,6 +51,26 @@ impl Matches {
     /// The runtime revision that supplied the matching identities.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The captured query text used to produce these matches.
+    pub fn query_text(&self) -> &str {
+        self.objects.text()
+    }
+
+    /// Supported rows in kind order (track, then via), then in ascending UUID-byte order.
+    pub fn objects(&self) -> &[ObjectMatch] {
+        self.objects.rows()
+    }
+
+    /// Read an immutable page from this exact result; stale sessions or foreign cursors refuse.
+    pub fn page(
+        &self,
+        session: &Session,
+        size: usize,
+        after: Option<&query::paging::Cursor>,
+    ) -> Result<query::paging::Page<'_, ObjectMatch>, query::paging::Error> {
+        self.objects.page(size, after, self.is_current(session))
     }
 
     /// Reject another session, a reopened project or a stale or replaced snapshot. Keeping a
@@ -129,11 +149,21 @@ impl Session {
         Ok(Matches {
             board: target,
             revision: self.revision(),
-            objects: matching(&predicate, tracks.chain(vias)),
+            objects: query::paging::Pages::new(text, self.revision(), matching(&predicate, tracks.chain(vias)), object_key),
             snapshot: Arc::downgrade(&snapshot),
             session: Arc::downgrade(&self.clearance_identity),
         })
     }
+}
+
+/// Keep kind ranks explicit so declaration changes do not implicitly reorder pages.
+fn object_key(row: &ObjectMatch) -> query::paging::Key {
+    let rank = match row.kind {
+        ObjectKind::Track => 0,
+        ObjectKind::Arc => 1,
+        ObjectKind::Via => 2,
+    };
+    (rank, row.id)
 }
 
 /// A name can alias one identity but must not silently choose between distinct identities.

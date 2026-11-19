@@ -33,12 +33,12 @@ pub enum Target {
     Sheet(SheetTarget),
 }
 
-/// Complete matches for one scope and revision. No ordering or paging contract is implied.
+/// Complete, UUID-ordered part matches for one scope and revision.
 #[derive(Debug)]
 pub struct Matches {
     target: Target,
     revision: u64,
-    pub parts: Vec<PartMatch>,
+    parts: query::paging::Pages<PartMatch>,
     snapshot: Weak<Project>,
     session: Weak<()>,
 }
@@ -52,6 +52,26 @@ impl Matches {
     /// The runtime revision that supplied the matches.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The captured query text used to produce these matches.
+    pub fn query_text(&self) -> &str {
+        self.parts.text()
+    }
+
+    /// All parts in ascending UUID-byte order. Units remain grouped under their owning part.
+    pub fn parts(&self) -> &[PartMatch] {
+        self.parts.rows()
+    }
+
+    /// Read an immutable page from this exact result; stale sessions or foreign cursors refuse.
+    pub fn page(
+        &self,
+        session: &Session,
+        size: usize,
+        after: Option<&query::paging::Cursor>,
+    ) -> Result<query::paging::Page<'_, PartMatch>, query::paging::Error> {
+        self.parts.page(size, after, self.is_current(session))
     }
 
     /// Reject a different session, reopened project or changed/replaced snapshot. Keeping a
@@ -111,7 +131,7 @@ impl Session {
         Ok(Matches {
             target,
             revision: self.revision(),
-            parts: collect(&snapshot, sheet, &filter)?,
+            parts: query::paging::Pages::new(text, self.revision(), collect(&snapshot, sheet, &filter)?, |part| (0, part.id)),
             snapshot: Arc::downgrade(&snapshot),
             session: Arc::downgrade(&self.clearance_identity),
         })
@@ -162,7 +182,14 @@ fn collect(project: &Project, target: Option<SheetTarget>, filter: &Filter<'_>) 
             }
         }
     }
-    Ok(matches.into_values().flatten().collect())
+    Ok(matches
+        .into_values()
+        .flatten()
+        .map(|mut part| {
+            part.units.sort_unstable_by_key(|unit| unit.id);
+            part
+        })
+        .collect())
 }
 
 enum Field {
