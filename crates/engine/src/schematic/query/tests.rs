@@ -141,7 +141,10 @@ fn schematic_query_is_read_only_and_stale_after_redo() {
     let bytes = encode_documents(before.clone()).unwrap();
     let revision = s.revision();
     let result = s.query_schematic_parts(Target::Sheet(root), r#"value = "10k""#).unwrap();
-    assert!(s.query_schematic_parts(Target::Sheet(root), r#"property("value") = 1"#).is_err());
+    assert_eq!(
+        s.query_schematic_parts(Target::Sheet(root), r#"property("value") = 1"#).unwrap_err(),
+        Error::WrongPropertyType { property: "value".into(), offset: 0 }
+    );
     assert_eq!(s.revision(), revision);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
