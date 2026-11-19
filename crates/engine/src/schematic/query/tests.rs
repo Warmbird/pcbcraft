@@ -151,6 +151,55 @@ fn schematic_matches_page_and_refuse_after_shared_edit() {
     assert_eq!(result.page(&s, 3, first.next.as_ref()).unwrap_err(), query::paging::Error::StaleRevision);
 }
 
+/// Fill the placement cap through shared commands in batches, then compare every
+/// page against the authored identities and revoke the continuation after an edit.
+#[test]
+fn full_schematic_pages_match_authored_parts_and_refuse_after_edit() {
+    use crate::{clipboard, schematic::MAX_SYMBOLS};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let batch = 64;
+    for column in 0..batch {
+        edit(&mut session, PLACE_RESISTOR, json!({"x_nm":column * 10_000_000,"y_nm":0}));
+    }
+    let project = session.project().unwrap();
+    let project_target = Target::Project(project.id());
+    let sheet = project.sheet_target();
+    let symbols: Vec<_> = project.symbols().iter().map(|symbol| project.object_uuid(Kind::Symbol, symbol.ordinal).unwrap()).collect();
+    let revision = session.revision();
+    let copied = session.execute(clipboard::COPY, &json!({"items":{"symbols":symbols,"wires":[]},"expected_revision":revision})).unwrap();
+    for (row, count) in (batch..MAX_SYMBOLS).step_by(batch).enumerate() {
+        assert!(count + batch <= MAX_SYMBOLS);
+        edit(&mut session, clipboard::PASTE, json!({"text":copied["clipboard"],"x_nm":0,"y_nm":(row + 1) * 10_000_000}));
+    }
+    let project = session.project().unwrap();
+    assert_eq!(project.symbols().len(), MAX_SYMBOLS);
+    assert_eq!(project.components().count(), MAX_SYMBOLS);
+    let mut expected: Vec<_> = project
+        .symbols()
+        .iter()
+        .map(|symbol| PartMatch {
+            id: project.object_uuid(Kind::PartInstance, symbol.component).unwrap(),
+            units: vec![UnitMatch { sheet, id: project.object_uuid(Kind::Symbol, symbol.ordinal).unwrap() }],
+        })
+        .collect();
+    expected.sort_unstable_by_key(|part| part.id);
+    let symbol = &project.symbols()[0];
+    let fields = json!({"sheet":sheet.id(),"symbol":symbol.id(),"reference":project.reference(symbol),"value":"changed"});
+    let result = session.query_schematic_parts(project_target, "true").unwrap();
+    let first = result.page(&session, 1_500, None).unwrap();
+    let second = result.page(&session, 1_500, first.next.as_ref()).unwrap();
+    let third = result.page(&session, 1_500, second.next.as_ref()).unwrap();
+    assert_eq!([first.total_count, second.total_count, third.total_count], [4_096; 3]);
+    assert_eq!([first.rows.len(), second.rows.len(), third.rows.len()], [1_500, 1_500, 1_096]);
+    assert!(third.next.is_none());
+    assert_eq!(result.parts(), expected);
+    assert!(first.rows.iter().chain(second.rows).chain(third.rows).eq(&expected));
+    edit(&mut session, SET_SYMBOL_FIELDS, fields);
+    assert_eq!(result.page(&session, 1_500, first.next.as_ref()).unwrap_err(), query::paging::Error::StaleRevision);
+}
+
 /// Reads and refusals preserve the exact snapshot, encoded documents, revision and redo.
 #[test]
 fn schematic_query_is_read_only_and_stale_after_redo() {

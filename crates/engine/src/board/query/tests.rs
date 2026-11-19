@@ -309,6 +309,56 @@ fn board_matches_page_and_refuse_after_shared_edit() {
     assert_eq!(result.page(&session, 2, first.next.as_ref()).unwrap_err(), query::paging::Error::StaleRevision);
 }
 
+/// Build the 6,144-row copper fixture through short routes with layer changes,
+/// then compare each page to the authored IDs and revoke continuation with a real edit.
+#[test]
+fn full_board_copper_pages_match_authored_rows_and_refuse_after_edit() {
+    const TRACK_ROWS: usize = 4_096;
+    const VIA_ROWS: usize = 2_048;
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let layers = copper_layers(&session);
+    let segments = 128;
+    let mut remaining_vias = VIA_ROWS;
+    for (row, start) in (0..TRACK_ROWS).step_by(segments).enumerate() {
+        let count = segments.min(TRACK_ROWS - start);
+        let points: Vec<_> = (0..=count).map(|column| Point { x_nm: column as i64 * 1_000_000, y_nm: row as i64 * 2_000_000 }).collect();
+        let changes: Vec<_> =
+            (2..=count).step_by(2).take(remaining_vias).enumerate().map(|(index, at)| json!({"at":at,"layer":layers[(index + 1) % 2]})).collect();
+        remaining_vias -= changes.len();
+        edit(
+            &mut session,
+            crate::ADD_TRACKS,
+            json!({"layer":layers[0],"points":points,"width_nm":250_000,"layer_changes":changes,"via_diameter_nm":600_000,"via_drill_nm":300_000}),
+        );
+    }
+    let board = view(&session);
+    assert_eq!((board.tracks().len(), board.vias().len()), (TRACK_ROWS, VIA_ROWS));
+    let mut tracks: Vec<_> = board.tracks().iter().map(|track| track.id).collect();
+    let mut vias: Vec<_> = board.vias().iter().map(|via| via.id).collect();
+    tracks.sort_unstable();
+    vias.sort_unstable();
+    let deleted_via = vias[0];
+    let expected: Vec<_> = tracks
+        .into_iter()
+        .map(|id| ObjectMatch { kind: ObjectKind::Track, id })
+        .chain(vias.into_iter().map(|id| ObjectMatch { kind: ObjectKind::Via, id }))
+        .collect();
+    let result = session.query_board_objects(board.target, "true").unwrap();
+    let first = result.page(&session, 2_500, None).unwrap();
+    let second = result.page(&session, 2_500, first.next.as_ref()).unwrap();
+    let third = result.page(&session, 2_500, second.next.as_ref()).unwrap();
+    assert_eq!([first.total_count, second.total_count, third.total_count], [6_144; 3]);
+    assert_eq!([first.rows.len(), second.rows.len(), third.rows.len()], [2_500, 2_500, 1_144]);
+    assert!(third.next.is_none());
+    assert_eq!(result.objects(), expected);
+    assert_eq!([first.rows, second.rows, third.rows].concat(), expected);
+    edit(&mut session, crate::DELETE_TRACKS, json!({"vias":[deleted_via]}));
+    assert_eq!(result.page(&session, 2_500, first.next.as_ref()).unwrap_err(), query::paging::Error::StaleRevision);
+}
+
 /// A read or refusal cannot alter identity, revision, encoded documents or existing redo.
 #[test]
 fn query_keeps_history_and_snapshot_read_only() {
