@@ -154,10 +154,13 @@ Command API 2 and its published schemas require UUIDs in live `view.select`
 for `symbols`, `wires`, `net_labels` and no-connect owners (`part` or
 `junction`), and in `view.select_inspection` for the terminal owner `symbol`.
 Version 1 and unversioned requests also accept display IDs at those positions.
-Pad targets still use `footprint-N` and the pad token, and `view.highlight_net`
-wire targets still use `wire-N`: these owners have not moved to UUIDs. The separate `cross_probe` and `resolve_counterparts` tools accept a symbol
-UUID (or a canonical `symbol-N` display handle during the compatibility window)
-and return symbol UUIDs; see [pin/pad correspondence](pin-pad-correspondence.md).
+The live-window command `view.reveal_schematic_object` requires a canonical
+UUID at every API version. Pad targets still use `footprint-N` and the pad
+token, and `view.highlight_net` wire targets still use `wire-N`: these owners
+have not moved to UUIDs. The separate `cross_probe` and `resolve_counterparts`
+tools accept a symbol UUID (or a canonical `symbol-N` display handle during the
+compatibility window) and return symbol UUIDs; see
+[pin/pad correspondence](pin-pad-correspondence.md).
 
 The kinds without a persistent UUID are footprint instance and library item, plus
 pad, whose token rests on the footprint counter. Footprint counters will follow the

@@ -18091,6 +18091,32 @@
       },
       "scope": "window"
     },
+    "view.reveal_schematic_object": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uuid": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "uuid",
+          "expected_revision"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.select": {
       "params": {
         "additionalProperties": false,

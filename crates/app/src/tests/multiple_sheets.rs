@@ -21,6 +21,91 @@ fn sheet_harness(width: f32) -> Harness<'static, PcbApp> {
     h
 }
 
+/// Reveal twelve known result IDs across three sheets through the window command, with no
+/// document mutation. This fixture supplies the IDs directly; it does not test finding them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reveal_schematic_objects_across_three_sheets_preserves_history() {
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({"name":"Reveal fixture"}));
+    for name in ["Power", "Signals"] {
+        let revision = app.session.revision();
+        app.session.apply(CREATE_SHEET, &json!({"name":name,"expected_revision":revision})).unwrap();
+    }
+    let sheets: Vec<_> = app.session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    assert_eq!(sheets.len(), 3);
+    let mut results = Vec::new();
+    for (row, sheet) in sheets.into_iter().enumerate() {
+        for column in 0..4 {
+            let x_nm = column * 12_700_000;
+            let y_nm = row as i64 * 5_080_000;
+            let revision = app.session.revision();
+            app.session.apply(PLACE_RESISTOR, &json!({"sheet":sheet.id(),"x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision})).unwrap();
+            let project = app.session.project().unwrap().for_sheet(sheet).unwrap();
+            let symbol = project.symbols().last().unwrap();
+            let reference = project.reference(symbol);
+            let placed = project.inspect_schematic();
+            let symbol_uuid = placed["symbols"].as_array().unwrap().last().unwrap()["uuid"].as_str().unwrap().to_owned();
+            let revision = app.session.revision();
+            app.session
+                .apply(
+                    pcbcraft_engine::SET_SYMBOL_FIELDS,
+                    &json!({"sheet":sheet.id(),"symbol":symbol_uuid,"reference":reference,"value":"10k","expected_revision":revision}),
+                )
+                .unwrap();
+            let project = app.session.project().unwrap().for_sheet(sheet).unwrap();
+            let inspected = project.inspect_schematic();
+            let symbol = inspected["symbols"].as_array().unwrap().last().unwrap();
+            assert_eq!(symbol["value"], "10k");
+            results.push((sheet, symbol["uuid"].as_str().unwrap().to_owned(), x_nm, y_nm));
+        }
+    }
+    assert_eq!(results.len(), 12);
+    app.session.apply("project.rename", &json!({"name":"Redo control"})).unwrap();
+    app.session.apply("edit.undo", &json!({})).unwrap();
+    let before = app.session.snapshot().unwrap();
+    let revision = app.session.revision();
+    let history = app.session.inspect();
+    assert_eq!(history["can_undo"], true);
+    assert_eq!(history["can_redo"], true);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let ctx = h.ctx.clone();
+    let source = h.state().views.active.id();
+    for (sheet, uuid, x_nm, y_nm) in &results {
+        h.state_mut()
+            .run_window_command(&ctx, "view.reveal_schematic_object", &json!({"view":source.0,"uuid":uuid,"expected_revision":revision}))
+            .unwrap();
+        h.run();
+        let view = &h.state().views.active;
+        assert_eq!(view.target(), Some(DocumentTarget::Sheet(*sheet)));
+        let center = view.camera.center();
+        // Canvas offsets are floating-point pixels; allow a few nanometres of round-off.
+        assert!(center.x_nm.abs_diff(*x_nm) <= 8, "{center:?}");
+        assert!(center.y_nm.abs_diff(*y_nm) <= 8, "{center:?}");
+    }
+    let active = h.state().views.active.id();
+    let camera = h.state().views.active.camera.saved_state();
+    for (uuid, expected_revision, message) in [
+        (results[0].1.clone(), revision - 1, "Refresh the results"),
+        (uuid::Uuid::nil().to_string(), revision, "No live symbol"),
+        ("not-an-id".to_owned(), revision, "schematic object UUID"),
+    ] {
+        let err = h
+            .state_mut()
+            .run_window_command(&ctx, "view.reveal_schematic_object", &json!({"view":source.0,"uuid":uuid,"expected_revision":expected_revision}))
+            .unwrap_err();
+        assert!(err.contains(message), "{err}");
+        assert_eq!(h.state().views.active.id(), active);
+        assert_eq!(h.state().views.active.camera.saved_state(), camera);
+    }
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), history);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), encode_documents(before).unwrap());
+}
+
 /// Open a real Browser row's contextual actions with separate press/release input frames.
 fn menu(h: &mut Harness<'_, PcbApp>, label: &str) {
     let pos = h.get_by_role_and_label(egui::Role::Button, label).rect().center();

@@ -229,6 +229,8 @@ mod live {
         LibraryDocument,
         /// A library document revision from inspect_editor.library_editors.
         LibraryRevision,
+        /// The revision of the project snapshot that produced a result.
+        ProjectRevision,
         /// A stable primitive ID from library inspection.
         LibraryPrimitive,
         /// A bounded group of distinct positive library primitive IDs.
@@ -350,7 +352,13 @@ mod live {
                         "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
-                Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
+                Self::View
+                | Self::Window
+                | Self::Arrangement
+                | Self::LibraryDocument
+                | Self::LibraryRevision
+                | Self::ProjectRevision
+                | Self::LibraryPrimitive => {
                     json!({"type": "integer", "minimum": 0})
                 }
                 Self::Object => json!({"type":"string","format":"uuid"}),
@@ -411,9 +419,13 @@ mod live {
                     serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= pcbcraft_engine::authoring::MAX_BYTES)
                         && serde_json::from_value::<pcbcraft_engine::authoring::Action>(value.clone()).is_ok()
                 }
-                Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
-                    value.as_u64().is_some()
-                }
+                Self::View
+                | Self::Window
+                | Self::Arrangement
+                | Self::LibraryDocument
+                | Self::LibraryRevision
+                | Self::ProjectRevision
+                | Self::LibraryPrimitive => value.as_u64().is_some(),
                 Self::Query => value.as_str().is_some_and(|s| s.len() <= 512),
                 Self::Name => value.as_str().is_some(),
                 Self::Bool => value.is_boolean(),
@@ -444,6 +456,7 @@ mod live {
                 Self::LibraryAction => "must be a bounded native authoring Action".into(),
                 Self::LibraryDocument => "must be a library document ID from inspect_editor.library_editors".into(),
                 Self::LibraryRevision => "must be the library document revision from inspect_editor.library_editors".into(),
+                Self::ProjectRevision => "must be the project revision that produced the result".into(),
                 Self::LibraryPrimitive => "must be a primitive ID from library inspection".into(),
                 Self::View => "must be a view ID from inspect_editor".to_owned(),
                 Self::Window => "must be a window ID from inspect_editor".to_owned(),
@@ -1058,6 +1071,21 @@ mod live {
             title: "Center View",
             summary: "Pan so a schematic point is at the middle of the view's uncovered canvas, keeping the zoom.",
             params: &[VIEW, Param { name: "at", summary: "The point to center on", required: true, kind: Kind::Point }],
+        },
+        WindowCommand {
+            id: "view.reveal_schematic_object",
+            title: "Reveal Schematic Object",
+            summary: "Open the identified symbol, net label or port's sheet in this pane and pan to its anchor without editing the project.",
+            params: &[
+                VIEW,
+                Param { name: "uuid", summary: "Canonical UUID of the schematic object", required: true, kind: Kind::Object },
+                Param {
+                    name: "expected_revision",
+                    summary: "Project revision that produced the result",
+                    required: true,
+                    kind: Kind::ProjectRevision,
+                },
+            ],
         },
         WindowCommand {
             id: "view.zoom",
@@ -2055,6 +2083,15 @@ mod live {
                     if let Some(view) = self.views.view_mut(view) {
                         view.camera.center_on(at);
                     }
+                }
+                ("view.reveal_schematic_object", Some((view, _)), _) => {
+                    let text = params["uuid"].as_str().ok_or("Expected a schematic object UUID.")?;
+                    let object = uuid::Uuid::parse_str(text).map_err(|_| "Expected a schematic object UUID.")?;
+                    if object.hyphenated().to_string() != text {
+                        return Err("Expected a canonical schematic object UUID.".into());
+                    }
+                    let revision = params["expected_revision"].as_u64().ok_or("Expected the project revision that produced the result.")?;
+                    self.reveal_schematic_object(view, object, revision)?;
                 }
                 ("view.zoom", Some((view, _)), _) => {
                     let percent = params["zoom_percent"].as_u64().unwrap_or(100);

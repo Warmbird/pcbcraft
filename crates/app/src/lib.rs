@@ -1613,6 +1613,22 @@ impl PcbApp {
         self.views.bind_main();
     }
 
+    /// Jump to an identified schematic object in the originating pane's tab group. Refuse
+    /// stale results before opening a sheet or changing the camera; never edit the document.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reveal_schematic_object(&mut self, source: ViewId, object: uuid::Uuid, expected_revision: u64) -> Result<(), &'static str> {
+        let project = self.session.project().ok_or("No project is open.")?;
+        if expected_revision != self.session.revision() {
+            return Err("The project changed since this result was collected. Refresh the results.");
+        }
+        let (sheet, at) =
+            pcbcraft_engine::schematic::navigation::locate(project, object).ok_or("No live symbol, net label or port has this UUID.")?;
+        let target = crate::editor_view::DocumentTarget::Sheet(sheet);
+        let view = self.views.open_document(source, target, &self.session).ok_or("The destination sheet could not be opened in this pane.")?;
+        self.views.view_mut(view).ok_or("The destination view is unavailable.")?.camera.request_center(at);
+        Ok(())
+    }
+
     /// Show the command error or placement hint alongside the project name, and at the right
     /// the focused view's grid spacing, which can be changed there. Home has no canvas, so it
     /// shows no grid. Density annotations follow the visible grid style, independently of snapping.
