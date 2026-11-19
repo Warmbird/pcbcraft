@@ -275,11 +275,18 @@ In a live desktop session, take a symbol placement, net label or hierarchical
 port `uuid` and its `revision` from `inspect_project`. Pass the UUID, that number
 as `expected_revision`, and the originating `view` ID from `inspect_editor` to
 `view.reveal_schematic_object`. It opens or reuses the object's sheet tab in that
-pane and centers on the object's anchor at the sheet tab's current zoom. It
-leaves document history and stored data alone. A stale revision or an unknown
-UUID is refused; inspect again before retrying. Use the placement UUID, not a
-logical part UUID (one part can have placements on several sheets). This is a
-live window command, not an object search or a headless command.
+pane and requests a pan to the anchor at that tab's current zoom. The execute
+reply can still show the previous `views[].center`: the destination canvas must
+be visible and paint before centering takes effect. If Home is showing, return
+to the workspace (`app.set_home` with `shown: false`), then use `inspect_editor`
+after the canvas paints to read the new center.
+
+The command leaves document history and stored data alone. A UUID must be
+lowercase and hyphenated (`invalid_params` otherwise). For `stale_revision`,
+`details.current_revision` reports the current revision; refresh the result
+before retrying. `not_found` means no supported object has that UUID. Use the
+placement UUID, not a logical part UUID (one part can have placements on several
+sheets). This is a live window command, not an object search or a headless command.
 
 ### Preferences and external updates
 

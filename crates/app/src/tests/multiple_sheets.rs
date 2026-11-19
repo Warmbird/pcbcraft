@@ -21,8 +21,9 @@ fn sheet_harness(width: f32) -> Harness<'static, PcbApp> {
     h
 }
 
-/// Reveal twelve known result IDs across three sheets through the window command, with no
-/// document mutation. This fixture supplies the IDs directly; it does not test finding them.
+/// Reveal twelve known result IDs across three sheets through live dispatch, without changing
+/// the document or history. Refusals are typed, and a hidden canvas waits to pan until it paints.
+/// This fixture supplies the IDs directly; it does not test finding them.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn reveal_schematic_objects_across_three_sheets_preserves_history() {
@@ -70,35 +71,63 @@ fn reveal_schematic_objects_across_three_sheets_preserves_history() {
     assert_eq!(history["can_redo"], true);
 
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
-    h.run();
     let ctx = h.ctx.clone();
+    let live = |app: &mut PcbApp, method: &str, params: Value| {
+        pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &json!({"method":method,"params":params}))
+    };
+    let set_home = |app: &mut PcbApp, shown| {
+        live(app, "engine.execute", json!({"command":"app.set_home","params":{"shown":shown}})).unwrap();
+    };
+    set_home(h.state_mut(), false);
+    h.run();
     let source = h.state().views.active.id();
-    for (sheet, uuid, x_nm, y_nm) in &results {
-        h.state_mut()
-            .run_window_command(&ctx, "view.reveal_schematic_object", &json!({"view":source.0,"uuid":uuid,"expected_revision":revision}))
-            .unwrap();
+    let reveal = |app: &mut PcbApp, uuid: &str, expected_revision| {
+        live(
+            app,
+            "engine.execute",
+            json!({"command":"view.reveal_schematic_object","params":{"view":source.0,"uuid":uuid,"expected_revision":expected_revision}}),
+        )
+    };
+    let view_center = |inspection: &Value, view: crate::ViewId| {
+        inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view.0).unwrap()["center"].clone()
+    };
+    for (index, (sheet, uuid, x_nm, y_nm)) in results.iter().enumerate() {
+        if index == 1 {
+            // Same sheet, different anchor: a Home frame must not consume the requested pan.
+            set_home(h.state_mut(), true);
+            h.run();
+        }
+        let previous = h.state().views.active.camera.center();
+        let reply = reveal(h.state_mut(), uuid, revision).unwrap();
+        let view = h.state().views.active.id();
+        if index == 1 {
+            assert_eq!(reply["home"], true);
+            assert_eq!(view_center(&reply, view), json!(previous));
+            h.run();
+            let hidden = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+            assert_eq!(view_center(&hidden, view), json!(previous));
+            set_home(h.state_mut(), false);
+        }
         h.run();
-        let view = &h.state().views.active;
-        assert_eq!(view.target(), Some(DocumentTarget::Sheet(*sheet)));
-        let center = view.camera.center();
+        assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(*sheet)));
+        let inspection = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+        let center = view_center(&inspection, view);
         // Canvas offsets are floating-point pixels; allow a few nanometres of round-off.
-        assert!(center.x_nm.abs_diff(*x_nm) <= 8, "{center:?}");
-        assert!(center.y_nm.abs_diff(*y_nm) <= 8, "{center:?}");
+        assert!(center["x_nm"].as_i64().unwrap().abs_diff(*x_nm) <= 8, "{center}");
+        assert!(center["y_nm"].as_i64().unwrap().abs_diff(*y_nm) <= 8, "{center}");
     }
-    let active = h.state().views.active.id();
-    let camera = h.state().views.active.camera.saved_state();
-    for (uuid, expected_revision, message) in [
-        (results[0].1.clone(), revision - 1, "Refresh the results"),
-        (uuid::Uuid::nil().to_string(), revision, "No live symbol"),
-        ("not-an-id".to_owned(), revision, "schematic object UUID"),
+    let before_refusals = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    for (uuid, expected_revision, code, details) in [
+        (results[0].1.as_str(), revision - 1, "stale_revision", json!({"current_revision":revision})),
+        ("00000000-0000-0000-0000-000000000000", revision, "not_found", json!({})),
+        ("not-an-id", revision, "invalid_params", json!({})),
+        ("ABCDEF00-0000-0000-0000-000000000000", revision, "invalid_params", json!({})),
+        ("abcdef00000000000000000000000000", revision, "invalid_params", json!({})),
     ] {
-        let err = h
-            .state_mut()
-            .run_window_command(&ctx, "view.reveal_schematic_object", &json!({"view":source.0,"uuid":uuid,"expected_revision":expected_revision}))
-            .unwrap_err();
-        assert!(err.contains(message), "{err}");
-        assert_eq!(h.state().views.active.id(), active);
-        assert_eq!(h.state().views.active.camera.saved_state(), camera);
+        let error = reveal(h.state_mut(), uuid, expected_revision).unwrap_err();
+        assert_eq!(error.code(), code, "{error}");
+        assert_eq!(*error.details(), details);
+        assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), before_refusals);
     }
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), revision);
