@@ -1,12 +1,12 @@
 //! CPU projection of the shared stable-ID board difference. No renderer or editor session.
 
 use pcbcraft_engine::{
-    Point,
     board::{
         diff::{BoardDiff, Change, MAX_REPORTED_CHANGES, ObjectChange, ObjectKind},
         drawing::Drawing,
         view::BoardView,
     },
+    schematic::Point,
 };
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
