@@ -111,7 +111,7 @@ impl<T> Pages<T> {
             0
         };
         let end = start.saturating_add(size).min(self.rows.len());
-        let rows = &self.rows[start..end];
+        let rows = self.rows.get(start..end).unwrap_or_default();
         let next = rows.last().filter(|_| end < self.rows.len()).map(|row| Cursor { query: Arc::downgrade(&self.query), last: (self.key)(row) });
         Ok(Page { rows, total_count: self.rows.len(), next })
     }
