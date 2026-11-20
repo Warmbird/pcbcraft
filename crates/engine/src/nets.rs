@@ -167,6 +167,12 @@ impl Registry {
     }
 }
 
+/// Count whole-project net graph builds on this thread.
+#[cfg(test)]
+pub(crate) fn graph_builds() -> usize {
+    graph::BUILDS.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 mod anchor_tests;
 #[cfg(test)]

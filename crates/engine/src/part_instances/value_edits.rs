@@ -54,7 +54,9 @@ impl Session {
     /// Resolve only the supplied physical part IDs, then use the same transaction staging
     /// for preview and apply. Normal field validation supplies the canonical value; omitted
     /// metadata, layout and pose remain untouched. Each placed part needs only one unit.
-    /// Refuse power markers because changing their value can rename a global net.
+    /// Refuse power markers because changing their value can rename a global net. The rows
+    /// therefore leave net topology alone, so nets are reconciled once for the whole batch
+    /// against the live snapshot rather than once per row.
     pub(crate) fn run_part_value_edits(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.validate_project_command(EDIT_VALUES, params)?;
         let dry_run =
@@ -103,7 +105,7 @@ impl Session {
             }}));
             rows.push((id, *part));
         }
-        let staged = self.stage_transaction(&steps)?;
+        let staged = self.stage_net_neutral_steps(&steps)?;
         let mut changes = Vec::new();
         if let Some(candidate) = &staged {
             for (index, (id, before)) in rows.into_iter().enumerate() {

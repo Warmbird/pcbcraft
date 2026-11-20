@@ -365,8 +365,10 @@ and `changes` in input order, even when `inspect: false`. Unchanged rows are
 omitted. Apply writes one Undo entry or none for a no-op; a refused edit writes
 nothing. A refused cell carries its zero-based `details.failed_index`, including
 malformed cells, duplicate or unknown part IDs, and invalid values. Power-marker
-rows are refused because their values name global nets. This command edits
-primary values only; it does not search for parts or open a table in the editor.
+rows are refused because their values name global nets. Each request, preview
+or apply, reconciles net identities once, however many rows it has. This command
+edits primary values only; it does not search for parts or open a table in the
+editor.
 
 ## MCP reference
 

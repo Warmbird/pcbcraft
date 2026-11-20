@@ -4,6 +4,12 @@ use super::{Anchor, AnchorKind, Record, Scope, ScopeKind, State};
 use crate::{CommandError, Project, SheetTarget, WireEndpoint, schematic::Connectivity};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+std::thread_local! {
+    /// Whole-project graph builds on this thread, so tests can bound batch edits.
+    pub(crate) static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A derived network's supported anchors and names; anonymous wire geometry is intentionally absent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Network {
@@ -102,6 +108,8 @@ impl Graph {
     }
 
     fn build_with_lookup(project: &Project, lookup: fn(&Connectivity, WireEndpoint) -> Option<usize>) -> Result<Self, String> {
+        #[cfg(test)]
+        BUILDS.with(|builds| builds.set(builds.get() + 1));
         let graph = project.borrowed_electrical_connectivity();
         let scope = project.net_scope();
         let mut groups = BTreeMap::<Group, Network>::new();

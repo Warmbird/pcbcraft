@@ -2,18 +2,25 @@ use super::*;
 use crate::{PLACE_RESISTOR, PLACE_SYMBOL, PLACE_UNIT, error_codes::ErrorCode, library::sources, sheets::CREATE_SHEET};
 use std::sync::Arc;
 
-/// Create separate authored sheets and resistor rows through ordinary engine commands.
+/// Create two authored sheets and resistor rows through ordinary engine commands.
 fn fixture(count: usize) -> (Session, Vec<Value>) {
+    fixture_on(2, count)
+}
+
+/// Spread resistor rows over `sheet_count` authored sheets, one column per sheet.
+fn fixture_on(sheet_count: usize, count: usize) -> (Session, Vec<Value>) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Value edits"})).unwrap();
-    let revision = session.revision();
-    session.apply(CREATE_SHEET, &json!({"name":"Other sheet","expected_revision":revision})).unwrap();
+    for index in 1..sheet_count {
+        let revision = session.revision();
+        session.apply(CREATE_SHEET, &json!({"name":format!("Sheet {}", index + 1),"expected_revision":revision})).unwrap();
+    }
     let sheets: Vec<_> = session.project().unwrap().sheets().map(|sheet| sheet.target.sheet).collect();
+    assert_eq!(sheets.len(), sheet_count);
     for index in 0..count {
         let revision = session.revision();
-        session
-            .apply(PLACE_RESISTOR, &json!({"sheet":sheets[index % sheets.len()],"x_nm":index * 2_540_000,"y_nm":0,"expected_revision":revision}))
-            .unwrap();
+        let x = index / sheet_count * 2_540_000;
+        session.apply(PLACE_RESISTOR, &json!({"sheet":sheets[index % sheet_count],"x_nm":x,"y_nm":0,"expected_revision":revision})).unwrap();
     }
     session.open_snapshot(session.snapshot().unwrap());
     let edits =
@@ -66,6 +73,39 @@ fn preview_apply_and_undo_fifty_explicit_parts() {
     session.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&snapshot, &session.snapshot().unwrap());
     assert_eq!(session.inspect()["can_undo"], json!(false));
+}
+
+/// Count whole-project net graph builds made by one value-edit request.
+fn graph_builds(session: &mut Session, edits: &[Value], dry_run: bool) -> usize {
+    let params = request(session, edits, dry_run);
+    let start = crate::nets::graph_builds();
+    session.execute(EDIT_VALUES, &params).unwrap();
+    crate::nets::graph_builds() - start
+}
+
+/// A full 256-row batch over eight sheets reconciles nets once per request, not once per
+/// row: preview and apply build the whole-project net graphs as often for 256 changed
+/// rows as for two, and fewer times than there are rows.
+#[test]
+fn net_graph_builds_do_not_grow_with_changed_rows() {
+    let (mut session, edits) = fixture_on(8, transaction::MAX_STEPS);
+    assert_eq!(edits.len(), transaction::MAX_STEPS);
+    let revision = session.revision();
+    let preview_few = graph_builds(&mut session, &edits[..2], true);
+    let preview_all = graph_builds(&mut session, &edits, true);
+    assert_eq!(session.revision(), revision);
+    assert_eq!(preview_all, preview_few);
+    assert!(preview_all < edits.len());
+
+    let apply_few = graph_builds(&mut session, &edits[..2], false);
+    assert_eq!(session.revision(), revision + 1);
+    let changed: Vec<_> = edits.iter().map(|edit| json!({"part":edit["part"],"value":"22k"})).collect();
+    let apply_all = graph_builds(&mut session, &changed, false);
+    assert_eq!(session.revision(), revision + 2);
+    assert_eq!(apply_all, apply_few);
+    assert!(apply_all < edits.len());
+    let values: BTreeSet<_> = session.project().unwrap().components().map(|part| part.value().to_owned()).collect();
+    assert_eq!(values, BTreeSet::from(["22k".to_owned()]));
 }
 
 /// A bad second cell must not publish a valid earlier step. Both modes use the

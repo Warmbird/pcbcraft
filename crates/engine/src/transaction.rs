@@ -83,6 +83,24 @@ impl Session {
     /// Use ordinary command validation against each preceding candidate, without publishing.
     /// Return the final snapshot for a preview or apply. A refusal drops all staging state.
     pub(crate) fn stage_transaction(&self, steps: &[Value]) -> Result<Option<Arc<Project>>, CommandError> {
+        self.stage_steps(steps, false)
+    }
+
+    /// Stage steps whose later steps never read reconciled net identities, such as non-power
+    /// value cells. Each step skips net reconciliation and object-ID assignment, as a
+    /// sheet-scoped edit does inside its own transaction; the final candidate is then prepared
+    /// once against the live snapshot, with the same checks as any other edit. The whole-project
+    /// net graphs are therefore built once per batch, not once per row.
+    pub(crate) fn stage_net_neutral_steps(&self, steps: &[Value]) -> Result<Option<Arc<Project>>, CommandError> {
+        let Some(candidate) = self.stage_steps(steps, true)? else {
+            return Ok(None);
+        };
+        let (project, _) = self.prepare_change(Arc::unwrap_or_clone(candidate))?;
+        Ok(Some(Arc::new(project)))
+    }
+
+    /// Apply each step to a private staging session; the live snapshot and history stay untouched.
+    fn stage_steps(&self, steps: &[Value], defer_net_reconciliation: bool) -> Result<Option<Arc<Project>>, CommandError> {
         if steps.len() > MAX_STEPS {
             return Err(CommandError::CapExceeded(format!("a transaction takes at most {MAX_STEPS} steps")));
         }
@@ -90,6 +108,7 @@ impl Session {
             project: self.project.clone(),
             revision: self.revision,
             history_root_revision: self.history_root_revision,
+            defer_net_reconciliation,
             ..Self::with_libraries(self.libraries.clone())
         };
         for (index, step) in steps.iter().enumerate() {
@@ -103,7 +122,8 @@ impl Session {
         staged.project.map(Some).ok_or_else(|| CommandError::Unavailable("transaction has no project".into()))
     }
 
-    /// Publish a final snapshot prepared by `stage_transaction` as one live Undo entry.
+    /// Publish a final snapshot prepared by `stage_transaction` or `stage_net_neutral_steps`
+    /// as one live Undo entry.
     pub(crate) fn publish_staged_transaction(&mut self, project: Arc<Project>) {
         let highest = project.highest_id();
         self.publish_change(project, highest);
