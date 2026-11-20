@@ -374,13 +374,27 @@ pub struct Item {
     pub file: String,
     definition: Definition,
     canonical: Value,
+    change: Option<super::revision_change::Change>,
 }
 impl Item {
+    /// Author-supplied change metadata describes this exact source revision; it is not checker proof.
+    pub fn change(&self) -> Option<&super::revision_change::Change> {
+        self.change.as_ref()
+    }
+
+    /// A source cannot replace either the native content or the reason at a fixed address.
+    fn same_source_record(&self, other: &Self) -> bool {
+        self.canonical == other.canonical && self.change == other.change
+    }
+
     /// Inspect explicit identities and provenance without embedding large geometry in search results.
     pub fn inspect(&self) -> Value {
         let mut value = json!({"key":self.key,"name":self.name,"license":self.license,"file":self.file,
             "digest":format!("{:x}",Sha256::digest(self.canonical.to_string().as_bytes())),
             "format":self.canonical["format"]});
+        if let Some(change) = &self.change {
+            value["change"] = json!(change);
+        }
         if let Definition::Symbol(symbol) = &self.definition {
             value["units"] = json!(symbol.units.iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
         }
@@ -522,8 +536,10 @@ impl NativeSource {
 
     /// Parse an individual native item and bind its identity to the manifest, never its filename.
     fn parse_item(&self, file: &str, text: &str) -> Result<Item, String> {
+        let decoded = file.ends_with(super::revision_change::SUFFIX).then(|| super::revision_change::decode_record(text)).transpose()?;
+        let native = decoded.as_ref().map_or(text, |(_, native)| native.as_str());
         let (definition, key, name, license, canonical) = if file.starts_with("symbols/") {
-            let mut symbol = parse_symbol(text)?;
+            let mut symbol = parse_symbol(native)?;
             symbol.library = self.library.clone();
             symbol.provenance = Some(Provenance { library_name: self.name.clone(), license: self.license.clone() });
             let canonical = serde_json::to_value(saved_copy(&symbol)).map_err(|e| e.to_string())?;
@@ -531,7 +547,7 @@ impl NativeSource {
             let name = symbol.name.clone();
             (Definition::Symbol(Arc::new(symbol)), key, name, self.license.clone(), canonical)
         } else if file.starts_with("footprints/") {
-            let footprint = crate::board::definition::read_saved(text.as_bytes())?;
+            let footprint = crate::board::definition::read_saved(native.as_bytes())?;
             if footprint.library != self.library {
                 return Err("Footprint library does not match library.json".into());
             }
@@ -539,7 +555,7 @@ impl NativeSource {
             let canonical = serde_json::to_value(footprint.as_ref()).map_err(|e| e.to_string())?;
             (Definition::Footprint(footprint.clone()), key, footprint.name.clone(), footprint.license.clone(), canonical)
         } else if file.starts_with("parts/") {
-            let part = Arc::new(PartDefinition::read(text)?);
+            let part = Arc::new(PartDefinition::read(native)?);
             if part.library != self.library {
                 return Err("Part library does not match library.json".into());
             }
@@ -547,7 +563,7 @@ impl NativeSource {
             let canonical = serde_json::to_value(part.as_ref()).map_err(|e| e.to_string())?;
             (Definition::Part(part.clone()), key, part.name.clone(), part.license.clone(), canonical)
         } else if file.starts_with("manufacturer-parts/") {
-            let record = Arc::new(ManufacturerPart::read(text)?);
+            let record = Arc::new(ManufacturerPart::read(native)?);
             if record.library != self.library {
                 return Err("Manufacturer-part library does not match library.json".into());
             }
@@ -555,7 +571,7 @@ impl NativeSource {
             let canonical = serde_json::to_value(record.as_ref()).map_err(|error| error.to_string())?;
             (Definition::ManufacturerPart(record.clone()), key, record.name.clone(), record.license.clone(), canonical)
         } else {
-            let category = Arc::new(Category::read(text)?);
+            let category = Arc::new(Category::read(native)?);
             if category.library != self.library {
                 return Err("Category library does not match library.json".into());
             }
@@ -563,7 +579,7 @@ impl NativeSource {
             let canonical = serde_json::to_value(category.as_ref()).map_err(|e| e.to_string())?;
             (Definition::Category(category.clone()), key, category.name.clone(), category.license.clone(), canonical)
         };
-        Ok(Item { key, name, license, file: file.into(), definition, canonical })
+        Ok(Item { key, name, license, file: file.into(), definition, canonical, change: decoded.map(|(change, _)| change) })
     }
 }
 
@@ -879,7 +895,7 @@ impl Catalog {
         let mut changed = self.changed.get(id).cloned().unwrap_or_default();
         if let Some(previous) = self.sources.get(id) {
             for item in &source.items {
-                if previous.items.iter().any(|old| old.key == item.key && old.canonical != item.canonical) {
+                if previous.items.iter().any(|old| old.key == item.key && !old.same_source_record(item)) {
                     changed.insert(item.key.clone());
                 }
             }
@@ -917,11 +933,11 @@ impl Catalog {
     /// Rebuild immutable-revision conflicts, exact addresses and shared field meanings after a
     /// source change. Drop all cached dependency outcomes so missing/conflicting peers can recover.
     fn rebuild_conflicts(&mut self) {
-        let mut known: BTreeMap<&Key, &Value> = BTreeMap::new();
+        let mut known: BTreeMap<&Key, &Item> = BTreeMap::new();
         let mut conflicts: BTreeSet<_> = self.changed.values().flatten().cloned().collect();
         for item in self.sources.iter().filter(|(id, _)| !self.disabled_builtin.contains(*id)).flat_map(|(_, source)| &source.items) {
-            if let Some(previous) = known.insert(&item.key, &item.canonical)
-                && previous != &item.canonical
+            if let Some(previous) = known.insert(&item.key, item)
+                && !previous.same_source_record(item)
             {
                 conflicts.insert(item.key.clone());
             }
@@ -1042,7 +1058,7 @@ impl Catalog {
                         .sources
                         .iter()
                         .filter(|(id, _)| self.source_available(id))
-                        .any(|(_, existing)| existing.items.iter().any(|other| other.key == item.key && other.canonical == item.canonical))
+                        .any(|(_, existing)| existing.items.iter().any(|other| other.key == item.key && other.same_source_record(item)))
             })
     }
 

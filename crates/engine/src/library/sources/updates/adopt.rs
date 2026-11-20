@@ -102,7 +102,7 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
             (Replacement::Symbol(next), fields)
         };
         changes.push(json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
-            "digest":discovery["latest_digest"],"fields":fields}));
+            "digest":discovery["latest_digest"],"fields":fields,"change":loaded.change()}));
         replacements.insert(id, replacement);
     }
 

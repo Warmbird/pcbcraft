@@ -178,6 +178,19 @@ fn show_changes(ui: &mut egui::Ui, report: &Value) {
             row["from"]["revision"],
             pin["revision"]
         ));
+        let change = &row["change"];
+        if let (Some(reason), Some(note)) = (change["reason"].as_str(), change["note"].as_str()) {
+            let label = match reason {
+                "specification" => "Specification",
+                "customer" => "Customer",
+                "obsolescence_sourcing" => "Obsolescence / sourcing",
+                "error_fix" => "Error fix",
+                "other" => "Other",
+                _ => reason,
+            };
+            ui.label(format!("Change reason: {label}"));
+            ui.label(note);
+        }
         for field in row["fields"].as_array().into_iter().flatten() {
             let text = |key: &str| field[key].as_str().unwrap_or_default();
             ui.label(format!("{}: {} → {}", text("field"), text("before"), text("after")));

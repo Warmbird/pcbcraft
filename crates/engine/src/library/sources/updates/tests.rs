@@ -155,6 +155,47 @@ fn adoption_refuses_entire_batch_when_any_selected_root_cannot_advance() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// Removing the reviewed source invalidates the candidate without a project edit.
+#[test]
+fn adoption_refuses_stale_catalog_generation_without_changing_the_project() {
+    let (mut session, _, key) = fixture(2);
+    place(&mut session, &key);
+    let before = session.snapshot().unwrap();
+    let inspection = session.inspect();
+    let instance = before.components().next().unwrap().id();
+    let mut params = json!({"instances":[instance],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    params["preview"] = preview["preview"].clone();
+    session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+    assert_ne!(preview["catalog_generation"], session.libraries().generation());
+    assert!(matches!(session.execute(APPLY_ADOPTION, &params), Err(CommandError::InvalidParams(_))));
+    assert_eq!(session.inspect(), inspection);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// A change reason is read from the exact loaded revision and included in its adoption review.
+#[test]
+fn adoption_preview_reports_change_reason_from_the_exact_revision() {
+    use crate::library::revision_change::{Change, Reason};
+    let (mut session, mut documents, key) = fixture(2);
+    place(&mut session, &key);
+    let native = documents.remove("symbols/later-r2.json").unwrap();
+    let change = Change { reason: Reason::ErrorFix, note: "Correct the symbol title".into() };
+    documents.insert("symbols/later-r2.pcrelease.json".into(), change.encode_record(&native).unwrap());
+    session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let preview = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap();
+    assert_eq!(preview["changes"][0]["change"], json!(change));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    let mut other = documents;
+    let change = Change { reason: Reason::Customer, note: "A conflicting reason at the same pin".into() };
+    other.insert("symbols/later-r2.pcrelease.json".into(), change.encode_record(&native).unwrap());
+    session.execute(LOAD, &json!({"source":"other","documents":other})).unwrap();
+    let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(report["instances"][0]["items"][0]["status"], "Conflict");
+}
 /// Missing, unavailable and older-only sources are unknown, not evidence of being current;
 /// removing a source and reopening offline cannot manufacture an update.
 #[test]

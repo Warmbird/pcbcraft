@@ -174,7 +174,7 @@ impl Inventory {
             Definition::ManufacturerPart(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
         };
         let canonical = canonical.map_err(|error| error.to_string())?;
-        let item = Item { key: key.clone(), name: name.clone(), license, file: String::new(), definition, canonical };
+        let item = Item { key: key.clone(), name: name.clone(), license, file: String::new(), definition, canonical, change: None };
         self.entries.insert(key, Entry { item, used_by: BTreeSet::from([used_by.into()]) });
         Ok(())
     }

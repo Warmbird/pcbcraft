@@ -289,6 +289,17 @@ and changed package maps are not adopted by these commands. A conflict, unresolv
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 
+A source can explicitly supply an immutable note for a revision in one
+`.pcrelease.json` record in the item's normal directory. The
+[`pcbcraft-library-release/1` record](../schemas/library-release-v1.schema.json)
+contains the ordinary native record's UTF-8 text and `{reason, note}`. The
+normal native reader still validates the enclosed item. Changing the reason or
+note at the same source address conflicts just like changing native content.
+Preview surfaces this exact source metadata as `change` (or null if absent).
+It is user-authored metadata, not evidence that the checker was run. The
+checker-gated authoring path and reporting are not part of this source slice.
+**Save Library Copy** still saves the draft without running publication checks.
+
 ## Find where a revision is used
 
 With a project open, select an exact item revision in Parts Library and click

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:library-release:1",
+  "title": "PCBCraft native library release metadata record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "change", "native"],
+  "properties": {
+    "format": {"const": "pcbcraft-library-release/1"},
+    "change": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "note"],
+      "properties": {
+        "reason": {"enum": ["specification", "customer", "obsolescence_sourcing", "error_fix", "other"]},
+        "note": {"type": "string", "minLength": 1, "maxLength": 1024}
+      }
+    },
+    "native": {"type": "string", "minLength": 1, "maxLength": 1048576}
+  }
+}
