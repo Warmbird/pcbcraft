@@ -40,21 +40,21 @@ impl<'a> Geometry<'a> {
         Ok(match row.kind {
             ObjectKind::Track => {
                 let tracks = view.tracks();
-                let t = &tracks[tracks.binary_search_by_key(&id, |t| t.id).map_err(|_| missing())?];
+                let t = tracks.binary_search_by_key(&id, |t| t.id).ok().and_then(|at| tracks.get(at)).ok_or_else(missing)?;
                 Self::Track { points: [t.start, t.end], width_nm: t.width_nm }
             }
             ObjectKind::Via => {
                 let vias = view.vias();
-                let v = &vias[vias.binary_search_by_key(&id, |v| v.id).map_err(|_| missing())?];
+                let v = vias.binary_search_by_key(&id, |v| v.id).ok().and_then(|at| vias.get(at)).ok_or_else(missing)?;
                 Self::Via { at: v.at, diameter_nm: v.diameter_nm, drill_nm: v.drill_nm }
             }
             ObjectKind::Drawing => {
-                let d = &drawings[drawings.binary_search_by_key(&id, |d| d.id).map_err(|_| missing())?];
+                let d = drawings.binary_search_by_key(&id, |d| d.id).ok().and_then(|at| drawings.get(at)).ok_or_else(missing)?;
                 Self::Path { points: &d.points, closed: d.closed, width_nm: d.stroke_nm.unwrap_or(0) }
             }
             ObjectKind::Zone => {
                 let zones = view.zones();
-                let z = &zones[zones.binary_search_by_key(&id, |z| z.id).map_err(|_| missing())?];
+                let z = zones.binary_search_by_key(&id, |z| z.id).ok().and_then(|at| zones.get(at)).ok_or_else(missing)?;
                 Self::Path { points: &z.points, closed: true, width_nm: 0 }
             }
         })
@@ -120,7 +120,8 @@ impl<'a> Geometry<'a> {
 
 #[derive(Clone, Copy)]
 struct Frame {
-    center: [f64; 2],
+    center_x: f64,
+    center_y: f64,
     scale: f64,
 }
 
@@ -128,30 +129,29 @@ impl Frame {
     /// Fit both revisions with one transform and room for physical stroke widths. Keep the
     /// transform in f64 until screen coordinates so that large absolute offsets do not erase detail.
     fn fit<'a, 'geom: 'a>(shapes: impl Iterator<Item = &'a Geometry<'geom>>) -> Self {
-        let mut min = [f64::INFINITY; 2];
-        let mut max = [f64::NEG_INFINITY; 2];
+        let (mut left, mut top) = (f64::INFINITY, f64::INFINITY);
+        let (mut right, mut bottom) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
         for shape in shapes {
             let (points, width_nm) = shape.extent();
             let radius = width_nm as f64 * 0.5;
             for point in points {
-                for (axis, value) in [point.x_nm, point.y_nm].into_iter().enumerate() {
-                    min[axis] = min[axis].min(value as f64 - radius);
-                    max[axis] = max[axis].max(value as f64 + radius);
-                }
+                let (x, y) = (point.x_nm as f64, point.y_nm as f64);
+                left = left.min(x - radius);
+                right = right.max(x + radius);
+                top = top.min(y - radius);
+                bottom = bottom.max(y + radius);
             }
         }
-        if !min[0].is_finite() {
-            return Self { center: [0.0; 2], scale: 1.0 };
+        if !left.is_finite() {
+            return Self { center_x: 0.0, center_y: 0.0, scale: 1.0 };
         }
-        let center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5];
-        let scale =
-            ((f64::from(WIDTH) - 2.0 * PADDING) / (max[0] - min[0]).max(1.0)).min((f64::from(HEIGHT) - 2.0 * PADDING) / (max[1] - min[1]).max(1.0));
-        Self { center, scale }
+        let scale = ((f64::from(WIDTH) - 2.0 * PADDING) / (right - left).max(1.0)).min((f64::from(HEIGHT) - 2.0 * PADDING) / (bottom - top).max(1.0));
+        Self { center_x: (left + right) * 0.5, center_y: (top + bottom) * 0.5, scale }
     }
 
     fn pixel(self, point: Point) -> (f32, f32) {
-        let x = (point.x_nm as f64 - self.center[0]) * self.scale + f64::from(WIDTH) * 0.5;
-        let y = (point.y_nm as f64 - self.center[1]) * self.scale + f64::from(HEIGHT) * 0.5;
+        let x = (point.x_nm as f64 - self.center_x) * self.scale + f64::from(WIDTH) * 0.5;
+        let y = (point.y_nm as f64 - self.center_y) * self.scale + f64::from(HEIGHT) * 0.5;
         (x as f32, y as f32)
     }
 
