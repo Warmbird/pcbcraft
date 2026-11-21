@@ -931,6 +931,16 @@
             "maxLength": 64,
             "minLength": 1,
             "type": "string"
+          },
+          "project_paths": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "type": "array"
           }
         },
         "required": [

@@ -2,11 +2,54 @@
 use super::{Catalog, Key, Kind, inventory::Inventory, updates};
 use crate::{CommandError, Project, Session, library::parts::Reference};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[cfg(test)]
 mod tests;
+
+/// Maximum caller-selected inputs in one saved-project query, including duplicates.
+pub const MAX_PROJECT_PATHS: usize = 8;
+/// UTF-8 byte limit for each explicit path.
+pub const MAX_PATH_BYTES: usize = 4096;
+
+/// Advertise the bounded explicit list; the native host additionally validates path semantics.
+pub(crate) fn path_schema() -> Value {
+    json!({"type":"array","minItems":1,"maxItems":MAX_PROJECT_PATHS,"items":{"type":"string","minLength":1,"maxLength":MAX_PATH_BYTES}})
+}
+
+/// Reject empty, oversized or non-string lists before the native host can perform I/O.
+pub(crate) fn validate_path_list(value: &Value) -> Result<(), &'static str> {
+    if value.as_array().is_some_and(|paths| {
+        (1..=MAX_PROJECT_PATHS).contains(&paths.len())
+            && paths.iter().all(|path| path.as_str().is_some_and(|s| (1..=MAX_PATH_BYTES).contains(&s.len()) && !s.chars().any(char::is_control)))
+    }) {
+        Ok(())
+    } else {
+        Err("requires 1–8 nonempty path strings, at most 4096 UTF-8 bytes each, with no control characters")
+    }
+}
+
+/// Parse the same exact immutable address for open and saved project queries.
+pub fn key_from_params(params: &Value) -> Result<Key, CommandError> {
+    crate::check_params(&super::COMMANDS_WHERE_USED, params)?;
+    let key = Key {
+        library: params["library"].as_str().unwrap_or_default().into(),
+        kind: serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?,
+        id: params["definition"].as_str().unwrap_or_default().into(),
+        revision: params["definition_revision"].as_u64().and_then(|value| u32::try_from(value).ok()).unwrap_or_default(),
+    };
+    Ok(key)
+}
+
+/// Validate a typed query from a host that already owns the exact key (such as Library Preview).
+pub fn validate_key(key: &Key) -> Result<(), CommandError> {
+    super::super::check_id(&key.library).and_then(|()| super::super::check_id(&key.id)).map_err(CommandError::InvalidParams)?;
+    if key.revision == 0 {
+        return Err(CommandError::InvalidParams("Definition references require a positive revision.".into()));
+    }
+    Ok(())
+}
 
 /// An exact item query, including the source comparison at the time of inspection.
 #[derive(Debug, Serialize)]
@@ -52,10 +95,7 @@ impl Session {
     /// has no uses; opening a project and supplying a valid immutable address are required.
     pub fn library_where_used(&self, key: &Key) -> Result<Report, CommandError> {
         let project = self.project().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-        super::super::check_id(&key.library).and_then(|()| super::super::check_id(&key.id)).map_err(CommandError::InvalidParams)?;
-        if key.revision == 0 {
-            return Err(CommandError::InvalidParams("Definition references require a positive revision.".into()));
-        }
+        validate_key(key)?;
         inspect(project, self.libraries(), self.revision(), key).map_err(CommandError::InvalidParams)
     }
 }
@@ -83,7 +123,7 @@ fn inspect(project: &Project, catalog: &Catalog, revision: u64, key: &Key) -> Re
 
 /// Walk components once and physical placements once, matching exact addresses before
 /// merging by component ordinal. Do not resolve geometry, pad mappings or net snapshots.
-fn instances(project: &Project, key: &Key) -> Vec<Instance> {
+pub fn instances(project: &Project, key: &Key) -> Vec<Instance> {
     let matches = |library: &str, id: &str, revision: u32| (library, id, revision) == (key.library.as_str(), key.id.as_str(), key.revision);
     let board = project.boards().next(); // This project model registers at most one physical board.
     let assignments = project.package_assignments();

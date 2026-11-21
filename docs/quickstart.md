@@ -842,8 +842,11 @@ address (replace these example values with your library item's address):
 {"command":"library.where_used","params":{"library":"parts-demo","kind":"footprint","definition":"resistor-0603","definition_revision":1},"inspect":false}
 ```
 
-See [where-used](libraries/native-library-sources.md#find-where-a-revision-is-used) for
-what counts as a use and how to distinguish assignments from board placements.
+On desktop, choose **Where used in saved projects…** for the files or folders
+you select for this search. In native external or headless MCP, pass those
+absolute paths as `project_paths`. See
+[where-used](libraries/native-library-sources.md#find-where-a-revision-is-used) for what
+counts as a use and how to distinguish assignments from board placements.
 
 If a loaded source has a publisher lifecycle assertion, use
 [`library.lifecycle_assertion`](libraries/native-library-sources.md#lifecycle-assertions)

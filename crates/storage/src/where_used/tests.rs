@@ -1,0 +1,268 @@
+use super::*;
+use pcbcraft_engine::{
+    ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, Session,
+    library::sources::Kind,
+    persistence::{encode_documents, encode_packed},
+};
+use serde_json::{Value, json};
+
+/// Command-generated synthetic projects, using the same bundled footprint revision. Placing
+/// the first already-assigned footprint must not count twice.
+fn fixture(name: &str, uses: i64) -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":name,"create_board":true})).unwrap();
+    for i in 0..uses {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":i*12_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().last().unwrap().id();
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":"basic-components","definition":"resistor-0402",
+            "definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        if i == 0 {
+            session
+                .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+                .unwrap();
+        }
+    }
+    session
+}
+
+fn key() -> Key {
+    Key { kind: Kind::Footprint, library: "basic-components".into(), id: "resistor-0402".into(), revision: 4 }
+}
+
+/// Functional cases use a fresh admission slot so test scheduling cannot affect the result.
+fn search(query: Query, cancelled: impl Fn() -> bool) -> Result<Report, CommandError> {
+    query.search_in(&Mutex::new(()), cancelled, |parent| fs::canonicalize(parent))
+}
+
+/// The two explicitly selected projects contribute 2 + 1 instances. Extra unrelated content,
+/// a non-project parent, aliases, and pending recovery do not expand that set or mutate files.
+#[test]
+fn saved_where_used_rolls_up_exact_revisions_without_opening_or_writing_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let first = fixture("Synthetic Alpha", 2);
+    let second = fixture("Synthetic Beta", 1);
+    let before = first.inspect();
+    let first_snapshot = first.snapshot().unwrap();
+    let docs = encode_documents(first_snapshot.clone()).unwrap();
+    let folder = dir.join("alpha");
+    crate::save(&folder, None, &docs, &mut |_| Ok(())).unwrap();
+    let lock = dir.join(".alpha.pcbcraft-lock");
+    fs::remove_file(&lock).unwrap();
+    fs::write(folder.join("notes.txt"), "unrelated synthetic notes").unwrap();
+    let unlisted_sheet = folder.join(format!("sheets/{}.json", first_snapshot.id()));
+    assert!(!unlisted_sheet.exists());
+    fs::write(&unlisted_sheet, "Not a registered sheet").unwrap();
+    let archive = dir.join("beta.pc");
+    let packed = encode_packed(second.snapshot().unwrap()).unwrap();
+    fs::write(&archive, &packed).unwrap();
+    let busy = dir.join("pending");
+    crate::save(&busy, None, &docs, &mut |_| Ok(())).unwrap();
+    fs::create_dir(busy.join(".pcbcraft-save")).unwrap();
+    let empty = dir.join("empty.pc");
+    fs::write(&empty, encode_packed(fixture("No Uses", 0).snapshot().unwrap()).unwrap()).unwrap();
+    let paths: Vec<_> = [folder.clone(), archive.clone(), folder.join(ENTRY_POINT), dir.into(), dir.join("absent.pc"), busy.clone(), empty]
+        .into_iter()
+        .map(|p| p.into_os_string().into_string().unwrap())
+        .collect();
+    let query = || Query::new(key(), paths.clone()).unwrap();
+    let output = serde_json::to_value(search(query(), || false).unwrap()).unwrap();
+    assert_eq!(output["instance_count"], 3);
+    assert_eq!(output["inputs"][0]["name"], "Synthetic Alpha");
+    assert_eq!(output["inputs"][1]["name"], "Synthetic Beta");
+    assert_eq!(output["inputs"][0]["instance_count"], 2);
+    assert_eq!(output["inputs"][1]["instance_count"], 1);
+    assert_eq!(output["inputs"][0]["instances"][0]["reference"], "R1");
+    assert_eq!(output["inputs"][0]["instances"][0]["board"]["name"], first.project().unwrap().boards().next().unwrap().name());
+    assert!(output["inputs"][0]["instances"][0]["board"]["footprint"].is_string());
+    assert!(output["inputs"][0]["instances"][1]["board"]["footprint"].is_null());
+    assert_eq!(output["inputs"][2], json!({"path":paths[2],"status":"duplicate","searched_input":0}));
+    for index in [3, 4, 5] {
+        assert_eq!(output["inputs"][index]["status"], "unreadable");
+    }
+    assert_eq!(output["inputs"][6]["status"], "searched");
+    assert_eq!(output["inputs"][6]["instance_count"], 0);
+    for (index, path) in paths.iter().enumerate() {
+        assert_eq!(output["inputs"][index]["path"], json!(path));
+    }
+    let no_match = search(Query::new(Key { revision: 5, ..key() }, paths).unwrap(), || false).unwrap();
+    assert_eq!(no_match.instance_count, 0);
+    assert_eq!(first.inspect(), before);
+    assert!(Arc::ptr_eq(&first_snapshot, &first.snapshot().unwrap()));
+    assert!(!lock.exists());
+    assert!(busy.join(".pcbcraft-save").is_dir());
+    assert_eq!(fs::read(archive).unwrap(), packed);
+    for (path, bytes) in &docs {
+        assert_eq!(&fs::read(folder.join(path)).unwrap(), bytes, "{path}");
+    }
+    assert_eq!(fs::read(folder.join("notes.txt")).unwrap(), b"unrelated synthetic notes");
+    assert_eq!(fs::read(unlisted_sheet).unwrap(), b"Not a registered sheet");
+
+    #[cfg(unix)]
+    {
+        // A syntactically managed leaf pointing outside the project is reported unreadable.
+        let managed = folder.join(docs.keys().find(|key| key.starts_with("sheets/")).unwrap());
+        let outside = dir.join("outside.json");
+        fs::rename(&managed, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &managed).unwrap();
+        let path = folder.to_str().unwrap().to_owned();
+        let report = search(Query::new(key(), vec![path]).unwrap(), || false).unwrap();
+        assert!(matches!(&report.inputs[0].outcome, Outcome::Unreadable { .. }));
+    }
+}
+
+/// One folder or archive under two spellings is searched and counted once. The hard-link
+/// case runs on Windows as well as Unix, independent of case sensitivity or 8.3 name support.
+#[test]
+fn saved_where_used_counts_one_filesystem_object_once_across_spellings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let docs = encode_documents(fixture("Synthetic Alias", 2).snapshot().unwrap()).unwrap();
+    let folder = dir.join("Alpha");
+    crate::save(&folder, None, &docs, &mut |_| Ok(())).unwrap();
+    let archive = dir.join("beta.pc");
+    fs::write(&archive, encode_packed(fixture("Synthetic Archive", 1).snapshot().unwrap()).unwrap()).unwrap();
+    let text = |path: PathBuf| path.into_os_string().into_string().unwrap();
+    let mut paths = vec![text(folder.clone()), text(archive.clone())];
+    let mut duplicates = Vec::new();
+    let folded = dir.join("alpha");
+    if folded.join(ENTRY_POINT).is_file() {
+        paths.push(text(folded.clone()));
+        duplicates.push(0);
+        paths.push(text(folded.join(ENTRY_POINT)));
+        duplicates.push(0);
+    }
+    #[cfg(unix)]
+    {
+        let linked_parent = dir.join("linked-parent");
+        std::os::unix::fs::symlink(dir, &linked_parent).unwrap();
+        paths.push(text(linked_parent.join("Alpha")));
+        duplicates.push(0);
+    }
+    #[cfg(any(unix, windows))]
+    {
+        let hard_link = dir.join("beta-copy-name.pc");
+        fs::hard_link(&archive, &hard_link).unwrap();
+        paths.push(text(hard_link));
+        duplicates.push(1);
+    }
+    let report = search(Query::new(key(), paths.clone()).unwrap(), || false).unwrap();
+    assert_eq!(report.instance_count, 3);
+    assert!(matches!(report.inputs[0].outcome, Outcome::Searched { instance_count: 2, .. }));
+    assert!(matches!(report.inputs[1].outcome, Outcome::Searched { instance_count: 1, .. }));
+    assert_eq!(report.inputs.len(), 2 + duplicates.len());
+    for (input, expected) in report.inputs[2..].iter().zip(duplicates) {
+        assert!(matches!(input.outcome, Outcome::Duplicate { searched_input } if searched_input == expected), "{}", input.path);
+    }
+    for (input, path) in report.inputs.iter().zip(&paths) {
+        assert_eq!(&input.path, path);
+    }
+    // Separate saved copies of one project UUID remain separate searched inputs.
+    let copy = dir.join("copy");
+    crate::save(&copy, None, &docs, &mut |_| Ok(())).unwrap();
+    let report = search(Query::new(key(), vec![text(folder), text(copy)]).unwrap(), || false).unwrap();
+    assert_eq!(report.instance_count, 4);
+    assert!(report.inputs.iter().all(|input| matches!(input.outcome, Outcome::Searched { .. })));
+}
+
+/// Direct UNC selections are refused by name before any I/O.
+#[cfg(windows)]
+#[test]
+fn saved_where_used_refuses_network_paths_with_a_dedicated_message() {
+    for path in [r"\\synthetic-server\share\project", r"\\?\UNC\synthetic-server\share\project.pc"] {
+        let error = Query::new(key(), vec![path.into()]).unwrap_err();
+        assert!(matches!(&error, CommandError::InvalidParams(message) if message == NETWORK_REFUSAL), "{error:?}");
+    }
+    assert!(network_path(Path::new(r"\\synthetic-server\share")));
+    assert!(!network_path(Path::new(r"C:\synthetic\project")));
+}
+
+/// Model what the OS might return for a mapped drive, without accessing a share or drive.
+#[cfg(windows)]
+#[test]
+fn mapped_drive_is_unreadable_if_resolution_returns_unc() {
+    let path = r"Z:\synthetic\project.pc";
+    let query = || Query::new(key(), vec![path.into()]).unwrap();
+    let report = query()
+        .search_in(
+            &Mutex::new(()),
+            || false,
+            |parent| {
+                assert_eq!(parent, Path::new(r"Z:\synthetic"));
+                Ok(PathBuf::from(r"\\?\UNC\synthetic-server\share\synthetic"))
+            },
+        )
+        .unwrap();
+    assert_eq!(report.instance_count, 0);
+    assert_eq!(report.inputs[0].path, path);
+    assert!(matches!(&report.inputs[0].outcome, Outcome::Unreadable { reason } if reason == NETWORK_REFUSAL));
+
+    let report = query().search_in(&Mutex::new(()), || false, |_| Err(io::Error::other("synthetic resolution failed"))).unwrap();
+    assert!(matches!(&report.inputs[0].outcome, Outcome::Unreadable { reason } if reason == "synthetic resolution failed"));
+}
+
+/// Busy and canceled scans return before even resolving the first selected input.
+#[test]
+fn saved_where_used_refuses_busy_or_canceled_scans_before_resolution() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("synthetic.pc").into_os_string().into_string().unwrap();
+    let query = || Query::new(key(), vec![path.clone()]).unwrap();
+    let slot = Mutex::new(());
+    let occupied = slot.lock().unwrap();
+    let busy = query().search_in(&slot, || false, |_| panic!("busy query resolved a path"));
+    assert!(matches!(busy, Err(CommandError::Unavailable(message)) if message.contains("already running")));
+    drop(occupied);
+    let canceled = query().search_in(&slot, || true, |_| panic!("canceled query resolved a path"));
+    assert!(matches!(canceled, Err(CommandError::Unavailable(message)) if message.contains("was canceled")));
+}
+
+/// The saved reader uses the captured folder and file, not a later occupant of either name.
+#[cfg(unix)]
+#[test]
+fn saved_target_reads_the_object_it_identified_after_a_rename() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let original = fixture("Original", 1).snapshot().unwrap();
+    let replacement = fixture("Replacement", 0).snapshot().unwrap();
+    let folder = dir.join("selected");
+    crate::save(&folder, None, &encode_documents(original.clone()).unwrap(), &mut |_| Ok(())).unwrap();
+    let archive = dir.join("selected.pc");
+    fs::write(&archive, encode_packed(original).unwrap()).unwrap();
+
+    let bind = |path: &Path| target(path, |parent| fs::canonicalize(parent)).unwrap();
+    let captured_folder = bind(&folder.join(ENTRY_POINT));
+    let captured_archive = bind(&archive);
+    let folder_id = captured_folder.identity().unwrap();
+    let archive_id = captured_archive.identity().unwrap();
+    fs::rename(&folder, dir.join("moved")).unwrap();
+    fs::rename(&archive, dir.join("moved.pc")).unwrap();
+    crate::save(&folder, None, &encode_documents(replacement.clone()).unwrap(), &mut |_| Ok(())).unwrap();
+    fs::write(&archive, encode_packed(replacement).unwrap()).unwrap();
+    assert_ne!(bind(&folder).identity().unwrap(), folder_id);
+    assert_ne!(bind(&archive).identity().unwrap(), archive_id);
+    assert_eq!(captured_folder.read().unwrap().name(), "Original");
+    assert_eq!(captured_archive.read().unwrap().name(), "Original");
+}
+
+/// Invalid selections are refused before I/O, not interpreted as open project or current folder.
+#[test]
+fn saved_where_used_validates_all_paths_and_exact_key_before_reading() {
+    let mut params = json!({"library":"basic-components","kind":"footprint","definition":"resistor-0402","definition_revision":4});
+    assert!(matches!(Query::from_params(&params), Err(CommandError::InvalidParams(message)) if message == "Missing project_paths"));
+    for paths in [
+        Value::Null,
+        json!([]),
+        json!(["relative.pc"]),
+        json!(["a\u{0000}b"]),
+        json!(vec!["a"; MAX_PROJECT_PATHS + 1]),
+        json!(["a".repeat(MAX_PATH_BYTES + 1)]),
+    ] {
+        params["project_paths"] = paths;
+        assert!(matches!(Query::from_params(&params), Err(CommandError::InvalidParams(_))));
+    }
+}

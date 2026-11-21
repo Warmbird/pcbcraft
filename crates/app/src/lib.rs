@@ -2912,7 +2912,7 @@ impl PcbApp {
         let mut close = false;
         let dismissed = shell::dialog(ctx, "local_mcp", "Connect AI assistants", |ui| {
             if let Some(control) = &self.live_control {
-                ui.label("Clients with this configuration can inspect and edit this project and control its editor windows.");
+                ui.label("Clients with this configuration can inspect and edit this project, control its windows, and search saved projects at paths they supply. Share it only with trusted local clients.");
                 let disable = ui
                     .horizontal(|ui| {
                         if pcbcraft_chrome::controls::enabled_button(
@@ -2934,7 +2934,7 @@ impl PcbApp {
                     copied = false;
                 }
             } else {
-                ui.label("Let a local MCP client inspect and edit this project and control its editor windows.");
+                ui.label("Let a trusted local MCP client inspect and edit this project, control its windows, and search saved projects at paths it supplies.");
                 if pcbcraft_chrome::controls::enabled_button(ui, pcbcraft_chrome::automation::human_input(ctx), "Enable local connection").clicked()
                     && pcbcraft_chrome::automation::human_input(ctx)
                 {
@@ -2972,6 +2972,10 @@ impl PcbApp {
             }
             Some(Ok(Some(request))) => request,
         };
+        if pcbcraft_mcp::is_saved_where_used(request.body()) {
+            self.start_remote_saved_where_used(ctx, request);
+            return;
+        }
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;

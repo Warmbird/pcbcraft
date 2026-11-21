@@ -166,6 +166,7 @@ enum ParamKind {
     /// Which part of a free text line sits on its anchor.
     TextAlign,
     LibrarySource,
+    SelectedProjectPaths,
     LibraryDocuments,
     CheckDocuments,
     /// Project interpretation of an exact lifecycle scheme revision.
@@ -365,6 +366,7 @@ impl ParamKind {
             Self::TextLayout => schematic::fields::layouts_schema()["additionalProperties"].clone(),
             Self::DefinitionRevision => json!({"type":"integer","minimum":1,"maximum":u32::MAX}),
             Self::LibraryDigest => json!({"type":"string","pattern":"^[0-9a-f]{64}$"}),
+            Self::SelectedProjectPaths => library::sources::where_used::path_schema(),
             Self::LibrarySource => json!({"type":"string","minLength":1,"maxLength":64}),
             // Use an absolute end check in both ECMAScript and Python's JSON Schema validator.
             Self::LifecyclePolicy => json!({"type":"object","additionalProperties":false,"required":["scheme","states"],"properties":{
@@ -740,6 +742,7 @@ impl ParamKind {
             }
             Self::CheckSeverities => Err("must map at most 64 rule IDs to error, warning or info"),
             Self::LibraryQuantity if serde_json::from_value::<library::parts::Quantity>(value.clone()).is_ok() => Ok(()),
+            Self::SelectedProjectPaths => library::sources::where_used::validate_path_list(value),
             Self::LibrarySource => Err("must be a portable source or library ID"),
             Self::LibraryDocuments | Self::CheckDocuments => Err("must contain bounded native path-to-text entries"),
             Self::PinRemaps => authoring::remap::decode(value).map(|_| ()).map_err(|_| "must contain 1 to 128 explicit valid pin correspondences"),
@@ -3573,6 +3576,7 @@ impl Project {
     pub fn id(&self) -> uuid::Uuid {
         self.id
     }
+
     /// The exact lifecycle assertions and project policy adopted into this snapshot.
     pub fn lifecycle(&self) -> &library::sources::lifecycle::Assessments {
         &self.lifecycle
@@ -3587,6 +3591,11 @@ impl Project {
     /// Address this snapshot’s schematic projection. Session snapshots default to the first sheet.
     pub fn sheet_target(&self) -> SheetTarget {
         SheetTarget { project: self.id, sheet: self.sheet_id }
+    }
+
+    /// Display name in this immutable project snapshot, not inferred from its path.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Return this snapshot's addressed sheet symbols in placement order.

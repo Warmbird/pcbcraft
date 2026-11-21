@@ -3073,8 +3073,10 @@ version = "0.1.1"
 dependencies = [
  "craft-control",
  "pcbcraft-engine",
+ "pcbcraft-storage",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

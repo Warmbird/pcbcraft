@@ -22,6 +22,7 @@ pub(crate) use documents::check_board_document_size;
 #[cfg(test)]
 pub(crate) use documents::historical_documents;
 pub mod layout;
+pub use documents::project_sheet_paths;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,

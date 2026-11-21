@@ -4,6 +4,17 @@ PCBCraft offers an in-app Assistant and a live MCP connection on desktop.
 The CLI can also run a separate headless session. Project edits use the
 same engine commands and undo history within each session.
 
+With `library.where_used`, omit `project_paths` to query only the open project.
+Headless or opted-in external live MCP can supply `project_paths`, an explicit
+list of up to eight absolute paths to saved native projects on the host. On
+Windows, direct UNC paths (`\\server\share\…`) are refused before any filesystem
+access. Resolving a drive-letter path may itself contact a network share. If
+its parent resolves to UNC, the project is reported unreadable without opening
+it; if resolution fails, the report gives the resolution error. Use a local
+disk for saved-project searches. The in-app Assistant cannot use that
+filesystem mode. See
+[the saved-project result and limits](libraries/native-library-sources.md#search-explicitly-selected-saved-projects).
+
 `pcb.preview_board_setup` returns the [setup change review](pcb/board-materials.md#review-a-setup-edit)
 with affected object IDs, consent/refusal and a session-local token, even with
 `inspect: false`. `pcb.set_board_setup` optionally consumes that token;
@@ -97,6 +108,9 @@ Open a project in the desktop app and choose **Help (?) → Connect AI assistant
 isn't on your PATH, set its command to the full path of the binary in
 `target/debug`. Close the setup dialog before editing. The copied configuration
 grants access to this window until you disable the connection or close the app.
+Give it only to a trusted local client: it can also request read-only where-used
+against explicit saved native project paths. If a live query needs longer than
+the client's default five seconds, configure the CLI with `--wait 30`.
 
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
 `inspect_project` to get R1's symbol ID and the current revision. Call `execute`

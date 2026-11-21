@@ -62,6 +62,11 @@ impl Directory {
             Err(io::Error::new(io::ErrorKind::Unsupported, "Stable directory identity is unavailable on this platform"))
         }
     }
+    /// Filesystem identity of the directory held for a saved-project read.
+    pub(super) fn filesystem_identity(&self) -> io::Result<(u64, u64)> {
+        file_identity(&self.file)
+    }
+
     /// Refuse a moved/replaced root before passing a private recovery folder to system trash.
     /// Unix compares the captured handle's device/inode; Windows compares the volume serial
     /// number and file index of the captured handle with a fresh no-follow open of `path`.
@@ -130,6 +135,31 @@ impl Directory {
             #[cfg(windows)]
             ancestors: self.ancestors.iter().cloned().chain(std::iter::once(self.file.clone())).collect(),
         }))
+    }
+
+    /// List a bounded set of UTF-8 entry names at this exact directory, without opening leaves.
+    /// Non-UTF-8 entries still consume the traversal budget.
+    pub(super) fn names(&self, remaining: &mut usize) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        let mut count = |name: Option<&str>| -> io::Result<()> {
+            if matches!(name, Some("." | "..")) {
+                return Ok(());
+            }
+            *remaining = remaining.checked_sub(1).ok_or_else(|| io::Error::other("Project has too many directory entries"))?;
+            if let Some(name) = name {
+                names.push(name.to_owned());
+            }
+            Ok(())
+        };
+        #[cfg(unix)]
+        for entry in rustix::fs::Dir::read_from(self.file.as_ref())? {
+            count(entry?.file_name().to_str().ok())?;
+        }
+        #[cfg(not(unix))]
+        for entry in fs::read_dir(&self.path)? {
+            count(entry?.file_name().to_str())?;
+        }
+        Ok(names)
     }
 
     /// Open a regular leaf through this parent and reject symlinks, reparse points and special files.
@@ -303,6 +333,30 @@ impl Directory {
         #[cfg(unix)]
         self.file.sync_all()?;
         Ok(())
+    }
+}
+
+/// A volume/device and file ID obtained from the held file or directory, never from its name.
+pub(super) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let info = winapi_util::file::information(file)?;
+        let index = info.file_index();
+        if index == 0 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "The selected filesystem did not provide a file ID"));
+        }
+        Ok((info.volume_serial_number(), index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Stable file identity is unavailable on this platform"))
     }
 }
 

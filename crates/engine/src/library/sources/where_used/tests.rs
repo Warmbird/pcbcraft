@@ -249,3 +249,22 @@ fn where_used_requires_an_open_project_and_valid_exact_address() {
     invalid["library"] = json!("not/a/library");
     assert!(matches!(session.execute(WHERE_USED, &invalid), Err(CommandError::InvalidParams(_))));
 }
+
+/// A bare engine session has no native filesystem host: an explicit saved-project list is
+/// refused as unavailable, never searched, treated as the open project or applied as an edit.
+#[test]
+fn where_used_with_project_paths_is_unavailable_in_the_engine() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let before = session.inspect();
+    let snapshot = session.snapshot().unwrap();
+    let query = json!({"library":"demo","kind":"symbol","definition":"unplaced","definition_revision":1,
+        "project_paths":["/synthetic/not-read/project.pc"]});
+    let error = session.execute(WHERE_USED, &query).unwrap_err();
+    assert!(
+        matches!(&error, CommandError::Unavailable(message) if message == "Selected saved projects require a native filesystem host"),
+        "{error:?}"
+    );
+    assert_eq!(session.inspect(), before);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+}

@@ -3,6 +3,8 @@ mod adoption;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod checks;
 pub(super) mod project;
+#[cfg(not(target_arch = "wasm32"))]
+mod saved_uses;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 use crate::{Dialog, PcbApp, ViewId};
@@ -41,6 +43,8 @@ pub(super) struct State {
     preview_width: chrome::ColumnWidth,
     preview_key: Option<Key>,
     where_used: Option<project::WhereUsedPreview>,
+    #[cfg(not(target_arch = "wasm32"))]
+    saved_where_used: saved_uses::SavedUses,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
 }
@@ -59,6 +63,10 @@ impl State {
         if self.preview_key != self.selected {
             self.preview_key = self.selected.clone();
             self.where_used = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.saved_where_used = Default::default();
+            }
             self.symbol_camera = Default::default();
             self.footprint_camera = Default::default();
         }
@@ -1175,6 +1183,8 @@ impl PcbApp {
                 ui.label(egui::RichText::new("Quarantined: conflicting content at this revision").color(pcbcraft_chrome::Tokens::get().error));
             }
             self.where_used_preview(ui, state, &item.key);
+            #[cfg(not(target_arch = "wasm32"))]
+            saved_uses::show(ui, state, &item.key);
             if let Some(symbol) = item.symbol() {
                 crate::library_preview::workspace_symbol(ui, &symbol, &mut state.symbol_camera);
                 chrome::detail(ui, "Units", &symbol.units().len().to_string());

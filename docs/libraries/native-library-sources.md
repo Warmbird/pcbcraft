@@ -384,8 +384,54 @@ above](#query-available-revisions) for a project pin or exact loaded item; it is
 null when neither can be inspected. `newest_revision` is true for `Matches
 source`, false for `Update available`, and null when the loaded catalog cannot
 establish either status. This is not a compatibility or adoption decision.
-The query does not search other projects or address future model and reusable
-module records.
+The open-project query does not address future model and reusable module records.
+
+### Search explicitly selected saved projects
+
+On desktop, select an item revision and choose **Where used in saved projects…**
+in Preview. Choose up to eight project files (`project.json`, `.pc` or `.zip`)
+or up to eight project folders. Expand a searched project to see matching
+references and board names. The selection and report are temporary; they do not
+change the open project or include unsaved changes. This picker is not available
+in the browser.
+
+In headless or opted-in external live MCP, add `project_paths` to the same
+`library.where_used` parameters, with one to eight explicit absolute paths on
+the host that runs the query (on Windows, on a local disk). Without that field
+the command still searches only the open project. It never adds open or recent
+projects to the list, discovers projects under a parent folder, persists a
+registration, or fetches a library.
+The in-app Assistant has only current-project access for this query; use the
+human picker or a trusted external MCP client for other saved projects.
+
+The saved report has `item`, `instance_count` (total) and an `inputs` array in
+request order. Every input echoes its `path`: `searched` entries contain the
+saved project UUID (`project`), `name`, `instance_count` and `instances` in the
+same row format as above; `unreadable` entries give a `reason` but no count;
+`duplicate` entries give the zero-based `searched_input` index and are not
+counted twice. The reader compares the filesystem IDs of the opened folders and
+archives. A folder and its `project.json` refer to one target, as do two names
+for the same archive on a volume that supports hard links and reliable file
+IDs. Distinct copies are separate even if they share a UUID. A valid project
+with zero uses is still reported as searched. Saved-mode results do not compare
+with loaded sources, which may differ from host to host.
+
+On Windows, a direct UNC path (`\\server\share\…`) refuses the whole selection
+before any filesystem access. Resolving the parent of a drive-letter path may
+itself contact a network share. If the parent resolves to UNC, that input is
+reported `unreadable` without opening the project; if resolution fails, the
+input reports the resolution error. Use a local disk for saved-project searches.
+On macOS and Linux, mounted network volumes are treated like other absolute
+paths.
+
+The reader accepts current split-project entry points and native packed
+archives, uses native document and byte limits, refuses linked managed
+files, and does not create locks or recover an incomplete save. A project
+being saved can be unreadable; retry once the save finishes. Results are not an
+atomic snapshot of the set. Relative paths, parent traversal, control
+characters, paths over 4096 UTF-8 bytes and lists outside the input limit are
+refused before reads. Results above 4096 matching instances are refused rather
+than truncated. If a search is already running, wait before starting another.
 
 ## Check library items
 

@@ -158,9 +158,11 @@ changes nothing and does not relax loading or publication; see
 
 Parts Library Preview and `library.where_used` list actual instances of an exact
 native item revision in the open project, separating footprint assignments from
-physical placements and showing whether a newer loaded revision exists. See
-[where-used](../libraries/native-library-sources.md#find-where-a-revision-is-used) for the
-read-only result and its limits.
+physical placements and showing whether a newer loaded revision exists. The
+desktop picker and native external/headless MCP can also query a bounded set
+of explicitly selected saved projects, without registration or Recent Projects.
+See [where-used](../libraries/native-library-sources.md#find-where-a-revision-is-used) for the
+read-only results and limits.
 
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt
