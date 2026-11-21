@@ -112,7 +112,7 @@ fn board_comparison_png_matches_reference_without_writing_inputs() {
     assert!(same.status.success());
     let same = tiny_skia::Pixmap::decode_png(&same.stdout).unwrap();
     assert_eq!((same.width(), same.height()), (320, 180));
-    assert!(same.data().chunks_exact(4).all(|pixel| pixel == [23, 28, 36, 255]));
+    assert!(same.data().as_chunks::<4>().0.iter().all(|pixel| *pixel == [23, 28, 36, 255]));
     assert_eq!(fs::read(before).unwrap(), before_bytes);
     assert_eq!(fs::read(after).unwrap(), after_bytes);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
