@@ -13,9 +13,18 @@
       "required": ["reason", "note"],
       "properties": {
         "reason": {"enum": ["specification", "customer", "obsolescence_sourcing", "error_fix", "other"]},
-        "note": {"type": "string", "minLength": 1, "maxLength": 1024}
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])"
+        }
       }
     },
-    "native": {"type": "string", "minLength": 1, "maxLength": 1048576}
+    "native": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Raw UTF-8 text of the enclosed native document. The enclosing release file must be at most 1048576 bytes."
+    }
   }
 }
