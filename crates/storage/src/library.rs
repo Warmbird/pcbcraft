@@ -170,7 +170,10 @@ mod tests {
         let path = root.path().join("symbols/resistor.pcrelease.json");
         fs::remove_file(plain).unwrap();
         fs::write(&path, &wrapped).unwrap();
-        assert!(Change { reason: Reason::Other, note: " ".into() }.encode_record(&bytes).is_err());
+        assert_eq!(
+            Change { reason: Reason::Other, note: " ".into() }.encode_record(&bytes),
+            Err("`change note` must be 1 to 1024 characters on one line".into())
+        );
         let source = load(root.path()).unwrap();
         assert!(source.problems().is_empty());
         let item = &source.items()[0];
