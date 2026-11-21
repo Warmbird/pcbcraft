@@ -113,8 +113,9 @@ address, source revision and matched native object UUIDs without changing
 selection, saved bytes, revision or undo. A track occupies one copper layer;
 a through via matches each copper layer and appears at most once per result.
 `arc` is a recognized kind value, but after parsing and binding, a board with
-circular copper returns a geometry error instead of partial matches. Supported
-rows are ordered by kind (track, then via), then UUID bytes.
+circular copper or stored via teardrops returns `UnsupportedGeometry` instead
+of partial matches. Supported rows are ordered by kind (track, then via), then
+UUID bytes.
 `Matches::is_current` rejects results from another session, an older revision or
 a replaced snapshot; a match is not authorization to edit.
 
