@@ -27,6 +27,9 @@ pub struct CheckJob {
     cursor: (usize, usize),
     work: usize,
     found: Findings,
+    core_projection: Option<super::core_contact::Projection>,
+    core_contacts: super::core_contact::Contacts,
+    core_report: Option<super::core_contact::Preparation>,
     courtyards: Vec<super::courtyard::Courtyard>,
     report: Option<Report>,
     zone_worker: Option<super::super::fill::FillJob>,
@@ -64,6 +67,9 @@ impl Session {
             cursor: (0, 1),
             work: 0,
             found: Findings::default(),
+            core_projection: None,
+            core_contacts: super::core_contact::Contacts::default(),
+            core_report: None,
             courtyards: Vec::new(),
             report: None,
             zone_worker,
@@ -113,6 +119,14 @@ impl CheckJob {
             .geometry
             .as_ref()
             .map_or_else(|| self.lands.len() + self.source.snapshot.board.tracks.len() + self.source.snapshot.board.vias.len(), |g| g.items.len());
+        if let Some(preparation) = &self.core_report {
+            let (completed, total) = preparation.progress();
+            return CheckProgress { stage: "Preparing metal-base report", completed, total };
+        }
+        if self.phase == 4 && self.core_projection.is_some() {
+            let total = self.geometry.as_ref().map_or(0, |geometry| geometry.lands.len());
+            return CheckProgress { stage: "Metal-base contacts", completed: self.work.min(total), total };
+        }
         let total = match self.phase {
             0 => self.source.snapshot.board.footprints.len(),
             1 => count.saturating_mul(count.saturating_sub(1)) / 2,
@@ -183,18 +197,43 @@ impl CheckJob {
                 }
             }
             4 => {
-                view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
-                if let Some(g) = &self.geometry {
-                    view.check_slot_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
-                    if let Some(problems) = self.zone_problems.take() {
-                        BoardView::add_zone_problems(problems, &mut self.found);
-                    } else {
-                        let (fill, problems) = super::super::fill::diagnostics_with_fill(view, g, rules);
-                        self.zone_fill = fill;
-                        BoardView::add_zone_problems(problems, &mut self.found);
+                if let Some(preparation) = &mut self.core_report {
+                    if !preparation.step(view, budget) {
+                        return false;
                     }
-                    let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
-                    view.check_shorts(&g.lands, members, &g.items, &mut self.found);
+                    if let Some(short) = self.core_report.take().and_then(super::core_contact::Preparation::into_short) {
+                        self.found.push(short);
+                    }
+                    self.core_projection = None;
+                } else if self.core_projection.is_none() {
+                    view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
+                    if let Some(g) = &self.geometry {
+                        view.check_slot_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
+                        if let Some(problems) = self.zone_problems.take() {
+                            BoardView::add_zone_problems(problems, &mut self.found);
+                        } else {
+                            let (fill, problems) = super::super::fill::diagnostics_with_fill(view, g, rules);
+                            self.zone_fill = fill;
+                            BoardView::add_zone_problems(problems, &mut self.found);
+                        }
+                        let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
+                        let projection = view.check_shorts(&g.lands, members, &g.items, &mut self.found);
+                        if view.setup().is_some_and(crate::board::setup::BoardSetup::has_metal_base) && !g.lands.is_empty() {
+                            self.core_projection = Some(projection);
+                            return false;
+                        }
+                    }
+                } else if let (Some(g), Some(projection)) = (&self.geometry, &mut self.core_projection) {
+                    let end = self.work.saturating_add(budget).min(g.lands.len());
+                    if let (Some(lands), Some(items)) = (g.lands.get(self.work..end), g.items.get(self.work..end)) {
+                        self.core_contacts.add_lands(lands, items, projection);
+                    }
+                    self.work = end;
+                    if end < g.lands.len() {
+                        return false;
+                    }
+                    self.core_report = Some(super::core_contact::Preparation::new(std::mem::take(&mut self.core_contacts)));
+                    return false;
                 }
             }
             5 => {

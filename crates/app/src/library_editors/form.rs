@@ -40,7 +40,16 @@ impl Draft {
             self.value["appearance"] = serde_json::to_value(pcbcraft_engine::schematic::PinAppearance::default()).unwrap_or(Value::Null);
         }
         let pad = self.value["type"] == "pad";
-        let mut hidden = Vec::new();
+        if pad && let Some(fields) = self.value["pad"].as_object_mut() {
+            let mut contact = fields.contains_key("core_contact");
+            pcbcraft_chrome::controls::checkbox(ui, &mut contact, "Contact conductive metal base");
+            if contact {
+                fields.insert("core_contact".into(), json!(true));
+            } else {
+                fields.remove("core_contact");
+            }
+        }
+        let mut hidden = vec!["core_contact"];
         if self.value["type"] == "pin" {
             hidden.push("alternates");
             if self.value.get("appearance").is_some() {

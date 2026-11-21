@@ -90,3 +90,20 @@ through shared commands, along with [persistent assignments](../formats/net-clas
 baseline with applicable class limits and retain both sources. Relationship
 constraints and fabrication profiles remain under #77 and its follow-on issues;
 this does not claim impedance, current-capacity or manufacturing verification.
+
+## Metal-base contacts
+
+Use **Contact conductive metal base** in the footprint pad properties when a
+pad intentionally meets the board's conductive substrate. Ordinary pads and
+all pads on rigid stacks are unaffected. On a metal-base stack, `pcb.check_design`
+returns one `core_short` when marked pads touch two or more distinct intended
+nets. The finding lists the pads and net memberships, even if the front copper
+lands are disjoint. A shared display name does not merge distinct memberships.
+When report details are capped, the core short takes the first slot; all findings
+still contribute to the counts.
+
+Board inspection exposes these memberships in `project.board.core_connected_nets`
+on metal-base boards, using accepted board intent when available and the live
+logical graph otherwise. Membership indices are snapshot-local. Unassigned pads
+do not introduce a net. This check does not infer drills, route through the base,
+check isolation spacing or qualify fabrication.

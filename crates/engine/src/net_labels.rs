@@ -125,10 +125,15 @@ impl Project {
         }
         Ok(())
     }
+    /// Borrow the full graph already pinned by this snapshot, without copying its net rows.
+    pub(crate) fn named_connectivity_ref(&self) -> &Connectivity {
+        self.named_graph.get_or_init(|| self.build_named_graph())
+    }
+
     /// Resolve names and hierarchy project-wide before projecting back to a sheet. All
     /// aliases remain visible; display primary uses UTF-8 byte ordering.
     pub(crate) fn named_connectivity(&self, whole_project: bool) -> Connectivity {
-        let mut graph = self.named_graph.get_or_init(|| self.build_named_graph()).clone();
+        let mut graph = self.named_connectivity_ref().clone();
         if !whole_project {
             let own: BTreeSet<_> = self
                 .symbols()

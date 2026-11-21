@@ -171,6 +171,10 @@
 
 - No fixture report, probe-access validation, variant filtering or editor controls yet.
 
+On a metal-base stack, marked [metal-base contacts](../pcb/board-rules.md#metal-base-contacts)
+appear in board inspection. DRC reports one violation when the same core touches
+two or more distinct intended nets.
+
 ## Footprint locks
 
 ### Available

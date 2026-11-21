@@ -16,9 +16,9 @@ commands that respect this flag. The historical format-15
 placement schema below remains frozen and does not accept this newer field.
 
 Historical board format 15 adds local reference position and print overrides.
-These fields are optional in current boards. New footprint exports and publications use `pcbcraft-footprint/7` for any supported
-mix of pads and holes, with or without an [assembly orientation](#assembly-orientation)
-statement. Published and project-pinned revisions retain their
+These fields are optional in current boards. New footprint exports and publications use `pcbcraft-footprint/16` for any supported
+mix of pads and holes, with or without [assembly orientation](#assembly-orientation)
+and metal-base pad contacts. Published and project-pinned revisions retain their
 original formats and addresses.
 
 | Document | Format | Machine-readable schema |
@@ -27,7 +27,8 @@ original formats and addresses.
 | Historical footprint with circular non-plated through holes and no slots | `pcbcraft-footprint/4` | [Format 4 schema](../schemas/footprint-v4.schema.json) |
 | Historical footprint with plated slots | `pcbcraft-footprint/5` | [Format 5 schema](../schemas/footprint-v5.schema.json) |
 | Historical footprint with any supported mix of pads and holes and no orientation statement | `pcbcraft-footprint/6` | [Format 6 schema](../schemas/footprint-v6.schema.json) |
-| Current footprint definition, with an optional assembly orientation statement | `pcbcraft-footprint/7` | [Format 7 schema](../schemas/footprint-v7.schema.json) |
+| Historical footprint with optional assembly orientation | `pcbcraft-footprint/7` | [Format 7 schema](../schemas/footprint-v7.schema.json) |
+| Current footprint with optional assembly orientation and metal-base pad contacts | `pcbcraft-footprint/16` | [Format 16 schema](../schemas/footprint-v16.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -96,14 +97,14 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `revision` | Integer 1…4,294,967,295 | Immutable content revision |
 | `name`, `license` | Nonempty trimmed strings, at most 200 UTF-8 bytes each | Display name and license declaration |
 | `source` | Required `kind`, `reference`, `locator` strings | Provenance, preserved when pinned |
-| `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole and format 4, 6 or 7 | Physical lands with optional plated circular or obround holes |
-| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6 and 7, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
+| `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole and format 4, 6, 7 or 16 | Physical lands with optional plated circular or obround holes; format 16 permits `core_contact: true` |
+| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6, 7 and 16, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
 | `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
 | `silkscreen` | Optional 1…64 centerline paths | Physical paths clipped against pad clearance |
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
-| `orientation` | Optional in format 7 and forbidden in the earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
+| `orientation` | Optional in formats 7 and 16 and forbidden in the earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
 
 Source strings are nonempty, trimmed and free of control characters. Their UTF-8
 byte limits are 64 for `kind`, 2,048 for `reference` and 1,024 for `locator`.
@@ -140,7 +141,7 @@ A `non_plated_holes` entry has exactly `center` and `diameter_nm` (1…100,000,0
 The array implies a non-plated through hole with no copper land. It has no pad
 number and does not participate in terminal mappings or connectivity. Footprint
 rotation and side changes transform its center. Removing the last non-plated
-hole omits the array from the next export, which stays at format 7.
+hole omits the array from the next export, which stays at format 16.
 
 ## Coordinates and generated reference
 
@@ -368,7 +369,7 @@ other fields or project state.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
-- An `orientation` statement appears only in `pcbcraft-footprint/7`, and its
+- An `orientation` statement appears only in formats 7 and 16, and its
   `pin_1`, when given, names one of the definition's pads.
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.
@@ -380,8 +381,10 @@ other fields or project state.
   no-op save bytes retain their existing compatibility behavior.
 
 Editable authoring documents retain `pcbcraft-library-item/1` when there are no
-non-plated holes or plated slots. A draft with only round holes uses
-`pcbcraft-library-item/3`; any slot moves it to `pcbcraft-library-item/4`.
+non-plated holes, plated slots or metal-base pad contacts. A draft with only
+round holes uses `pcbcraft-library-item/3`; any slot moves it to
+`pcbcraft-library-item/4`; any pad marked `core_contact: true` moves it to
+`pcbcraft-library-item/10`, which also carries slots and round holes.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with
 zero pads. Export validates the published definition against the footprint contract.
@@ -398,17 +401,17 @@ definitions carrying this extension. Definitions with no new data keep their
 existing bytes on no-op save. The format-15 board extension provides an explicit
 version for placed overrides.
 
-Version 7, the current write format, is version 6 plus an optional `orientation`
-statement. Both accept surface lands, round plated holes, plated slots and circular
-non-plated holes in one schema. Removing a slot or non-plated hole keeps the
-next export at version 7. Formats 1, 4, 5 and 6 keep their historical requirements
-and remain readable.
+Version 16 is the current write format. It extends version 7 with optional
+`core_contact: true` on a pad. Versions 6, 7 and 16 accept surface lands, round
+plated holes, plated slots and circular non-plated holes. Version 7 introduced
+optional assembly orientation; that field is also supported in version 16.
+Formats 1, 4, 5, 6 and 7 remain readable and keep their historical requirements.
 Format 1 accepts surface and round plated lands. Format 4 requires a circular
 non-plated hole and excludes plated slots. Format 5 requires at least one plated
-slot and permits circular non-plated holes. Format 6 accepts any supported mix.
-Formats 1, 4, 5 and 6 refuse an orientation statement. Opening a newly exported
-definition requires a reader that supports format 7. Older
-readers refuse unknown footprint versions.
+slot and permits circular non-plated holes. Formats 1, 4, 5 and 6 refuse an
+orientation statement, and all historical formats reject the core-contact field.
+Deleting a slot, hole or contact does not downgrade the next export. Published
+and pinned definitions retain their original format and bytes.
 
 Slot-bearing editor drafts use `pcbcraft-library-item/4`. Schematic and board
 clipboard envelopes carrying slots use `pcbcraft-clipboard/7` and `/8`

@@ -10,7 +10,7 @@ use super::materials::{self, Construction, Material, MaterialRef};
 use crate::{CommandError, Session, fresh_id};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub mod groups;
 mod presets;

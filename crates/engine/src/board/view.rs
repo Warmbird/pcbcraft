@@ -97,6 +97,8 @@ pub struct PadView {
     /// Finished plated slot resolved after placement mirroring and rotation.
     pub plated_slot: Option<super::slot::ResolvedPlatedSlot>,
     pub through_hole: bool,
+    /// Whether the pinned pad definition declares direct contact with a conductive base.
+    pub core_contact: bool,
     /// Snapshot-local connectivity label, matching Net Inspector; not a persisted net identity.
     pub net: Option<String>,
 }
@@ -378,6 +380,7 @@ impl<'a> BoardView<'a> {
                                 .and_then(|p| p.plated_slot)
                                 .and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                             through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
+                            core_contact: physical.is_some_and(|p| p.core_contact),
                             net,
                         }
                     })

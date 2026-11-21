@@ -288,6 +288,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 layers,
                 net: None,
                 plated_slot: pad.plated_slot.and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
+                core_contact: pad.core_contact,
                 center,
                 shape: pad.shape,
                 corner_radius_nm: pad.corner_radius_nm,

@@ -74,6 +74,38 @@ fn exact_symbol_editor_accepts_the_full_native_unit_capacity() {
     }
 }
 
+/// Distinct terminals at a shared contact keep their published symbol and editor formats.
+#[test]
+fn shared_contact_symbol_keeps_its_editable_format() -> Result<(), Box<dyn std::error::Error>> {
+    let native = json!({
+        "format": library::SYMBOL_FORMAT_V7,
+        "library": "test-library",
+        "id": "shared",
+        "revision": 1,
+        "provenance": {"library_name": "Test library", "license": "MIT"},
+        "name": "Shared contact",
+        "reference_prefix": "U",
+        "default_value": "Shared",
+        "terminals": [{"id": "1", "electrical_type": "passive"}, {"id": "2", "electrical_type": "passive"}],
+        "units": [{"id": "unit", "drawing": [], "pins": [
+            {"terminal": "1", "at_nm": [0, 0]}, {"terminal": "2", "at_nm": [0, 0]}
+        ]}]
+    });
+    let definition = library::read_saved_copy(native.clone())?;
+    let item = Item::edit_symbol(&definition)?;
+    let saved = item.encode()?;
+    let mut wire: Value = serde_json::from_slice(&saved)?;
+    assert_eq!(wire["format"], "pcbcraft-library-item/7");
+    let reopened = Item::decode(&saved)?;
+    assert_eq!(reopened.encode()?, saved);
+    let exported = reopened.export_native()?;
+    assert_eq!(exported["format"], native["format"]);
+    assert_eq!(reopened.symbol()?.units, definition.units);
+    wire["format"] = json!("pcbcraft-library-item/10");
+    assert_eq!(Item::decode(&serde_json::to_vec(&wire)?).err().as_deref(), Some("Invalid or oversized native library item."));
+    Ok(())
+}
+
 /// Alphanumeric oval plated pads and layered editable curves survive native and editor round trips.
 #[test]
 fn footprint_arrays_and_layered_artwork_roundtrip() {

@@ -285,13 +285,14 @@ There is no back copper. Back placements, tracks or zones on a missing copper
 layer, and vias needing two copper layers are refused. Retained back-side
 technical artwork is documentation only; fabrication emits front artwork and
 the outline. Metal-base fabrication refuses drilled features until appropriate
-tooling and clearances can be expressed. No core-connected pad or core-isolation
-rule is applied. Convert an unoccupied setup through the shared setup command or
-the Board Setup form, which can switch between rigid and single-copper metal-base
-construction, choose the base metal and pinned materials, and edit thicknesses and
-tolerances. Importing a profile of the same construction can also stage base metal
-and material pin changes; profile import cannot switch between rigid and
-metal-base layouts.
+tooling and clearances can be expressed. Footprint pads can explicitly [contact the
+conductive base](board-rules.md#metal-base-contacts); these contacts are checked for
+shorts, not for isolation spacing. Convert an unoccupied setup through the shared
+setup command or the Board Setup form, which can switch between rigid and
+single-copper metal-base construction, choose the base metal and pinned materials,
+and edit thicknesses and tolerances. Importing a profile of the same construction
+can also stage base metal and material pin changes; profile import cannot switch
+between rigid and metal-base layouts.
 
 ## Persistence and limits
 

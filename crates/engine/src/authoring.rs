@@ -34,6 +34,7 @@ const SLOT_FORMAT: &str = "pcbcraft-library-item/4";
 const PIN_FUNCTION_FORMAT: &str = "pcbcraft-library-item/5";
 const EXACT_SYMBOL_FORMAT: &str = "pcbcraft-library-item/6";
 const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
+const CORE_CONTACT_FORMAT: &str = "pcbcraft-library-item/10";
 const HISTORY: usize = 64;
 
 /// A definition editor is distinct from schematic-sheet and board-placement editors.
@@ -503,6 +504,7 @@ impl Item {
                             corner_radius_nm: 125_000,
                             drill_nm: None,
                             plated_slot: None,
+                            core_contact: false,
                         },
                     },
                 );
@@ -668,7 +670,11 @@ impl Item {
     }
 
     /// Select the lowest editor format preserving all hole primitives, including mixed drafts.
+    /// Authored metal-base contact takes the newest format, which also carries plated slots.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.core_contact)) {
+            return CORE_CONTACT_FORMAT;
+        }
         let mut format = FORMAT;
         for object in self.objects.values() {
             match object {
@@ -840,9 +846,16 @@ impl Item {
         let limit = self.max_objects();
         if !matches!(
             self.format.as_str(),
-            FORMAT | MULTI_UNIT_FORMAT | NPTH_FORMAT | SLOT_FORMAT | PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT
+            FORMAT
+                | MULTI_UNIT_FORMAT
+                | NPTH_FORMAT
+                | SLOT_FORMAT
+                | PIN_FUNCTION_FORMAT
+                | EXACT_SYMBOL_FORMAT
+                | SHARED_CONTACT_FORMAT
+                | CORE_CONTACT_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT))
+            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | CORE_CONTACT_FORMAT))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT) && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()

@@ -599,6 +599,11 @@ reference** to print other words without changing the component's identity.
 **Rename…** explicitly changes the shared component reference, including the
 schematic. **Reset silkscreen** restores inherited text, appearance and position;
 select the footprint body and **Edit silkscreen text** to recover hidden text.
+For a pad designed to touch a conductive substrate, open its properties in
+**Footprint Editor** and turn on **Contact conductive metal base**. Publish the
+footprint revision and adopt it on the board before running the [design check](pcb/board-rules.md#metal-base-contacts).
+This setting has no effect on rigid stacks.
+
 To set a library default position, open the footprint in **Footprint Editor**,
 select **Definition**, and edit the reference offsets in Properties.
 

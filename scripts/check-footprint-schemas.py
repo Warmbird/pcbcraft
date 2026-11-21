@@ -38,6 +38,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
             "footprint-v5.schema.json",
             "footprint-v6.schema.json",
             "footprint-v7.schema.json",
+            "footprint-v16.schema.json",
             f"footprint-placement-v{placement_version}.schema.json",
             "library-common-v1.schema.json",
         )
@@ -47,17 +48,22 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
     registry = Registry().with_resources(
         (schema["$id"], Resource.from_contents(schema)) for schema in schemas
     )
-    legacy, npth, slots, current, oriented, placement, _common = [Draft202012Validator(schema, registry=registry) for schema in schemas]
+    legacy, npth, slots, mixed, oriented, current, placement, _common = [
+        Draft202012Validator(schema, registry=registry) for schema in schemas
+    ]
     # Other or malformed format fields are rejected by the format-1 validator.
-    by_format = {"pcbcraft-footprint/4": npth, "pcbcraft-footprint/5": slots, "pcbcraft-footprint/6": current, "pcbcraft-footprint/7": oriented}
+    by_format = {
+        "pcbcraft-footprint/4": npth, "pcbcraft-footprint/5": slots, "pcbcraft-footprint/6": mixed,
+        "pcbcraft-footprint/7": oriented, "pcbcraft-footprint/16": current,
+    }
     bundled = sorted((root / "libraries/basic-components/footprints").glob("*.json"))
     if not bundled:
         raise ValueError("No bundled footprint definitions found.")
-    for path, validator in [(p, legacy) for p in bundled + definitions] + [(p, placement) for p in placements]:
+    for path, is_definition in [*((path, True) for path in bundled + definitions), *((path, False) for path in placements)]:
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
-            if validator is legacy and isinstance(value, dict) and isinstance(value.get("format"), str):
-                validator = by_format.get(value["format"], legacy)
+            fmt = value.get("format") if isinstance(value, dict) else None
+            validator = (by_format.get(fmt, legacy) if isinstance(fmt, str) else legacy) if is_definition else placement
             validator.validate(value)
         except (OSError, ValueError, ValidationError) as error:
             raise ValueError(f"{path}: {error}") from error

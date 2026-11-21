@@ -181,7 +181,9 @@ respectively. Adding an alternate pin function or opening a version-5 native
 symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
 keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
 `pcbcraft-library-item/3` with non-plated holes, and `pcbcraft-library-item/4` with
-plated slots. The envelope records definition identity,
+plated slots. A pad marked **Contact conductive metal base** uses `pcbcraft-library-item/10`,
+which also supports slots and non-plated holes. Editable shared-contact symbols
+continue to use `pcbcraft-library-item/7`. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record)
 and stable primitive IDs separately from project storage.
 Its object order is deterministic, with a 1 MiB encoded size limit, up to 512
@@ -203,7 +205,7 @@ confirm a durable editor save, so they retain the unsaved state.
 
 Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
-[`pcbcraft-footprint/7`](footprint-schema.md) for footprints, including after
+[`pcbcraft-footprint/16`](footprint-schema.md) for footprints, including after
 optional records are removed. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before

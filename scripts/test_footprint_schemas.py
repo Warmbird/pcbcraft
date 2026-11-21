@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from referencing import Registry, Resource
 
 ROOT = Path(__file__).resolve().parent.parent
 CHECKER = ROOT / "scripts/check-footprint-schemas.py"
+LIBRARY_CHECKER = ROOT / "scripts/check-library-schemas.py"
 
 
 class FootprintSchemaTests(unittest.TestCase):
@@ -138,6 +140,35 @@ for (const item of cases) {
                       {"size": {"height_nm": 0, "stroke_width_nm": 1}}]:
             with self.subTest(invalid=value):
                 self.assertFalse(validator.is_valid(value))
+
+    def test_current_format_accepts_optional_contacts_with_mixed_holes_and_orientation(self):
+        npth, slots, mixed, oriented, current = [
+            json.loads((ROOT / f"docs/schemas/footprint-v{version}.schema.json").read_text())
+            for version in (4, 5, 6, 7, 16)
+        ]
+        registry = Registry().with_resources(
+            (item["$id"], Resource.from_contents(item)) for item in (self.schema, npth, slots, mixed, oriented, current)
+        )
+        historical = Draft202012Validator(oriented, registry=registry)
+        validator = Draft202012Validator(current, registry=registry)
+        value = copy.deepcopy(self.definition)
+        value["format"] = "pcbcraft-footprint/7"
+        value["orientation"] = {"polarized": True, "pin_1": "1", "zero": "ipc-7351"}
+        value["non_plated_holes"] = [{"center": {"x_nm": 0, "y_nm": 2000000}, "diameter_nm": 500000}]
+        slot = {"width_nm": 125000, "length_nm": 400000, "rotation_mdeg": 30000}
+        pad = value["pads"][0]
+        pad.update(copper="all_copper", plated_slot=slot)
+        historical.validate(value)
+        pad["core_contact"] = True
+        self.assertFalse(historical.is_valid(value))
+        value["format"] = "pcbcraft-footprint/16"
+        validator.validate(value)
+        for invalid in (dict(pad, core_contact=False), dict(pad, core_contact=None),
+                        dict(pad, drill_nm=125000), dict(pad, copper="component_side")):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(validator.is_valid(dict(value, pads=[invalid, *value["pads"][1:]])))
+        del pad["core_contact"]
+        validator.validate(value)
 
     def test_format_7_is_format_6_with_an_optional_orientation(self):
         """Format 7 accepts a plain definition or a closed orientation object, with round holes or slots."""

@@ -1,0 +1,304 @@
+use super::*;
+use crate::{
+    ASSIGN_FOOTPRINT, CHECK_DESIGN, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_BOARD_SETUP, Session,
+    board::{definition::basic_components, drc::Kind, setup::tests::metal_base::aluminium, track::tests::view, update::INITIALIZE_BASELINE},
+    persistence::{decode_documents, encode_documents},
+};
+use serde_json::{Value, json};
+
+/// Open a standalone definition in the same authoring session used by the shared editor command.
+fn editor() -> Result<crate::authoring::Session, Box<dyn std::error::Error>> {
+    let definition = basic_components("resistor-0402").ok_or("fixture footprint missing")?;
+    let item = crate::authoring::Item::edit_footprint(&definition)?;
+    Ok(crate::authoring::Session::new(item, true)?)
+}
+
+/// Toggle pad 1 through the production revision-checked authoring transaction.
+fn mark(s: &mut crate::authoring::Session, enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::authoring::{Action, Primitive};
+    let item = s.snapshot();
+    let Some((&object, Primitive::Pad { pad })) =
+        item.objects.iter().find(|(_, primitive)| matches!(primitive, Primitive::Pad { pad } if pad.number == "1"))
+    else {
+        return Err("fixture pad missing".into());
+    };
+    let mut pad = pad.clone();
+    pad.core_contact = enabled;
+    s.execute(s.revision(), Action::Replace { object, primitive: Primitive::Pad { pad } })?;
+    Ok(())
+}
+
+/// Build placements, labels and setup through production commands. The source supplies a
+/// synthetic footprint with only pad 1 marked; the two lands never overlap across placements.
+pub(super) fn fixture(second_name: &str, metal_base: bool) -> Result<Session, Box<dyn std::error::Error>> {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true}))?;
+    let mut editor = editor()?;
+    mark(&mut editor, true)?;
+    let mut source = editor.snapshot().export_native()?;
+    source["library"] = json!("core-test");
+    let manifest = json!({"format":"pcbcraft-library/1","id":"core-test","name":"Core test","license":source["license"]});
+    s.execute(
+        crate::library::sources::LOAD,
+        &json!({"source":"core-test","documents":{
+            "library.json":manifest.to_string(),"footprints/resistor-0402.json":source.to_string()
+        }}),
+    )?;
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()}))?;
+    if metal_base {
+        let metal = aluminium(&s);
+        s.apply(SET_BOARD_SETUP, &json!({"setup":metal,"expected_revision":s.revision()}))?;
+    }
+    for (name, x) in [("GND", 0), (second_name, 20_000_000)] {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()}))?;
+        let project = s.project().ok_or("project missing")?;
+        let symbol = project.symbols().last().ok_or("symbol missing")?;
+        let component = format!("component-{}", symbol.component);
+        let at = project.terminal_position(symbol.terminals()[0]).ok_or("terminal missing")?;
+        s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}))?;
+        s.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":"core-test","definition":"resistor-0402",
+                "definition_revision":source["revision"],"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+        )?;
+        s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":0,"expected_revision":s.revision()}))?;
+    }
+    Ok(s)
+}
+
+/// Select only core findings returned by the shared synchronous command.
+fn findings(s: &mut Session) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let report = s.execute(CHECK_DESIGN, &json!({}))?;
+    Ok(report["design_check"]["violations"]
+        .as_array()
+        .ok_or("report missing violations")?
+        .iter()
+        .filter(|v| v["kind"] == "core_short")
+        .cloned()
+        .collect())
+}
+
+/// Return the resumable core-DRC result and verify the stage observes one pad per budget unit.
+fn resumable_findings(s: &Session) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let mut job = s.design_check_job(&json!({}))?;
+    let mut core_steps = 0;
+    let mut preparation_steps = 0;
+    for _ in 0..1000 {
+        let before = job.progress();
+        if job.step(1) {
+            break;
+        }
+        let after = job.progress();
+        if before.stage == "Metal-base contacts" && after.stage == before.stage {
+            assert_eq!(after.completed, before.completed + 1);
+            assert!(job.take_report().is_none());
+            core_steps += 1;
+        }
+        if before.stage == "Preparing metal-base report" {
+            if after.stage == before.stage {
+                assert_eq!(after.completed, before.completed + 1);
+            } else {
+                assert_eq!(before.completed + 1, before.total);
+            }
+            assert!(job.take_report().is_none());
+            preparation_steps += 1;
+        }
+    }
+    assert!(core_steps > 0, "the contact stage must yield before exhausting its work");
+    assert!(preparation_steps >= 10, "item, net, terminal and message preparation must yield independently");
+    let report = job.take_report().ok_or("resumable check did not finish")?;
+    Ok(report.violations.into_iter().filter(|finding| finding.kind == Kind::CoreShort).map(serde_json::to_value).collect::<Result<_, _>>()?)
+}
+
+/// Confirm that the edited live graph merges the two marked terminals into one net.
+fn assert_live_merge(s: &Session) -> Result<(), Box<dyn std::error::Error>> {
+    let project = s.project().ok_or("project missing")?;
+    let graph = project.electrical_connectivity();
+    let indices: Vec<_> = project.symbols().iter().map(|symbol| graph.net_index_for(symbol.terminals()[0])).collect();
+    assert_eq!(indices.len(), 2);
+    assert!(indices[0].is_some());
+    assert_eq!(indices[0], indices[1]);
+    Ok(())
+}
+
+/// A pending schematic merge cannot change the accepted short or inspection, even after reopen.
+#[test]
+fn core_contact_distinct_nets_survive_acceptance_and_reopen() -> Result<(), Box<dyn std::error::Error>> {
+    let mut rigid = fixture("VOUT", false)?;
+    assert!(findings(&mut rigid)?.is_empty());
+    assert!(rigid.inspect()["project"]["board"].get("core_connected_nets").is_none());
+    let mut s = fixture("VOUT", true)?;
+    let live = findings(&mut s)?;
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0]["items"].as_array().map(Vec::len), Some(2));
+    let names = view(&s).core_connected_nets().into_iter().map(|net| net.name).collect::<BTreeSet<_>>();
+    assert_eq!(names, BTreeSet::from(["GND".to_owned(), "VOUT".to_owned()]));
+    assert_eq!(s.inspect()["project"]["board"]["core_connected_nets"], live[0]["nets"]);
+    s.apply(INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()}))?;
+    let accepted = findings(&mut s)?;
+    assert_eq!(accepted.len(), 1);
+    let old = s.project().and_then(|p| p.net_labels().iter().find(|label| label.name == "VOUT")).ok_or("VOUT label missing")?;
+    let rename = json!({"id":old.object_id(),"name":"GND","style":"global","x_nm":old.at.x_nm,"y_nm":old.at.y_nm,"expected_revision":s.revision()});
+    s.apply(crate::net_labels::SET, &rename)?;
+    assert_live_merge(&s)?;
+    assert_eq!(findings(&mut s)?, accepted);
+    assert_eq!(s.inspect()["project"]["board"]["core_connected_nets"], accepted[0]["nets"]);
+    assert_eq!(resumable_findings(&s)?, accepted);
+    let saved = encode_documents(s.snapshot().ok_or("missing snapshot")?)?;
+    let reopened = decode_documents(&saved)?;
+    assert_eq!(encode_documents(reopened.clone())?, saved);
+    s.open_snapshot(reopened);
+    assert_live_merge(&s)?;
+    assert_eq!(findings(&mut s)?, accepted);
+    assert_eq!(s.inspect()["project"]["board"]["core_connected_nets"], accepted[0]["nets"]);
+    assert_eq!(resumable_findings(&s)?, accepted);
+    Ok(())
+}
+
+/// The single real core finding must retain its details even if pushed after a full detail page.
+#[test]
+fn core_contact_short_survives_report_cap() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::drc::{Findings, MAX_LISTED};
+    let mut s = fixture("VOUT", true)?;
+    let expected = findings(&mut s)?.into_iter().next().ok_or("missing core short")?;
+    let mut job = s.design_check_job(&json!({}))?;
+    for _ in 0..1000 {
+        if job.step(32) {
+            break;
+        }
+    }
+    let report = job.take_report().ok_or("missing checker report")?;
+    let core_short = report.violations.into_iter().find(|finding| finding.kind == Kind::CoreShort).ok_or("missing typed core short")?;
+    let mut listed = Findings::default();
+    for _ in 0..=MAX_LISTED {
+        listed.push(Violation { kind: Kind::Clearance, message: "Clearance".into(), at: core_short.at, items: vec![], nets: vec![] });
+    }
+    listed.push(core_short);
+    let result = listed.finish(report.rules, report.sources);
+    assert_eq!(result.violations.len(), MAX_LISTED);
+    assert_eq!(result.total, MAX_LISTED + 2);
+    assert_eq!(result.counts[&Kind::Clearance], MAX_LISTED + 1);
+    assert_eq!(result.counts[&Kind::CoreShort], 1);
+    assert_eq!(serde_json::to_value(&result.violations[0])?, expected);
+    Ok(())
+}
+
+/// Large contact reports move at most seven records per call, including the final call.
+#[test]
+fn core_contact_large_report_preparation_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
+    let s = fixture("VOUT", true)?;
+    let view = view(&s);
+    let mut contacts = Contacts { at: Some(Point { x_nm: 0, y_nm: 0 }), ..Contacts::default() };
+    for component in 1..=2048 {
+        contacts.items.insert(format!("footprint-{component}:1"));
+        contacts.terminals.entry(component as usize % 2).or_default().insert(TerminalKey { component, terminal: "1".into() });
+        contacts.terminal_count += 1;
+    }
+    let mut preparation = Preparation::new(contacts);
+    let (_, total) = preparation.progress();
+    assert_eq!(total, 4096 + 6);
+    for expected in (7..total).step_by(7) {
+        assert!(!preparation.step(view, 7));
+        assert_eq!(preparation.progress(), (expected, total));
+    }
+    assert!(preparation.step(view, 7));
+    assert_eq!(preparation.progress(), (total, total));
+    let finding = preparation.into_short().ok_or("missing short")?;
+    assert_eq!(finding.items.len(), 2048);
+    assert_eq!(finding.nets.iter().map(|net| net.terminals.len()).sum::<usize>(), 2048);
+    Ok(())
+}
+
+/// Joining two marked pads on the same intended net is not a short.
+#[test]
+fn core_contact_same_net_is_clean() -> Result<(), Box<dyn std::error::Error>> {
+    let mut s = fixture("GND", true)?;
+    assert!(findings(&mut s)?.is_empty());
+    let nets = view(&s).core_connected_nets();
+    assert_eq!(nets.len(), 1);
+    assert_eq!(nets[0].terminals.len(), 2);
+    Ok(())
+}
+
+/// Editable footprint drafts upgrade to /10 when marked, and return to /1 on undo or clearing.
+/// Undo restores the authored content; the allocation watermark never rewinds.
+#[test]
+fn core_contact_authoring_format_is_undoable() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::authoring::{Action, Item};
+    let mut s = editor()?;
+    let before = s.snapshot().encode()?;
+    assert_eq!(serde_json::from_slice::<Value>(&before)?["format"], "pcbcraft-library-item/1");
+    assert_eq!(s.snapshot().footprint()?.format, "pcbcraft-footprint/16");
+    mark(&mut s, true)?;
+    let saved = s.snapshot().encode()?;
+    let mut value: Value = serde_json::from_slice(&saved)?;
+    assert_eq!(value["format"], "pcbcraft-library-item/10");
+    assert_eq!(Item::decode(&saved)?.encode()?, saved);
+    for legacy in ["pcbcraft-library-item/1", "pcbcraft-library-item/7"] {
+        value["format"] = json!(legacy);
+        assert_eq!(Item::decode(&serde_json::to_vec(&value)?).err().as_deref(), Some("Invalid or oversized native library item."));
+    }
+    s.execute(s.revision(), Action::Undo)?;
+    let mut undone: Value = serde_json::from_slice(&s.snapshot().encode()?)?;
+    let mut original: Value = serde_json::from_slice(&before)?;
+    assert_eq!(undone["format"], "pcbcraft-library-item/1");
+    let (undone_allocation, original_allocation) = (undone["allocation"].take(), original["allocation"].take());
+    assert_eq!(undone, original);
+    assert_eq!(undone_allocation["object"], original_allocation["object"]);
+    let revision = |allocation: &Value| allocation["revision"].as_u64().ok_or("missing allocation revision");
+    assert!(revision(&undone_allocation)? >= revision(&original_allocation)?);
+    s.execute(s.revision(), Action::Redo)?;
+    assert_eq!(s.snapshot().footprint()?.format, "pcbcraft-footprint/16");
+    mark(&mut s, false)?;
+    let after: Value = serde_json::from_slice(&s.snapshot().encode()?)?;
+    let before: Value = serde_json::from_slice(&before)?;
+    assert_eq!(after["format"], "pcbcraft-library-item/1");
+    let exported = s.snapshot().export_native()?;
+    assert_eq!(exported["format"], "pcbcraft-footprint/16");
+    assert!(exported["pads"][0].get("core_contact").is_none());
+    assert_eq!(after["format"], before["format"]);
+    assert_eq!(after["objects"], before["objects"]);
+    Ok(())
+}
+
+/// Published versions retain their wire shapes. Current assets can combine contacts, holes and orientation.
+#[test]
+fn core_contact_footprint_roundtrip_preserves_published_formats() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{read_saved, write_saved};
+    let base = basic_components("resistor-0402").ok_or("fixture footprint missing")?;
+    let legacy_bytes = write_saved(&base)?;
+    let mut mixed: Value = serde_json::from_slice(&legacy_bytes)?;
+    assert_eq!(write_saved(&*read_saved(&legacy_bytes)?)?, legacy_bytes);
+    let read = |value: &Value| read_saved(value.to_string().as_bytes());
+    let roundtrip = |value: &Value| -> Result<(), Box<dyn std::error::Error>> {
+        let parsed = read(value)?;
+        let bytes = write_saved(&parsed)?;
+        assert_eq!(serde_json::from_slice::<Value>(&bytes)?, *value);
+        assert_eq!(write_saved(&*read_saved(&bytes)?)?, bytes);
+        Ok(())
+    };
+    mixed["format"] = json!("pcbcraft-footprint/6");
+    mixed["pads"][0]["copper"] = json!("all_copper");
+    mixed["pads"][0]["plated_slot"] = json!({"width_nm":100_000,"length_nm":200_000,"rotation_mdeg":0});
+    mixed["non_plated_holes"] = json!([{"center":{"x_nm":0,"y_nm":2_000_000},"diameter_nm":500_000}]);
+    roundtrip(&mixed)?;
+
+    let mut oriented = mixed.clone();
+    oriented["format"] = json!("pcbcraft-footprint/7");
+    oriented["orientation"] = json!({"polarized":true,"pin_1":"1","zero":"ipc-7351"});
+    roundtrip(&oriented)?;
+    for mut historical in [mixed, oriented.clone()] {
+        historical["pads"][0]["core_contact"] = json!(true);
+        assert!(read(&historical).err().is_some_and(|error| error.contains("metal-base pad contacts")));
+    }
+
+    oriented["format"] = json!("pcbcraft-footprint/16");
+    roundtrip(&oriented)?;
+    oriented["pads"][0]["core_contact"] = json!(true);
+    roundtrip(&oriented)?;
+    for (value, diagnostic) in [(json!(false), "core_contact must be true or omitted"), (Value::Null, "expected a boolean")] {
+        oriented["pads"][0]["core_contact"] = value;
+        assert!(read(&oriented).err().is_some_and(|error| error.contains(diagnostic)));
+    }
+    Ok(())
+}

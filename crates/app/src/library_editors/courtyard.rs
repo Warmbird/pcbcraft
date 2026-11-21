@@ -1272,6 +1272,7 @@ mod tests {
                             corner_radius_nm: 0,
                             drill_nm: None,
                             plated_slot: None,
+                            core_contact: false,
                         },
                     },
                 },
@@ -2468,6 +2469,7 @@ mod tests {
                         corner_radius_nm: 0,
                         drill_nm: None,
                         plated_slot: None,
+                        core_contact: false,
                     },
                 });
             }

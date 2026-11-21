@@ -4072,6 +4072,9 @@ impl Session {
                 inspected["board"]["assignments"] = json!(p.footprint_assignments());
                 if let Some(board) = p.board_target().and_then(|target|p.board_view(target)) {
                     inspected["board"]["netlist"] = board.inspect_netlist();
+                    if board.setup().is_some_and(board::setup::BoardSetup::has_metal_base) {
+                        inspected["board"]["core_connected_nets"] = json!(board.core_connected_nets());
+                    }
                 }
                 inspected["board"]["silkscreen"] = json!(p.board.silkscreen.unwrap_or_default());
                 inspected["board"]["outline"] = json!(p.board.outline);

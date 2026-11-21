@@ -170,6 +170,10 @@ pad stacks and vias reviewed before applying it to a populated board.
 
 ### Materials, core and prepreg
 
+A conductive metal substrate is distinct from a laminate core and from routing
+copper. The [metal-base construction](../pcb/board-materials.md#single-copper-metal-base)
+and [explicit pad contacts](../pcb/board-rules.md#metal-base-contacts) are modeled separately.
+
 Core/prepreg construction and substrate properties belong in the foundation
 before a material-aware setup UI or impedance calculation relies on it. The
 legacy `material` string remains a human label with no inferred electrical or

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 /// Replace the candidate's back copper with a physical substrate. Report values are illustrative
 /// synthetic inputs, not standards limits or manufacturing specifications.
-fn aluminium(s: &Session) -> Value {
+pub(crate) fn aluminium(s: &Session) -> Value {
     let mut candidate = setup(s);
     let insulator = Uuid::from_u128(700);
     let base = Uuid::from_u128(701);
@@ -258,12 +258,14 @@ fn metal_base_guarded_surfaces_and_outputs() {
     let mut drilled = session(2);
     let candidate = aluminium(&drilled);
     apply(&mut drilled, SET_BOARD_SETUP, json!({"setup":candidate}));
+    // The legacy two-pad marker has no drill. Place a real, project-pinned library definition.
     apply(&mut drilled, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
     let symbol = drilled.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
     apply(&mut drilled, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     outline(&mut drilled);
     let project = drilled.snapshot().unwrap();
     let view = project.board_view(project.board_target().unwrap()).unwrap();
+    assert!(view.footprints().flat_map(|footprint| footprint.pads).any(|pad| pad.drill_nm.is_some()), "fixture must contain a real drill");
     assert!(view.fabrication_outputs().unwrap_err().contains("Metal-base drill tooling"));
 }
 

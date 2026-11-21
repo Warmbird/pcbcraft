@@ -73,6 +73,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::UnsupportedNetClasses => "Unsupported net-class rules",
         Kind::UnsupportedGeometry => "Unsupported copper geometry",
         Kind::Short => "Short",
+        Kind::CoreShort => "Metal-base short",
         Kind::Clearance => "Clearance",
         Kind::TrackWidth => "Track width",
         Kind::ViaDiameter => "Via diameter",

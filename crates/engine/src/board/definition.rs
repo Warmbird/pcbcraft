@@ -15,8 +15,10 @@ pub(crate) const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
 const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 /// Historical format for any supported mix of holes, without an orientation statement.
 pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
-/// Native format for all newly authored footprints: format 6 plus an optional orientation statement.
-pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
+/// Historical format that introduced the optional assembly orientation statement.
+pub(crate) const ORIENTATION_FORMAT: &str = "pcbcraft-footprint/7";
+/// Native format for newly authored footprints: format 7 plus optional metal-base pad contacts.
+pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/16";
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -80,11 +82,24 @@ pub struct RectPad {
     /// Finished plated obround hole, anchored at the pad centre and independent of the land.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_slot")]
     pub plated_slot: Option<super::slot::PlatedSlot>,
+    /// Authored direct contact between this pad and the conductive metal base.
+    #[serde(default, skip_serializing_if = "is_false", deserialize_with = "read_core_contact")]
+    pub core_contact: bool,
 }
 
 /// A slot field must contain actual slot geometry; omit the field for other pad types.
 fn present_slot<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<super::slot::PlatedSlot>, D::Error> {
     super::slot::PlatedSlot::deserialize(deserializer).map(Some)
+}
+
+/// Omit the optional mark when there is no core contact.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// An authored contact is present only as `true`; absent means no contact.
+fn read_core_contact<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<bool, D::Error> {
+    if bool::deserialize(reader)? { Ok(true) } else { Err(serde::de::Error::custom("core_contact must be true or omitted")) }
 }
 
 /// Keep the original rectangle-only JSON encoding when no physical rounding is requested.
@@ -171,8 +186,7 @@ impl CircularNpth {
     }
 }
 
-/// Absence is the only encoding for an empty list. In particular, older formats
-/// must not accept a `non_plated_holes` field disguised as an empty array.
+/// Absence is the only encoding for an empty list; an empty `non_plated_holes` array is refused.
 fn nonempty_mechanical_holes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<CircularNpth>, D::Error> {
     let holes = Vec::<CircularNpth>::deserialize(deserializer)?;
     if !(1..=MAX_MECHANICAL_HOLES).contains(&holes.len()) {
@@ -207,8 +221,8 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly orientation statement. Only format 7 can carry it; historical formats
-    /// read without one keep their format and bytes.
+    /// Optional assembly orientation statement, supported in formats 7 and 16.
+    /// Pinned historical definitions keep their format.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,
 }
@@ -379,16 +393,20 @@ impl FootprintDefinition {
         self.pads.iter().any(|pad| pad.plated_slot.is_some())
     }
 
-    /// Keep the historical feature requirements while allowing any supported mix in formats 6
-    /// and 7. Only the current format 7 can carry an orientation statement, which stays
-    /// optional there. Pad and hole dimensions are validated separately.
+    /// Preserve the feature requirements of historical formats. Format 7 adds optional assembly
+    /// orientation; only the current format permits metal-base pad contacts.
     fn validate_format(&self) -> Result<(), String> {
         let matches_content = match self.format.as_str() {
             CURRENT_FORMAT => true,
-            LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
-                return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
+            LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT | ORIENTATION_FORMAT if self.pads.iter().any(|pad| pad.core_contact) => {
+                return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with metal-base pad contacts"));
             }
-            MIXED_HOLES_FORMAT => true,
+            LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
+                return Err(format!(
+                    "footprint format must be {ORIENTATION_FORMAT} or {CURRENT_FORMAT} for a definition with an orientation statement"
+                ));
+            }
+            MIXED_HOLES_FORMAT | ORIENTATION_FORMAT => true,
             LEGACY_FORMAT => self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             NPTH_FORMAT => !self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             SLOT_FORMAT => self.has_plated_slots(),
@@ -468,7 +486,7 @@ pub(crate) fn read_saved(bytes: &[u8]) -> Result<Arc<FootprintDefinition>, Strin
 }
 
 /// Emit the shared native bytes for a validated footprint dependency, checking the
-/// version/feature pair without rerunning geometric and electrical validation on save.
+/// version/feature pair without changing the format or rerunning geometric validation.
 pub(crate) fn write_saved(definition: &FootprintDefinition) -> Result<Vec<u8>, String> {
     definition.validate_format()?;
     let mut bytes = serde_json::to_vec_pretty(definition).map_err(|error| error.to_string())?;

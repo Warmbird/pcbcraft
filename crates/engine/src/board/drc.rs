@@ -43,6 +43,9 @@ pub use super::rules::Values as Rules;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    /// Distinct intended nets meet at the metal base. Keep this singleton first so capped
+    /// reports always show which pads and nets were joined.
+    CoreShort,
     /// An authored zone refers to a retired or unresolved persistent net.
     ZoneNetUnavailable,
     /// Minimum-area removal detached pads from a filled island.
@@ -133,13 +136,15 @@ struct Findings {
 impl Findings {
     /// Retain bounded detail without losing totals; board-level outline findings are reported once.
     fn push(&mut self, violation: Violation) {
-        if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
+        let singleton = matches!(violation.kind, Kind::CoreShort | Kind::NoOutline);
+        if singleton && self.counts.contains_key(&violation.kind) {
             return;
         }
         if violation.kind == Kind::AmbiguousOutline && !self.ambiguous_outlines.insert(violation.items.clone()) {
             return;
         }
-        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), self.total);
+        let items = if singleton { Vec::new() } else { violation.items.clone() };
+        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, items, self.total);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
         if self.listed.len() < MAX_LISTED || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
@@ -320,7 +325,14 @@ impl BoardView<'_> {
         self.check_slot_rings(&geometry.lands, rules, class_rules.as_ref(), &mut found);
 
         let members = fill.as_ref().map_or(&geometry.members, |fill| &fill.members);
-        self.check_shorts(&geometry.lands, members, items, &mut found);
+        let mut projection = self.check_shorts(&geometry.lands, members, items, &mut found);
+        if self.setup().is_some_and(super::setup::BoardSetup::has_metal_base) {
+            let mut contacts = core_contact::Contacts::default();
+            contacts.add_lands(&geometry.lands, items, &mut projection);
+            if let Some(short) = contacts.short(self) {
+                found.push(short);
+            }
+        }
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
         for decision in geometry.clearance_pairs(rules.clearance_nm, class_rules.as_ref()) {
@@ -464,7 +476,8 @@ impl BoardView<'_> {
     /// Resolve terminal-to-pad mappings against accepted history when present, including retained
     /// removals; otherwise use the project-wide graph. All indices and lookups stay snapshot-local.
     /// Every involved copper item and mapped terminal is retained, in canonical identity order.
-    fn check_shorts(self, lands: &[Land], members: &[Vec<usize>], items: &[Item], found: &mut Findings) {
+    /// Return the existing membership projection so metal-base contacts can reuse it.
+    fn check_shorts(self, lands: &[Land], members: &[Vec<usize>], items: &[Item], found: &mut Findings) -> core_contact::Projection {
         let project = self.project();
         for via in self.vias() {
             if let Some(address) = via.net_assignment.filter(|a| project.via_net_state(*a) != "active") {
@@ -496,7 +509,7 @@ impl BoardView<'_> {
             }
         }
         let copper = super::track::CopperItems { lands, tracks: self.tracks(), vias: self.vias(), arcs: &[] };
-        self.collect_shorts(copper, members, |node| (items[node].name.clone(), items[node].at), found);
+        self.collect_shorts(copper, members, |node| (items[node].name.clone(), items[node].at), found)
     }
 
     /// Shared island short detection used by both [`Self::copper_shorts`] and DRC.
@@ -506,10 +519,10 @@ impl BoardView<'_> {
         members: &[Vec<usize>],
         item_info: impl Fn(usize) -> (String, Point),
         found: &mut Findings,
-    ) {
+    ) -> core_contact::Projection {
         let project = self.project();
         let baseline = project.board.baseline.as_ref();
-        let graph = baseline.is_none().then(|| project.electrical_connectivity());
+        let graph = baseline.is_none().then(|| project.named_connectivity_ref());
         let intent = project.board_intent_memberships();
         let intrinsic = super::via_nets::node_membership_with_arcs(project, items, &intent);
         let memberships: Vec<_> = items
@@ -544,7 +557,7 @@ impl BoardView<'_> {
                         .get(&net)
                         .cloned()
                         .or_else(|| baseline.and_then(|baseline| baseline.net_name(net)))
-                        .or_else(|| graph.as_ref().map(|graph| graph.net_name(net)));
+                        .or_else(|| graph.map(|graph| graph.net_name(net)));
                     ShortNet { net, name: name.unwrap_or_default(), terminals }
                 })
                 .collect();
@@ -562,6 +575,7 @@ impl BoardView<'_> {
                 });
             }
         }
+        core_contact::Projection { intrinsic: intrinsic.into_iter(), terminals: memberships.into_iter() }
     }
 
     /// Require a closed Board Outline, every copper item on the board, and copper at least the
@@ -930,6 +944,7 @@ pub(crate) mod contour_tests;
 #[cfg(test)]
 pub(crate) mod short_tests;
 
+mod core_contact;
 mod courtyard;
 
 mod job;
