@@ -52,25 +52,30 @@ pub(crate) fn snapshot_checkpoint(dir: &Path, path: &Path, side: &str) -> Result
 
 /// Prepare distinct command-generated states once per overlay. Oracles are stored outside
 /// both targets and flushed by the host before the interrupted write starts.
-fn seed(root: &Path) {
-    fs::create_dir(root).unwrap();
+fn seed(root: &Path) -> Result<(), String> {
+    fs::create_dir(root).map_err(|error| error.to_string())?;
     let mut session = Session::default();
-    session.apply("project.new", &json!({"name":"Synthetic saved project"})).unwrap();
-    let old = encode_documents(session.snapshot().unwrap()).unwrap();
-    session.apply("project.rename", &json!({"name":"Synthetic newer project"})).unwrap();
-    session.apply("sheet.create", &json!({"name":"Added during replacement","expected_revision":session.revision()})).unwrap();
-    let new = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.apply("project.new", &json!({"name":"Synthetic saved project"})).map_err(|error| error.to_string())?;
+    let old = encode_documents(session.snapshot().ok_or("Missing initial project snapshot")?)?;
+    session.apply("project.rename", &json!({"name":"Synthetic newer project"})).map_err(|error| error.to_string())?;
+    session
+        .apply("sheet.create", &json!({"name":"Added during replacement","expected_revision":session.revision()}))
+        .map_err(|error| error.to_string())?;
+    let new = encode_documents(session.snapshot().ok_or("Missing updated project snapshot")?)?;
     assert_ne!(old, new);
     for (name, docs) in [("old.pc", &old), ("new.pc", &new)] {
-        fs::write(root.join(name), encode_packed_documents(docs.clone()).unwrap()).unwrap();
+        let bytes = encode_packed_documents(docs.clone())?;
+        fs::write(root.join(name), bytes).map_err(|error| error.to_string())?;
     }
-    crate::save(&root.join("project"), None, &old, &mut |_| Ok(())).unwrap();
-    drop(crate::recovery::EditJournal::create(&root.join("recovery"), ENTRY, old).unwrap());
+    crate::save(&root.join("project"), None, &old, &mut |_| Ok(()))?;
+    drop(crate::recovery::EditJournal::create(&root.join("recovery"), ENTRY, old)?);
+    Ok(())
 }
 
 /// Load a pre-flushed oracle with the regular archive codec.
-fn oracle(root: &Path, name: &str) -> Documents {
-    decode_packed(&fs::read(root.join(name)).unwrap()).unwrap().documents
+fn oracle(root: &Path, name: &str) -> Result<Documents, String> {
+    let bytes = fs::read(root.join(name)).map_err(|error| error.to_string())?;
+    Ok(decode_packed(&bytes)?.documents)
 }
 
 /// Start a publication and wait for the host's power cut inside its selected checkpoint.
@@ -92,13 +97,14 @@ fn interrupt(root: &Path, mode: &str, phase: &str, old: &Documents, new: Documen
 
 /// Recover and validate through the normal readers. The selected target must hold a whole old
 /// or whole new project; the independent target must still be at the old state.
-fn verify(root: &Path, mode: &str, old: Documents, new: Documents) {
-    let folder = encode_documents(crate::open(&root.join("project")).unwrap()).unwrap();
-    let (_lock, entry) = crate::recovery::offer::recover(&root.join("recovery"), ENTRY).unwrap();
-    let recovered = encode_documents(entry.project).unwrap();
+fn verify(root: &Path, mode: &str, old: Documents, new: Documents) -> Result<(), String> {
+    let folder = encode_documents(crate::open(&root.join("project"))?)?;
+    let (_lock, entry) = crate::recovery::offer::recover(&root.join("recovery"), ENTRY)?;
+    let recovered = encode_documents(entry.project)?;
     let (affected, independent) = if mode == "folder" { (folder, recovered) } else { (recovered, folder) };
     assert!(affected == old || affected == new, "affected target contains neither complete state");
     assert_eq!(independent, old, "independent target changed");
+    Ok(())
 }
 
 /// The QEMU host driver invokes this ignored test in a disposable Linux guest. Build the
@@ -106,25 +112,24 @@ fn verify(root: &Path, mode: &str, old: Documents, new: Documents) {
 /// opt-in instructions in `docs/native-project-storage.md`. No real VM cut has been run.
 #[test]
 #[ignore = "requires the disposable QEMU guest and host power-cut driver"]
-fn power_cut_fixture() {
+fn power_cut_fixture() -> Result<(), String> {
     assert_eq!(std::env::var("PCBCRAFT_POWER_CUT_GUEST").as_deref(), Ok("disposable-qemu-guest"));
     let root = Path::new(ROOT);
-    let action = std::env::var("PCBCRAFT_POWER_CUT_ACTION").unwrap();
+    let action = std::env::var("PCBCRAFT_POWER_CUT_ACTION").map_err(|error| error.to_string())?;
     if action == "seed" {
-        seed(root);
-        return;
+        return seed(root);
     }
-    let mode = std::env::var("PCBCRAFT_POWER_CUT_MODE").unwrap();
+    let mode = std::env::var("PCBCRAFT_POWER_CUT_MODE").map_err(|error| error.to_string())?;
     assert!(matches!(mode.as_str(), "folder" | "snapshot"));
-    let old = oracle(root, "old.pc");
-    let new = oracle(root, "new.pc");
+    let old = oracle(root, "old.pc")?;
+    let new = oracle(root, "new.pc")?;
     match action.as_str() {
         "cut" => {
-            let phase = std::env::var("PCBCRAFT_POWER_CUT_PHASE").unwrap();
+            let phase = std::env::var("PCBCRAFT_POWER_CUT_PHASE").map_err(|error| error.to_string())?;
             let result = interrupt(root, &mode, &phase, &old, new);
-            panic!("host did not stop the guest: {result:?}");
+            Err(format!("host did not stop the guest: {result:?}"))
         }
         "verify" => verify(root, &mode, old, new),
-        _ => panic!("Unknown power-cut fixture action: {action}"),
+        _ => Err(format!("Unknown power-cut fixture action: {action}")),
     }
 }
