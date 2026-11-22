@@ -69,6 +69,14 @@ pub struct Fabrication {
     pub drill_census: Option<DrillCensus>,
 }
 
+/// Optional controls for fabrication output generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FabricationOptions {
+    /// Emit matching Gerber X2 drill-map layers (`-PTH.gbr` and, when non-plated holes exist,
+    /// `-NPTH.gbr`) alongside the Excellon/XNC drill files.
+    pub drill_maps: bool,
+}
+
 /// Integrity of the exact bytes of one generated artifact, not a design-state identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Artifact {
@@ -144,6 +152,12 @@ enum ApertureFunction {
     Profile,
     /// A flash marking the placed part's reference point, independent of its pads.
     PartMain,
+    /// A plated via drill hit in a Gerber X2 drill layer (Ucamco Gerber 2026.05 §5.6.10).
+    ViaDrill,
+    /// A plated through-hole part drill hit in a Gerber X2 drill layer (Ucamco Gerber 2026.05 §5.6.10).
+    ComponentDrill,
+    /// A non-plated mechanical drill hit in a Gerber X2 drill layer (Ucamco Gerber 2026.05 §5.6.10).
+    MechanicalDrill,
 }
 
 const DELETE_APERTURE_FUNCTION: &str = "%TD.AperFunction*%\n";
@@ -159,6 +173,9 @@ impl ApertureFunction {
             Self::Material => "Material",
             Self::Profile => "Profile",
             Self::PartMain => "ComponentMain",
+            Self::ViaDrill => "ViaDrill",
+            Self::ComponentDrill => "ComponentDrill",
+            Self::MechanicalDrill => "MechanicalDrill",
         };
         let _ = writeln!(text, "%TA.AperFunction,{value}*%");
     }
@@ -447,12 +464,28 @@ impl BoardView<'_> {
     /// X2 attributes describe pad, track and via functions and intended copper membership.
     /// Ambiguous routed copper does not acquire an arbitrary net name.
     pub fn fabrication(self) -> Result<Fabrication, String> {
-        self.fabrication_with_drill_hook(|_, _| {})
+        self.fabrication_with_options(FabricationOptions::default())
+    }
+
+    /// Build every fabrication file for this board with explicit optional output controls.
+    pub fn fabrication_with_options(self, options: FabricationOptions) -> Result<Fabrication, String> {
+        self.fabrication_with_options_and_drill_hook(options, |_, _| {})
     }
 
     /// Build every fabrication file for this board, allowing tests to perturb the generated
     /// drill files before the census check runs.
+    #[cfg(test)]
     fn fabrication_with_drill_hook(self, drill_hook: impl FnOnce(&mut String, &mut Option<String>)) -> Result<Fabrication, String> {
+        self.fabrication_with_options_and_drill_hook(FabricationOptions::default(), drill_hook)
+    }
+
+    /// Shared implementation for fabrication export with explicit output options and an optional
+    /// test hook to perturb generated drill files before the census check runs.
+    fn fabrication_with_options_and_drill_hook(
+        self,
+        options: FabricationOptions,
+        drill_hook: impl FnOnce(&mut String, &mut Option<String>),
+    ) -> Result<Fabrication, String> {
         self.require_linear_copper()?;
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
@@ -589,8 +622,13 @@ impl BoardView<'_> {
         files.push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive") });
 
         let span = order.len();
-        let mut pth = drill_file(frame, DrillPlating::Plated, span, self.plated_drill_hits());
-        let mut npth = (!non_plated.is_empty()).then(|| drill_file(frame, DrillPlating::NonPlated, span, non_plated));
+        let (via_holes, pad_holes) = self.plated_drill_groups();
+        let mut plated_holes = via_holes.clone();
+        for (diameter, points) in &pad_holes {
+            plated_holes.entry(*diameter).or_default().extend(points.iter().copied());
+        }
+        let mut pth = drill_file(frame, DrillPlating::Plated, span, plated_holes);
+        let mut npth = (!non_plated.is_empty()).then(|| drill_file(frame, DrillPlating::NonPlated, span, non_plated.clone()));
         drill_hook(&mut pth, &mut npth);
         let (board_plated, board_non_plated) = drill_census::board_drill_counts(self);
         let drill_census = DrillCensus::verify(&board_plated, &board_non_plated, &pth, npth.as_deref());
@@ -598,22 +636,31 @@ impl BoardView<'_> {
         if let Some(contents) = npth {
             files.push(Output { name: format!("{base}-NPTH.drl"), contents });
         }
+        if options.drill_maps {
+            files.push(Output { name: format!("{base}-PTH.gbr"), contents: gerber_plated_drill_file(frame, span, via_holes, pad_holes) });
+            if !non_plated.is_empty() {
+                files.push(Output { name: format!("{base}-NPTH.gbr"), contents: gerber_non_plated_drill_file(frame, span, non_plated) });
+            }
+        }
         unique_file_names(&mut files, copper_count);
         Ok(Fabrication { origin, files, drill_census: Some(drill_census) })
     }
 
-    /// Group via and plated pad drill hits by diameter for the plated drill file.
-    fn plated_drill_hits(self) -> BTreeMap<i64, Vec<Point>> {
-        let mut holes: BTreeMap<i64, Vec<Point>> = BTreeMap::new();
+    /// Group via and plated through-hole pad drill hits separately by diameter so Excellon
+    /// merges them while Gerber X2 drill maps retain distinct `ViaDrill` and `ComponentDrill`
+    /// aperture functions.
+    fn plated_drill_groups(self) -> (BTreeMap<i64, Vec<Point>>, BTreeMap<i64, Vec<Point>>) {
+        let mut vias: BTreeMap<i64, Vec<Point>> = BTreeMap::new();
         for via in self.vias() {
-            holes.entry(via.drill_nm).or_default().push(via.at);
+            vias.entry(via.drill_nm).or_default().push(via.at);
         }
+        let mut pads: BTreeMap<i64, Vec<Point>> = BTreeMap::new();
         for pad in self.footprints().flat_map(|footprint| footprint.pads) {
             if let Some(drill) = pad.drill_nm {
-                holes.entry(drill).or_default().push(pad.center);
+                pads.entry(drill).or_default().push(pad.center);
             }
         }
-        holes
+        (vias, pads)
     }
 
     /// Resolve mechanical openings from the pinned footprint with no copper or pad projection.
@@ -670,6 +717,39 @@ fn drill_file(frame: Frame, plating: DrillPlating, copper_layers: usize, mut hol
     text
 }
 
+/// Flash one sorted group of drill hits onto a Gerber X2 drill layer with the given aperture
+/// function (Ucamco Gerber 2026.05 §5.6.10).
+fn flash_drill_group(gerber: &mut Gerber, mut holes: BTreeMap<i64, Vec<Point>>, function: ApertureFunction) {
+    for (diameter, points) in &mut holes {
+        points.sort_by_key(|point| (point.x_nm, point.y_nm));
+        for point in points.iter().copied() {
+            gerber.stroke(&[point], *diameter, Some(function));
+        }
+    }
+}
+
+/// Write a Gerber X2 plated drill-map layer (`Plated,1,N,PTH`, Ucamco Gerber 2026.05 §§5.6.3,
+/// 5.6.5, 5.6.10) matching the plated XNC drill file's hits and finished diameters.
+fn gerber_plated_drill_file(
+    frame: Frame,
+    copper_layers: usize,
+    via_holes: BTreeMap<i64, Vec<Point>>,
+    pad_holes: BTreeMap<i64, Vec<Point>>,
+) -> String {
+    let mut gerber = Gerber::new(frame);
+    flash_drill_group(&mut gerber, via_holes, ApertureFunction::ViaDrill);
+    flash_drill_group(&mut gerber, pad_holes, ApertureFunction::ComponentDrill);
+    gerber.finish(&format!("Plated,1,{copper_layers},PTH"), "Positive")
+}
+
+/// Write a Gerber X2 non-plated drill-map layer (`NonPlated,1,N,NPTH`, Ucamco Gerber 2026.05
+/// §§5.6.3, 5.6.5, 5.6.10) matching the non-plated XNC drill file's hits and finished diameters.
+fn gerber_non_plated_drill_file(frame: Frame, copper_layers: usize, holes: BTreeMap<i64, Vec<Point>>) -> String {
+    let mut gerber = Gerber::new(frame);
+    flash_drill_group(&mut gerber, holes, ApertureFunction::MechanicalDrill);
+    gerber.finish(&format!("NonPlated,1,{copper_layers},NPTH"), "Positive")
+}
+
 /// Pack the outputs and their `manifest.json` with fixed timestamps and Unix file metadata.
 /// The same outputs give the same bytes. A reserved member name or encoding failure is an error.
 pub fn zip(outputs: &[Output]) -> Result<Vec<u8>, String> {
@@ -708,10 +788,14 @@ impl Session {
 
     /// Generate the addressed board's fabrication files and the origin they use, without editing.
     fn fabrication(&self, params: &Value) -> Result<Fabrication, CommandError> {
+        let drill_maps = match params.get("drill_maps") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| CommandError::InvalidParams("drill_maps must be a boolean".into()))?,
+        };
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        view.fabrication().map_err(CommandError::Unavailable)
+        view.fabrication_with_options(FabricationOptions { drill_maps }).map_err(CommandError::Unavailable)
     }
 
     /// Return file text, resolved origin, drill census and the same member records as the ZIP manifest.

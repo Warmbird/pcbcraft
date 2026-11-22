@@ -2434,8 +2434,16 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber X2 copper, mask, paste, silkscreen and outline files and Excellon plated and, when present, non-plated drill files. Edits nothing; execute returns every file's name and text.",
-        params: &[BOARD],
+        summary: "Generate Gerber X2 copper, mask, paste, silkscreen and outline files, Excellon plated and, when present, non-plated drill files, and optional matching Gerber X2 drill layers. Edits nothing; execute returns every file's name and text.",
+        params: &[
+            BOARD,
+            Param {
+                name: "drill_maps",
+                required: false,
+                summary: "True also emits matching Gerber X2 plated and, when present, non-plated drill layers",
+                kind: ParamKind::Flag,
+            },
+        ],
     },
     Command {
         id: netlist::EXPORT_BOARD_NETLIST,

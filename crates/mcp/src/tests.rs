@@ -2026,10 +2026,27 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     let files = result["fabrication"]["files"].as_array().unwrap();
     assert!(files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-Outline.gbr")));
     assert!(files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-PTH.drl")));
+    assert!(!files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-PTH.gbr")));
     assert_eq!(result["fabrication"]["drill_census"]["matched"], true);
     assert_eq!(result["fabrication"]["drill_census"]["mismatches"], json!([]));
     assert_eq!(result["revision"], before["revision"]);
     assert!(result.get("project").is_none());
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+
+    let with_maps = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"drill_maps":true},"inspect":false}),
+    );
+    assert_ne!(with_maps["isError"], true, "{with_maps}");
+    let map_result = body(&with_maps);
+    let map_files = map_result["fabrication"]["files"].as_array().unwrap();
+    let mcp_pth_gbr = map_files.iter().find(|file| file["name"].as_str().unwrap().ends_with("-PTH.gbr")).unwrap();
+    let direct_outputs = setup.export_fabrication(&json!({"board":board.board,"drill_maps":true})).unwrap();
+    let direct_pth_gbr = direct_outputs.iter().find(|file| file.name.ends_with("-PTH.gbr")).unwrap();
+    assert_eq!(mcp_pth_gbr["name"], direct_pth_gbr.name);
+    assert_eq!(mcp_pth_gbr["contents"], direct_pth_gbr.contents);
+    assert_eq!(map_result["revision"], before["revision"]);
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 

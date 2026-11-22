@@ -525,7 +525,10 @@ editing it; `execute` returns `fabrication.files`, each with a `name` and text `
 and `fabrication.origin`, the placement origin every coordinate is measured from:
 Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the outline,
 plus one Excellon plated drill file. Boards with placed circular non-plated holes also get
-a separate non-plated drill file. It needs a board setup, a closed Board Outline and a
+a separate non-plated drill file. Passing `drill_maps: true` (default `false`) also emits
+matching Gerber X2 drill layers (`-PTH.gbr` with `FileFunction,Plated,1,N,PTH` and, when
+non-plated holes exist, `-NPTH.gbr` with `FileFunction,NonPlated,1,N,NPTH`) sharing the same
+hits, finished diameters, and `SameCoordinates,Original` frame. It needs a board setup, a closed Board Outline and a
 resolvable placement origin. It refuses a non-plated hole whose diameter rounds to zero in
 the drill file; no partial set is returned.
 File names are deterministic and unique after portable-name sanitization,

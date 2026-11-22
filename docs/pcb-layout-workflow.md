@@ -300,6 +300,13 @@ against the board snapshot. It reports `matched`, plated and non-plated totals,
 ordered per-diameter `entries`, any `mismatches`, and `parse_errors` if a drill
 file could not be read.
 
+Passing `drill_maps: true` to `pcb.export_fabrication` (off by default) also
+emits matching Gerber X2 drill layers: `-PTH.gbr` (`FileFunction,Plated,1,N,PTH`,
+with `ViaDrill` and `ComponentDrill` aperture functions) and, when non-plated
+holes are present, `-NPTH.gbr` (`FileFunction,NonPlated,1,N,NPTH`, with
+`MechanicalDrill`), sharing `SameCoordinates,Original` and the same hits and
+finished diameters as the Excellon drill files.
+
 ## Footprint lock metadata (storage only)
 
 Placed footprints retain an optional `locked` flag in native board format 34,

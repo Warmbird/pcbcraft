@@ -428,6 +428,7 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
         ["Copper", layer, "Top" | "Bot" | "Inr"] => {
             layer.strip_prefix('L').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| (1..=64).contains(&n))
         }
+        ["Plated", "1", end, "PTH"] | ["NonPlated", "1", end, "NPTH"] => end.parse::<usize>().ok().is_some_and(|n| (1..=64).contains(&n)),
         ["Soldermask" | "Paste" | "Legend", "Top" | "Bot"] | ["Profile", "NP"] => true,
         _ => false,
     };
@@ -477,6 +478,9 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
                 "Conductor" => "Conductor",
                 "Material" => "Material",
                 "Profile" => "Profile",
+                "ViaDrill" => "ViaDrill",
+                "ComponentDrill" => "ComponentDrill",
+                "MechanicalDrill" => "MechanicalDrill",
                 _ => return Err("unsupported aperture function"),
             });
             continue;
@@ -1871,6 +1875,7 @@ struct ReadXnc {
     attributes: Vec<(String, Vec<String>)>,
     tools: BTreeMap<u32, String>,
     hits: BTreeMap<u32, usize>,
+    hit_records: Vec<(String, String, String)>,
 }
 
 /// Read one drill file with the XNC 2021.11 grammar (§2.10, §3): M48 first, one METRIC unit
@@ -1936,6 +1941,8 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
                 x.parse::<f64>().and(y.parse::<f64>()).map_err(|_| format!("coordinate: {line}"))?;
                 let selected = tool.filter(|_| drilling).ok_or_else(|| format!("hit without drill mode and tool: {line}"))?;
                 *read.hits.entry(selected).or_default() += 1;
+                let diameter = read.tools.get(&selected).cloned().unwrap_or_default();
+                read.hit_records.push((diameter, x.to_owned(), y.to_owned()));
             }
         }
     }
@@ -2385,4 +2392,106 @@ fn drill_census_flags_parse_and_file_function_errors() {
         .unwrap();
     assert!(!duplicate_function.matched);
     assert_eq!(duplicate_function.parse_errors, vec!["plated drill file: duplicate TF.FileFunction: ; #@! TF.FileFunction,Plated,1,4,PTH"]);
+}
+
+/// Done test: optional Gerber X2 drill-map layers (`-PTH.gbr` and `-NPTH.gbr`, emitted only when
+/// `drill_maps: true`) read back the exact same hit coordinates and finished diameters as the
+/// Excellon/XNC drill files, while preserving distinct `ViaDrill`, `ComponentDrill`, and
+/// `MechanicalDrill` aperture functions (Ucamco Gerber rev. 2026.05 §§5.6.3, 5.6.5, 5.6.10).
+#[test]
+fn gerber_drill_maps_match_xnc_hits_and_diameters() {
+    use crate::board::definition::CircularNpth;
+
+    let holes = [
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 2_200_000 },
+    ];
+    let mut s = drill_fixture(&holes);
+    // Add a second via whose 1.000 mm finished drill matches the through-hole pad drill diameter
+    // so the plated Gerber drill map must keep `ViaDrill` and `ComponentDrill` on separate D-codes.
+    s.apply(
+        crate::ADD_VIA,
+        &json!({"at":{"x_nm":18_000_000,"y_nm":22_000_000},"via_diameter_nm":1_800_000,"via_drill_nm":1_000_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let before = s.snapshot().unwrap();
+    let before_rev = s.revision();
+
+    // Default export and explicit `drill_maps: false` omit Gerber drill maps and stay byte-identical.
+    let default_outputs = s.export_fabrication(&json!({})).unwrap();
+    let false_outputs = s.export_fabrication(&json!({"drill_maps":false})).unwrap();
+    assert_eq!(default_outputs, false_outputs);
+    assert!(!default_outputs.iter().any(|output| output.name.ends_with("-PTH.gbr") || output.name.ends_with("-NPTH.gbr")));
+
+    // Opt-in `drill_maps: true` adds `-PTH.gbr` and `-NPTH.gbr` without mutating project state.
+    let params = json!({"drill_maps":true});
+    let outputs = s.export_fabrication(&params).unwrap();
+    let report = s.execute(EXPORT_FABRICATION, &params).unwrap();
+    let archive = s.export_fabrication_archive(&params).unwrap();
+    assert_eq!(archive, s.export_fabrication_archive(&params).unwrap());
+    assert_eq!(s.revision(), before_rev);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(report["fabrication"]["drill_census"]["matched"], true);
+    assert_eq!(report["fabrication"]["manifest"], embedded_manifest(&archive));
+
+    let pth_xnc = read_xnc(file(&outputs, "-PTH.drl")).unwrap();
+    let npth_xnc = read_xnc(file(&outputs, "-NPTH.drl")).unwrap();
+    let pth_gbr = try_read_gerber(file(&outputs, "-PTH.gbr"), "Plated,1,4,PTH", "Positive").unwrap();
+    let npth_gbr = try_read_gerber(file(&outputs, "-NPTH.gbr"), "NonPlated,1,4,NPTH", "Positive").unwrap();
+
+    // Drill-map layers consist strictly of circular flashes (no strokes or regions).
+    assert!(pth_gbr.strokes.is_empty() && pth_gbr.regions.is_empty());
+    assert!(npth_gbr.strokes.is_empty() && npth_gbr.regions.is_empty());
+    assert!(pth_gbr.flashes.iter().all(|(_, ap)| ap.kind == 'C' && ap.width == ap.height));
+    assert!(npth_gbr.flashes.iter().all(|(_, ap)| ap.kind == 'C' && ap.width == ap.height));
+
+    // Read-back hits and finished diameters from each Gerber drill map match its XNC file.
+    let gerber_hits = |read: &ReadGerber| -> Vec<(String, String, String)> {
+        let mut rows: Vec<_> = read
+            .flashes
+            .iter()
+            .map(|(point, ap)| (mm(ap.width, DRILL_DECIMALS), mm(point.x_nm, DRILL_DECIMALS), mm(point.y_nm, DRILL_DECIMALS)))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let mut pth_xnc_hits = pth_xnc.hit_records;
+    pth_xnc_hits.sort();
+    assert_eq!(gerber_hits(&pth_gbr), pth_xnc_hits);
+
+    let mut npth_xnc_hits = npth_xnc.hit_records;
+    npth_xnc_hits.sort();
+    assert_eq!(gerber_hits(&npth_gbr), npth_xnc_hits);
+
+    // Aperture functions distinguish via, component, and mechanical drills even at equal size.
+    let via_count = pth_gbr.flashes.iter().filter(|(_, ap)| ap.function == Some("ViaDrill")).count();
+    let pad_count = pth_gbr.flashes.iter().filter(|(_, ap)| ap.function == Some("ComponentDrill")).count();
+    let mech_count = npth_gbr.flashes.iter().filter(|(_, ap)| ap.function == Some("MechanicalDrill")).count();
+    assert_eq!((via_count, pad_count, mech_count), (2, 2, 2));
+    assert!(pth_gbr.apertures.values().any(|ap| ap.width == 1_000_000 && ap.function == Some("ViaDrill")));
+    assert!(pth_gbr.apertures.values().any(|ap| ap.width == 1_000_000 && ap.function == Some("ComponentDrill")));
+}
+
+/// Boards without non-plated holes emit only `-PTH.gbr` when `drill_maps: true`, and invalid
+/// non-boolean `drill_maps` arguments are rejected without editing the project.
+#[test]
+fn gerber_drill_maps_omit_npth_when_absent_and_reject_invalid_flag() {
+    let mut s = drill_fixture(&[]);
+    let before = s.snapshot().unwrap();
+    let before_rev = s.revision();
+
+    let outputs = s.export_fabrication(&json!({"drill_maps":true})).unwrap();
+    assert!(outputs.iter().any(|output| output.name.ends_with("-PTH.gbr")));
+    assert!(!outputs.iter().any(|output| output.name.ends_with("-NPTH.gbr")));
+    assert!(!outputs.iter().any(|output| output.name.ends_with("-NPTH.drl")));
+    let pth_xnc = read_xnc(file(&outputs, "-PTH.drl")).unwrap();
+    let pth_gbr = try_read_gerber(file(&outputs, "-PTH.gbr"), "Plated,1,4,PTH", "Positive").unwrap();
+    assert_eq!(pth_gbr.flashes.len(), pth_xnc.hit_records.len());
+
+    let bad = json!({"drill_maps":"yes"});
+    assert!(matches!(s.export_fabrication(&bad), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.execute(EXPORT_FABRICATION, &bad), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.apply(EXPORT_FABRICATION, &bad), Err(CommandError::InvalidParams(_))));
+    assert_eq!(s.revision(), before_rev);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
