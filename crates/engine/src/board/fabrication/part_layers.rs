@@ -80,7 +80,7 @@ impl BoardView<'_> {
                 contents: writer.finish_in_frame(&format!("Component,L{layer},{side}"), "Positive", None),
             })
             .collect();
-        Ok(Fabrication { origin, files })
+        Ok(Fabrication { origin, files, drill_census: None })
     }
 
     /// The Gerber export does not select a vendor profile. Use an explicit centroid from

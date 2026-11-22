@@ -293,6 +293,13 @@ Gerber layers of that export declare. Readers that ignore attributes see
 ordinary comments. Tool and hole attributes, slots and rout paths are not
 written yet.
 
+The export record also carries a `drill_census` check that reads back the
+written `-PTH.drl` and, when present, `-NPTH.drl` files and compares their hit
+counts per plating kind and finished diameter (at the 0.001 mm drill unit)
+against the board snapshot. It reports `matched`, plated and non-plated totals,
+ordered per-diameter `entries`, any `mismatches`, and `parse_errors` if a drill
+file could not be read.
+
 ## Footprint lock metadata (storage only)
 
 Placed footprints retain an optional `locked` flag in native board format 34,

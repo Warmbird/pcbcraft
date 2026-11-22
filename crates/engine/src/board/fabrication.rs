@@ -16,8 +16,10 @@
 //! the top or bottom legend. X2 aperture functions describe the emitted features without changing
 //! their geometry. Copper object attributes describe intended nets and component pins.
 //! Arcs and zones are not produced yet.
+mod drill_census;
 mod object_attributes;
 
+pub use self::drill_census::{DrillCensus, DrillCensusEntry, DrillPlating};
 use self::object_attributes::{Object, RoutedNets};
 use super::{
     definition::{GraphicPurpose, PadShape},
@@ -53,13 +55,18 @@ pub struct Output {
     pub contents: String,
 }
 
-/// Every fabrication file of one board and the origin their coordinates are measured from.
+/// Every fabrication file of one board, the origin their coordinates are measured from,
+/// and the drill census when drill files were generated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Fabrication {
     /// The origin every coordinate in these files is measured from.
     pub origin: Resolved,
     /// The files in a fixed order with unique portable names.
     pub files: Vec<Output>,
+    /// Hole census comparing the board's drills against the written drill files; `None` for
+    /// drill-free outputs such as Gerber X3 assembly layers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drill_census: Option<DrillCensus>,
 }
 
 /// Integrity of the exact bytes of one generated artifact, not a design-state identity.
@@ -440,6 +447,12 @@ impl BoardView<'_> {
     /// X2 attributes describe pad, track and via functions and intended copper membership.
     /// Ambiguous routed copper does not acquire an arbitrary net name.
     pub fn fabrication(self) -> Result<Fabrication, String> {
+        self.fabrication_with_drill_hook(|_, _| {})
+    }
+
+    /// Build every fabrication file for this board, allowing tests to perturb the generated
+    /// drill files before the census check runs.
+    fn fabrication_with_drill_hook(self, drill_hook: impl FnOnce(&mut String, &mut Option<String>)) -> Result<Fabrication, String> {
         self.require_linear_copper()?;
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
@@ -576,12 +589,17 @@ impl BoardView<'_> {
         files.push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive") });
 
         let span = order.len();
-        files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, DrillPlating::Plated, span, self.plated_drill_hits()) });
-        if !non_plated.is_empty() {
-            files.push(Output { name: format!("{base}-NPTH.drl"), contents: drill_file(frame, DrillPlating::NonPlated, span, non_plated) });
+        let mut pth = drill_file(frame, DrillPlating::Plated, span, self.plated_drill_hits());
+        let mut npth = (!non_plated.is_empty()).then(|| drill_file(frame, DrillPlating::NonPlated, span, non_plated));
+        drill_hook(&mut pth, &mut npth);
+        let (board_plated, board_non_plated) = drill_census::board_drill_counts(self);
+        let drill_census = DrillCensus::verify(&board_plated, &board_non_plated, &pth, npth.as_deref());
+        files.push(Output { name: format!("{base}-PTH.drl"), contents: pth });
+        if let Some(contents) = npth {
+            files.push(Output { name: format!("{base}-NPTH.drl"), contents });
         }
         unique_file_names(&mut files, copper_count);
-        Ok(Fabrication { origin, files })
+        Ok(Fabrication { origin, files, drill_census: Some(drill_census) })
     }
 
     /// Group via and plated pad drill hits by diameter for the plated drill file.
@@ -621,11 +639,6 @@ impl BoardView<'_> {
 
 const DRILL_DECIMALS: usize = 3;
 const DRILL_UNIT_NM: i64 = 10_i64.pow(6 - DRILL_DECIMALS as u32);
-
-enum DrillPlating {
-    Plated,
-    NonPlated,
-}
 
 /// Write one Excellon file from resolved through hits using absolute metric coordinates.
 /// Tools are sorted by diameter and hits in board coordinates, independent of the output origin.
@@ -701,11 +714,16 @@ impl Session {
         view.fabrication().map_err(CommandError::Unavailable)
     }
 
-    /// Return file text, resolved origin and the same member records as the ZIP manifest.
+    /// Return file text, resolved origin, drill census and the same member records as the ZIP manifest.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
         let fabrication = self.fabrication(params)?;
         let manifest = Manifest::from_outputs(&fabrication.files);
-        Ok(json!({"files": fabrication.files, "origin": fabrication.origin, "manifest": manifest}))
+        Ok(json!({
+            "files": fabrication.files,
+            "origin": fabrication.origin,
+            "manifest": manifest,
+            "drill_census": fabrication.drill_census,
+        }))
     }
 }
 

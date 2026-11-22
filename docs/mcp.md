@@ -531,8 +531,12 @@ the drill file; no partial set is returned.
 File names are deterministic and unique after portable-name sanitization,
 including case-insensitive collisions with fixed-purpose output names. `apply`
 validates board and file generation, not ZIP construction; `execute` also returns
-`fabrication.manifest` for the same captured files. Neither operation writes files
-or changes the project or revision; `execute` does not build or return a ZIP.
+`fabrication.manifest` for the same captured files and `fabrication.drill_census`
+comparing the board's plated and non-plated hole counts per finished diameter
+against the written drill files (`matched`, totals, ordered `entries`,
+`mismatches`, and `parse_errors` when a drill file cannot be read). Neither
+operation writes files or changes the project or revision; `execute` does not
+build or return a ZIP.
 
 The manifest matches the `manifest.json` embedded in the fabrication ZIP for the
 same capture: `generator_version` and ordered `files` records with `name`,
