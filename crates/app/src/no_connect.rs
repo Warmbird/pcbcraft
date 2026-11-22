@@ -36,9 +36,15 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
-/// One bounded display row uses the same stable target for navigation and removal.
+impl From<&erc::references::Appearance> for Navigation {
+    fn from(at: &erc::references::Appearance) -> Self {
+        Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
+    }
+}
+
+/// One bounded display row uses an optional marker target for removal and sheet positions for navigation.
 struct Row {
-    target: Attachment,
+    target: Option<Attachment>,
     label: String,
     positions: Vec<Navigation>,
     issue: Option<&'static str>,
@@ -219,6 +225,8 @@ fn rule_label(rule: &str) -> &'static str {
         "no_connect_incompatible_terminal" => "Terminal type changed",
         "dangling_wire" => "Unterminated wire end",
         "no_connect_not_dangling" => "Marked wire end is connected",
+        erc::references::DUPLICATE_REFERENCE => "Duplicate reference designator",
+        erc::references::UNANNOTATED_REFERENCE => "Unannotated reference designator",
         _ => "Unconnected pin",
     }
 }
@@ -233,7 +241,7 @@ impl PcbApp {
                 .and_then(|p| p.components().find(|part| part.id() == target.part))
                 .map_or(target.part.as_str(), |part| part.reference());
             Row {
-                target: Attachment::Pin(target.clone()),
+                target: Some(Attachment::Pin(target.clone())),
                 label: format!("{name} pin {}", target.terminal),
                 positions: appearances.iter().map(Navigation::from).collect(),
                 issue,
@@ -242,18 +250,35 @@ impl PcbApp {
         let mut rows = report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))).collect::<Vec<_>>();
         rows.extend(report.markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| pin_row(&marker.target, &marker.appearances, None)));
         rows.extend(report.wire_findings.iter().map(|finding| Row {
-            target: Attachment::WireEnd(finding.target.clone()),
+            target: Some(Attachment::WireEnd(finding.target.clone())),
             label: "wire end".into(),
             positions: vec![Navigation::from(&finding.appearance)],
             issue: Some(finding.rule),
         }));
         rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| Row {
-            target: Attachment::WireEnd(marker.target.clone()),
+            target: Some(Attachment::WireEnd(marker.target.clone())),
             label: "wire end".into(),
             positions: vec![Navigation::from(&marker.appearance)],
             issue: None,
         }));
         rows
+    }
+
+    /// Convert duplicate and unannotated reference findings into navigable report rows.
+    fn reference_designator_rows(report: &erc::references::Report) -> Vec<Row> {
+        report
+            .findings
+            .iter()
+            .map(|finding| {
+                let name = if finding.reference.is_empty() { "(empty)" } else { finding.reference.as_str() };
+                Row {
+                    target: None,
+                    label: format!("{name} ({})", finding.parts.join(", ")),
+                    positions: finding.appearances.iter().map(Navigation::from).collect(),
+                    issue: Some(finding.rule),
+                }
+            })
+            .collect()
     }
 
     /// Arm repeated marking at current view authority, releasing prior selection and highlights.
@@ -308,15 +333,22 @@ impl PcbApp {
         }
         let ran = self.session.erc_report();
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
-        let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
-        let rows = report.map(|report| self.no_connect_rows(report)).unwrap_or_default();
+        let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report);
+        let no_connect = current_report.and_then(|report| report.no_connect());
+        let ref_report = current_report.and_then(|report| report.reference_designators());
+        let mut rows = no_connect.map(|report| self.no_connect_rows(report)).unwrap_or_default();
+        if let Some(refs) = ref_report {
+            rows.extend(Self::reference_designator_rows(refs));
+        }
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
-            match (&ran, report) {
-                (Some((ran, _)), Some(report)) => {
-                    ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
-                    ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, report.total_findings));
-                    if report.total_findings == 0 && report.total_markers == 0 {
+            match (&ran, current_report) {
+                (Some((ran, _)), Some(_)) => {
+                    let rule_titles = ran.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+                    ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
+                    let total_markers = no_connect.map_or(0, |report| report.total_markers);
+                    ui.label(format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings));
+                    if ran.total_findings == 0 && total_markers == 0 {
                         ui.label("No problems found.");
                     }
                 }
@@ -331,14 +363,13 @@ impl PcbApp {
             if input.is_none() {
                 ui.label(shell::dim("Open a schematic view to navigate."));
             }
-            if let Some(report) = report
-                && report.truncated
+            if let Some(ran) = current_report
+                && ran.rules.iter().any(|rule| rule.truncated)
             {
-                ui.label(format!(
-                    "Showing {} marker records and {} findings.",
-                    report.markers.len() + report.wire_markers.len(),
-                    report.findings.len() + report.wire_findings.len()
-                ));
+                let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
+                let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
+                    + ref_report.map_or(0, |report| report.findings.len());
+                ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             let count = rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
@@ -351,7 +382,8 @@ impl PcbApp {
                         if ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {label}"))).inner.clicked() {
                             navigate = positions.first().cloned();
                         }
-                        if !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
+                        if let Some(target) = target
+                            && !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
                             && ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Remove marker")).inner.clicked()
                         {
                             remove = Some(target.clone());

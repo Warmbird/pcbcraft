@@ -139,11 +139,19 @@ parameters, changes no project data, revision or undo history, and works with
 `inspect:false`. The reply is `{"revision","status":"current","erc_report"}`.
 `erc_report` holds `project`, the `revision` it ran on, `total_findings` and a
 `rules` array; each entry has the rule's stable `rule` id, `title`,
-`total_findings`, `truncated` and a `result` keyed by the result kind. The only
-rule so far is `no_connect`; its result is `{"no_connect_check": ...}`, exactly
-the object `schematic.check_no_connects` returns under that key, with the same
-finding keys. Two runs on one
-revision return identical bytes.
+`total_findings`, `truncated` and a `result` keyed by the result kind. Two rules
+are registered in order:
+
+- `no_connect`: result is `{"no_connect_check": ...}`, matching the object
+  `schematic.check_no_connects` returns under that key, with the same finding
+  keys.
+- `reference_designators`: result is `{"reference_designators": ...}` with
+  error-severity findings for case-sensitive duplicate references
+  (`duplicate_reference/<reference>/<part_1>,<part_2>,...`) and unannotated
+  references ending in `?` or empty (`unannotated_reference/<part>`), each
+  listing the addressed parts and every placed appearance across all sheets.
+
+Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the kept report without running anything. Before
 any run it returns `status: "not_run"`. After a project edit, or an Undo or Redo of one, the report

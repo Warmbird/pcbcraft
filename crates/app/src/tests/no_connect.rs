@@ -923,8 +923,7 @@ fn no_connect_show_on_another_sheet_moves_the_editor_like_the_browser() {
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     h.run();
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main)));
-    h.state_mut().inspect_no_connects();
-    h.run();
+    open_erc(&mut h);
     click(&mut h, "Show R1 pin 2");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
@@ -969,7 +968,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins"));
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Duplicate and unannotated references"));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1070,7 +1069,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {}", read["revision"], erc::NO_CONNECT.title));
+    h.get_by_label(&format!("Revision {} · {} · {}", read["revision"], erc::NO_CONNECT.title, erc::REFERENCE_DESIGNATORS.title));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);
@@ -1204,4 +1203,35 @@ fn erc_dialog_not_run_state_offers_run_again() {
     h.run();
     assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
     h.get_by_label("No-connect markers: 1 · Findings: 3");
+}
+
+/// The ERC dialog lists reference designator findings alongside no-connect findings, lets Show
+/// navigate to the part without offering Remove marker, and clears them after renaming.
+#[test]
+fn erc_dialog_lists_and_navigates_reference_designator_findings() {
+    let mut h = marked_editor();
+    let (symbol_id, part_id, value) = {
+        let project = h.state().session.project().unwrap();
+        let symbol = &project.symbols()[0];
+        (symbol.id(), symbol.component_id(), project.value(symbol).to_owned())
+    };
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol_id,"reference":"J?","value":value,"expected_revision":revision}));
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 1 · Findings: 4");
+    h.get_by_label(&format!("J? ({part_id}) · Unannotated reference designator"));
+    assert_eq!(h.query_all_by_label("Remove marker").count(), 1, "only the intentional no-connect marker can be removed");
+    click(&mut h, &format!("Show J? ({part_id})"));
+    assert!(matches!(h.state().dialog, Dialog::None), "Show navigates and closes the dialog");
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol_id.as_str()));
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol_id,"reference":"J1","value":value,"expected_revision":revision}));
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert!(h.query_by_label_contains("Unannotated reference designator").is_none());
 }

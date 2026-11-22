@@ -13,6 +13,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+pub mod references;
+
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
 /// Read the session's latest report and whether it still matches the current revision.
@@ -37,8 +39,12 @@ impl Rule {
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
 
+/// The reference designator rule: duplicate and unannotated references.
+pub const REFERENCE_DESIGNATORS: Rule =
+    Rule { id: "reference_designators", title: "Duplicate and unannotated references", evaluate: reference_designators_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT];
+static RULES: &[Rule] = &[NO_CONNECT, REFERENCE_DESIGNATORS];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -50,12 +56,19 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
+/// Evaluate duplicate and unannotated reference designators in board scope.
+fn reference_designators_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::ReferenceDesignators(references::check(project, revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// Duplicate and unannotated reference designator findings.
+    ReferenceDesignators(references::Report),
 }
 
 impl RuleResult {
@@ -63,6 +76,7 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::ReferenceDesignators(report) => report.total_findings,
         }
     }
 
@@ -70,6 +84,7 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::ReferenceDesignators(report) => report.truncated,
         }
     }
 
@@ -77,6 +92,15 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
+            Self::ReferenceDesignators(_) => None,
+        }
+    }
+
+    /// This result as the reference designator report, when it is that rule's result.
+    pub fn reference_designators(&self) -> Option<&references::Report> {
+        match self {
+            Self::ReferenceDesignators(report) => Some(report),
+            Self::NoConnectCheck(_) => None,
         }
     }
 }
@@ -121,6 +145,11 @@ impl Report {
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
+    }
+
+    /// The reference designator rule's report, which the schematic findings list navigates.
+    pub fn reference_designators(&self) -> Option<&references::Report> {
+        self.rules.iter().find_map(|run| run.result.reference_designators())
     }
 }
 
