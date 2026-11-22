@@ -4,7 +4,8 @@
 //! dialog and the read-only `library.preview_pin_table` command. Parsing and preview never create
 //! pins, mutate a symbol document or allocate undo history. Staging a valid preview produces an
 //! [`ImportPlan`]; [`layout_units`] turns its pins into symbol units, which the authoring
-//! `generate_from_pin_table` action applies as one undo step.
+//! `generate_from_pin_table` action applies as one undo step; [`diff_pins`] and
+//! [`Preview::diff_against`] compute a read-only re-import difference against an existing symbol.
 
 use crate::{
     library::{MAX_DRAWING_NM, MAX_TERMINALS},
@@ -14,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod diff;
 mod generate;
+pub use diff::{ExistingPinRef, PinChange, PinChangeKind, PinFieldChange, PinState, SymbolDiff, diff_pins};
 pub use generate::{GeneratedPin, GeneratedUnit, MAX_PINS_PER_LONE_SIDE, MAX_PINS_PER_SIDE, layout_units};
 
 /// Maximum UTF-8 byte length accepted for a pasted or loaded pin table.
@@ -152,6 +155,16 @@ impl PinSide {
             Self::Right => PinOrientation::Left,
             Self::Top => PinOrientation::Down,
             Self::Bottom => PinOrientation::Up,
+        }
+    }
+
+    /// Which body edge a pin attaches to, from the direction its lead points into the body.
+    pub const fn from_lead_orientation(orientation: PinOrientation) -> Self {
+        match orientation {
+            PinOrientation::Right => Self::Left,
+            PinOrientation::Left => Self::Right,
+            PinOrientation::Down => Self::Top,
+            PinOrientation::Up => Self::Bottom,
         }
     }
 }
@@ -410,6 +423,12 @@ impl Preview {
 
     /// Serialize the preview as the canonical JSON reply for `library.preview_pin_table`.
     pub fn to_json(&self) -> Value {
+        self.to_json_with_diff(None)
+    }
+
+    /// Serialize the preview as the canonical JSON reply for `library.preview_pin_table`,
+    /// including an optional re-import diff against an existing symbol.
+    pub fn to_json_with_diff(&self, diff: Option<&SymbolDiff>) -> Value {
         let generation_error = self.generation_error();
         json!({
             "delimiter": self.delimiter.as_str(),
@@ -424,6 +443,7 @@ impl Preview {
             "can_accept": self.can_accept(),
             "can_generate": self.can_accept() && generation_error.is_none(),
             "generation_error": generation_error,
+            "diff": diff,
             "created": false,
             "saved": false,
         })
@@ -1003,7 +1023,23 @@ pub fn preview_from_params(params: &Value) -> Result<Value, String> {
         Some(value) if !value.is_null() => Some(validate_mapping_value(value).map_err(str::to_owned)?),
         _ => None,
     };
-    Ok(preview(text, delimiter, has_header, mapping).to_json())
+    let existing = match params.get("item") {
+        Some(value) if !value.is_null() => {
+            let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+            let item = crate::authoring::Item::decode(&bytes)?;
+            if item.kind != crate::authoring::Kind::Symbol {
+                return Err("Pin-table re-import diff requires a symbol document.".into());
+            }
+            Some(item)
+        }
+        _ => None,
+    };
+    let result = preview(text, delimiter, has_header, mapping);
+    let diff = match existing.as_ref() {
+        Some(item) => result.diff_against(item)?,
+        None => None,
+    };
+    Ok(result.to_json_with_diff(diff.as_ref()))
 }
 
 /// Normalize a unit cell to a portable lowercase identifier matching native symbol rules, or

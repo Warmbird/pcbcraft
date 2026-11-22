@@ -789,6 +789,9 @@
           "has_header": {
             "type": "boolean"
           },
+          "item": {
+            "type": "object"
+          },
           "mapping": {
             "additionalProperties": false,
             "properties": {
