@@ -40,7 +40,7 @@ save the schematic and board together with shared undo/redo.
   overlap, using saved board rules and supported dimensional net-class rules.
 - **Outputs:** export supported board geometry as Gerber X2 copper, mask, paste,
   silkscreen and outline layers with aperture functions, plus net and pin attributes
-  on copper. Circular plated holes are included as an Excellon drill file, and
+  on copper. Circular plated holes and routed plated slots are included as an Excellon drill file, and
   circular non-plated footprint holes go in a separate drill file, in the same archive.
 - **Views:** work with schematic and PCB panes side by side, or use multiple
   desktop windows with independent cameras and a shared project session.

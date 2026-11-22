@@ -135,6 +135,8 @@ impl ResolvedPlatedSlot {
 #[cfg(test)]
 mod fixture;
 #[cfg(test)]
+mod output;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod usb4105;

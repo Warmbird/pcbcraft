@@ -132,8 +132,8 @@ The slot has independent finished width, full length and rotation. It remains
 on all copper layers when the footprint is rotated or moved to the back. The
 hole must fit inside the land; the design check reports the smallest copper
 margin around the opening. Non-plated slots and arbitrary pad stacks remain
-unsupported. Fabrication export refuses a board with a plated slot rather than
-omitting the machining operation. Footprints allow up to 1,024 distinct pads,
+unsupported. Fabrication export routes each plated slot in the plated drill file
+(see [Fabrication drill files](../manufacturing/drill-files.md#fabrication-drill-files)). Footprints allow up to 1,024 distinct pads,
 and formats 4 and 6 also support footprints made only of mechanical holes.
 Each format allows up to 64 graphics. Graphics use the
 same rectangular geometry and a `purpose` of

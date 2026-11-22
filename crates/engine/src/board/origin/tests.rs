@@ -34,7 +34,8 @@ fn board() -> Session {
 }
 
 /// Every coordinate pair of a Gerber (integer nm) or Excellon (mm, three decimals, read as
-/// integer micrometres) file, in file order, with the rest of each line.
+/// integer micrometres) file, in file order, with the rest of each line. A drill rout move or
+/// linear rout (`G00`, `G01`) carries a coordinate pair like a drill hit.
 fn coordinates(output: &Output) -> Vec<(i64, i64, String)> {
     let drill = output.name.ends_with(".drl");
     let number = |text: &str| -> i64 { if drill { text.replace('.', "").parse().unwrap() } else { text.parse().unwrap() } };
@@ -42,12 +43,17 @@ fn coordinates(output: &Output) -> Vec<(i64, i64, String)> {
         .contents
         .lines()
         .filter_map(|line| {
-            let rest = line.strip_prefix('X')?;
+            let rest = drill_coordinate(line).strip_prefix('X')?;
             let (x, rest) = rest.split_once('Y')?;
             let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '-' || c == '.')).unwrap_or(rest.len());
             Some((number(x), number(&rest[..end]), rest[end..].to_owned()))
         })
         .collect()
+}
+
+/// The coordinate part of a drill rout command, or the line itself.
+fn drill_coordinate(line: &str) -> &str {
+    line.strip_prefix("G00").or_else(|| line.strip_prefix("G01")).unwrap_or(line)
 }
 
 /// Moving the origin 10 mm right and 10 mm up (Y up, seen from the top) moves every Gerber and
@@ -97,7 +103,11 @@ fn moving_the_origin_shifts_every_output_coordinate_exactly() {
         }
         let strip = |text: &str| {
             text.lines()
-                .filter(|line| !line.starts_with('X') && !line.starts_with("%TF.SameCoordinates,") && !line.starts_with("; #@! TF.SameCoordinates,"))
+                .filter(|line| {
+                    !drill_coordinate(line).starts_with('X')
+                        && !line.starts_with("%TF.SameCoordinates,")
+                        && !line.starts_with("; #@! TF.SameCoordinates,")
+                })
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };

@@ -3,10 +3,11 @@
 //!
 //! Each copper layer, the top and bottom solder mask, paste and silkscreen, and the
 //! Board Outline get one Gerber file in millimeters with nanometer resolution (format 4.6).
-//! Plated holes (vias and through-hole pads) go in one Excellon file. Circular non-plated
-//! footprint holes, when present, go in a separate non-plated Excellon file. Each drill file
-//! names its content in XNC standard-comment file attributes (`Plated,1,N,PTH` or
-//! `NonPlated,1,N,NPTH` over all N copper layers). Every coordinate
+//! Plated holes (vias and through-hole pads) go in one Excellon file; plated slots are routed
+//! there with their width as the tool. Circular non-plated footprint holes, when present, go in
+//! a separate non-plated Excellon file. Each drill file names its content in XNC standard-comment
+//! file attributes (`Plated,1,N,PTH` or `NonPlated,1,N,NPTH` over all N copper layers). Every
+//! coordinate
 //! is written in the board's output frame: measured from its placement origin with Y up, seen
 //! from the top.
 //! Openings use the pad exporter without process expansion: mask includes pads on the outer
@@ -630,15 +631,11 @@ impl BoardView<'_> {
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
     /// X2 attributes describe pad, track and via functions and intended copper membership.
     /// Ambiguous routed copper does not acquire an arbitrary net name.
-    /// A placed slot is refused until the plated machining output can preserve its geometry.
+    /// Refuses a plated slot width that rounds to zero at the drill output's resolution.
     pub fn fabrication(self) -> Result<Fabrication, String> {
         self.require_linear_copper()?;
         if !self.zones().is_empty() {
             return Err("Fabrication export is unavailable on boards with copper zones.".into());
-        }
-        let board = &self.project().board;
-        if board.footprints().iter().filter_map(|footprint| board.definition_for(footprint)).any(|definition| definition.has_plated_slots()) {
-            return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
         }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
@@ -780,19 +777,32 @@ impl BoardView<'_> {
         Ok(Fabrication { origin, files })
     }
 
-    /// Group via and plated pad drill hits by diameter.
-    /// A plated pad drill below half the output unit returns an error because its tool size would round to zero.
-    fn plated_drill_hits(self) -> Result<BTreeMap<i64, Vec<Point>>, String> {
-        let mut holes: BTreeMap<i64, Vec<Point>> = BTreeMap::new();
+    /// Group via and plated pad drill hits, and plated slots, by finished diameter for the
+    /// plated drill file. A slot's tool is its width; it is routed between its cap centres.
+    fn plated_drill_hits(self) -> Result<BTreeMap<i64, Vec<Hole>>, String> {
+        let mut holes: BTreeMap<i64, Vec<Hole>> = BTreeMap::new();
         for via in self.vias() {
-            holes.entry(via.drill_nm).or_default().push(via.at);
+            holes.entry(via.drill_nm).or_default().push(Hole::Hit(via.at));
         }
-        for pad in self.footprints().flat_map(|footprint| footprint.pads) {
-            if let Some(drill) = pad.drill_nm {
-                if drill < DRILL_UNIT_NM / 2 {
-                    return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
+        for footprint in self.footprints() {
+            for pad in footprint.pads {
+                if let Some(drill) = pad.drill_nm {
+                    if drill < DRILL_UNIT_NM / 2 {
+                        return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
+                    }
+                    holes.entry(drill).or_default().push(Hole::Hit(pad.center));
                 }
-                holes.entry(drill).or_default().push(pad.center);
+                if let Some(slot) = pad.plated_slot {
+                    if slot.width_nm() < DRILL_UNIT_NM / 2 {
+                        return Err(format!(
+                            "Plated slot width {} nm on pad {} of {} rounds to zero at the 0.001 mm output resolution.",
+                            slot.width_nm(),
+                            pad.number,
+                            footprint.id
+                        ));
+                    }
+                    holes.entry(slot.width_nm()).or_default().push(Hole::Slot(slot.cap_centres()));
+                }
             }
         }
         Ok(holes)
@@ -800,9 +810,9 @@ impl BoardView<'_> {
 
     /// Resolve mechanical openings from the pinned footprint with no copper or pad projection.
     /// A diameter below half the output unit would write an unusable zero tool size.
-    fn non_plated_drill_hits(self) -> Result<BTreeMap<i64, Vec<Point>>, String> {
+    fn non_plated_drill_hits(self) -> Result<BTreeMap<i64, Vec<Hole>>, String> {
         let board = &self.project().board;
-        let mut holes: BTreeMap<i64, Vec<Point>> = BTreeMap::new();
+        let mut holes: BTreeMap<i64, Vec<Hole>> = BTreeMap::new();
         for footprint in board.footprints() {
             let Some(definition) = board.definition_for(footprint) else { continue };
             for hole in footprint.non_plated_holes(definition) {
@@ -812,7 +822,7 @@ impl BoardView<'_> {
                         hole.diameter_nm, footprint.id
                     ));
                 }
-                holes.entry(hole.diameter_nm).or_default().push(hole.center);
+                holes.entry(hole.diameter_nm).or_default().push(Hole::Hit(hole.center));
             }
         }
         Ok(holes)
@@ -847,31 +857,76 @@ fn same_coordinates_id(origin: Resolved) -> String {
     uuid::Uuid::from_bytes(bytes).hyphenated().to_string()
 }
 
-/// Write one Excellon file from resolved through hits using absolute metric coordinates.
+/// One through opening of a drill tool, in board coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hole {
+    /// A round hole drilled at its centre.
+    Hit(Point),
+    /// An obround slot: the tool, whose diameter is the slot width, routed between both cap centres.
+    Slot([Point; 2]),
+}
+
+/// Write one Excellon file from resolved through holes using absolute metric coordinates.
 /// Tools are sorted by diameter and hits in board coordinates, independent of the output origin.
 /// The header carries X2 file attributes as XNC standard comments (`; #@! `, XNC 2021.11 §4.1):
 /// the generating software, the shared coordinate frame of this export's Gerber layers (Gerber
 /// §5.6.5) and the file function spanning copper layers 1 to `copper_layers` (§5.6.3).
-fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, mut holes: BTreeMap<i64, Vec<Point>>) -> String {
+/// Round hits come first in drill mode. Slots follow as linear routs in the published XNC
+/// subset of IPC-NC-349 (Ucamco XNC Format Specification rev. 2021.11, sections 3.6, 3.7 and
+/// 3.10-3.12): `G00` moves to one cap centre in rout mode, `M15` lowers the tool, `G01` routs to
+/// the other cap centre and `M16` raises it; a final `G05` restores drill mode. A slot whose
+/// ends coincide at the output resolution is written as a hit. A file without slots is unchanged.
+fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, holes: BTreeMap<i64, Vec<Hole>>) -> String {
     let (description, kind, function) = match plating {
         DrillPlating::Plated => ("plated", "PLATED", format!("Plated,1,{copper_layers},PTH")),
         DrillPlating::NonPlated => ("non-plated", "NON_PLATED", format!("NonPlated,1,{copper_layers},NPTH")),
     };
+    let xy = |point: Point| {
+        let point = frame.to_output(point);
+        format!("X{}Y{}", mm(point.x_nm, DRILL_DECIMALS), mm(point.y_nm, DRILL_DECIMALS))
+    };
+    let mut tools = Vec::with_capacity(holes.len());
+    for (diameter, holes) in holes {
+        let mut hits = Vec::new();
+        let mut slots = Vec::new();
+        for hole in holes {
+            match hole {
+                Hole::Hit(point) => hits.push(point),
+                Hole::Slot([start, end]) if xy(start) == xy(end) => hits.push(start),
+                Hole::Slot(ends) => slots.push(ends),
+            }
+        }
+        hits.sort_by_key(|point| (point.x_nm, point.y_nm));
+        slots.sort_by_key(|ends| ends.map(|point| (point.x_nm, point.y_nm)));
+        tools.push((diameter, hits, slots));
+    }
     let mut text = format!("M48\n; PCBcraft {description} drill file\n; TYPE={kind}\n");
     let _ = writeln!(text, "; #@! TF.GenerationSoftware,PCBcraft,PCBcraft,{}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(text, "; #@! TF.SameCoordinates,{same_coordinates}");
     let _ = writeln!(text, "; #@! TF.FileFunction,{function}");
     text.push_str("FMAT,2\nMETRIC\n");
-    for (index, diameter) in holes.keys().enumerate() {
+    for (index, (diameter, _, _)) in tools.iter().enumerate() {
         let _ = writeln!(text, "T{}C{}", index + 1, mm(*diameter, DRILL_DECIMALS));
     }
     text.push_str("%\nG90\nG05\n");
-    for (index, points) in holes.values_mut().enumerate() {
-        points.sort_by_key(|point| (point.x_nm, point.y_nm));
-        let _ = writeln!(text, "T{}", index + 1);
-        for point in points.iter().map(|point| frame.to_output(*point)) {
-            let _ = writeln!(text, "X{}Y{}", mm(point.x_nm, DRILL_DECIMALS), mm(point.y_nm, DRILL_DECIMALS));
+    let routed = tools.iter().any(|(_, _, slots)| !slots.is_empty());
+    for (index, (_, hits, _)) in tools.iter().enumerate() {
+        if hits.is_empty() {
+            continue;
         }
+        let _ = writeln!(text, "T{}", index + 1);
+        for point in hits {
+            let _ = writeln!(text, "{}", xy(*point));
+        }
+    }
+    for (index, (_, _, slots)) in tools.iter().enumerate().filter(|(_, (_, _, slots))| !slots.is_empty()) {
+        let _ = writeln!(text, "T{}", index + 1);
+        for [start, end] in slots {
+            let _ = writeln!(text, "G00{}\nM15\nG01{}\nM16", xy(*start), xy(*end));
+        }
+    }
+    if routed {
+        text.push_str("G05\n");
     }
     text.push_str("M30\n");
     text
@@ -931,3 +986,5 @@ impl Session {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod xnc;

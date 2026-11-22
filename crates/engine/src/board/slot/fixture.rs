@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 /// Construct four separate shell lands and one signal land through the validated editor. A
 /// two-terminal placeholder symbol suffices: this exercises mapping, not USB pin assignments.
-fn editor() -> crate::authoring::Session {
+pub(super) fn editor() -> crate::authoring::Session {
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
     editor.execute(editor.revision(), Action::Delete { objects: vec![1, 3] }).unwrap();
     let Primitive::Pad { pad: template } = editor.snapshot().objects[&2].clone() else { panic!("expected a pad") };
@@ -110,10 +110,11 @@ fn check_placed(session: &Session) {
     let inspected_slots: Vec<_> = first.as_array().unwrap().iter().filter_map(|pin| pin.get("plated_slot")).collect();
     assert_eq!(inspected_slots.len(), 4);
     assert!(inspected_slots.iter().all(|slot| slot["width_nm"] == 560_000 && slot["length_nm"] == 1_560_000));
-    match view(session).fabrication() {
-        Ok(_) => panic!("slot machining was silently omitted"),
-        Err(error) => assert!(error.contains("cannot yet machine plated slots")),
-    }
+    let fabrication = view(session).fabrication().unwrap();
+    let plated = fabrication.files.iter().find(|file| file.name.ends_with("-PTH.drl")).unwrap();
+    let routs = crate::board::fabrication::xnc::parse(&plated.contents).routs;
+    assert_eq!(routs.len(), 4, "every slot is machined, none silently omitted");
+    assert!(routs.iter().all(|(tool, _)| *tool == 560));
 }
 
 /// A synthetic four-slot footprint retains authored geometry, named net and annular-ring

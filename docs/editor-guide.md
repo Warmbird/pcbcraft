@@ -855,8 +855,8 @@ not a manufacturing sign-off.
 **Manufacture → Fabrication → Outputs** generates a ZIP to save or download
 (suggested name `<project>-fabrication.zip`), with Gerber X2 files for each
 copper layer, the top and bottom solder mask, paste and silkscreen,
-and the Board Outline, plus an Excellon drill file for every plated hole (vias and
-through-hole pads). Circular non-plated footprint holes, when present, go in a separate
+and the Board Outline, plus an Excellon drill file for every plated hole (vias,
+through-hole pads and routed plated slots). Circular non-plated footprint holes, when present, go in a separate
 `-NPTH.drl` file (see [Fabrication drill files](manufacturing/drill-files.md#fabrication-drill-files)).
 Coordinates are in millimeters with Y up, as seen from the top,
 measured from the board's placement origin: board zero unless an origin has been set
