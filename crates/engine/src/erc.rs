@@ -8,10 +8,12 @@
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
 //! `schematic.check_no_connects` response stay as they were.
 
-use crate::{CommandError, Project, Session, no_connect};
+use crate::{CommandError, Project, Session, library::sources::Catalog, no_connect};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+pub mod footprint;
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
@@ -24,21 +26,23 @@ pub struct Rule {
     pub id: &'static str,
     /// Plain label for reports and the editor.
     pub title: &'static str,
-    evaluate: fn(&Project, u64) -> RuleResult,
+    evaluate: fn(&Project, &Catalog, u64) -> RuleResult,
 }
 
 impl Rule {
-    /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
-    pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        (self.evaluate)(project, revision)
+    /// Evaluate only this rule on `project` against `libraries`, stamped with `revision`. Read-only.
+    pub fn evaluate(&self, project: &Project, libraries: &Catalog, revision: u64) -> RuleResult {
+        (self.evaluate)(project, libraries, revision)
     }
 }
 
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
+/// Check that every board-eligible placed part has an assigned footprint found in the libraries.
+pub const FOOTPRINT: Rule = Rule { id: "footprint", title: "Part footprints", evaluate: footprint_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT];
+static RULES: &[Rule] = &[NO_CONNECT, FOOTPRINT];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -46,8 +50,13 @@ pub fn rules() -> &'static [Rule] {
 }
 
 /// Reuse the existing focused evaluator; its report, keys and limits are unchanged.
-fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
+fn no_connect_rule(project: &Project, _libraries: &Catalog, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
+}
+
+/// Evaluate part footprint assignment and library presence.
+fn footprint_rule(project: &Project, libraries: &Catalog, revision: u64) -> RuleResult {
+    RuleResult::FootprintCheck(footprint::check(project, libraries, revision))
 }
 
 /// The output of one rule, in that rule's existing result shape.
@@ -56,6 +65,8 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// Part footprint assignment and library-presence findings.
+    FootprintCheck(footprint::Report),
 }
 
 impl RuleResult {
@@ -63,6 +74,7 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::FootprintCheck(report) => report.total_findings,
         }
     }
 
@@ -70,6 +82,7 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::FootprintCheck(report) => report.truncated,
         }
     }
 
@@ -77,6 +90,15 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
+            Self::FootprintCheck(_) => None,
+        }
+    }
+
+    /// This result as the footprint report, when it is the footprint rule's result.
+    pub fn footprint(&self) -> Option<&footprint::Report> {
+        match self {
+            Self::FootprintCheck(report) => Some(report),
+            Self::NoConnectCheck(_) => None,
         }
     }
 }
@@ -122,14 +144,27 @@ impl Report {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
     }
+
+    /// The footprint rule's report, which lists missing or unresolved part footprints.
+    pub fn footprint(&self) -> Option<&footprint::Report> {
+        self.rules.iter().find_map(|run| run.result.footprint())
+    }
 }
 
-/// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
-pub fn run(project: &Project, revision: u64) -> Report {
+/// Session-side cache pairing the immutable report with the library catalog generation it ran against.
+#[derive(Clone, Debug)]
+pub(crate) struct Cached {
+    report: Arc<Report>,
+    library_identity: Arc<()>,
+    library_generation: u64,
+}
+
+/// Evaluate every registered rule on `project` against `libraries`, stamped with `revision`. Read-only.
+pub fn run(project: &Project, libraries: &Catalog, revision: u64) -> Report {
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = rule.evaluate(project, revision);
+            let result = rule.evaluate(project, libraries, revision);
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
@@ -138,24 +173,36 @@ pub fn run(project: &Project, revision: u64) -> Report {
 }
 
 impl Session {
-    /// The latest report of this project and its status against the current revision, if any.
-    /// Opening, creating, importing, closing or stepping to another project discards the
-    /// previous report; edits to the same project keep it, as stale.
+    /// The latest report of this project and its status against the current revision and
+    /// libraries, if any. Opening, creating, importing, closing or stepping to another project
+    /// discards the previous report; edits to the same project or library changes keep it, as
+    /// stale.
     pub fn erc_report(&self) -> Option<(Arc<Report>, Status)> {
-        let report = self.erc.clone()?;
+        let cached = self.erc.as_ref()?;
         let project = self.project()?;
-        if report.project != project.id() {
+        if cached.report.project != project.id() {
             return None;
         }
-        let status = report.status(project.id(), self.revision());
-        Some((report, status))
+        let status = if cached.report.status(project.id(), self.revision()) == Status::Current
+            && Arc::ptr_eq(&cached.library_identity, &self.libraries.cache_identity())
+            && cached.library_generation == self.libraries.generation()
+        {
+            Status::Current
+        } else {
+            Status::Stale
+        };
+        Some((cached.report.clone(), status))
     }
 
-    /// Run the registry on the current revision and keep the result. Changes no project state,
-    /// history or revision; the caller has already checked scope and parameters.
+    /// Run the registry on the current revision and libraries and keep the result. Changes no
+    /// project state, history or revision; the caller has already checked scope and parameters.
     pub(crate) fn run_erc(&mut self) -> Result<(), CommandError> {
-        let report = run(self.open_project()?, self.revision());
-        self.erc = Some(Arc::new(report));
+        let report = run(self.open_project()?, &self.libraries, self.revision());
+        self.erc = Some(Cached {
+            report: Arc::new(report),
+            library_identity: self.libraries.cache_identity(),
+            library_generation: self.libraries.generation(),
+        });
         Ok(())
     }
 

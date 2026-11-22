@@ -484,11 +484,13 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     let (report, _) = s.erc_report().unwrap();
     assert_eq!(ran, json!({"revision":revision,"status":"current","erc_report":serde_json::to_value(&*report).unwrap()}));
-    assert_eq!(ran["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), revision)).unwrap());
+    assert_eq!(ran["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), s.libraries(), revision)).unwrap());
     assert_eq!(call(&mut s, erc::REPORT), ran);
     assert!(std::sync::Arc::ptr_eq(&report, &s.erc_report().unwrap().0));
     assert_eq!(ran["erc_report"]["rules"][0]["rule"], "no_connect");
     assert_eq!(ran["erc_report"]["rules"][0]["result"]["no_connect_check"], call(&mut s, no_connect::CHECK)["no_connect_check"]);
+    assert_eq!(ran["erc_report"]["rules"][1]["rule"], "footprint");
+    assert_eq!(ran["erc_report"]["rules"][1]["result"]["footprint_check"]["findings"][0]["rule"], "missing_footprint");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }

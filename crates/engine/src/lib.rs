@@ -3847,9 +3847,9 @@ pub struct Session {
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
     annotation_preview: Option<annotation::ReviewedPreview>,
-    /// The latest on-demand ERC run of this opening. Edits keep it so it can be reported
-    /// stale; never part of a document or history snapshot.
-    erc: Option<Arc<erc::Report>>,
+    /// The latest on-demand ERC run of this opening. Edits or library changes keep it so it can
+    /// be reported stale; never part of a document or history snapshot.
+    erc: Option<erc::Cached>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.

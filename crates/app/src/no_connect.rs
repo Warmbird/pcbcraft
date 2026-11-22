@@ -36,12 +36,19 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
+impl From<&erc::footprint::Appearance> for Navigation {
+    fn from(at: &erc::footprint::Appearance) -> Self {
+        Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
+    }
+}
+
 /// One bounded display row uses the same stable target for navigation and removal.
 struct Row {
-    target: Attachment,
+    target: Option<Attachment>,
     label: String,
+    detail: String,
     positions: Vec<Navigation>,
-    issue: Option<&'static str>,
+    removable: bool,
 }
 
 /// A geometric hit carries a stable authored address and the exact snapped placement point.
@@ -226,34 +233,57 @@ fn rule_label(rule: &str) -> &'static str {
 impl PcbApp {
     /// Merge pin and wire-end report records without hiding either kind's addressed findings.
     fn no_connect_rows(&self, report: &Report) -> Vec<Row> {
-        let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue| {
+        let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue: Option<&'static str>| {
             let name = self
                 .session
                 .project()
                 .and_then(|p| p.components().find(|part| part.id() == target.part))
                 .map_or(target.part.as_str(), |part| part.reference());
             Row {
-                target: Attachment::Pin(target.clone()),
+                target: Some(Attachment::Pin(target.clone())),
                 label: format!("{name} pin {}", target.terminal),
+                detail: issue.map_or("Intentionally unconnected", rule_label).to_owned(),
                 positions: appearances.iter().map(Navigation::from).collect(),
-                issue,
+                removable: !matches!(issue, Some("unconnected_pin" | "dangling_wire")),
             }
         };
         let mut rows = report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))).collect::<Vec<_>>();
         rows.extend(report.markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| pin_row(&marker.target, &marker.appearances, None)));
         rows.extend(report.wire_findings.iter().map(|finding| Row {
-            target: Attachment::WireEnd(finding.target.clone()),
+            target: Some(Attachment::WireEnd(finding.target.clone())),
             label: "wire end".into(),
+            detail: rule_label(finding.rule).to_owned(),
             positions: vec![Navigation::from(&finding.appearance)],
-            issue: Some(finding.rule),
+            removable: finding.rule != "dangling_wire",
         }));
         rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| Row {
-            target: Attachment::WireEnd(marker.target.clone()),
+            target: Some(Attachment::WireEnd(marker.target.clone())),
             label: "wire end".into(),
+            detail: "Intentionally unconnected".into(),
             positions: vec![Navigation::from(&marker.appearance)],
-            issue: None,
+            removable: true,
         }));
         rows
+    }
+
+    /// Format part-footprint findings as navigable rows naming the part and any missing footprint.
+    fn footprint_rows(&self, report: &erc::footprint::Report) -> Vec<Row> {
+        report
+            .findings
+            .iter()
+            .map(|finding| {
+                let label = if finding.target.reference.is_empty() { finding.target.part.clone() } else { finding.target.reference.clone() };
+                let detail = match finding.rule {
+                    "missing_footprint" => "No footprint assigned".into(),
+                    "footprint_not_found" => match &finding.footprint {
+                        Some(footprint) => format!("Footprint {} not found in libraries", footprint.display_name()),
+                        None => "Footprint not found in libraries".into(),
+                    },
+                    _ => "Footprint issue".into(),
+                };
+                Row { target: None, label, detail, positions: finding.appearances.iter().map(Navigation::from).collect(), removable: false }
+            })
+            .collect()
     }
 
     /// Arm repeated marking at current view authority, releasing prior selection and highlights.
@@ -312,21 +342,34 @@ impl PcbApp {
         let ran = self.session.erc_report();
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
         let report_revision = ran.as_ref().map(|(ran, _)| ran.revision);
-        let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
-        let rows = report.map(|report| self.no_connect_rows(report)).unwrap_or_default();
+        let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report);
+        let mut rows = Vec::new();
+        if let Some(report) = current_report.and_then(|report| report.no_connect()) {
+            rows.extend(self.no_connect_rows(report));
+        }
+        if let Some(report) = current_report.and_then(|report| report.footprint()) {
+            rows.extend(self.footprint_rows(report));
+        }
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
-            match (&ran, report) {
-                (Some((ran, _)), Some(report)) => {
-                    ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
-                    ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, report.total_findings));
-                    if report.total_findings == 0 && report.total_markers == 0 {
+            match (&ran, current_report) {
+                (Some(_), Some(report)) => {
+                    let titles = report.rules.iter().map(|run| run.title).collect::<Vec<_>>().join(" · ");
+                    let total_markers = report.no_connect().map_or(0, |r| r.total_markers);
+                    ui.label(shell::dim(format!("Revision {} · {titles}", report.revision)));
+                    ui.label(format!("No-connect markers: {total_markers} · Findings: {}", report.total_findings));
+                    if report.total_findings == 0 && total_markers == 0 {
                         ui.label("No problems found.");
                     }
                 }
                 (Some((ran, _)), None) => {
-                    ui.label(shell::dim("The schematic changed since this check. Run again to refresh."));
-                    ui.label(shell::dim(format!("Checked revision {} · current revision {}", ran.revision, self.session.revision())));
+                    if ran.revision != self.session.revision() {
+                        ui.label(shell::dim("The schematic changed since this check. Run again to refresh."));
+                        ui.label(shell::dim(format!("Checked revision {} · current revision {}", ran.revision, self.session.revision())));
+                    } else {
+                        ui.label(shell::dim("Libraries changed since this check. Run again to refresh."));
+                        ui.label(shell::dim(format!("Checked revision {} · libraries changed", ran.revision)));
+                    }
                 }
                 (None, _) => {
                     ui.label(shell::dim("Not run"));
@@ -335,22 +378,21 @@ impl PcbApp {
             if input.is_none() {
                 ui.label(shell::dim("Open a schematic view to navigate."));
             }
-            if let Some(report) = report
-                && report.truncated
+            if let Some(report) = current_report
+                && report.rules.iter().any(|run| run.truncated)
             {
-                ui.label(format!(
-                    "Showing {} marker records and {} findings.",
-                    report.markers.len() + report.wire_markers.len(),
-                    report.findings.len() + report.wire_findings.len()
-                ));
+                let shown_markers = report.no_connect().map_or(0, |r| r.markers.len() + r.wire_markers.len());
+                let shown_findings =
+                    report.no_connect().map_or(0, |r| r.findings.len() + r.wire_findings.len()) + report.footprint().map_or(0, |r| r.findings.len());
+                ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             let count = rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 let revision = report_revision.unwrap_or_default();
                 for index in range {
-                    let Some(Row { target, label, positions, issue }) = rows.get(index) else { continue };
-                    ui.add(egui::Label::new(format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label))).truncate());
+                    let Some(Row { target, label, detail, positions, removable }) = rows.get(index) else { continue };
+                    ui.add(egui::Label::new(format!("{label} · {detail}")).truncate());
                     ui.horizontal(|ui| {
                         let show = input.is_some() && !positions.is_empty();
                         if controls::named_button(ui, show, format!("Show {label}"), format!("erc_report:report:{revision}:row:{index}:show"))
@@ -358,7 +400,8 @@ impl PcbApp {
                         {
                             navigate = positions.first().cloned();
                         }
-                        if !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
+                        if *removable
+                            && let Some(target) = target
                             && controls::named_button(
                                 ui,
                                 input.is_some(),

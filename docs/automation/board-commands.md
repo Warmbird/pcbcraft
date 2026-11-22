@@ -158,13 +158,18 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The only rule so far is `no_connect`; its `result.no_connect_check` matches
-what `schematic.check_no_connects` returns under that key. Two runs on one
-revision return identical bytes.
+The `no_connect` rule's `result.no_connect_check` matches what
+`schematic.check_no_connects` returns under that key. The `footprint` rule's
+`result.footprint_check` reports `missing_footprint` and `footprint_not_found`
+errors for board-eligible placed parts. Findings include a stable part ID,
+designator, sheet appearances for navigation and, when assigned, the unresolved
+footprint identity. Two runs on the same revision and library catalog return
+identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
-Before the first run it returns `status: "not_run"`. After an edit, Undo or
-Redo it returns `status: "stale"` and `report_revision`, with no findings.
+Before the first run it returns `status: "not_run"`. After a project edit (including
+Undo or Redo) or a library change it returns `status: "stale"` and
+`report_revision`, with no findings.
 In both cases `rerun` names the command to run next. Closing, opening,
 creating, importing or stepping to another project discards the report. The ERC
 dialog shows the same report and allows live MCP to read it while the dialog is

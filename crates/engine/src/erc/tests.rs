@@ -1,5 +1,7 @@
 use super::*;
-use crate::{DRAW_WIRE, PLACE_SYMBOL, no_connect::CHECK, persistence::encode_documents};
+use crate::{
+    ASSIGN_FOOTPRINT, DRAW_WIRE, PLACE_FOOTPRINT, PLACE_SYMBOL, SET_SYMBOL_FIELDS, library::sources, no_connect::CHECK, persistence::encode_documents,
+};
 
 /// A resistor with one pin wired to an open end: one unconnected pin and one dangling wire end.
 fn stub() -> Session {
@@ -11,20 +13,24 @@ fn stub() -> Session {
     s
 }
 
-/// The registry has one rule today, with a stable id and title, and a run reports the rules in
+/// The registry has a fixed order, with stable ids and titles, and a run reports the rules in
 /// registry order with exact per-rule and overall totals.
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect"]);
+    assert_eq!(ids, ["no_connect", "footprint"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
+    assert_eq!(rules()[1].title, "Part footprints");
     let s = stub();
-    let report = run(s.project().unwrap(), s.revision());
+    let report = run(s.project().unwrap(), s.libraries(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
     assert_eq!(report.rules[0].title, rules()[0].title);
     assert_eq!(report.rules[0].total_findings, 2);
     assert!(!report.rules[0].truncated);
-    assert_eq!(report.total_findings, 2);
+    assert_eq!(report.rules[1].title, rules()[1].title);
+    assert_eq!(report.rules[1].total_findings, 1);
+    assert!(!report.rules[1].truncated);
+    assert_eq!(report.total_findings, 3);
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
 }
@@ -33,8 +39,8 @@ fn registry_order_is_fixed_and_runs_follow_it() {
 #[test]
 fn runs_on_one_revision_are_byte_identical() {
     let mut s = stub();
-    let first = serde_json::to_vec(&run(s.project().unwrap(), s.revision())).unwrap();
-    let second = serde_json::to_vec(&run(s.project().unwrap(), s.revision())).unwrap();
+    let first = serde_json::to_vec(&run(s.project().unwrap(), s.libraries(), s.revision())).unwrap();
+    let second = serde_json::to_vec(&run(s.project().unwrap(), s.libraries(), s.revision())).unwrap();
     assert_eq!(first, second);
     let ran = serde_json::to_vec(&s.execute(RUN, &json!({})).unwrap()).unwrap();
     let again = serde_json::to_vec(&s.execute(RUN, &json!({})).unwrap()).unwrap();
@@ -52,7 +58,7 @@ fn report_findings_keep_the_existing_keys() {
     let symbol = &p.symbols()[0];
     let unwired = symbol.terminals()[1];
     let junction = p.wire_end_targets().next().unwrap().0.junction;
-    let report = run(p, s.revision());
+    let report = run(p, s.libraries(), s.revision());
     let check = report.no_connect().unwrap();
     let keys = check.findings.iter().map(|f| f.key.clone()).chain(check.wire_findings.iter().map(|f| f.key.clone())).collect::<Vec<_>>();
     assert_eq!(keys, [format!("unconnected_pin/{}/{}", symbol.component_id(), unwired.number()), format!("dangling_wire/{junction}")]);
@@ -125,7 +131,7 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     let ran = s.execute(RUN, &json!({})).unwrap();
     assert_eq!(ran["status"], "current");
     assert_eq!(ran["erc_report"]["revision"], revision);
-    assert_eq!(ran["erc_report"]["total_findings"], 2);
+    assert_eq!(ran["erc_report"]["total_findings"], 3);
     assert_eq!(s.revision(), revision);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
@@ -301,11 +307,172 @@ fn a_run_over_three_sheets_changes_no_revision_bytes_or_history() {
     assert_eq!(s.inspect(), inspected);
     let (report, _) = s.erc_report().unwrap();
     let check = report.no_connect().unwrap();
-    assert_eq!(report.total_findings, 12, "four open header pins on each of three sheets");
-    assert_eq!(ran["erc_report"]["total_findings"], 12);
+    let fp = report.footprint().unwrap();
+    assert_eq!(check.total_findings, 12, "four open header pins on each of three sheets");
+    assert_eq!(fp.total_findings, 3, "one unassigned header on each of three sheets");
+    assert_eq!(report.total_findings, 15);
+    assert_eq!(ran["erc_report"]["total_findings"], 15);
     for sheet in &sheets {
         assert_eq!(check.findings.iter().filter(|finding| finding.appearances.iter().any(|at| at.sheet == *sheet)).count(), 4);
     }
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().check_no_connects(s.revision()).total_findings, 8, "Undo reverted the last placement, not the run");
+}
+
+/// External footprint source fixture reused across part-footprint ERC tests.
+fn custom_footprint_source() -> Value {
+    let fp = include_str!("../../../../libraries/basic-components/footprints/resistor-0402.json")
+        .replace(r#""library": "basic-components""#, r#""library": "custom-lib""#)
+        .replace(r#""id": "resistor-0402""#, r#""id": "custom-0402""#);
+    json!({
+        "source": "custom-lib",
+        "documents": {
+            "library.json": r#"{"format":"pcbcraft-library/1","id":"custom-lib","name":"Custom test library","license":"MIT OR Apache-2.0"}"#,
+            "footprints/custom-0402.json": fp,
+        }
+    })
+}
+
+/// A part with no footprint produces one error; a part whose footprint is not in any loaded
+/// library produces one error naming the part and footprint; fixing both clears both errors.
+#[test]
+fn missing_and_unknown_footprints_report_errors_and_fixing_clears_both() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let r1 = s.project().unwrap().symbols()[0].component_id();
+    let r2 = s.project().unwrap().symbols()[1].component_id();
+
+    // Load a custom library, assign its footprint to R2, then remove that library from the session.
+    s.execute(sources::LOAD, &custom_footprint_source()).unwrap();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": r2,
+            "library": "custom-lib",
+            "definition": "custom-0402",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.execute(sources::REMOVE, &json!({"source": "custom-lib"})).unwrap();
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(ran["status"], "current");
+
+    let (report, status) = s.erc_report().unwrap();
+    assert_eq!(status, Status::Current);
+    let fp = report.footprint().unwrap();
+    assert_eq!(fp.total_findings, 2);
+    assert!(!fp.truncated);
+
+    // R1: no footprint assigned.
+    assert_eq!(fp.findings[0].key, format!("missing_footprint/{r1}"));
+    assert_eq!(fp.findings[0].rule, "missing_footprint");
+    assert_eq!(fp.findings[0].severity, "error");
+    assert_eq!(fp.findings[0].target.part, r1);
+    assert_eq!(fp.findings[0].target.reference, "R1");
+    assert_eq!(fp.findings[0].footprint, None);
+    assert_eq!(fp.findings[0].appearances.len(), 1);
+
+    // R2: assigned footprint is absent from all loaded libraries.
+    assert_eq!(fp.findings[1].key, format!("footprint_not_found/{r2}"));
+    assert_eq!(fp.findings[1].rule, "footprint_not_found");
+    assert_eq!(fp.findings[1].severity, "error");
+    assert_eq!(fp.findings[1].target.part, r2);
+    assert_eq!(fp.findings[1].target.reference, "R2");
+    assert_eq!(
+        fp.findings[1].footprint,
+        Some(footprint::FootprintRef { library: Some("custom-lib".into()), definition: "custom-0402".into(), revision: 4 })
+    );
+    assert_eq!(fp.findings[1].appearances.len(), 1);
+
+    // Fix R1 by assigning a bundled footprint.
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": r1,
+            "library": "basic-components",
+            "definition": "resistor-0402",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
+
+    // Fix R2 by loading the missing library back into the session.
+    s.execute(sources::LOAD, &custom_footprint_source()).unwrap();
+    let rerun = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(rerun["status"], "current");
+    let (report, _) = s.erc_report().unwrap();
+    assert_eq!(report.footprint().unwrap().total_findings, 0);
+    assert!(report.footprint().unwrap().findings.is_empty());
+
+    // Removing the library again makes the cached report stale even without a schematic edit.
+    s.execute(sources::REMOVE, &json!({"source": "custom-lib"})).unwrap();
+    assert_eq!(s.erc_report().unwrap().1, Status::Stale);
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
+
+    // Reassigning R2 to a bundled footprint also clears the error.
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": r2,
+            "library": "basic-components",
+            "definition": "resistor-0402",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 0);
+}
+
+/// Parts excluded from the board (including power symbols) and parts with legacy built-in
+/// board footprints do not trigger missing-footprint errors.
+#[test]
+fn excluded_parts_and_legacy_footprints_produce_no_footprint_errors() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols()[0].id();
+    let reference = s.project().unwrap().components().next().unwrap().reference().to_owned();
+    let mut metadata = crate::schematic::fields::Metadata::default();
+    metadata.attributes.exclude_from_board = true;
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":reference,"value":"1k","metadata":metadata,"expected_revision":s.revision()}))
+        .unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 0);
+
+    // Place a second resistor with a legacy built-in footprint on a created board.
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let second = s.project().unwrap().symbols()[1].id();
+    s.apply(crate::board::identity::CREATE_BOARD, &json!({"expected_revision":s.revision()})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    s.apply(
+        PLACE_FOOTPRINT,
+        &json!({
+            "board": board,
+            "symbol": second,
+            "definition": crate::board::FOOTPRINT_DEFINITION,
+            "pin_1_pad": 1,
+            "x_nm": 0,
+            "y_nm": 0,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 0);
 }

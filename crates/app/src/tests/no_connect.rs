@@ -969,12 +969,14 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins"));
-    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Part footprints"));
+    h.get_by_label("No-connect markers: 1 · Findings: 4");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
         h.get_by_label(&format!("Show J1 pin {pin}"));
     }
+    h.get_by_label("J1 · No footprint assigned");
+    h.get_by_label("Show J1");
     assert_eq!(h.query_all_by_label("Remove marker").count(), 1, "only the intentional marker can be removed");
     h.get_by_label("Run again");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
@@ -984,7 +986,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert!(Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "closing keeps the report in the session");
     open_erc(&mut h);
     assert!(!Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "the button always runs a fresh check");
-    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    h.get_by_label("No-connect markers: 1 · Findings: 4");
 }
 
 /// An edit while the dialog is open makes the report stale: no finding rows, navigation or
@@ -1000,7 +1002,7 @@ fn erc_dialog_stale_state_hides_findings_and_offers_rerun() {
     assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Stale);
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
     h.get_by_label(&format!("Checked revision {ran} · current revision {}", h.state().session.revision()));
-    for gone in ["Show J1 pin 1", "Show J1 pin 2", "Remove marker", "No-connect markers: 1 · Findings: 3"] {
+    for gone in ["Show J1 pin 1", "Show J1 pin 2", "Show J1", "Remove marker", "No-connect markers: 1 · Findings: 4"] {
         assert!(h.query_by_label(gone).is_none(), "{gone}");
     }
     assert!(!h.get_by_label("Run again").accesskit_node().is_disabled());
@@ -1022,7 +1024,7 @@ fn erc_dialog_rerun_refreshes_the_report_on_the_current_revision() {
     assert_eq!((report.revision, status), (revision, pcbcraft_engine::erc::Status::Current));
     assert!(Arc::ptr_eq(&changed, &h.state().session.snapshot().unwrap()));
     assert!(h.query_by_label_contains("The schematic changed").is_none());
-    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    h.get_by_label("No-connect markers: 1 · Findings: 4");
     h.get_by_label("Run again");
     click(&mut h, "Show J1 pin 2");
     assert!(matches!(h.state().dialog, Dialog::None), "navigation works again on the fresh report");
@@ -1070,8 +1072,12 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {}", read["revision"], erc::NO_CONNECT.title));
-    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
+    h.get_by_label(&format!("Revision {} · {} · {}", read["revision"], erc::NO_CONNECT.title, erc::FOOTPRINT.title));
+    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
+    let footprint = &read["erc_report"]["rules"][1]["result"]["footprint_check"]["findings"][0];
+    assert_eq!(footprint["rule"], "missing_footprint");
+    assert_eq!(footprint["target"]["reference"], "J1");
+    h.get_by_label("J1 · No footprint assigned");
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);
     for (finding, pin) in findings.iter().zip(["2", "3", "4"]) {
@@ -1106,7 +1112,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     let source = h.state().views.active.input(&h.state().session).unwrap();
     h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
     h.run();
-    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    h.get_by_label("No-connect markers: 1 · Findings: 4");
     assert!(Arc::ptr_eq(&latest, &h.state().session.erc_report().unwrap().0), "showing the dialog reads, it does not rerun");
     click(&mut h, "Close");
 
@@ -1142,7 +1148,7 @@ fn erc_dialog_keeps_a_current_report_when_the_view_releases_input() {
     assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
     assert!(h.query_by_label_contains("The schematic changed").is_none());
-    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    h.get_by_label("No-connect markers: 1 · Findings: 4");
     assert!(!h.get_by_label("Show J1 pin 2").accesskit_node().is_disabled());
     click(&mut h, "Show J1 pin 2");
     assert!(matches!(h.state().dialog, Dialog::None), "navigation uses the view's new input");
@@ -1158,9 +1164,9 @@ fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
     h.state_mut().views.active.library = Some(Default::default());
     h.run();
     assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
-    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    h.get_by_label("No-connect markers: 1 · Findings: 4");
     h.get_by_label("Open a schematic view to navigate.");
-    for disabled in ["Show J1 pin 2", "Remove marker", "Run again"] {
+    for disabled in ["Show J1 pin 2", "Show J1", "Remove marker", "Run again"] {
         assert!(h.get_by_label(disabled).accesskit_node().is_disabled(), "{disabled}");
     }
     h.get_by_label("Run again").click();
@@ -1179,7 +1185,7 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     h.get_by_label("Show J1 pin 2").focus();
     h.run();
     assert!(h.get_by_label("Show J1 pin 2").is_focused());
-    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker", "Run again", "Close"] {
+    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker", "Show J1", "Run again", "Close"] {
         h.key_press(Key::Tab);
         h.run();
         assert!(h.get_by_label(next).is_focused(), "Tab reaches {next}");
@@ -1203,5 +1209,18 @@ fn erc_dialog_not_run_state_offers_run_again() {
     click(&mut h, "Run again");
     h.run();
     assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
-    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    h.get_by_label("No-connect markers: 1 · Findings: 4");
+}
+
+/// Clicking Show on a part-footprint finding navigates to that part without editing the project.
+#[test]
+fn erc_dialog_navigates_part_footprint_findings() {
+    let mut h = marked_editor();
+    let before = h.state().session.snapshot().unwrap();
+    open_erc(&mut h);
+    h.get_by_label("J1 · No footprint assigned");
+    click(&mut h, "Show J1");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(before.symbols()[0].id().as_str()));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
