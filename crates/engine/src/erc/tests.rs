@@ -1,5 +1,5 @@
 use super::*;
-use crate::{DRAW_WIRE, PLACE_SYMBOL, PLACE_UNIT, SET_SYMBOL_FIELDS, no_connect::CHECK, persistence::encode_documents};
+use crate::{ASSIGN_FOOTPRINT, DRAW_WIRE, PLACE_SYMBOL, PLACE_UNIT, SET_SYMBOL_FIELDS, net_labels, no_connect::CHECK, persistence::encode_documents};
 
 /// A resistor with one pin wired to an open end: one unconnected pin and one dangling wire end.
 fn stub() -> Session {
@@ -16,18 +16,22 @@ fn stub() -> Session {
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "reference_designators"]);
+    assert_eq!(ids, ["no_connect", "reference_designators", "multi_unit_consistency"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Duplicate and unannotated references");
+    assert_eq!(rules()[2].title, "Multi-unit consistency");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
     assert_eq!(report.rules[0].title, rules()[0].title);
     assert_eq!(report.rules[1].title, rules()[1].title);
+    assert_eq!(report.rules[2].title, rules()[2].title);
     assert_eq!(report.rules[0].total_findings, 2);
     assert!(!report.rules[0].truncated);
     assert_eq!(report.rules[1].total_findings, 0);
     assert!(!report.rules[1].truncated);
+    assert_eq!(report.rules[2].total_findings, 0);
+    assert!(!report.rules[2].truncated);
     assert_eq!(report.total_findings, 2);
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -476,4 +480,386 @@ fn reference_designator_report_truncates_at_max_findings_with_exact_total() {
     assert_eq!(refs.total_findings, count);
     assert_eq!(refs.findings.len(), references::MAX_FINDINGS);
     assert!(refs.truncated);
+}
+
+/// Build a schema-valid two-unit symbol whose shared power pins are numbered 7 and 14.
+fn dual_gate_symbol_json() -> String {
+    let mut symbol: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
+    symbol["id"] = json!("dual-gate");
+    symbol["name"] = json!("Illustrative dual logic gate");
+    symbol["default_value"] = json!("74HC00");
+    for terminal in symbol["terminals"].as_array_mut().unwrap() {
+        match terminal["id"].as_str() {
+            Some("3") => {
+                terminal["id"] = json!("14");
+                terminal["name"] = json!("VCC");
+            }
+            Some("4") => {
+                terminal["id"] = json!("7");
+                terminal["name"] = json!("GND");
+            }
+            _ => {}
+        }
+    }
+    for unit in symbol["units"].as_array_mut().unwrap() {
+        for pin in unit["pins"].as_array_mut().unwrap() {
+            match pin["terminal"].as_str() {
+                Some("3") => pin["terminal"] = json!("14"),
+                Some("4") => pin["terminal"] = json!("7"),
+                _ => {}
+            }
+        }
+    }
+    symbol.to_string()
+}
+
+/// Attach a net label at one exact terminal coordinate through the shared net-label command.
+fn label_terminal(s: &mut Session, sheet: crate::SheetTarget, pin: crate::schematic::Terminal, name: &str, style: &str) {
+    let at = s.project().unwrap().for_sheet(sheet).unwrap().terminal_position(pin).unwrap();
+    s.apply(net_labels::ADD, &json!({"sheet":sheet.id(),"name":name,"style":style,"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+}
+
+/// Find the terminal with the given pin number on a placed symbol.
+fn pin_by_number(symbol: &crate::schematic::SymbolPlacement, number: &str) -> crate::schematic::Terminal {
+    symbol.terminals().into_iter().find(|terminal| terminal.number() == number).unwrap()
+}
+
+/// Units A/B of U1 with values 74HC00 and 74HC02 produce a value mismatch error naming both
+/// units; shared pin 7 connected to two different nets produces a conflict error naming both nets.
+#[test]
+fn multi_unit_value_mismatch_and_shared_pin_net_conflict() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-multi-unit","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-gate.json":dual_gate_symbol_json(),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-gate", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+
+    // Place unit A as U1 (74HC00) and unit B as a second part instance (74HC02) sharing U1.
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"sheet":sheet.id(),"library":"parts-demo","definition":"dual-gate","definition_revision":1,"definition_digest":digest,"unit":"a","x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"sheet":sheet.id(),"library":"parts-demo","definition":"dual-gate","definition_revision":1,"definition_digest":digest,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let symbols = s.project().unwrap().symbols().to_vec();
+    let (sym_a, sym_b) = (&symbols[0], &symbols[1]);
+    s.apply(SET_SYMBOL_FIELDS, &json!({"sheet":sheet.id(),"symbol":sym_a.id(),"reference":"U1","value":"74HC00","expected_revision":s.revision()}))
+        .unwrap();
+    s.apply(SET_SYMBOL_FIELDS, &json!({"sheet":sheet.id(),"symbol":sym_b.id(),"reference":"U2","value":"74HC02","expected_revision":s.revision()}))
+        .unwrap();
+    label_terminal(&mut s, sheet, pin_by_number(sym_a, "7"), "GND", "global");
+    label_terminal(&mut s, sheet, pin_by_number(sym_b, "7"), "VCC", "global");
+
+    // Assign both parts reference U1 to exercise units A/B of U1 disagreeing on value and pin 7 net.
+    let mut split = s.project().unwrap().clone();
+    Arc::make_mut(&mut split.components).get_mut(&sym_b.component).unwrap().reference = "U1".to_owned();
+    s.open_snapshot(Arc::new(split));
+
+    let before = s.snapshot().unwrap();
+    let inspected = s.inspect();
+    let revision = s.revision();
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(ran["status"], "current");
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.inspect(), inspected, "running ERC is read-only");
+    assert_eq!(serde_json::to_vec(&ran).unwrap(), serde_json::to_vec(&s.execute(RUN, &json!({})).unwrap()).unwrap());
+
+    let (report, status) = s.erc_report().unwrap();
+    assert_eq!(status, Status::Current);
+    let mu = report.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 2);
+    assert!(!mu.truncated);
+
+    let val = &mu.findings[0];
+    assert_eq!(val.rule, multi_unit::UNIT_VALUE_MISMATCH);
+    assert_eq!(val.severity, "error");
+    assert_eq!(val.reference, "U1");
+    assert_eq!(val.parts, [sym_a.component_id(), sym_b.component_id()]);
+    assert_eq!(val.units, ["a", "b"]);
+    assert_eq!(val.values, ["74HC00", "74HC02"]);
+    assert_eq!(val.key, format!("unit_value_mismatch/U1/{},{}", sym_a.component_id(), sym_b.component_id()));
+    assert_eq!(val.appearances.len(), 2);
+
+    let pin_conflict = &mu.findings[1];
+    assert_eq!(pin_conflict.rule, multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert_eq!(pin_conflict.severity, "error");
+    assert_eq!(pin_conflict.reference, "U1");
+    assert_eq!(pin_conflict.parts, [sym_a.component_id(), sym_b.component_id()]);
+    assert_eq!(pin_conflict.units, ["a", "b"]);
+    assert_eq!(pin_conflict.terminal.as_deref(), Some("7"));
+    assert_eq!(pin_conflict.nets, ["GND", "VCC"]);
+    assert_eq!(pin_conflict.key, format!("shared_pin_net_conflict/{},{}/7", sym_a.component_id(), sym_b.component_id()));
+    assert_eq!(pin_conflict.appearances.len(), 2);
+}
+
+/// Units of one multi-unit reference with different assigned footprints (or one assigned and
+/// one unassigned) produce a footprint mismatch error naming both units and footprints.
+#[test]
+fn multi_unit_footprint_mismatch_reports_both_footprints_and_clears_when_aligned() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let fp_narrow = include_str!("../../../../examples/native-parts/footprints/illustrative-six-pad.json");
+    let fp_wide = fp_narrow.replace("\"illustrative-six-pad\"", "\"illustrative-six-pad-wide\"");
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-fp-mismatch","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+            "footprints/narrow.json":fp_narrow,
+            "footprints/wide.json":fp_wide,
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"unit":"a","x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let symbols = s.project().unwrap().symbols().to_vec();
+    let (part_a, part_b) = (symbols[0].component_id(), symbols[1].component_id());
+    let mapping = json!({"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"});
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({"component":part_a,"library":"parts-demo","definition":"illustrative-six-pad","definition_revision":1,"mapping":mapping,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    // One assigned and one unassigned: mismatch naming the footprint and (none).
+    let mut split = s.project().unwrap().clone();
+    Arc::make_mut(&mut split.components).get_mut(&symbols[1].component).unwrap().reference = "U1".to_owned();
+    let one_assigned = run(&split, s.revision());
+    let mu = one_assigned.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 1);
+    assert_eq!(mu.findings[0].rule, multi_unit::UNIT_FOOTPRINT_MISMATCH);
+    assert_eq!(mu.findings[0].units, ["a", "b"]);
+    assert_eq!(mu.findings[0].footprints, ["(none)", "parts-demo/illustrative-six-pad@1"]);
+
+    // Assign a different footprint to the second part: mismatch naming both footprints.
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({"component":part_b,"library":"parts-demo","definition":"illustrative-six-pad-wide","definition_revision":1,"mapping":mapping,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let mut both_diff = s.project().unwrap().clone();
+    Arc::make_mut(&mut both_diff.components).get_mut(&symbols[1].component).unwrap().reference = "U1".to_owned();
+    let diff_report = run(&both_diff, s.revision());
+    let finding = &diff_report.multi_unit_consistency().unwrap().findings[0];
+    assert_eq!(finding.rule, multi_unit::UNIT_FOOTPRINT_MISMATCH);
+    assert_eq!(finding.footprints, ["parts-demo/illustrative-six-pad-wide@1", "parts-demo/illustrative-six-pad@1"]);
+
+    // Align both parts to the same footprint: mismatch clears.
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({"component":part_b,"library":"parts-demo","definition":"illustrative-six-pad","definition_revision":1,"mapping":mapping,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let mut aligned = s.project().unwrap().clone();
+    Arc::make_mut(&mut aligned.components).get_mut(&symbols[1].component).unwrap().reference = "U1".to_owned();
+    assert_eq!(run(&aligned, s.revision()).multi_unit_consistency().unwrap().total_findings, 0);
+}
+
+/// On a single multi-unit part instance, leaving a shared pin unconnected on the second unit or
+/// wiring both units to the same global net produces no conflict; wiring them to two different
+/// named or unnamed nets produces one shared_pin_net_conflict naming both nets.
+#[test]
+fn shared_pin_same_net_or_unconnected_on_second_unit_has_no_conflict() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-shared-pin","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    let sheet_1 = s.project().unwrap().sheet_target();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":s.revision()})).unwrap();
+    let sheet_2 = s.project().unwrap().sheets().nth(1).unwrap().target;
+
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"sheet":sheet_1.id(),"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let part_id = s.project().unwrap().components().next().unwrap().id();
+    s.apply(PLACE_UNIT, &json!({"sheet":sheet_2.id(),"component":part_id,"unit":"b","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+
+    let sym_a = s.project().unwrap().for_sheet(sheet_1).unwrap().symbols()[0].clone();
+    let sym_b = s.project().unwrap().for_sheet(sheet_2).unwrap().symbols()[0].clone();
+
+    // Only unit A pin 3 connected -> no conflict.
+    label_terminal(&mut s, sheet_1, pin_by_number(&sym_a, "3"), "VCC", "global");
+    assert_eq!(run(s.project().unwrap(), s.revision()).multi_unit_consistency().unwrap().total_findings, 0);
+
+    // Both unit A and unit B pin 3 connected to the same global net VCC -> no conflict.
+    label_terminal(&mut s, sheet_2, pin_by_number(&sym_b, "3"), "VCC", "global");
+    assert_eq!(run(s.project().unwrap(), s.revision()).multi_unit_consistency().unwrap().total_findings, 0);
+
+    // Unit A pin 4 on GND and unit B pin 4 on +5V -> shared_pin_net_conflict naming both nets.
+    label_terminal(&mut s, sheet_1, pin_by_number(&sym_a, "4"), "GND", "global");
+    label_terminal(&mut s, sheet_2, pin_by_number(&sym_b, "4"), "+5V", "global");
+    let report = run(s.project().unwrap(), s.revision());
+    let mu = report.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 1);
+    let finding = &mu.findings[0];
+    assert_eq!(finding.rule, multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert_eq!(finding.severity, "error");
+    assert_eq!(finding.reference, "U1");
+    assert_eq!(finding.parts, std::slice::from_ref(&part_id));
+    assert_eq!(finding.units, ["a", "b"]);
+    assert_eq!(finding.terminal.as_deref(), Some("4"));
+    assert_eq!(finding.nets, ["+5V", "GND"]);
+    assert_eq!(finding.key, format!("shared_pin_net_conflict/{part_id}/4"));
+    assert_eq!(finding.appearances.len(), 2);
+    assert_eq!(finding.appearances[0].sheet, sheet_1);
+    assert_eq!(finding.appearances[1].sheet, sheet_2);
+}
+
+/// Single-unit duplicate references and unrelated unannotated multi-unit parts do not trigger
+/// multi-unit value/footprint mismatches, while an unannotated multi-unit part still flags a
+/// shared pin wired to two distinct unnamed nets.
+#[test]
+fn single_unit_duplicates_and_unannotated_parts_do_not_false_flag_multi_unit() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for (x, val) in [(0, "10k"), (25_400_000, "20k")] {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let sym = s.project().unwrap().symbols().last().unwrap().id();
+        let reference = s.project().unwrap().components().last().unwrap().reference().to_owned();
+        s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":sym,"reference":reference,"value":val,"expected_revision":s.revision()})).unwrap();
+    }
+    let mut dup_resistors = s.project().unwrap().clone();
+    let ordinals: Vec<_> = dup_resistors.components.keys().copied().collect();
+    Arc::make_mut(&mut dup_resistors.components).get_mut(&ordinals[1]).unwrap().reference = "R1".to_owned();
+    let res_report = run(&dup_resistors, s.revision());
+    assert_eq!(res_report.reference_designators().unwrap().total_findings, 1);
+    assert_eq!(res_report.multi_unit_consistency().unwrap().total_findings, 0);
+
+    // Two unannotated multi-unit parts with different values must not be grouped together,
+    // while one unannotated multi-unit part with pin 3 wired to two separate unnamed nets must flag.
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-unannotated-mu","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let part_1 = s.project().unwrap().components().next().unwrap().id();
+    s.apply(PLACE_UNIT, &json!({"component":part_1,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":101_600_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    // Place two resistors and wire unit A pin 3 to R1 pin 1, unit B pin 3 to R2 pin 1 (unnamed nets).
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":-25_400_000,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":50_800_000,"y_nm":-25_400_000,"expected_revision":s.revision()})).unwrap();
+    let symbols = s.project().unwrap().symbols().to_vec();
+    let (u1a, u1b, u2a, r1, r2) = (&symbols[0], &symbols[1], &symbols[2], &symbols[3], &symbols[4]);
+    s.apply(
+        DRAW_WIRE,
+        &json!({"from":pin_by_number(u1a, "3").inspect(),"to":r1.terminals()[0].inspect(),"bends":[],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        DRAW_WIRE,
+        &json!({"from":pin_by_number(u1b, "3").inspect(),"to":r2.terminals()[0].inspect(),"bends":[],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":u1a.id(),"reference":"U?","value":"74HC00","expected_revision":s.revision()})).unwrap();
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":u2a.id(),"reference":"U?","value":"74HC02","expected_revision":s.revision()})).unwrap();
+
+    let report = run(s.project().unwrap(), s.revision());
+    let mu = report.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 1, "only the shared-pin conflict on the first U? should fire");
+    assert_eq!(mu.findings[0].rule, multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert_eq!(mu.findings[0].terminal.as_deref(), Some("3"));
+    assert_eq!(mu.findings[0].nets.len(), 2);
+    assert_ne!(mu.findings[0].nets[0], mu.findings[0].nets[1]);
+}
+
+/// Detailed multi-unit findings cap at MAX_FINDINGS while totals remain exact and truncated is set.
+#[test]
+fn multi_unit_consistency_report_truncates_at_max_findings_with_exact_total() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-mu-cap","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let mut project = s.project().unwrap().clone();
+    let template = project.components().next().unwrap().clone();
+    let parts = Arc::make_mut(&mut project.components);
+    parts.clear();
+    let count = multi_unit::MAX_FINDINGS + 5;
+    for i in 1..=(count as u64) {
+        let mut first = template.clone();
+        first.ordinal = i * 2 - 1;
+        first.reference_number = i as usize;
+        first.reference = format!("U{i}");
+        first.value = "74HC00".to_owned();
+        parts.insert(first.ordinal, first);
+
+        let mut second = template.clone();
+        second.ordinal = i * 2;
+        second.reference_number = i as usize;
+        second.reference = format!("U{i}");
+        second.value = "74HC02".to_owned();
+        parts.insert(second.ordinal, second);
+    }
+    let report = run(&project, s.revision());
+    let rule_run = &report.rules[2];
+    assert_eq!(rule_run.rule, MULTI_UNIT_CONSISTENCY.id);
+    assert_eq!(rule_run.total_findings, count);
+    assert!(rule_run.truncated);
+    let mu = report.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, count);
+    assert_eq!(mu.findings.len(), multi_unit::MAX_FINDINGS);
+    assert!(mu.truncated);
 }

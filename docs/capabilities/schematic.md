@@ -154,8 +154,8 @@ netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry with
-the no-connect check and duplicate/unannotated reference designator checks; type-conflict,
-power-driver, multi-unit consistency and incremental scheduling remain
+the no-connect check, duplicate/unannotated reference designator checks, and multi-unit
+consistency checks; type-conflict, power-driver and incremental scheduling remain
 with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)

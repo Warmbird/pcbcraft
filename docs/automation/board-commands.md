@@ -139,7 +139,7 @@ parameters, changes no project data, revision or undo history, and works with
 `inspect:false`. The reply is `{"revision","status":"current","erc_report"}`.
 `erc_report` holds `project`, the `revision` it ran on, `total_findings` and a
 `rules` array; each entry has the rule's stable `rule` id, `title`,
-`total_findings`, `truncated` and a `result` keyed by the result kind. Two rules
+`total_findings`, `truncated` and a `result` keyed by the result kind. Three rules
 are registered in order:
 
 - `no_connect`: result is `{"no_connect_check": ...}`, matching the object
@@ -150,6 +150,13 @@ are registered in order:
   (`duplicate_reference/<reference>/<part_1>,<part_2>,...`) and unannotated
   references ending in `?` or empty (`unannotated_reference/<part>`), each
   listing the addressed parts and every placed appearance across all sheets.
+- `multi_unit_consistency`: result is `{"multi_unit_consistency": ...}` with
+  error-severity findings for units of one multi-unit reference with different
+  values (`unit_value_mismatch/<reference>/<part_1>,<part_2>,...`), different
+  footprints (`unit_footprint_mismatch/<reference>/<part_1>,<part_2>,...`), and
+  shared pin numbers connected to different nets across units
+  (`shared_pin_net_conflict/<part_1>[,<part_2>,...]/<terminal>`), each listing
+  the affected units, conflicting values/footprints/nets, and placed appearances.
 
 Two runs on one revision return identical bytes.
 

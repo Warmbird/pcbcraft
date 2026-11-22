@@ -968,7 +968,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Duplicate and unannotated references"));
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Duplicate and unannotated references · Multi-unit consistency"));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1234,4 +1234,68 @@ fn erc_dialog_lists_and_navigates_reference_designator_findings() {
     open_erc(&mut h);
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label_contains("Unannotated reference designator").is_none());
+}
+
+/// The ERC dialog lists multi-unit consistency findings with Show navigation and no Remove marker action.
+#[test]
+fn erc_dialog_lists_and_navigates_multi_unit_consistency_findings() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.session
+        .execute(
+            "library.load_source",
+            &json!({"source":"app-erc-mu","documents":{
+                "library.json":include_str!("../../../../examples/native-parts/library.json"),
+                "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+            }}),
+        )
+        .unwrap();
+    let found = app.session.execute("library.search", &json!({"query":"dual-amplifier","kind":"symbol"})).unwrap();
+    let digest = found[0]["digest"].as_str().unwrap().to_owned();
+    let rev = app.session.revision();
+    app.run(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":rev}),
+    );
+    let part_id = app.session.project().unwrap().components().next().unwrap().id();
+    let rev = app.session.revision();
+    app.run(pcbcraft_engine::PLACE_UNIT, &json!({"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":rev}));
+    let (sym_a_id, pin_a3, pin_b3, pin_a4, pin_a1, pin_a2, pin_b5, pin_b6) = {
+        let project = app.session.project().unwrap();
+        let symbols = project.symbols();
+        let find = |sym: &pcbcraft_engine::schematic::SymbolPlacement, n: &str| sym.terminals().into_iter().find(|t| t.number() == n).unwrap();
+        let (a3, b3, a4) = (find(&symbols[0], "3"), find(&symbols[1], "3"), find(&symbols[0], "4"));
+        (
+            symbols[0].id(),
+            project.terminal_position(a3).unwrap(),
+            project.terminal_position(b3).unwrap(),
+            project.terminal_position(a4).unwrap(),
+            find(&symbols[0], "1"),
+            find(&symbols[0], "2"),
+            find(&symbols[1], "5"),
+            find(&symbols[1], "6"),
+        )
+    };
+    for (from, to) in [(pin_a1, pin_a2), (pin_b5, pin_b6)] {
+        let rev = app.session.revision();
+        app.run(pcbcraft_engine::DRAW_WIRE, &json!({"from":from.inspect(),"to":to.inspect(),"bends":[],"expected_revision":rev}));
+    }
+    for (name, at) in [("VCC", pin_a3), ("GND", pin_b3), ("VEE", pin_a4)] {
+        let rev = app.session.revision();
+        app.run(pcbcraft_engine::net_labels::ADD, &json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":rev}));
+    }
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    open_erc(&mut h);
+    h.get_by_label("U1 pin 3 (GND, VCC) · Shared pin connected to different nets");
+    assert_eq!(h.query_all_by_label("Remove marker").count(), 0);
+    click(&mut h, "Show U1 pin 3 (GND, VCC)");
+    assert!(matches!(h.state().dialog, Dialog::None), "Show navigates and closes the dialog");
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_a_id.as_str()));
 }

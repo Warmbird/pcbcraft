@@ -240,6 +240,17 @@ impl Connectivity {
 
     /// Include caller-supplied edges and the electrical contacts declared by symbol definitions.
     pub(crate) fn build_linked(symbols: &[SymbolPlacement], wires: &[Wire], links: impl IntoIterator<Item = [WireEndpoint; 2]>) -> Self {
+        Self::build_graph(symbols, wires, links, true)
+    }
+
+    /// Keep explicit links and contacts within a unit, but do not alias appearances of the
+    /// same terminal across units. This lets ERC detect a shared pin wired to different nets.
+    pub(crate) fn build_linked_unaliased(symbols: &[SymbolPlacement], wires: &[Wire], links: impl IntoIterator<Item = [WireEndpoint; 2]>) -> Self {
+        Self::build_graph(symbols, wires, links, false)
+    }
+
+    /// Build adjacency from declared contacts and links, optionally joining cross-unit aliases.
+    fn build_graph(symbols: &[SymbolPlacement], wires: &[Wire], links: impl IntoIterator<Item = [WireEndpoint; 2]>, alias_shared_pins: bool) -> Self {
         let mut adjacency = BTreeMap::<WireEndpoint, Vec<WireEndpoint>>::new();
         for wire in wires {
             let [from, to] = wire.endpoints;
@@ -263,21 +274,23 @@ impl Connectivity {
                 }
             }
         }
-        // Repeated appearances of the same logical terminal are electrical aliases, including
-        // shared supply pins. Unit IDs and coordinates never establish separate physical pins.
-        let mut logical = BTreeMap::<_, Vec<Terminal>>::new();
-        for symbol in symbols.iter().filter(|symbol| symbol.definition.units.len() > 1) {
-            for terminal in symbol.terminals() {
-                logical.entry((symbol.component, terminal.number().to_owned())).or_default().push(terminal);
+        if alias_shared_pins {
+            // Repeated appearances of the same logical terminal are electrical aliases, including
+            // shared supply pins. Unit IDs and coordinates never establish separate physical pins.
+            let mut logical = BTreeMap::<_, Vec<Terminal>>::new();
+            for symbol in symbols.iter().filter(|symbol| symbol.definition.units.len() > 1) {
+                for terminal in symbol.terminals() {
+                    logical.entry((symbol.component, terminal.number().to_owned())).or_default().push(terminal);
+                }
             }
-        }
-        for terminals in logical.values() {
-            // Multiple drawings of an otherwise bare pin do not make it connected.
-            if terminals.iter().any(|pin| adjacency.contains_key(&WireEndpoint::Terminal(*pin))) {
-                for pair in terminals.windows(2) {
-                    let (from, to) = (WireEndpoint::Terminal(pair[0]), WireEndpoint::Terminal(pair[1]));
-                    adjacency.entry(from).or_default().push(to);
-                    adjacency.entry(to).or_default().push(from);
+            for terminals in logical.values() {
+                // Multiple drawings of an otherwise bare pin do not make it connected.
+                if terminals.iter().any(|pin| adjacency.contains_key(&WireEndpoint::Terminal(*pin))) {
+                    for pair in terminals.windows(2) {
+                        let (from, to) = (WireEndpoint::Terminal(pair[0]), WireEndpoint::Terminal(pair[1]));
+                        adjacency.entry(from).or_default().push(to);
+                        adjacency.entry(to).or_default().push(from);
+                    }
                 }
             }
         }

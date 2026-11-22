@@ -151,10 +151,24 @@ impl Project {
     /// Build the full graph once per immutable snapshot. Cache pin positions and routes once
     /// per sheet rather than resolving each wire's geometry again for every label.
     fn build_named_graph(&self) -> Connectivity {
+        self.build_graph(true)
+    }
+
+    /// Build a read-only named graph without cross-unit logical pin aliasing so multi-unit ERC
+    /// can detect a shared terminal connected to different nets on separate units.
+    pub(crate) fn build_unaliased_named_graph(&self) -> Connectivity {
+        self.build_graph(false)
+    }
+
+    fn build_graph(&self, alias_shared_pins: bool) -> Connectivity {
         let symbols: Vec<_> = self.all_symbols().cloned().collect();
         let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
         if !self.requires_project_graph() {
-            let mut graph = Connectivity::build(&symbols, &wires);
+            let mut graph = if alias_shared_pins {
+                Connectivity::build(&symbols, &wires)
+            } else {
+                Connectivity::build_linked_unaliased(&symbols, &wires, std::iter::empty())
+            };
             crate::nets::display::assign(self, &mut graph);
             return graph;
         }
@@ -211,7 +225,11 @@ impl Project {
                 }
             }
         }
-        let mut graph = Connectivity::build_linked(&symbols, &wires, links);
+        let mut graph = if alias_shared_pins {
+            Connectivity::build_linked(&symbols, &wires, links)
+        } else {
+            Connectivity::build_linked_unaliased(&symbols, &wires, links)
+        };
         graph.assign_names(&names);
         crate::nets::display::assign(self, &mut graph);
 
