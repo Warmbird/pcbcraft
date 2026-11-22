@@ -51,6 +51,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
             std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&report)?)?;
         }
+        [command, artifact, metadata, iterations, threads, output] if command == "parallel" => {
+            let environment: Environment = serde_json::from_slice(&std::fs::read(metadata)?)?;
+            let report =
+                pcbcraft_app::performance::parallel::run(&std::fs::read_to_string(artifact)?, environment, iterations.parse()?, threads.parse()?)?;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
+            std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&report)?)?;
+        }
         [command, artifact, metadata, iterations, output] if command == "run" => {
             let environment: Environment = serde_json::from_slice(&std::fs::read(metadata)?)?;
             let report = run(&std::fs::read_to_string(artifact)?, environment, iterations.parse()?)?;
@@ -59,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {
             return Err(
-                "usage: board_perf generate RECIPE GENERATOR_REV ARTIFACT | commit_fixture ARTIFACT OUTPUT | (run|budgets|checks|routes|walkaround|walkaround_jobs|pointer_latency) ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT".into()
+                "usage: board_perf generate RECIPE GENERATOR_REV ARTIFACT | commit_fixture ARTIFACT OUTPUT | parallel ARTIFACT ENVIRONMENT_JSON ITERATIONS THREADS OUTPUT | (run|budgets|checks|routes|walkaround|walkaround_jobs|pointer_latency) ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT".into()
             );
         }
     }

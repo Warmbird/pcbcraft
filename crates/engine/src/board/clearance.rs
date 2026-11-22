@@ -2,8 +2,8 @@
 //! contact/separation predicates; the exhaustive path is a reference for later spatial indexes.
 use super::{
     geometry::Contour,
-    pair_index::{PairStep, PairWalk},
-    track::{Land, islands, lands, with_pad_contacts},
+    pair_index::{PairIndex, PairStep, PairWalk},
+    track::{Land, islands_with_workers, lands, with_pad_contacts_with_workers},
     view::{BoardTarget, BoardView},
 };
 use crate::{CommandError, Project, Session, schematic::Point};
@@ -367,16 +367,31 @@ impl BoardGeometry {
     /// Resolve supported contours and the complete intended membership of every routed island.
     /// Keep legacy clearance islands separate from direct-pad contact traversal used for shorts.
     pub(crate) fn new(view: BoardView<'_>) -> Self {
+        Self::new_with_workers(view, super::parallel::default_worker_count())
+    }
+
+    /// Resolve board geometry using at most `workers` native threads (`0` selects all logical
+    /// cores; WebAssembly targets always run single-threaded).
+    pub(crate) fn new_with_workers(view: BoardView<'_>, workers: usize) -> Self {
+        Self::new_with_copper_and_workers(view, workers).0
+    }
+
+    /// Resolve board geometry and retain the legacy copper map so DRC can reuse it for
+    /// ratsnest without repeating island construction.
+    pub(super) fn new_with_copper_and_workers(view: BoardView<'_>, workers: usize) -> (Self, super::track::Copper) {
         #[cfg(test)]
         assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
         let lands = lands(view);
-        let (copper, members) = islands(&lands, view.tracks(), view.vias());
-        Self::from_islands(view, lands, copper, members)
+        let (copper, members) = islands_with_workers(&lands, view.tracks(), view.vias(), workers);
+        let merged = with_pad_contacts_with_workers(&lands, &copper, members.clone(), workers);
+        let geometry = Self::from_contacts(view, lands, copper.clone(), members, merged);
+        (geometry, copper)
     }
 
     /// Complete contour/membership projection from already evaluated legacy copper islands.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn from_islands(view: BoardView<'_>, lands: Vec<Land>, copper: super::track::Copper, members: Vec<Vec<usize>>) -> Self {
-        let merged = with_pad_contacts(&lands, &copper, members.clone());
+        let merged = super::track::with_pad_contacts(&lands, &copper, members.clone());
         Self::from_contacts(view, lands, copper, members, merged)
     }
 
@@ -514,6 +529,13 @@ impl BoardGeometry {
     pub(super) fn clearance_walk(&self, clearance_nm: i64, context: Option<&super::class_rules::Context>) -> PairWalk {
         let maximum = context.map_or(clearance_nm, |context| context.max_clearance(clearance_nm));
         PairWalk::new(self.items.iter().map(|item| &item.contour), maximum)
+    }
+
+    /// Build the immutable four-axis bounds index and broad-phase clearance radius once so
+    /// parallel DRC workers can query independent source items concurrently.
+    pub(super) fn clearance_index(&self, clearance_nm: i64, context: Option<&super::class_rules::Context>) -> (PairIndex, f64) {
+        let maximum = context.map_or(clearance_nm, |context| context.max_clearance(clearance_nm));
+        (PairIndex::new(self.items.iter().map(|item| &item.contour)), maximum as f64)
     }
 
     /// Apply the checker’s exemptions and exact spacing predicate to one canonical pair.

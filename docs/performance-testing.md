@@ -294,6 +294,28 @@ samples and enforces no wall-clock threshold; running this gate in three-platfor
 CI (Linux, Windows and macOS) on dedicated hardware is a maintainer decision
 tracked under #237.
 
+### Parallel DRC and connectivity scaling
+
+On native targets, read-only DRC (`pcb.check_design` / `BoardView::check_design`)
+and board copper connectivity (`BoardView::copper`, `BoardView::ratsnest`) fan out
+across available logical cores using scoped standard-library threads with dynamic
+chunk claiming and deterministic merging. WebAssembly targets (`wasm32-unknown-unknown`
+and `wasm32-wasip1`) automatically fall back to single-threaded execution.
+
+`board_perf parallel` compares 1-thread and N-thread runs on one saved artifact,
+alternating execution order across iterations, checking byte-equal DRC JSON and
+identical copper/ratsnest results outside the timed boundaries, and reporting the
+measured p50/p95 speedup ratio next to the 4x 8-core target:
+
+```sh
+target/release/examples/board_perf parallel /tmp/envelope-v1.json /tmp/native-env.json 5 8 /tmp/envelope-parallel.json
+```
+
+The 4x ratio on 8 cores is an estimated target reported alongside the measured
+value on the named host, not an assumption or a CI wall-clock gate. Copper pour
+fill parallelism is reported as `not_implemented` until zone fill (#232, blocked
+by #231) exists.
+
 ## Property-edit service-time diagnostic
 
 `property_edit_perf` in `pcbcraft-engine` measures synchronous shared property

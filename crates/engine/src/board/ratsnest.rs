@@ -76,16 +76,30 @@ impl BoardView<'_> {
     /// beyond the first: N-1 edges with no tracks, none once copper joins every terminal.
     /// Unplaced or unmapped terminals are reported separately, without phantom endpoints.
     pub fn ratsnest(self) -> Result<Ratsnest, String> {
+        self.ratsnest_with_workers(super::parallel::default_worker_count())
+    }
+
+    /// Resolve accepted connectivity using at most `workers` native threads (`0` selects all
+    /// logical cores; WebAssembly targets always run single-threaded). Results are identical
+    /// across worker counts.
+    pub fn ratsnest_with_workers(self, workers: usize) -> Result<Ratsnest, String> {
         self.require_linear_copper()?;
         if !self.has_accepted_connectivity() {
             return Err("board has no accepted connectivity".into());
         }
-        let copper = if self.tracks().is_empty() && self.vias().is_empty() { super::track::Copper::default() } else { self.copper()? };
-        self.ratsnest_with_copper(&copper)
+        let copper =
+            if self.tracks().is_empty() && self.vias().is_empty() { super::track::Copper::default() } else { self.copper_with_workers(workers)? };
+        self.ratsnest_with_copper_and_workers(&copper, workers)
     }
 
     /// Reuse completed copper connectivity when checking the same immutable snapshot.
     pub(super) fn ratsnest_with_copper(self, copper: &super::track::Copper) -> Result<Ratsnest, String> {
+        self.ratsnest_with_copper_and_workers(copper, super::parallel::default_worker_count())
+    }
+
+    /// Reuse completed copper connectivity, resolving independent nets across `workers` native
+    /// threads while preserving net-index output order.
+    pub(super) fn ratsnest_with_copper_and_workers(self, copper: &super::track::Copper, workers: usize) -> Result<Ratsnest, String> {
         self.require_linear_copper()?;
         let board = &self.project().board;
         let baseline = board
@@ -93,6 +107,68 @@ impl BoardView<'_> {
             .as_ref()
             .filter(|baseline| baseline.project == self.target.project && baseline.board == self.target.board)
             .ok_or_else(|| "board has no accepted connectivity".to_owned())?;
+        let active_workers = super::parallel::effective_workers(workers, baseline.nets.len(), 64);
+        let chunks = super::parallel::map_chunks(active_workers, baseline.nets.len(), 64, |start, end| {
+            let mut lines = Vec::new();
+            let mut missing = Vec::new();
+            let mut terminal_count = 0usize;
+            for (offset, state) in baseline.nets[start..end].iter().enumerate() {
+                let net = start + offset;
+                let mut endpoints = Vec::with_capacity(state.terminals.len());
+                terminal_count += state.terminals.len();
+                for key in &state.terminals {
+                    let terminal = TerminalAddress { board: self.target, component: key.component, terminal: key.terminal.clone() };
+                    let resolution = (|| {
+                        let footprint =
+                            board.by_component.get(&key.component).and_then(|index| board.footprints.get(*index)).ok_or(MissingReason::Unplaced)?;
+                        let numbers = footprint.pads_for(&key.terminal);
+                        if numbers.is_empty() {
+                            return Err(MissingReason::MissingMapping);
+                        }
+                        numbers
+                            .into_iter()
+                            .map(|number| {
+                                let position = footprint.pad_position(number, board).ok_or(MissingReason::MissingPad)?;
+                                let pad = Pad { board: Some(self.target.board), footprint: footprint.id, number };
+                                Ok(Endpoint { terminal: terminal.clone(), pad, footprint: format!("footprint-{}", footprint.id), position })
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })();
+                    match resolution {
+                        Ok(resolved) => endpoints.extend(resolved),
+                        Err(reason) => missing.push(MissingEndpoint { terminal, reason }),
+                    }
+                }
+                endpoints.sort_by(|a, b| {
+                    (a.position.x_nm, a.position.y_nm, a.terminal.component, &a.terminal.terminal).cmp(&(
+                        b.position.x_nm,
+                        b.position.y_nm,
+                        b.terminal.component,
+                        &b.terminal.terminal,
+                    ))
+                });
+                // Untracked terminals get their own island past every copper island index.
+                let mut islands: Vec<usize> = endpoints
+                    .iter()
+                    .enumerate()
+                    .map(|(index, endpoint)| {
+                        copper.pads.get(&(endpoint.footprint.clone(), endpoint.pad.number.as_str().to_owned())).copied().unwrap_or(usize::MAX - index)
+                    })
+                    .collect();
+                for (index, pair) in endpoints.windows(2).enumerate() {
+                    let (a, b) = (islands[index], islands[index + 1]);
+                    if a != b {
+                        lines.push(Airwire { net, from: pair[0].clone(), to: pair[1].clone() });
+                        for island in &mut islands {
+                            if *island == b {
+                                *island = a;
+                            }
+                        }
+                    }
+                }
+            }
+            (lines, missing, terminal_count)
+        });
         let mut result = Ratsnest {
             board: self.target,
             source: baseline.source.clone(),
@@ -101,59 +177,10 @@ impl BoardView<'_> {
             net_count: baseline.nets.len(),
             terminal_count: 0,
         };
-        for (net, state) in baseline.nets.iter().enumerate() {
-            let mut endpoints = Vec::with_capacity(state.terminals.len());
-            result.terminal_count += state.terminals.len();
-            for key in &state.terminals {
-                let terminal = TerminalAddress { board: self.target, component: key.component, terminal: key.terminal.clone() };
-                let resolution = (|| {
-                    let footprint =
-                        board.by_component.get(&key.component).and_then(|index| board.footprints.get(*index)).ok_or(MissingReason::Unplaced)?;
-                    let numbers = footprint.pads_for(&key.terminal);
-                    if numbers.is_empty() {
-                        return Err(MissingReason::MissingMapping);
-                    }
-                    numbers
-                        .into_iter()
-                        .map(|number| {
-                            let position = footprint.pad_position(number, board).ok_or(MissingReason::MissingPad)?;
-                            let pad = Pad { board: Some(self.target.board), footprint: footprint.id, number };
-                            Ok(Endpoint { terminal: terminal.clone(), pad, footprint: format!("footprint-{}", footprint.id), position })
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })();
-                match resolution {
-                    Ok(resolved) => endpoints.extend(resolved),
-                    Err(reason) => result.missing.push(MissingEndpoint { terminal, reason }),
-                }
-            }
-            endpoints.sort_by(|a, b| {
-                (a.position.x_nm, a.position.y_nm, a.terminal.component, &a.terminal.terminal).cmp(&(
-                    b.position.x_nm,
-                    b.position.y_nm,
-                    b.terminal.component,
-                    &b.terminal.terminal,
-                ))
-            });
-            // Untracked terminals get their own island past every copper island index.
-            let mut islands: Vec<usize> = endpoints
-                .iter()
-                .enumerate()
-                .map(|(index, endpoint)| {
-                    copper.pads.get(&(endpoint.footprint.clone(), endpoint.pad.number.as_str().to_owned())).copied().unwrap_or(usize::MAX - index)
-                })
-                .collect();
-            for (index, pair) in endpoints.windows(2).enumerate() {
-                let (a, b) = (islands[index], islands[index + 1]);
-                if a != b {
-                    result.lines.push(Airwire { net, from: pair[0].clone(), to: pair[1].clone() });
-                    for island in &mut islands {
-                        if *island == b {
-                            *island = a;
-                        }
-                    }
-                }
-            }
+        for (lines, missing, terminal_count) in chunks {
+            result.lines.extend(lines);
+            result.missing.extend(missing);
+            result.terminal_count += terminal_count;
         }
         Ok(result)
     }

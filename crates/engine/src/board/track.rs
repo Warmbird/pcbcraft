@@ -238,8 +238,15 @@ impl<'a> BoardView<'a> {
     /// a shared layer, vias on any layer. Legacy center-only markers and unconfigured pads have
     /// no copper and stay isolated. Circular copper returns an unsupported-geometry error.
     pub fn copper(self) -> Result<Copper, String> {
+        self.copper_with_workers(super::parallel::default_worker_count())
+    }
+
+    /// Group physical copper into islands using at most `workers` threads on native targets
+    /// (`0` selects all logical cores; WebAssembly targets always run single-threaded).
+    /// Results are independent of `workers`.
+    pub fn copper_with_workers(self, workers: usize) -> Result<Copper, String> {
         self.require_linear_copper()?;
-        Ok(islands(&lands(self), self.tracks(), self.vias()).0)
+        Ok(islands_with_workers(&lands(self), self.tracks(), self.vias(), workers).0)
     }
 
     /// Where routed copper would go if footprint `id` took the given pose: the tracks whose ends
@@ -339,17 +346,30 @@ pub(super) fn lands_from_footprints<'a>(footprints: impl Iterator<Item = super::
 /// Union-find over lands, then tracks, then vias. Returns islands plus each island's member
 /// node indices, numbered in that order.
 pub(super) fn islands(lands: &[Land], tracks: &[Track], vias: &[Via]) -> (Copper, Vec<Vec<usize>>) {
-    build_islands(lands, tracks, vias, false)
+    islands_with_workers(lands, tracks, vias, super::parallel::default_worker_count())
+}
+
+/// Union-find over lands, then tracks, then vias using at most `workers` native threads
+/// (`0` selects all logical cores; WebAssembly always runs single-threaded).
+pub(super) fn islands_with_workers(lands: &[Land], tracks: &[Track], vias: &[Via], workers: usize) -> (Copper, Vec<Vec<usize>>) {
+    build_islands_with_workers(lands, tracks, vias, false, workers)
 }
 
 /// Join direct pad contacts onto existing islands without repeating track/via contact searches.
 /// The original island map remains available for the separate clearance check. Returned members
 /// retain canonical node ordering, independently of the pad sweep's contact order.
 pub(super) fn with_pad_contacts(lands: &[Land], copper: &Copper, members: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+    with_pad_contacts_with_workers(lands, copper, members, super::parallel::default_worker_count())
+}
+
+/// Join direct pad contacts onto existing islands using at most `workers` native threads.
+pub(super) fn with_pad_contacts_with_workers(lands: &[Land], copper: &Copper, members: Vec<Vec<usize>>, workers: usize) -> Vec<Vec<usize>> {
     let contours: Vec<_> = lands.iter().map(Land::contour).collect();
     let bounds: Vec<_> = contours.iter().map(PadContour::bounds).collect();
     let mut parent: Vec<usize> = (0..members.len()).collect();
-    for_each_pad_contact(lands, &contours, &bounds, |i, j| join(&mut parent, copper.pads[&lands[i].key], copper.pads[&lands[j].key]));
+    for_each_pad_contact_with_workers(lands, &contours, &bounds, workers, |i, j| {
+        join(&mut parent, copper.pads[&lands[i].key], copper.pads[&lands[j].key]);
+    });
     let mut merged = BTreeMap::<usize, Vec<usize>>::new();
     for (island, nodes) in members.into_iter().enumerate() {
         merged.entry(find(&mut parent, island)).or_default().extend(nodes);
@@ -382,10 +402,59 @@ fn join(parent: &mut [usize], a: usize, b: usize) {
 
 /// Build islands from copper contours. Footprint edit validation also joins direct pad pairs.
 fn build_islands(lands: &[Land], tracks: &[Track], vias: &[Via], join_pad_pairs: bool) -> (Copper, Vec<Vec<usize>>) {
+    build_islands_with_workers(lands, tracks, vias, join_pad_pairs, super::parallel::default_worker_count())
+}
+
+/// Build islands from copper contours, fanning out indexed contact queries across `workers`
+/// native threads when the board is large enough to benefit. Union-find merging is
+/// order-independent, so canonical island indices match single-threaded execution.
+fn build_islands_with_workers(lands: &[Land], tracks: &[Track], vias: &[Via], join_pad_pairs: bool, workers: usize) -> (Copper, Vec<Vec<usize>>) {
     let mut builder = IslandBuilder::new(lands, tracks, vias);
-    while !builder.step(usize::MAX) {}
+    let work_start = builder.node;
+    let work_total = builder.parent.len().saturating_sub(work_start);
+    let active_workers = super::parallel::effective_workers(workers, work_total, 256);
+    if active_workers > 1
+        && let Some(index) = &builder.index
+    {
+        let contours = &builder.contours;
+        let bounds = &builder.bounds;
+        let layers = &builder.layers;
+        let partials = super::parallel::fold_workers(active_workers, work_total, 256, |start, end, contacts: &mut Vec<(usize, usize)>| {
+            let mut search = Search::default();
+            for offset in start..end {
+                let i = work_start + offset;
+                index.begin(&mut search, 0.);
+                loop {
+                    match index.next(i, &mut search) {
+                        Hit::Pending => continue,
+                        Hit::Done => break,
+                        Hit::Candidate(j) => {
+                            let shares_layer = match (layers.get(i), layers.get(j)) {
+                                (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
+                                (None, Some(b)) => !b.is_empty(),
+                                _ => true,
+                            };
+                            let (a, b) = (bounds[i], bounds[j]);
+                            if shares_layer && a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] && contours[i].touches(&contours[j]) {
+                                contacts.push((i, j));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        for batch in partials {
+            for (i, j) in batch {
+                join(&mut builder.parent, i, j);
+            }
+        }
+    } else {
+        while !builder.step(usize::MAX) {}
+    }
     if join_pad_pairs {
-        for_each_pad_contact(lands, &builder.contours[..lands.len()], &builder.bounds[..lands.len()], |i, j| join(&mut builder.parent, i, j));
+        for_each_pad_contact_with_workers(lands, &builder.contours[..lands.len()], &builder.bounds[..lands.len()], workers, |i, j| {
+            join(&mut builder.parent, i, j);
+        });
     }
     builder.finish(lands, tracks, vias)
 }
@@ -572,9 +641,43 @@ impl IslandBuilder {
 }
 
 /// Sweep overlapping pad bounds and visit each pair whose copper touches on a shared layer.
-fn for_each_pad_contact(lands: &[Land], contours: &[PadContour], bounds: &[[f64; 4]], mut visit: impl FnMut(usize, usize)) {
+fn for_each_pad_contact_with_workers(
+    lands: &[Land],
+    contours: &[PadContour],
+    bounds: &[[f64; 4]],
+    workers: usize,
+    mut visit: impl FnMut(usize, usize),
+) {
     let mut order: Vec<_> = (0..lands.len()).collect();
     order.sort_by(|&a, &b| bounds[a][0].total_cmp(&bounds[b][0]));
+    let active_workers = super::parallel::effective_workers(workers, order.len(), 256);
+    if active_workers > 1 {
+        let batches = super::parallel::fold_workers(active_workers, order.len(), 128, |start, end, pairs: &mut Vec<(usize, usize)>| {
+            for position in start..end {
+                let i = order[position];
+                let [_, top, right, bottom] = bounds[i];
+                for &j in &order[position + 1..] {
+                    let [left, other_top, _, other_bottom] = bounds[j];
+                    if left > right {
+                        break;
+                    }
+                    if top <= other_bottom
+                        && other_top <= bottom
+                        && lands[i].layers.iter().any(|layer| lands[j].layers.contains(layer))
+                        && contours[i].overlaps(&contours[j])
+                    {
+                        pairs.push((i, j));
+                    }
+                }
+            }
+        });
+        for batch in batches {
+            for (i, j) in batch {
+                visit(i, j);
+            }
+        }
+        return;
+    }
     for (position, &i) in order.iter().enumerate() {
         let [_, top, right, bottom] = bounds[i];
         for &j in &order[position + 1..] {

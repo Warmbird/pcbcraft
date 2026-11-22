@@ -154,7 +154,12 @@ quantiles with no target yet. The [local regression gate](performance-testing.md
 on Linux, Windows or macOS and fails regressions above 20 % while rejecting
 confounded or unmeasured evidence; shared-runner CI still enforces no wall-clock
 threshold, and dedicated three-platform performance CI remains a maintainer
-decision under #237. No envelope-size measurements are recorded here yet;
+decision under #237. Parallel DRC and board connectivity scaling can be measured
+on named hardware with `board_perf parallel`
+([Parallel DRC and connectivity scaling](performance-testing.md#parallel-drc-and-connectivity-scaling));
+WebAssembly builds fall back to single-threaded execution, and copper pour fill
+parallelism remains unimplemented until zone fill (#232, blocked by #231) exists.
+No envelope-size measurements are recorded here yet;
 the suite's rows stay **unmeasured** until a run on named hardware is added.
 
 No budget is relaxed by this change. The reference process's observed peak sampled

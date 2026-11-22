@@ -10,6 +10,7 @@
 use super::{
     clearance::{BoardGeometry, Object as Item},
     geometry::Contour,
+    pair_index::{Hit, Search},
     setup::LayerPurpose,
     track::Land,
     update::TerminalKey,
@@ -131,6 +132,31 @@ impl Findings {
             }
         }
     }
+    /// Merge a worker-local bounded findings buffer into this one, preserving exact totals,
+    /// per-kind counts and the canonical first `MAX_LISTED` page.
+    fn merge(&mut self, other: Self) {
+        let mut seq = self.total;
+        for (_, violation) in other.listed {
+            if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
+                continue;
+            }
+            let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), seq);
+            seq += 1;
+            if self.listed.len() < MAX_LISTED || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
+                self.listed.insert(key, violation);
+                if self.listed.len() > MAX_LISTED {
+                    self.listed.pop_last();
+                }
+            }
+        }
+        for (kind, count) in other.counts {
+            if kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
+                continue;
+            }
+            *self.counts.entry(kind).or_default() += count;
+        }
+        self.total = self.counts.values().sum();
+    }
     /// Produce the deterministic capped report after every phase has completed.
     fn finish(self, rules: Rules, sources: BTreeMap<String, super::rules::Source>) -> Report {
         Report { rules, sources, class_rules: None, violations: self.listed.into_values().collect(), counts: self.counts, total: self.total }
@@ -238,6 +264,13 @@ fn capture_class_rules(
 impl BoardView<'_> {
     /// Check this board against `rules` and return every finding, sorted by kind and position.
     pub fn check_design(self, rules: Rules) -> Report {
+        self.check_design_with_workers(rules, super::parallel::default_worker_count())
+    }
+
+    /// Check this board against `rules` using at most `workers` native threads (`0` selects all
+    /// logical cores; WebAssembly targets always run single-threaded). Results are deterministic
+    /// and identical across worker counts.
+    pub fn check_design_with_workers(self, rules: Rules, workers: usize) -> Report {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
         let base = json!(effective.values);
@@ -247,11 +280,11 @@ impl BoardView<'_> {
             }
         }
         effective.values = rules;
-        self.check_design_resolved(effective)
+        self.check_design_resolved_with_workers(effective, workers)
     }
 
     /// Sync and incremental checks retain identical request provenance and object policy.
-    fn check_design_resolved(self, effective: super::rules::Effective) -> Report {
+    fn check_design_resolved_with_workers(self, effective: super::rules::Effective, workers: usize) -> Report {
         let rules = effective.values;
         let mut found = Findings::default();
         if let Err(message) = self.require_linear_copper() {
@@ -269,7 +302,7 @@ impl BoardView<'_> {
             });
             return found.finish(rules, effective.sources);
         }
-        let geometry = BoardGeometry::new(self);
+        let (geometry, copper) = BoardGeometry::new_with_copper_and_workers(self, workers);
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let items = &geometry.items;
         self.check_dimensions(rules, class_rules.as_ref(), &mut found);
@@ -277,20 +310,9 @@ impl BoardView<'_> {
         self.check_shorts(&geometry.lands, &geometry.members, items, &mut found);
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
-        for decision in geometry.clearance_pairs(rules.clearance_nm, class_rules.as_ref()) {
-            if !decision.clearance_violation {
-                continue;
-            }
-            if let Some(i) = decision.first {
-                let (a, b) = (&items[i], &items[decision.second]);
-                let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
-                let mut names = vec![a.name.clone(), b.name.clone()];
-                names.sort();
-                found.push(Violation { kind: Kind::Clearance, message, at: midpoint(a.at, b.at), items: names, nets: Vec::new() });
-            }
-        }
+        check_clearance_with_workers(&geometry, rules.clearance_nm, class_rules.as_ref(), workers, &mut found);
 
-        if let Ok(ratsnest) = self.ratsnest() {
+        if let Ok(ratsnest) = self.ratsnest_with_copper_and_workers(&copper, workers) {
             for line in &ratsnest.lines {
                 found.push(Violation {
                     kind: Kind::Unconnected,
@@ -305,8 +327,8 @@ impl BoardView<'_> {
             }
         }
 
-        self.check_outline(items, rules, class_rules.as_ref(), &mut found);
-        self.check_courtyards(&mut found);
+        self.check_outline_with_workers(items, rules, class_rules.as_ref(), workers, &mut found);
+        self.check_courtyards_with_workers(workers, &mut found);
 
         let mut report = found.finish(rules, effective.sources);
         report.class_rules = class_rules;
@@ -448,6 +470,18 @@ impl BoardView<'_> {
     /// clearance from every outline segment. Penetration remains a finding at zero required
     /// clearance. Open outline paths still count as edges.
     fn check_outline(self, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+        self.check_outline_with_workers(items, rules, context, 1, found);
+    }
+
+    /// Outline check supporting multi-threaded evaluation over `items` on native targets.
+    fn check_outline_with_workers(
+        self,
+        items: &[Item],
+        rules: Rules,
+        context: Option<&super::class_rules::Context>,
+        workers: usize,
+        found: &mut Findings,
+    ) {
         let Outline { drawn, polygons, edges } = self.outline_edges();
         if polygons.is_empty() {
             if !items.is_empty() || drawn {
@@ -461,48 +495,137 @@ impl BoardView<'_> {
             }
             return;
         }
-        for item in items {
-            let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
-            let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
-            if !contains(&polygons, &item.contour) {
-                found.push(Violation {
-                    kind: Kind::OutsideBoard,
-                    message: format!("{subject} lies outside the Board Outline"),
-                    at: item.at,
-                    items: vec![item.name.clone()],
-                    nets: Vec::new(),
-                });
-                continue;
+        let active_workers = super::parallel::effective_workers(workers, items.len(), 512);
+        let check_slice = |slice: &[Item], target: &mut Findings| {
+            for item in slice {
+                let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
+                let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
+                if !contains(&polygons, &item.contour) {
+                    target.push(Violation {
+                        kind: Kind::OutsideBoard,
+                        message: format!("{subject} lies outside the Board Outline"),
+                        at: item.at,
+                        items: vec![item.name.clone()],
+                        nets: Vec::new(),
+                    });
+                    continue;
+                }
+                let (distance, crosses) = edge_gap(&edges, &item.contour);
+                if crosses || distance < rules.edge_clearance_nm as f64 {
+                    target.push(Violation {
+                        kind: Kind::EdgeClearance,
+                        message: if crosses {
+                            format!("{subject} crosses the Board Outline")
+                        } else {
+                            format!(
+                                "{subject} is {} from the board edge, below the {} rule",
+                                mm(distance.max(0.)),
+                                mm(rules.edge_clearance_nm as f64)
+                            )
+                        },
+                        at: item.at,
+                        items: vec![item.name.clone()],
+                        nets: Vec::new(),
+                    });
+                }
             }
-            let (distance, crosses) = edge_gap(&edges, &item.contour);
-            if crosses || distance < rules.edge_clearance_nm as f64 {
-                found.push(Violation {
-                    kind: Kind::EdgeClearance,
-                    message: if crosses {
-                        format!("{subject} crosses the Board Outline")
-                    } else {
-                        format!("{subject} is {} from the board edge, below the {} rule", mm(distance.max(0.)), mm(rules.edge_clearance_nm as f64))
-                    },
-                    at: item.at,
-                    items: vec![item.name.clone()],
-                    nets: Vec::new(),
-                });
+        };
+        if active_workers > 1 {
+            let partials = super::parallel::fold_workers(active_workers, items.len(), 256, |start, end, local: &mut Findings| {
+                check_slice(&items[start..end], local);
+            });
+            for local in partials {
+                found.merge(local);
             }
+        } else {
+            check_slice(items, found);
         }
     }
 
     /// Report same-side footprints whose courtyard interiors overlap, through the checker shared
     /// with the resumable job. Touching courtyards pass; unsupported geometry is compared by its
     /// bounds and reported as conservative. Pairs follow placement order.
-    fn check_courtyards(self, found: &mut Findings) {
+    fn check_courtyards_with_workers(self, workers: usize, found: &mut Findings) {
         let courtyards: Vec<_> = self.footprints().filter_map(|footprint| courtyard::Courtyard::capture(&footprint)).collect();
-        for (i, a) in courtyards.iter().enumerate() {
-            for b in &courtyards[i + 1..] {
-                if let Some(violation) = a.overlap(b) {
-                    found.push(violation);
+        let active_workers = super::parallel::effective_workers(workers, courtyards.len(), 64);
+        if active_workers > 1 {
+            let partials = super::parallel::fold_workers(active_workers, courtyards.len(), 16, |start, end, local: &mut Findings| {
+                for i in start..end {
+                    let a = &courtyards[i];
+                    for b in &courtyards[i + 1..] {
+                        if let Some(violation) = a.overlap(b) {
+                            local.push(violation);
+                        }
+                    }
+                }
+            });
+            for local in partials {
+                found.merge(local);
+            }
+        } else {
+            for (i, a) in courtyards.iter().enumerate() {
+                for b in &courtyards[i + 1..] {
+                    if let Some(violation) = a.overlap(b) {
+                        found.push(violation);
+                    }
                 }
             }
         }
+    }
+}
+
+/// Evaluate all copper/mechanical clearance pairs across `workers` native threads, sharing one
+/// immutable four-axis bounds index and merging bounded per-worker findings deterministically.
+fn check_clearance_with_workers(
+    geometry: &BoardGeometry,
+    clearance_nm: i64,
+    class_rules: Option<&super::class_rules::Context>,
+    workers: usize,
+    found: &mut Findings,
+) {
+    let items = &geometry.items;
+    let active_workers = super::parallel::effective_workers(workers, items.len(), 256);
+    if active_workers <= 1 {
+        for decision in geometry.clearance_pairs(clearance_nm, class_rules) {
+            if !decision.clearance_violation {
+                continue;
+            }
+            if let Some(i) = decision.first {
+                let (a, b) = (&items[i], &items[decision.second]);
+                let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
+                let mut names = vec![a.name.clone(), b.name.clone()];
+                names.sort();
+                found.push(Violation { kind: Kind::Clearance, message, at: midpoint(a.at, b.at), items: names, nets: Vec::new() });
+            }
+        }
+        return;
+    }
+    let (index, broad_clearance) = geometry.clearance_index(clearance_nm, class_rules);
+    let partials = super::parallel::fold_workers(active_workers, items.len(), 256, |start, end, local: &mut Findings| {
+        let mut search = Search::default();
+        for source in start..end {
+            index.begin(&mut search, broad_clearance);
+            loop {
+                match index.next(source, &mut search) {
+                    Hit::Pending => continue,
+                    Hit::Done => break,
+                    Hit::Candidate(lower) => {
+                        if let Some(decision) = geometry.clearance_decision(lower, source, clearance_nm, class_rules)
+                            && decision.clearance_violation
+                        {
+                            let (a, b) = (&items[lower], &items[source]);
+                            let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
+                            let mut names = vec![a.name.clone(), b.name.clone()];
+                            names.sort();
+                            local.push(Violation { kind: Kind::Clearance, message, at: midpoint(a.at, b.at), items: names, nets: Vec::new() });
+                        }
+                    }
+                }
+            }
+        }
+    });
+    for local in partials {
+        found.merge(local);
     }
 }
 
@@ -595,8 +718,15 @@ impl BoardView<'_> {
 impl Session {
     /// Validate the board address and rules, then report findings without editing anything.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
+        self.check_design_with_workers(params, super::parallel::default_worker_count())
+    }
+
+    /// Validate the board address and rules, then run the design check using at most `workers`
+    /// native threads (`0` selects all logical cores; WebAssembly always runs single-threaded).
+    /// Read-only: changes nothing and leaves undo untouched.
+    pub fn check_design_with_workers(&self, params: &Value, workers: usize) -> Result<Value, CommandError> {
         let (view, effective) = self.design_check_inputs(params)?;
-        Ok(json!(view.check_design_resolved(effective)))
+        Ok(json!(view.check_design_resolved_with_workers(effective, workers)))
     }
 
     /// Refuse a design check's bad board address or rules without running the check, so the
@@ -630,6 +760,9 @@ pub(crate) mod contour_tests;
 
 #[cfg(test)]
 pub(crate) mod short_tests;
+
+#[cfg(test)]
+pub(crate) mod parallel_tests;
 
 mod courtyard;
 

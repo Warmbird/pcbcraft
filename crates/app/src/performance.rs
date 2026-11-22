@@ -9,6 +9,7 @@ pub mod budget;
 pub mod checker;
 mod envelope;
 mod fixture;
+pub mod parallel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pointer;
 #[cfg(not(target_arch = "wasm32"))]
@@ -850,5 +851,39 @@ mod tests {
         let mut unlabeled = environment();
         unlabeled.hardware.clear();
         assert!(run(&artifact, unlabeled, 1).is_err());
+    }
+
+    /// Parallel scaling harness verifies byte-equal DRC JSON and identical copper/ratsnest
+    /// results across thread counts while reporting pour fill as not implemented yet.
+    #[test]
+    fn parallel_harness_verifies_identical_results_and_reports_speedup() {
+        let artifact = generate("reference-v1", "test").unwrap();
+        let report = parallel::run(&artifact, environment(), 2, 8).unwrap();
+        assert_eq!(report["schema"], parallel::SCHEMA);
+        assert_eq!(report["requested_threads"], 8);
+        assert_eq!(report["pour_fill"]["status"], "not_implemented");
+        let scaling = report["scaling"].as_array().unwrap();
+        assert_eq!(scaling.len(), 3);
+        for row in scaling {
+            assert_eq!(row["identical_results"], true);
+            assert_eq!(row["target_speedup"], parallel::TARGET_SPEEDUP);
+        }
+        assert!(parallel::run(&artifact, environment(), 0, 8).is_err());
+        assert!(parallel::run(&artifact, environment(), 1, 0).is_err());
+        assert!(parallel::run(&artifact, environment(), 1, 257).is_err());
+    }
+
+    /// Envelope-board 8-thread vs 1-thread scaling check; run in release mode to measure
+    /// wall-clock speedup on the target host without gating debug CI.
+    #[test]
+    #[ignore = "envelope-v1 multi-core scaling benchmark; run in release mode"]
+    fn envelope_parallel_drc_and_connectivity_scaling() {
+        let artifact = generate("envelope-v1", "test").unwrap();
+        let report = parallel::run(&artifact, environment(), 3, 8).unwrap();
+        assert_eq!(report["schema"], parallel::SCHEMA);
+        assert_eq!(report["pour_fill"]["status"], "not_implemented");
+        for row in report["scaling"].as_array().unwrap() {
+            assert_eq!(row["identical_results"], true);
+        }
     }
 }

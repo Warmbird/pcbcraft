@@ -1,0 +1,173 @@
+//! Multi-core scaling diagnostics for read-only DRC and board connectivity.
+//!
+//! Compares single-threaded (`workers = 1`) and multi-threaded (`workers = threads`) runs on
+//! one immutable saved artifact, verifying byte-equal JSON DRC reports and identical copper
+//! island / ratsnest outputs outside the timed boundaries. Copper pour fill is reported as
+//! not implemented yet because zone fill (#232) does not exist upstream.
+
+use super::{Environment, Metric, Result, clock_ms, digest, load_artifact};
+use pcbcraft_engine::{Session, board::parallel::default_worker_count, persistence::decode_packed};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+/// Schema identifier for parallel scaling reports.
+pub const SCHEMA: &str = "pcbcraft-parallel-performance/1";
+
+/// Target speedup ratio for 8-core vs 1-core runs on an `envelope-v1` board (reported as a
+/// target alongside the measured ratio, never assumed).
+pub const TARGET_SPEEDUP: f64 = 4.0;
+
+fn speedup(single_ms: f64, multi_ms: f64) -> Option<f64> {
+    (single_ms.is_finite() && multi_ms.is_finite() && multi_ms > 0.0).then_some(single_ms / multi_ms)
+}
+
+fn scaling_row(operation: &str, single: &Metric, multi: &Metric) -> serde_json::Value {
+    let ratio_p50 = speedup(single.p50_ms, multi.p50_ms);
+    let ratio_p95 = speedup(single.p95_ms, multi.p95_ms);
+    json!({
+        "operation": operation,
+        "single_p50_ms": single.p50_ms,
+        "multi_p50_ms": multi.p50_ms,
+        "single_p95_ms": single.p95_ms,
+        "multi_p95_ms": multi.p95_ms,
+        "speedup_p50": ratio_p50,
+        "speedup_p95": ratio_p95,
+        "target_speedup": TARGET_SPEEDUP,
+        "meets_target_p50": ratio_p50.is_some_and(|ratio| ratio >= TARGET_SPEEDUP),
+        "meets_target_p95": ratio_p95.is_some_and(|ratio| ratio >= TARGET_SPEEDUP),
+        "identical_results": true,
+    })
+}
+
+/// Measure 1-thread vs `threads` DRC and board connectivity on one saved artifact, verifying
+/// byte-equal DRC JSON and identical copper/ratsnest results on every iteration without
+/// mutating the session or undo history.
+pub fn run(artifact_json: &str, environment: Environment, iterations: usize, threads: usize) -> Result<serde_json::Value> {
+    environment.validate()?;
+    if !(1..=1000).contains(&iterations) {
+        return Err("parallel iterations must be between 1 and 1000".into());
+    }
+    if !(1..=256).contains(&threads) {
+        return Err("parallel thread count must be between 1 and 256".into());
+    }
+    let artifact = load_artifact(artifact_json)?;
+    let source = decode_packed(&artifact.project)?.project;
+    let source_view = source.board_view(artifact.board).ok_or("fixture board target does not exist")?;
+    let geometry = json!({
+        "symbols": source.all_symbols().count(),
+        "sheets": source.sheets().len(),
+        "tracks": source_view.tracks().len(),
+        "vias": source_view.vias().len(),
+        "footprints": source_view.footprints().count(),
+    });
+    let params = json!({"board": artifact.board.board});
+    let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+
+    for iteration in 0..iterations {
+        let project = decode_packed(&artifact.project)?.project;
+        let mut session = Session::default();
+        session.open_snapshot(project.clone());
+        let before_revision = session.revision();
+        let view = project.board_view(artifact.board).ok_or("fixture board target does not exist")?;
+
+        // Alternate 1-thread and multi-thread order across iterations to reduce thermal drift.
+        let (drc_1, drc_n) = if iteration.is_multiple_of(2) {
+            let t0 = clock_ms();
+            let r1 = session.check_design_with_workers(&params, 1).map_err(|e| e.to_string())?;
+            samples.entry("drc.1_thread".into()).or_default().push(clock_ms() - t0);
+            let t1 = clock_ms();
+            let rn = session.check_design_with_workers(&params, threads).map_err(|e| e.to_string())?;
+            samples.entry("drc.multi_thread".into()).or_default().push(clock_ms() - t1);
+            (r1, rn)
+        } else {
+            let t1 = clock_ms();
+            let rn = session.check_design_with_workers(&params, threads).map_err(|e| e.to_string())?;
+            samples.entry("drc.multi_thread".into()).or_default().push(clock_ms() - t1);
+            let t0 = clock_ms();
+            let r1 = session.check_design_with_workers(&params, 1).map_err(|e| e.to_string())?;
+            samples.entry("drc.1_thread".into()).or_default().push(clock_ms() - t0);
+            (r1, rn)
+        };
+        if serde_json::to_string(&drc_1).map_err(|e| e.to_string())? != serde_json::to_string(&drc_n).map_err(|e| e.to_string())? {
+            return Err("parallel DRC report differs from single-threaded report".into());
+        }
+        if session.revision() != before_revision {
+            return Err("parallel DRC changed session revision".into());
+        }
+
+        let (copper_1, copper_n) = if iteration.is_multiple_of(2) {
+            let t0 = clock_ms();
+            let c1 = view.copper_with_workers(1)?;
+            samples.entry("connectivity.copper.1_thread".into()).or_default().push(clock_ms() - t0);
+            let t1 = clock_ms();
+            let cn = view.copper_with_workers(threads)?;
+            samples.entry("connectivity.copper.multi_thread".into()).or_default().push(clock_ms() - t1);
+            (c1, cn)
+        } else {
+            let t1 = clock_ms();
+            let cn = view.copper_with_workers(threads)?;
+            samples.entry("connectivity.copper.multi_thread".into()).or_default().push(clock_ms() - t1);
+            let t0 = clock_ms();
+            let c1 = view.copper_with_workers(1)?;
+            samples.entry("connectivity.copper.1_thread".into()).or_default().push(clock_ms() - t0);
+            (c1, cn)
+        };
+        if copper_1 != copper_n {
+            return Err("parallel copper connectivity differs from single-threaded result".into());
+        }
+
+        let (ratsnest_1, ratsnest_n) = if iteration.is_multiple_of(2) {
+            let t0 = clock_ms();
+            let n1 = view.ratsnest_with_workers(1)?;
+            samples.entry("connectivity.ratsnest.1_thread".into()).or_default().push(clock_ms() - t0);
+            let t1 = clock_ms();
+            let nn = view.ratsnest_with_workers(threads)?;
+            samples.entry("connectivity.ratsnest.multi_thread".into()).or_default().push(clock_ms() - t1);
+            (n1, nn)
+        } else {
+            let t1 = clock_ms();
+            let nn = view.ratsnest_with_workers(threads)?;
+            samples.entry("connectivity.ratsnest.multi_thread".into()).or_default().push(clock_ms() - t1);
+            let t0 = clock_ms();
+            let n1 = view.ratsnest_with_workers(1)?;
+            samples.entry("connectivity.ratsnest.1_thread".into()).or_default().push(clock_ms() - t0);
+            (n1, nn)
+        };
+        if ratsnest_1 != ratsnest_n {
+            return Err("parallel ratsnest differs from single-threaded result".into());
+        }
+    }
+
+    let metrics: Vec<Metric> = samples.into_iter().map(|(id, values)| Metric::new(&id, values)).collect();
+    let find = |id: &str| metrics.iter().find(|metric| metric.id == id).ok_or_else(|| format!("missing parallel metric {id}"));
+    let scaling = vec![
+        scaling_row("drc", find("drc.1_thread")?, find("drc.multi_thread")?),
+        scaling_row("connectivity.copper", find("connectivity.copper.1_thread")?, find("connectivity.copper.multi_thread")?),
+        scaling_row("connectivity.ratsnest", find("connectivity.ratsnest.1_thread")?, find("connectivity.ratsnest.multi_thread")?),
+    ];
+
+    Ok(json!({
+        "schema": SCHEMA,
+        "environment": environment,
+        "target": if cfg!(target_arch = "wasm32") { "browser-parallel-cpu" } else { "native-parallel-cpu" },
+        "debug_assertions": cfg!(debug_assertions),
+        "available_parallelism": default_worker_count(),
+        "requested_threads": threads,
+        "artifact_sha256": digest(artifact_json.as_bytes()),
+        "project_sha256": artifact.project_sha256,
+        "recipe": artifact.recipe,
+        "iterations": iterations,
+        "geometry": geometry,
+        "metrics": metrics,
+        "scaling": scaling,
+        "pour_fill": {
+            "status": "not_implemented",
+            "reason": "copper pour fill is not implemented yet (#232 blocked by #231); only authored zone outlines exist",
+        },
+        "correctness": "byte-equal DRC JSON, identical copper islands and ratsnest, unchanged revision",
+        "unmeasured": [
+            "copper pour fill parallelism (not implemented yet; #232 blocked by #231)",
+            "compositor presentation and process memory",
+        ],
+    }))
+}
