@@ -113,8 +113,13 @@ open symbol, without creating pins, altering symbol history or writing to disk.
 with its stated electrical type. Pins stay on the 1.27 mm grid within 12.7 mm of the
 unit center, so a unit side holds at most 17 pins (21 when the neighboring sides
 are empty); a larger side is refused with the unit and side named, and the preview
-reply reports it as `generation_error` with `can_generate` false. Re-import
-diffing remains a subsequent step.
+reply reports it as `generation_error` with `can_generate` false. Passing an
+existing symbol `item` to `library.preview_pin_table` (or reopening the pin-table
+dialog on an existing symbol) previews the re-import without editing the symbol.
+The diff matches pins by terminal number and reports added, removed and modified
+pins (name, electrical type, unit or side), unit additions and removals, and
+existing `(unit, object)` primitive references. `has_terminal_number_changes`
+flags additions or removals so renumbering can be reviewed separately in Remap pins.
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective
