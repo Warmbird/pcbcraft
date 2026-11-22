@@ -151,8 +151,7 @@ fn the_reader_follows_the_published_drill_and_rout_modes() {
     assert_eq!(drill.hits, [(500, [1_000, 2_000])]);
     assert_eq!(drill.routs, [(500, [[0, 0], [1_500, -250]])]);
     let hit_in_rout_mode = "M48\nMETRIC\nT1C0.500\n%\nG90\nT1\nG00X0.000Y0.000\nX1.000Y2.000\nM30\n";
-    let refusal = std::panic::catch_unwind(|| xnc::parse(hit_in_rout_mode)).unwrap_err();
-    let message = refusal.downcast_ref::<String>().expect("a formatted refusal");
+    let message = xnc::try_parse(hit_in_rout_mode).unwrap_err();
     assert!(message.contains("drill hit outside drill mode: X1.000Y2.000"), "{message}");
 }
 

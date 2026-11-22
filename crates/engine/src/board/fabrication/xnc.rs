@@ -19,17 +19,25 @@ pub(crate) struct Drill {
 }
 
 /// Read a metric value with exactly three decimals, as the writer emits, in micrometres.
-fn micrometres(text: &str) -> i64 {
-    let (whole, fraction) = text.split_once('.').unwrap_or_else(|| panic!("no decimal point in {text}"));
-    assert_eq!(fraction.len(), 3, "{text}");
-    let magnitude = whole.trim_start_matches('-').parse::<i64>().unwrap() * 1_000 + fraction.parse::<i64>().unwrap();
-    if whole.starts_with('-') { -magnitude } else { magnitude }
+fn micrometres(text: &str) -> Result<i64, String> {
+    let Some((whole, fraction)) = text.split_once('.') else {
+        return Err(format!("no decimal point in {text}"));
+    };
+    if fraction.len() != 3 {
+        return Err(format!("expected three decimals in {text}"));
+    }
+    let whole_val = whole.trim_start_matches('-').parse::<i64>().map_err(|_| format!("invalid number {text}"))?;
+    let frac_val = fraction.parse::<i64>().map_err(|_| format!("invalid fraction {text}"))?;
+    let magnitude = whole_val * 1_000 + frac_val;
+    Ok(if whole.starts_with('-') { -magnitude } else { magnitude })
 }
 
 /// Read `X<x>Y<y>` with nothing after it.
-fn point(text: &str) -> [i64; 2] {
-    let (x, y) = text.strip_prefix('X').and_then(|rest| rest.split_once('Y')).unwrap_or_else(|| panic!("coordinate {text}"));
-    [micrometres(x), micrometres(y)]
+fn point(text: &str) -> Result<[i64; 2], String> {
+    let Some((x, y)) = text.strip_prefix('X').and_then(|rest| rest.split_once('Y')) else {
+        return Err(format!("coordinate {text}"));
+    };
+    Ok([micrometres(x)?, micrometres(y)?])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,10 +47,12 @@ enum Mode {
     Rout,
 }
 
-/// Parse a complete file: header, body and a final `M30`.
-pub(crate) fn parse(text: &str) -> Drill {
+/// Parse a complete file: header, body and a final `M30`, returning an error on invalid input.
+pub(crate) fn try_parse(text: &str) -> Result<Drill, String> {
     let mut lines = text.lines();
-    assert_eq!(lines.next(), Some("M48"), "start of header");
+    if lines.next() != Some("M48") {
+        return Err("start of header".to_owned());
+    }
     let mut drill = Drill::default();
     let mut metric = false;
     for line in lines.by_ref() {
@@ -52,58 +62,100 @@ pub(crate) fn parse(text: &str) -> Drill {
             "FMAT,2" => {}
             _ if line.starts_with(';') => {}
             _ => {
-                let (tool, diameter) = line.strip_prefix('T').and_then(|rest| rest.split_once('C')).unwrap_or_else(|| panic!("header {line}"));
-                assert!(drill.tools.insert(tool.parse().unwrap(), micrometres(diameter)).is_none(), "tool declared twice: {line}");
+                let Some((tool, diameter)) = line.strip_prefix('T').and_then(|rest| rest.split_once('C')) else {
+                    return Err(format!("header {line}"));
+                };
+                let number = tool.parse().map_err(|_| format!("tool number {line}"))?;
+                if drill.tools.insert(number, micrometres(diameter)?).is_some() {
+                    return Err(format!("tool declared twice: {line}"));
+                }
             }
         }
     }
-    assert!(metric, "set unit");
+    if !metric {
+        return Err("set unit".to_owned());
+    }
     let (mut mode, mut tool, mut current, mut down, mut ended) = (Mode::Unset, None, None, false, false);
     for line in lines {
-        assert!(!ended, "data after M30: {line}");
-        let diameter = |tool: Option<u32>| drill.tools[&tool.expect("a selected tool")];
+        if ended {
+            return Err(format!("data after M30: {line}"));
+        }
+        let diameter = |tool: Option<u32>| -> Result<i64, String> {
+            let number = tool.ok_or_else(|| "a selected tool".to_owned())?;
+            drill.tools.get(&number).copied().ok_or_else(|| format!("undeclared tool T{number}"))
+        };
         match line {
-            "G90" => assert_eq!(mode, Mode::Unset),
+            "G90" => {
+                if mode != Mode::Unset {
+                    return Err(format!("G90 after mode set: {mode:?}"));
+                }
+            }
             "G05" => {
-                assert!(!down, "G05 with the tool down");
+                if down {
+                    return Err("G05 with the tool down".to_owned());
+                }
                 mode = Mode::Drill;
             }
             "M15" => {
-                assert!(mode == Mode::Rout && !down && current.is_some(), "M15 outside a rout start");
+                if mode != Mode::Rout || down || current.is_none() {
+                    return Err("M15 outside a rout start".to_owned());
+                }
                 down = true;
             }
             "M16" => {
-                assert!(down, "M16 with the tool up");
+                if !down {
+                    return Err("M16 with the tool up".to_owned());
+                }
                 down = false;
             }
             "M30" => {
-                assert!(!down, "M30 with the tool down");
+                if down {
+                    return Err("M30 with the tool down".to_owned());
+                }
                 ended = true;
             }
             _ if line.starts_with('T') => {
-                assert!(!down, "tool change with the tool down");
-                let number = line[1..].parse().unwrap();
-                assert!(drill.tools.contains_key(&number), "undeclared {line}");
+                if down {
+                    return Err("tool change with the tool down".to_owned());
+                }
+                let number = line[1..].parse().map_err(|_| format!("tool number {line}"))?;
+                if !drill.tools.contains_key(&number) {
+                    return Err(format!("undeclared {line}"));
+                }
                 tool = Some(number);
             }
             _ if line.starts_with("G00") => {
-                assert!(!down, "G00 with the tool down");
+                if down {
+                    return Err("G00 with the tool down".to_owned());
+                }
                 mode = Mode::Rout;
-                current = Some(point(&line[3..]));
+                current = Some(point(&line[3..])?);
             }
             _ if line.starts_with("G01") => {
-                assert!(mode == Mode::Rout && down, "G01 with the tool up");
-                let end = point(&line[3..]);
-                drill.routs.push((diameter(tool), [current.unwrap(), end]));
+                if mode != Mode::Rout || !down {
+                    return Err("G01 with the tool up".to_owned());
+                }
+                let start = current.ok_or_else(|| "G01 without a start point".to_owned())?;
+                let end = point(&line[3..])?;
+                drill.routs.push((diameter(tool)?, [start, end]));
                 current = Some(end);
             }
             _ if line.starts_with('X') => {
-                assert_eq!(mode, Mode::Drill, "drill hit outside drill mode: {line}");
-                drill.hits.push((diameter(tool), point(line)));
+                if mode != Mode::Drill {
+                    return Err(format!("drill hit outside drill mode: {line}"));
+                }
+                drill.hits.push((diameter(tool)?, point(line)?));
             }
-            _ => panic!("command outside the subset: {line}"),
+            _ => return Err(format!("command outside the subset: {line}")),
         }
     }
-    assert!(ended, "end of file");
-    drill
+    if !ended {
+        return Err("end of file".to_owned());
+    }
+    Ok(drill)
+}
+
+/// Parse a complete file: header, body and a final `M30`.
+pub(crate) fn parse(text: &str) -> Drill {
+    try_parse(text).unwrap_or_else(|error| panic!("{error}"))
 }
