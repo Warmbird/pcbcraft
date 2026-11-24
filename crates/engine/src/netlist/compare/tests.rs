@@ -643,3 +643,178 @@ fn report_budget_counts_escaping_and_shares_rows() {
     assert!(compare_with_budget(&design, &found, 4_096, 2).is_ok());
     assert!(matches!(compare_with_budget(&design, &found, 4_096, 1), Err(CommandError::Unavailable(_))));
 }
+
+/// A five-net schematic netlist written by hand: U1 (six terminals) and R1, with U1.3 on N1,
+/// or on N2 when `moved`. Every net keeps its persistent ID, so the move is named exactly.
+fn five_nets(moved: bool) -> String {
+    let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let part = |id: &str, reference: &str, count: u32| {
+        let terminals: Vec<Value> = (1..=count).map(|n| json!({"terminal":n.to_string(),"name":null,"electrical_type":"passive"})).collect();
+        json!({"id":id,"kind":"part","reference":reference,"value":"","definition":{"library":"test","id":reference,"revision":1},
+            "units":[],"terminals":terminals})
+    };
+    let at = |part: &str, terminal: &str| json!({"part":part,"terminal":terminal});
+    let (u1, r1) = ("component-1", "component-2");
+    let mut n1 = vec![at(u1, "1"), at(r1, "1")];
+    let mut n2 = vec![at(u1, "2"), at(r1, "2")];
+    let target = if moved { &mut n2 } else { &mut n1 };
+    target.push(at(u1, "3"));
+    let nets: Vec<Value> = [n1, n2, vec![at(u1, "4")], vec![at(u1, "5")], vec![at(u1, "6")]]
+        .into_iter()
+        .zip(1..)
+        .map(|(terminals, n)| json!({"id":id(n),"name":format!("N{n}"),"names":[format!("N{n}")],"terminals":terminals}))
+        .collect();
+    json!({"format":"pcbcraft-netlist/1","project":{"id":id(99),"name":"Five nets"},"basis":"schematic",
+        "components":[part(u1, "U1", 6), part(r1, "R1", 2)],"nets":nets,"unconnected":[]})
+    .to_string()
+}
+
+/// Run a multi-input comparison through execute and apply; neither edits the session.
+fn run_inputs(s: &mut Session, params: Value) -> Value {
+    let revision = s.revision();
+    let result = s.execute(COMPARE_NETLIST, &params).unwrap();
+    assert_eq!(result["revision"], json!(revision));
+    assert_eq!(s.apply(COMPARE_NETLIST, &params).unwrap(), revision);
+    result["comparison"].clone()
+}
+
+/// Statuses of a net or terminal row as plain strings.
+fn statuses(row: &Value) -> Vec<&str> {
+    row["status"].as_array().unwrap().iter().map(|status| status.as_str().unwrap()).collect()
+}
+
+/// The row of the terminal `part.terminal` in a full report's net row.
+fn terminal_row<'a>(net: &'a Value, part: &str, terminal: &str) -> &'a Value {
+    net["terminals"].as_array().unwrap().iter().find(|row| row["part"] == part && row["terminal"] == terminal).unwrap()
+}
+
+/// Three files, no open project: copy A equals the reference and copy B moves U1.3 to N2. Only B
+/// differs, naming that terminal; in the full report N1 differs only in B, where U1.3 is missing
+/// from it, and N2 lists U1.3 as only B's.
+#[test]
+fn compare_three_exports_one_differs() {
+    let mut s = Session::default();
+    let (reference, moved) = (five_nets(false), five_nets(true));
+    let params = json!({"inputs":[{"netlist":reference},{"netlist":reference},{"netlist":moved}],"report":"full"});
+    let result = run_inputs(&mut s, params);
+    assert_eq!((&result["matches"], &result["identical"]), (&json!(false), &json!(false)));
+    let comparisons = result["comparisons"].as_array().unwrap();
+    assert_eq!(comparisons.len(), 2);
+    assert_eq!((&comparisons[0]["matches"], &comparisons[0]["identical"]), (&json!(true), &json!(true)));
+    assert_eq!(kinds(&comparisons[1]["differences"]), vec!["terminal_moved"]);
+    let row = &comparisons[1]["differences"][0];
+    assert_eq!((&row["part"], &row["terminal"]), (&json!("component-1"), &json!("3")));
+    assert_eq!(row["expected"]["net"]["index"], 0);
+    assert_eq!(row["found"]["net"]["index"], 1);
+
+    let nets = result["nets"].as_array().unwrap();
+    assert_eq!(nets.len(), 5);
+    assert_eq!(nets[0]["name"], "N1");
+    assert_eq!(nets[0]["indices"], json!([0, 0, 0]));
+    assert_eq!(statuses(&nets[0]), vec!["same", "same", "differs"]);
+    assert_eq!(statuses(terminal_row(&nets[0], "component-1", "3")), vec!["same", "same", "missing"]);
+    assert_eq!(statuses(terminal_row(&nets[0], "component-1", "1")), vec!["same", "same", "same"]);
+    assert_eq!(statuses(&nets[1]), vec!["same", "same", "differs"]);
+    assert_eq!(statuses(terminal_row(&nets[1], "component-1", "3")), vec!["missing", "same", "differs"]);
+    for net in &nets[2..] {
+        assert_eq!(statuses(net), vec!["same", "same", "same"], "{net}");
+    }
+}
+
+/// Identical inputs give a full report with all five nets and every terminal the same, and no
+/// differences or notes; the summary leaves the tree out.
+#[test]
+fn compare_full_report_lists_every_net() {
+    let mut s = Session::default();
+    let text = five_nets(false);
+    let result = run_inputs(&mut s, json!({"inputs":[{"netlist":text},{"netlist":text}],"report":"full"}));
+    assert_eq!((&result["matches"], &result["identical"]), (&json!(true), &json!(true)));
+    assert_eq!(result["comparisons"][0]["differences"], json!([]));
+    assert_eq!(result["comparisons"][0]["notes"], json!([]));
+    let nets = result["nets"].as_array().unwrap();
+    let names: Vec<_> = nets.iter().map(|net| net["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["N1", "N2", "N3", "N4", "N5"]);
+    let mut terminals = 0;
+    for net in nets {
+        assert_eq!(statuses(net), vec!["same", "same"], "{net}");
+        for row in net["terminals"].as_array().unwrap() {
+            assert_eq!(statuses(row), vec!["same", "same"], "{row}");
+            terminals += 1;
+        }
+    }
+    assert_eq!(terminals, 8);
+    for summary in [json!({"inputs":[{"netlist":text},{"netlist":text}]}), json!({"inputs":[{"netlist":text},{"netlist":text}],"report":"summary"})] {
+        let result = run_inputs(&mut s, summary);
+        assert_eq!(result["matches"], true);
+        assert!(result.get("nets").is_none(), "{result}");
+    }
+}
+
+/// `"open"` stands for the open project, compared as the export would be; the single-file form
+/// keeps its report shape and gains the tree only when asked.
+#[test]
+fn inputs_accept_the_open_project() {
+    let Fixture { mut session, u1, .. } = fixture();
+    let text = exported(&mut session);
+    let mut edited: Value = serde_json::from_str(&text).unwrap();
+    let to = net_of(&edited, &u1, "1");
+    move_terminal(&mut edited, &u1, "2", to);
+    let result = run_inputs(&mut session, json!({"inputs":["open",{"netlist":text},{"netlist":edited.to_string()}]}));
+    assert_eq!(result["comparisons"][0]["identical"], true);
+    assert_eq!(kinds(&result["comparisons"][1]["differences"]), vec!["terminal_moved"]);
+    let single = run_inputs(&mut session, json!({"netlist":text,"report":"full"}));
+    assert_eq!(single["matches"], true);
+    assert_eq!(single["nets"].as_array().unwrap().len(), 4);
+    assert!(run(&mut session, &text).get("nets").is_none());
+    let error = Session::default().execute(COMPARE_NETLIST, &json!({"inputs":["open",{"netlist":text}]})).unwrap_err();
+    assert!(error.to_string().contains("no project is open"), "{error}");
+}
+
+/// One input is refused as invalid parameters, through execute and apply alike; two is the
+/// fewest accepted.
+#[test]
+fn compare_refuses_single_input() {
+    let mut s = Session::default();
+    let text = five_nets(false);
+    let params = json!({"inputs":[{"netlist":text}]});
+    let error = s.execute(COMPARE_NETLIST, &params).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+    assert!(error.to_string().contains("2 to 8 inputs"), "{error}");
+    assert_eq!(s.apply(COMPARE_NETLIST, &params).unwrap_err(), error);
+    let one = vec![Input::Document(Box::new(Netlist::parse(&text).unwrap()))];
+    assert!(matches!(compare_inputs(one, Detail::Summary), Err(CommandError::InvalidParams(_))));
+    assert_eq!(run_inputs(&mut s, json!({"inputs":[{"netlist":text},{"netlist":text}]}))["matches"], true);
+    for params in [json!({}), json!({"netlist":text,"inputs":[{"netlist":text},{"netlist":text}]})] {
+        let error = s.execute(COMPARE_NETLIST, &params).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+        assert!(error.to_string().contains("needs `netlist` or `inputs`"), "{error}");
+    }
+    for (params, says) in [
+        (json!({"inputs":[{"netlist":text},"closed"]}), "2 to 8 inputs"),
+        (json!({"inputs":[{"netlist":text},{"netlist":text,"extra":1}]}), "2 to 8 inputs"),
+        (json!({"inputs":[{"netlist":text},{"netlist":"{}"}]}), "input 1: invalid netlist"),
+        (json!({"inputs":[{"netlist":text},{"netlist":text}],"report":"tree"}), "summary or full"),
+    ] {
+        let error = s.execute(COMPARE_NETLIST, &params).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+        assert!(error.to_string().contains(says), "{error} for {params}");
+    }
+}
+
+/// Nine inputs are refused as invalid parameters before any is read; eight is the most accepted.
+#[test]
+fn compare_refuses_nine_inputs() {
+    let mut s = Session::default();
+    let text = five_nets(false);
+    let list = |count: usize| Value::Array(vec![json!({"netlist":text}); count]);
+    let params = json!({"inputs":list(MAX_INPUTS + 1)});
+    let error = s.execute(COMPARE_NETLIST, &params).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+    assert!(error.to_string().contains("2 to 8 inputs"), "{error}");
+    assert_eq!(s.apply(COMPARE_NETLIST, &params).unwrap_err(), error);
+    let nine = (0..=MAX_INPUTS).map(|_| Input::Document(Box::new(Netlist::parse(&text).unwrap()))).collect();
+    assert!(matches!(compare_inputs(nine, Detail::Summary), Err(CommandError::InvalidParams(_))));
+    let result = run_inputs(&mut s, json!({"inputs":list(MAX_INPUTS),"report":"full"}));
+    assert_eq!(result["comparisons"].as_array().unwrap().len(), MAX_INPUTS - 1);
+    assert_eq!(statuses(&result["nets"][0]), vec!["same"; MAX_INPUTS]);
+}

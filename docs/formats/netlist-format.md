@@ -241,12 +241,56 @@ renamed or reordered therefore matches, with the renames as notes. Reordering th
 component, terminal, net or pad lists alone can leave both result lists empty while
 `identical` is false.
 
+### Comparing several netlists
+
+Instead of `netlist`, pass `inputs`: a list of 2 to 8 inputs, each `"open"` (the
+open project, as it exports now) or `{"netlist": text}`. Passing both, or
+neither, is refused. The first input is the reference and every other input is
+compared with it, so two files can be compared with no project open. `"open"`
+follows the first file's basis: the project netlist, or the accepted netlist of
+the board an accepted file names. Each text has the same 8 MiB limit, and all
+the comparisons together share the 16 MiB and 16,384-entry report limits.
+Fewer than 2 or more than 8 inputs are refused as invalid parameters.
+
+The `comparison` then has `matches` and `identical`, true only when they hold for
+every input, and `comparisons`: one entry per input after the first, in order,
+each with the fields above. In each entry the reference is the expected side
+and that input the found side.
+
+`report: "full"` (the default is `"summary"`) also returns `nets`, which a viewer
+can show as a tree, one row per net with its terminals. It is accepted with
+`netlist` as well, where the open project is the first input and the file the
+second. The reference's nets come first, in its order, then each other input's
+nets with no counterpart in the reference. Each row has the `name` of the net in
+the first input that has it, `indices` (the net's index in each input's `nets`,
+or null), `status` and `terminals`. Each terminal row has `part`, `terminal` and
+`status`. Every `status` list has one entry per input, in input order:
+
+- A net is `same` when that input's net has exactly the reference net's
+  terminals, `differs` when it has others, and `missing` when the input has no
+  counterpart. The reference's own entry is `same`, or `missing` for a net only
+  another input has.
+- A terminal is `same` when the input agrees with the reference about it being
+  on this net, `missing` when only the reference lists it there, and `differs`
+  when only that input does. The reference's own entry is `same` when it lists
+  the terminal on the net, otherwise `missing`.
+
+The tree counts toward the 16 MiB report limit.
+
+From a terminal, `pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]` runs the
+same comparison without an editor. Each input is a netlist file, or a saved
+project: a folder, a `.pc` file or a file named `project.json`, opened read-only
+and compared through what it exports, as `"open"` is. It prints the
+`comparison` as JSON and exits 0 when every input matches the reference, 1 when
+any input differs, and 2, with the reason on stderr and nothing on stdout,
+when an input is refused.
+
 ## Not yet covered
 
 Board copper connectivity and other file formats are not part of format 1 or format 2.
 
-`project.compare_netlist` always takes the open design as the expected side. Comparing
-two files with each other, or a project file with a board file, has no command.
+Comparison reads only PCBCraft netlist files and projects; netlists in other tools'
+formats are not compared.
 
 Each sheet appears in the hierarchy once, because the editor refuses repeated sheet
 instances, so each unit has one `occurrence` path. When repeated instances arrive, a

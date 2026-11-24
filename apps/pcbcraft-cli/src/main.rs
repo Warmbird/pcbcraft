@@ -1,8 +1,16 @@
-//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout.
+//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout, and
+//! `pcbcraft-cli compare` compares netlists without an editor.
 
-use std::{ffi::OsString, path::Path, process::ExitCode};
+use std::{ffi::OsString, path::Path, process::ExitCode, sync::Arc};
 
-use pcbcraft_engine::{SessionScope, persistence::OLDEST_READABLE_PROJECT_FORMAT};
+use pcbcraft_engine::{
+    Project, SessionScope,
+    netlist::{
+        Netlist,
+        compare::{Detail, Input, MAX_TEXT_BYTES, compare_inputs},
+    },
+    persistence::OLDEST_READABLE_PROJECT_FORMAT,
+};
 use pcbcraft_mcp::{
     Backend, Headless, Server,
     live::{Remote, TOKEN_ENV},
@@ -19,6 +27,11 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli import-kicad SCHEMATIC DESTINATION
                         Import a KiCad schematic (.kicad_sch) and its referenced sheets as a new project
                         at DESTINATION, a .pc package or a new folder, and list what was left out.
+       pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]
+                        Compare 2 to 8 netlist files or saved projects with the first and print
+                        the report as JSON. A folder, a .pc file or a project.json file is a
+                        saved project. --full lists every net and terminal. Exits 0 when every
+                        input matches the first, 1 when one differs, 2 when an input is refused.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -42,6 +55,7 @@ fn main() -> ExitCode {
             })
         }
         [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), Path::new(destination)),
+        [command, inputs @ ..] if command == "compare" => return compare(inputs),
         [command, flag, port, options @ ..] if command == "mcp" && flag == "--connect" => match connect_options(options) {
             Some((token_file, wait)) => connect_editor(port, token_file, wait).and_then(|backend| serve(Box::new(backend))),
             None => Err(format!("unrecognized --connect options\n{}", usage())),
@@ -131,6 +145,66 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<std::sync::Arc<pcbcr
         SessionScope::Edit => pcbcraft_storage::open(path),
     };
     project.map_err(|error| format!("could not open {}: {error}", path.display()))
+}
+
+/// One `compare` input as read: a netlist file, or the position of a saved project.
+enum Loaded {
+    Netlist(Box<Netlist>),
+    Project(usize),
+}
+
+/// Read one comparison input. A folder, a `.pc` package or a file named `project.json` is a
+/// saved project, opened read-only into `projects`; any other file is a netlist export, refused
+/// above the netlist size limit before it is read.
+fn load_input(path: &Path, projects: &mut Vec<(Arc<Project>, String)>) -> Result<Loaded, String> {
+    let saved = path.is_dir()
+        || path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc"))
+        || path.file_name().is_some_and(|name| name == "project.json");
+    if saved {
+        let project = pcbcraft_storage::preview(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
+        projects.push((project, path.display().to_string()));
+        return Ok(Loaded::Project(projects.len() - 1));
+    }
+    let size = std::fs::metadata(path).map_err(|error| format!("could not read {}: {error}", path.display()))?.len();
+    if size > MAX_TEXT_BYTES as u64 {
+        return Err(format!("{} is larger than the 8 MiB netlist limit", path.display()));
+    }
+    let text = std::fs::read_to_string(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    Netlist::parse(&text).map(|netlist| Loaded::Netlist(Box::new(netlist))).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Compare the netlist files or saved projects in `args`, after an optional `--full`, with the
+/// first, and print the report on stdout. Returns 0 when every input matches the first, 1 when
+/// one differs and 2, with the reason on stderr, when an input is refused.
+fn compare(args: &[OsString]) -> ExitCode {
+    let (detail, paths) = match args {
+        [flag, paths @ ..] if flag == "--full" => (Detail::Full, paths),
+        paths => (Detail::Summary, paths),
+    };
+    let mut projects = Vec::new();
+    let report = paths.iter().map(|path| load_input(Path::new(path), &mut projects)).collect::<Result<Vec<_>, _>>().and_then(|loaded| {
+        let inputs = loaded
+            .into_iter()
+            .map(|input| match input {
+                Loaded::Netlist(netlist) => Ok(Input::Document(netlist)),
+                Loaded::Project(index) => {
+                    let (project, name) = projects.get(index).ok_or("a saved project was not kept")?;
+                    Ok(Input::Project { project, name })
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        compare_inputs(inputs, detail).map_err(|error| error.to_string())
+    });
+    match report {
+        Ok(report) => {
+            println!("{report}");
+            if report["matches"] == true { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        }
+        Err(error) => {
+            eprintln!("pcbcraft-cli: {error}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// `--connect`'s optional `--token-file FILE` and `--wait SECONDS`, each at most once; `None`

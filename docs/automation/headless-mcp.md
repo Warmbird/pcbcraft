@@ -122,6 +122,13 @@ such as a terminal on another net (named with its net in the design and the
 file's net it is on), and `notes` for renamed nets and other changes that leave connectivity
 alone. Terminals are matched by part and terminal, never by net name or
 position; see [comparing a file with the design](../formats/netlist-format.md#comparing-a-file-with-the-design).
+With `inputs` instead of `netlist`, compare 2 to 8 inputs, each `"open"` or
+`{"netlist": text}`, against the first. No project need be open if all inputs
+are netlist documents. `report: "full"` adds every net and terminal, with a
+`same`, `differs` or `missing` status per input. See
+[comparing several netlists](../formats/netlist-format.md#comparing-several-netlists).
+`pcbcraft-cli compare` runs the same comparison on files and saved projects
+without an editor.
 
 `pcb.set_copper_locked` requires an explicit `board` UUID, `expected_revision`,
 `locked` boolean and at least one of `tracks`/`vias` (unique UUID arrays). It locks

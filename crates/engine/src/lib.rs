@@ -108,6 +108,10 @@ enum ParamKind {
     ExternalText,
     /// A netlist document's text, bounded before it is parsed.
     NetlistText,
+    /// Two to eight comparison inputs, each `"open"` or `{"netlist": text}`.
+    NetlistInputs,
+    /// `summary` or `full`.
+    NetlistReport,
     /// A KiCad schematic file's text, bounded so every transport can carry it.
     KicadSchematicText,
     ClipboardUnits,
@@ -281,6 +285,13 @@ impl ParamKind {
             }
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
+            Self::NetlistInputs => {
+                json!({"type":"array","minItems":netlist::compare::MIN_INPUTS,"maxItems":netlist::compare::MAX_INPUTS,"items":{"oneOf":[
+                    {"type":"string","enum":["open"],"description":"The open project, as it exports now"},
+                    {"type":"object","properties":{"netlist":ParamKind::NetlistText.schema()},"required":["netlist"],"additionalProperties":false}
+                ]}})
+            }
+            Self::NetlistReport => json!({"type":"string","enum":["summary","full"]}),
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
             Self::BoardSelection => json!({"type":"object","properties":{
                 "footprints":{"type":"array","maxItems":4096,"uniqueItems":true,"items":ParamKind::FootprintId.schema()},
@@ -529,6 +540,22 @@ impl ParamKind {
             Self::NetlistText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::NetlistInputs
+                if value.as_array().is_some_and(|items| {
+                    (netlist::compare::MIN_INPUTS..=netlist::compare::MAX_INPUTS).contains(&items.len())
+                        && items.iter().all(|item| {
+                            item == "open"
+                                || item.as_object().is_some_and(|fields| {
+                                    fields.len() == 1 && fields.get("netlist").is_some_and(|text| Self::NetlistText.validate(text).is_ok())
+                                })
+                        })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::NetlistInputs => Err("must list 2 to 8 inputs, each \"open\" or {\"netlist\": UTF-8 text of at most 8 MiB}"),
+            Self::NetlistReport if matches!(value.as_str(), Some("summary" | "full")) => Ok(()),
+            Self::NetlistReport => Err("must be summary or full"),
             Self::ClipboardUnits => Err("must be mm or mil"),
             Self::BoardSelection if board::clipboard::BoardSelection::parse(value).is_some() => Ok(()),
             Self::SchematicPasteTargets
@@ -1586,13 +1613,27 @@ const CATALOG: &[Command] = &[
     Command {
         id: netlist::COMPARE_NETLIST,
         title: "Compare Netlist",
-        summary: "Read a netlist file back and compare it with what the open project exports now: the project netlist, or the named board's accepted netlist for a board file. Terminals are matched by part and terminal, never by net name or position; execute returns whether they match, the counts on both sides, connectivity differences (such as a terminal on another net) and notes for annotation or net-metadata changes. Edits nothing.",
-        params: &[Param {
-            name: "netlist",
-            required: true,
-            summary: "The netlist document's text, as project.export_netlist or pcb.export_netlist writes it",
-            kind: ParamKind::NetlistText,
-        }],
+        summary: "Read a netlist file back and compare it with what the open project exports now: the project netlist, or the named board's accepted netlist for a board file. Or pass `inputs` instead: 2 to 8 netlist files or the open project, each compared with the first. Terminals are matched by part and terminal, never by net name or position; execute returns whether they match, the counts on both sides, connectivity differences (such as a terminal on another net) and notes for annotation or net-metadata changes. A full report also lists every net and terminal with a status per input. Edits nothing.",
+        params: &[
+            Param {
+                name: "netlist",
+                required: false,
+                summary: "The netlist document's text, as project.export_netlist or pcb.export_netlist writes it; compared with the open project. Give this or `inputs`",
+                kind: ParamKind::NetlistText,
+            },
+            Param {
+                name: "inputs",
+                required: false,
+                summary: "2 to 8 inputs, each \"open\" or {\"netlist\": text}; the first is the reference the others are compared with. Give this or `netlist`",
+                kind: ParamKind::NetlistInputs,
+            },
+            Param {
+                name: "report",
+                required: false,
+                summary: "summary (the default) or full, which adds every net with its terminals and a same, differs or missing status per input",
+                kind: ParamKind::NetlistReport,
+            },
+        ],
     },
     Command {
         id: PLACE_RESISTOR,
@@ -3812,7 +3853,8 @@ impl Session {
     /// and deletion retains one sheet. Package assignment needs only a project; physical
     /// placement and setup still need a board. Unknown IDs are unavailable.
     pub fn available(&self, id: &str) -> bool {
-        if matches!(id, clipboard_text::LABELS | clipboard_text::OUTLINE | sheets::page::LIST_TEMPLATES) {
+        // Comparing files needs no project; the comparison itself refuses `"open"` without one.
+        if matches!(id, clipboard_text::LABELS | clipboard_text::OUTLINE | sheets::page::LIST_TEMPLATES | netlist::COMPARE_NETLIST) {
             return true;
         }
         if id == board::identity::CREATE_BOARD {
@@ -4344,6 +4386,12 @@ impl Session {
         // A read-only query that needs no project: accepted like `execute`, changing nothing.
         if id == sheets::page::LIST_TEMPLATES {
             check_params(command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?, params)?;
+            return Ok(self.revision);
+        }
+        // A read-only comparison; with `inputs` naming only files it needs no open project.
+        if id == netlist::COMPARE_NETLIST {
+            self.validate_project_command(id, params)?;
+            self.compare_netlist(params)?;
             return Ok(self.revision);
         }
         if id.starts_with("library.") {

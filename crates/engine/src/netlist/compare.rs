@@ -5,9 +5,9 @@
 //! persistent IDs, ambiguous edits need not identify which net or terminal originally moved.
 
 use super::{Basis, Component, ComponentKind, DefinitionRef, Net, Netlist, PackageRef, TerminalInfo, Unit};
-use crate::{CommandError, Session};
+use crate::{CommandError, Project, Session};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -17,8 +17,12 @@ use uuid::Uuid;
 
 /// Compare a netlist document with what the open project exports now; edits nothing.
 pub const COMPARE_NETLIST: &str = "project.compare_netlist";
-/// The largest netlist text the command reads, checked before parsing.
+/// The largest netlist text the command reads, checked before parsing; it applies to each input.
 pub const MAX_TEXT_BYTES: usize = 8 << 20;
+/// The fewest inputs a multi-input comparison reads: a reference and one other.
+pub const MIN_INPUTS: usize = 2;
+/// The most inputs one comparison reads: a reference and up to seven others.
+pub const MAX_INPUTS: usize = 8;
 const MAX_REPORT_BYTES: usize = 16 << 20;
 const MAX_REPORT_ROWS: usize = 16_384;
 // The fixed header includes the two count tuples, booleans and field/list delimiters.
@@ -222,20 +226,36 @@ impl io::Write for ByteBudget {
     }
 }
 
-struct Report<'a> {
+/// The byte and row allowance shared by every part of one report, across all its inputs.
+struct Budget {
     bytes: ByteBudget,
     rows_left: usize,
+}
+
+/// The refusal for a report that does not fit its budget.
+fn too_large() -> CommandError {
+    CommandError::Unavailable("Netlist comparison report exceeds its size limit (16 MiB or 16,384 entries).".into())
+}
+
+impl Budget {
+    /// Charge one serialized list item, plus a separator, against the byte budget only.
+    fn charge(&mut self, item: &impl Serialize) -> Result<(), CommandError> {
+        self.bytes.0 = self.bytes.0.checked_sub(1).ok_or_else(too_large)?; // Allow for a list separator.
+        serde_json::to_writer(&mut self.bytes, item).map_err(|_| too_large())
+    }
+}
+
+struct Report<'a, 'b> {
+    budget: &'b mut Budget,
     differences: Vec<Difference<'a>>,
     notes: Vec<Difference<'a>>,
 }
 
-impl<'a> Report<'a> {
+impl<'a> Report<'a, '_> {
     /// Append a row only if it fits the shared note/difference byte and row budgets.
     fn push(&mut self, row: Difference<'a>, is_note: bool) -> Result<(), CommandError> {
-        let too_large = || CommandError::Unavailable("Netlist comparison report exceeds its size limit (16 MiB or 16,384 entries).".into());
-        self.rows_left = self.rows_left.checked_sub(1).ok_or_else(too_large)?;
-        self.bytes.0 = self.bytes.0.checked_sub(1).ok_or_else(too_large)?; // Allow for a list separator.
-        serde_json::to_writer(&mut self.bytes, &row).map_err(|_| too_large())?;
+        self.budget.rows_left = self.budget.rows_left.checked_sub(1).ok_or_else(too_large)?;
+        self.budget.charge(&row)?;
         if is_note {
             self.notes.push(row);
         } else {
@@ -363,7 +383,12 @@ pub fn compare<'a>(expected: &'a Netlist, found: &'a Netlist) -> Result<Comparis
 
 /// Assemble a report with a shared escaped-row byte and row count budget, excluding the header.
 fn compare_with_budget<'a>(expected: &'a Netlist, found: &'a Netlist, bytes: usize, rows: usize) -> Result<Comparison<'a>, CommandError> {
-    let mut report = Report { bytes: ByteBudget(bytes), rows_left: rows, differences: Vec::new(), notes: Vec::new() };
+    compare_within(expected, found, &mut Budget { bytes: ByteBudget(bytes), rows_left: rows })
+}
+
+/// Assemble one comparison's rows within a budget that other parts of the report may share.
+fn compare_within<'a>(expected: &'a Netlist, found: &'a Netlist, budget: &mut Budget) -> Result<Comparison<'a>, CommandError> {
+    let mut report = Report { budget, differences: Vec::new(), notes: Vec::new() };
     if expected.project.id != found.project.id {
         report
             .difference(Difference::new(Kind::Project, "Project IDs differ.").values(Datum::Id(expected.project.id), Datum::Id(found.project.id)))?;
@@ -458,7 +483,7 @@ fn compare_with_budget<'a>(expected: &'a Netlist, found: &'a Netlist, bytes: usi
 
 /// A different board, or a board on only one side, is a difference; another name or accepted
 /// source of the same board is a note.
-fn compare_boards<'a>(expected: &'a Netlist, found: &'a Netlist, report: &mut Report<'a>) -> Result<(), CommandError> {
+fn compare_boards<'a>(expected: &'a Netlist, found: &'a Netlist, report: &mut Report<'a, '_>) -> Result<(), CommandError> {
     match (&expected.board, &found.board) {
         (Some(a), Some(b)) if a.id == b.id => {
             if a.name != b.name {
@@ -494,7 +519,7 @@ fn same_pads(a: Option<&[String]>, b: Option<&[String]>) -> bool {
 
 /// Report terminals only one side lists and different pads as differences, and changed
 /// annotation, definition, units, package, terminal names and electrical types as notes.
-fn compare_part<'a>(component: &'a Component, other: &'a Component, report: &mut Report<'a>) -> Result<(), CommandError> {
+fn compare_part<'a>(component: &'a Component, other: &'a Component, report: &mut Report<'a, '_>) -> Result<(), CommandError> {
     let fields = [
         ("reference", Datum::Text(&component.reference), Datum::Text(&other.reference)),
         ("value", Datum::Text(&component.value), Datum::Text(&other.value)),
@@ -542,27 +567,280 @@ fn compare_part<'a>(component: &'a Component, other: &'a Component, report: &mut
     Ok(())
 }
 
-impl Session {
-    /// Compare the netlist text in `params["netlist"]` with what the open project exports now:
-    /// the project netlist for a `schematic` document, or the accepted netlist of the board it
-    /// names for an `accepted` one. The file is the found side and the design the expected
-    /// side. Edits nothing. Fails when no project is open, the text is not a valid netlist,
-    /// its board is not in the project, the export fails, or the report exceeds its budget.
-    pub(crate) fn compare_netlist(&self, params: &Value) -> Result<Value, CommandError> {
-        let project = self.open_project()?;
-        let text = params["netlist"].as_str().ok_or_else(|| CommandError::InvalidParams("`netlist` must be netlist text".into()))?;
-        let found = Netlist::parse(text).map_err(CommandError::InvalidParams)?;
-        let design = match (found.basis, &found.board) {
-            (Basis::Schematic, _) => project.netlist(),
-            (Basis::Accepted, Some(board)) => {
-                let unknown = || CommandError::InvalidParams(format!("the netlist's board {} is not in the open project", board.id));
-                let target = project.resolve_board(Some(&board.id.to_string())).map_err(|_| unknown())?;
-                project.board_view(target).ok_or_else(unknown)?.netlist()
+/// One input of a comparison.
+#[derive(Clone, Debug)]
+pub enum Input<'a> {
+    /// A netlist document, such as an export read back from a file.
+    Document(Box<Netlist>),
+    /// A project, compared through what it exports now: its schematic netlist or, when the first
+    /// document input describes a board's accepted state, that board's accepted netlist.
+    /// `name` says which project in errors, for example "the open project".
+    Project { project: &'a Project, name: &'a str },
+}
+
+/// How much a comparison reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Detail {
+    /// Counts, connectivity differences and notes for each input against the reference.
+    #[default]
+    Summary,
+    /// The summary plus every net with every terminal and a status for each input.
+    Full,
+}
+
+impl Detail {
+    /// Read the `report` parameter: `full`, or the summary when it is absent.
+    pub fn parse(value: &Value) -> Result<Self, CommandError> {
+        match value.as_str() {
+            None if value.is_null() => Ok(Self::Summary),
+            Some("summary") => Ok(Self::Summary),
+            Some("full") => Ok(Self::Full),
+            _ => Err(CommandError::InvalidParams("`report` must be summary or full".into())),
+        }
+    }
+}
+
+/// How an input stands against the reference in a full report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// The input agrees with the reference here.
+    Same,
+    /// The input has this net with other terminals, or lists this terminal on the net while the
+    /// reference does not.
+    Differs,
+    /// The input has no counterpart of this net, or does not list this terminal on it while the
+    /// reference does.
+    Missing,
+}
+
+/// One net of a full report, with its terminals, so a viewer can show nets as a tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NetRow<'a> {
+    /// The net's display name in the first input that has it.
+    pub name: &'a str,
+    /// For each input, the index of this net in that input's `nets`, or `None` where it has no
+    /// counterpart.
+    pub indices: Vec<Option<usize>>,
+    /// For each input: `same` when its net has exactly the reference net's terminals (always for
+    /// the reference itself), `differs` when it has other terminals, `missing` when it has no
+    /// counterpart.
+    pub status: Vec<Status>,
+    /// Every terminal any input lists on this net: the reference's in its order, then the others'.
+    pub terminals: Vec<TerminalRow<'a>>,
+}
+
+/// One terminal of a net in a full report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TerminalRow<'a> {
+    pub part: &'a str,
+    pub terminal: &'a str,
+    /// For each input: `same` when it agrees with the reference about this terminal being on the
+    /// net, `missing` when only the reference lists it here, `differs` when only that input does.
+    /// The reference's own entry is `same` when it lists the terminal here, otherwise `missing`.
+    pub status: Vec<Status>,
+}
+
+/// The netlist a project input stands for, chosen by the first document's basis and board.
+fn project_netlist(project: &Project, name: &str, basis: Option<(Basis, Option<Uuid>)>) -> Result<Netlist, CommandError> {
+    let design = match basis {
+        None | Some((Basis::Schematic, _)) => project.netlist(),
+        Some((Basis::Accepted, Some(board))) => {
+            let unknown = || CommandError::InvalidParams(format!("the netlist's board {board} is not in {name}"));
+            let target = project.resolve_board(Some(&board.to_string())).map_err(|_| unknown())?;
+            project.board_view(target).ok_or_else(unknown)?.netlist()
+        }
+        Some((Basis::Accepted, None)) => return Err(CommandError::InvalidParams("an accepted netlist names its board".into())),
+    };
+    design.map(|export| export.netlist).map_err(CommandError::Unavailable)
+}
+
+/// Turn every input into a netlist; a project follows the first document's basis and board.
+fn resolve(inputs: Vec<Input<'_>>) -> Result<Vec<Netlist>, CommandError> {
+    let basis = inputs.iter().find_map(|input| match input {
+        Input::Document(netlist) => Some((netlist.basis, netlist.board.as_ref().map(|board| board.id))),
+        Input::Project { .. } => None,
+    });
+    inputs
+        .into_iter()
+        .map(|input| match input {
+            Input::Document(netlist) => Ok(*netlist),
+            Input::Project { project, name } => project_netlist(project, name, basis),
+        })
+        .collect()
+}
+
+/// Compare every later netlist with the first, and for a full report list every net, all within
+/// one byte and row budget. `wrapped` reserves room for an enclosing object or the net list.
+fn assemble(netlists: &[Netlist], detail: Detail, wrapped: bool) -> Result<(Vec<Comparison<'_>>, Option<Vec<NetRow<'_>>>), CommandError> {
+    let Some((reference, others)) = netlists.split_first() else {
+        return Ok((Vec::new(), None));
+    };
+    let headers = REPORT_HEADER_BYTES.saturating_mul(others.len() + usize::from(wrapped));
+    let mut budget = Budget { bytes: ByteBudget(MAX_REPORT_BYTES.saturating_sub(headers)), rows_left: MAX_REPORT_ROWS };
+    let mut comparisons = Vec::with_capacity(others.len());
+    for other in others {
+        comparisons.push(compare_within(reference, other, &mut budget)?);
+    }
+    let nets = match detail {
+        Detail::Summary => None,
+        Detail::Full => Some(net_tree(netlists, &mut budget)?),
+    };
+    Ok((comparisons, nets))
+}
+
+/// List the reference's nets in order, each paired with its counterpart in every other input,
+/// then each other input's nets with no counterpart in the reference, in input order.
+fn net_tree<'a>(netlists: &'a [Netlist], budget: &mut Budget) -> Result<Vec<NetRow<'a>>, CommandError> {
+    let Some((reference, others)) = netlists.split_first() else {
+        return Ok(Vec::new());
+    };
+    let pairs: Vec<Vec<Option<usize>>> = others.iter().map(|other| pair_nets(reference, other, &places(other))).collect();
+    let mut rows = Vec::new();
+    for (index, net) in reference.nets.iter().enumerate() {
+        let mut indices = vec![Some(index)];
+        indices.extend(pairs.iter().map(|pairs| pairs.get(index).copied().flatten()));
+        let row = net_row(netlists, &net.name, indices);
+        budget.charge(&row)?;
+        rows.push(row);
+    }
+    for (position, (other, pairs)) in others.iter().zip(&pairs).enumerate() {
+        let mut paired = vec![false; other.nets.len()];
+        for &index in pairs.iter().flatten() {
+            if let Some(slot) = paired.get_mut(index) {
+                *slot = true;
             }
-            (Basis::Accepted, None) => return Err(CommandError::InvalidParams("an accepted netlist names its board".into())),
-        };
-        let design = design.map_err(CommandError::Unavailable)?;
-        serde_json::to_value(compare(&design.netlist, &found)?).map_err(|err| CommandError::Unavailable(err.to_string()))
+        }
+        for (index, net) in other.nets.iter().enumerate().filter(|(index, _)| !paired[*index]) {
+            let mut indices = vec![None; netlists.len()];
+            indices[position + 1] = Some(index);
+            let row = net_row(netlists, &net.name, indices);
+            budget.charge(&row)?;
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
+/// Build one net's row from the net each input has in it, if any.
+fn net_row<'a>(netlists: &'a [Netlist], name: &'a str, indices: Vec<Option<usize>>) -> NetRow<'a> {
+    let nets: Vec<Option<&Net>> = netlists.iter().zip(&indices).map(|(netlist, index)| index.and_then(|index| netlist.nets.get(index))).collect();
+    let sets: Vec<BTreeSet<Key<'_>>> = nets.iter().map(|net| net.map(members).unwrap_or_default()).collect();
+    let empty = BTreeSet::new();
+    let reference = sets.first().unwrap_or(&empty);
+    let status = nets
+        .iter()
+        .zip(&sets)
+        .map(|(net, set)| match net {
+            None => Status::Missing,
+            Some(_) if set == reference => Status::Same,
+            Some(_) => Status::Differs,
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut terminals = Vec::new();
+    for terminal in nets.iter().flatten().flat_map(|net| &net.terminals) {
+        let key = (terminal.part.as_str(), terminal.terminal.as_str());
+        if !seen.insert(key) {
+            continue;
+        }
+        let listed = reference.contains(&key);
+        let status = sets
+            .iter()
+            .enumerate()
+            .map(|(position, set)| match (listed, set.contains(&key)) {
+                (false, _) if position == 0 => Status::Missing,
+                (here, there) if here == there => Status::Same,
+                (true, _) => Status::Missing,
+                (false, _) => Status::Differs,
+            })
+            .collect();
+        terminals.push(TerminalRow { part: key.0, terminal: key.1, status });
+    }
+    NetRow { name, indices, status, terminals }
+}
+
+/// Serialize a report, refusing one that cannot be written.
+fn to_value(report: &impl Serialize) -> Result<Value, CommandError> {
+    serde_json::to_value(report).map_err(|err| CommandError::Unavailable(err.to_string()))
+}
+
+/// Compare two to eight inputs with the first, the reference, without editing any of them.
+/// Returns `matches` and `identical` (true when they hold for every input), one comparison per
+/// later input in input order with the reference as the expected side, and for a full report
+/// `nets`. Each input's text limit is checked by its reader; the report shares one 16 MiB and
+/// 16,384-entry budget. Fails for too few or too many inputs, a project without the board an
+/// accepted document names, a failed export, or a report over its budget.
+pub fn compare_inputs(inputs: Vec<Input<'_>>, detail: Detail) -> Result<Value, CommandError> {
+    if !(MIN_INPUTS..=MAX_INPUTS).contains(&inputs.len()) {
+        return Err(CommandError::InvalidParams(format!("a comparison reads {MIN_INPUTS} to {MAX_INPUTS} inputs, not {}", inputs.len())));
+    }
+    let netlists = resolve(inputs)?;
+    let (comparisons, nets) = assemble(&netlists, detail, true)?;
+    let mut report = json!({
+        "matches": comparisons.iter().all(|comparison| comparison.matches),
+        "identical": comparisons.iter().all(|comparison| comparison.identical),
+        "comparisons": to_value(&comparisons)?,
+    });
+    if let Some(nets) = nets {
+        report["nets"] = to_value(&nets)?;
+    }
+    Ok(report)
+}
+
+/// The open project as an input.
+fn open_input(project: &Project) -> Input<'_> {
+    Input::Project { project, name: "the open project" }
+}
+
+/// Name an input in a refusal, counting from zero as the `inputs` list does.
+fn input_error(index: usize) -> impl Fn(String) -> CommandError {
+    move |error| CommandError::InvalidParams(format!("input {index}: {error}"))
+}
+
+impl Session {
+    /// Compare netlists without editing anything. With `params["netlist"]`, compare that text
+    /// with what the open project exports now: the project netlist for a `schematic` document,
+    /// or the accepted netlist of the board it names for an `accepted` one; the file is the found
+    /// side and the design the expected side. With `params["inputs"]`, compare each listed input,
+    /// `"open"` or `{"netlist": text}`, with the first ([`compare_inputs`]). `report: "full"` adds
+    /// every net and terminal with a status per input. Fails when neither or both are given, an
+    /// open project is needed and none is open, a text is not a valid netlist, its board is not
+    /// in the project, the export fails, or the report exceeds its budget.
+    pub(crate) fn compare_netlist(&self, params: &Value) -> Result<Value, CommandError> {
+        let detail = Detail::parse(&params["report"])?;
+        match (params.get("netlist"), params.get("inputs")) {
+            (Some(text), None) => {
+                let project = self.open_project()?;
+                let text = text.as_str().ok_or_else(|| CommandError::InvalidParams("`netlist` must be netlist text".into()))?;
+                let found = Netlist::parse(text).map_err(CommandError::InvalidParams)?;
+                let netlists = resolve(vec![open_input(project), Input::Document(Box::new(found))])?;
+                let (comparisons, nets) = assemble(&netlists, detail, detail == Detail::Full)?;
+                let comparison = comparisons.first().ok_or_else(|| CommandError::Unavailable("the comparison produced no report".into()))?;
+                let mut report = to_value(comparison)?;
+                if let Some(nets) = nets {
+                    report["nets"] = to_value(&nets)?;
+                }
+                Ok(report)
+            }
+            (None, Some(list)) => {
+                let list = list.as_array().ok_or_else(|| CommandError::InvalidParams("`inputs` must be a list".into()))?;
+                let inputs = list
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| match item.as_str() {
+                        Some("open") => Ok(open_input(self.open_project()?)),
+                        _ => {
+                            let text =
+                                item["netlist"].as_str().ok_or_else(|| input_error(index)("must be \"open\" or {\"netlist\": text}".into()))?;
+                            Netlist::parse(text).map(|netlist| Input::Document(Box::new(netlist))).map_err(input_error(index))
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                compare_inputs(inputs, detail)
+            }
+            _ => Err(CommandError::InvalidParams(format!("`{COMPARE_NETLIST}` needs `netlist` or `inputs`, not both"))),
+        }
     }
 }
 
