@@ -91,6 +91,9 @@ const LOCKED_FOOTPRINT_BOARD_FORMAT: &str = "pcbcraft-board/34";
 const ARC_LOCKED_FOOTPRINT_BOARD_FORMAT: &str = "pcbcraft-board/35";
 const TEARDROP_BOARD_FORMAT: &str = "pcbcraft-board/37";
 const GROUP_BOARD_FORMAT: &str = "pcbcraft-board/41";
+/// Format 41 with named layer groups optional, plus declared drawing-layer roles.
+/// FORMAT-NUMBER PLACEHOLDER: the final board number is assigned at integration.
+const ROLE_BOARD_FORMAT: &str = "pcbcraft-board/900";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -957,7 +960,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let ownership = crate::board::identity::Ownership::decode(registrations.clone(), &metadata)?;
     let has_board = !matches!(ownership, crate::board::identity::Ownership::Explicit(None));
-    let board: BoardDocument = if has_board {
+    let mut board: BoardDocument = if has_board {
         let path = board_path.as_deref().ok_or("missing registered board document path")?;
         used.insert(path.to_owned());
         parse(documents, path)?
@@ -985,6 +988,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Format 12 carries tracks only, as first released; format 13 adds vias, with tracks optional;
     // format 14 adds bottom-side footprints, and format 15 adds reference placement and print overrides. Each may carry every
     // earlier field. Empty arrays are never written, so they are refused.
+    // The role format carries every format 41 field, with named groups optional, and is then
+    // checked as format 41 except for the group and role presence checks below.
+    let with_roles = board.format == ROLE_BOARD_FORMAT;
+    if with_roles {
+        GROUP_BOARD_FORMAT.clone_into(&mut board.format);
+    }
     let grouped = board.format == GROUP_BOARD_FORMAT;
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
@@ -1339,8 +1348,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
-    if grouped != has_groups {
-        return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
+    if (grouped && !with_roles && !has_groups) || (!grouped && has_groups) {
+        return Err(format!("board.json: named layer groups require board format 41 or {ROLE_BOARD_FORMAT}; format 41 requires at least one group."));
+    }
+    if with_roles != setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_role_format) {
+        return Err(format!("board.json: drawing-layer roles require board format {ROLE_BOARD_FORMAT}, which requires at least one role."));
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
@@ -2477,7 +2489,9 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
     };
     let arc_or_lock_format = if board.teardrops.is_empty() { arc_or_lock_format } else { Some(TEARDROP_BOARD_FORMAT) };
     if let Some(setup) = setup {
-        let format = if setup.requires_group_format() {
+        let format = if setup.requires_role_format() {
+            ROLE_BOARD_FORMAT
+        } else if setup.requires_group_format() {
             GROUP_BOARD_FORMAT
         } else if let Some(format) = arc_or_lock_format {
             format

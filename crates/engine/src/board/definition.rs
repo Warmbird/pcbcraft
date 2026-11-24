@@ -13,6 +13,9 @@ pub(crate) const MAX_ARTWORK: usize = 256;
 const LEGACY_FORMAT: &str = "pcbcraft-footprint/1";
 const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
 const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
+/// Format 5 plus declared artwork roles.
+/// FORMAT-NUMBER PLACEHOLDER: the final footprint number is assigned at integration.
+const ROLE_FORMAT: &str = "pcbcraft-footprint/900";
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -121,6 +124,38 @@ pub enum GraphicPurpose {
 pub struct Artwork {
     pub purpose: GraphicPurpose,
     pub graphic: crate::library_graphics::Graphic,
+    /// What the drawing is for, such as assembly or courtyard; silkscreen artwork has none.
+    #[serde(default, deserialize_with = "present_role", skip_serializing_if = "Option::is_none")]
+    pub role: Option<super::layer_role::LayerRole>,
+}
+
+impl Artwork {
+    /// Artwork with no declared role.
+    pub fn new(purpose: GraphicPurpose, graphic: crate::library_graphics::Graphic) -> Self {
+        Self { purpose, graphic, role: None }
+    }
+
+    /// Silkscreen artwork takes no role; courtyard artwork takes only the courtyard role, and
+    /// fabrication artwork takes any role except courtyard.
+    pub(crate) fn validate_role(&self) -> Result<(), String> {
+        use super::layer_role::LayerRole;
+        match (&self.purpose, &self.role) {
+            (_, None) => Ok(()),
+            (GraphicPurpose::Silkscreen, Some(_)) => Err("silkscreen artwork cannot have a role".into()),
+            (GraphicPurpose::Courtyard, Some(role)) if *role != LayerRole::Courtyard => {
+                Err(format!("courtyard artwork can only have the courtyard role, not {role}"))
+            }
+            (GraphicPurpose::Fabrication, Some(LayerRole::Courtyard)) => {
+                Err("fabrication artwork cannot have the courtyard role; draw a courtyard instead".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// An optional role may be absent, but an explicit null is refused.
+fn present_role<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<super::layer_role::LayerRole>, D::Error> {
+    super::layer_role::LayerRole::deserialize(deserializer).map(Some)
 }
 
 /// One unfilled rectangle with physical dimensions and local orientation.
@@ -318,9 +353,11 @@ impl FootprintDefinition {
         (self.library.clone(), self.id.clone(), self.revision)
     }
 
-    /// Select the narrowest native format that retains every authored hole.
-    pub(crate) fn format_for(has_npth: bool, pads: &[RectPad]) -> &'static str {
-        if pads.iter().any(|pad| pad.plated_slot.is_some()) {
+    /// Select the narrowest native format that retains every authored hole and artwork role.
+    pub(crate) fn format_for(has_npth: bool, pads: &[RectPad], artwork: &[Artwork]) -> &'static str {
+        if artwork.iter().any(|art| art.role.is_some()) {
+            ROLE_FORMAT
+        } else if pads.iter().any(|pad| pad.plated_slot.is_some()) {
             SLOT_FORMAT
         } else if has_npth {
             NPTH_FORMAT
@@ -331,14 +368,23 @@ impl FootprintDefinition {
 
     /// Report presence of an authored slot in a validated, versioned footprint.
     pub(crate) fn has_plated_slots(&self) -> bool {
-        self.format == SLOT_FORMAT
+        self.pads.iter().any(|pad| pad.plated_slot.is_some())
+    }
+
+    /// The distinct artwork roles this build does not know, sorted; they are kept on save.
+    pub fn unknown_layer_roles(&self) -> Vec<String> {
+        super::layer_role::unknown(self.artwork.iter().map(|art| art.role.as_ref()))
     }
 
     /// Refuse unknown versions and mismatched feature/version pairs before writing or accepting a definition.
     fn validate_format(&self) -> Result<(), String> {
         match self.format.as_str() {
-            LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT if self.format == Self::format_for(!self.non_plated_holes.is_empty(), &self.pads) => Ok(()),
-            LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT => Err("footprint format does not match its authored hole content".into()),
+            LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | ROLE_FORMAT
+                if self.format == Self::format_for(!self.non_plated_holes.is_empty(), &self.pads, &self.artwork) =>
+            {
+                Ok(())
+            }
+            LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | ROLE_FORMAT => Err("footprint format does not match its authored hole content".into()),
             _ => Err(format!("unsupported footprint format {}", self.format)),
         }
     }
@@ -362,6 +408,7 @@ impl FootprintDefinition {
             return Err(format!("a footprint has at most {MAX_ARTWORK} artwork objects, not {}", self.artwork.len()));
         }
         self.validate_format()?;
+        self.artwork.iter().try_for_each(Artwork::validate_role)?;
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
         }

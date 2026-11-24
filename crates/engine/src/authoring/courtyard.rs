@@ -92,7 +92,7 @@ fn build_courtyard_polygon(points: Vec<Point>, stroke_nm: i64) -> Result<Primiti
     validate_polygon(&points)?;
     let graphic = Graphic { geometry: Geometry::Polyline { points, closed: true }, stroke_nm, fill: Fill::None };
     graphic.validate(footprint::MAX_OFFSET_NM)?;
-    Ok(Primitive::Artwork { artwork: footprint::Artwork { purpose: GraphicPurpose::Courtyard, graphic } })
+    Ok(Primitive::Artwork { artwork: footprint::Artwork { purpose: GraphicPurpose::Courtyard, graphic, role: None } })
 }
 
 /// Build and validate a closed courtyard polygon primitive from `points` and `stroke_nm`.
@@ -472,6 +472,7 @@ mod tests {
                         stroke_nm: 120_000,
                         fill: Fill::None,
                     },
+                    role: None,
                 },
             },
         );
@@ -502,6 +503,7 @@ mod tests {
                         stroke_nm: 120_000,
                         fill: Fill::None,
                     },
+                    role: None,
                 },
             },
         );
@@ -532,6 +534,7 @@ mod tests {
                             stroke_nm: stroke,
                             fill: Fill::None,
                         },
+                        role: None,
                     },
                 },
             );
@@ -557,6 +560,7 @@ mod tests {
                         stroke_nm: stroke,
                         fill: Fill::None,
                     },
+                    role: None,
                 },
             },
         );
@@ -584,6 +588,7 @@ mod tests {
                         stroke_nm: 600_000,
                         fill: Fill::None,
                     },
+                    role: None,
                 },
             },
         );
@@ -773,6 +778,7 @@ mod tests {
                     stroke_nm: DEFAULT_STROKE_NM,
                     fill: Fill::None,
                 },
+                role: None,
             },
         };
         let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
@@ -808,6 +814,7 @@ mod tests {
                     stroke_nm,
                     fill: Fill::None,
                 },
+                role: None,
             },
         };
         let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
@@ -836,6 +843,7 @@ mod tests {
             artwork: footprint::Artwork {
                 purpose: GraphicPurpose::Courtyard,
                 graphic: Graphic { geometry: Geometry::Rectangle { min: pt(0, 0), max: pt(2_000_000, 2_000_000) }, stroke_nm, fill: Fill::None },
+                role: None,
             },
         };
         let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();

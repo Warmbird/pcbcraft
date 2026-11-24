@@ -281,7 +281,9 @@ thermal expansion, dielectric strength and CTI reports require at least board/25
 format 25 requires at least one such report. [Circular copper records](circular-copper-records.md)
 require at least board/26, footprint locks require at least board/34, straight-via
 teardrop intents require at least board/37, and named layer groups require
-`pcbcraft-board/41`. Compatible earlier extensions can coexist and keep their usual
+`pcbcraft-board/41`. Declared drawing-layer roles require the
+[role format](native-project-storage.md#drawing-layer-roles), which may also carry
+named groups. Compatible earlier extensions can coexist and keep their usual
 prerequisites. Removing reports or the last named layer group selects the format
 required by the remaining authored data. Older headers refuse unsupported
 extensions, and canonical boards without them retain their earlier format and bytes.

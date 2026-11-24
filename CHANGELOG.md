@@ -2,6 +2,13 @@
 
 ## 0.1.0 (unreleased)
 
+Non-copper board layers and footprint artwork can declare a role, such as assembly,
+courtyard, 3D body or fabrication notes, from a fixed list. Roles save and reopen
+without loss in new board, footprint, setup-profile and library-item formats; a role
+this release does not know is kept, saved again unchanged and reported in
+`unknown_layer_roles`. Files without roles keep their existing formats. See
+[drawing-layer roles](docs/native-project-storage.md#drawing-layer-roles).
+
 Pane headers support explicit up/down and left/right splits, with previews and
 saved orientation. Dragging between panes moves the existing view and collapses
 its old slot. Splitting a pane itself opens another view. Separate Split window

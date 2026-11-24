@@ -228,15 +228,23 @@ impl Project {
 
     /// Publish source identities, pad numbers and provenance without copying full drawings into
     /// every inspection response. Source registration/search can extend this bounded catalog later.
+    /// A definition with artwork roles this build does not know lists them in `unknown_layer_roles`.
     pub(crate) fn inspect_footprint_catalog(&self) -> Value {
         json!(
             self.footprint_catalog()
                 .iter()
-                .map(|d| json!({
-                    "library": d.library, "id": d.id, "revision": d.revision,
-                    "name": d.name, "pads": d.pads.iter().map(|pad| &pad.number).collect::<Vec<_>>(),
-                    "license": d.license, "source": d.source
-                }))
+                .map(|d| {
+                    let mut value = json!({
+                        "library": d.library, "id": d.id, "revision": d.revision,
+                        "name": d.name, "pads": d.pads.iter().map(|pad| &pad.number).collect::<Vec<_>>(),
+                        "license": d.license, "source": d.source
+                    });
+                    let unknown = d.unknown_layer_roles();
+                    if !unknown.is_empty() {
+                        value["unknown_layer_roles"] = json!(unknown);
+                    }
+                    value
+                })
                 .collect::<Vec<_>>()
         )
     }

@@ -165,7 +165,7 @@ fn courtyard_rect(cx: i64, cy: i64, width_nm: i64, height_nm: i64) -> GraphicRec
 }
 
 fn courtyard_art(geometry: Geometry) -> Artwork {
-    Artwork { purpose: GraphicPurpose::Courtyard, graphic: Graphic { geometry, stroke_nm: 50_000, fill: Fill::None } }
+    Artwork { purpose: GraphicPurpose::Courtyard, graphic: Graphic { geometry, stroke_nm: 50_000, fill: Fill::None }, role: None }
 }
 
 /// Seed two validated definitions, then assign and place one per resistor through commands.

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::layer_role::LayerRole;
 use super::materials::{self, Construction, Material};
 use crate::{CommandError, Session, fresh_id};
 
@@ -60,6 +61,9 @@ pub struct Layer {
     pub purpose: LayerPurpose,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub side: Option<Side>,
+    /// What a non-copper drawing layer is for; copper and outline layers have none.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub role: Option<LayerRole>,
 }
 
 /// How a copper layer is used: routed signals, a plane, or both.
@@ -315,6 +319,7 @@ impl TryFrom<SetupRecords> for BoardSetup {
                 LayerPurpose::Outline if layer.side.is_some() => return Err("outline layers cannot have a surface side".to_owned()),
                 _ => {}
             }
+            valid_role(layer)?;
         }
         let mut copper = BTreeSet::new();
         let mut ply_count = 0;
@@ -434,7 +439,7 @@ impl BoardSetup {
             return Err(CommandError::InvalidParams(format!("duplicate layer name: {name}")));
         }
         let mut layers = self.layers.clone();
-        layers.push(Layer { id: fresh_id()?, name, purpose, side });
+        layers.push(Layer { id: fresh_id()?, name, purpose, side, role: None });
         Self::try_from(SetupRecords { materials: self.materials.clone(), layers, stackup: self.stackup.clone() }).map_err(CommandError::InvalidParams)
     }
 
@@ -568,6 +573,16 @@ impl BoardSetup {
             })
     }
 
+    /// Whether saving needs the board format that carries declared drawing-layer roles.
+    pub(crate) fn requires_role_format(&self) -> bool {
+        self.layers.iter().any(|layer| layer.role.is_some())
+    }
+
+    /// The distinct roles on this setup's layers that this build does not know, sorted.
+    pub fn unknown_layer_roles(&self) -> Vec<String> {
+        super::layer_role::unknown(self.layers.iter().map(|layer| layer.role.as_ref()))
+    }
+
     /// Stack facts of one copper layer, or `None` when the layer is not copper in this stackup.
     /// The finished thickness is `None` when unspecified; it is never reported as zero.
     pub fn copper(&self, layer: Uuid) -> Option<CopperFacts> {
@@ -654,7 +669,7 @@ impl BoardSetup {
                 (format!("Inner {index}"), None)
             };
             let id = fresh_id()?;
-            layers.push(Layer { id, name, purpose: LayerPurpose::Copper, side });
+            layers.push(Layer { id, name, purpose: LayerPurpose::Copper, side, role: None });
             strata.push(Stratum::Copper {
                 layer: id,
                 thickness_nm: None,
@@ -681,10 +696,10 @@ impl BoardSetup {
                 (LayerPurpose::Fabrication, "fabrication"),
                 (LayerPurpose::Courtyard, "courtyard"),
             ] {
-                layers.push(Layer { id: fresh_id()?, name: format!("{prefix} {name}"), purpose, side: Some(side) });
+                layers.push(Layer { id: fresh_id()?, name: format!("{prefix} {name}"), purpose, side: Some(side), role: None });
             }
         }
-        layers.push(Layer { id: fresh_id()?, name: "Board Outline".to_owned(), purpose: LayerPurpose::Outline, side: None });
+        layers.push(Layer { id: fresh_id()?, name: "Board Outline".to_owned(), purpose: LayerPurpose::Outline, side: None, role: None });
         Self::try_from(SetupRecords { materials: Vec::new(), layers, stackup: Stackup::new(fresh_id()?, strata) })
             .map_err(CommandError::InvalidParams)
     }
@@ -721,7 +736,8 @@ impl BoardSetup {
             "layers":{"type":"array", "minItems":2, "maxItems":MAX_LAYERS, "items":{
                 "type":"object", "additionalProperties":false, "required":["id","name","purpose"], "properties":{
                     "id":id, "name":name, "purpose":{"type":"string", "enum":["copper","mask","paste","silkscreen","adhesive","fabrication","courtyard","outline","mechanical","user"]},
-                    "side":{"type":"string", "enum":["front","back"]}
+                    "side":{"type":"string", "enum":["front","back"]},
+                    "role":LayerRole::schema()
                 }
             }},
             "stackup":{"type":"object", "additionalProperties":false, "required":["id","strata"], "properties":{
@@ -857,6 +873,17 @@ fn symmetric_tolerance(tolerance: Option<i64>, thickness: Option<i64>) -> bool {
     tolerance.is_none_or(|tolerance| {
         tolerance >= 0 && thickness.is_some_and(|thickness| tolerance < thickness && tolerance <= MAX_THICKNESS_NM - thickness)
     })
+}
+
+/// Copper and outline layers take no role, and a courtyard layer takes only the courtyard role.
+/// Mechanical and user layers may take any role, the courtyard role included.
+pub(crate) fn valid_role(layer: &Layer) -> Result<(), String> {
+    let Some(role) = &layer.role else { return Ok(()) };
+    match layer.purpose {
+        LayerPurpose::Copper | LayerPurpose::Outline => Err(format!("layer {} cannot have a role: copper and outline layers have none", layer.name)),
+        LayerPurpose::Courtyard if *role != LayerRole::Courtyard => Err(format!("courtyard layer {} can only have the courtyard role", layer.name)),
+        _ => Ok(()),
+    }
 }
 
 /// Keep IDs unique across layers, dielectrics, prepreg plies and the profile; nil is never authored.

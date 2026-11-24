@@ -296,6 +296,19 @@ require a higher format. Those formats accept the origin. Boards without an
 origin measure outputs from board zero and use the format required by the remaining
 authored data.
 
+### Drawing-layer roles
+
+Board format `pcbcraft-board/900` (number to be assigned) carries every format 41
+field, with named layer groups optional, and adds an optional `role` on each
+non-copper layer in `setup.layers`. The roles this release knows are `assembly`, `courtyard`, `body_3d`, `fabrication_notes`, `dimensions`, `keep_out`, `glue` and `assembly_notes`;
+any other token of 1 to 40 lowercase letters, digits and underscores that starts with
+a letter is kept exactly as written, saved again unchanged and listed in the board's
+`unknown_layer_roles` in project inspection. Copper and outline layers take no role,
+and a courtyard layer takes only `courtyard`. The format is written only when at least
+one layer has a role and requires one; earlier headers refuse the field, and boards
+without roles keep their existing format and bytes. Setup profiles with roles use
+`pcbcraft-setup-profile/900` (number to be assigned) on the same terms.
+
 ### Named layer groups
 
 Board format `pcbcraft-board/41` is written only when `setup.stackup.layer_groups`

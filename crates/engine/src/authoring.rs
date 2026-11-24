@@ -24,6 +24,9 @@ const MULTI_UNIT_FORMAT: &str = "pcbcraft-library-item/2";
 const NPTH_FORMAT: &str = "pcbcraft-library-item/3";
 const SLOT_FORMAT: &str = "pcbcraft-library-item/4";
 const PIN_FUNCTION_FORMAT: &str = "pcbcraft-library-item/5";
+/// A footprint draft with declared artwork roles; may carry every version 4 primitive.
+/// FORMAT-NUMBER PLACEHOLDER: the final library-item number is assigned at integration.
+const ROLE_FORMAT: &str = "pcbcraft-library-item/900";
 const HISTORY: usize = 64;
 
 /// A definition editor is distinct from schematic-sheet and board-placement editors.
@@ -162,6 +165,7 @@ impl Primitive {
                         mirror_y: false,
                     })?,
                     purpose: artwork.purpose,
+                    role: artwork.role.clone(),
                 },
             },
             Self::Pin { number, name, electrical_type, alternates, at: p, appearance } => Self::Pin {
@@ -611,13 +615,15 @@ impl Item {
         }
     }
 
-    /// Select the lowest editor format preserving all hole primitives, including mixed drafts.
+    /// Select the lowest editor format preserving all hole primitives and artwork roles,
+    /// including mixed drafts.
     fn footprint_format(&self) -> &'static str {
         let mut format = FORMAT;
         for object in self.objects.values() {
             match object {
-                Primitive::Pad { pad } if pad.plated_slot.is_some() => return SLOT_FORMAT,
-                Primitive::NonPlatedHole { .. } => format = NPTH_FORMAT,
+                Primitive::Artwork { artwork } if artwork.role.is_some() => return ROLE_FORMAT,
+                Primitive::Pad { pad } if pad.plated_slot.is_some() => format = SLOT_FORMAT,
+                Primitive::NonPlatedHole { .. } if format != SLOT_FORMAT => format = NPTH_FORMAT,
                 _ => {}
             }
         }
@@ -735,7 +741,7 @@ impl Item {
                 }
             }
             let definition = footprint::FootprintDefinition {
-                format: footprint::FootprintDefinition::format_for(!non_plated_holes.is_empty(), &pads).into(),
+                format: footprint::FootprintDefinition::format_for(!non_plated_holes.is_empty(), &pads, &artwork).into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
                 revision: self.revision,
@@ -763,9 +769,9 @@ impl Item {
     pub fn validate(&self) -> Result<(), String> {
         let all_objects: Vec<_> = self.objects.iter().chain(self.other_units.values().flat_map(|objects| objects.iter())).collect();
         let unique: std::collections::BTreeSet<_> = all_objects.iter().map(|(id, _)| *id).collect();
-        if !matches!(self.format.as_str(), FORMAT | MULTI_UNIT_FORMAT | NPTH_FORMAT | SLOT_FORMAT | PIN_FUNCTION_FORMAT)
+        if !matches!(self.format.as_str(), FORMAT | MULTI_UNIT_FORMAT | NPTH_FORMAT | SLOT_FORMAT | PIN_FUNCTION_FORMAT | ROLE_FORMAT)
             || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT))
+            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | ROLE_FORMAT))
             || (self.format != PIN_FUNCTION_FORMAT && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()

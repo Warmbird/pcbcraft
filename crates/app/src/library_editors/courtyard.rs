@@ -2482,6 +2482,7 @@ mod tests {
             artwork: Artwork {
                 purpose: GraphicPurpose::Fabrication,
                 graphic: Graphic { geometry: Geometry::Polyline { points: body_points, closed: true }, stroke_nm: 150_000, fill: Fill::None },
+                role: None,
             },
         });
         let rev = session.execute(0, Action::Paste { primitives, offset: Point { x_nm: 0, y_nm: 0 } }).unwrap();

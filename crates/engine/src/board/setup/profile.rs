@@ -15,10 +15,15 @@ const STACK_FORMAT: &str = "pcbcraft-setup-profile/2";
 const REPORT_FORMAT: &str = "pcbcraft-setup-profile/3";
 /// Authored layer groups; derived physical and role groups remain computed.
 const GROUP_FORMAT: &str = "pcbcraft-setup-profile/5";
+/// Declared drawing-layer roles; may carry every version 5 field, with groups optional.
+/// FORMAT-NUMBER PLACEHOLDER: the final setup-profile number is assigned at integration.
+const ROLE_FORMAT: &str = "pcbcraft-setup-profile/900";
 
 /// The lowest profile version that holds this setup, so older readers keep opening the rest.
 fn format_for(setup: &BoardSetup) -> &'static str {
-    if setup.requires_group_format() {
+    if setup.requires_role_format() {
+        ROLE_FORMAT
+    } else if setup.requires_group_format() {
         GROUP_FORMAT
     } else if setup.requires_report_format() {
         REPORT_FORMAT
@@ -56,7 +61,7 @@ impl SetupProfile {
         }
         let profile: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if profile.format != GROUP_FORMAT && raw["setup"]["stackup"].get("layer_groups").is_some() {
+        if ![GROUP_FORMAT, ROLE_FORMAT].contains(&profile.format.as_str()) && raw["setup"]["stackup"].get("layer_groups").is_some() {
             return Err("The layer_groups field requires setup profile version 5.".into());
         }
         profile.validate()?;
@@ -75,13 +80,17 @@ impl SetupProfile {
     /// In-memory construction receives the same validation as a decoded profile. Version 1 cannot
     /// carry the stack fields, and version 2 is written only for a setup that uses them. Version 3
     /// is written only for a setup whose materials carry thermal or insulation reports. Version 5
-    /// requires saved user groups and can carry every earlier field.
+    /// requires saved user groups and can carry every earlier field. The role version requires a
+    /// declared drawing-layer role and can carry every version 5 field.
     fn validate(&self) -> Result<(), String> {
-        if ![FORMAT, STACK_FORMAT, REPORT_FORMAT, GROUP_FORMAT].contains(&self.format.as_str()) || self.id.is_nil() || self.revision == 0 {
+        if ![FORMAT, STACK_FORMAT, REPORT_FORMAT, GROUP_FORMAT, ROLE_FORMAT].contains(&self.format.as_str()) || self.id.is_nil() || self.revision == 0
+        {
             return Err("Unsupported or invalid setup profile identity/version.".into());
         }
         if self.format != format_for(&self.setup) {
-            return Err(if self.setup.requires_group_format() || self.format == GROUP_FORMAT {
+            return Err(if self.setup.requires_role_format() || self.format == ROLE_FORMAT {
+                "Drawing-layer roles require the setup profile role version, which requires at least one role."
+            } else if self.setup.requires_group_format() || self.format == GROUP_FORMAT {
                 "User layer groups require setup profile version 5, which requires at least one group."
             } else if self.setup.requires_report_format() || self.format == REPORT_FORMAT {
                 "Thermal conductivity, thermal expansion, dielectric strength and tracking reports require setup profile version 3, which requires at least one of them."
