@@ -7,7 +7,7 @@ use pcbcraft_engine::{
     Project, SessionScope,
     netlist::{
         Netlist,
-        compare::{Detail, Input, MAX_TEXT_BYTES, compare_inputs},
+        compare::{Detail, Input, MAX_INPUTS, MAX_TEXT_BYTES, MIN_INPUTS, compare_inputs},
     },
     persistence::OLDEST_READABLE_PROJECT_FORMAT,
 };
@@ -30,8 +30,10 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]
                         Compare 2 to 8 netlist files or saved projects with the first and print
                         the report as JSON. A folder, a .pc file or a project.json file is a
-                        saved project. --full lists every net and terminal. Exits 0 when every
-                        input matches the first, 1 when one differs, 2 when an input is refused.
+                        saved project. --full, anywhere in the list, lists every net and
+                        terminal. Exits 0 when every input is identical to the first, 1 when
+                        any differs, even only in a note such as a renamed net, 2 when an input
+                        is refused.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -177,10 +179,12 @@ fn load_input(path: &Path, projects: &mut Vec<(Arc<Project>, String)>) -> Result
 /// first, and print the report on stdout. Returns 0 when every input matches the first, 1 when
 /// one differs and 2, with the reason on stderr, when an input is refused.
 fn compare(args: &[OsString]) -> ExitCode {
-    let (detail, paths) = match args {
-        [flag, paths @ ..] if flag == "--full" => (Detail::Full, paths),
-        paths => (Detail::Summary, paths),
-    };
+    let detail = if args.iter().any(|arg| arg == "--full") { Detail::Full } else { Detail::Summary };
+    let paths: Vec<&OsString> = args.iter().filter(|arg| *arg != "--full").collect();
+    if !(MIN_INPUTS..=MAX_INPUTS).contains(&paths.len()) {
+        eprintln!("pcbcraft-cli: a comparison reads {MIN_INPUTS} to {MAX_INPUTS} inputs, not {}", paths.len());
+        return ExitCode::from(2);
+    }
     let mut projects = Vec::new();
     let report = paths.iter().map(|path| load_input(Path::new(path), &mut projects)).collect::<Result<Vec<_>, _>>().and_then(|loaded| {
         let inputs = loaded
@@ -198,7 +202,7 @@ fn compare(args: &[OsString]) -> ExitCode {
     match report {
         Ok(report) => {
             println!("{report}");
-            if report["matches"] == true { ExitCode::SUCCESS } else { ExitCode::from(1) }
+            if report["identical"] == true { ExitCode::SUCCESS } else { ExitCode::from(1) }
         }
         Err(error) => {
             eprintln!("pcbcraft-cli: {error}");

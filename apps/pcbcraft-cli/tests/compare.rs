@@ -48,13 +48,18 @@ fn compare<P: AsRef<OsStr>>(args: &[P]) -> std::io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("compare").args(args).output()
 }
 
-/// Identical inputs exit 0, one moved pin exits 1 and names it, and malformed JSON exits 2 with
-/// the reason on stderr and no report. A saved project compares with its own export.
+/// Identical inputs exit 0, one moved pin exits 1 and names it, a renamed net that still matches
+/// exits 1, and malformed JSON exits 2 with the reason on stderr and no report. `--full` may come
+/// anywhere. A saved project compares with its own export.
 #[test]
 fn cli_compare_exit_codes() -> Result<(), Box<dyn std::error::Error>> {
     let dir = scratch()?;
     let (reference, copy, moved, broken) = (dir.0.join("a.json"), dir.0.join("b.json"), dir.0.join("c.json"), dir.0.join("d.json"));
+    let renamed = dir.0.join("e.json");
     fs::write(&reference, netlist(false))?;
+    let text = netlist(false);
+    assert_eq!(text.matches(r#""name":"N1","names":["N1"]"#).count(), 1);
+    fs::write(&renamed, text.replace(r#""name":"N1","names":["N1"]"#, r#""name":"VIN","names":["VIN"]"#))?;
     fs::write(&copy, netlist(false))?;
     fs::write(&moved, netlist(true))?;
     fs::write(&broken, "{\"format\":")?;
@@ -71,6 +76,15 @@ fn cli_compare_exit_codes() -> Result<(), Box<dyn std::error::Error>> {
     assert!(report.contains(r#""kind":"terminal_moved""#) && report.contains(r#""part":"component-1""#), "{report}");
     assert!(report.contains(r#""terminal":"3""#), "{report}");
 
+    let notes_only = compare(&[&reference, &renamed])?;
+    assert_eq!(notes_only.status.code(), Some(1), "{}", String::from_utf8_lossy(&notes_only.stderr));
+    let report = String::from_utf8(notes_only.stdout)?;
+    assert!(report.contains(r#""matches":true"#) && report.contains(r#""identical":false"#), "{report}");
+
+    let last = compare(&[reference.as_os_str(), moved.as_os_str(), OsStr::new("--full")])?;
+    assert_eq!(last.status.code(), Some(1), "{}", String::from_utf8_lossy(&last.stderr));
+    assert!(String::from_utf8(last.stdout)?.contains(r#""status":["same","differs"]"#));
+
     let full = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).args(["compare", "--full"]).arg(&reference).arg(&moved).output()?;
     assert_eq!(full.status.code(), Some(1));
     let report = String::from_utf8(full.stdout)?;
@@ -82,6 +96,11 @@ fn cli_compare_exit_codes() -> Result<(), Box<dyn std::error::Error>> {
         assert!(refused.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&refused.stdout));
         assert!(String::from_utf8_lossy(&refused.stderr).starts_with("pcbcraft-cli: "), "{args:?}");
     }
+
+    let too_many = compare(&[&broken; 9])?;
+    assert_eq!(too_many.status.code(), Some(2));
+    assert!(too_many.stdout.is_empty());
+    assert!(String::from_utf8(too_many.stderr)?.contains("a comparison reads 2 to 8 inputs, not 9"));
 
     let mut editor = pcbcraft_engine::Session::default();
     editor.apply("project.new", &Default::default())?;

@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
-    APPLY_UPDATE, ASSIGN_FOOTPRINT, PLACE_RESISTOR, PREVIEW_UPDATE,
+    APPLY_UPDATE, ASSIGN_FOOTPRINT, PLACE_FOOTPRINT, PLACE_RESISTOR, PREVIEW_UPDATE, SET_FOOTPRINT_TRANSFORM,
     board::definition::basic_components,
     netlist::{
         EXPORT_BOARD_NETLIST, EXPORT_NETLIST,
-        tests::{Fixture, apply, fixture},
+        tests::{Fixture, apply, fixture, terminal, wire},
     },
 };
 use serde_json::json;
@@ -644,8 +644,9 @@ fn report_budget_counts_escaping_and_shares_rows() {
     assert!(matches!(compare_with_budget(&design, &found, 4_096, 1), Err(CommandError::Unavailable(_))));
 }
 
-/// A five-net schematic netlist written by hand: U1 (six terminals) and R1, with U1.3 on N1,
-/// or on N2 when `moved`. Every net keeps its persistent ID, so the move is named exactly.
+/// A five-net schematic netlist written by hand: U1 (seven terminals, U1.7 on no net) and R1,
+/// with U1.3 on N1, or on N2 when `moved`. Every net keeps its persistent ID, so the move is
+/// named exactly.
 fn five_nets(moved: bool) -> String {
     let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
     let part = |id: &str, reference: &str, count: u32| {
@@ -665,7 +666,7 @@ fn five_nets(moved: bool) -> String {
         .map(|(terminals, n)| json!({"id":id(n),"name":format!("N{n}"),"names":[format!("N{n}")],"terminals":terminals}))
         .collect();
     json!({"format":"pcbcraft-netlist/1","project":{"id":id(99),"name":"Five nets"},"basis":"schematic",
-        "components":[part(u1, "U1", 6), part(r1, "R1", 2)],"nets":nets,"unconnected":[]})
+        "components":[part(u1, "U1", 7), part(r1, "R1", 2)],"nets":nets,"unconnected":[]})
     .to_string()
 }
 
@@ -817,4 +818,131 @@ fn compare_refuses_nine_inputs() {
     let result = run_inputs(&mut s, json!({"inputs":list(MAX_INPUTS),"report":"full"}));
     assert_eq!(result["comparisons"].as_array().unwrap().len(), MAX_INPUTS - 1);
     assert_eq!(statuses(&result["nets"][0]), vec!["same"; MAX_INPUTS]);
+}
+
+/// Nets the reference lacks get rows after the reference's own, and a net an input lacks is
+/// `missing` for it. Copy A drops N5 and copy B adds N6 holding U1.7, which no reference net has.
+#[test]
+fn full_report_lists_nets_only_some_inputs_have() {
+    let mut s = Session::default();
+    let reference = five_nets(false);
+    let mut dropped: Value = serde_json::from_str(&reference).unwrap();
+    let removed = dropped["nets"].as_array_mut().unwrap().remove(4);
+    assert_eq!(removed["name"], "N5");
+    let mut added: Value = serde_json::from_str(&reference).unwrap();
+    added["nets"].as_array_mut().unwrap().push(json!({"id":"00000000-0000-4000-8000-000000000006","name":"N6","names":["N6"],
+        "terminals":[{"part":"component-1","terminal":"7"}]}));
+    let inputs = json!([{"netlist":reference},{"netlist":dropped.to_string()},{"netlist":added.to_string()}]);
+    let result = run_inputs(&mut s, json!({"inputs":inputs,"report":"full"}));
+    assert_eq!(result["matches"], false);
+    let nets = result["nets"].as_array().unwrap();
+    let names: Vec<_> = nets.iter().map(|net| net["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["N1", "N2", "N3", "N4", "N5", "N6"]);
+    for net in &nets[..4] {
+        assert_eq!(statuses(net), vec!["same", "same", "same"], "{net}");
+    }
+    assert_eq!(nets[4]["indices"], json!([4, null, 4]));
+    assert_eq!(statuses(&nets[4]), vec!["same", "missing", "same"]);
+    assert_eq!(statuses(terminal_row(&nets[4], "component-1", "6")), vec!["same", "missing", "same"]);
+    assert_eq!(nets[5]["indices"], json!([null, null, 5]));
+    assert_eq!(statuses(&nets[5]), vec!["missing", "missing", "differs"]);
+    assert_eq!(nets[5]["terminals"].as_array().unwrap().len(), 1);
+    assert_eq!(statuses(terminal_row(&nets[5], "component-1", "7")), vec!["missing", "same", "differs"]);
+}
+
+/// One budget covers every comparison and the net tree. Each moved copy adds one difference:
+/// one copy fits a single entry and two do not; each net row is one more entry, and its bytes
+/// count, so a full report overflows a budget its comparisons alone fit.
+#[test]
+fn inputs_and_tree_share_one_report_budget() {
+    let (reference, moved) = (Netlist::parse(&five_nets(false)).unwrap(), Netlist::parse(&five_nets(true)).unwrap());
+    let budget = |bytes: usize, rows: usize| Budget { bytes: ByteBudget(bytes), rows_left: rows };
+    let refused = |result: Result<Assembled<'_>, CommandError>| matches!(result, Err(CommandError::Unavailable(_)));
+    let pair = [reference.clone(), moved.clone()];
+    let three = [reference, moved.clone(), moved];
+
+    let (comparisons, nets) = assemble_within(&pair, Detail::Summary, budget(1 << 20, 1)).unwrap();
+    assert_eq!((comparisons[0].differences.len(), comparisons[0].notes.len()), (1, 0));
+    assert!(nets.is_none());
+    assert!(refused(assemble_within(&three, Detail::Summary, budget(1 << 20, 1))));
+    assert!(assemble_within(&three, Detail::Summary, budget(1 << 20, 2)).is_ok());
+
+    let (_, nets) = assemble_within(&pair, Detail::Full, budget(1 << 20, 6)).unwrap();
+    assert_eq!(nets.unwrap().len(), 5);
+    assert!(refused(assemble_within(&pair, Detail::Full, budget(1 << 20, 5))));
+
+    let difference = serde_json::to_vec(&comparisons[0].differences[0]).unwrap().len() + 1;
+    assert!(assemble_within(&pair, Detail::Summary, budget(difference, 100)).is_ok());
+    assert!(refused(assemble_within(&pair, Detail::Summary, budget(difference - 1, 100))));
+    assert!(refused(assemble_within(&pair, Detail::Full, budget(difference, 100))));
+}
+
+/// The exported accepted netlist of a board's current state.
+fn board_netlist(s: &mut Session) -> String {
+    s.execute(EXPORT_BOARD_NETLIST, &json!({})).unwrap()["netlist"]["files"][0]["contents"].as_str().unwrap().to_owned()
+}
+
+/// Twin boards: a board and its mirrored twin, with every footprint flipped to the back, compare
+/// identical, since side and mirroring are not connectivity. A twin differing by one pin, R2.1
+/// moved onto the R2.2 net, lists exactly that pin: one difference, no notes, and only that pin's
+/// rows in the tree.
+#[test]
+fn mirrored_twin_differing_by_one_pin_lists_exactly_that_pin() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    let mut symbols = Vec::new();
+    for x_nm in [0, 20_000_000, 40_000_000] {
+        apply(&mut s, PLACE_RESISTOR, json!({"sheet":root.id(),"x_nm":x_nm,"y_nm":0}));
+        symbols.push(s.project().unwrap().for_sheet(root).unwrap().symbols().last().unwrap().id());
+    }
+    for (from, to) in [(0, 1), (1, 2)] {
+        let (from, to) = (terminal(&s, root, &symbols[from], "2"), terminal(&s, root, &symbols[to], "1"));
+        wire(&mut s, root, from, to);
+    }
+    for (symbol, x_nm) in symbols.iter().zip([0, 10_000_000, 20_000_000]) {
+        apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":x_nm,"y_nm":0}));
+    }
+    apply(&mut s, crate::board::update::INITIALIZE_BASELINE, json!({}));
+    let original = board_netlist(&mut s);
+    let document: Value = serde_json::from_str(&original).unwrap();
+    let component = |index: usize| {
+        let projection = s.project().unwrap().for_sheet(root).unwrap();
+        projection.symbols().iter().find(|placed| placed.id() == symbols[index]).unwrap().component_id()
+    };
+    let (r1, r2, r3) = (component(0), component(1), component(2));
+    assert_eq!(net_of(&document, &r1, "2"), net_of(&document, &r2, "1"), "{document}");
+    assert_eq!(net_of(&document, &r2, "2"), net_of(&document, &r3, "1"), "{document}");
+
+    let target = s.project().unwrap().board_target().unwrap();
+    let footprints: Vec<_> = s.project().unwrap().board_view(target).unwrap().footprint_ids().collect();
+    assert_eq!(footprints.len(), 3);
+    for (footprint, x_nm) in footprints.iter().zip([0, 10_000_000, 20_000_000]) {
+        apply(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"board":target.board,"footprint":footprint,"x_nm":x_nm,"y_nm":0,"rotation":0,"side":"back"}));
+    }
+    let twin = board_netlist(&mut s);
+    let mirrored = run_inputs(&mut s, json!({"inputs":[{"netlist":original},{"netlist":twin}]}));
+    assert_eq!((&mirrored["matches"], &mirrored["identical"]), (&json!(true), &json!(true)), "{mirrored}");
+
+    let mut edited: Value = serde_json::from_str(&twin).unwrap();
+    let to = net_of(&edited, &r2, "2");
+    move_terminal(&mut edited, &r2, "1", to);
+    let inputs = json!([{"netlist":original},{"netlist":twin},{"netlist":edited.to_string()}]);
+    let result = run_inputs(&mut s, json!({"inputs":inputs,"report":"full"}));
+    assert_eq!(result["comparisons"][0]["identical"], true);
+    let one = &result["comparisons"][1];
+    assert_eq!(kinds(&one["differences"]), vec!["terminal_moved"], "{one}");
+    assert_eq!(one["notes"], json!([]), "{one}");
+    assert_eq!((&one["differences"][0]["part"], &one["differences"][0]["terminal"]), (&json!(r2), &json!("1")));
+    let mut rows = Vec::new();
+    for net in result["nets"].as_array().unwrap() {
+        for row in net["terminals"].as_array().unwrap() {
+            if statuses(row)[2] != "same" {
+                rows.push((row["part"].as_str().unwrap().to_owned(), row["terminal"].as_str().unwrap().to_owned(), statuses(row)[2].to_owned()));
+            }
+        }
+    }
+    rows.sort();
+    let pin = |status: &str| (r2.clone(), "1".to_owned(), status.to_owned());
+    assert_eq!(rows, vec![pin("differs"), pin("missing")]);
 }

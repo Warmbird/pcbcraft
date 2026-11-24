@@ -193,7 +193,8 @@ These are separate from the transport limits:
   snapshot. The engine's **8 MiB** limit on decoded netlist text still applies.
 
 The engine also refuses a comparison report that would exceed **16 MiB** of
-encoded JSON or **16,384** entries across `differences` and `notes`. It checks
+encoded JSON or **16,384** entries across `differences`, `notes` and, in a full
+report, net rows. It checks
 this as it assembles the report; it does not return a truncated comparison.
 
 The reader rejects duplicate definitions or persistent net IDs, and repeated
@@ -275,14 +276,19 @@ or null), `status` and `terminals`. Each terminal row has `part`, `terminal` and
   when only that input does. The reference's own entry is `same` when it lists
   the terminal on the net, otherwise `missing`.
 
-The tree counts toward the 16 MiB report limit.
+Each net row is one entry toward the 16,384-entry limit, and its encoded bytes
+count toward the 16 MiB limit. A netlist records connectivity only, not where
+or on which side a footprint sits, so a board and its mirrored twin compare
+identical, and twins that differ by one pin list only that pin.
 
-From a terminal, `pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]` runs the
+From a terminal, `pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]`
+(`--full` may come anywhere in the list) runs the
 same comparison without an editor. Each input is a netlist file, or a saved
 project: a folder, a `.pc` file or a file named `project.json`, opened read-only
 and compared through what it exports, as `"open"` is. It prints the
-`comparison` as JSON and exits 0 when every input matches the reference, 1 when
-any input differs, and 2, with the reason on stderr and nothing on stdout,
+`comparison` as JSON and exits 0 when every input is identical to the
+reference, 1 when any input differs, including a difference only in notes such
+as a renamed net, and 2, with the reason on stderr and nothing on stdout,
 when an input is refused.
 
 ## Not yet covered

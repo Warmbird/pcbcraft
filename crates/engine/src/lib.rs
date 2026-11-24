@@ -4689,9 +4689,6 @@ impl Session {
             netlist::EXPORT_NETLIST => {
                 self.export_netlist()?;
             }
-            netlist::COMPARE_NETLIST => {
-                self.compare_netlist(params)?;
-            }
             net_labels::ADD | net_labels::SET | net_labels::DELETE => self.edit_net_label(id, params)?,
             hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET

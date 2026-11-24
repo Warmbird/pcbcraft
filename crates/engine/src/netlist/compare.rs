@@ -238,8 +238,10 @@ fn too_large() -> CommandError {
 }
 
 impl Budget {
-    /// Charge one serialized list item, plus a separator, against the byte budget only.
-    fn charge(&mut self, item: &impl Serialize) -> Result<(), CommandError> {
+    /// Charge one report entry, a difference, note or net row: one against the entry limit and
+    /// its serialized bytes, plus a list separator, against the byte limit.
+    fn entry(&mut self, item: &impl Serialize) -> Result<(), CommandError> {
+        self.rows_left = self.rows_left.checked_sub(1).ok_or_else(too_large)?;
         self.bytes.0 = self.bytes.0.checked_sub(1).ok_or_else(too_large)?; // Allow for a list separator.
         serde_json::to_writer(&mut self.bytes, item).map_err(|_| too_large())
     }
@@ -254,8 +256,7 @@ struct Report<'a, 'b> {
 impl<'a> Report<'a, '_> {
     /// Append a row only if it fits the shared note/difference byte and row budgets.
     fn push(&mut self, row: Difference<'a>, is_note: bool) -> Result<(), CommandError> {
-        self.budget.rows_left = self.budget.rows_left.checked_sub(1).ok_or_else(too_large)?;
-        self.budget.charge(&row)?;
+        self.budget.entry(&row)?;
         if is_note {
             self.notes.push(row);
         } else {
@@ -670,14 +671,22 @@ fn resolve(inputs: Vec<Input<'_>>) -> Result<Vec<Netlist>, CommandError> {
         .collect()
 }
 
+/// Each later netlist's comparison with the first and, for a full report, the net rows.
+type Assembled<'a> = (Vec<Comparison<'a>>, Option<Vec<NetRow<'a>>>);
+
 /// Compare every later netlist with the first, and for a full report list every net, all within
-/// one byte and row budget. `wrapped` reserves room for an enclosing object or the net list.
-fn assemble(netlists: &[Netlist], detail: Detail, wrapped: bool) -> Result<(Vec<Comparison<'_>>, Option<Vec<NetRow<'_>>>), CommandError> {
+/// one 16 MiB and 16,384-entry budget. `wrapped` reserves room for an enclosing object or the
+/// net list.
+fn assemble(netlists: &[Netlist], detail: Detail, wrapped: bool) -> Result<Assembled<'_>, CommandError> {
+    let headers = REPORT_HEADER_BYTES.saturating_mul(netlists.len().saturating_sub(1) + usize::from(wrapped));
+    assemble_within(netlists, detail, Budget { bytes: ByteBudget(MAX_REPORT_BYTES.saturating_sub(headers)), rows_left: MAX_REPORT_ROWS })
+}
+
+/// [`assemble`] within `budget`, which every comparison and every net row draw on.
+fn assemble_within(netlists: &[Netlist], detail: Detail, mut budget: Budget) -> Result<Assembled<'_>, CommandError> {
     let Some((reference, others)) = netlists.split_first() else {
         return Ok((Vec::new(), None));
     };
-    let headers = REPORT_HEADER_BYTES.saturating_mul(others.len() + usize::from(wrapped));
-    let mut budget = Budget { bytes: ByteBudget(MAX_REPORT_BYTES.saturating_sub(headers)), rows_left: MAX_REPORT_ROWS };
     let mut comparisons = Vec::with_capacity(others.len());
     for other in others {
         comparisons.push(compare_within(reference, other, &mut budget)?);
@@ -690,7 +699,8 @@ fn assemble(netlists: &[Netlist], detail: Detail, wrapped: bool) -> Result<(Vec<
 }
 
 /// List the reference's nets in order, each paired with its counterpart in every other input,
-/// then each other input's nets with no counterpart in the reference, in input order.
+/// then each other input's nets with no counterpart in the reference, in input order. Each row
+/// is one entry of `budget`.
 fn net_tree<'a>(netlists: &'a [Netlist], budget: &mut Budget) -> Result<Vec<NetRow<'a>>, CommandError> {
     let Some((reference, others)) = netlists.split_first() else {
         return Ok(Vec::new());
@@ -701,7 +711,7 @@ fn net_tree<'a>(netlists: &'a [Netlist], budget: &mut Budget) -> Result<Vec<NetR
         let mut indices = vec![Some(index)];
         indices.extend(pairs.iter().map(|pairs| pairs.get(index).copied().flatten()));
         let row = net_row(netlists, &net.name, indices);
-        budget.charge(&row)?;
+        budget.entry(&row)?;
         rows.push(row);
     }
     for (position, (other, pairs)) in others.iter().zip(&pairs).enumerate() {
@@ -715,7 +725,7 @@ fn net_tree<'a>(netlists: &'a [Netlist], budget: &mut Budget) -> Result<Vec<NetR
             let mut indices = vec![None; netlists.len()];
             indices[position + 1] = Some(index);
             let row = net_row(netlists, &net.name, indices);
-            budget.charge(&row)?;
+            budget.entry(&row)?;
             rows.push(row);
         }
     }
