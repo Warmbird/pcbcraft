@@ -16,8 +16,8 @@ const REPORT_FORMAT: &str = "pcbcraft-setup-profile/3";
 /// Authored layer groups; derived physical and role groups remain computed.
 const GROUP_FORMAT: &str = "pcbcraft-setup-profile/5";
 /// Declared drawing-layer roles; may carry every version 5 field, with groups optional.
-/// FORMAT-NUMBER PLACEHOLDER: the final setup-profile number is assigned at integration.
-const ROLE_FORMAT: &str = "pcbcraft-setup-profile/900";
+/// Tentative number from the format register; reconfirm against main at integration.
+const ROLE_FORMAT: &str = "pcbcraft-setup-profile/6";
 
 /// The lowest profile version that holds this setup, so older readers keep opening the rest.
 fn format_for(setup: &BoardSetup) -> &'static str {

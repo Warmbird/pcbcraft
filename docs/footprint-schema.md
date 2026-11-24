@@ -27,7 +27,7 @@ surface and circular-plated definitions still use format 1.
 | Published footprint with surface or circular-plated lands only | `pcbcraft-footprint/1` | [Format 1 schema](schemas/footprint-v1.schema.json) |
 | Published footprint with circular non-plated through holes and no slots | `pcbcraft-footprint/4` | [Format 4 schema](schemas/footprint-v4.schema.json) |
 | Published footprint with plated slots | `pcbcraft-footprint/5` | [Format 5 schema](schemas/footprint-v5.schema.json) |
-| Published footprint with declared artwork roles | `pcbcraft-footprint/900` (number to be assigned) | Format 5 plus the artwork `role` field |
+| Published footprint with declared artwork roles | `pcbcraft-footprint/11` | Format 5 plus the artwork `role` field |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -337,7 +337,7 @@ other fields or project state.
 Editable authoring documents retain `pcbcraft-library-item/1` when there are no
 non-plated holes or plated slots. A draft with only round holes uses
 `pcbcraft-library-item/3`; any slot moves it to `pcbcraft-library-item/4`.
-Any artwork role moves it to `pcbcraft-library-item/900` (number to be assigned),
+Any artwork role moves it to `pcbcraft-library-item/9`,
 which also carries holes and slots.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with

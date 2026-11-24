@@ -9,9 +9,9 @@ use crate::library_graphics::{Fill, Geometry, Graphic};
 use crate::schematic::Point;
 
 /// The board header written for a setup with declared layer roles.
-const ROLE_BOARD: &str = "pcbcraft-board/900";
+const ROLE_BOARD: &str = "pcbcraft-board/54";
 /// The footprint header written for a definition with declared artwork roles.
-const ROLE_FOOTPRINT: &str = "pcbcraft-footprint/900";
+const ROLE_FOOTPRINT: &str = "pcbcraft-footprint/11";
 
 /// A board and a footprint, each with courtyard and assembly roles, save and load without loss;
 /// a file with an unknown role opens, keeps the role byte for byte on the next save, and reports

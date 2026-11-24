@@ -92,8 +92,8 @@ const ARC_LOCKED_FOOTPRINT_BOARD_FORMAT: &str = "pcbcraft-board/35";
 const TEARDROP_BOARD_FORMAT: &str = "pcbcraft-board/37";
 const GROUP_BOARD_FORMAT: &str = "pcbcraft-board/41";
 /// Format 41 with named layer groups optional, plus declared drawing-layer roles.
-/// FORMAT-NUMBER PLACEHOLDER: the final board number is assigned at integration.
-const ROLE_BOARD_FORMAT: &str = "pcbcraft-board/900";
+/// Tentative number from the format register; reconfirm against main at integration.
+const ROLE_BOARD_FORMAT: &str = "pcbcraft-board/54";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";

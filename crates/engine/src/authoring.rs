@@ -25,8 +25,8 @@ const NPTH_FORMAT: &str = "pcbcraft-library-item/3";
 const SLOT_FORMAT: &str = "pcbcraft-library-item/4";
 const PIN_FUNCTION_FORMAT: &str = "pcbcraft-library-item/5";
 /// A footprint draft with declared artwork roles; may carry every version 4 primitive.
-/// FORMAT-NUMBER PLACEHOLDER: the final library-item number is assigned at integration.
-const ROLE_FORMAT: &str = "pcbcraft-library-item/900";
+/// Tentative number from the format register; reconfirm against main at integration.
+const ROLE_FORMAT: &str = "pcbcraft-library-item/9";
 const HISTORY: usize = 64;
 
 /// A definition editor is distinct from schematic-sheet and board-placement editors.

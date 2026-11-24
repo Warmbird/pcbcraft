@@ -14,8 +14,8 @@ const LEGACY_FORMAT: &str = "pcbcraft-footprint/1";
 const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
 const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 /// Format 5 plus declared artwork roles.
-/// FORMAT-NUMBER PLACEHOLDER: the final footprint number is assigned at integration.
-const ROLE_FORMAT: &str = "pcbcraft-footprint/900";
+/// Tentative number from the format register; reconfirm against main at integration.
+const ROLE_FORMAT: &str = "pcbcraft-footprint/11";
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
