@@ -364,7 +364,7 @@ impl ParamKind {
             // Use an absolute end check in both ECMAScript and Python's JSON Schema validator.
             Self::LifecyclePolicy => json!({"type":"object","additionalProperties":false,"required":["scheme","states"],"properties":{
                 "scheme":{"type":"object","additionalProperties":false,"required":["library","id","revision"],"properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}},
-                "states":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","label","disposition"],"properties":{"id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])"},"label":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[^\\s\u{feff}\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\u{feff}\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])"},"disposition":{"enum":["draft","released","deprecated","obsolete"]}}}}}}),
+                "states":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","label","disposition"],"properties":{"id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])"},"label":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[^\\s\u{feff}\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\u{feff}\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])"},"disposition":{"enum":["draft","released","deprecated","obsolete"]},"on_place":{"enum":["allow","warn"]}}}}}}),
             Self::LibraryDocuments => {
                 json!({"type":"object","maxProperties":library::sources::MAX_FILES,"additionalProperties":{"type":"string","maxLength":library::sources::MAX_FILE_BYTES}})
             }
@@ -2425,6 +2425,7 @@ const CATALOG: &[Command] = &[
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
+    library::sources::lifecycle::COMMANDS[3],
     part_instances::commands::COMMANDS[0],
     part_instances::commands::COMMANDS[1],
     part_instances::fields::COMMAND,
@@ -4081,6 +4082,7 @@ impl Session {
             | library::sources::PREVIEW_FOOTPRINT_REVISION
             | library::sources::lifecycle::ADOPT
             | library::sources::lifecycle::INSPECT
+            | library::sources::lifecycle::FINDINGS
             | pin_functions::SET
             | no_connect::SET
             | no_connect::CHECK
@@ -4391,6 +4393,9 @@ impl Session {
         if id == library::sources::lifecycle::INSPECT {
             return self.inspect_lifecycle(params);
         }
+        if id == library::sources::lifecycle::FINDINGS {
+            return self.lifecycle_findings(params);
+        }
         if id == kicad_import::IMPORT {
             let report = self.import_kicad(params)?;
             self.report_committed(id, params);
@@ -4491,7 +4496,21 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
+        // A new part instance is checked against the adopted lifecycle policy; the placement itself
+        // is never refused for it.
+        let placed_before = matches!(id, PLACE_SYMBOL | PLACE_RESISTOR | part_instances::PLACE_PART)
+            .then(|| self.project.as_ref().map(|project| project.component_ids()))
+            .flatten();
         self.apply(id, params)?;
+        if let (Some(before), Some(project)) = (placed_before, self.project.as_ref()) {
+            let added: std::collections::BTreeSet<u64> = project.component_ids().difference(&before).copied().collect();
+            let findings = project.placed_revision_states(Some(&added));
+            let mut inspected = self.inspect();
+            if !findings.is_empty() {
+                inspected["findings"] = json!(findings);
+            }
+            return Ok(inspected);
+        }
         if id == no_connect::CHECK {
             return self.no_connect_report();
         }
@@ -4610,6 +4629,10 @@ impl Session {
         }
         if id == library::sources::lifecycle::INSPECT {
             self.inspect_lifecycle(params)?;
+            return Ok(self.revision);
+        }
+        if id == library::sources::lifecycle::FINDINGS {
+            self.lifecycle_findings(params)?;
             return Ok(self.revision);
         }
         if sheets::scoped_command(id) {

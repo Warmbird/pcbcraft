@@ -175,6 +175,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | sources::LIST
             | sources::AVAILABLE_REVISIONS
             | sources::lifecycle::INSPECT
+            | sources::lifecycle::FINDINGS
             | EXPORT_FABRICATION => json!({}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),

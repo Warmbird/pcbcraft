@@ -11091,6 +11091,12 @@
                       "minLength": 1,
                       "pattern": "^[^\\s﻿\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s﻿\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
                       "type": "string"
+                    },
+                    "on_place": {
+                      "enum": [
+                        "allow",
+                        "warn"
+                      ]
                     }
                   },
                   "required": [
@@ -11168,6 +11174,14 @@
       }
     },
     "project.inspect_lifecycle": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "project.lifecycle_findings": {
       "params": {
         "additionalProperties": false,
         "properties": {},

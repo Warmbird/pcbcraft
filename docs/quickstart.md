@@ -848,7 +848,9 @@ If a loaded source has a publisher lifecycle assertion, use
 with its exact assertion revision. Pass the returned digest and the project
 revision to `project.adopt_lifecycle`; `dry_run: true` previews the assessment
 without editing. `project.inspect_lifecycle` works offline after adoption. This
-changes lifecycle metadata, not the definition selected by the placed part.
+changes lifecycle metadata, not the definition selected by the placed part. A
+policy state with `on_place: "warn"` makes placements of that revision report a
+`placed_revision_state` finding; `project.lifecycle_findings` lists them.
 
 For multiple-sheet projects, take the desired sheet UUID from `inspect_project`
 and include it as `sheet` in schematic edits and footprint placement. Use

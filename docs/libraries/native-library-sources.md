@@ -331,20 +331,35 @@ The transfer packager and bundled-library embedding include this directory, and
   Optionally pass `dry_run: true` for the before/after report without editing, or
   `policy` to supply a project mapping for that exact scheme revision. The policy
   has a `scheme` reference and one to 64 `states` with their stable `id`, display
-  `label` and explicit `disposition`. Adoption or a policy change is one Undo step;
-  reselecting the same pin and policy leaves history unchanged.
+  `label` and explicit `disposition`, and optionally `on_place`: `allow` (the
+  default, not written) or `warn`. There is no value that refuses a placement.
+  Adoption or a policy change is one Undo step; reselecting the same pin and
+  policy leaves history unchanged.
 - `project.inspect_lifecycle` reads adopted assertions and project policy,
   including offline. Only `pcbcraft/lifecycle` revision 1 has a default policy:
   draft, released, deprecated and obsolete. Other schemes and unmapped state IDs
   remain unknown until explicitly mapped; labels do not determine release status.
+- `project.lifecycle_findings` lists placed parts whose exact adopted state the
+  policy maps to `warn`, including offline. It changes nothing, so a policy
+  change shows existing placements without editing them.
+
+When `schematic.place_symbol`, `schematic.place_part` or
+`schematic.place_resistor` adds a part whose exact symbol or part revision has
+an adopted state mapped to `warn`, the placement succeeds and its reply carries
+`findings`: one `placed_revision_state` finding per such revision, naming the
+part `instance`, its `reference`, the exact `revision`, the `state`, the
+adopted `assertion` and `state_source: "lifecycle_assessment"`. No adopted
+assessment, an `allow` state or an unmapped state adds no finding. A placement
+sent with `inspect: false` returns only the revision; use
+`project.lifecycle_findings` there.
 
 These are shared engine commands accessible through MCP. A
 [read-only session](../mcp.md) runs the lookup and inspection; adoption returns
 `out_of_scope` there. There is no dedicated
 lifecycle editor or publisher action in this slice. Source changes are never
 automatically adopted. The [project storage contract](../formats/native-project-storage.md#adopted-lifecycle-assessments)
-describes offline pins. Lifecycle metadata does not change placement eligibility
-or emit a design finding.
+describes offline pins. Lifecycle metadata never changes placement eligibility;
+a `warn` state only adds the finding above.
 
 ## Find where a revision is used
 

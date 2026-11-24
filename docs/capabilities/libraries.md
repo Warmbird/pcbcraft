@@ -162,8 +162,10 @@ read-only result and its limits.
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt
 and undo an exact assessment through shared commands; inspecting an adopted
-assessment works offline. There is no lifecycle-specific
-editor, finding or placement gate.
+assessment works offline. A project policy can map a state to `warn`: placing
+such a revision succeeds with a `placed_revision_state` finding, and
+`project.lifecycle_findings` lists parts already placed. There is no
+lifecycle-specific editor and no placement gate.
 
 Generic-part authoring supports independently optional symbols and footprints in
 `pcbcraft-part/2`, or `pcbcraft-part/5` when the definition carries a

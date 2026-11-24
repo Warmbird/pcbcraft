@@ -1,6 +1,6 @@
 //! Project-owned exact pins and policy, adopted atomically through the shared command path.
 
-use super::{Assertion, Disposition, Key, Policy, Reference};
+use super::{Assertion, Disposition, Key, OnPlace, Policy, Reference};
 use crate::{Command, CommandError, Param, ParamKind, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ const ADDRESS: [Param; 3] = [
     Param { name: "assertion", required: true, summary: "Lifecycle assertion ID", kind: ParamKind::LibrarySource },
     Param { name: "assertion_revision", required: true, summary: "Exact assertion revision", kind: ParamKind::DefinitionRevision },
 ];
-pub(crate) const COMMANDS: [Command; 3] = [
+pub(crate) const COMMANDS: [Command; 4] = [
     Command {
         id: ADOPT,
         title: "Adopt lifecycle assertion",
@@ -51,6 +51,12 @@ pub(crate) const COMMANDS: [Command; 3] = [
         title: "Inspect lifecycle assertion",
         summary: "Read one exact loaded publisher assertion and its digest. No latest-revision substitution or project change.",
         params: &ADDRESS,
+    },
+    Command {
+        id: super::FINDINGS,
+        title: "List lifecycle placement findings",
+        summary: "List placed parts whose exact adopted lifecycle state the project policy maps to warn. Works offline without changing the project.",
+        params: &[],
     },
 ];
 
@@ -85,6 +91,13 @@ impl Assessments {
     pub fn disposition(&self, key: &Key) -> Option<Disposition> {
         let assertion = self.assertion(key)?;
         self.policies.get(&assertion.scheme)?.disposition(&assertion.state)
+    }
+
+    /// Return the adopted assertion and the policy's placement action for its state, or None
+    /// for an absent pin, unknown scheme or unmapped state.
+    pub fn on_place(&self, key: &Key) -> Option<(&Assertion, OnPlace)> {
+        let assertion = self.assertion(key)?;
+        Some((assertion, self.policies.get(&assertion.scheme)?.on_place(&assertion.state)?))
     }
 
     /// Return the persisted payload in stable target and scheme order; no source access is needed.

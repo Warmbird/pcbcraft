@@ -683,6 +683,13 @@ locks and the other optional project records combine with it under their
 existing validation rules, and its presence does not change where instance
 records are stored.
 
+A policy state may carry `on_place: "warn"` (see the
+[lifecycle schema](../schemas/lifecycle-v1.schema.json)); `allow` is the default
+and is not written, so policies without a placement action keep their bytes.
+Any other value is refused. Builds that predate the field refuse a lifecycle
+document that contains it as an unknown field instead of dropping it; the field
+adds no format number.
+
 The [lifecycle schema](../schemas/lifecycle-v1.schema.json) defines the required
 `assertions` and `policies` arrays (never null). Assertions contain the complete
 immutable publisher revision, keyed by exact definition address, so no source is
