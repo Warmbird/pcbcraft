@@ -10,6 +10,11 @@
 //! pins. A power symbol's own terminal counts as the net's supply, not as a consumer. Pins that
 //! are on no net at all are left to the no-connect rule.
 //!
+//! The second check is `shorted_supplies`: a net joined to power symbols of two or more
+//! different supply names (for example `+5V` and `+3V3` wired together) is an error naming every
+//! supply name and every power symbol on the net. Two `power_out` pins on one net are already an
+//! error in the pin-type conflict table, so this check reads power symbols only.
+//!
 //! Each net is aggregated once, deduplicating logical terminals drawn on several units of one
 //! part, so the work grows with the number of placed pins, not with pin pairs.
 
@@ -32,6 +37,8 @@ pub const MAX_FINDING_MEMBERS: usize = 64;
 pub enum Kind {
     /// A net with `power_in` pins and nothing that supplies it.
     PowerInputNotDriven,
+    /// A net joined to power symbols of two or more different supply names.
+    ShortedSupplies,
 }
 
 impl Kind {
@@ -39,6 +46,7 @@ impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PowerInputNotDriven => "power_input_not_driven",
+            Self::ShortedSupplies => "shorted_supplies",
         }
     }
 }
@@ -61,6 +69,9 @@ pub struct Member {
     pub terminal: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The supply name a power symbol declares (its component's Value); absent for other parts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supply: Option<String>,
     pub appearances: Vec<Appearance>,
 }
 
@@ -78,6 +89,9 @@ pub struct Finding {
     pub net_id: Option<Uuid>,
     /// Net display name, as the Net Inspector and netlist show it.
     pub net: String,
+    /// For `shorted_supplies`, the distinct supply names on the net, in sorted order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
     /// Exact number of pins this finding names.
     pub total_members: usize,
     /// Whether `members` is a bounded prefix of those pins.
@@ -99,7 +113,7 @@ pub struct Report {
     pub error_count: usize,
     /// Exact number of warning-severity findings.
     pub warning_count: usize,
-    /// Number of nets that carry at least one `power_in` pin.
+    /// Number of nets that carry at least one `power_in` pin or power symbol.
     pub nets_checked: usize,
     /// Whether `findings` omits counted findings, or any finding truncated its `members`.
     pub truncated: bool,
@@ -113,6 +127,8 @@ type PinKey = (u64, usize);
 struct NetPower {
     /// Consuming `power_in` pins (power symbol terminals excluded), with their appearances.
     inputs: BTreeMap<PinKey, Vec<Appearance>>,
+    /// Power symbol terminals on the net, grouped by the supply name they declare.
+    supplies: BTreeMap<String, BTreeMap<PinKey, Vec<Appearance>>>,
     /// Whether a `power_out` pin or a power symbol supplies the net.
     supplied: bool,
     /// The net's first logical pin of any kind, which anchors a key without a net identity.
@@ -151,6 +167,11 @@ impl Project {
                     net.first = Some(net.first.map_or(key, |first| first.min(key)));
                     if power_terminal == Some(terminal.number()) {
                         net.supplied = true;
+                        net.supplies.entry(part.value().to_owned()).or_default().entry(key).or_default().push(Appearance {
+                            sheet: sheet.target,
+                            symbol: symbol.id(),
+                            at,
+                        });
                         continue;
                     }
                     match pin.electrical_type {
@@ -174,57 +195,80 @@ impl Project {
             nets_checked: 0,
             truncated: false,
         };
-        let mut ordered = nets.into_iter().filter(|(_, net)| !net.inputs.is_empty()).collect::<Vec<_>>();
+        let mut ordered = nets.into_iter().filter(|(_, net)| !net.inputs.is_empty() || !net.supplies.is_empty()).collect::<Vec<_>>();
         ordered.sort_by_key(|(_, net)| net.first);
         for (net_index, net) in ordered {
             report.nets_checked += 1;
-            if net.supplied {
-                continue;
+            let mut found = Vec::new();
+            if !net.inputs.is_empty() && !net.supplied {
+                let members = net.inputs.into_iter().map(|(key, appearances)| (key, None, appearances)).collect::<Vec<_>>();
+                found.push((Kind::PowerInputNotDriven, Vec::new(), members));
             }
-            report.total_findings += 1;
-            report.error_count += 1;
-            if report.findings.len() >= MAX_FINDINGS {
-                continue;
+            if net.supplies.len() > 1 {
+                let names = net.supplies.keys().cloned().collect::<Vec<_>>();
+                let mut members = net
+                    .supplies
+                    .into_iter()
+                    .flat_map(|(name, terminals)| terminals.into_iter().map(move |(key, appearances)| (key, Some(name.clone()), appearances)))
+                    .collect::<Vec<_>>();
+                members.sort_by_key(|(key, _, _)| *key);
+                found.push((Kind::ShortedSupplies, names, members));
             }
-            let net_id = net_ids.get(net_index).copied().flatten();
-            let scope_key = match (net_id, net.first) {
-                (Some(id), _) => format!("net/{id}"),
-                (None, Some((component, pin_index))) => {
-                    let terminal =
-                        self.components.get(&component).and_then(|part| part.definition.pins().get(pin_index)).map_or("", |pin| pin.number.as_str());
-                    format!("terminal/component-{component}/{terminal}")
+            for (kind, names, members) in found {
+                report.total_findings += 1;
+                report.error_count += 1;
+                if report.findings.len() >= MAX_FINDINGS {
+                    continue;
                 }
-                (None, None) => format!("net-index/{net_index}"),
-            };
-            let total_members = net.inputs.len();
-            let members = net
-                .inputs
-                .into_iter()
-                .take(MAX_FINDING_MEMBERS)
-                .filter_map(|((component, pin_index), appearances)| self.power_member(component, pin_index, appearances))
-                .collect::<Vec<_>>();
-            let kind = Kind::PowerInputNotDriven;
-            report.findings.push(Finding {
-                key: format!("{RULE_ID}/{}/{scope_key}", kind.as_str()),
-                rule: RULE_ID,
-                kind,
-                severity: Severity::Error,
-                net_id,
-                net: electrical.net_name(net_index),
-                total_members,
-                members_truncated: total_members > members.len(),
-                members,
-            });
+                let net_id = net_ids.get(net_index).copied().flatten();
+                let scope_key = match (net_id, net.first) {
+                    (Some(id), _) => format!("net/{id}"),
+                    (None, Some((component, pin_index))) => {
+                        let terminal = self
+                            .components
+                            .get(&component)
+                            .and_then(|part| part.definition.pins().get(pin_index))
+                            .map_or("", |pin| pin.number.as_str());
+                        format!("terminal/component-{component}/{terminal}")
+                    }
+                    (None, None) => format!("net-index/{net_index}"),
+                };
+                let total_members = members.len();
+                let members = members
+                    .into_iter()
+                    .take(MAX_FINDING_MEMBERS)
+                    .filter_map(|((component, pin_index), supply, appearances)| self.power_member(component, pin_index, supply, appearances))
+                    .collect::<Vec<_>>();
+                report.findings.push(Finding {
+                    key: format!("{RULE_ID}/{}/{scope_key}", kind.as_str()),
+                    rule: RULE_ID,
+                    kind,
+                    severity: Severity::Error,
+                    net_id,
+                    net: electrical.net_name(net_index),
+                    names,
+                    total_members,
+                    members_truncated: total_members > members.len(),
+                    members,
+                });
+            }
         }
         report.truncated = report.total_findings > report.findings.len() || report.findings.iter().any(|finding| finding.members_truncated);
         report
     }
 
     /// Name one logical component pin and every place it is drawn.
-    fn power_member(&self, component: u64, pin_index: usize, appearances: Vec<Appearance>) -> Option<Member> {
+    fn power_member(&self, component: u64, pin_index: usize, supply: Option<String>, appearances: Vec<Appearance>) -> Option<Member> {
         let part = self.components.get(&component)?;
         let pin = part.definition.pins().get(pin_index)?;
-        Some(Member { part: part.id(), reference: part.reference().to_owned(), terminal: pin.number.clone(), name: pin.name.clone(), appearances })
+        Some(Member {
+            part: part.id(),
+            reference: part.reference().to_owned(),
+            terminal: pin.number.clone(),
+            name: pin.name.clone(),
+            supply,
+            appearances,
+        })
     }
 }
 

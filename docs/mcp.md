@@ -913,7 +913,9 @@ registered rules are:
 - `power_nets`: `{"power_nets_check": ...}`, the
   [power and ground net checks](erc-power-nets.md). Each finding has a `kind`;
   `power_input_not_driven` is an error for a net that carries `power_in` pins
-  but no `power_out` pin and no power symbol, naming the net and those pins.
+  but no `power_out` pin and no power symbol, naming the net and those pins;
+  `shorted_supplies` is an error for a net joined to power symbols of two or
+  more different supply names, listing the `names` and every power symbol.
 
 Two runs on one revision return identical bytes.
 

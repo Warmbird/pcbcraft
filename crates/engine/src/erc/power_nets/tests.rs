@@ -143,7 +143,7 @@ fn power_symbol_supplies_its_net() {
     place_power(&mut session, "gnd", "GND", 25_400_000);
     connect(&mut session, pin_of(&session, 1, "1"), pin_of(&session, 0, "2"));
     let alone = report(&session);
-    assert_eq!((alone.nets_checked, alone.total_findings), (0, 0), "a power symbol's own terminal is not a consumer");
+    assert_eq!((alone.nets_checked, alone.total_findings), (1, 0), "a power symbol's own terminal is not a consumer");
 
     place(&mut session, "op-amp", 50_800_000);
     place_power(&mut session, "3v3", "+3V3", 76_200_000);
@@ -151,6 +151,55 @@ fn power_symbol_supplies_its_net() {
     connect(&mut session, pin_of(&session, 1, "1"), pin_of(&session, 2, "V-"));
     let supplied = report(&session);
     assert_eq!((supplied.nets_checked, supplied.total_findings), (2, 0));
+}
+
+/// Done test: a +5V and a +3V3 power symbol wired together are one error that names both
+/// supply names and both symbols; the key is stable across runs.
+#[test]
+fn shorted_supplies_name_both_supplies_and_both_symbols() {
+    let mut session = project();
+    place_power(&mut session, "5v", "+5V", 0);
+    place_power(&mut session, "3v3", "+3V3", 25_400_000);
+    connect(&mut session, pin_of(&session, 0, "1"), pin_of(&session, 1, "1"));
+    let first = report(&session);
+    assert_eq!((first.nets_checked, first.total_findings, first.error_count, first.warning_count), (1, 1, 1, 0));
+    let finding = &first.findings[0];
+    assert_eq!(finding.kind, Kind::ShortedSupplies);
+    assert_eq!(finding.severity, Severity::Error);
+    assert!(finding.key.starts_with("power_nets/shorted_supplies/"), "{}", finding.key);
+    assert_eq!(finding.names, ["+3V3", "+5V"]);
+    assert_eq!((finding.total_members, finding.members_truncated), (2, false));
+    let mut supplies = finding.members.iter().map(|member| member.supply.as_deref()).collect::<Vec<_>>();
+    supplies.sort();
+    assert_eq!(supplies, [Some("+3V3"), Some("+5V")]);
+    assert_ne!(finding.members[0].part, finding.members[1].part);
+    assert!(finding.members.iter().all(|member| member.terminal == "1" && member.appearances.len() == 1));
+    assert_eq!(report(&session).findings[0].key, finding.key, "the key does not depend on the run");
+
+    let json = serde_json::to_value(finding).unwrap();
+    assert_eq!(json["kind"], "shorted_supplies");
+    assert_eq!(json["names"], json!(["+3V3", "+5V"]));
+}
+
+/// Two power symbols of one supply name on one net are not a short, and an undriven finding
+/// carries no supply names.
+#[test]
+fn one_supply_name_on_a_net_is_not_a_short() {
+    let mut session = project();
+    place_power(&mut session, "5v", "+5V", 0);
+    place_power(&mut session, "5v", "+5V", 25_400_000);
+    connect(&mut session, pin_of(&session, 0, "1"), pin_of(&session, 1, "1"));
+    let same = report(&session);
+    assert_eq!((same.nets_checked, same.total_findings), (1, 0));
+
+    let mut undriven = project();
+    place(&mut undriven, "op-amp", 0);
+    place(&mut undriven, "op-amp", 50_800_000);
+    connect(&mut undriven, pin_of(&undriven, 0, "V+"), pin_of(&undriven, 1, "V+"));
+    let finding = &report(&undriven).findings[0];
+    assert_eq!(finding.kind, Kind::PowerInputNotDriven);
+    assert!(finding.names.is_empty() && finding.members.iter().all(|member| member.supply.is_none()));
+    assert!(serde_json::to_value(finding).unwrap().get("names").is_none());
 }
 
 /// Several unsupplied power inputs on one net give one finding listing all of them, with a

@@ -78,9 +78,10 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 the no-connect check (`no_connect`) and per-net [pin-type and interface conflict check](erc-pin-conflict-table.md)
 (`pin_conflict`, evaluated from per-net type counts against the documented default table), and
 [power and ground net checks](erc-power-nets.md) (`power_nets`: a net with power inputs and no
-power output or power symbol is an error);
+power output or power symbol is an error, and so is a net that joins power symbols of two
+different supply names);
 project-file table storage and editing, unspecified-pin library warnings, GUI grid editing, the
-remaining power checks (declared external sources, shorted supplies, supply-name case clashes,
+remaining power checks (declared external sources, supply-name case clashes,
 unplaced power units, rail voltage fit) and incremental scheduling remain with #47/#245.
 
 Typed quantities accept and display engineering prefixes from atto (`a`) through

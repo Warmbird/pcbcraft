@@ -1,13 +1,14 @@
 # ERC power and ground nets
 
 The `power_nets` rule in the ERC registry (`crates/engine/src/erc/power_nets.rs`)
-checks that every net with power inputs has something that supplies it.
+checks that every net with power inputs has something that supplies it, and
+that no net joins two different supplies.
 `schematic.run_erc` runs it with the other rules, from the schematic editor and
 from MCP alike; the same revision gives the same findings, and a run never
 changes the project, its revision or its undo history.
 
-> **Scope and status:** this is the first power check. Declared external
-> sources, shorted supplies, supply names that differ only in letter case,
+> **Scope and status:** two power checks are implemented. Declared external
+> sources, supply names that differ only in letter case,
 > unplaced units with power pins, net-tie exceptions and the rail voltage fit
 > remain follow-up work under
 > [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
@@ -35,19 +36,35 @@ A logical pin drawn on several units of one part is listed once.
 A `power_in` pin that is on no net at all is left to the
 [no-connect check](no-connect-markers.md), which reports it as unconnected.
 
+## `shorted_supplies` (error)
+
+A net joined to power symbols of two or more different supply names, for
+example a `+5V` and a `+3V3` symbol wired together, gives one error. The finding
+lists the distinct supply names in `names` (sorted) and every power symbol on
+the net in `members`, each with its `supply` name. Several symbols of one
+supply name on a net are not a short.
+
+Supply names are compared as written: `GND` and `gnd` are different names here
+(see [net labels](net-labels.md) for how names join nets). Two `power_out` pins
+on one net are already an error in the
+[pin-type conflict table](erc-pin-conflict-table.md), so this check reads
+power symbols only.
+
 ## Report shape
 
 The rule's result is `{"power_nets_check": ...}` with `project`, `revision`,
 `findings`, `total_findings`, `error_count`, `warning_count`, `nets_checked`
-(nets with at least one `power_in` pin) and `truncated`. Each finding has:
+(nets with at least one `power_in` pin or power symbol) and `truncated`. Each finding has:
 
 - `key`: `power_nets/<kind>/net/<net uuid>` when the net registry names the
   net, otherwise `power_nets/<kind>/terminal/component-<ordinal>/<pin>` from the
   net's first logical pin. Keys never depend on report order.
-- `rule`, `kind` (`power_input_not_driven`), `severity` (`error` or `warning`).
-- `net_id` (when assigned) and `net`.
+- `rule`, `kind` (`power_input_not_driven` or `shorted_supplies`), `severity`
+  (`error` or `warning`).
+- `net_id` (when assigned), `net` and, for `shorted_supplies`, `names`.
 - `total_members`, `members_truncated` and `members`: the named pins, each with
-  `part`, `reference`, `terminal`, optional `name` and `appearances`.
+  `part`, `reference`, `terminal`, optional `name`, optional `supply` (for a
+  power symbol) and `appearances`.
 
 At most 256 findings and 64 pins per finding are listed; the totals stay exact
 and `truncated` says when a list is cut.
