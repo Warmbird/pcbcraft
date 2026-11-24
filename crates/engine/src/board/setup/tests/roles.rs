@@ -51,13 +51,16 @@ fn board_and_footprint_layer_roles_round_trip_and_unknown_roles_are_reported() {
     // Roles never go on copper, and a courtyard layer takes only the courtyard role.
     let mut copper = setup(&s);
     layer(&mut copper, "Top")["role"] = json!("assembly");
-    reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":copper,"expected_revision":s.revision()}), "cannot have a role");
+    let revision = s.revision();
+    reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":copper,"expected_revision":revision}), "cannot have a role");
     let mut courtyard = setup(&s);
     layer(&mut courtyard, "Front courtyard")["role"] = json!("assembly");
-    reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":courtyard,"expected_revision":s.revision()}), "only have the courtyard role");
+    let revision = s.revision();
+    reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":courtyard,"expected_revision":revision}), "only have the courtyard role");
     let mut malformed = setup(&s);
     layer(&mut malformed, "Front fabrication")["role"] = json!("Assembly");
-    reject(&mut s, SET_BOARD_SETUP, json!({"setup":malformed,"expected_revision":s.revision()}));
+    let revision = s.revision();
+    reject(&mut s, SET_BOARD_SETUP, json!({"setup":malformed,"expected_revision":revision}));
 
     // Footprint: courtyard and assembly artwork save in the role format and read back unchanged.
     let mut footprint = (*definition::basic_components("resistor-0603").unwrap()).clone();
