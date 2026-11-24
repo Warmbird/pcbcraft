@@ -969,7 +969,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Duplicate and unannotated references · Multi-unit consistency · Unit placement"
+        "Revision {revision} · No-connect and unconnected pins · Duplicate and unannotated references · Multi-unit consistency · Unit placement · Parameter types and references"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1355,4 +1355,31 @@ fn erc_dialog_lists_and_navigates_unplaced_unit_findings() {
     h.run();
     open_erc(&mut h);
     assert_eq!(h.query_all_by_label("U1 unit b (pins 5) · Unit with inputs not placed").count(), 0);
+}
+
+/// The ERC dialog takes Show to the rendered title-block text and never offers marker removal.
+#[test]
+fn erc_dialog_navigates_unresolved_title_block_reference() {
+    use pcbcraft_engine::parameters;
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let sheet = app.session.project().unwrap().sheet_target();
+    let revision = app.session.revision();
+    app.run(parameters::SET, &json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":"@project.REV","expected_revision":revision}));
+    let frame = app.session.project().unwrap().frame().unwrap();
+    let point = frame.texts.iter().find(|text| text.text == "@project.REV").unwrap().at;
+    let revision = app.session.revision();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("@project.REV · Unresolved title block reference");
+    assert_eq!(h.query_all_by_label("Remove marker").count(), 0);
+    click(&mut h, "Show @project.REV");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.revision(), revision);
+    let mut centered = h.state().views.active.camera.clone();
+    centered.center_on(point);
+    assert_eq!(h.state().views.active.camera.center(), centered.center());
 }

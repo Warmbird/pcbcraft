@@ -15,12 +15,12 @@
 //! Ported from Coline (`crates/format/src/parameter.rs`, `crates/model/src/params.rs` and
 //! `crates/engine/src/commands/parameters.rs`, MIT OR Apache-2.0); see `ATTRIBUTION.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::{CommandError, Param, ParamKind, Project, Session, SheetTarget};
+use crate::{CommandError, Param, ParamKind, Project, Session, SheetTarget, sheets::SchematicSheet};
 
 /// Set, rename or remove one project or sheet parameter as one undo step.
 pub const SET: &str = "parameter.set";
@@ -368,24 +368,39 @@ impl Project {
     /// Sheets in Browser order: each root sheet in project order, followed depth first by the
     /// sheets placed on it. Page numbers count in this order.
     pub fn page_order(&self) -> Vec<SheetTarget> {
+        let mut parents = BTreeMap::new();
+        for sheet in self.sheets.iter() {
+            for block in sheet.subsheets.iter() {
+                // On malformed input, use the same first parent as parent_sheet.
+                parents.entry(block.child).or_insert(sheet.sheet_id);
+            }
+        }
+        let mut children = BTreeMap::<_, Vec<SheetTarget>>::new();
+        let mut roots = Vec::new();
+        for sheet in self.sheets() {
+            if let Some(parent) = parents.get(&sheet.target.sheet) {
+                children.entry(*parent).or_default().push(sheet.target);
+            } else {
+                roots.push(sheet.target);
+            }
+        }
         let mut order = Vec::with_capacity(self.sheets.len());
-        let visit = |root: SheetTarget, order: &mut Vec<SheetTarget>| {
+        let mut visited = BTreeSet::new();
+        // A sheet reachable from no root (a malformed cycle) still gets a page at the end.
+        for root in roots.into_iter().chain(self.sheets().map(|sheet| sheet.target)) {
+            if visited.contains(&root.sheet) {
+                continue;
+            }
             let mut stack = vec![root];
             while let Some(target) = stack.pop() {
-                if order.contains(&target) {
+                if !visited.insert(target.sheet) {
                     continue;
                 }
                 order.push(target);
-                let children: Vec<_> = self.sheets().filter(|s| self.parent_sheet(s.target) == Some(target)).map(|s| s.target).collect();
-                stack.extend(children.into_iter().rev());
+                if let Some(children) = children.get(&target.sheet) {
+                    stack.extend(children.iter().rev().copied());
+                }
             }
-        };
-        for root in self.sheets().filter(|s| self.parent_sheet(s.target).is_none()).map(|s| s.target).collect::<Vec<_>>() {
-            visit(root, &mut order);
-        }
-        // A sheet reachable from no root (a malformed cycle) still gets a page at the end.
-        for info in self.sheets().map(|s| s.target).collect::<Vec<_>>() {
-            visit(info, &mut order);
         }
         order
     }
@@ -435,13 +450,24 @@ impl Project {
     /// The unresolved value of one parameter as `scope` offers it on `sheet`; `None` when it does
     /// not exist there. Names match exactly first, then ignoring case.
     pub fn parameter_value(&self, scope: Scope, sheet: Option<SheetTarget>, name: &str) -> Option<String> {
-        self.find_value(scope, sheet, |row| row == name).or_else(|| self.find_value(scope, sheet, |row| row.eq_ignore_ascii_case(name)))
+        let sheet = sheet.and_then(|target| self.sheets.iter().find(|s| target.project == self.id && s.sheet_id == target.sheet));
+        self.parameter_value_on_sheet(scope, sheet, None, name)
+    }
+
+    /// Look up a value in a known sheet, optionally using its precomputed Browser page and count.
+    fn parameter_value_on_sheet(&self, scope: Scope, sheet: Option<&SchematicSheet>, pages: Option<(usize, usize)>, name: &str) -> Option<String> {
+        self.find_value(scope, sheet, pages, |row| row == name).or_else(|| self.find_value(scope, sheet, pages, |row| row.eq_ignore_ascii_case(name)))
     }
 
     /// The first value, in [`Project::parameter_rows`] order, whose name `matches`, read from the
     /// same built-in, standard and stored sources without building the rows.
-    fn find_value(&self, scope: Scope, sheet: Option<SheetTarget>, matches: impl Fn(&str) -> bool) -> Option<String> {
-        let sheet = sheet.and_then(|target| self.sheets.iter().find(|s| target.project == self.id && s.sheet_id == target.sheet));
+    fn find_value(
+        &self,
+        scope: Scope,
+        sheet: Option<&SchematicSheet>,
+        pages: Option<(usize, usize)>,
+        matches: impl Fn(&str) -> bool,
+    ) -> Option<String> {
         let list = |own: &Parameters, standard: &[(&str, &str)]| {
             standard
                 .iter()
@@ -470,9 +496,13 @@ impl Project {
                 }
                 let order = || self.page_order();
                 if matches("Page") {
-                    return Some(order().iter().position(|t| t.sheet == sheet.sheet_id).map_or(0, |n| n + 1).to_string());
+                    return Some(
+                        pages
+                            .map_or_else(|| order().iter().position(|t| t.sheet == sheet.sheet_id).map_or(0, |n| n + 1), |(page, _)| page)
+                            .to_string(),
+                    );
                 }
-                matches("Pages").then(|| order().len().to_string())
+                matches("Pages").then(|| pages.map_or_else(|| order().len(), |(_, count)| count).to_string())
             }
         }
     }
@@ -485,6 +515,11 @@ impl Project {
     /// or `text` itself, whichever is longer.
     pub fn resolve_text(&self, sheet: Option<SheetTarget>, text: &str) -> Resolved {
         Self::resolve_text_with(text, &|scope, name| self.parameter_value(scope, sheet, name))
+    }
+
+    /// Resolve the known sheet's frame text as the editor does, using precomputed Browser page numbers.
+    pub(crate) fn resolve_text_for_known_sheet(&self, sheet: &SchematicSheet, page: usize, count: usize, text: &str) -> Resolved {
+        Self::resolve_text_with(text, &|scope, name| self.parameter_value_on_sheet(scope, Some(sheet), Some((page, count)), name))
     }
 
     /// Resolve frame text for an output occurrence, using its one-based page number and the

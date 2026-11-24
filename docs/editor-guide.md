@@ -257,8 +257,12 @@ parts and wires. Normal marks use dedicated blue theme ink; conflicts remain red
 unmarked unconnected pins and open wire ends, connected, missing or
 type-changed marker targets, duplicate or unannotated reference designators,
 multi-unit consistency errors (value or footprint mismatches and shared pins on different nets),
-units placed more than once, and unplaced units with input or bidirectional pins.
-Use **Show** to navigate to a target. Error ink identifies conflicting intent. A marker suppresses only its own unconnected-pin
+units placed more than once, unplaced units with input or bidirectional pins,
+fields mixing quantities and text across instances of one library part, and
+unresolved title-block references. For mixed field values the dialog previews two
+instances; the [MCP report](automation/board-commands.md#electrical-rules-check)
+includes every affected value. Use **Show** to navigate to the first placed
+instance or the title-block text for these warnings. Error ink identifies conflicting intent. A marker suppresses only its own unconnected-pin
 or dangling-end warning; it never removes wires, changes the netlist or clears
 physical DRC violations. New wires and endpoint attachments at an X are blocked,
 including with **W**; remove the mark first. Hovering or quickly clicking near

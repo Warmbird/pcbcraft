@@ -496,6 +496,35 @@ fn erc_multi_unit_consistency_rule_is_shared_with_mcp() {
     assert_eq!(ran["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), s.revision())).unwrap());
 }
 
+/// MCP receives the exact shared parameter report, then hides it when an edit makes it stale.
+#[test]
+fn erc_parameter_rule_is_shared_with_mcp() {
+    use pcbcraft_engine::{erc, parameters};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    let call = |s: &mut Session, command: &str, params: Value| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":params,"inspect":false})).unwrap()
+    };
+    let revision = s.revision();
+    call(&mut s, parameters::SET, json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":"@project.REV","expected_revision":revision}));
+    let found = call(&mut s, erc::RUN, json!({}));
+    let rule = &found["erc_report"]["rules"][4];
+    assert_eq!(rule["rule"], "parameters");
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["parameters"]["findings"][0];
+    assert_eq!(finding["key"], format!("unresolved_reference/{}/@project.REV", sheet.id()));
+    assert_eq!(finding["severity"], "warning");
+    assert_eq!(found["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), s.revision())).unwrap());
+    assert_eq!(call(&mut s, erc::REPORT, json!({})), found);
+    let revision = s.revision();
+    call(&mut s, parameters::SET, json!({"scope":"project","name":"REV","value":"B","expected_revision":revision}));
+    let stale = call(&mut s, erc::REPORT, json!({}));
+    assert_eq!(stale["status"], "stale");
+    assert!(stale.get("erc_report").is_none());
+    assert_eq!(call(&mut s, erc::RUN, json!({}))["erc_report"]["rules"][4]["total_findings"], 0);
+}
+
 /// The shared report exposes the missing input unit to MCP, then clears it after placement.
 #[test]
 fn erc_unit_placement_rule_is_shared_with_mcp() {

@@ -139,7 +139,7 @@ parameters, changes no project data, revision or undo history, and works with
 `inspect:false`. The reply is `{"revision","status":"current","erc_report"}`.
 `erc_report` holds `project`, the `revision` it ran on, `total_findings` and a
 `rules` array; each entry has the rule's stable `rule` id, `title`,
-`total_findings`, `truncated` and a `result` keyed by the result kind. Four rules
+`total_findings`, `truncated` and a `result` keyed by the result kind. Five rules
 are registered in order:
 
 - `no_connect`: result is `{"no_connect_check": ...}`, matching the object
@@ -166,6 +166,17 @@ are registered in order:
   placed drawings. Groups with no placed unit are not checked. Both findings name
   the `reference`, `parts`, and `unit`. Detail is capped at 256 findings;
   `total_findings` counts them all and `truncated` signals omitted detail.
+- `parameters`: result is `{"parameters": ...}`. A `parameter_type_mismatch`
+  warning lists nonblank values and first placed appearances when the same
+  field (ignoring case) is a quantity on some instances of one library part
+  and text on others. Quantity recognition is lexical: an optionally signed
+  decimal with an optional short unit suffix (for example `4k7` or `1 %`).
+  An `unresolved_reference` warning reports the first rendered title-block
+  text and anchor for each unexpanded reference spelling on each sheet. This
+  includes unknown names and references left unexpanded by resolution limits.
+  Keys are `parameter_type_mismatch/<library>/<definition>/<lowercase-field>`
+  and `unresolved_reference/<sheet>/<reference>`. The rule retains at most 256
+  findings and counts them all in `total_findings`.
 
 Two runs on one revision return identical bytes.
 

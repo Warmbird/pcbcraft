@@ -155,7 +155,8 @@ attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry with
 the no-connect check, duplicate and unannotated reference checks, multi-unit consistency,
-and errors for units placed twice or warnings for unplaced units with inputs.
+errors for units placed twice or warnings for unplaced units with inputs,
+and warnings for mixed field value types and unexpanded title-block references.
 Type-conflict, power-driver and incremental scheduling remain
 with #47/#245/#243.
 

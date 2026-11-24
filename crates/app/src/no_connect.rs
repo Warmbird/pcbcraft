@@ -48,6 +48,12 @@ impl From<&erc::multi_unit::Appearance> for Navigation {
     }
 }
 
+impl From<&erc::parameter_checks::Appearance> for Navigation {
+    fn from(at: &erc::parameter_checks::Appearance) -> Self {
+        Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
+    }
+}
+
 impl From<&erc::unit_placement::Appearance> for Navigation {
     fn from(at: &erc::unit_placement::Appearance) -> Self {
         Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
@@ -244,6 +250,8 @@ fn rule_label(rule: &str) -> &'static str {
         erc::multi_unit::SHARED_PIN_NET_CONFLICT => "Shared pin connected to different nets",
         erc::unit_placement::DUPLICATE_UNIT => "Unit placed more than once",
         erc::unit_placement::UNPLACED_UNIT => "Unit with inputs not placed",
+        erc::parameter_checks::PARAMETER_TYPE_MISMATCH => "Field is a quantity on some instances and text on others",
+        erc::parameter_checks::UNRESOLVED_REFERENCE => "Unresolved title block reference",
         _ => "Unconnected pin",
     }
 }
@@ -340,6 +348,29 @@ impl PcbApp {
             .collect()
     }
 
+    /// Build one visible row. Summarize at most two examples; the session report retains all values.
+    /// Show navigates to the first placed instance or to the unresolved text on its sheet.
+    fn parameter_row(finding: &erc::parameter_checks::Finding) -> Row {
+        let label = match (&finding.field, &finding.reference) {
+            (Some(field), _) => {
+                let examples = finding.values.iter().take(2).map(|value| format!("{} {}", value.reference, value.value)).collect::<Vec<_>>();
+                let mut label = format!("{field}: {}", examples.join(", "));
+                if finding.values.len() > examples.len() {
+                    label.push_str(&format!(" (+{} more)", finding.values.len() - examples.len()));
+                }
+                label
+            }
+            (None, Some(reference)) => reference.clone(),
+            (None, None) => String::new(),
+        };
+        let position = finding
+            .appearances
+            .first()
+            .map(Navigation::from)
+            .or_else(|| Some(Navigation { sheet: finding.sheet?, selection: Selection::default(), at: finding.at? }));
+        Row { target: None, label, positions: position.into_iter().collect(), issue: Some(finding.rule) }
+    }
+
     /// Arm repeated marking at current view authority, releasing prior selection and highlights.
     /// Escape/right-click cancels normally without changing authored state.
     pub(super) fn begin_no_connect(&mut self) {
@@ -397,6 +428,7 @@ impl PcbApp {
         let ref_report = current_report.and_then(|report| report.reference_designators());
         let multi_unit_report = current_report.and_then(|report| report.multi_unit_consistency());
         let unit_placement_report = current_report.and_then(|report| report.unit_placement());
+        let parameter_report = current_report.and_then(|report| report.parameters());
         let mut rows = no_connect.map(|report| self.no_connect_rows(report)).unwrap_or_default();
         if let Some(refs) = ref_report {
             rows.extend(Self::reference_designator_rows(refs));
@@ -407,6 +439,7 @@ impl PcbApp {
         if let Some(placement) = unit_placement_report {
             rows.extend(Self::unit_placement_rows(placement));
         }
+        let parameter_findings = parameter_report.map_or(&[][..], |report| report.findings.as_slice());
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match (&ran, current_report) {
@@ -437,15 +470,26 @@ impl PcbApp {
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ref_report.map_or(0, |report| report.findings.len())
                     + multi_unit_report.map_or(0, |report| report.findings.len())
-                    + unit_placement_report.map_or(0, |report| report.findings.len());
+                    + unit_placement_report.map_or(0, |report| report.findings.len())
+                    + parameter_report.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
-            let count = rows.len();
+            let count = rows.len() + parameter_findings.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 for index in range {
-                    let Some(Row { target, label, positions, issue }) = rows.get(index) else { continue };
-                    ui.add(egui::Label::new(format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label))).truncate());
+                    let parameter_row;
+                    let row = if let Some(row) = rows.get(index) {
+                        row
+                    } else if let Some(finding) = parameter_findings.get(index - rows.len()) {
+                        parameter_row = Self::parameter_row(finding);
+                        &parameter_row
+                    } else {
+                        continue;
+                    };
+                    let Row { target, label, positions, issue } = row;
+                    let details = format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label));
+                    ui.add(egui::Label::new(&details).truncate()).on_hover_text(details);
                     ui.horizontal(|ui| {
                         let show = input.is_some() && !positions.is_empty();
                         if ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {label}"))).inner.clicked() {
