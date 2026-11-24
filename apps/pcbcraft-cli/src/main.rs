@@ -1,6 +1,6 @@
 //! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout.
 
-use std::{ffi::OsString, path::Path, process::ExitCode};
+use std::{ffi::OsString, io::Write, path::Path, process::ExitCode};
 
 use pcbcraft_engine::{SessionScope, persistence::OLDEST_READABLE_PROJECT_FORMAT};
 use pcbcraft_mcp::{
@@ -21,6 +21,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         at DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli diff OLD NEW [--json]
+                        List the parts added, removed or changed between two saved versions of
+                        one project. Reads both and writes nothing.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -46,6 +49,13 @@ fn main() -> ExitCode {
         [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), None, Path::new(destination)),
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
+        }
+        [command, options @ ..] if command == "diff" => {
+            let Some((old, new, json)) = diff_options(options) else {
+                eprintln!("{}", usage());
+                return ExitCode::from(2);
+            };
+            diff(old, new, json)
         }
         [command, flag, port, options @ ..] if command == "mcp" && flag == "--connect" => match connect_options(options) {
             Some((token_file, wait)) => connect_editor(port, token_file, wait).and_then(|backend| serve(Box::new(backend))),
@@ -143,6 +153,32 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<std::sync::Arc<pcbcr
         SessionScope::Edit => pcbcraft_storage::open(path),
     };
     project.map_err(|error| format!("could not open {}: {error}", path.display()))
+}
+
+/// Two paths and an optional `--json` in any position. Dash-leading relative paths need `./`.
+fn diff_options(options: &[OsString]) -> Option<(&Path, &Path, bool)> {
+    if options.iter().any(|option| option != "--json" && option.as_encoded_bytes().starts_with(b"-")) {
+        return None;
+    }
+    let json = options.iter().filter(|option| *option == "--json").count();
+    let paths: Vec<&Path> = options.iter().filter(|option| *option != "--json").map(Path::new).collect();
+    match (json, paths.as_slice()) {
+        (0 | 1, &[old, new]) => Some((old, new, json == 1)),
+        _ => None,
+    }
+}
+
+/// Open both versions as previews, then print the report. A preview may briefly probe an
+/// existing folder lock, but does not create one, hold it across reads, recover or write.
+/// An input error names its side and prints no report. Differences are not an error.
+fn diff(old: &Path, new: &Path, json: bool) -> Result<(), String> {
+    let open =
+        |side: &str, path: &Path| pcbcraft_storage::preview(path).map_err(|error| format!("could not open {side} {}: {error}", path.display()));
+    let (old, new) = (open("OLD", old)?, open("NEW", new)?);
+    let diff = pcbcraft_engine::schematic::diff::compare(&old, &new)?;
+    let report = if json { diff.to_json().map_err(|error| error.to_string())? + "\n" } else { diff.to_text() };
+    let mut output = std::io::stdout().lock();
+    output.write_all(report.as_bytes()).and_then(|()| output.flush()).map_err(|error| format!("could not write the report: {error}"))
 }
 
 /// `--connect`'s optional `--token-file FILE` and `--wait SECONDS`, each at most once; `None`

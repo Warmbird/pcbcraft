@@ -63,6 +63,19 @@
 - Remaining group G-drag: [#44](https://github.com/tangency-labs/pcbcraft/issues/44).
 - Template editing and logos: [#46](https://github.com/tangency-labs/pcbcraft/issues/46).
 
+## Schematic comparison
+
+### Available
+
+- Read-only [`pcbcraft-cli diff`](../schematic/diff.md) compares two saved versions of one
+  project. It reports parts added and removed and changes to reference, value, kind, symbol,
+  unit placement, optional fields and attributes. Parts are matched by component ID, with
+  ambiguous matches reported separately.
+
+### Remaining scope
+
+- Pin and net changes, boards and layout, and editor and MCP access are not included.
+
 ## Wiring
 
 ### Available

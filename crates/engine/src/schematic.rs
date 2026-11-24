@@ -6,6 +6,7 @@ mod capacity_tests;
 mod designator_tests;
 pub(crate) mod wiring;
 
+pub mod diff;
 pub mod fields;
 pub mod pins;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};

@@ -3,10 +3,20 @@
 //! observable stream and exit status are what a terminal would see.
 #![allow(clippy::unwrap_used)]
 
-use std::process::{Command, Output};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::SystemTime,
+};
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).args(args).output().unwrap()
+}
+
+/// Run `pcbcraft-cli diff` with the given arguments.
+fn diff(args: &[&OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("diff").args(args).output().unwrap()
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -38,11 +48,69 @@ fn help_aliases_print_usage_to_stdout_and_succeed() {
 /// Unknown arguments stay an error: usage on stderr, nothing on stdout, status 2.
 #[test]
 fn unknown_arguments_keep_usage_on_stderr_and_status_two() {
-    for args in [&["nonsense"][..], &["mcp", "--bogus"][..], &["--help", "extra"][..], &["convert", "only-source"][..]] {
+    for args in [
+        &["nonsense"][..],
+        &["mcp", "--bogus"][..],
+        &["--help", "extra"][..],
+        &["convert", "only-source"][..],
+        &["diff", "only-old"][..],
+        &["diff", "OLD", "--bogus"][..],
+        &["diff", "a", "b", "--json", "--json"][..],
+        &["diff", "a", "b", "c"][..],
+    ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(text(&output.stderr).starts_with("Usage: pcbcraft-cli"), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}: {}", text(&output.stdout));
+    }
+}
+
+/// Every file below `folder` with its size and modification time, in path order.
+fn listing(folder: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    let mut files = Vec::new();
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else {
+                files.push((entry.path(), metadata.len(), metadata.modified().unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Comparing a saved project folder with its own project file finds nothing, as text by default
+/// and as JSON with `--json` in either position. The inputs are left exactly as they were: no
+/// lock, recovery or other file appears. A missing input names its side and prints no report.
+#[test]
+fn diff_reports_saved_versions_and_writes_nothing() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led");
+    let project = folder.join("project.json");
+    let json = OsStr::new("--json");
+    let before = listing(&folder);
+
+    let plain = diff(&[folder.as_os_str(), project.as_os_str()]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    assert_eq!(text(&plain.stdout), "No part differences.\n");
+    assert!(plain.stderr.is_empty());
+    for args in [[folder.as_os_str(), project.as_os_str(), json], [json, folder.as_os_str(), project.as_os_str()]] {
+        let output = diff(&args);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(text(&output.stdout), "{\"format\":\"pcbcraft-schematic-diff/1\",\"parts\":[]}\n");
+    }
+    assert_eq!(listing(&folder), before);
+
+    let missing = folder.join("missing-diff-input.pc");
+    for (old, new, side) in [(&missing, &project, "OLD"), (&project, &missing, "NEW")] {
+        let failure = diff(&[old.as_os_str(), new.as_os_str()]);
+        assert_eq!(failure.status.code(), Some(1));
+        assert!(failure.stdout.is_empty());
+        assert!(text(&failure.stderr).contains(&format!("could not open {side}")), "{}", text(&failure.stderr));
     }
 }
 
