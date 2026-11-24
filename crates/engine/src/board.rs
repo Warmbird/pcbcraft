@@ -42,6 +42,8 @@ pub mod route;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
+mod side_layer_tests;
+#[cfg(test)]
 mod side_tests;
 pub mod silkscreen;
 pub mod slot;

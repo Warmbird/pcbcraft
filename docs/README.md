@@ -78,7 +78,7 @@ availability by themselves.
 
 | Topic | Documents and scope |
 | --- | --- |
-| PCB hosting and physical representation | [Board workspace plan](board-workspace-plan.md) · [PCB representation and shared rules](pcb-representation.md) |
+| PCB hosting and physical representation | [Board workspace plan](board-workspace-plan.md) · [PCB representation and shared rules](pcb-representation.md) · [Technical layers](technical-layers.md): roles, front/back pairs and flipping, a proposal for [#568](https://github.com/tangency-labs/pcbcraft/issues/568) |
 | Library/provider architecture | [Library sources model](library-sources.md); native source behavior is documented in the guide above |
 | Net identity policy | [Persistent net identity](net-identity.md), including broader multiboard requirements |
 | Earlier net-registry rollout | [Path to the registry](net-registry-path.md), retained as a planning record; implemented slices are linked under Reference and formats |

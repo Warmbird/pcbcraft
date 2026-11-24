@@ -103,6 +103,8 @@ silkscreen, fabrication, courtyard, adhesive, outline and user documentation.
 Copper order comes from the physical stackup. Catalog serialization uses stable
 ID order, so renaming or inserting a layer does not renumber unrelated records.
 Display order can differ by view without changing physical order.
+[Technical layers](technical-layers.md) proposes drawing-layer roles, explicit
+front/back pairs and how a flipped footprint's artwork resolves against them.
 
 The engine's immutable `CopperLayers` projection now resolves physical pad
 membership into these copper UUIDs. Component-side surface lands use the current
