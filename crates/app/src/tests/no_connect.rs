@@ -1264,3 +1264,35 @@ fn erc_dialog_shows_the_resolution_and_visits_both_conflicting_labels() {
         assert!(Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "Show uses the kept report");
     }
 }
+
+/// Labels CLK and clk show one label name row with the count line; Show selects the first
+/// spelling's label, and the row has no Remove marker.
+#[test]
+fn erc_dialog_lists_a_case_only_label_conflict() {
+    use pcbcraft_engine::net_labels;
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let target = app.session.project().unwrap().sheet_target();
+    let mut ids = Vec::new();
+    for (name, x) in [("clk", 0), ("CLK", 10 * pcbcraft_engine::schematic::GRID_NM)] {
+        app.run(
+            net_labels::ADD,
+            &json!({"sheet":target.id(),"name":name,"style":"local","x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}),
+        );
+        ids.push(app.session.project().unwrap().for_sheet(target).unwrap().net_labels().last().unwrap().id);
+    }
+    let revision = app.session.revision();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("Label name conflicts: 1");
+    h.get_by_label("Net name conflicts: 0");
+    assert!(h.query_by_label_contains("Names differ only in case").is_some(), "the row names the rule");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show names CLK, clk");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_net_label(), Some(ids[1]), "the CLK label is selected");
+    assert_eq!(h.state().session.revision(), revision);
+}

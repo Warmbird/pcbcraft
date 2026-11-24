@@ -156,7 +156,9 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry:
 this no-connect check, then a net name check that warns when one net carries more than one
 label or power name, shows the resolved name and why it won, and lets you jump to each
-listed location. Type-conflict/power-driver rules and incremental scheduling remain with #47/#245/#243.
+listed location. A third check flags authored names that differ only in case and names
+used by both a local and a global label. Type-conflict/power-driver rules and incremental
+scheduling remain with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.

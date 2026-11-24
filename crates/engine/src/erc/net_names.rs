@@ -17,9 +17,9 @@ pub const MULTIPLE_NAMES: &str = "multiple_net_names";
 /// How the connectivity graph picks the underlying name for a net's display.
 pub const RESOLUTION: &str = "bytewise_smallest_name";
 /// Detailed findings kept per report; the totals still count every finding.
-const MAX_FINDINGS: usize = 256;
+pub(super) const MAX_FINDINGS: usize = 256;
 /// Distinct names listed per finding.
-const MAX_NAMES: usize = 64;
+pub(super) const MAX_NAMES: usize = 64;
 /// Placements listed per name.
 const MAX_PLACEMENTS: usize = 16;
 
@@ -81,7 +81,7 @@ pub struct Report {
 
 /// Every authored name anchor in the project, keyed by its graph endpoint. Labels and power
 /// terminals are read sheet by sheet so each placement keeps its own sheet address.
-fn authored_names(project: &Project) -> BTreeMap<WireEndpoint, (String, Placement)> {
+pub(super) fn authored_names(project: &Project) -> BTreeMap<WireEndpoint, (String, Placement)> {
     let mut names = BTreeMap::new();
     for sheet in project.sheets() {
         let Some(own) = project.for_sheet(sheet.target) else { continue };
@@ -98,6 +98,16 @@ fn authored_names(project: &Project) -> BTreeMap<WireEndpoint, (String, Placemen
         }
     }
     names
+}
+
+/// One name's placements in a fixed order (source, sheet, then y, x and object), cut to the
+/// placement bound; `truncated` is set when the cut drops any.
+pub(super) fn name_use(name: &str, mut placements: Vec<&Placement>, truncated: &mut bool) -> NameUse {
+    placements
+        .sort_by(|a, b| (a.source, a.sheet.id(), a.at.y_nm, a.at.x_nm, &a.object).cmp(&(b.source, b.sheet.id(), b.at.y_nm, b.at.x_nm, &b.object)));
+    let total_placements = placements.len();
+    *truncated |= total_placements > MAX_PLACEMENTS;
+    NameUse { name: name.to_owned(), placements: placements.into_iter().take(MAX_PLACEMENTS).cloned().collect(), total_placements }
 }
 
 /// Report every net of `graph` whose authored names differ, sorted by key. Nets with one
@@ -118,18 +128,7 @@ fn evaluate(project: &Project, graph: &Connectivity) -> Report {
             continue;
         }
         let total_names = uses.len();
-        let names = uses
-            .into_iter()
-            .take(MAX_NAMES)
-            .map(|(name, mut placements)| {
-                placements.sort_by(|a, b| {
-                    (a.source, a.sheet.id(), a.at.y_nm, a.at.x_nm, &a.object).cmp(&(b.source, b.sheet.id(), b.at.y_nm, b.at.x_nm, &b.object))
-                });
-                let total_placements = placements.len();
-                truncated |= total_placements > MAX_PLACEMENTS;
-                NameUse { name: name.to_owned(), placements: placements.into_iter().take(MAX_PLACEMENTS).cloned().collect(), total_placements }
-            })
-            .collect::<Vec<_>>();
+        let names = uses.into_iter().take(MAX_NAMES).map(|(name, placements)| name_use(name, placements, &mut truncated)).collect::<Vec<_>>();
         truncated |= total_names > names.len();
         let resolved_name = graph.net_names(index).first().cloned().unwrap_or_default();
         let net = graph.display_names.get(index).cloned().flatten().unwrap_or_else(|| resolved_name.clone());

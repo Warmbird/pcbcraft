@@ -263,9 +263,10 @@ including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
-MCP reads the same report. ERC runs two rules: the no-connect check, then a net
-name check that warns when one net carries more than one label or power name; it
-does not implement type-conflict or power-driver checks.
+MCP reads the same report. ERC runs three rules: the no-connect check, a net
+name check that warns when one net carries more than one label or power name, and
+a label name check for names that differ only in case or are used by both a local
+and a global label; it does not implement type-conflict or power-driver checks.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires

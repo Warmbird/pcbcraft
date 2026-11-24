@@ -7,8 +7,10 @@
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
 //! `schematic.check_no_connects` response stay as they were. The second rule reports net name
-//! conflicts ([`net_names`]) and leaves the name connectivity resolved untouched.
+//! conflicts ([`net_names`]) and leaves the name connectivity resolved untouched. The third
+//! reports label names that differ only in case or are both local and global ([`label_names`]).
 
+pub mod label_names;
 pub mod net_names;
 
 use crate::{CommandError, Project, Session, no_connect};
@@ -43,8 +45,11 @@ pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unc
 /// The net name conflict rule: one net carrying more than one authored name.
 pub const NET_NAMES: Rule = Rule { id: "net_names", title: "Net name conflicts", evaluate: net_names_rule };
 
+/// The label name rules: names that differ only in case, and local/global name reuse.
+pub const LABEL_NAMES: Rule = Rule { id: "label_names", title: "Label name conflicts", evaluate: label_names_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, NET_NAMES];
+static RULES: &[Rule] = &[NO_CONNECT, NET_NAMES, LABEL_NAMES];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -61,6 +66,11 @@ fn net_names_rule(project: &Project, _revision: u64) -> RuleResult {
     RuleResult::NetNames(project.check_net_names())
 }
 
+/// Report label name conflicts over the whole project; the revision is stamped on the run.
+fn label_names_rule(project: &Project, _revision: u64) -> RuleResult {
+    RuleResult::LabelNames(project.check_label_names())
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +79,8 @@ pub enum RuleResult {
     NoConnectCheck(no_connect::Report),
     /// Nets that carry more than one authored name.
     NetNames(net_names::Report),
+    /// Label names that differ only in case, or are used by both local and global labels.
+    LabelNames(label_names::Report),
 }
 
 impl RuleResult {
@@ -77,6 +89,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::NetNames(report) => report.total_findings,
+            Self::LabelNames(report) => report.total_findings,
         }
     }
 
@@ -85,6 +98,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
             Self::NetNames(report) => report.truncated,
+            Self::LabelNames(report) => report.truncated,
         }
     }
 
@@ -92,7 +106,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::NetNames(_) => None,
+            Self::NetNames(_) | Self::LabelNames(_) => None,
         }
     }
 
@@ -100,7 +114,15 @@ impl RuleResult {
     pub fn net_names(&self) -> Option<&net_names::Report> {
         match self {
             Self::NetNames(report) => Some(report),
-            Self::NoConnectCheck(_) => None,
+            Self::NoConnectCheck(_) | Self::LabelNames(_) => None,
+        }
+    }
+
+    /// This result as the label-name report, when it is the label-name rule's result.
+    pub fn label_names(&self) -> Option<&label_names::Report> {
+        match self {
+            Self::LabelNames(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::NetNames(_) => None,
         }
     }
 }
@@ -150,6 +172,11 @@ impl Report {
     /// The net-name rule's report.
     pub fn net_names(&self) -> Option<&net_names::Report> {
         self.rules.iter().find_map(|run| run.result.net_names())
+    }
+
+    /// The label-name rule's report.
+    pub fn label_names(&self) -> Option<&label_names::Report> {
+        self.rules.iter().find_map(|run| run.result.label_names())
     }
 }
 
