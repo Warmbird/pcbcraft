@@ -163,9 +163,11 @@ read-only result and its limits.
 publisher records. With the publishing source loaded, projects can preview, adopt
 and undo an exact assessment through shared commands; inspecting an adopted
 assessment works offline. A project policy can map a state to `warn`: placing
-such a revision succeeds with a `placed_revision_state` finding, and
-`project.lifecycle_findings` lists parts already placed. There is no
-lifecycle-specific editor and no placement gate.
+such a revision with `schematic.place_symbol`, `schematic.place_part` or
+`schematic.place_resistor` succeeds with a `placed_revision_state` finding.
+`schematic.paste` and `part.set_selection` report no finding; parts they add or
+change, like parts already placed, appear in `project.lifecycle_findings`. There
+is no lifecycle-specific editor and no placement gate.
 
 Generic-part authoring supports independently optional symbols and footprints in
 `pcbcraft-part/2`, or `pcbcraft-part/5` when the definition carries a

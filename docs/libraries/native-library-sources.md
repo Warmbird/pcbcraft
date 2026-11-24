@@ -351,7 +351,8 @@ part `instance`, its `reference`, the exact `revision`, the `state`, the
 adopted `assertion` and `state_source: "lifecycle_assessment"`. No adopted
 assessment, an `allow` state or an unmapped state adds no finding. A placement
 sent with `inspect: false` returns only the revision; use
-`project.lifecycle_findings` there.
+`project.lifecycle_findings` there. `schematic.paste` and `part.set_selection`
+report no finding either; their parts appear in `project.lifecycle_findings`.
 
 These are shared engine commands accessible through MCP. A
 [read-only session](../mcp.md) runs the lookup and inspection; adoption returns

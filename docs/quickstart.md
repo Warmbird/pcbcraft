@@ -849,8 +849,11 @@ with its exact assertion revision. Pass the returned digest and the project
 revision to `project.adopt_lifecycle`; `dry_run: true` previews the assessment
 without editing. `project.inspect_lifecycle` works offline after adoption. This
 changes lifecycle metadata, not the definition selected by the placed part. A
-policy state with `on_place: "warn"` makes placements of that revision report a
-`placed_revision_state` finding; `project.lifecycle_findings` lists them.
+policy state with `on_place: "warn"` makes `schematic.place_symbol`,
+`schematic.place_part` and `schematic.place_resistor` report a
+`placed_revision_state` finding when they place that revision.
+`schematic.paste` and `part.set_selection` report none; `project.lifecycle_findings`
+lists every placed part with such a revision, however it was added.
 
 For multiple-sheet projects, take the desired sheet UUID from `inspect_project`
 and include it as `sheet` in schematic edits and footprint placement. Use
