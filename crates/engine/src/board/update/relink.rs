@@ -36,8 +36,9 @@ pub(super) fn pairs(project: &Project, accepted: &Baseline, desired: &mut BTreeM
         {
             continue;
         }
-        let previous = &accepted.components[&old];
-        let current = &project.components[&new].definition;
+        let (Some(previous), Some(current)) = (accepted.components.get(&old), project.components.get(&new).map(|part| &part.definition)) else {
+            continue;
+        };
         let Some(package) = &previous.package else { continue };
         if package.library.is_none()
             || previous.library != current.library
