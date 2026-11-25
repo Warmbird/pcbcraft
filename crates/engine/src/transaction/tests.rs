@@ -89,6 +89,52 @@ fn rejected_third_step_preserves_archive_hash_revision_and_history() {
     assert!(log.0.lock().unwrap().is_empty());
 }
 
+/// A valid standalone preview is not an edit step. Refusing it rolls back the prior drawing.
+#[test]
+fn symbol_field_preview_refuses_batch_without_publication() {
+    let mut session = fixture();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let mut origin = origin_at(&session, json!({"kind":"board_zero"}))["params"].clone();
+    origin["expected_revision"] = json!(session.revision());
+    session.apply(SET_PLACEMENT_ORIGIN, &origin).unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let revision = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    let crate::HistoryEntry::Project(Some(undo)) = &session.undo[0] else { panic!("expected a project undo entry") };
+    let undo = undo.clone();
+    let crate::HistoryEntry::Project(Some(redo)) = &session.redo[0] else { panic!("expected a project redo entry") };
+    let redo = redo.clone();
+    let log = Arc::new(Edits::default());
+    session.observe_edits(Some(log.clone()));
+
+    let symbol = &session.inspect()["project"]["schematic"]["symbols"][0]["id"];
+    let preview = json!({"symbol":symbol,"reference":"R1","value":"220R","dry_run":true,"expected_revision":revision});
+    let report = session.execute(SET_SYMBOL_FIELDS, &preview).unwrap();
+    assert_eq!(report["provisional"], true);
+    assert!(!report["changes"].as_array().unwrap().is_empty());
+    let refusal = session
+        .apply(
+            APPLY_TRANSACTION,
+            &json!({"expected_revision":revision,"steps":[add_drawing(&session),
+                {"command":SET_SYMBOL_FIELDS,"params":{"symbol":symbol,"reference":"R1","value":"220R","dry_run":true}}
+            ]}),
+        )
+        .unwrap_err();
+
+    assert_eq!(refusal.code(), ErrorCode::InvalidParams);
+    assert_eq!(refusal.details(), json!({"failed_index":1}));
+    assert!(refusal.to_string().contains("dry_run: true"));
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(session.undo.len(), 1);
+    assert_eq!(session.redo.len(), 1);
+    let crate::HistoryEntry::Project(Some(after_undo)) = &session.undo[0] else { panic!("expected a project undo entry") };
+    let crate::HistoryEntry::Project(Some(after_redo)) = &session.redo[0] else { panic!("expected a project redo entry") };
+    assert!(Arc::ptr_eq(&undo, after_undo));
+    assert!(Arc::ptr_eq(&redo, after_redo));
+    assert!(log.0.lock().unwrap().is_empty());
+}
+
 /// The last of two ordered origin changes wins; the drawing and its UUID come and go with a
 /// single Undo/Redo. Only the outer edit reaches the observer and a new edit clears Redo.
 #[test]

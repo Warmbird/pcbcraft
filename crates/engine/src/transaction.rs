@@ -60,7 +60,9 @@ pub(super) fn steps_schema() -> Value {
         "type":"object","additionalProperties":false,"required":["command","params"],"properties":{
             "command":{"type":"string","enum":STEP_COMMANDS},
             "params":{"type":"object","not":{"required":[EXPECTED_REVISION.name]}}
-        }
+        },
+        "if":{"properties":{"command":{"const":SET_SYMBOL_FIELDS}}},
+        "then":{"properties":{"params":{"not":{"required":["dry_run"],"properties":{"dry_run":{"const":true}}}}}}
     }})
 }
 
@@ -105,6 +107,9 @@ impl Session {
         }
         if params.contains_key(EXPECTED_REVISION.name) {
             return Err(CommandError::InvalidParams("expected_revision belongs to the transaction, not its steps".into()));
+        }
+        if child.id == SET_SYMBOL_FIELDS && params.get("dry_run").and_then(Value::as_bool) == Some(true) {
+            return Err(CommandError::InvalidParams(format!("`{id}` with dry_run: true cannot run in an edit transaction")));
         }
         let mut params = params.clone();
         params.insert(EXPECTED_REVISION.name.into(), json!(self.revision));
