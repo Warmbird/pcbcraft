@@ -51,7 +51,7 @@ pub enum LayerRole {
 }
 
 impl LayerRole {
-    /// Whether this layer plots drill hits, which are drawn over artwork.
+    /// Whether this layer plots drill openings, which are drawn over artwork.
     pub fn is_drill(self) -> bool {
         matches!(self, Self::PlatedDrill | Self::NonPlatedDrill)
     }
@@ -104,7 +104,8 @@ impl Mark {
     }
 }
 
-/// Drill tool details from the file, including tools declared with zero hits.
+/// Drill tool details from the file, including unused tools. `hits` counts round hits
+/// and routed slots, one per opening.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Tool {
     pub number: u32,

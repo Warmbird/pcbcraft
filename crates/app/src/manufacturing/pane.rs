@@ -74,10 +74,15 @@ impl PcbApp {
                                 });
                                 if layer.role.is_drill() {
                                     if layer.tools.is_empty() {
-                                        ui.label("No drill hits");
+                                        ui.label("No drill openings");
                                     }
                                     for tool in &layer.tools {
-                                        ui.label(format!("T{} · {:.3} mm · {} hits", tool.number, tool.diameter_nm as f64 / 1_000_000.0, tool.hits));
+                                        ui.label(format!(
+                                            "T{} · {:.3} mm · {} openings",
+                                            tool.number,
+                                            tool.diameter_nm as f64 / 1_000_000.0,
+                                            tool.hits
+                                        ));
                                     }
                                 }
                             });

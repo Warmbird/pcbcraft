@@ -27,6 +27,33 @@ fn fabrication_review_reads_round_hits_and_finds_open_profile() {
     assert!(review.findings.contains(&Finding::OpenOutline { endpoints: 2, first: point(0, 0) }));
 }
 
+/// The review reader accepts only complete plated linear routs, and round hits require drill mode.
+#[test]
+fn fabrication_review_rejects_malformed_routed_slots() {
+    let rout = "G00X1.000Y2.000\nM15\nG01X2.000Y2.000\nM16\n";
+    let drill = |role: &str, records: &str| format!("M48\n; TYPE={role}\nFMAT,2\nMETRIC\nT1C0.560\n%\nG90\nG05\n{records}M30\n");
+    let good = drill("PLATED", &format!("T1\n{rout}G05\nX3.000Y4.000\n"));
+    let review = Package::read(package(&[("drill.drl", &good)]).bytes()).unwrap();
+    assert_eq!(review.layers[0].marks.len(), 2);
+    assert_eq!(review.layers[0].tools[0].hits, 2);
+    let mut budget = 1;
+    assert!(matches!(super::drill::read(&good, &mut budget), Err(error) if error.contains("exceeds the review limit")));
+    for (role, records, expected) in [
+        ("NON_PLATED", format!("T1\n{rout}G05\n"), "require a plated drill file"),
+        ("PLATED", format!("{rout}G05\n"), "No active drill tool"),
+        ("PLATED", "T1\nG00X1.000Y2.000\nG05\n".into(), "Expected M15"),
+        ("PLATED", "T1\nG00X1.000Y2.000\nM15\nM16\n".into(), "Expected one G01"),
+        ("PLATED", "T1\nG00X1.000Y2.000\nM15\nG01X2.000Y2.000\nG05\n".into(), "Expected M16"),
+        ("PLATED", "T1\nG00X1.000Y2.000\nM15\nG01X1.000Y2.000\nM16\nG05\n".into(), "endpoints coincide"),
+        ("PLATED", format!("T1\n{rout}X3.000Y4.000\n"), "in rout mode"),
+        ("PLATED", format!("T1\n{rout}"), "Expected G05 before"),
+    ] {
+        let text = drill(role, &records);
+        let error = Package::read(package(&[("drill.drl", &text)]).bytes()).unwrap_err();
+        assert!(error.contains(expected), "{records}: {error}");
+    }
+}
+
 /// New exports correlate plot and drill frames even when the ZIP manifest validates each file.
 #[test]
 fn fabrication_review_requires_a_shared_export_frame() {

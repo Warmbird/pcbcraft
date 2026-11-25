@@ -10,7 +10,11 @@ use crate::{
     authoring::{Action, Primitive},
     board::{
         definition::CircularNpth,
-        fabrication::{Output, xnc},
+        fabrication::{
+            Archive, Output,
+            review::{LayerRole, Mark, Package},
+            xnc,
+        },
         track::tests::view,
     },
     schematic::Point,
@@ -110,6 +114,40 @@ fn plated_slots_are_routed_in_the_plated_drill_file_at_any_placement() {
         assert_eq!(non_plated.hits.len(), 1, "{case}");
         assert_eq!(non_plated.hits[0].0, NPTH_UM);
     }
+}
+
+/// Reopen a generated slotted-board ZIP through the production viewer, retaining the four
+/// plated slot strokes, the plated via and the separate non-plated round hit.
+#[test]
+fn fabrication_review_reopens_a_generated_slotted_zip() {
+    let session = session();
+    let board = view(&session);
+    let fabrication = board.fabrication().unwrap();
+    let frame = fabrication.origin.frame();
+    let archive = Archive::new(&fabrication.files).unwrap();
+    let package = Package::read(archive.bytes()).unwrap();
+    let plated = package.layers.iter().find(|layer| layer.role == LayerRole::PlatedDrill).unwrap();
+    let non_plated = package.layers.iter().find(|layer| layer.role == LayerRole::NonPlatedDrill).unwrap();
+    let footprint = board.footprints().next().unwrap();
+    assert_eq!(plated.marks.len(), 5);
+    for slot in footprint.pads.iter().filter_map(|pad| pad.plated_slot) {
+        let [a, b] = slot.cap_centres().map(|point| frame.to_output(point));
+        assert_ne!(a, b);
+        assert_eq!(
+            plated
+                .marks
+                .iter()
+                .filter(|mark| matches!(mark, Mark::Stroke { ends, diameter_nm: 560_000 } if *ends == [a, b] || *ends == [b, a]))
+                .count(),
+            1
+        );
+    }
+    let via = frame.to_output(Point { x_nm: 20_000_000, y_nm: 25_000_000 });
+    assert!(plated.marks.iter().any(|mark| matches!(mark, Mark::Stroke { ends, diameter_nm: 300_000 } if *ends == [via; 2])));
+    let hole = frame.to_output(Point { x_nm: 4_000_000, y_nm: 10_000_000 });
+    assert!(matches!(non_plated.marks.as_slice(), [Mark::Stroke { ends, diameter_nm: 500_000 }] if *ends == [hole; 2]));
+    assert_eq!(plated.tools.iter().map(|tool| (tool.diameter_nm, tool.hits)).collect::<Vec<_>>(), [(300_000, 1), (560_000, 4)]);
+    assert_eq!(non_plated.tools[0].hits, 1);
 }
 
 /// Export the fixture with SH1's slot replaced, through the same editor and placement commands.
