@@ -20,6 +20,7 @@ pub mod rendered;
 mod replay;
 mod report;
 pub mod routing;
+pub mod shove;
 pub mod walkaround;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod watchdog;
@@ -48,6 +49,11 @@ use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, String>;
 type Finding = (Option<usize>, usize, bool, bool, bool);
+/// Above this object count, `ClearanceQuery::exhaustive_pairs` retains O(n^2) decisions
+/// (over a billion on `envelope-v1`) and risks OOM. Smaller fixtures keep the full all-pairs
+/// oracle; larger boards verify a deterministic strided sample against all other objects.
+const EXHAUSTIVE_PAIR_ORACLE_MAX_OBJECTS: usize = 8_192;
+const BOUNDED_PAIR_ORACLE_SAMPLES: usize = 128;
 
 /// A harness envelope, not a native project format. Embedded bytes are an ordinary `.pc`
 /// archive produced by the production encoder; the board and trace are explicitly addressed.
@@ -115,6 +121,36 @@ fn findings(results: &Results) -> Vec<Finding> {
         .filter(|d| d.touches || d.clearance_violation)
         .map(|d| (d.first, d.second, d.touches, d.clearance_violation, d.conflicting_nets))
         .collect()
+}
+
+/// Verify `ClearanceQuery::pairs` against the full exhaustive oracle on smaller fixtures,
+/// or against bounded per-object exhaustive findings on large envelope boards.
+fn verify_pairs(query: &ClearanceQuery, pairs: &Results) -> Result<()> {
+    if query.objects().len() <= EXHAUSTIVE_PAIR_ORACLE_MAX_OBJECTS {
+        if findings(pairs) != findings(&query.exhaustive_pairs()) {
+            return Err("clearance candidate findings differ from exhaustive reference".into());
+        }
+        return Ok(());
+    }
+    verify_pairs_bounded(query, pairs)
+}
+
+/// Verify every finding touching a deterministic strided sample of objects against all other
+/// objects without materializing O(n^2) non-violating decisions.
+fn verify_pairs_bounded(query: &ClearanceQuery, pairs: &Results) -> Result<()> {
+    let total = query.objects().len();
+    let step = (total / BOUNDED_PAIR_ORACLE_SAMPLES).max(1);
+    let sampled: Vec<usize> = (0..total).step_by(step).take(BOUNDED_PAIR_ORACLE_SAMPLES).collect();
+    let selected: BTreeSet<usize> = sampled.iter().copied().collect();
+    let actual: Vec<Finding> = findings(pairs)
+        .into_iter()
+        .filter(|(first, second, _, _, _)| first.is_some_and(|i| selected.contains(&i)) || selected.contains(second))
+        .collect();
+    let expected = findings(&query.exhaustive_findings_for(&sampled));
+    if actual != expected {
+        return Err("clearance candidate findings differ from bounded exhaustive reference".into());
+    }
+    Ok(())
 }
 
 /// Independently evaluate an initially unknown probe against every shared-layer object.
@@ -202,14 +238,17 @@ fn load_artifact(artifact_json: &str) -> Result<Artifact> {
         return Err("unsupported fixture schema, corrupt project or invalid trace length".into());
     }
     let expected = match artifact.trace_id.as_str() {
-        replay::STANDARD_TRACE_ID => Some(replay::Step::standard()),
-        replay::COMMIT_TRACE_ID => Some(replay::Step::commit()),
+        replay::STANDARD_TRACE_ID => Some(("standard", replay::Step::standard())),
+        replay::ENVELOPE_TRACE_ID => Some(("envelope", replay::Step::envelope())),
+        replay::COMMIT_TRACE_ID => Some(("commit", replay::Step::commit())),
+        replay::SHOVE_TRACE_ID => Some(("shove", replay::Step::shove())),
+        replay::HELD_DRAG_TRACE_ID => Some(("held drag", replay::Step::held_drag())),
         _ => None,
     };
-    if let Some(expected) = expected
+    if let Some((kind, expected)) = expected
         && serde_json::to_value(&artifact.trace).map_err(|e| e.to_string())? != serde_json::to_value(expected).map_err(|e| e.to_string())?
     {
-        return Err("standard trace ID does not match its versioned steps".into());
+        return Err(format!("{kind} trace ID does not match its versioned steps"));
     }
     Ok(artifact)
 }
@@ -247,8 +286,8 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> 
         let query =
             timed(&mut samples, "clearance.prepare", || session.clearance_query(artifact.board, DEFAULT_CLEARANCE_NM)).map_err(|e| e.to_string())?;
         let pairs = timed(&mut samples, "clearance.pairs", || black_box(query.pairs()));
-        if iteration == 0 && findings(&pairs) != findings(&query.exhaustive_pairs()) {
-            return Err("clearance candidate findings differ from exhaustive reference".into());
+        if iteration == 0 {
+            verify_pairs(&query, &pairs)?;
         }
         drop(pairs);
         if let Some(context) = query.authority().class_rules()
@@ -405,8 +444,18 @@ mod tests {
         assert_eq!(report.geometry["tracks"], 60);
         assert_eq!(report.geometry["vias"], 0);
         assert_eq!(report.artifact_sha256, digest(artifact.as_bytes()));
-        assert!(report.metrics.iter().all(|m| m.samples_ms.len() == 2));
-        for id in ["replay.start.up.ui", "replay.layer.down.ui", "replay.cancel.up.ui", "replay.shared-edit.command", "command.move_tracks"] {
+        assert!(report.metrics.iter().all(|m| {
+            let expected = if m.id == replay::ROUTE_REVERSAL_METRIC { 12 } else { 2 };
+            m.samples_ms.len() == expected
+        }));
+        for id in [
+            "replay.start.up.ui",
+            "replay.layer.down.ui",
+            "replay.cancel.up.ui",
+            "replay.shared-edit.command",
+            replay::ROUTE_REVERSAL_METRIC,
+            "command.move_tracks",
+        ] {
             assert!(report.metrics.iter().any(|m| m.id == id), "missing boundary {id}");
         }
         assert!(!report.unmeasured.is_empty());
@@ -612,6 +661,7 @@ mod tests {
         let artifact_json = generate("envelope-v1", "test").unwrap();
         let artifact = load_artifact(&artifact_json).unwrap();
         assert_eq!(artifact.recipe, "envelope-v1");
+        assert_eq!(artifact.trace_id, replay::ENVELOPE_TRACE_ID);
         assert_eq!(artifact.seed, 237_240);
         assert_eq!(artifact.project_sha256, digest(&artifact.project));
         assert!(artifact.project.len() <= MAX_ARCHIVE_BYTES, "{} bytes", artifact.project.len());
@@ -725,117 +775,152 @@ mod tests {
         assert_eq!((rows[5].samples, rows[5].p50_ms, rows[5].p95_ms), (4, Some(2.0), Some(40.0)));
     }
 
-    /// A deliberate 30 % slowdown injected into one action's measured samples fails the
-    /// regression gate and names that action; without the slowdown the gate passes.
+    /// Idle pointer input has no active route reversal, so `routing_input` must stay
+    /// `unmeasured` regardless of what step ID the trace assigns to it (including `reverse.0`
+    /// and `route_reversal`).
     #[test]
-    fn regression_gate_fails_on_deliberate_30_percent_slowdown_and_passes_without_it() {
-        use budget::{BUDGETS, DEFAULT_MAX_REGRESSION_PCT, assess, check_regression, collect_metrics};
-
-        let artifact = generate("reference-v1", "test").unwrap();
-        let (_, baseline_metrics) = collect_metrics(&artifact, environment(), 2).unwrap();
-        let baseline = assess(BUDGETS, &baseline_metrics);
-
-        let clean = check_regression(&baseline, &baseline, DEFAULT_MAX_REGRESSION_PCT).unwrap();
-        assert!(clean.passed);
-        assert!(clean.regressed_actions.is_empty());
-        assert_eq!(clean.actions.len(), BUDGETS.len());
-
-        let slowed_metrics: Vec<Metric> = baseline_metrics
-            .iter()
-            .map(|metric| {
-                let samples = if metric.id == "drc.synchronous" {
-                    metric.samples_ms.iter().map(|&sample| if sample > 0.0 { sample * 1.30 } else { 1.30 }).collect()
-                } else {
-                    metric.samples_ms.clone()
-                };
-                Metric::new(&metric.id, samples)
-            })
-            .collect();
-        let candidate = assess(BUDGETS, &slowed_metrics);
-        let regressed = check_regression(&baseline, &candidate, DEFAULT_MAX_REGRESSION_PCT).unwrap();
-        assert!(!regressed.passed);
-        assert_eq!(regressed.regressed_actions, vec!["drc".to_owned()]);
-        let drc_row = regressed.actions.iter().find(|row| row.action == "drc").unwrap();
-        assert!(drc_row.regressed);
-        if drc_row.baseline_p95_ms > 0.0 {
-            let change = drc_row.change_pct.unwrap();
-            assert!((change - 30.0).abs() < 1e-6, "expected ~30% slowdown, got {change}");
-        } else {
-            assert_eq!(drc_row.change_pct, None);
+    fn budget_routing_input_stays_unmeasured_for_idle_steps_even_with_reverse_id() {
+        let base = generate("reference-v1", "test").unwrap();
+        for step_id in ["idle", "reverse.0", "route_reversal"] {
+            let mut artifact: serde_json::Value = serde_json::from_str(&base).unwrap();
+            artifact["trace_id"] = json!("custom-idle-v1");
+            artifact["trace"] = json!([{
+                "id": step_id,
+                "action": {"kind": "pointer", "at": {"x_nm": 0, "y_nm": -5_080_000}, "pressed": null},
+                "routing_after": false,
+            }]);
+            let report = budget::suite(&artifact.to_string(), environment(), 1).unwrap();
+            let row = report["actions"].as_array().unwrap().iter().find(|row| row["action"] == "routing_input").unwrap();
+            assert_eq!(row["verdict"], "unmeasured", "step id {step_id}: {row}");
+            assert_eq!(row["samples"], 0, "step id {step_id}: {row}");
+            assert_eq!(row["p50_ms"], serde_json::Value::Null, "step id {step_id}: {row}");
+            assert_eq!(row["p95_ms"], serde_json::Value::Null, "step id {step_id}: {row}");
         }
-        assert!(regressed.actions.iter().filter(|row| row.action != "drc").all(|row| !row.regressed));
     }
 
-    /// The regression gate enforces strict > threshold semantics, handles zero baselines
-    /// without dividing by zero, and rejects invalid thresholds, mismatched actions or
-    /// unmeasured boundaries.
+    /// Build a minimal stored-mode ZIP archive with deterministic headers for repacking tests.
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+        let mut out = Vec::new();
+        let mut directory = Vec::new();
+        for &(name, payload) in entries {
+            let offset = u32::try_from(out.len()).unwrap();
+            let crc = crc32(payload);
+            let size = u32::try_from(payload.len()).unwrap();
+            let name_bytes = name.as_bytes();
+            let name_len = u16::try_from(name_bytes.len()).unwrap();
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x0021u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(payload);
+
+            directory.extend_from_slice(b"PK\x01\x02");
+            directory.extend_from_slice(&20u16.to_le_bytes());
+            directory.extend_from_slice(&20u16.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0x0021u16.to_le_bytes());
+            directory.extend_from_slice(&crc.to_le_bytes());
+            directory.extend_from_slice(&size.to_le_bytes());
+            directory.extend_from_slice(&size.to_le_bytes());
+            directory.extend_from_slice(&name_len.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u32.to_le_bytes());
+            directory.extend_from_slice(&offset.to_le_bytes());
+            directory.extend_from_slice(name_bytes);
+        }
+        let cd_offset = u32::try_from(out.len()).unwrap();
+        let cd_size = u32::try_from(directory.len()).unwrap();
+        let count = u16::try_from(entries.len()).unwrap();
+        out.extend_from_slice(&directory);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// Repacking a valid fixture in stored ZIP mode changes container bytes without changing
+    /// project contents: `budget::suite` must still produce a report and retain the original
+    /// input archive hash.
     #[test]
-    fn regression_gate_checks_threshold_boundaries_and_rejects_invalid_inputs() {
-        use budget::{Boundary, Budget, DEFAULT_MAX_REGRESSION_PCT, assess, check_regression};
+    fn budget_suite_accepts_repacked_stored_archive_and_retains_input_hash() {
+        let base_json = generate("reference-v1", "test").unwrap();
+        let original = load_artifact(&base_json).unwrap();
+        let decoded = decode_packed(&original.project).unwrap();
+        let parts: Vec<_> =
+            decoded.documents.iter().map(|(path, bytes)| json!({"path": path, "size_bytes": bytes.len(), "sha256": digest(bytes)})).collect();
+        let manifest = serde_json::to_vec(&json!({"format": "pcbcraft-container/3", "parts": parts, "assets": []})).unwrap();
+        let mut entries: Vec<(&str, &[u8])> = decoded.documents.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
+        entries.push(("manifest.json", manifest.as_slice()));
+        let repacked = stored_zip(&entries);
+        assert_ne!(repacked, original.project, "stored-mode archive bytes must differ from deflated output");
+        let repacked_sha = digest(&repacked);
+        assert_ne!(repacked_sha, original.project_sha256);
 
-        let budgets = [
-            Budget { action: "steady", boundary: Boundary::Metric("m.steady"), p95_ms: None, basis: "test" },
-            Budget { action: "faster", boundary: Boundary::Metric("m.faster"), p95_ms: None, basis: "test" },
-            Budget { action: "at_limit", boundary: Boundary::Metric("m.at_limit"), p95_ms: None, basis: "test" },
-            Budget { action: "over_limit", boundary: Boundary::Metric("m.over_limit"), p95_ms: None, basis: "test" },
-            Budget { action: "zero_same", boundary: Boundary::Metric("m.zero_same"), p95_ms: None, basis: "test" },
-            Budget { action: "zero_regressed", boundary: Boundary::Metric("m.zero_regressed"), p95_ms: None, basis: "test" },
-        ];
-        let base_metrics = vec![
-            Metric::new("m.steady", vec![10.0, 10.0]),
-            Metric::new("m.faster", vec![10.0, 10.0]),
-            Metric::new("m.at_limit", vec![10.0, 10.0]),
-            Metric::new("m.over_limit", vec![10.0, 10.0]),
-            Metric::new("m.zero_same", vec![0.0, 0.0]),
-            Metric::new("m.zero_regressed", vec![0.0, 0.0]),
-        ];
-        let cand_metrics = vec![
-            Metric::new("m.steady", vec![10.0, 10.0]),
-            Metric::new("m.faster", vec![8.5, 8.5]),
-            Metric::new("m.at_limit", vec![12.0, 12.0]),
-            Metric::new("m.over_limit", vec![12.01, 12.01]),
-            Metric::new("m.zero_same", vec![0.0, 0.0]),
-            Metric::new("m.zero_regressed", vec![0.1, 0.1]),
-        ];
-        let baseline = assess(&budgets, &base_metrics);
-        let candidate = assess(&budgets, &cand_metrics);
+        let mut artifact: serde_json::Value = serde_json::from_str(&base_json).unwrap();
+        artifact["project"] = json!(repacked);
+        artifact["project_sha256"] = json!(repacked_sha);
+        let report = budget::suite(&artifact.to_string(), environment(), 1).unwrap();
+        assert_eq!(report["project_sha256"], repacked_sha);
+        let actions = report["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), budget::BUDGETS.len());
+        let save = actions.iter().find(|row| row["action"] == "save").unwrap();
+        assert_eq!(save["samples"], 1);
+        assert_eq!(save["verdict"], "no_budget");
+    }
 
-        let report = check_regression(&baseline, &candidate, DEFAULT_MAX_REGRESSION_PCT).unwrap();
-        assert!(!report.passed);
-        assert_eq!(report.regressed_actions, vec!["over_limit".to_owned(), "zero_regressed".to_owned()]);
-        let row = |name: &str| report.actions.iter().find(|r| r.action == name).unwrap();
-        assert!(!row("steady").regressed);
-        assert!(!row("faster").regressed);
-        assert!(!row("at_limit").regressed);
-        assert!(row("over_limit").regressed);
-        assert!(!row("zero_same").regressed);
-        assert_eq!(row("zero_same").change_pct, Some(0.0));
-        assert!(row("zero_regressed").regressed);
-        assert_eq!(row("zero_regressed").change_pct, None);
+    /// Tampering with the envelope trace under its versioned ID must be rejected by `load_artifact`.
+    #[test]
+    fn envelope_trace_identity_rejects_unrelated_steps() {
+        let mut artifact: serde_json::Value = serde_json::from_str(&generate("reference-v1", "test").unwrap()).unwrap();
+        artifact["trace_id"] = json!(replay::ENVELOPE_TRACE_ID);
+        let err = load_artifact(&artifact.to_string()).err().unwrap();
+        assert!(err.contains("envelope trace ID"), "{err}");
+    }
 
-        assert!(check_regression(&baseline, &baseline, -1.0).is_err());
-        assert!(check_regression(&baseline, &baseline, f64::NAN).is_err());
-        assert!(check_regression(&baseline, &baseline, f64::INFINITY).is_err());
-        assert!(check_regression(&[], &[], DEFAULT_MAX_REGRESSION_PCT).is_err());
-        assert!(check_regression(&baseline, &candidate[..1], DEFAULT_MAX_REGRESSION_PCT).is_err());
-
-        let mut duplicate = baseline.clone();
-        duplicate.push(baseline[0].clone());
-        assert!(check_regression(&baseline, &duplicate, DEFAULT_MAX_REGRESSION_PCT).is_err());
-
-        let mut unexpected = baseline.clone();
-        let mut extra_row = baseline[0].clone();
-        extra_row.action = "unexpected".into();
-        unexpected.push(extra_row);
-        assert!(check_regression(&baseline, &unexpected, DEFAULT_MAX_REGRESSION_PCT).is_err());
-
-        let mut wrong_boundary = baseline.clone();
-        wrong_boundary[0].boundary = "m.other".into();
-        assert!(check_regression(&baseline, &wrong_boundary, DEFAULT_MAX_REGRESSION_PCT).is_err());
-
-        let unmeasured_budgets = [Budget { action: "missing", boundary: Boundary::Metric("m.absent"), p95_ms: Some(10.0), basis: "test" }];
-        let unmeasured = assess(&unmeasured_budgets, &base_metrics);
-        assert!(check_regression(&unmeasured, &unmeasured, DEFAULT_MAX_REGRESSION_PCT).is_err());
+    /// The bounded pair oracle must match valid candidate pairs and reject omitted or altered findings.
+    #[test]
+    fn bounded_pair_oracle_accepts_valid_pairs_and_rejects_corrupted_findings() {
+        let artifact = load_artifact(&generate("reference-v1", "test").unwrap()).unwrap();
+        let mut session = Session::default();
+        session.open_snapshot(decode_packed(&artifact.project).unwrap().project);
+        let query = session.clearance_query(artifact.board, DEFAULT_CLEARANCE_NM).unwrap();
+        let pairs = query.pairs();
+        assert!(verify_pairs_bounded(&query, &pairs).is_ok());
+        let index = pairs.decisions.iter().position(|d| d.touches || d.clearance_violation).unwrap();
+        let mut omitted = pairs.clone();
+        omitted.decisions.remove(index);
+        assert!(verify_pairs_bounded(&query, &omitted).is_err());
+        let mut flipped = pairs;
+        flipped.decisions[index].clearance_violation = !flipped.decisions[index].clearance_violation;
+        assert!(verify_pairs_bounded(&query, &flipped).is_err());
     }
 
     /// Corrupt archives, unsupported recipes and invalid sample/environment metadata must
@@ -853,20 +938,38 @@ mod tests {
         assert!(run(&artifact, unlabeled, 1).is_err());
     }
 
+    /// Deferred live `pcb.merge_tracks` on `envelope-v1` (65,536 tracks, 32,768 selected)
+    /// runs under `performance::` in CI, cancels and rejects stale revisions mid-flight,
+    /// and completes preview and full apply in one undo step.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deferred_merge_tracks_on_envelope_v1_cancels_rejects_stale_and_applies() {
+        crate::live_control::verify_envelope_v1_deferred_merge();
+    }
+
+    /// Native desktop worker timing for deferred `pcb.merge_tracks` on `envelope-v1`
+    /// (65,536 tracks, 32,768 selected), reporting editor-thread admission and completion
+    /// separately for preview and apply.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn merge_timing_native_envelope_v1() {
+        crate::live_control::measure_envelope_v1_native_merge();
+    }
+
     /// Parallel scaling harness verifies byte-equal DRC JSON and identical copper/ratsnest
-    /// results across thread counts while reporting pour fill as not implemented yet.
+    /// results across thread counts while keeping analytic zone-fill scaling outside this report.
     #[test]
     fn parallel_harness_verifies_identical_results_and_reports_speedup() {
         let artifact = generate("reference-v1", "test").unwrap();
         let report = parallel::run(&artifact, environment(), 2, 8).unwrap();
         assert_eq!(report["schema"], parallel::SCHEMA);
         assert_eq!(report["requested_threads"], 8);
-        assert_eq!(report["pour_fill"]["status"], "not_implemented");
+        assert_eq!(report["pour_fill"]["status"], "not_measured");
         let scaling = report["scaling"].as_array().unwrap();
         assert_eq!(scaling.len(), 3);
         for row in scaling {
             assert_eq!(row["identical_results"], true);
-            assert_eq!(row["target_speedup"], parallel::TARGET_SPEEDUP);
+            assert!(row["target_speedup"].is_null(), "the reference recipe does not have an eight-core target");
         }
         assert!(parallel::run(&artifact, environment(), 0, 8).is_err());
         assert!(parallel::run(&artifact, environment(), 1, 0).is_err());
@@ -881,7 +984,7 @@ mod tests {
         let artifact = generate("envelope-v1", "test").unwrap();
         let report = parallel::run(&artifact, environment(), 3, 8).unwrap();
         assert_eq!(report["schema"], parallel::SCHEMA);
-        assert_eq!(report["pour_fill"]["status"], "not_implemented");
+        assert_eq!(report["pour_fill"]["status"], "not_measured");
         for row in report["scaling"].as_array().unwrap() {
             assert_eq!(row["identical_results"], true);
         }

@@ -2,8 +2,8 @@
 //!
 //! Compares single-threaded (`workers = 1`) and multi-threaded (`workers = threads`) runs on
 //! one immutable saved artifact, verifying byte-equal JSON DRC reports and identical copper
-//! island / ratsnest outputs outside the timed boundaries. Copper pour fill is reported as
-//! not implemented yet because zone fill (#232) does not exist upstream.
+//! island / ratsnest outputs outside the timed boundaries. The separate analytic zone-fill
+//! benchmark is outside this scaling comparison.
 
 use super::{Environment, Metric, Result, clock_ms, digest, load_artifact};
 use pcbcraft_engine::{Session, board::parallel::default_worker_count, persistence::decode_packed};
@@ -21,7 +21,7 @@ fn speedup(single_ms: f64, multi_ms: f64) -> Option<f64> {
     (single_ms.is_finite() && multi_ms.is_finite() && multi_ms > 0.0).then_some(single_ms / multi_ms)
 }
 
-fn scaling_row(operation: &str, single: &Metric, multi: &Metric) -> serde_json::Value {
+fn scaling_row(operation: &str, single: &Metric, multi: &Metric, target_applies: bool) -> serde_json::Value {
     let ratio_p50 = speedup(single.p50_ms, multi.p50_ms);
     let ratio_p95 = speedup(single.p95_ms, multi.p95_ms);
     json!({
@@ -32,9 +32,9 @@ fn scaling_row(operation: &str, single: &Metric, multi: &Metric) -> serde_json::
         "multi_p95_ms": multi.p95_ms,
         "speedup_p50": ratio_p50,
         "speedup_p95": ratio_p95,
-        "target_speedup": TARGET_SPEEDUP,
-        "meets_target_p50": ratio_p50.is_some_and(|ratio| ratio >= TARGET_SPEEDUP),
-        "meets_target_p95": ratio_p95.is_some_and(|ratio| ratio >= TARGET_SPEEDUP),
+        "target_speedup": target_applies.then_some(TARGET_SPEEDUP),
+        "meets_target_p50": if target_applies { ratio_p50.map(|ratio| ratio >= TARGET_SPEEDUP) } else { None },
+        "meets_target_p95": if target_applies { ratio_p95.map(|ratio| ratio >= TARGET_SPEEDUP) } else { None },
         "identical_results": true,
     })
 }
@@ -140,10 +140,12 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
 
     let metrics: Vec<Metric> = samples.into_iter().map(|(id, values)| Metric::new(&id, values)).collect();
     let find = |id: &str| metrics.iter().find(|metric| metric.id == id).ok_or_else(|| format!("missing parallel metric {id}"));
+    let available = default_worker_count();
+    let target_applies = threads == 8 && available >= 8 && artifact.recipe == "envelope-v1";
     let scaling = vec![
-        scaling_row("drc", find("drc.1_thread")?, find("drc.multi_thread")?),
-        scaling_row("connectivity.copper", find("connectivity.copper.1_thread")?, find("connectivity.copper.multi_thread")?),
-        scaling_row("connectivity.ratsnest", find("connectivity.ratsnest.1_thread")?, find("connectivity.ratsnest.multi_thread")?),
+        scaling_row("drc", find("drc.1_thread")?, find("drc.multi_thread")?, target_applies),
+        scaling_row("connectivity.copper", find("connectivity.copper.1_thread")?, find("connectivity.copper.multi_thread")?, target_applies),
+        scaling_row("connectivity.ratsnest", find("connectivity.ratsnest.1_thread")?, find("connectivity.ratsnest.multi_thread")?, target_applies),
     ];
 
     Ok(json!({
@@ -151,7 +153,7 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
         "environment": environment,
         "target": if cfg!(target_arch = "wasm32") { "browser-parallel-cpu" } else { "native-parallel-cpu" },
         "debug_assertions": cfg!(debug_assertions),
-        "available_parallelism": default_worker_count(),
+        "available_parallelism": available,
         "requested_threads": threads,
         "artifact_sha256": digest(artifact_json.as_bytes()),
         "project_sha256": artifact.project_sha256,
@@ -161,12 +163,12 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
         "metrics": metrics,
         "scaling": scaling,
         "pour_fill": {
-            "status": "not_implemented",
-            "reason": "copper pour fill is not implemented yet (#232 blocked by #231); only authored zone outlines exist",
+            "status": "not_measured",
+            "reason": "analytic zone-fill scaling is outside this diagnostic",
         },
         "correctness": "byte-equal DRC JSON, identical copper islands and ratsnest, unchanged revision",
         "unmeasured": [
-            "copper pour fill parallelism (not implemented yet; #232 blocked by #231)",
+            "copper pour fill parallelism",
             "compositor presentation and process memory",
         ],
     }))
