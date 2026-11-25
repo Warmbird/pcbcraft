@@ -320,8 +320,9 @@ own `expected_revision`. `describe_command` lists the allowed commands at
 `steps.items.properties.command.enum`: symbol fields, footprint assignment and
 reference text/offset, non-copper drawings, and board placement origin. Commands
 requiring a separate preview or deferred copper job, queries, file and window
-operations, Undo/Redo and nested transactions are not allowed. This is an
-addition to command API version 1.
+operations, Undo/Redo and nested transactions are not allowed. Within a batch,
+`schematic.set_symbol_fields` with `dry_run: true` is refused at that step;
+request its preview separately. This is an addition to command API version 1.
 
 MCP checks the step limit and the 48 KiB limit on the compact UTF-8 encoding
 of the whole command parameter object before dispatch or live transmission.
