@@ -2,7 +2,7 @@
 
 use super::{Baseline, Package};
 use crate::Project;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Index exact, annotated references; a duplicate poisons the key on that side.
 pub(super) fn unique_designators<'a>(parts: impl IntoIterator<Item = (u64, &'a str)>) -> BTreeMap<&'a str, Option<u64>> {
@@ -17,8 +17,8 @@ pub(super) fn unique_designators<'a>(parts: impl IntoIterator<Item = (u64, &'a s
 
 /// Match only orphaned accepted parts to unmatched live parts. Both designators
 /// must be unique in their whole source, and recovery must preserve the pinned
-/// symbol, package and mapping. An explicit different package remains ordinary
-/// update work, not authority to move the old physical correspondence.
+/// symbol, terminals, package and mapping. A different terminal set or explicit
+/// package remains ordinary update work, not authority to move correspondence.
 pub(super) fn pairs(project: &Project, accepted: &Baseline, desired: &mut BTreeMap<u64, Package>) -> BTreeMap<u64, u64> {
     // Relinking requires captured display names; do not derive them from remapped IDs.
     if accepted.nets.iter().any(|net| net.display_name.is_none()) {
@@ -46,6 +46,12 @@ pub(super) fn pairs(project: &Project, accepted: &Baseline, desired: &mut BTreeM
             || previous.revision != current.revision()
             || desired.get(&new).is_some_and(|choice| choice != package)
         {
+            continue;
+        }
+        // A validated accepted mapping covers the historical terminal set, which
+        // can differ from the live set even when the pinned symbol tuple agrees.
+        let live_terminals: BTreeSet<_> = current.pins().iter().map(|pin| pin.number.as_str()).collect();
+        if previous.terminals.iter().map(String::as_str).collect::<BTreeSet<_>>() != live_terminals {
             continue;
         }
         desired.entry(new).or_insert_with(|| package.clone());

@@ -152,6 +152,37 @@ fn relink_does_not_adopt_a_different_pinned_package() {
     assert_eq!(report["changes"]["components"], json!([{"kind":"added","component":new},{"kind":"removed","component":old}]));
 }
 
+/// A valid orphan record with different terminals stays an ordinary update,
+/// without preventing an independent matching pair from relinking.
+#[test]
+fn relink_skips_incompatible_historical_terminals_without_hiding_valid_pairs() {
+    let mut session = removal_fixture(3, false);
+    let ids: Vec<_> = session.project().unwrap().components.keys().copied().collect();
+    let [_, old_valid, old_incompatible]: [u64; 3] = ids.try_into().unwrap();
+    let new_valid = replace_part(&mut session, old_valid, "R2");
+    let new_incompatible = replace_part(&mut session, old_incompatible, "R3");
+    let mut project = session.project().unwrap().clone();
+    let baseline = Arc::make_mut(Arc::make_mut(&mut project.board).baseline.as_mut().unwrap());
+    let historical = baseline.components.get_mut(&old_incompatible).unwrap();
+    historical.terminals[1] = "3".into();
+    let mapping = &mut historical.package.as_mut().unwrap().mapping;
+    let pad = mapping.remove("2").unwrap();
+    mapping.insert("3".into(), pad);
+    let saved = encode_documents(Arc::new(project)).unwrap();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+
+    let report = recovery(&mut session);
+    assert_eq!(
+        report["changes"]["components"],
+        json!([
+            {"kind":"added","component":new_incompatible},
+            {"kind":"removed","component":old_incompatible},
+            {"kind":"relinked","previous_part_instance":old_valid,"component":new_valid}
+        ])
+    );
+    assert_eq!(report["changes"]["blockers"], json!([{"kind":"missing_package","component":new_incompatible}]));
+}
+
 /// Bound the opt-in plan to one row per recovered part on a populated synthetic board.
 #[test]
 fn relink_review_stays_one_row_per_part_on_a_populated_board() {
