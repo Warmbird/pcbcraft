@@ -791,23 +791,31 @@ fn single_unit_duplicates_and_unannotated_parts_do_not_false_flag_multi_unit() {
     s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":50_800_000,"y_nm":-25_400_000,"expected_revision":s.revision()})).unwrap();
     let symbols = s.project().unwrap().symbols().to_vec();
     let (u1a, u1b, u2a, r1, r2) = (&symbols[0], &symbols[1], &symbols[2], &symbols[3], &symbols[4]);
-    s.apply(
-        DRAW_WIRE,
-        &json!({"from":pin_by_number(u1a, "3").inspect(),"to":r1.terminals()[0].inspect(),"bends":[],"expected_revision":s.revision()}),
-    )
-    .unwrap();
-    s.apply(
-        DRAW_WIRE,
-        &json!({"from":pin_by_number(u1b, "3").inspect(),"to":r2.terminals()[0].inspect(),"bends":[],"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    for (unit, resistor) in [(u1a, r1), (u1b, r2)] {
+        let from = pin_by_number(unit, "3");
+        let to = pin_by_number(resistor, "1");
+        let project = s.project().unwrap();
+        let from_at = project.terminal_position(from).unwrap();
+        let to_at = project.terminal_position(to).unwrap();
+        // The pins are diagonally offset; route vertically first to keep the two nets separate.
+        let bends =
+            if from_at.x_nm != to_at.x_nm && from_at.y_nm != to_at.y_nm { vec![json!({"x_nm":from_at.x_nm,"y_nm":to_at.y_nm})] } else { Vec::new() };
+        s.apply(DRAW_WIRE, &json!({"from":from.inspect(),"to":to.inspect(),"bends":bends,"expected_revision":s.revision()})).unwrap();
+    }
     s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":u1a.id(),"reference":"U?","value":"74HC00","expected_revision":s.revision()})).unwrap();
-    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":u2a.id(),"reference":"U?","value":"74HC02","expected_revision":s.revision()})).unwrap();
+    let part_2 = s.project().unwrap().component(u2a).unwrap();
+    let part_2_ordinal = part_2.ordinal;
+    let reference = part_2.reference().to_owned();
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":u2a.id(),"reference":reference,"value":"74HC02","expected_revision":s.revision()})).unwrap();
 
-    let report = run(s.project().unwrap(), s.revision());
+    // The editor rejects duplicate references; model two same-prefix placeholders in the fixture.
+    let mut unannotated = s.project().unwrap().clone();
+    Arc::make_mut(&mut unannotated.components).get_mut(&part_2_ordinal).unwrap().reference = "U?".to_owned();
+    let report = run(&unannotated, s.revision());
     let mu = report.multi_unit_consistency().unwrap();
     assert_eq!(mu.total_findings, 1, "only the shared-pin conflict on the first U? should fire");
     assert_eq!(mu.findings[0].rule, multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert_eq!(mu.findings[0].parts, std::slice::from_ref(&part_1));
     assert_eq!(mu.findings[0].terminal.as_deref(), Some("3"));
     assert_eq!(mu.findings[0].nets.len(), 2);
     assert_ne!(mu.findings[0].nets[0], mu.findings[0].nets[1]);
