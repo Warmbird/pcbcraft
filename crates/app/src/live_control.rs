@@ -779,8 +779,20 @@ impl PcbApp {
         let verdict = crate::assistant::gate(self.assistant.mode(), &method, command.as_deref(), |command| self.assistant.always_allowed(command));
         match (verdict, command) {
             (crate::assistant::Verdict::Ask, Some(command)) if !request.expired() => {
-                let params = request.body()["params"]["params"].to_string();
-                let detail = if params == "null" { String::new() } else { params.chars().take(300).collect() };
+                let params = &request.body()["params"]["params"];
+                let detail = if command == pcbcraft_engine::APPLY_TRANSACTION {
+                    match transaction_approval_detail(params) {
+                        Ok(detail) => detail,
+                        Err(error) => {
+                            request.answer(Err(error.into()));
+                            return;
+                        }
+                    }
+                } else if params.is_null() {
+                    String::new()
+                } else {
+                    params.to_string().chars().take(300).collect()
+                };
                 self.assistant.hold(request, command, detail);
                 self.repaint_editors(ctx);
             }
@@ -821,6 +833,28 @@ impl PcbApp {
         request.answer(result);
         self.repaint_editors(ctx);
     }
+}
+
+/// Disclose every ordered child and its complete parameters without allowing unbounded cards.
+/// Escape direction controls as visible characters so text fields cannot reorder the display.
+fn transaction_approval_detail(params: &Value) -> Result<String, pcbcraft_engine::CommandError> {
+    pcbcraft_engine::check_transaction_budget(params)?;
+    let steps = params.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let revision = params.get("expected_revision").unwrap_or(&Value::Null);
+    let mut detail = format!("{} steps (scroll to review all)\nExpected revision: {revision}", steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        use std::fmt::Write as _;
+        let _ = write!(detail, "\n{}. {step}", index + 1);
+    }
+    let mut visible = String::with_capacity(detail.len());
+    for ch in detail.chars() {
+        if matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            visible.extend(ch.escape_unicode());
+        } else {
+            visible.push(ch);
+        }
+    }
+    Ok(visible)
 }
 
 /// The open editor as the live connection sees it, for one request on the editor thread.
