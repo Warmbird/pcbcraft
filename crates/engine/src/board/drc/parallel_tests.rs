@@ -97,9 +97,9 @@ fn parallel_fixture() -> Session {
         }),
     );
 
-    // 24 columns x 48 segments = 1,152 tracks and 288 vias (> 1,400 copper items).
-    // Columns 0 and 1 sit 300 um apart with 200 um width -> 100 um gap (< 200 um clearance).
-    // Column 23 sits outside the outline at x = 165 mm.
+    // 24 columns x 48 segments = 1,152 tracks, plus 264 vias across the 22 other columns.
+    // Via-free columns 0 and 1 are both on front copper: 300 um pitch, 100 um gap,
+    // no physical contact or same-island exemption. Column 23 lies outside the outline.
     for column in 0..24_i64 {
         let x = match column {
             0 => 90 * MM,
@@ -109,8 +109,11 @@ fn parallel_fixture() -> Session {
         };
         let width_nm = if column == 2 { 100_000 } else { 200_000 };
         let points: Vec<_> = (0..49_i64).map(|v| Point { x_nm: x, y_nm: v * MM }).collect();
-        let changes: Vec<_> =
-            (1..=12_usize).map(|step| json!({"at": step * 4, "layer": if step.is_multiple_of(2) { front } else { back }})).collect();
+        let changes: Vec<_> = if column < 2 {
+            Vec::new()
+        } else {
+            (1..=12_usize).map(|step| json!({"at": step * 4, "layer": if step.is_multiple_of(2) { front } else { back }})).collect()
+        };
         apply(
             &mut session,
             ADD_TRACKS,
@@ -149,6 +152,16 @@ fn parallel_drc_and_connectivity_match_single_thread_byte_for_byte() {
     // Verify multiple violation kinds are actually present so the comparison is non-trivial.
     let counts = report_1["counts"].as_object().unwrap();
     assert!(counts.get("clearance").and_then(Value::as_u64).unwrap_or(0) > 0);
+    let facing = [90 * MM, 90 * MM + 300_000].map(|x| view.tracks().iter().find(|track| track.start.x_nm == x && track.start.y_nm == 0).unwrap().id);
+    assert_ne!(copper_1.tracks[&facing[0]], copper_1.tracks[&facing[1]]);
+    let expected = facing.map(|id| Value::String(id.to_string()));
+    assert!(
+        report_1["violations"].as_array().unwrap().iter().any(|violation| {
+            violation["kind"] == "clearance"
+                && violation["items"].as_array().is_some_and(|items| items.len() == 2 && expected.iter().all(|item| items.contains(item)))
+        }),
+        "missing clearance finding between the intentionally separated front tracks"
+    );
     assert!(counts.get("track_width").and_then(Value::as_u64).unwrap_or(0) > 0);
     assert!(counts.get("unconnected").and_then(Value::as_u64).unwrap_or(0) > 0);
     assert!(counts.get("outside_board").and_then(Value::as_u64).unwrap_or(0) > 0);

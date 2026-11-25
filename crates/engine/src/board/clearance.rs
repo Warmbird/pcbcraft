@@ -489,8 +489,14 @@ impl BoardGeometry {
     }
 
     /// Complete contour/membership projection from already evaluated legacy copper islands.
-    pub(super) fn from_islands(view: BoardView<'_>, lands: Vec<Land>, copper: super::track::Copper, members: Vec<Vec<usize>>) -> Self {
-        let merged = super::track::with_pad_contacts(&lands, &copper, members.clone());
+    pub(super) fn from_islands(
+        view: BoardView<'_>,
+        lands: Vec<Land>,
+        copper: super::track::Copper,
+        members: Vec<Vec<usize>>,
+        workers: usize,
+    ) -> Self {
+        let merged = with_pad_contacts_with_workers(&lands, &copper, members.clone(), workers);
         Self::from_contacts(view, lands, copper, members, merged)
     }
 

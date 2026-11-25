@@ -69,6 +69,11 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
         session.open_snapshot(project.clone());
         let before_revision = session.revision();
         let view = project.board_view(artifact.board).ok_or("fixture board target does not exist")?;
+        if !view.zones().is_empty() {
+            // On a zoned snapshot, both timed arms share the same precomputed fill, regardless
+            // of order. This diagnostic measures DRC/connectivity, not cold zone generation.
+            session.check_design_with_workers(&params, 1).map_err(|e| e.to_string())?;
+        }
 
         // Alternate 1-thread and multi-thread order across iterations to reduce thermal drift.
         let (drc_1, drc_n) = if iteration.is_multiple_of(2) {
@@ -164,7 +169,7 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
         "scaling": scaling,
         "pour_fill": {
             "status": "not_measured",
-            "reason": "analytic zone-fill scaling is outside this diagnostic",
+            "reason": "analytic zone-fill scaling is outside this diagnostic; zoned inputs are warmed before either timed arm",
         },
         "correctness": "byte-equal DRC JSON, identical copper islands and ratsnest, unchanged revision",
         "unmeasured": [

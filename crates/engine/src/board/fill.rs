@@ -308,17 +308,24 @@ fn zone_fill(
 /// Compute from one immutable snapshot. The scheduled job calls this outside the UI thread;
 /// any geometric failure leaves the entire result unavailable and all authored data unchanged.
 pub fn compute(view: BoardView<'_>) -> Result<Arc<Fill>, String> {
-    compute_cancellable(view, None, &mut |_| {})
+    compute_cancellable(view, super::parallel::default_worker_count(), None, &mut |_| {})
 }
 
 /// Worker calculation samples cancellation before preparation and between indivisible kernel
 /// operations. Aborted calculations return no partial physical connectivity or display mesh.
-fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
+fn compute_cancellable(
+    view: BoardView<'_>,
+    workers: usize,
+    canceled: Option<&AtomicBool>,
+    report: &mut dyn FnMut(usize),
+) -> Result<Arc<Fill>, String> {
     check_cancel(canceled)?;
     view.require_linear_copper()?;
+    #[cfg(test)]
+    FILL_WORKER_REQUEST.with(|last| last.set(Some(workers)));
     let lands = super::track::lands(view);
-    let (copper, members) = super::track::islands(&lands, view.tracks(), view.vias());
-    let geometry = BoardGeometry::from_islands(view, lands, copper.clone(), members.clone());
+    let (copper, members) = super::track::islands_with_workers(&lands, view.tracks(), view.vias(), workers);
+    let geometry = BoardGeometry::from_islands(view, lands, copper.clone(), members.clone(), workers);
     let objects = obstacles(view, &geometry)?;
     let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members };
     if view.zones().is_empty() {
@@ -415,6 +422,11 @@ fn check_cancel(canceled: Option<&AtomicBool>) -> Result<(), String> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static FILL_WORKER_REQUEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 mod tests;
 
 /// Check the current analytic fill against diagnostic thresholds and source contours. A
@@ -423,7 +435,7 @@ pub(super) fn diagnostics(view: BoardView<'_>, geometry: &BoardGeometry, rules: 
     if view.zones().is_empty() {
         return Vec::new();
     }
-    diagnostics_with_fill(view, geometry, rules).1
+    diagnostics_with_fill(view, geometry, rules, 1).1
 }
 
 /// Either dilation direction establishes the same pair clearance. Fall back
@@ -445,13 +457,18 @@ fn tighter_zone_violation(a: &Regions, b: &Regions, clearance_nm: i64) -> Result
 
 /// Keep analytic findings and the corresponding physical connectivity in one captured result.
 /// A failed fill yields an unavailable-zone finding and no conductive fallback material.
-pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values) -> (Option<Arc<Fill>>, Vec<Problem>) {
+pub(super) fn diagnostics_with_fill(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    rules: super::rules::Values,
+    workers: usize,
+) -> (Option<Arc<Fill>>, Vec<Problem>) {
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
     }
     let mut captured = None;
     let inspect = |captured: &mut Option<Arc<Fill>>| -> Result<Vec<Problem>, String> {
-        let filled = view.fill_for_check()?;
+        let filled = view.fill_for_check(workers)?;
         *captured = Some(filled.clone());
         let mut problems = filled.problems.clone();
         // A successful, source-matched pour has already applied the authoring clearance

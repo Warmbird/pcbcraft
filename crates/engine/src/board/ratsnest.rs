@@ -119,8 +119,10 @@ impl BoardView<'_> {
             return self.ratsnest_with_copper(copper);
         }
         let nets: Vec<_> = (0..count).collect();
-        let chunks = super::parallel::map_chunks(active, count, 16, |start, end| self.poll_ratsnest(copper, Some(&nets[start..end])));
-        let mut result = Ratsnest { lines: Vec::new(), missing: Vec::new(), net_count: count, terminal_count: 0 };
+        let mut chunks = super::parallel::map_chunks(active, count, 16, |start, end| self.poll_ratsnest(copper, Some(&nets[start..end]))).into_iter();
+        // Seed the aggregate from a validated chunk so board and baseline provenance stay intact.
+        let Some(first) = chunks.next() else { return self.ratsnest_with_copper(copper) };
+        let mut result = first?;
         for chunk in chunks {
             let chunk = chunk?;
             result.lines.extend(chunk.lines);

@@ -340,7 +340,7 @@ impl BoardView<'_> {
         let (geometry, copper) = BoardGeometry::new_with_copper_and_workers(self, workers);
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let items = &geometry.items;
-        let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
+        let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules, workers);
         Self::add_zone_problems(problems, &mut found);
         self.check_dimensions(rules, class_rules.as_ref(), &mut found);
         self.check_slot_rings(&geometry.lands, rules, class_rules.as_ref(), &mut found);

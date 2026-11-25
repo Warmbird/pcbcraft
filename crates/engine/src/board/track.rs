@@ -456,10 +456,6 @@ pub(super) fn lands_from_footprints<'a>(footprints: impl Iterator<Item = super::
 
 /// Union-find over lands, then tracks, then vias. Returns islands plus each island's member
 /// node indices, numbered in that order.
-pub(super) fn islands(lands: &[Land], tracks: &[Track], vias: &[Via]) -> (Copper, Vec<Vec<usize>>) {
-    islands_with_workers(lands, tracks, vias, super::parallel::default_worker_count())
-}
-
 pub(super) fn islands_with_workers(lands: &[Land], tracks: &[Track], vias: &[Via], workers: usize) -> (Copper, Vec<Vec<usize>>) {
     let items = CopperItems { lands, tracks, vias, arcs: &[] };
     build_islands(items, false, workers).unwrap_or_default()

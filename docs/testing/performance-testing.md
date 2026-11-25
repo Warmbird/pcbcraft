@@ -311,7 +311,7 @@ tracked under #237.
 
 ### Parallel DRC and connectivity scaling
 
-Native read-only DRC (`pcb.check_design`) and board connectivity (`BoardView::copper`,
+Native synchronous DRC (`pcb.check_design`) and board connectivity (`BoardView::copper`,
 `BoardView::ratsnest`) use scoped worker threads on sufficiently large inputs;
 WebAssembly uses one worker. Results retain canonical order for every worker count.
 
@@ -324,8 +324,9 @@ target/release/examples/board_perf parallel /tmp/envelope-v1.json /tmp/native-en
 
 The reported p50/p95 ratios are measurements on the named host, not CI gates.
 The 4x reference target applies only to `envelope-v1` runs requesting eight
-workers on hosts with at least eight available logical cores. Scaling of analytic
-zone fill is not measured by this diagnostic.
+workers on hosts with at least eight available logical cores. Zoned snapshots
+warm the analytic fill cache before either timed arm; cold fill scaling is not
+measured by this diagnostic.
 
 ## Property-edit service-time diagnostic
 

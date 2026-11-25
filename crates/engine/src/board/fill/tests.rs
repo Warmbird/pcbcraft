@@ -87,6 +87,26 @@ fn drc_uses_current_fill_and_stricter_diagnostics_do_not_replace_it() {
 }
 
 #[test]
+fn cold_zoned_drc_honors_requested_workers_and_reuses_fill() {
+    for workers in [1, 4] {
+        let session = fixture(Connection::Solid, 0);
+        let view = view(&session);
+        assert!(view.filled_zones().is_none(), "fixture must start with a cold fill cache");
+        super::FILL_WORKER_REQUEST.with(|last| last.set(None));
+        let rules = view.effective_rules().values;
+        let cold = view.check_design_with_workers(rules, workers);
+        assert_eq!(super::FILL_WORKER_REQUEST.with(std::cell::Cell::get), Some(workers));
+        let fill = view.filled_zones().unwrap().unwrap();
+        assert!(!fill.zones.is_empty());
+        super::FILL_WORKER_REQUEST.with(|last| last.set(None));
+        let warm = view.check_design_with_workers(rules, 1);
+        assert_eq!(super::FILL_WORKER_REQUEST.with(std::cell::Cell::get), None);
+        assert!(Arc::ptr_eq(&fill, &view.filled_zones().unwrap().unwrap()));
+        assert_eq!(serde_json::to_value(cold).unwrap(), serde_json::to_value(warm).unwrap());
+    }
+}
+
+#[test]
 fn higher_priority_foreign_fill_reserves_the_larger_zone_clearance() {
     let mut s = fixture(Connection::Solid, 0);
     let (net, layer) = {
@@ -597,7 +617,7 @@ fn stricter_diagnostics_detect_foreign_zone_island_clearance() {
         [[8_000_000, 5_000_000], [16_000_000, 5_000_000], [16_000_000, 15_000_000], [8_000_000, 15_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     s.apply(ADD_ZONE,&json!({"target":target,"layer":layer,"points":points,"options":Options{priority:1,connection:Connection::Solid,..Options::default()},"expected_revision":s.revision()})).unwrap();
     let v = view(&s);
-    let fill = v.fill_for_check().unwrap();
+    let fill = v.fill_for_check(1).unwrap();
     let native = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let minimum = diagnostics(v, &BoardGeometry::new(v), v.effective_rules().values);
     assert!(!minimum.iter().any(|p| p.message.contains("another zone's clearance")));
@@ -677,7 +697,7 @@ fn shove_through_a_pour_rebuilds_its_clearance_and_keeps_the_plane_connection() 
     let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let check_fill = |s: &Session| {
         let v = view(s);
-        let filled = v.fill_for_check().unwrap();
+        let filled = v.fill_for_check(1).unwrap();
         assert!(filled.problems.is_empty(), "{:?}", filled.problems);
         assert_eq!(filled.copper.vias[&via], filled.copper.pads[&pad_key]);
         for object in obstacles(v, &BoardGeometry::new(v)).unwrap().iter().filter(|o| o.net != Some(zone.net)) {

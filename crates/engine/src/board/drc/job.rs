@@ -189,7 +189,7 @@ impl CheckJob {
                     if let Some(problems) = self.zone_problems.take() {
                         BoardView::add_zone_problems(problems, &mut self.found);
                     } else {
-                        let (fill, problems) = super::super::fill::diagnostics_with_fill(view, g, rules);
+                        let (fill, problems) = super::super::fill::diagnostics_with_fill(view, g, rules, 1);
                         self.zone_fill = fill;
                         BoardView::add_zone_problems(problems, &mut self.found);
                     }

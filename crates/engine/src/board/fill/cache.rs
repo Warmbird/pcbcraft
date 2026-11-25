@@ -82,12 +82,16 @@ impl BoardView<'_> {
 
     /// Drain the same calculation synchronously for explicit headless checking/refill. UI
     /// owners schedule FillJob instead of calling this from layout or paint.
-    pub(crate) fn fill_for_check(self) -> Result<Arc<Fill>, String> {
-        self.fill_reporting(&mut |_| {})
+    pub(crate) fn fill_for_check(self, workers: usize) -> Result<Arc<Fill>, String> {
+        self.fill_reporting_with_workers(workers, &mut |_| {})
     }
 
     /// Use the same fill slot in a headless consumer that reports zone completion.
     pub(super) fn fill_reporting(self, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
+        self.fill_reporting_with_workers(super::super::parallel::default_worker_count(), report)
+    }
+
+    fn fill_reporting_with_workers(self, workers: usize, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
         if !self.zone_fill_enabled() {
             return Err("Copper pours are removed. Use Pour copper to fill zones.".into());
         }
@@ -95,7 +99,7 @@ impl BoardView<'_> {
         if let Some(result) = slot.get() {
             return result.clone();
         }
-        let result = compute_cancellable(self, None, report);
+        let result = compute_cancellable(self, workers, None, report);
         let _ = slot.set(result.clone());
         result
     }
@@ -243,7 +247,7 @@ impl FillJob {
             return true;
         }
         let result = self.source.snapshot.board_view(self.source.target).ok_or_else(|| "Fill board is unavailable.".to_owned()).and_then(|view| {
-            super::compute_cancellable(view, Some(&self.canceled), &mut |completed| {
+            super::compute_cancellable(view, super::super::parallel::default_worker_count(), Some(&self.canceled), &mut |completed| {
                 self.progress.completed = completed;
                 report(self.progress);
             })
