@@ -151,8 +151,21 @@ registered rules are:
   alternate pin function supplies the type; otherwise the primary type applies.
   The finding key is
   `no_connect_pin_connected/<part>/<terminal>`. An intent marker does not suppress it.
+- `floating_wire`: result `{"object_findings": {"project", "revision", "findings",
+  "total_findings", "truncated"}}`. It warns when a wire's connected network touches
+  no symbol pin, power object, net label, hierarchical label or sheet pin. The key is
+  `floating_wire/<wire-id>` and the kind is `wire`. Intent markers do not suppress it.
+- `floating_net_label`: the same `object_findings` shape. It warns when a local or
+  global net label touches no wire, symbol pin, hierarchical label or sheet pin on
+  its sheet. The key is `floating_net_label/<net-label-id>` and the kind is
+  `net_label`. A same-name label elsewhere does not clear it.
+- `floating_power_object`: the same `object_findings` shape. It warns when a placed
+  power terminal touches no wire, non-power pin, net label, hierarchical label or
+  sheet pin on its sheet. The key is `floating_power_object/<symbol-id>` and the
+  kind is `power_object`. Neither a same-name power net nor an intent marker clears it.
 
-Two runs on one revision return identical bytes.
+Each object finding includes severity `warning`, the object ID, a sheet target and
+its position. Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the kept report without running anything. Before
 any run it returns `status: "not_run"`. After a project edit, or an Undo or Redo of one, the report

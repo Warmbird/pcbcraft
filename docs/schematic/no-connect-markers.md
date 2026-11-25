@@ -69,9 +69,14 @@ check implementation. The check is also the first rule of the ERC rule registry:
 `schematic.run_erc` evaluates it unchanged, with the same finding keys, followed
 by `no_connect_pin_connected`, which reports an error when a pin whose effective
 type is `no_connect` is connected to any net. A marker never suppresses that
-error. `schematic.check_no_connects` evaluates only the `no_connect` rule with
-its original response. Both rules use the selected alternate pin function's
-electrical type when one is selected and the primary library type otherwise.
+error. Both pin rules use the selected alternate pin function's electrical type
+when one is selected and the primary library type otherwise.
+
+The report also warns about wires not connected to any pin, power object, label
+or sheet interface (`floating_wire`), net labels with no local electrical
+contact (`floating_net_label`), and power symbols with no local electrical
+contact (`floating_power_object`). `schematic.check_no_connects` evaluates
+only the `no_connect` rule with its original response.
 
 ## Native format review
 

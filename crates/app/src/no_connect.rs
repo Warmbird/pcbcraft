@@ -36,9 +36,20 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
+impl From<&erc::ObjectFinding> for Navigation {
+    fn from(finding: &erc::ObjectFinding) -> Self {
+        let selection = match finding.kind {
+            erc::ObjectKind::Wire => Selection::one_wire(finding.object.clone()),
+            erc::ObjectKind::NetLabel => Selection { net_labels: [finding.object.clone()].into(), ..Selection::default() },
+            erc::ObjectKind::PowerObject => Selection::one_symbol(finding.object.clone()),
+        };
+        Self { sheet: finding.sheet, selection, at: finding.at }
+    }
+}
+
 /// One bounded display row uses the same stable target for navigation and removal.
 struct Row {
-    target: Attachment,
+    target: Option<Attachment>,
     label: String,
     positions: Vec<Navigation>,
     issue: Option<&'static str>,
@@ -218,6 +229,9 @@ fn rule_label(rule: &str) -> &'static str {
         "no_connect_missing_target" => "No-connect target is missing",
         "no_connect_incompatible_terminal" => "Terminal type changed",
         "no_connect_pin_connected" => "No-connect pin is connected",
+        "floating_wire" => "Floating wire",
+        "floating_net_label" => "Floating net label",
+        "floating_power_object" => "Floating power object",
         "dangling_wire" => "Unterminated wire end",
         "no_connect_not_dangling" => "Marked wire end is connected",
         _ => "Unconnected pin",
@@ -225,7 +239,7 @@ fn rule_label(rule: &str) -> &'static str {
 }
 
 impl PcbApp {
-    /// Merge pin, wire-end and other pin-rule report records without hiding any addressed finding.
+    /// Merge pin, wire-end and object-rule report records without hiding any addressed finding.
     fn no_connect_rows(&self, erc_report: &erc::Report, report: &Report) -> Vec<Row> {
         let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue| {
             let name = self
@@ -234,7 +248,7 @@ impl PcbApp {
                 .and_then(|p| p.components().find(|part| part.id() == target.part))
                 .map_or(target.part.as_str(), |part| part.reference());
             Row {
-                target: Attachment::Pin(target.clone()),
+                target: Some(Attachment::Pin(target.clone())),
                 label: format!("{name} pin {}", target.terminal),
                 positions: appearances.iter().map(Navigation::from).collect(),
                 issue,
@@ -242,15 +256,21 @@ impl PcbApp {
         };
         let mut rows = report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))).collect::<Vec<_>>();
         rows.extend(erc_report.pin_findings().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
+        rows.extend(erc_report.object_findings().map(|finding| Row {
+            target: None,
+            label: finding.object.clone(),
+            positions: vec![Navigation::from(finding)],
+            issue: Some(finding.rule),
+        }));
         rows.extend(report.markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| pin_row(&marker.target, &marker.appearances, None)));
         rows.extend(report.wire_findings.iter().map(|finding| Row {
-            target: Attachment::WireEnd(finding.target.clone()),
+            target: Some(Attachment::WireEnd(finding.target.clone())),
             label: "wire end".into(),
             positions: vec![Navigation::from(&finding.appearance)],
             issue: Some(finding.rule),
         }));
         rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| Row {
-            target: Attachment::WireEnd(marker.target.clone()),
+            target: Some(Attachment::WireEnd(marker.target.clone())),
             label: "wire end".into(),
             positions: vec![Navigation::from(&marker.appearance)],
             issue: None,
@@ -340,7 +360,8 @@ impl PcbApp {
             if let (Some(erc_report), Some(report)) = (current_report, report)
                 && erc_report.truncated()
             {
-                let shown_findings = report.findings.len() + report.wire_findings.len() + erc_report.pin_findings().count();
+                let shown_findings =
+                    report.findings.len() + report.wire_findings.len() + erc_report.pin_findings().count() + erc_report.object_findings().count();
                 ui.label(format!("Showing {} marker records and {} findings.", report.markers.len() + report.wire_markers.len(), shown_findings));
             }
             let count = rows.len();
@@ -354,7 +375,8 @@ impl PcbApp {
                         if ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {label}"))).inner.clicked() {
                             navigate = positions.first().cloned();
                         }
-                        if !matches!(issue, Some("unconnected_pin" | "dangling_wire" | "no_connect_pin_connected"))
+                        if let Some(target) = target
+                            && !matches!(issue, Some("unconnected_pin" | "dangling_wire" | "no_connect_pin_connected"))
                             && ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Remove marker")).inner.clicked()
                         {
                             remove = Some(target.clone());
