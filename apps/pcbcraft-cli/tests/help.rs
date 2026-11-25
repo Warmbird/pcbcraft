@@ -14,9 +14,11 @@ fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).args(args).output().unwrap()
 }
 
-/// Run `pcbcraft-cli diff` with the given arguments.
-fn diff(args: &[&OsStr]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("diff").args(args).output().unwrap()
+/// Build a diff invocation so tests can set its working directory without changing their own.
+fn diff_command(args: &[&OsStr]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"));
+    command.arg("diff").args(args);
+    command
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -84,9 +86,9 @@ fn listing(folder: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     files
 }
 
-/// Comparing a saved project folder with its own project file finds nothing, as text by default
-/// and as JSON with `--json` in either position. The inputs are left exactly as they were: no
-/// lock, recovery or other file appears. A missing input names its side and prints no report.
+/// A saved project folder (including `.` and `..`) matches its own project file. With `--json`
+/// in either position, the same empty report is JSON. The inputs stay unchanged: no lock,
+/// recovery or other file appears. A missing input names its side and prints no report.
 #[test]
 fn diff_reports_saved_versions_and_writes_nothing() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led");
@@ -94,12 +96,14 @@ fn diff_reports_saved_versions_and_writes_nothing() {
     let json = OsStr::new("--json");
     let before = listing(&folder);
 
-    let plain = diff(&[folder.as_os_str(), project.as_os_str()]);
-    assert!(plain.status.success(), "{}", text(&plain.stderr));
-    assert_eq!(text(&plain.stdout), "No part differences.\n");
-    assert!(plain.stderr.is_empty());
+    for (directory, operand) in [(folder.clone(), "."), (folder.join("sheets"), ".."), (folder.clone(), "sheets/..")] {
+        let plain = diff_command(&[project.as_os_str(), OsStr::new(operand)]).current_dir(directory).output().unwrap();
+        assert!(plain.status.success(), "{operand}: {}", text(&plain.stderr));
+        assert_eq!(text(&plain.stdout), "No part differences.\n");
+        assert!(plain.stderr.is_empty());
+    }
     for args in [[folder.as_os_str(), project.as_os_str(), json], [json, folder.as_os_str(), project.as_os_str()]] {
-        let output = diff(&args);
+        let output = diff_command(&args).output().unwrap();
         assert!(output.status.success(), "{}", text(&output.stderr));
         assert_eq!(text(&output.stdout), "{\"format\":\"pcbcraft-schematic-diff/1\",\"parts\":[]}\n");
     }
@@ -107,7 +111,7 @@ fn diff_reports_saved_versions_and_writes_nothing() {
 
     let missing = folder.join("missing-diff-input.pc");
     for (old, new, side) in [(&missing, &project, "OLD"), (&project, &missing, "NEW")] {
-        let failure = diff(&[old.as_os_str(), new.as_os_str()]);
+        let failure = diff_command(&[old.as_os_str(), new.as_os_str()]).output().unwrap();
         assert_eq!(failure.status.code(), Some(1));
         assert!(failure.stdout.is_empty());
         assert!(text(&failure.stderr).contains(&format!("could not open {side}")), "{}", text(&failure.stderr));

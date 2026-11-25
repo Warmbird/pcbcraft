@@ -1,6 +1,11 @@
 //! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout.
 
-use std::{ffi::OsString, io::Write, path::Path, process::ExitCode};
+use std::{
+    ffi::OsString,
+    io::Write,
+    path::{Component, Path},
+    process::ExitCode,
+};
 
 use pcbcraft_engine::{SessionScope, persistence::OLDEST_READABLE_PROJECT_FORMAT};
 use pcbcraft_mcp::{
@@ -172,8 +177,17 @@ fn diff_options(options: &[OsString]) -> Option<(&Path, &Path, bool)> {
 /// existing folder lock, but does not create one, hold it across reads, recover or write.
 /// An input error names its side and prints no report. Differences are not an error.
 fn diff(old: &Path, new: &Path, json: bool) -> Result<(), String> {
-    let open =
-        |side: &str, path: &Path| pcbcraft_storage::preview(path).map_err(|error| format!("could not open {side} {}: {error}", path.display()));
+    let open = |side: &str, path: &Path| {
+        // Storage expects a final filename. Resolve dot directories through the filesystem
+        // (not by folding `..` lexically), and leave ordinary operands to storage unchanged.
+        let project = match path.components().next_back() {
+            Some(Component::CurDir | Component::ParentDir) => {
+                path.canonicalize().map_err(|error| error.to_string()).and_then(|directory| pcbcraft_storage::preview(&directory))
+            }
+            _ => pcbcraft_storage::preview(path),
+        };
+        project.map_err(|error| format!("could not open {side} {}: {error}", path.display()))
+    };
     let (old, new) = (open("OLD", old)?, open("NEW", new)?);
     let diff = pcbcraft_engine::schematic::diff::compare(&old, &new)?;
     let report = if json { diff.to_json().map_err(|error| error.to_string())? + "\n" } else { diff.to_text() };
