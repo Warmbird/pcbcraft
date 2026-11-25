@@ -575,6 +575,43 @@ fn body(result: &Value) -> Value {
     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
+/// The MCP wire reports the failing index and original code, then accepts the corrected
+/// schematic and board edits with only the resulting revision when inspection is suppressed.
+#[test]
+fn edit_transaction_shares_history_and_indexed_refusals_through_mcp() {
+    use pcbcraft_engine::{APPLY_TRANSACTION, SET_PLACEMENT_ORIGIN, SET_SYMBOL_FIELDS};
+
+    let mut s = server();
+    let description = body(&call(&mut s, "describe_command", json!({"command":APPLY_TRANSACTION})));
+    assert_eq!(description["params"]["properties"]["steps"]["maxItems"], 256);
+    let created = body(&call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let before =
+        body(&call(&mut s, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":created["revision"]}})));
+    let board = &before["project"]["boards"][0]["id"];
+    let symbol = &before["project"]["schematic"]["symbols"][0]["id"];
+    assert!(symbol.as_str().is_some_and(|id| id.starts_with("symbol-")));
+    let revision = before["revision"].as_u64().unwrap();
+    let mut request = json!({"command":APPLY_TRANSACTION,"inspect":false,"params":{"expected_revision":revision,"steps":[
+        {"command":SET_SYMBOL_FIELDS,"params":{"symbol":symbol,"reference":"R1","value":"220R"}},
+        {"command":SET_PLACEMENT_ORIGIN,"params":{"board":"00000000-0000-4000-8000-000000000001","origin":{"kind":"board_zero"}}}
+    ]}});
+    let failure = call(&mut s, "execute", request.clone());
+    assert_eq!(failure["isError"], true);
+    let error = &failure["structuredContent"]["error"];
+    assert_eq!(error["code"], "not_found");
+    assert_eq!(error["details"], json!({"failed_index":1}));
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+
+    request["params"]["steps"][1]["params"]["board"] = board.clone();
+    let result = body(&call(&mut s, "execute", request));
+    assert_eq!(result, json!({"revision":revision+1}));
+    let changed = body(&call(&mut s, "inspect_project", json!({})));
+    assert_eq!(changed["project"]["components"][0]["value"], "220R");
+    assert_eq!(changed["project"]["boards"][0]["placement_origin"]["authored"]["anchor"], json!({"kind":"board_zero"}));
+    let undone = body(&call(&mut s, "execute", json!({"command":"edit.undo"})));
+    assert_eq!(undone["project"], before["project"]);
+}
+
 /// The catalog exposes saved defaults and provenance through real MCP dispatch. Bad bounds
 /// and attempts to weaken saved limits preserve the project and history.
 #[test]
@@ -1557,6 +1594,112 @@ fn execute_omission_and_null_differ_at_the_mcp_boundary() {
     let explicit = rpc(&mut server, "tools/call", json!({"name":"execute","arguments":{"command":"project.new","params":null}}));
     assert_eq!(explicit["error"]["code"], -32602, "{explicit}");
     assert!(explicit.get("result").is_none(), "{explicit}");
+}
+
+/// A large but supported batch fits authenticated framing; over-budget parameters get the same
+/// refusal from both backends without changing revision or native documents.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn transaction_budget_matches_headless_and_live() {
+    use crate::{Backend, backend::call_session, live::Remote};
+    use craft_control::loopback::{Listener, Token};
+    use pcbcraft_engine::{ADD_DRAWING, APPLY_TRANSACTION, board::setup::LayerPurpose, persistence::encode_documents};
+    use std::time::{Duration, Instant};
+
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Transaction framing","create_board":true})).unwrap();
+    let snapshot = source.snapshot().unwrap();
+    let mut live = Session::default();
+    live.open_snapshot(snapshot.clone());
+    let mut headless = Session::default();
+    headless.open_snapshot(snapshot.clone());
+    let revision = headless.revision();
+    let board = snapshot.boards().next().unwrap();
+    let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let request = |vertices| {
+        let steps: Vec<_> = (0..6)
+            .map(|row| {
+                let points: Vec<_> =
+                    (0..vertices).map(|column| json!({"x_nm":1_000_000 + column * 10_000,"y_nm":1_000_000 + row * 10_000})).collect();
+                json!({"command":ADD_DRAWING,"params":{"board":board.target.board,"layer":outline,"points":points,"closed":false}})
+            })
+            .collect();
+        json!({"command":APPLY_TRANSACTION,"inspect":false,"params":{"expected_revision":revision,"steps":steps}})
+    };
+    let (accepted, rejected) = (240..256)
+        .find_map(|count| {
+            let accepted = request(count);
+            let rejected = request(count + 1);
+            let size = |value: &Value| serde_json::to_vec(&value["params"]).unwrap().len();
+            (size(&accepted) <= 48 * 1024 && size(&rejected) > 48 * 1024).then_some((accepted, rejected))
+        })
+        .expect("two valid drawing batches should straddle the byte budget");
+
+    let listener = Listener::bind(0).unwrap();
+    let port = listener.port().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let token = Token::generate().unwrap();
+    let mut remote = Remote::new(port, token.secret()).unwrap();
+    let stale = |mut request: Value| {
+        request["params"]["expected_revision"] = json!(revision + 1);
+        request
+    };
+    for rejected in [rejected.clone(), stale(rejected)] {
+        let refused = call_session(&mut headless, "engine.execute", &rejected).unwrap_err();
+        assert_eq!(refused.code(), "cap_exceeded");
+        let live_refused = remote.call("engine.execute", rejected).unwrap_err();
+        assert_eq!(live_refused.code(), refused.code());
+        assert_eq!(live_refused.message(), refused.message());
+    }
+    assert_eq!(listener.accept_peer().err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+    let stale_accepted = stale(accepted.clone());
+    let stale_refused = call_session(&mut headless, "engine.execute", &stale_accepted).unwrap_err();
+    assert_eq!(stale_refused.code(), "stale_revision");
+    assert_eq!(stale_refused.details(), &json!({"current_revision":revision}));
+    assert_eq!(headless.revision(), revision);
+    let original = encode_documents(snapshot).unwrap();
+    assert_eq!(encode_documents(headless.snapshot().unwrap()).unwrap(), original);
+
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(move || {
+            for reject_stale in [true, false] {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut connection = loop {
+                    match listener.accept(Duration::from_secs(5)) {
+                        Ok(peer) => break peer,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "no request reached the listener");
+                            std::thread::yield_now();
+                        }
+                        Err(error) => panic!("accept: {error}"),
+                    }
+                };
+                let request = connection.authenticate(&token).unwrap();
+                let result = call_session(&mut live, request["method"].as_str().unwrap(), &request["params"]);
+                let reply = if reject_stale {
+                    let refusal = result.unwrap_err();
+                    assert_eq!(refusal.code(), "stale_revision");
+                    assert_eq!(live.revision(), revision);
+                    assert_eq!(encode_documents(live.snapshot().unwrap()).unwrap(), original);
+                    json!({"error":refusal.message(),"code":refusal.code(),"details":refusal.details()})
+                } else {
+                    json!({"result":result.unwrap()})
+                };
+                connection.send(&reply).unwrap();
+            }
+            live
+        });
+        let live_stale = remote.call("engine.execute", stale_accepted).unwrap_err();
+        assert_eq!(live_stale.code(), stale_refused.code());
+        assert_eq!(live_stale.details(), stale_refused.details());
+        let expected = call_session(&mut headless, "engine.execute", &accepted).unwrap();
+        assert_eq!(remote.call("engine.execute", accepted).unwrap(), expected);
+        let live = peer.join().unwrap();
+        assert_eq!(expected["revision"], revision + 1);
+        for session in [&headless, &live] {
+            assert_eq!(session.inspect()["project"]["boards"][0]["drawings"].as_array().unwrap().len(), 6);
+        }
+    });
 }
 
 /// Live error replies preserve valid codes and object details, with unavailable as the legacy

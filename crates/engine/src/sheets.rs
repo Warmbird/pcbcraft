@@ -235,12 +235,11 @@ impl Session {
         let target = project.resolve_sheet(params.get("sheet").and_then(Value::as_str))?;
         let projected = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
         let mut transaction = Self {
-            libraries: self.libraries.clone(),
             project: Some(Arc::new(projected)),
             revision: self.revision,
             history_root_revision: self.history_root_revision,
             defer_net_reconciliation: true,
-            ..Self::default()
+            ..Self::with_libraries(self.libraries.clone())
         };
         transaction.apply_inner(id, params)?;
         if transaction.revision != self.revision {

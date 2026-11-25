@@ -39,6 +39,14 @@ pub(crate) fn command_id(params: &Value) -> Result<&str, Failure> {
     params["command"].as_str().ok_or_else(|| Failure::new(ErrorCode::InvalidRequest, "missing `command`"))
 }
 
+/// Apply the same transaction admission before live framing or headless dispatch.
+pub(crate) fn check_request_budget(method: &str, params: &Value) -> Result<(), Failure> {
+    if method == "engine.execute" && params.get("command").and_then(Value::as_str) == Some(pcbcraft_engine::APPLY_TRANSACTION) {
+        pcbcraft_engine::check_transaction_budget(params.get("params").unwrap_or(&Value::Null))?;
+    }
+    Ok(())
+}
+
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
 /// `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
 pub trait Backend {
@@ -188,6 +196,7 @@ fn read_command_keeps_result(id: &str) -> bool {
 /// Dispatch with the serving backend's version before invoking engine handlers.
 /// Symbol-field and net-label previews return the engine result even when inspection is disabled.
 fn serve_session(session: &mut Session, method: &str, params: &Value, api_version: u32) -> Result<Value, Failure> {
+    check_request_budget(method, params)?;
     match method {
         "engine.commands" => Ok(Value::Array(describe_engine_commands(DEPRECATIONS))),
         "engine.execute" => {

@@ -43,6 +43,7 @@ mod session_scope;
 pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
+mod transaction;
 pub mod wire;
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
@@ -60,6 +61,7 @@ pub use board::track::{
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use session_scope::{SessionScope, is_read_command};
+pub use transaction::{APPLY_TRANSACTION, check_transaction_budget};
 
 use board::{Board, FOOTPRINT_DEFINITION, Footprint, Pad};
 
@@ -306,6 +308,8 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// An ordered list of existing document edits.
+    TransactionSteps,
 }
 
 impl ParamKind {
@@ -476,6 +480,7 @@ impl ParamKind {
             Self::ParameterName => json!({"type":"string", "pattern":"^[A-Za-z][A-Za-z0-9_]*$", "maxLength":parameters::MAX_NAME_LEN}),
             Self::ParameterValue => json!({"type":["string","null"], "maxLength":parameters::MAX_VALUE_LEN}),
             Self::ParameterText => json!({"type":"string", "maxLength":parameters::MAX_TEXT_LEN}),
+            Self::TransactionSteps => transaction::steps_schema(),
             Self::BoardSetup => board::setup::BoardSetup::schema(),
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
@@ -580,6 +585,8 @@ impl ParamKind {
     /// Check the raw JSON value before a command reads it, without coercing strings or fractions.
     fn validate(self, value: &Value) -> Result<(), &'static str> {
         match self {
+            Self::TransactionSteps if value.as_array().is_some_and(|steps| !steps.is_empty()) => Ok(()),
+            Self::TransactionSteps => Err("must be a nonempty array"),
             Self::Flag => {
                 if value.is_boolean() {
                     Ok(())
@@ -1271,6 +1278,7 @@ const CLIPBOARD_OBJECTS: Param = Param {
     summary: "Selected root sheet symbols and hierarchical labels; sheet symbols include their complete child subtree",
 };
 const CATALOG: &[Command] = &[
+    transaction::COMMAND,
     Command {
         id: pin_functions::SET,
         title: "Set Pin Function",
@@ -3381,6 +3389,11 @@ pub enum CommandError {
     OutOfScope {
         command: &'static str,
     },
+    /// A transaction refused its zero-based step, preserving the original command error.
+    TransactionStep {
+        index: usize,
+        source: Box<Self>,
+    },
 }
 
 impl CommandError {
@@ -3396,6 +3409,7 @@ impl CommandError {
             Self::CapExceeded(_) => ErrorCode::CapExceeded,
             Self::VersionMismatch { .. } => ErrorCode::VersionMismatch,
             Self::OutOfScope { .. } => ErrorCode::OutOfScope,
+            Self::TransactionStep { source, .. } => source.code(),
         }
     }
 
@@ -3408,6 +3422,13 @@ impl CommandError {
             Self::OutOfScope { command } => json!({"command": command, "scope": SessionScope::ReadOnly.as_str()}),
             Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
+            Self::TransactionStep { index, source } => {
+                let mut details = source.details();
+                if let Some(map) = details.as_object_mut() {
+                    map.insert("failed_index".into(), json!(index));
+                }
+                details
+            }
             _ => json!({}),
         }
     }
@@ -3436,11 +3457,20 @@ impl std::fmt::Display for CommandError {
                 }
                 Ok(())
             }
+            Self::TransactionStep { index, source } => write!(f, "transaction step {index} failed: {source}"),
         }
     }
 }
 
-impl std::error::Error for CommandError {}
+impl std::error::Error for CommandError {
+    /// Expose the original refusal when a transaction step failed.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::TransactionStep { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// The persistent address of a schematic sheet within a project. Names and file paths are not
 /// identities; this address survives edits and saves, but does not identify a runtime opening.
@@ -3843,11 +3873,19 @@ pub struct Session {
 impl Default for Session {
     /// Start with the bundled native sources; no project or authored history exists yet.
     fn default() -> Self {
+        Self::with_libraries(Arc::new(library::sources::Catalog::bundled()))
+    }
+}
+
+impl Session {
+    /// Create an empty session using an already loaded catalog, for isolated edits that
+    /// need the same definitions without rebuilding the bundled catalog.
+    fn with_libraries(libraries: Arc<library::sources::Catalog>) -> Self {
         Self {
             scope: SessionScope::Edit,
             clearance_identity: Arc::new(()),
             clearance_cache: std::sync::Mutex::new(None),
-            libraries: Arc::new(library::sources::Catalog::bundled()),
+            libraries,
             project: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -3861,9 +3899,7 @@ impl Default for Session {
             observer: None,
         }
     }
-}
 
-impl Session {
     pub fn project(&self) -> Option<&Project> {
         self.project.as_deref()
     }
@@ -4072,6 +4108,7 @@ impl Session {
             | parameters::LIST
             | parameters::RESOLVE
             | "project.rename"
+            | APPLY_TRANSACTION
             | netlist::EXPORT_NETLIST
             | netlist::COMPARE_NETLIST
             | library::sources::AVAILABLE_REVISIONS
@@ -4729,6 +4766,7 @@ impl Session {
                 | parameters::RESOLVE
                 | sheets::DELETE_SHEET
                 | "project.rename"
+                | APPLY_TRANSACTION
                 | netlist::EXPORT_NETLIST
                 | netlist::COMPARE_NETLIST
                 | pin_functions::SET
@@ -5097,6 +5135,7 @@ impl Session {
             ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?
             }
+            APPLY_TRANSACTION => self.apply_transaction(params)?,
             "edit.undo" => self.step(false),
             "edit.redo" => self.step(true),
             _ => return Err(CommandError::Unknown(id.to_owned())),

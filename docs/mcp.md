@@ -310,6 +310,35 @@ optional `appearance` patch, `add_classes` and `remove_classes`. Omitted fields
 keep their values on each net. Class lists update assignments to existing rule
 definitions. An invalid or repeated electrical target rejects the entire edit.
 
+## Edit transactions
+
+Use `edit.transaction` to apply 1–256 supported document edits in order as one
+Undo step in a live or headless session. Pass one inspected `expected_revision`
+and a `steps` array of `{"command":"…","params":{…}}` entries. Each step uses
+its command's normal board, sheet and object arguments but cannot supply its
+own `expected_revision`. `describe_command` lists the allowed commands at
+`steps.items.properties.command.enum`: symbol fields, footprint assignment and
+reference text/offset, non-copper drawings, and board placement origin. Commands
+requiring a separate preview or deferred copper job, queries, file and window
+operations, Undo/Redo and nested transactions are not allowed. This is an
+addition to command API version 1.
+
+MCP checks the step limit and the 48 KiB limit on the compact UTF-8 encoding
+of the whole command parameter object before dispatch or live transmission.
+Exceeding either limit returns `cap_exceeded`.
+
+Each step sees the preceding edits. A failed step preserves its usual error
+code and adds `details.failed_index` (zero-based). An outer refusal, such as a
+stale revision, has no index. A refusal leaves the project, revision and both
+history stacks unchanged. If all steps are no-ops, revision and history also
+stay unchanged. A successful request returns ordinary inspection, or only the
+`revision` with `inspect: false`. Save remains a separate operation.
+
+When the Assistant asks for approval, its scrollable card shows the step count
+and each command with its arguments in order. **Allow** applies to this request
+only; **Deny** runs none of its steps. The Assistant does not remember grants
+for `edit.transaction`.
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

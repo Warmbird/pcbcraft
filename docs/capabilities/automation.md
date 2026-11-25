@@ -15,6 +15,8 @@
 - Opt-in Assistant chat with installed ACP agents (Claude Code, Codex and others) or
   OpenAI-/Anthropic-compatible model endpoints, running the same commands with SolidCraft's
   permission modes and approvals.
+- [Edit transactions](../mcp.md#edit-transactions) apply 1–256 supported edits as one Undo step
+  in live and headless sessions. If a step fails, the response identifies its index and nothing changes.
 - Endpoint keys in the system keychain.
 - Read-only `project.export_netlist` writes the schematic's components, logical terminals and nets
   across all sheets as a deterministic [JSON netlist](../formats/netlist-format.md), `project.compare_netlist`

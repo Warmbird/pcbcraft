@@ -809,6 +809,12 @@ unsaved, and GUI **Undo**/**Redo** use the same history. Inspect after each step
 to verify the result. If another edit changed the revision, inspect again before
 retrying. The live editor runs the same project commands as a headless session.
 
+To change several existing parts' values together, send their
+`schematic.set_symbol_fields` calls as steps in an [edit transaction](mcp.md#edit-transactions).
+Address each symbol by its inspected `id` (such as `symbol-2`) and keep its reference. Supply the
+inspected revision on the transaction rather than each step. The whole edit is one Undo
+step; if a step fails, the reply identifies it and nothing is changed.
+
 To check existing part pins against native libraries already loaded in the session,
 call `execute` with:
 

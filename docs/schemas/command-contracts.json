@@ -40,6 +40,58 @@
         "type": "object"
       }
     },
+    "edit.transaction": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "steps": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "command": {
+                  "enum": [
+                    "pcb.add_drawing",
+                    "pcb.assign_footprint",
+                    "pcb.delete_drawing",
+                    "pcb.set_drawing",
+                    "pcb.set_footprint_reference_offset",
+                    "pcb.set_footprint_reference_text",
+                    "pcb.set_placement_origin",
+                    "schematic.set_symbol_fields"
+                  ],
+                  "type": "string"
+                },
+                "params": {
+                  "not": {
+                    "required": [
+                      "expected_revision"
+                    ]
+                  },
+                  "type": "object"
+                }
+              },
+              "required": [
+                "command",
+                "params"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "steps"
+        ],
+        "type": "object"
+      }
+    },
     "edit.undo": {
       "params": {
         "additionalProperties": false,
