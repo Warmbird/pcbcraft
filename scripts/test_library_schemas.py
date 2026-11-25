@@ -79,6 +79,51 @@ class LibrarySchemaTests(unittest.TestCase):
                 checker.validate([], [source])
             checker.validate([path], [])
 
+    def test_release_wrapper_validates_enclosed_native_record(self):
+        release = {"format": checker.RELEASE_FORMAT, "change": {"reason": "error_fix", "note": "Fix pin name"},
+                   "native": json.dumps(self.symbol)}
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            path = source / "symbols" / "resistor.pcrelease.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps(release), encoding="utf-8")
+            checker.validate([path], [])
+            checker.validate([], [source])
+
+            bad_native = copy.deepcopy(self.symbol)
+            del bad_native["category"]
+            cases = [(json.dumps(bad_native), "'category' is a required property"),
+                     ('{"format":"pcbcraft-symbol/3","format":"pcbcraft-symbol/3"}', "Duplicate JSON key"),
+                     (json.dumps(release), "Unsupported native record format")]
+            for native, error in cases:
+                with self.subTest(error=error):
+                    path.write_text(json.dumps(dict(release, native=native)), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, error):
+                        checker.validate([path], [])
+
+            path.write_text(json.dumps(dict(release, native=json.dumps(self.category))), encoding="utf-8")
+            checker.validate([path], [])
+            with self.assertRaisesRegex(ValueError, "does not belong in symbols/"):
+                checker.validate([], [source])
+            path.write_text(json.dumps(self.symbol), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "suffix"):
+                checker.validate([], [source])
+            path.write_text(json.dumps(release), encoding="utf-8")
+            path.rename(path.with_name("resistor.json"))
+            with self.assertRaisesRegex(ValueError, "suffix"):
+                checker.validate([], [source])
+
+    def test_release_note_schema_matches_runtime_contract(self):
+        validator = self.checks[checker.RELEASE_SCHEMA]
+        cases_path = ROOT / "crates/engine/tests/fixtures/library-release-notes.json"
+        cases = json.loads(cases_path.read_text(encoding="utf-8"))
+        cases.extend([("é" * 1024, True), ("é" * 1025, False)])
+        for note, expected in cases:
+            with self.subTest(note=note):
+                release = {"format": checker.RELEASE_FORMAT, "change": {"reason": "error_fix", "note": note},
+                           "native": json.dumps(self.symbol)}
+                self.assertEqual(validator.is_valid(release), expected)
+
     def test_symbol_binding_is_explicit_and_versioned(self):
         validator = self.checks[checker.FORMATS["pcbcraft-symbol/3"]]
         validator.validate(self.symbol)

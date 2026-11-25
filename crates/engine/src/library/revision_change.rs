@@ -138,10 +138,6 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    /// Trimmed, nonempty single-line note without C0/C1 control characters.
-    const NOTE_PATTERN: &str =
-        "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])";
-
     /// Raw release records must be keyed JSON objects with no unknown, duplicate, or invalid fields.
     #[test]
     fn decode_record_refuses_positional_extra_duplicate_and_invalid_inputs() {
@@ -170,8 +166,8 @@ mod tests {
         }
     }
 
-    /// The published release schema and `decode_record` agree on reasons, note bounds/pattern,
-    /// and the UTF-8 byte bound for multi-byte native content.
+    /// Pin structural fields and verify the same note cases as the Python schema validator,
+    /// plus the UTF-8 byte limit on the encoded native content.
     #[test]
     fn published_schema_matches_decode_record_validation() {
         let schema: Value = serde_json::from_str(include_str!("../../../../docs/schemas/library-release-v1.schema.json")).unwrap();
@@ -193,7 +189,6 @@ mod tests {
         assert_eq!(note_schema["type"], "string");
         assert_eq!(note_schema["minLength"], 1);
         assert_eq!(note_schema["maxLength"], MAX_NOTE_CHARS);
-        assert_eq!(note_schema["pattern"], NOTE_PATTERN);
 
         let native_schema = &schema["properties"]["native"];
         assert_eq!(native_schema["type"], "string");
@@ -201,46 +196,17 @@ mod tests {
         assert!(native_schema.get("maxLength").is_none(), "native limit is in bytes, not characters");
         assert!(native_schema["description"].as_str().unwrap().contains(&super::super::sources::MAX_FILE_BYTES.to_string()));
 
-        let note_matches_schema = |value: &str| {
-            let count = value.chars().count();
-            let min = note_schema["minLength"].as_u64().unwrap() as usize;
-            let max = note_schema["maxLength"].as_u64().unwrap() as usize;
-            (min..=max).contains(&count)
-                && !value.chars().any(char::is_control)
-                && value.chars().next().is_some_and(|ch| !is_edge_whitespace(ch))
-                && value.chars().next_back().is_some_and(|ch| !is_edge_whitespace(ch))
-        };
-
-        let max_note = "a".repeat(MAX_NOTE_CHARS);
-        let over_note = "a".repeat(MAX_NOTE_CHARS + 1);
-        let notes = [
-            "a",
-            "Clarify pinout",
-            max_note.as_str(),
-            over_note.as_str(),
-            "",
-            " ",
-            " Prototype ",
-            "Prototype ",
-            " Prototype",
-            "\u{feff}Note",
-            "Note\u{feff}",
-            "a\nb",
-            "a\tb",
-            "a\x00b",
-            "a\u{007f}b",
-        ];
-        for note in notes {
+        let notes: Vec<(String, bool)> = serde_json::from_str(include_str!("../../tests/fixtures/library-release-notes.json")).unwrap();
+        let bounds = [("é".repeat(MAX_NOTE_CHARS), true), ("é".repeat(MAX_NOTE_CHARS + 1), false)];
+        for (note, expected) in notes.into_iter().chain(bounds) {
             let raw = serde_json::to_string(&json!({
                 "format": RECORD_FORMAT,
                 "change": {"reason": "specification", "note": note},
                 "native": "{}"
             }))
             .unwrap();
-            let schema_ok = note_matches_schema(note);
-            let runtime_ok = decode_record(&raw).is_ok();
-            assert_eq!(runtime_ok, schema_ok, "schema vs runtime mismatch for note {note:?}");
-            assert_eq!(Change { reason: Reason::Specification, note: note.into() }.validate().is_ok(), schema_ok);
+            assert_eq!(decode_record(&raw).is_ok(), expected, "unexpected decoding result for note {note:?}");
+            assert_eq!(Change { reason: Reason::Specification, note }.validate().is_ok(), expected);
         }
 
         // Multi-byte UTF-8 under MAX_FILE_BYTES chars but over MAX_FILE_BYTES bytes is refused.

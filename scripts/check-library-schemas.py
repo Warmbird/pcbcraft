@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate native symbol, footprint, category, part and model JSON against the published schemas.
+"""Validate native library JSON, including release wrappers, against the published schemas.
 
 Uses Python 3.10+ and jsonschema 4.18+. References resolve from this repository
 only. Cross-record semantic validation belongs to the engine's library resolver.
@@ -22,6 +22,9 @@ if tuple(int(part) for part in version("jsonschema").split(".")[:2]) < (4, 18):
     raise SystemExit('This checker requires jsonschema 4.18 or later.')
 
 ROOT = Path(__file__).resolve().parent.parent
+RELEASE_FORMAT = "pcbcraft-library-release/1"
+RELEASE_SCHEMA = "urn:pcbcraft:schema:library-release:1"
+RELEASE_SUFFIX = ".pcrelease.json"
 FORMATS = {
     "pcbcraft-symbol/1": "urn:pcbcraft:schema:symbol:1",
     "pcbcraft-symbol/2": "urn:pcbcraft:schema:symbol:2",
@@ -92,11 +95,18 @@ def validate(paths, sources):
     for path, directory in inputs:
         try:
             value = read_json(path)
-            if not isinstance(value, dict) or value.get("format") not in FORMATS:
+            wrapped = isinstance(value, dict) and value.get("format") == RELEASE_FORMAT
+            if directory is not None and path.name.endswith(RELEASE_SUFFIX) != wrapped:
+                raise ValueError(f"Release records and only release records use the {RELEASE_SUFFIX} suffix")
+            if wrapped:
+                checks[RELEASE_SCHEMA].validate(value)
+                value = json.loads(value["native"], object_pairs_hook=distinct_object)
+            format_tag = value.get("format") if isinstance(value, dict) else None
+            if not isinstance(format_tag, str) or format_tag not in FORMATS:
                 raise ValueError("Unsupported native record format")
-            if directory is not None and not value["format"].startswith(prefixes[directory]):
-                raise ValueError(f"Format {value['format']} does not belong in {directory}/")
-            checks[FORMATS[value["format"]]].validate(value)
+            if directory is not None and not format_tag.startswith(prefixes[directory]):
+                raise ValueError(f"Format {format_tag} does not belong in {directory}/")
+            checks[FORMATS[format_tag]].validate(value)
         except (OSError, ValueError, ValidationError) as error:
             raise ValueError(f"{path}: {error}") from error
     print(f"Validated {len(checks)} schemas and {len(inputs)} native library records offline.")
