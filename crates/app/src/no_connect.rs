@@ -217,6 +217,7 @@ fn rule_label(rule: &str) -> &'static str {
         "no_connect_connected" => "Marked pin is connected",
         "no_connect_missing_target" => "No-connect target is missing",
         "no_connect_incompatible_terminal" => "Terminal type changed",
+        "no_connect_pin_connected" => "No-connect pin is connected",
         "dangling_wire" => "Unterminated wire end",
         "no_connect_not_dangling" => "Marked wire end is connected",
         _ => "Unconnected pin",
@@ -224,8 +225,8 @@ fn rule_label(rule: &str) -> &'static str {
 }
 
 impl PcbApp {
-    /// Merge pin and wire-end report records without hiding either kind's addressed findings.
-    fn no_connect_rows(&self, report: &Report) -> Vec<Row> {
+    /// Merge pin, wire-end and other pin-rule report records without hiding any addressed finding.
+    fn no_connect_rows(&self, erc_report: &erc::Report, report: &Report) -> Vec<Row> {
         let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue| {
             let name = self
                 .session
@@ -240,6 +241,7 @@ impl PcbApp {
             }
         };
         let mut rows = report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))).collect::<Vec<_>>();
+        rows.extend(erc_report.pin_findings().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
         rows.extend(report.markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| pin_row(&marker.target, &marker.appearances, None)));
         rows.extend(report.wire_findings.iter().map(|finding| Row {
             target: Attachment::WireEnd(finding.target.clone()),
@@ -308,15 +310,19 @@ impl PcbApp {
         }
         let ran = self.session.erc_report();
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
-        let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
-        let rows = report.map(|report| self.no_connect_rows(report)).unwrap_or_default();
+        let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report.as_ref());
+        let report = current_report.and_then(|report| report.no_connect());
+        let rows = match (current_report, report) {
+            (Some(erc_report), Some(report)) => self.no_connect_rows(erc_report, report),
+            _ => Vec::new(),
+        };
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match (&ran, report) {
                 (Some((ran, _)), Some(report)) => {
                     ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
-                    ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, report.total_findings));
-                    if report.total_findings == 0 && report.total_markers == 0 {
+                    ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, ran.total_findings));
+                    if ran.total_findings == 0 && report.total_markers == 0 {
                         ui.label("No problems found.");
                     }
                 }
@@ -331,14 +337,11 @@ impl PcbApp {
             if input.is_none() {
                 ui.label(shell::dim("Open a schematic view to navigate."));
             }
-            if let Some(report) = report
-                && report.truncated
+            if let (Some(erc_report), Some(report)) = (current_report, report)
+                && erc_report.truncated()
             {
-                ui.label(format!(
-                    "Showing {} marker records and {} findings.",
-                    report.markers.len() + report.wire_markers.len(),
-                    report.findings.len() + report.wire_findings.len()
-                ));
+                let shown_findings = report.findings.len() + report.wire_findings.len() + erc_report.pin_findings().count();
+                ui.label(format!("Showing {} marker records and {} findings.", report.markers.len() + report.wire_markers.len(), shown_findings));
             }
             let count = rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
@@ -351,7 +354,7 @@ impl PcbApp {
                         if ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {label}"))).inner.clicked() {
                             navigate = positions.first().cloned();
                         }
-                        if !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
+                        if !matches!(issue, Some("unconnected_pin" | "dangling_wire" | "no_connect_pin_connected"))
                             && ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Remove marker")).inner.clicked()
                         {
                             remove = Some(target.clone());

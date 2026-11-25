@@ -244,16 +244,20 @@ parts and wires. Normal marks use dedicated blue theme ink; conflicts remain red
 
 **Analyze → ERC** runs the electrical rules check and lists intentional no-connects,
 unmarked unconnected pins and open wire ends, plus connected, missing or
-type-changed marker targets. Use **Show** to navigate to a target. Error ink
-identifies conflicting intent. A marker suppresses only its own unconnected-pin
-or dangling-end warning; it never removes wires, changes the netlist or clears
-physical DRC violations. New wires and endpoint attachments at an X are blocked,
-including with **W**; remove the mark first. Hovering or quickly clicking near
-an X does not start a wire. Older saved conflicts remain visible in the check.
+type-changed marker targets. It also reports **No-connect pin is connected** as
+an error when a pin declared `no_connect` in the library is connected to a net.
+Use **Show** to navigate to a target. The connected-pin error has no
+**Remove marker** action, and placing a marker does not suppress it. A marker
+suppresses only its own unconnected-pin or dangling-end warning; it never
+removes wires, changes the netlist or clears physical DRC violations. New wires
+and endpoint attachments at an X are blocked, including with **W**; remove the
+mark first. Hovering or quickly clicking near an X does not start a wire.
+Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
-MCP reads the same report. The no-connect rule is the only ERC rule so far; it
-does not implement type-conflict or power-driver checks.
+MCP reads the same report. ERC runs two rules: one for no-connect markers and
+unconnected pins or wire ends, and one for connected library no-connect pins.
+It does not implement general type-conflict or power-driver checks.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires

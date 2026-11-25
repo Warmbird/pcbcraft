@@ -1176,3 +1176,71 @@ fn erc_dialog_not_run_state_offers_run_again() {
     assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
     h.get_by_label("No-connect markers: 1 · Findings: 3");
 }
+
+/// The ERC dialog lists a wired library `no_connect`-type pin without offering marker removal,
+/// navigates to it via Show, and clears it after the wire is removed and ERC runs again.
+#[test]
+fn erc_dialog_reports_wired_no_connect_pin_and_clears_when_unwired() {
+    use pcbcraft_engine::{CONNECT_PINS, DELETE_WIRE, erc, library::sources::symbol_digest};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.session
+        .execute(
+            "library.load_source",
+            &json!({
+                "source": "app-nc",
+                "documents": {
+                    "library.json": r#"{"format":"pcbcraft-library/1","id":"app-nc","name":"App NC tests","license":"MIT OR Apache-2.0"}"#,
+                    "symbols/nc-device.json": r#"{"format":"pcbcraft-symbol/1","id":"nc-device","revision":1,"name":"NC device","reference_prefix":"U","default_value":"U","terminals":[{"id":"1","electrical_type":"passive"},{"id":"2","electrical_type":"no_connect"}],"units":[{"id":"main","drawing":[{"type":"rect","min_nm":[-2540000,-2540000],"max_nm":[2540000,2540000]}],"pins":[{"terminal":"1","at_nm":[-5080000,0]},{"terminal":"2","at_nm":[5080000,0]}]}]}"#
+                }
+            }),
+        )
+        .unwrap();
+    let definition = app.session.libraries().symbol("app-nc", "nc-device", 1).unwrap();
+    let digest = symbol_digest(&definition).unwrap();
+    app.run(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "app-nc",
+            "definition": "nc-device",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "x_nm": 0,
+            "y_nm": 0,
+            "expected_revision": app.session.revision()
+        }),
+    );
+    app.run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 0, "y_nm": 25_400_000, "expected_revision": app.session.revision()}));
+    let (u1_id, u1_p1, u1_p2, r1_p1, r1_p2) = {
+        let p = app.session.project().unwrap();
+        let u1 = &p.symbols()[0];
+        let r1 = &p.symbols()[1];
+        (u1.id(), u1.terminals()[0], u1.terminals()[1], r1.terminals()[0], r1.terminals()[1])
+    };
+    app.run(CONNECT_PINS, &json!({"from": u1_p1.inspect(), "to": r1_p1.inspect(), "expected_revision": app.session.revision()}));
+    app.run(CONNECT_PINS, &json!({"from": u1_p2.inspect(), "to": r1_p2.inspect(), "expected_revision": app.session.revision()}));
+    let nc_wire = app.session.project().unwrap().wires()[1].id();
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("U1 pin 2 · No-connect pin is connected");
+    assert!(h.query_by_label("Remove marker").is_none(), "library no_connect pin error has no marker to remove");
+    click(&mut h, "Show U1 pin 2");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(u1_id.as_str()));
+
+    let rev = h.state().session.revision();
+    h.state_mut().run(DELETE_WIRE, &json!({"wire": nc_wire, "expected_revision": rev}));
+    h.run();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.rule_pin_findings(erc::NO_CONNECT_PIN_CONNECTED.id).unwrap().total_findings, 0);
+    assert!(h.query_by_label("U1 pin 2 · No-connect pin is connected").is_none());
+}

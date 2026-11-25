@@ -280,6 +280,63 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
 
+/// MCP reports a wired library `no_connect`-type pin as one error under `no_connect_pin_connected`
+/// and clears it when unwired, returning the same report as `erc::run`.
+#[test]
+fn erc_reports_wired_no_connect_pin_through_mcp_and_clears_when_unwired() {
+    use pcbcraft_engine::{CONNECT_PINS, DELETE_WIRE, PLACE_SYMBOL, erc, library::sources::symbol_digest};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({
+            "source": "mcp-nc",
+            "documents": {
+                "library.json": r#"{"format":"pcbcraft-library/1","id":"mcp-nc","name":"MCP NC tests","license":"MIT OR Apache-2.0"}"#,
+                "symbols/nc-device.json": r#"{"format":"pcbcraft-symbol/1","id":"nc-device","revision":1,"name":"NC device","reference_prefix":"U","default_value":"U","terminals":[{"id":"1","electrical_type":"passive"},{"id":"2","electrical_type":"no_connect"}],"units":[{"id":"main","drawing":[{"type":"rect","min_nm":[-2540000,-2540000],"max_nm":[2540000,2540000]}],"pins":[{"terminal":"1","at_nm":[-5080000,0]},{"terminal":"2","at_nm":[5080000,0]}]}]}"#
+            }
+        }),
+    )
+    .unwrap();
+    let definition = s.libraries().symbol("mcp-nc", "nc-device", 1).unwrap();
+    let digest = symbol_digest(&definition).unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "mcp-nc",
+            "definition": "nc-device",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "x_nm": 0,
+            "y_nm": 0,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    s.apply(PLACE_RESISTOR, &json!({"x_nm": 25_400_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let (nc_pin, resistor_pin) = {
+        let p = s.project().unwrap();
+        (p.symbols()[0].terminals()[1], p.symbols()[1].terminals()[0])
+    };
+    s.apply(CONNECT_PINS, &json!({"from": nc_pin.inspect(), "to": resistor_pin.inspect(), "expected_revision": s.revision()})).unwrap();
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": {}, "inspect": false})).unwrap()
+    };
+    let ran = call(&mut s, erc::RUN);
+    let rule = &ran["erc_report"]["rules"][1];
+    assert_eq!(rule["rule"], "no_connect_pin_connected");
+    assert_eq!(rule["total_findings"], 1);
+    assert_eq!(rule["result"]["pin_findings"]["findings"][0]["rule"], "no_connect_pin_connected");
+    assert_eq!(rule["result"]["pin_findings"]["findings"][0]["severity"], "error");
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+
+    let wire = s.project().unwrap().wires()[0].id();
+    s.apply(DELETE_WIRE, &json!({"wire": wire, "expected_revision": s.revision()})).unwrap();
+    let cleared = call(&mut s, erc::RUN);
+    assert_eq!(cleared["erc_report"]["rules"][1]["total_findings"], 0);
+    assert_eq!(cleared["erc_report"]["rules"][1]["result"]["pin_findings"]["findings"], json!([]));
+}
+
 /// The same public command accepts wire-end identity and returns termination findings even
 /// when callers omit the general inspection payload. No private GUI-only edit is involved.
 #[test]

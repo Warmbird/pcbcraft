@@ -66,8 +66,11 @@ named contact at an unmarked endpoint already supplies an electrical termination
 including when MCP requests `inspect:false`; both commands use project-owned
 terminal or junction addresses. GUI and MCP share the same engine edits and
 check implementation. The check is also the first rule of the ERC rule registry:
-`schematic.run_erc` evaluates it unchanged, with the same finding keys, and
-`schematic.check_no_connects` evaluates only that rule with its original response.
+`schematic.run_erc` evaluates it unchanged, with the same finding keys, followed
+by `no_connect_pin_connected` (reporting an error whenever a pin of library type
+`no_connect` is connected to any net, never suppressed by a marker), and
+`schematic.check_no_connects` evaluates only the `no_connect` rule with its
+original response.
 
 ## Native format review
 
