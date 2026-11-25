@@ -3,8 +3,8 @@
 ## Available
 
 - [Read-only fabrication ZIP review](../editor-guide.md#pcb-layout) in an independent workspace, with
-  manifest verification, Gerber layer visibility, plated and non-plated round drill tool counts, and
-  basic file-presence and outline checks through shared GUI and live MCP.
+  manifest verification, Gerber layer visibility, round drill hits and routed plated slots with
+  per-tool opening counts, and basic file-presence and outline checks through shared GUI and live MCP.
 
 - **Manufacture › Fabrication › Outputs** exports Gerber X2 copper, mask, paste, silkscreen and
   outline layers with aperture functions. The deterministic archive contains plated and, when
@@ -21,9 +21,9 @@
 
 ## Remaining scope
 
-- The manifest does not identify a board revision. Third-party archives, slot plotting, release
-  comparison and assembly review are outside this slice. Placement file export and a profile
-  management UI remain open.
+- The manifest does not identify a board revision. Third-party archives, release comparison and
+  assembly review are outside this slice. Placement file export and a profile management UI
+  remain open.
 
 ## Implementation notes
 

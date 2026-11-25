@@ -55,8 +55,8 @@ save the schematic and board together with shared undo/redo.
   endpoint, connect an MCP client to the open editor, or run a headless session.
 
 Full ERC, broader DRC coverage, advanced routing, copper-zone fill
-and 3D/STEP workflows remain in development. Footprint slots and independent
-footprint mask/paste controls are not yet supported.
+and 3D/STEP workflows remain in development. Non-plated footprint slots and
+independent footprint mask/paste controls are not yet supported.
 The current checks and exporters do not establish manufacturing readiness.
 
 The [capability inventory](docs/capabilities.md) separates available features from

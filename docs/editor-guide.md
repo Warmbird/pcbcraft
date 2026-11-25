@@ -692,7 +692,7 @@ and explicit terminal-to-pad mapping. Assigning pins the package without placing
 it. In PCB layout, **Place on board** places an assigned component at unit-aware
 X/Y coordinates, as a separate undo step; it then uses the ordinary M/R tools.
 Changing an already placed package awaits reviewed board updates. Native-folder
-registration, arcs and slots remain planned.
+registration, arcs and non-plated slots remain planned.
 
 Drag a reference designator or hover over it and press **M**, then click to
 place it. The reference position is stored on that footprint and follows its
