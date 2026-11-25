@@ -193,8 +193,8 @@ fn the_reader_follows_the_published_drill_and_rout_modes() {
     assert!(message.contains("drill hit outside drill mode: X1.000Y2.000"), "{message}");
 }
 
-/// Moving the placement origin moves both ends of every rout by exactly the origin offset and
-/// changes no other line, as it does for drill hits.
+/// Moving the placement origin shifts both rout ends and round hits by the origin offset,
+/// and updates the shared coordinate-frame identifier without changing other records.
 #[test]
 fn routed_slots_follow_the_placement_origin() {
     let mut session = session();
@@ -207,11 +207,23 @@ fn routed_slots_follow_the_placement_origin() {
         )
         .unwrap();
     let after = view(&session).fabrication().unwrap();
-    let (old, new) = (xnc::parse(contents(&before.files, "-PTH.drl")), xnc::parse(contents(&after.files, "-PTH.drl")));
+    let [old_text, new_text] = [&before.files, &after.files].map(|files| contents(files, "-PTH.drl"));
+    let (old, new) = (xnc::parse(old_text), xnc::parse(new_text));
     assert_eq!(old.routs.len(), 4);
     let shift = |[x, y]: [i64; 2]| [x - 10_000, y - 10_000];
     assert_eq!(new.routs, old.routs.iter().map(|(tool, ends)| (*tool, ends.map(shift))).collect::<Vec<_>>());
     assert_eq!(new.hits, old.hits.iter().map(|(tool, at)| (*tool, shift(*at))).collect::<Vec<_>>());
-    let commands = |text: &str| text.lines().filter(|line| !line.contains('X')).map(str::to_owned).collect::<Vec<_>>();
-    assert_eq!(commands(contents(&before.files, "-PTH.drl")), commands(contents(&after.files, "-PTH.drl")));
+    const FRAME: &str = "; #@! TF.SameCoordinates,";
+    let [old_frame, new_frame] = [old_text, new_text].map(|text| {
+        let value = text.lines().find_map(|line| line.strip_prefix(FRAME)).expect("missing drill coordinate frame");
+        uuid::Uuid::parse_str(value).expect("invalid drill coordinate frame UUID")
+    });
+    assert_ne!(old_frame, new_frame, "moving the origin must change TF.SameCoordinates");
+    let commands = |text: &str| {
+        text.lines()
+            .filter(|line| !line.starts_with('X') && !line.starts_with("G00X") && !line.starts_with("G01X") && !line.starts_with(FRAME))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(commands(old_text), commands(new_text));
 }
