@@ -13,7 +13,7 @@ The non-plated tool size is the finished diameter, with no plating allowance.
 A non-plated diameter that rounds to zero stops export instead of writing a
 zero-size tool. This is a file precision limit, not a fabrication rule.
 
-A plated slot is written as one routed path, not as a round hit. Its tool is
+A plated slot is normally written as one routed path. Its tool is
 the slot's finished width, and the path runs between the centres of its two
 round ends after the footprint's placement, rotation and back-side mirroring.
 Round hits come first in drill mode. Slots follow in rout mode, as defined by
@@ -32,10 +32,10 @@ G05
 ```
 
 Each slot is one rout under its width's tool, shared with round holes of the
-same diameter. A slot whose two ends round to the same
-0.001 mm point (equal width and length) is written as a round hit. A slot width
-that rounds to zero stops export. A board without slots produces the same drill
-files as before.
+same diameter. If both path endpoints round to the same 0.001 mm point in the
+output coordinates, the slot is written as a round hit, even if its original
+width and length differ. A slot width that rounds to zero stops export. A board
+without slots produces the same drill files as before.
 
 Each drill file's header names its content with Gerber X2 file attributes in
 XNC standard comments (`; #@! TF.…`): `FileFunction,Plated,1,N,PTH` or
@@ -43,4 +43,4 @@ XNC standard comments (`; #@! TF.…`): `FileFunction,Plated,1,N,PTH` or
 plus `GenerationSoftware` and a deterministic `SameCoordinates` GUID derived
 from the resolved export frame (origin, axis convention and unit), matching the
 Gerber layers of that export. Readers that ignore attributes see ordinary
-comments. Tool and hole attributes, slots and rout paths are not written yet.
+comments. Tool and hole attributes are not written yet.
