@@ -119,6 +119,16 @@ or `field:Via net` for a selection. Use `via_net:search`,
 A net key is its saved UUID or its JSON derived target. Choose
 `button:Use net` to confirm. With no choice selected, the action is disabled.
 
+Follow Board Edge opens from `toolbar:Route:menu` and
+`toolbar:Route:menu:Follow Board Edge`. The dialog exposes
+`board_edge_route:outline` with `board_edge_route:outline:DRAWING_ID`
+choices, `board_edge_route:edge`, `board_edge_route:side:left`,
+`board_edge_route:side:right`, `board_edge_route:from`,
+`board_edge_route:to`, `board_edge_route:width`, `board_edge_route:offset`,
+and the `button:Preview edge route`, `button:Place edge route`, and
+`button:Cancel` actions. Place remains disabled until a current preview
+succeeds.
+
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
 `new_zone:rectangle`, and `button:Draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with

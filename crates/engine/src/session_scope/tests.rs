@@ -221,6 +221,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
+            board::route::PLAN_EDGE_ROUTE => json!({"board":board,"expected_revision":revision,"drawing":drawing,"edge_index":0,
+                "from":{"x_nm":0,"y_nm":-20_000_000},"to":{"x_nm":1_000_000,"y_nm":-20_000_000},"side":"left",
+                "layer":layer,"width_nm":200_000,"offset_nm":500_000}),
             net_classes::RESOLVE => json!({"classes":[]}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),

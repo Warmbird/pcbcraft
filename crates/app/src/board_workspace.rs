@@ -359,6 +359,15 @@ impl PcbApp {
                 active: self.views.active.board.router_settings_open,
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Track,
+                label: "Follow Board Edge",
+                description: "Preview and place a straight track parallel to one closed Board Outline edge",
+                shortcut: "",
+                enabled: enabled && self.can_route() && !editing && !self.views.active.board.tracks.tool,
+                active: false,
+                menu_check: None,
+            },
             planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"),
             planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
         ];
@@ -372,6 +381,7 @@ impl PcbApp {
                     view.panels[crate::workspace_panels::ROUTER].cancel_drag();
                 }
             }
+            Some(3) => self.begin_board_edge_route(),
             _ => {}
         }
     }

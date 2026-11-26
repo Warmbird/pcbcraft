@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod edge;
 mod hull;
 mod posture;
 mod preparation;
@@ -34,6 +35,9 @@ pub use posture::Posture;
 
 /// Plan a route around existing copper without editing the board.
 pub const PLAN_ROUTE: &str = "pcb.plan_route";
+/// Plan one straight track beside a selected physical board edge without editing.
+pub const PLAN_EDGE_ROUTE: &str = "pcb.plan_edge_route";
+pub(crate) use edge::{MAX_EDGE_INDEX, SIDES as EDGE_SIDES};
 /// Exact probes one plan may charge when the caller gives no budget.
 pub const DEFAULT_BUDGET: usize = 4096;
 /// The largest accepted probe budget.

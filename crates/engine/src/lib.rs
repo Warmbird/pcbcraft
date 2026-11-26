@@ -298,6 +298,8 @@ enum ParamKind {
     ParameterValue,
     /// A route posture spelling, such as `diagonal`.
     RoutePosture,
+    OutlineEdgeIndex,
+    OutlineEdgeSide,
     RouteMode,
     DragMode,
     RouteFixed,
@@ -481,6 +483,8 @@ impl ParamKind {
             }
             Self::Closed | Self::Locked => json!({"type":"boolean"}),
             Self::RoutePosture => board::route::posture_schema(),
+            Self::OutlineEdgeIndex => json!({"type":"integer","minimum":0,"maximum":board::route::MAX_EDGE_INDEX}),
+            Self::OutlineEdgeSide => json!({"type":"string","enum":board::route::EDGE_SIDES}),
             Self::DragMode => json!({"type":"string","enum":["shove","shove_vias","walkaround","highlight"]}),
             Self::RouteMode => json!({"type":"string","enum":["walkaround","shove","shove_vias","highlight"]}),
             Self::RouteFixed => board::route::fixed_schema(),
@@ -787,6 +791,8 @@ impl ParamKind {
                 }
             }
             Self::RoutePosture if value.as_str().is_some_and(|name| board::route::Posture::NAMES.contains(&name)) => Ok(()),
+            Self::OutlineEdgeIndex if value.as_u64().is_some_and(|index| index <= board::route::MAX_EDGE_INDEX) => Ok(()),
+            Self::OutlineEdgeSide if value.as_str().is_some_and(|side| board::route::EDGE_SIDES.contains(&side)) => Ok(()),
             Self::RouteBudget if value.as_u64().is_some_and(|n| (1..=board::route::MAX_BUDGET as u64).contains(&n)) => Ok(()),
             Self::TrackPath
                 if value
@@ -956,6 +962,8 @@ impl ParamKind {
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
+            Self::OutlineEdgeIndex => Err("must be a zero-based edge index from 0 to 255"),
+            Self::OutlineEdgeSide => Err("must be left or right"),
             Self::RouteBudget => Err("must be a probe budget from 1 to 65536"),
             Self::HierarchyId
                 if value.as_str().is_some_and(|s| {
@@ -2963,6 +2971,38 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::route::PLAN_EDGE_ROUTE,
+        title: "Plan Route Along Board Edge",
+        summary: "Plan one straight track parallel to a closed physical board edge with a specified copper-to-edge gap, without editing. Place it by passing the returned placement unchanged to pcb.add_tracks.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "drawing", required: true, summary: "Closed Board Outline drawing UUID", kind: ParamKind::DrawingId },
+            Param {
+                name: "edge_index",
+                required: true,
+                summary: "Index of the edge's start vertex (zero based, including the closing edge)",
+                kind: ParamKind::OutlineEdgeIndex,
+            },
+            Param { name: "from", required: true, summary: "First extent on the selected edge in integer nanometres", kind: ParamKind::Point },
+            Param { name: "to", required: true, summary: "Second extent on the selected edge in integer nanometres", kind: ParamKind::Point },
+            Param {
+                name: "side",
+                required: true,
+                summary: "Left or right normal in authored coordinates, relative to the drawing's edge direction",
+                kind: ParamKind::OutlineEdgeSide,
+            },
+            Param { name: "layer", required: true, summary: "Copper layer UUID of the addressed board", kind: ParamKind::DrawingId },
+            Param { name: "width_nm", required: true, summary: "Track width in integer nanometres", kind: ParamKind::TrackWidth },
+            Param {
+                name: "offset_nm",
+                required: true,
+                summary: "Minimum gap from the track copper to the selected edge in nanometres",
+                kind: ParamKind::RuleLength,
+            },
+        ],
+    },
+    Command {
         id: REFILL_ZONES,
         title: "Pour Copper",
         summary: "Refill authored copper zones around straight and circular tracks. Headless execution returns the completed fill. A live editor may return pending while the worker runs. Refilling preserves native files, dirty state and undo history.",
@@ -4224,6 +4264,7 @@ impl Session {
             | board::class_rules::ROUTE_RULES
             | board::power::TRACK_CAPACITY
             | board::route::PLAN_ROUTE
+            | board::route::PLAN_EDGE_ROUTE
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
             | ADD_TRACKS
@@ -4513,6 +4554,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
         }
+        if id == board::route::PLAN_EDGE_ROUTE {
+            self.validate_project_command(id, params)?;
+            return self.edge_route_query(params);
+        }
         if id == CHECK_ASSEMBLY {
             self.validate_project_command(id, params)?;
             return self.assembly_check(params);
@@ -4756,6 +4801,7 @@ impl Session {
                 | board::class_rules::ROUTE_RULES
                 | board::power::TRACK_CAPACITY
                 | board::route::PLAN_ROUTE
+                | board::route::PLAN_EDGE_ROUTE
                 | EXPORT_FABRICATION
                 | netlist::EXPORT_BOARD_NETLIST
                 | ADD_TRACKS
@@ -5145,6 +5191,9 @@ impl Session {
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
+            }
+            board::route::PLAN_EDGE_ROUTE => {
+                self.edge_route_query(params)?;
             }
             CHECK_ASSEMBLY => {
                 self.assembly_check(params)?;

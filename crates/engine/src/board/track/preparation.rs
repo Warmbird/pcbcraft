@@ -237,6 +237,18 @@ impl Session {
         Ok((command, target))
     }
 
+    /// Check the exact placement that edge planning will return, including compound rules.
+    /// Only the read verdict escapes; even a read-only session may check a private candidate.
+    pub(in crate::board) fn check_edge_route_placement(&self, target: BoardTarget, placement: &Value) -> Result<(), CommandError> {
+        self.validate_copper_admission(ADD_TRACKS, placement)?;
+        self.check_revision(placement)?;
+        let context = self.copper_preparation(target)?;
+        let mut job = self.copper_job(&context, ADD_TRACKS, Arc::new(placement.clone()));
+        while !job.step(usize::MAX) {}
+        job.take_result()?.ok_or_else(|| CommandError::Unavailable("Edge route validation did not finish.".into()))?;
+        Ok(())
+    }
+
     /// Construct work only for a validated command with a current preparation context.
     fn copper_job(&self, context: &CopperPreparation, command: &'static str, params: Arc<Value>) -> CopperEditJob {
         let collect_collisions = command == RESHAPE_TRACKS && params.get("mode").and_then(Value::as_str) == Some("highlight");

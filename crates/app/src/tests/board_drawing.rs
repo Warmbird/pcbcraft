@@ -30,6 +30,8 @@ fn at(h: &Harness<'_, PcbApp>, x: i64, y: i64) -> egui::Pos2 {
 fn board_text_is_selectable_and_editable_in_properties() {
     use pcbcraft_engine::board::setup::{LayerPurpose, Side};
 
+fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
     let mut h = board();
     let revision = h.state().session.revision();
     h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
@@ -76,6 +78,39 @@ fn board_text_is_selectable_and_editable_in_properties() {
     let after = drawings(&h);
     assert_eq!(after[0].points, before[0].points);
     assert_eq!(after[0].text.as_ref().unwrap().content, "Rev 2");
+    let b = h.state().session.project().unwrap().boards().next().unwrap();
+    let layers = b.layers();
+    let edge = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let front = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        ADD_DRAWING,
+        &json!({"layer":edge,"closed":true,
+        "points":[p(0,0),p(20_000_000,0),p(20_000_000,20_000_000),p(0,20_000_000)],"expected_revision":revision}),
+    );
+    h.state_mut().views.active.board.active_layer = Some(front.to_string());
+    h.run();
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().begin_board_edge_route();
+    h.run();
+    click(&mut h, "Preview edge route");
+    h.get_by_label("Preview gap: 500000.000 nm");
+    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, "Cancel");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    h.state_mut().begin_board_edge_route();
+    h.run();
+    click(&mut h, "Preview edge route");
+    click(&mut h, "Place edge route");
+    let b = h.state().session.project().unwrap().boards().next().unwrap();
+    let track = &b.tracks()[0];
+    let center_y = 500_000 + (track.width_nm + 1) / 2;
+    assert_eq!((track.start, track.end), (p(2_000_000, center_y), p(18_000_000, center_y)));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// Dragging an endpoint onto its own off-grid start forms a closed outline in one edit.

@@ -1,0 +1,158 @@
+use super::*;
+use crate::{
+    ADD_DRAWING, ADD_TRACKS, SET_DRAWING,
+    board::{
+        drc::tests::outline_square,
+        setup::LayerPurpose,
+        track::tests::{copper_layers, routed_fixture, view},
+    },
+    persistence::{decode_documents, encode_documents},
+};
+
+const PLAN: &str = super::super::PLAN_EDGE_ROUTE;
+
+fn p(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+fn fixture() -> (Session, Value) {
+    let mut session = routed_fixture();
+    let drawing = outline_square(&mut session, -20, -20, 40);
+    let params = json!({"board":view(&session).target.board,"expected_revision":session.revision(),"drawing":drawing,"edge_index":0,
+        "from":p(-10_000_000,-20_000_000),"to":p(0,-20_000_000),"side":"left","layer":copper_layers(&session)[0],
+        "width_nm":200_000,"offset_nm":500_000});
+    (session, params)
+}
+
+#[test]
+fn straight_edge_route_preserves_gap_with_drc_and_one_undo() {
+    let (mut session, params) = fixture();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let rev = session.revision();
+    let plan = session.execute(PLAN, &params).unwrap();
+    let leg = &plan["edge_route_plan"];
+    assert_eq!(leg["offset_nm"], 500_000);
+    assert_eq!(leg["achieved_offset_nm"].as_f64(), Some(500_000.));
+    let placement = &leg["placement"];
+    assert_eq!(placement["points"], json!([p(-10_000_000, -19_400_000), p(0, -19_400_000)]));
+    assert_eq!(placement["replacements"], json!([]));
+    assert_eq!(session.apply(PLAN, &params).unwrap(), rev);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+
+    session.apply(ADD_TRACKS, placement).unwrap();
+    let track = &view(&session).tracks()[0];
+    assert_eq!((track.start, track.end, track.width_nm), (p(-10_000_000, -19_400_000), p(0, -19_400_000), 200_000));
+    assert_eq!(track.start.y_nm + 20_000_000 - track.width_nm / 2, 500_000);
+    let report = view(&session).check_design(view(&session).effective_rules().values);
+    assert!(report.violations.iter().all(|v| !v.items.contains(&track.id.to_string())), "{:?}", report.violations);
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert!(view(&session).tracks().is_empty());
+    assert_eq!(view(&session).drawings().len(), 1);
+    session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(view(&session).tracks().len(), 1);
+}
+
+#[test]
+fn edge_route_refuses_wrong_side_short_gap_and_obstacle() {
+    let (mut session, params) = fixture();
+    for (name, value) in [("side", json!("right")), ("offset_nm", json!(0)), ("from", json!(p(-10_000_000, -20_000_001))), ("edge_index", json!(4))] {
+        let mut bad = params.clone();
+        bad[name] = value;
+        assert!(session.execute(PLAN, &bad).is_err(), "{bad}");
+    }
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer":params["layer"],"width_nm":200_000,
+        "points":[p(-5_000_000,-19_500_000),p(-5_000_000,-19_000_000)],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut blocked = params;
+    blocked["expected_revision"] = json!(session.revision());
+    assert!(session.execute(PLAN, &blocked).is_err());
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+#[test]
+fn edge_route_refuses_open_moved_or_stale_guide_without_editing() {
+    let (mut session, mut params) = fixture();
+    let plan = session.execute(PLAN, &params).unwrap();
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    session
+        .apply(
+            ADD_DRAWING,
+            &json!({"layer":layer,"closed":false,"points":[p(-10_000_000,-20_000_000),p(0,-20_000_000)],
+        "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    assert!(matches!(session.execute(PLAN, &params), Err(CommandError::StaleRevision { .. })));
+    assert!(matches!(session.apply(ADD_TRACKS, &plan["edge_route_plan"]["placement"]), Err(CommandError::StaleRevision { .. })));
+    let original = params["drawing"].clone();
+    let open = view(&session).drawings().into_iter().find(|path| !path.closed).unwrap();
+    params["drawing"] = json!(open.id);
+    params["expected_revision"] = json!(session.revision());
+    assert!(session.execute(PLAN, &params).is_err());
+    session.apply(SET_DRAWING,&json!({"drawing":original,"closed":true,"points":[p(-20_000_000,-21_000_000),p(20_000_000,-21_000_000),p(20_000_000,20_000_000),p(-20_000_000,20_000_000)],
+        "expected_revision":session.revision()})).unwrap();
+    params["drawing"] = original;
+    params["expected_revision"] = json!(session.revision());
+    assert!(session.execute(PLAN, &params).is_err());
+    assert!(view(&session).tracks().is_empty());
+}
+
+#[test]
+fn edge_route_rounding_is_conservative_and_reversed_extents_keep_side() {
+    let edge = [p(0, 0), p(20_000_000, 10_000_000)];
+    let a = p(2_000_000, 1_000_000);
+    let b = p(12_000_000, 6_000_000);
+    let (points, gap) = parallel_points(edge, [a, b], true, 200_001, 500_000).unwrap();
+    assert_eq!(delta(points[0], points[1]), delta(a, b));
+    assert!((500_000. ..500_002.).contains(&gap), "{gap}");
+    assert_eq!(parallel_points(edge, [b, a], true, 200_001, 500_000).unwrap(), ([points[1], points[0]], gap));
+    let (points, gap) = parallel_points([p(0, 0), p(20_000_000, 0)], [p(0, 0), p(10_000_000, 0)], true, 200_001, 500_000).unwrap();
+    assert_eq!((points[0].y_nm, gap), (600_001, 500_000.5));
+}
+
+#[test]
+fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() {
+    let (mut session, params) = fixture();
+    // Edge 3 is the closing edge from (-20, 20) to (-20, -20) mm; left normal points inward (+X).
+    let mut closing = params.clone();
+    closing["edge_index"] = json!(3);
+    closing["from"] = json!(p(-20_000_000, 10_000_000));
+    closing["to"] = json!(p(-20_000_000, -10_000_000));
+    let plan = session.execute(PLAN, &closing).unwrap();
+    assert_eq!(plan["edge_route_plan"]["placement"]["points"], json!([p(-19_400_000, 10_000_000), p(-19_400_000, -10_000_000)]));
+
+    // Zero-length extents (from == to) and collinear points outside the segment are refused.
+    let mut zero = params.clone();
+    zero["to"] = zero["from"].clone();
+    assert!(session.execute(PLAN, &zero).is_err());
+
+    let mut outside = params.clone();
+    outside["from"] = json!(p(-21_000_000, -20_000_000));
+    assert!(session.execute(PLAN, &outside).is_err());
+
+    // A closed drawing on a non-outline layer cannot serve as a board-edge guide.
+    let copper = copper_layers(&session)[0];
+    session
+        .apply(
+            ADD_DRAWING,
+            &json!({"layer":copper,"closed":true,
+                "points":[p(-10_000_000,-10_000_000),p(10_000_000,-10_000_000),p(10_000_000,10_000_000)],
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let non_outline = view(&session).drawings().into_iter().find(|d| d.layer == copper).unwrap();
+    let mut wrong_layer = params;
+    wrong_layer["drawing"] = json!(non_outline.id);
+    wrong_layer["from"] = json!(p(-5_000_000, -10_000_000));
+    wrong_layer["to"] = json!(p(5_000_000, -10_000_000));
+    wrong_layer["expected_revision"] = json!(session.revision());
+    assert!(session.execute(PLAN, &wrong_layer).is_err());
+    assert!(view(&session).tracks().is_empty());
+}

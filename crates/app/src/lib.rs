@@ -19,6 +19,7 @@ mod board_canvas;
 mod board_clipboard;
 mod board_drawing;
 mod board_drc;
+mod board_edge_route;
 mod board_fills;
 mod board_measure;
 mod board_move;
@@ -301,6 +302,8 @@ enum Dialog {
     ViaNet(Box<board_net_choice::Edit>),
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
+    /// A revision-bound preview and placement of one straight edge-parallel track.
+    BoardEdgeRoute(Box<board_edge_route::Draft>),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
@@ -2750,6 +2753,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
+            Dialog::BoardEdgeRoute(draft) => self.board_edge_route_dialog(ctx, draft),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),

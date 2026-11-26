@@ -1,0 +1,204 @@
+//! Explicit straight-edge placement; all coordinates and clearance authority come from the engine.
+use crate::{Dialog, PcbApp, editor_view::ViewInput};
+use pcbcraft_chrome::{automation, controls, properties, shell};
+use pcbcraft_engine::{
+    ADD_TRACKS,
+    board::{
+        drawing::Drawing,
+        route::PLAN_EDGE_ROUTE,
+        setup::LayerPurpose,
+        track::{MAX_WIDTH_NM, MIN_WIDTH_NM},
+    },
+    schematic::Point,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// Revision-bound draft state for previewing and placing one straight edge-parallel track.
+#[derive(Debug)]
+pub(super) struct Draft {
+    source: ViewInput,
+    board: Uuid,
+    layer: Uuid,
+    guides: Vec<Drawing>,
+    guide: usize,
+    edge: usize,
+    start: u16,
+    end: u16,
+    left: bool,
+    width: i64,
+    offset: i64,
+    plan: Option<Value>,
+    error: Option<String>,
+}
+
+/// Choose the nearest whole-nm point *on* the straight segment, not independently rounded x/y.
+fn extent(a: Point, b: Point, part: u16) -> Point {
+    let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
+    let (mut x, mut y) = (dx.abs(), dy.abs());
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    if x == 0 {
+        return a;
+    }
+    let step = (x * i64::from(part) + 500) / 1000;
+    Point { x_nm: a.x_nm + dx / x * step, y_nm: a.y_nm + dy / x * step }
+}
+
+impl Draft {
+    /// Build the exact `pcb.plan_edge_route` parameter payload from the captured view and form fields.
+    fn params(&self) -> Value {
+        let guide = &self.guides[self.guide];
+        let a = guide.points[self.edge];
+        let b = guide.points[(self.edge + 1) % guide.points.len()];
+        json!({"board":self.board,"expected_revision":self.source.revision,"drawing":guide.id,"edge_index":self.edge,
+            "layer":self.layer,"from":extent(a,b,self.start),"to":extent(a,b,self.end),"side":if self.left { "left" } else { "right" },
+            "width_nm":self.width,"offset_nm":self.offset})
+    }
+}
+
+impl PcbApp {
+    /// Capture the active copper layer, closed Board Outline guides, and board revision to open
+    /// the straight-edge route dialog without editing the project.
+    pub(super) fn begin_board_edge_route(&mut self) {
+        let view = &self.views.active;
+        let Some(source) = view.input(&self.session) else { return };
+        let Some(board) = view.board.target.and_then(|target| self.session.project()?.board_view(target)) else { return };
+        let Some(layer) = view.board.active_layer.as_deref().and_then(|id| Uuid::parse_str(id).ok()) else { return };
+        let layers = board.layers();
+        if !layers.iter().any(|l| l.id == layer && l.purpose == LayerPurpose::Copper) {
+            return;
+        }
+        let guides: Vec<_> = board
+            .drawings()
+            .into_iter()
+            .filter(|d| d.closed && d.points.len() >= 3 && layers.iter().any(|l| l.id == d.layer && l.purpose == LayerPurpose::Outline))
+            .collect();
+        if guides.is_empty() {
+            self.message = Some("Draw a closed Board Outline before following an edge.".into());
+            return;
+        }
+        let selected = view.board.drawing.selection();
+        let guide = guides.iter().position(|d| selected.contains(&d.id)).unwrap_or_default();
+        let rules = board.effective_rules().values;
+        self.dialog = Dialog::BoardEdgeRoute(Box::new(Draft {
+            source,
+            board: board.target.board,
+            layer,
+            guides,
+            guide,
+            edge: 0,
+            start: 100,
+            end: 900,
+            left: true,
+            width: rules.preferred_track_width_nm,
+            offset: rules.edge_clearance_nm.max(500_000),
+            plan: None,
+            error: None,
+        }));
+    }
+
+    /// Render the modal preview/placement dialog with stable live automation targets; changing any
+    /// input invalidates the cached preview, and cancellation leaves the project unchanged.
+    pub(super) fn board_edge_route_dialog(&mut self, ctx: &egui::Context, mut draft: Box<Draft>) {
+        let current = self.views.active.input(&self.session) == Some(draft.source);
+        let (mut preview, mut place, mut cancel) = (false, false, false);
+        let closing = shell::dialog(ctx, "board_edge_route", "Route Along Board Edge", |ui| {
+            ui.label("Select one straight Board Outline edge. Side is relative to the authored edge direction, not the view or the extent order.");
+            let old = draft.params();
+            let ids: Vec<String> = draft.guides.iter().map(|guide| guide.id.to_string()).collect();
+            let options: Vec<(&str, String)> = ids.iter().enumerate().map(|(index, id)| (id.as_str(), format!("Outline {}", index + 1))).collect();
+            let mut selected_outline = ids[draft.guide].clone();
+            properties::named_choice(
+                ui,
+                "Outline",
+                egui::Id::unique("edge_route_outline"),
+                &mut selected_outline,
+                &options,
+                "board_edge_route:outline",
+            );
+            if let Some(index) = ids.iter().position(|id| id == &selected_outline)
+                && index != draft.guide
+            {
+                draft.guide = index;
+                draft.edge = 0;
+            }
+            ui.horizontal(|ui| {
+                let label = ui.label("Edge index (from 0)");
+                let edge = ui.add(egui::DragValue::new(&mut draft.edge).range(0..=draft.guides[draft.guide].points.len() - 1)).labelled_by(label.id);
+                automation::publish(ui, &edge, "board_edge_route:edge");
+                let left = ui.selectable_value(&mut draft.left, true, "Left");
+                automation::publish(ui, &left, "board_edge_route:side:left");
+                let right = ui.selectable_value(&mut draft.left, false, "Right");
+                automation::publish(ui, &right, "board_edge_route:side:right");
+            });
+            let guide = &draft.guides[draft.guide];
+            let a = guide.points[draft.edge];
+            let b = guide.points[(draft.edge + 1) % guide.points.len()];
+            ui.label(format!("Authored edge: ({}, {}) → ({}, {}) nm", a.x_nm, a.y_nm, b.x_nm, b.y_nm));
+            ui.horizontal(|ui| {
+                let label = ui.label("From (‰ of edge)");
+                let from = ui.add(egui::DragValue::new(&mut draft.start).range(0..=1000)).labelled_by(label.id);
+                automation::publish(ui, &from, "board_edge_route:from");
+                let label = ui.label("To (‰ of edge)");
+                let to = ui.add(egui::DragValue::new(&mut draft.end).range(0..=1000)).labelled_by(label.id);
+                automation::publish(ui, &to, "board_edge_route:to");
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label("Track width (nm)");
+                let width = ui.add(egui::DragValue::new(&mut draft.width).range(MIN_WIDTH_NM..=MAX_WIDTH_NM)).labelled_by(label.id);
+                automation::publish(ui, &width, "board_edge_route:width");
+                let label = ui.label("Copper-to-edge gap (nm)");
+                let offset =
+                    ui.add(egui::DragValue::new(&mut draft.offset).range(0..=pcbcraft_engine::schematic::MAX_CENTER_NM)).labelled_by(label.id);
+                automation::publish(ui, &offset, "board_edge_route:offset");
+            });
+            if old != draft.params() {
+                draft.plan = None;
+                draft.error = None;
+            }
+            if !current {
+                ui.label(shell::error("The source changed. Close and reopen this tool to plan again."));
+            } else if let Some(error) = &draft.error {
+                ui.label(shell::error(error));
+            } else if let Some(plan) = &draft.plan {
+                ui.label(format!("Preview gap: {:.3} nm", plan["achieved_offset_nm"].as_f64().unwrap_or_default()));
+                let pts = &plan["placement"]["points"];
+                ui.label(format!("Centerline: ({}, {}) → ({}, {}) nm", pts[0]["x_nm"], pts[0]["y_nm"], pts[1]["x_nm"], pts[1]["y_nm"]));
+            }
+            ui.horizontal(|ui| {
+                preview = controls::enabled_button(ui, current, "Preview edge route").clicked();
+                place = controls::enabled_button(ui, current && draft.plan.is_some(), "Place edge route").clicked();
+                cancel = controls::button(ui, "Cancel").clicked();
+            });
+        });
+        if closing || cancel {
+            return;
+        }
+        if preview && current {
+            match self.session.execute(PLAN_EDGE_ROUTE, &draft.params()) {
+                Ok(res) => {
+                    draft.plan = Some(res["edge_route_plan"].clone());
+                    draft.error = None;
+                }
+                Err(error) => {
+                    draft.plan = None;
+                    draft.error = Some(error.to_string());
+                }
+            }
+        }
+        if place
+            && current
+            && let Some(plan) = &draft.plan
+        {
+            self.run(ADD_TRACKS, &plan["placement"]);
+            if self.message.is_none() {
+                return;
+            }
+            draft.error = self.message.take();
+            draft.plan = None;
+        }
+        self.dialog = Dialog::BoardEdgeRoute(draft);
+    }
+}

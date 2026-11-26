@@ -117,6 +117,36 @@ the revision, history and saved bytes do not change.
 The command is in the engine catalog, so headless MCP discovers it. The live
 editor forwards engine commands to its session like other read-only queries.
 
+## Follow a straight board edge
+
+On a visible copper layer, open **Route → Follow Board Edge**. Choose a closed Board
+Outline and one straight edge. The zero-based edge index is its start vertex; the
+last index addresses the closing edge. The dialog lists the edge’s authored endpoints.
+Set the start and end along that edge (in thousandths, snapped to integer points on
+the edge), the width, the side and the copper-to-edge gap. Left/right refer to the
+stored vertex order with positive Y, independent of start/end order or a flipped view.
+Preview shows the exact centerline before placement. Cancel leaves no copper behind.
+
+The command `pcb.plan_edge_route` takes a current `board` UUID and
+`expected_revision`, the outline `drawing` UUID and `edge_index`, distinct on-edge
+`from` and `to` points, `side` (`left` or `right`), a copper `layer` UUID,
+`width_nm` and `offset_nm`. For example, a 200,000 nm wide track at a 500,000 nm
+copper gap follows a horizontal edge with its centerline 600,000 nm away. For
+non-cardinal edges or odd widths the common translation rounds outward to whole
+nanometres; `achieved_offset_nm` is the conservative distance to the selected
+edge’s supporting line, excluding half the track width. The translation keeps the
+track parallel without independently rounding its two endpoints.
+
+A blocked stroke gives an error and no placement; the tool does not silently move,
+shorten or reroute it. The compound copper validator checks clearance to existing
+copper and the **entire** physical outline at the effective rules, including the
+other edges near a corner. A too-small gap, wrong side, unsupported layer, moved
+source or stale revision can refuse the placement. Submit `edge_route_plan.placement`
+unchanged to `pcb.add_tracks`; it contains the exact width and points, captured
+revision, and empty replacements to request full validation. Placement uses one
+normal undo step and the existing native track format. Open and non-outline
+graphics, curved edges and joining several edges are outside this straight-edge tool.
+
 ## Interactive routing
 
 X starts the existing route tool. Pointer requests capture the view, board, revision,
