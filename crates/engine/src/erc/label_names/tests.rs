@@ -92,7 +92,7 @@ fn every_spelling_and_power_names_join_one_case_only_finding() {
     apply(
         &mut s,
         PLACE_SYMBOL,
-        json!({"library":"power","definition":"gnd","definition_revision":definition.revision(),"definition_digest":digest,"x_nm":at.x_nm,"y_nm":at.y_nm}),
+        json!({"sheet":main.id(),"library":"power","definition":"gnd","definition_revision":definition.revision(),"definition_digest":digest,"x_nm":at.x_nm,"y_nm":at.y_nm}),
     );
     label(&mut s, main, "gnd", "local", 40 * G);
     let report = s.project().unwrap().check_label_names();
