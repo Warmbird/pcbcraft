@@ -27,23 +27,23 @@ const NC_DEVICE_SYMBOL: &str = r#"{
   ]
 }"#;
 
-/// Load the synthetic device (pin 1 passive, pin 2 no_connect) and place it beside a resistor.
-fn nc_device_fixture() -> Session {
-    let mut s = Session::default();
-    s.apply("project.new", &json!({})).unwrap();
+fn load_nc_device(s: &mut Session, symbol: &str) -> String {
     s.execute(
         "library.load_source",
         &json!({
             "source": "erc-nc",
             "documents": {
                 "library.json": NC_DEVICE_LIBRARY,
-                "symbols/nc-device.json": NC_DEVICE_SYMBOL,
+                "symbols/nc-device.json": symbol,
             }
         }),
     )
     .unwrap();
     let definition = s.libraries().symbol("erc-nc", "nc-device", 1).unwrap();
-    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    crate::library::sources::symbol_digest(&definition).unwrap()
+}
+
+fn place_nc_device(s: &mut Session, digest: &str, x_nm: i64, y_nm: i64) {
     s.apply(
         PLACE_SYMBOL,
         &json!({
@@ -51,12 +51,20 @@ fn nc_device_fixture() -> Session {
             "definition": "nc-device",
             "definition_revision": 1,
             "definition_digest": digest,
-            "x_nm": 0,
-            "y_nm": 0,
+            "x_nm": x_nm,
+            "y_nm": y_nm,
             "expected_revision": s.revision()
         }),
     )
     .unwrap();
+}
+
+/// Load the synthetic device (pin 1 passive, pin 2 no_connect) and place it beside a resistor.
+fn nc_device_fixture() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let digest = load_nc_device(&mut s, NC_DEVICE_SYMBOL);
+    place_nc_device(&mut s, &digest, 0, 0);
     s.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
     s
 }
@@ -211,6 +219,10 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     s.open_snapshot(before);
     assert!(s.erc_report().is_none());
     assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "not_run");
+
+    s.execute(RUN, &json!({})).unwrap();
+    s.close_project();
+    assert!(s.erc.is_none(), "closing releases the kept ERC report");
 }
 
 /// Both commands need an open project and refuse parameters, like the focused check, and a
@@ -335,6 +347,74 @@ fn wired_no_connect_pin_reports_one_error_and_unwiring_clears_it() {
     let cleared_nc = cleared.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap();
     assert_eq!(cleared_nc.total_findings, 0);
     assert!(cleared_nc.findings.is_empty());
+}
+
+#[test]
+fn no_connect_pin_connected_uses_selected_alternate_type() {
+    // Version 5 supports alternate functions and requires an integrated lead for each appearance.
+    let mut symbol: Value = serde_json::from_str(NC_DEVICE_SYMBOL).unwrap();
+    symbol["format"] = json!("pcbcraft-symbol/5");
+    symbol["terminals"][0]["alternates"] = json!([{"name":"NC","electrical_type":"no_connect"}]);
+    symbol["terminals"][1]["alternates"] = json!([{"name":"INPUT","electrical_type":"input"}]);
+    for (pin, orientation) in [(0usize, "right"), (1, "left")] {
+        symbol["units"][0]["pins"][pin]["appearance"] = json!({
+            "orientation": orientation, "length_nm": 2_540_000, "style": "line",
+            "show_name": true, "show_number": true, "name_height_nm": 1_000_000, "number_height_nm": 800_000
+        });
+    }
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let digest = load_nc_device(&mut s, &symbol.to_string());
+    place_nc_device(&mut s, &digest, 0, 0);
+    let part = s.project().unwrap().symbols()[0].component_id();
+    for (name, x_nm) in [("LEFT", -5_080_000), ("RIGHT", 5_080_000)] {
+        s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let assert_connected_nc_pin = |s: &Session, terminal: &str| {
+        let report = run(s.project().unwrap(), s.revision());
+        let nc = report.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap();
+        assert_eq!(nc.total_findings, 1);
+        assert_eq!(nc.findings.iter().map(|f| f.target.terminal.as_str()).collect::<Vec<_>>(), [terminal]);
+    };
+    assert_connected_nc_pin(&s, "2");
+
+    for (terminal, function) in [("1", "NC"), ("2", "INPUT")] {
+        s.apply(crate::pin_functions::SET, &json!({"target":{"part":part,"terminal":terminal},"function":function,"expected_revision":s.revision()}))
+            .unwrap();
+    }
+    assert_connected_nc_pin(&s, "1");
+}
+
+#[test]
+fn no_connect_pin_connected_caps_details_but_counts_every_finding() {
+    use no_connect::MAX_FINDINGS;
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let digest = load_nc_device(&mut s, NC_DEVICE_SYMBOL);
+    let mut expected_keys = Vec::new();
+    for i in 0..=MAX_FINDINGS as i64 {
+        // Keep independent stubs clear of all other symbols and wires.
+        let (x_nm, y_nm) = ((i % 16) * 25_400_000, (i / 16) * 25_400_000);
+        place_nc_device(&mut s, &digest, x_nm, y_nm);
+        let (part, pin) = {
+            let last = s.project().unwrap().symbols().last().unwrap();
+            (last.component_id(), last.terminals()[1])
+        };
+        s.apply(DRAW_WIRE, &json!({"from":pin.inspect(),"to":{"x_nm":x_nm+17_780_000,"y_nm":y_nm},"bends":[],"expected_revision":s.revision()}))
+            .unwrap();
+        expected_keys.push(format!("no_connect_pin_connected/{part}/2"));
+        if expected_keys.len() == MAX_FINDINGS {
+            let report = run(s.project().unwrap(), s.revision());
+            let nc = report.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap();
+            assert_eq!((nc.total_findings, nc.findings.len(), nc.truncated), (MAX_FINDINGS, MAX_FINDINGS, false));
+        }
+    }
+    let report = run(s.project().unwrap(), s.revision());
+    let nc = report.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap();
+    assert_eq!((nc.total_findings, nc.findings.len(), nc.truncated), (MAX_FINDINGS + 1, MAX_FINDINGS, true));
+    assert!(report.rules.iter().find(|rule| rule.rule == NO_CONNECT_PIN_CONNECTED.id).unwrap().truncated);
+    assert!(nc.findings.iter().map(|f| &f.key).eq(&expected_keys[..MAX_FINDINGS]));
 }
 
 /// Net labels and wire stubs also connect a `no_connect`-type pin, and an intentional no-connect

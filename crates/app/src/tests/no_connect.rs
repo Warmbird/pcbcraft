@@ -940,7 +940,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins"));
+    h.get_by_label(&format!("Checked revision {revision}"));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1041,8 +1041,8 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {}", read["revision"], erc::NO_CONNECT.title));
-    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
+    h.get_by_label(&format!("Checked revision {}", read["revision"]));
+    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);
     for (finding, pin) in findings.iter().zip(["2", "3", "4"]) {
@@ -1229,6 +1229,7 @@ fn erc_dialog_reports_wired_no_connect_pin_and_clears_when_unwired() {
     h.run();
 
     open_erc(&mut h);
+    h.get_by_label(&format!("Checked revision {}", h.state().session.revision()));
     h.get_by_label("No-connect markers: 0 · Findings: 1");
     h.get_by_label("U1 pin 2 · No-connect pin is connected");
     assert!(h.query_by_label("Remove marker").is_none(), "library no_connect pin error has no marker to remove");

@@ -250,7 +250,8 @@ parts and wires. Normal marks use dedicated blue theme ink; conflicts remain red
 **Analyze → ERC** runs the electrical rules check and lists intentional no-connects,
 unmarked unconnected pins and open wire ends, plus connected, missing or
 type-changed marker targets. It also reports **No-connect pin is connected** as
-an error when a pin declared `no_connect` in the library is connected to a net.
+an error when a pin connected to a net has electrical type `no_connect`. A
+selected alternate pin function takes precedence over the primary library type.
 Use **Show** to navigate to a target. The connected-pin error has no
 **Remove marker** action, and placing a marker does not suppress it. A marker
 suppresses only its own unconnected-pin or dangling-end warning; it never

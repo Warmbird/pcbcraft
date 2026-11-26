@@ -37,7 +37,7 @@ impl Rule {
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
 
-/// Pin of library type `no_connect` connected to any net (wire, stub, label or direct contact).
+/// Pin of effective type `no_connect` connected to any net (wire, stub, label or direct contact).
 pub const NO_CONNECT_PIN_CONNECTED: Rule =
     Rule { id: "no_connect_pin_connected", title: "Connected no-connect pins", evaluate: no_connect_pin_connected_rule };
 
@@ -54,15 +54,16 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
-/// Report every placed pin whose library electrical type is `no_connect` and that is connected to
-/// any net. An intentional no-connect marker never suppresses this error.
+/// Report every placed pin whose effective electrical type is `no_connect` and that is connected
+/// to any net. The selected alternate, if any, determines the type. An intentional no-connect
+/// marker never suppresses this error.
 fn no_connect_pin_connected_rule(project: &Project, revision: u64) -> RuleResult {
     let connectivity = no_connect::PinConnectivity::collect(project);
     let mut findings = Vec::new();
     let mut total_findings = 0;
     for part in project.components.values() {
         for pin in part.definition.pins() {
-            if pin.electrical_type == ElectricalType::NoConnect && connectivity.connected(project, part.ordinal, &pin.number) {
+            if project.effective_pin(part, pin).1 == ElectricalType::NoConnect && connectivity.connected(project, part.ordinal, &pin.number) {
                 total_findings += 1;
                 if findings.len() < no_connect::MAX_FINDINGS {
                     let target = no_connect::Target { part: part.id(), terminal: pin.number.clone() };

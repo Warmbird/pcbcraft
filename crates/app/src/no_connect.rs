@@ -320,7 +320,7 @@ impl PcbApp {
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match (&ran, report) {
                 (Some((ran, _)), Some(report)) => {
-                    ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
+                    ui.label(shell::dim(format!("Checked revision {}", ran.revision)));
                     ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, ran.total_findings));
                     if ran.total_findings == 0 && report.total_markers == 0 {
                         ui.label("No problems found.");

@@ -126,8 +126,10 @@ registered rules are:
   `schematic.check_no_connects` returns under that key, with the same finding keys.
 - `no_connect_pin_connected`: result `{"pin_findings": {"project", "revision",
   "findings", "total_findings", "truncated"}}`. It reports an `error` for each
-  placed pin of library type `no_connect` that is connected to a net, including
-  by a stub, label or direct contact. The finding key is
+  placed pin whose effective electrical type is `no_connect` and that is
+  connected to a net, including by a stub, label or direct contact. A selected
+  alternate pin function supplies the type; otherwise the primary type applies.
+  The finding key is
   `no_connect_pin_connected/<part>/<terminal>`. An intent marker does not suppress it.
 
 Two runs on one revision return identical bytes.
