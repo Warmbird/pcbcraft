@@ -119,11 +119,20 @@ parameters, changes no project data, revision or undo history, and works with
 `inspect:false`. The reply is `{"revision","status":"current","erc_report"}`.
 `erc_report` holds `project`, the `revision` it ran on, `total_findings` and a
 `rules` array; each entry has the rule's stable `rule` id, `title`,
-`total_findings`, `truncated` and a `result` keyed by the result kind. The only
-rule so far is `no_connect`; its result is `{"no_connect_check": ...}`, exactly
-the object `schematic.check_no_connects` returns under that key, with the same
-finding keys. Two runs on one
-revision return identical bytes.
+`total_findings`, `truncated` and a `result` keyed by the result kind. The
+registered rules are:
+
+- `no_connect`: result `{"no_connect_check": ...}`, identical to the object
+  `schematic.check_no_connects` returns under that key, with the same finding keys.
+- `no_connect_pin_connected`: result `{"pin_findings": {"project", "revision",
+  "findings", "total_findings", "truncated"}}`. It reports an `error` for each
+  placed pin whose effective electrical type is `no_connect` and that is
+  connected to a net, including by a stub, label or direct contact. A selected
+  alternate pin function supplies the type; otherwise the primary type applies.
+  The finding key is
+  `no_connect_pin_connected/<part>/<terminal>`. An intent marker does not suppress it.
+
+Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the kept report without running anything. Before
 any run it returns `status: "not_run"`. After a project edit, or an Undo or Redo of one, the report

@@ -8,7 +8,7 @@
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
 //! `schematic.check_no_connects` response stay as they were.
 
-use crate::{CommandError, Project, Session, no_connect};
+use crate::{CommandError, Project, Session, no_connect, schematic::ElectricalType};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -37,8 +37,12 @@ impl Rule {
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
 
+/// Pin of effective type `no_connect` connected to any net (wire, stub, label or direct contact).
+pub const NO_CONNECT_PIN_CONNECTED: Rule =
+    Rule { id: "no_connect_pin_connected", title: "Connected no-connect pins", evaluate: no_connect_pin_connected_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT];
+static RULES: &[Rule] = &[NO_CONNECT, NO_CONNECT_PIN_CONNECTED];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -50,12 +54,52 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
+/// Report every placed pin whose effective electrical type is `no_connect` and that is connected
+/// to any net. The selected alternate, if any, determines the type. An intentional no-connect
+/// marker never suppresses this error.
+fn no_connect_pin_connected_rule(project: &Project, revision: u64) -> RuleResult {
+    let connectivity = no_connect::PinConnectivity::collect(project);
+    let mut findings = Vec::new();
+    let mut total_findings = 0;
+    for part in project.components.values() {
+        for pin in part.definition.pins() {
+            if project.effective_pin(part, pin).1 == ElectricalType::NoConnect && connectivity.connected(project, part.ordinal, &pin.number) {
+                total_findings += 1;
+                if findings.len() < no_connect::MAX_FINDINGS {
+                    let target = no_connect::Target { part: part.id(), terminal: pin.number.clone() };
+                    findings.push(no_connect::Finding {
+                        key: format!("{}/{}/{}", NO_CONNECT_PIN_CONNECTED.id, target.part, target.terminal),
+                        rule: NO_CONNECT_PIN_CONNECTED.id,
+                        severity: "error",
+                        appearances: connectivity.appearances(project, part.ordinal, &pin.number),
+                        target,
+                    });
+                }
+            }
+        }
+    }
+    let truncated = total_findings > findings.len();
+    RuleResult::PinFindings(PinFindingsReport { project: project.id(), revision, findings, total_findings, truncated })
+}
+
+/// Bounded pin-addressed findings from a single ERC rule on one project snapshot.
+#[derive(Clone, Debug, Serialize)]
+pub struct PinFindingsReport {
+    pub project: uuid::Uuid,
+    pub revision: u64,
+    pub findings: Vec<no_connect::Finding>,
+    pub total_findings: usize,
+    pub truncated: bool,
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// Pin-addressed findings from a single ERC rule.
+    PinFindings(PinFindingsReport),
 }
 
 impl RuleResult {
@@ -63,6 +107,7 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::PinFindings(report) => report.total_findings,
         }
     }
 
@@ -70,6 +115,7 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::PinFindings(report) => report.truncated,
         }
     }
 
@@ -77,6 +123,15 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
+            Self::PinFindings(_) => None,
+        }
+    }
+
+    /// This result as a pin-findings report, when it comes from a pin-level rule.
+    pub fn pin_findings(&self) -> Option<&PinFindingsReport> {
+        match self {
+            Self::PinFindings(report) => Some(report),
+            Self::NoConnectCheck(_) => None,
         }
     }
 }
@@ -121,6 +176,21 @@ impl Report {
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
+    }
+
+    /// Every pin-addressed finding across all pin-findings rules, in registry order.
+    pub fn pin_findings(&self) -> impl Iterator<Item = &no_connect::Finding> {
+        self.rules.iter().filter_map(|run| run.result.pin_findings()).flat_map(|report| report.findings.iter())
+    }
+
+    /// The findings report for one registered pin-findings rule by its stable id.
+    pub fn rule_pin_findings(&self, rule_id: &str) -> Option<&PinFindingsReport> {
+        self.rules.iter().find(|run| run.rule == rule_id).and_then(|run| run.result.pin_findings())
+    }
+
+    /// Whether any rule in this report omitted detailed items that its totals count.
+    pub fn truncated(&self) -> bool {
+        self.rules.iter().any(|run| run.truncated)
     }
 }
 

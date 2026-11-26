@@ -20,7 +20,7 @@ pub const CHECK: &str = "schematic.check_no_connects";
 pub const WIRE_BLOCKED: &str = "Remove the no-connect marker before connecting a wire.";
 /// Bound persisted intent and detailed query allocation independently of total pin count.
 pub const MAX_MARKERS: usize = 4096;
-const MAX_FINDINGS: usize = 256;
+pub(crate) const MAX_FINDINGS: usize = 256;
 mod wire_ends;
 pub use wire_ends::{Attachment, WireAppearance, WireAttachments, WireFinding, WireMarker, WireTarget};
 
@@ -132,6 +132,50 @@ impl Report {
     }
 }
 
+/// Snapshot-wide symbol locations and connected terminals, collected across every sheet.
+pub(crate) struct PinConnectivity {
+    locations: BTreeMap<u64, (SheetTarget, crate::schematic::SymbolPlacement)>,
+    wired: BTreeSet<Terminal>,
+}
+
+impl PinConnectivity {
+    /// Collect all placed symbol locations and connected terminals across every sheet. Read-only.
+    pub(crate) fn collect(project: &Project) -> Self {
+        let mut locations = BTreeMap::new();
+        let mut wired = BTreeSet::new();
+        for sheet in project.sheets.iter() {
+            let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
+            let Some(view) = project.for_sheet(target) else { continue };
+            for symbol in view.symbols() {
+                locations.insert(symbol.ordinal, (target, symbol.clone()));
+                for terminal in symbol.terminals() {
+                    if view.connectivity().net_index_for(terminal).is_some() {
+                        wired.insert(terminal);
+                    }
+                }
+            }
+        }
+        Self { locations, wired }
+    }
+
+    /// Resolve every placed appearance of one logical part terminal in stable unit-ID order.
+    pub(crate) fn appearances(&self, project: &Project, component: u64, token: &str) -> Vec<Appearance> {
+        project
+            .component_terminals(component, token)
+            .filter_map(|terminal| {
+                let (sheet, symbol) = self.locations.get(&terminal.symbol)?;
+                let pin = symbol.unit_definition().pin_index(token)?;
+                Some(Appearance { sheet: *sheet, symbol: symbol.id(), at: *symbol.pins().get(pin)? })
+            })
+            .collect()
+    }
+
+    /// Whether any placed appearance of this logical terminal is connected to a net.
+    pub(crate) fn connected(&self, project: &Project, component: u64, token: &str) -> bool {
+        project.component_terminals(component, token).any(|terminal| self.wired.contains(&terminal))
+    }
+}
+
 impl Project {
     /// Validate marker ownership and adopt the metadata required to encode authored intent.
     /// Marker-free legacy projects retain their representation. Call this on a disposable
@@ -181,30 +225,9 @@ impl Project {
     /// state. A wire stub or named contact counts as a connection; repeated bare appearances
     /// alone do not. Missing/type-changed records produce findings instead of suppressing others.
     pub fn check_no_connects(&self, revision: u64) -> Report {
-        let mut locations = BTreeMap::new();
-        let mut wired = BTreeSet::new();
-        for sheet in self.sheets.iter() {
-            let target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
-            let Some(view) = self.for_sheet(target) else { continue };
-            for symbol in view.symbols() {
-                locations.insert(symbol.ordinal, (target, symbol.clone()));
-                for terminal in symbol.terminals() {
-                    if view.connectivity().net_index_for(terminal).is_some() {
-                        wired.insert(terminal);
-                    }
-                }
-            }
-        }
-        let appearances = |component, token: &str| {
-            self.component_terminals(component, token)
-                .filter_map(|terminal| {
-                    let (sheet, symbol) = locations.get(&terminal.symbol)?;
-                    let pin = symbol.unit_definition().pin_index(token)?;
-                    Some(Appearance { sheet: *sheet, symbol: symbol.id(), at: *symbol.pins().get(pin)? })
-                })
-                .collect::<Vec<_>>()
-        };
-        let connected = |component, token: &str| self.component_terminals(component, token).any(|terminal| wired.contains(&terminal));
+        let connectivity = PinConnectivity::collect(self);
+        let appearances = |component, token: &str| connectivity.appearances(self, component, token);
+        let connected = |component, token: &str| connectivity.connected(self, component, token);
         let mut report = Report {
             project: self.id(),
             revision,
@@ -320,7 +343,8 @@ impl Session {
     /// Return one source-revision-qualified focused check through the shared ERC rule registry.
     /// Only the no-connect rule runs, and the response keeps its original shape and keys.
     pub(crate) fn no_connect_report(&self) -> Result<Value, CommandError> {
-        let crate::erc::RuleResult::NoConnectCheck(check) = crate::erc::NO_CONNECT.evaluate(self.open_project()?, self.revision());
+        let result = crate::erc::NO_CONNECT.evaluate(self.open_project()?, self.revision());
+        let check = result.no_connect().ok_or_else(|| CommandError::Unavailable("No-connect rule returned an unexpected result.".into()))?;
         Ok(json!({"revision": self.revision(), "no_connect_check": check}))
     }
 }

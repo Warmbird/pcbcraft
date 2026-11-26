@@ -52,8 +52,8 @@ impl Session {
 /// These commands return data or manage only ephemeral review state. In particular, Copy
 /// returns data without setting a system clipboard. Export/publication preparation does
 /// not write files, netlist comparison only reads the text it is given, and the annotation
-/// and split previews cache no proposal. Running ERC replaces only the session's runtime report.
-/// Loading/removing library sources and Cut are not reads.
+/// and split previews cache no proposal. Running ERC replaces only the session's runtime
+/// report. Loading/removing library sources and Cut are not reads.
 fn is_read_command(id: &str) -> bool {
     matches!(
         id,
