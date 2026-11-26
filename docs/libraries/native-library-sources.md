@@ -275,10 +275,14 @@ Previews are read-only and also run in read-only headless sessions.
 for the chosen `instances` (a nonempty list of distinct `component-N` IDs).
 Use the `expected_revision` from project inspection. The result lists the exact
 old and new pins, candidate digest and changed text per instance without making
-an edit. Pass the returned `preview` fingerprint with the same parameters to
-`library.apply_adoption`. It refuses a different change set and otherwise makes
-one revision-checked edit with one Undo step. Both return the change record to
-live and headless MCP even with `inspect: false`.
+an edit. Pass the returned `preview` token with the same parameters to
+`library.apply_adoption` in the same session. Another successful preview, an
+intervening project edit (including Undo), adoption of new saved project
+metadata, or a source change requires a new preview. A different selection also
+requires its own preview. If apply refuses a stale preview, get a new preview
+rather than updating the revision of the old request. A successful apply consumes
+the token and makes one edit with one Undo step. Both commands return the change
+record to live and headless MCP even with `inspect: false`.
 
 For plain symbols, this slice allows a new name or default value while preserving
 all placed values, geometry and electrical behavior. Generic-part updates allow

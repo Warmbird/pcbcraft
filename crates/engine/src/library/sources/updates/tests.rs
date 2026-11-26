@@ -147,11 +147,96 @@ fn adoption_refuses_entire_batch_when_any_selected_root_cannot_advance() {
     let before = session.snapshot().unwrap();
     let ids: Vec<_> = before.components().map(|component| component.id()).collect();
     let revision = session.revision();
+    let inspection = session.inspect();
     let mut params = json!({"instances":ids,"expected_revision":revision});
-    assert!(matches!(session.execute(PREVIEW_ADOPTION, &params), Err(CommandError::InvalidParams(_))));
-    params["preview"] = json!("0".repeat(64));
-    assert!(matches!(session.execute(APPLY_ADOPTION, &params), Err(CommandError::InvalidParams(_))));
+    assert!(session.execute(PREVIEW_ADOPTION, &params).unwrap_err().to_string().contains("Matches source"));
+    let review = session.execute(PREVIEW_ADOPTION, &json!({"instances":[ids[0]],"expected_revision":revision})).unwrap();
+    params["preview"] = review["preview"].clone();
+    assert!(session.execute(APPLY_ADOPTION, &params).unwrap_err().to_string().contains("selected instances changed after review"));
+    assert_eq!(session.inspect(), inspection);
     assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// An intervening edit defeats both the old expected revision and an attempted restamp.
+#[test]
+fn adoption_refuses_stale_project_preview_even_when_expected_revision_is_restamped() {
+    let (mut session, _, key) = fixture(2);
+    place(&mut session, &key);
+    let instance = session.project().unwrap().components().next().unwrap().id();
+    let mut params = json!({"instances":[instance],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    params["preview"] = preview["preview"].clone();
+    session.apply("project.rename", &json!({"name":"New name after preview"})).unwrap();
+    let current = session.snapshot().unwrap();
+    let inspection = session.inspect();
+    assert!(matches!(session.execute(APPLY_ADOPTION, &params), Err(CommandError::StaleRevision { .. })));
+    params["expected_revision"] = json!(session.revision());
+    assert!(session.execute(APPLY_ADOPTION, &params).unwrap_err().to_string().contains("project changed after review"));
+    assert_eq!(session.inspect(), inspection);
+    assert!(Arc::ptr_eq(&current, &session.snapshot().unwrap()));
+}
+
+/// A first named save adopts a new project snapshot without advancing the edit revision.
+#[test]
+fn adoption_refuses_preview_after_saved_name_adoption_at_the_same_revision() {
+    let (mut session, _, key) = fixture(2);
+    place(&mut session, &key);
+    let original = session.snapshot().unwrap();
+    let instance = original.components().next().unwrap().id();
+    let revision = session.revision();
+    let mut params = json!({"instances":[instance],"expected_revision":revision});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    params["preview"] = preview["preview"].clone();
+    let saved = Arc::new(original.renamed("Named on disk").unwrap());
+    assert!(session.adopt_saved_metadata(&original, &saved));
+    assert_eq!(session.revision(), revision);
+    let inspection = session.inspect();
+    assert!(session.execute(APPLY_ADOPTION, &params).unwrap_err().to_string().contains("project changed after review"));
+    assert_eq!(session.inspect(), inspection);
+    assert!(Arc::ptr_eq(&saved, &session.snapshot().unwrap()));
+}
+
+/// A new review replaces the previous confirmation even when all reviewed inputs match.
+/// A successful apply consumes the latest confirmation.
+#[test]
+fn adoption_uses_only_the_latest_unspent_preview() {
+    let (mut session, _, key) = fixture(2);
+    place(&mut session, &key);
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let revision = session.revision();
+    let mut params = json!({"instances":[instance],"expected_revision":revision});
+    let first = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    let latest = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(first["changes"], latest["changes"]);
+    assert_ne!(first["preview"], latest["preview"]);
+    params["preview"] = first["preview"].clone();
+    assert!(session.execute(APPLY_ADOPTION, &params).unwrap_err().to_string().contains("different or superseded"));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    params["preview"] = latest["preview"].clone();
+    let result = session.execute(APPLY_ADOPTION, &params).unwrap();
+    assert_eq!(result["changes"], latest["changes"]);
+    assert_eq!(session.revision(), revision + 1);
+    let applied = session.snapshot().unwrap();
+    params["expected_revision"] = json!(session.revision());
+    assert!(session.execute(APPLY_ADOPTION, &params).unwrap_err().to_string().contains("no review is pending"));
+    assert!(Arc::ptr_eq(&applied, &session.snapshot().unwrap()));
+}
+
+/// A source change need not edit the project to invalidate its reviewed exact pins.
+#[test]
+fn adoption_refuses_stale_catalog_generation_without_changing_the_project() {
+    let (mut session, _, key) = fixture(2);
+    place(&mut session, &key);
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let mut params = json!({"instances":[instance],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    params["preview"] = preview["preview"].clone();
+    session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+    assert_eq!(session.revision(), preview["revision"].as_u64().unwrap());
+    assert!(session.execute(APPLY_ADOPTION, &params).unwrap_err().to_string().contains("library sources changed after review"));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
@@ -633,7 +718,7 @@ fn adoption_refuses_a_real_preview_after_a_newer_candidate_loads() {
     params["preview"] = preview["preview"].clone();
     let error = session.execute(APPLY_ADOPTION, &params).unwrap_err();
     assert!(matches!(error, CommandError::InvalidParams(_)));
-    assert!(error.to_string().contains("no longer matches the reviewed changes"), "{error}");
+    assert!(error.to_string().contains("library sources changed after review"), "{error}");
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));

@@ -4,7 +4,7 @@ use crate::{CommandError, Project, board::footprint_delta, part_groups::part_ins
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) mod adopt;
+pub(crate) mod adopt;
 pub(super) mod adoption;
 #[cfg(test)]
 mod preview_tests;

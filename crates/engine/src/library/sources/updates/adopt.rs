@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 /// A generic part keeps its exact dependency closure; a plain symbol replaces its drawing pin.
@@ -14,37 +14,87 @@ enum Replacement {
     Symbol(Arc<SymbolDefinition>),
 }
 
-/// Validate the same selected roots for preview and apply. Only apply publishes the prepared
-/// snapshot through the normal project transaction and undo path.
-pub(in crate::library::sources) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<Value, CommandError> {
-    let project = session.project.as_deref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-    session.check_revision(params)?;
-    let ids = component_ids(&params["instances"]).ok_or_else(|| CommandError::InvalidParams("Select unique component IDs.".into()))?;
-    let (candidate, changes) = prepare(project, session.libraries(), ids).map_err(CommandError::InvalidParams)?;
-    let project_id = project.id();
-    let catalog_generation = session.libraries().generation();
-    let preview = format!("{:x}", Sha256::digest(json!([project_id, session.revision(), changes]).to_string()));
-    if apply {
-        if params["preview"] != preview {
-            return Err(CommandError::InvalidParams("Library adoption no longer matches the reviewed changes; preview again.".into()));
+/// Bounded confirmation state for the latest review in this session, not part of an authored snapshot.
+#[derive(Debug)]
+pub(crate) struct Preview {
+    token: String,
+    project: Weak<Project>,
+    revision: u64,
+    generation: u64,
+    instances: Vec<u64>,
+    content: String,
+}
+
+impl Preview {
+    /// Reject lost/superseded authority and changed inputs before evaluating new candidate content.
+    fn check(&self, token: &Value, project: &Arc<Project>, revision: u64, generation: u64, instances: &[u64]) -> Result<(), CommandError> {
+        if token.as_str() != Some(self.token.as_str()) {
+            return Err(stale("confirmation belongs to a different or superseded review"));
         }
-        session.change(candidate)?;
+        // Completed saves can replace the authored baseline without a revision increment.
+        if self.revision != revision || !self.project.ptr_eq(&Arc::downgrade(project)) {
+            return Err(stale("project changed after review"));
+        }
+        if self.generation != generation {
+            return Err(stale("library sources changed after review"));
+        }
+        if self.instances.as_slice() != instances {
+            return Err(stale("selected instances changed after review"));
+        }
+        Ok(())
     }
-    Ok(
-        json!({"project":project_id,"revision":session.revision(),"catalog_generation":catalog_generation,"preview":preview,"applied":apply,"changes":changes}),
-    )
+}
+
+/// Explain a stale review without presenting an updated plan as the reviewed one.
+fn stale(reason: &str) -> CommandError {
+    CommandError::InvalidParams(format!("Stale library adoption preview: {reason}; preview again."))
+}
+
+/// Validate and bind a review to this session/project/revision/source generation/selection.
+/// Only apply publishes the snapshot and consumes the successful confirmation.
+pub(in crate::library::sources) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<Value, CommandError> {
+    let project = session.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+    session.check_revision(params)?;
+    let mut ids = component_ids(&params["instances"]).ok_or_else(|| CommandError::InvalidParams("Select unique component IDs.".into()))?;
+    ids.sort_unstable();
+    let project_id = project.id();
+    let revision = session.revision();
+    let generation = session.libraries().generation();
+    let reviewed = if apply {
+        let preview = session.adoption_preview.as_ref().ok_or_else(|| stale("no review is pending in this session"))?;
+        preview.check(&params["preview"], project, revision, generation, &ids)?;
+        Some(preview)
+    } else {
+        None
+    };
+    let (candidate, changes) = prepare(project, session.libraries(), &ids).map_err(CommandError::InvalidParams)?;
+    let content = format!("{:x}", Sha256::digest(json!(changes).to_string()));
+    let token = if let Some(preview) = reviewed {
+        if preview.content != content {
+            return Err(stale("candidate content changed after review"));
+        }
+        let token = preview.token.clone();
+        session.change(candidate)?;
+        session.adoption_preview = None;
+        token
+    } else {
+        let token = format!("{:x}", Sha256::digest(crate::fresh_id()?.as_bytes()));
+        session.adoption_preview =
+            Some(Preview { token: token.clone(), project: Arc::downgrade(project), revision, generation, instances: ids, content });
+        token
+    };
+    Ok(json!({"project":project_id,"revision":session.revision(),"catalog_generation":generation,"preview":token,"applied":apply,"changes":changes}))
 }
 
 /// Derive an immutable replacement plan before touching even a candidate snapshot. Reject the
 /// entire batch if a selection cannot be adopted or if its final project pins disagree.
-fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(Project, Vec<Value>), String> {
+fn prepare(project: &Project, catalog: &Catalog, ids: &[u64]) -> Result<(Project, Vec<Value>), String> {
     let inventory = Inventory::from_project(project)?;
     let mut replacements = BTreeMap::new();
     let mut changes = Vec::new();
     // Many instances usually share a few pinned roots; discover each root once, as `inspect` does.
     let mut discoveries: BTreeMap<Key, Value> = BTreeMap::new();
-    ids.sort_unstable();
-    for id in ids {
+    for &id in ids {
         let instance = project.components.get(&id).ok_or_else(|| format!("No part instance component-{id}."))?;
         let key = if let Some(selection) = &instance.part {
             let part = &selection.resolved.definition;

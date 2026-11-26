@@ -288,14 +288,26 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
     call_editor(&mut editor, &json!({"method":"engine.execute","params":load})).unwrap();
     let params = json!({"instances":[instance],"expected_revision":editor.session.revision()});
     let request = json!({"command":PREVIEW_ADOPTION,"params":params,"inspect":false});
-    let preview = headless.call("engine.execute", request.clone()).unwrap();
-    assert_eq!(preview, call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap());
+    let mut preview = headless.call("engine.execute", request.clone()).unwrap();
+    let mut live_preview = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    let token = preview.as_object_mut().unwrap().remove("preview").unwrap();
+    let live_token = live_preview.as_object_mut().unwrap().remove("preview").unwrap();
+    assert_ne!(token, live_token);
+    assert_eq!(preview, live_preview);
     assert_eq!(preview["applied"], false);
     let mut params = params;
-    params["preview"] = preview["preview"].clone();
+    params["preview"] = token;
     let request = json!({"command":APPLY_ADOPTION,"params":params,"inspect":false});
-    let result = headless.call("engine.execute", request.clone()).unwrap();
-    assert_eq!(result, call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap());
+    assert!(
+        call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err().message().contains("different or superseded")
+    );
+    let mut result = headless.call("engine.execute", request).unwrap();
+    params["preview"] = live_token;
+    let request = json!({"command":APPLY_ADOPTION,"params":params,"inspect":false});
+    let mut live_result = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    result.as_object_mut().unwrap().remove("preview");
+    live_result.as_object_mut().unwrap().remove("preview");
+    assert_eq!(result, live_result);
     assert_eq!(result["applied"], true);
     assert_eq!(result["changes"][0]["to"]["revision"], 2);
     for command in ["edit.undo", "edit.redo"] {

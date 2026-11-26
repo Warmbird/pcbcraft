@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock},
 };
+pub(crate) use updates::adopt::Preview as AdoptionPreview;
 pub(crate) use updates::adoption::COMMAND as FOOTPRINT_REVISION_COMMAND;
 pub use updates::adoption::{APPLY_FOOTPRINT_REVISION, FootprintRevisionJob, PreparedFootprintRevision};
 

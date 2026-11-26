@@ -3623,6 +3623,8 @@ pub struct Session {
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
     annotation_preview: Option<annotation::ReviewedPreview>,
+    /// The latest library adoption review, never part of the project or its history.
+    adoption_preview: Option<library::sources::AdoptionPreview>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.
@@ -3646,6 +3648,7 @@ impl Default for Session {
             update_plan: None,
             setup_preview: None,
             annotation_preview: None,
+            adoption_preview: None,
             defer_net_reconciliation: false,
             observer: None,
         }
