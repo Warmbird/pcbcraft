@@ -2972,12 +2972,12 @@ impl PcbApp {
             }
             Some(Ok(Some(request))) => request,
         };
-        if pcbcraft_mcp::is_saved_where_used(request.body()) {
-            self.start_remote_saved_where_used(ctx, request);
-            return;
-        }
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
+            return;
+        }
+        if pcbcraft_mcp::is_saved_where_used(request.body()) {
+            self.start_remote_saved_where_used(ctx, request);
             return;
         }
         if self.defer_copper(request.body()) {

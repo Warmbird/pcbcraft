@@ -198,10 +198,6 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             if !params["version"].is_null() && pcbcraft_engine::command(id).is_some() {
                 command_api::check_version(id, &params["version"], api_version)?;
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            if id == pcbcraft_engine::library::sources::WHERE_USED && params["params"].get("project_paths").is_some() {
-                return crate::search_saved_where_used(&params["params"], || false);
-            }
             if params["inspect"].as_bool() == Some(false)
                 && !pcbcraft_engine::is_document_preview(id, &params["params"])
                 && !read_command_keeps_result(id)
@@ -267,6 +263,10 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             {
                 session.apply(id, &params["params"]).map(|revision| json!({"revision": revision})).map_err(Failure::from)
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                if id == pcbcraft_engine::library::sources::WHERE_USED && params["params"].get("project_paths").is_some() {
+                    return crate::search_saved_where_used(&params["params"], || false);
+                }
                 session.execute(id, &params["params"]).map_err(Failure::from)
             }
         }
