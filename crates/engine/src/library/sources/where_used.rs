@@ -32,7 +32,8 @@ pub(crate) fn validate_path_list(value: &Value) -> Result<(), &'static str> {
 
 /// Parse the same exact immutable address for open and saved project queries.
 pub fn key_from_params(params: &Value) -> Result<Key, CommandError> {
-    crate::check_params(&super::COMMANDS_WHERE_USED, params)?;
+    let command = crate::command(super::WHERE_USED).ok_or_else(|| CommandError::Unavailable("The where-used command is unavailable".into()))?;
+    crate::check_params(command, params)?;
     let key = Key {
         library: params["library"].as_str().unwrap_or_default().into(),
         kind: serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?,
