@@ -21,9 +21,11 @@ fn sheet_harness(width: f32) -> Harness<'static, PcbApp> {
     h
 }
 
-/// Reveal twelve known result IDs across three sheets through live dispatch, without changing
-/// the document or history. A hidden canvas waits to pan until it paints, but focus is reported
-/// immediately and refusals are typed. The fixture supplies IDs directly; it does not test finding them.
+/// Reveal known symbol placements and same-name net label / hierarchical port UUIDs across three
+/// sheets through live dispatch, without changing the document or history. A hidden canvas waits
+/// to pan until it paints, focus is reported immediately, deleted UUIDs return `not_found` while
+/// same-name survivors remain reachable, and auxiliary-pane, modal and stale/malformed refusals
+/// leave editor inspection, snapshot, revision and Undo/Redo intact.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn reveal_schematic_objects_across_three_sheets_preserves_history() {
@@ -36,7 +38,7 @@ fn reveal_schematic_objects_across_three_sheets_preserves_history() {
     let sheets: Vec<_> = app.session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
     assert_eq!(sheets.len(), 3);
     let mut results = Vec::new();
-    for (row, sheet) in sheets.into_iter().enumerate() {
+    for (row, &sheet) in sheets.iter().enumerate() {
         for column in 0..4 {
             let x_nm = column * 12_700_000;
             let y_nm = row as i64 * 5_080_000;
@@ -62,9 +64,27 @@ fn reveal_schematic_objects_across_three_sheets_preserves_history() {
         }
     }
     assert_eq!(results.len(), 12);
+    let (main_sheet, power, signals) = (sheets[0], sheets[1], sheets[2]);
+    let (net_x, net_y) = (6_350_000, -7_620_000);
+    let (port_x, port_y) = (-8_890_000, 15_240_000);
+    let revision = app.session.revision();
+    app.session
+        .apply(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"sheet":power.id(),"name":"SharedBus","style":"local","x_nm":net_x,"y_nm":net_y,"expected_revision":revision}),
+        )
+        .unwrap();
+    let revision = app.session.revision();
+    app.session
+        .apply(
+            pcbcraft_engine::hierarchy::ADD_LABEL,
+            &json!({"sheet":signals.id(),"name":"SharedBus","direction":"input","x_nm":port_x,"y_nm":port_y,"expected_revision":revision}),
+        )
+        .unwrap();
     app.session.apply("project.rename", &json!({"name":"Redo control"})).unwrap();
     app.session.apply("edit.undo", &json!({})).unwrap();
     let before = app.session.snapshot().unwrap();
+    let before_bytes = encode_documents(before.clone()).unwrap();
     let revision = app.session.revision();
     let history = app.session.inspect();
     assert_eq!(history["can_undo"], true);
@@ -75,22 +95,36 @@ fn reveal_schematic_objects_across_three_sheets_preserves_history() {
     let live = |app: &mut PcbApp, method: &str, params: Value| {
         pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &json!({"method":method,"params":params}))
     };
+    let inspected_project = live(h.state_mut(), "project.inspect", json!({})).unwrap();
+    let inspected_sheets = inspected_project["project"]["sheets"].as_array().unwrap();
+    let net_label = inspected_sheets[1]["schematic"]["net_labels"].as_array().unwrap().last().unwrap();
+    let port = inspected_sheets[2]["schematic"]["hierarchical_labels"].as_array().unwrap().last().unwrap();
+    assert_eq!(net_label["name"], "SharedBus");
+    assert_eq!(port["name"], "SharedBus");
+    let net_uuid = net_label["uuid"].as_str().unwrap().to_owned();
+    let port_uuid = port["uuid"].as_str().unwrap().to_owned();
+    assert_ne!(net_uuid, port_uuid);
+    results.push((power, net_uuid.clone(), net_x, net_y));
+    results.push((signals, port_uuid.clone(), port_x, port_y));
+    assert_eq!(results.len(), 14);
+
     let set_home = |app: &mut PcbApp, shown| {
         live(app, "engine.execute", json!({"command":"app.set_home","params":{"shown":shown}})).unwrap();
     };
     set_home(h.state_mut(), false);
     h.run();
-    let source = h.state().views.active.id();
-    let reveal = |app: &mut PcbApp, uuid: &str, expected_revision: u64| {
+    let source = h.state().views.active.id().0;
+    let reveal_in = |app: &mut PcbApp, view: u64, uuid: &str, expected_revision: u64| {
         live(
             app,
             "engine.execute",
-            json!({"command":"view.reveal_schematic_object","params":{"view":source.0.to_string(),"uuid":uuid,"expected_revision":expected_revision.to_string()}}),
+            json!({"command":"view.reveal_schematic_object","params":{"view":view.to_string(),"uuid":uuid,"expected_revision":expected_revision.to_string()}}),
         )
     };
-    let view_center = |inspection: &Value, view: crate::ViewId| {
-        inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view.0).unwrap()["center"].clone()
-    };
+    let reveal = |app: &mut PcbApp, uuid: &str, expected_revision: u64| reveal_in(app, source, uuid, expected_revision);
+    let view_entry =
+        |inspection: &Value, view: crate::ViewId| inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view.0).unwrap().clone();
+    let view_center = |inspection: &Value, view: crate::ViewId| view_entry(inspection, view)["center"].clone();
     for (index, (sheet, uuid, x_nm, y_nm)) in results.iter().enumerate() {
         if index == 1 {
             // Same sheet, different anchor: a Home frame must not consume the requested pan.
@@ -111,7 +145,9 @@ fn reveal_schematic_objects_across_three_sheets_preserves_history() {
         h.run();
         assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(*sheet)));
         let inspection = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
-        let center = view_center(&inspection, view);
+        let entry = view_entry(&inspection, view);
+        assert_eq!(entry["sheet_id"], sheet.id().to_string());
+        let center = &entry["center"];
         // Canvas offsets are floating-point pixels; allow a few nanometres of round-off.
         assert!(center["x_nm"].as_i64().unwrap().abs_diff(*x_nm) <= 8, "{center}");
         assert!(center["y_nm"].as_i64().unwrap().abs_diff(*y_nm) <= 8, "{center}");
@@ -125,8 +161,21 @@ fn reveal_schematic_objects_across_three_sheets_preserves_history() {
     .unwrap();
     assert_eq!(split["windows"][0]["main"], true);
     assert_eq!(split["windows"][0]["split"], true);
-    assert_ne!(split["windows"][0]["focused_view"], project_view.0);
+    let aux_view = split["windows"][0]["focused_view"].as_u64().unwrap();
+    assert_ne!(aux_view, project_view.0);
     assert!(split["library_editors"]["active"].as_u64().is_some());
+
+    // Auxiliary-pane refusal with otherwise valid reveal arguments leaves editor and document intact.
+    let before_aux = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    let aux_error = reveal_in(h.state_mut(), aux_view, &net_uuid, revision).unwrap_err();
+    assert_eq!(aux_error.code(), "unavailable", "{aux_error}");
+    assert_eq!(aux_error.message(), "Use app.library_view for definition selection and navigation.");
+    assert_eq!(*aux_error.details(), json!({}));
+    assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), before_aux);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), history);
+
     let reply = reveal(h.state_mut(), &results.last().unwrap().1, revision).unwrap();
     assert_eq!(reply["windows"][0]["focused_view"], project_view.0);
     assert_eq!(reply["library_editors"].get("active"), Some(&Value::Null));
@@ -144,10 +193,63 @@ fn reveal_schematic_objects_across_three_sheets_preserves_history() {
         assert_eq!(*error.details(), details);
         assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), before_refusals);
     }
+
+    // Live modal refusal with otherwise valid reveal arguments leaves editor and document intact.
+    h.state_mut().dialog = Dialog::About;
+    h.run();
+    let before_modal = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    assert_eq!(before_modal["dialog_open"], true);
+    let modal_error = reveal(h.state_mut(), &net_uuid, revision).unwrap_err();
+    assert_eq!(modal_error.code(), "unavailable", "{modal_error}");
+    assert_eq!(modal_error.message(), "Finish the current dialog or file operation in the editor before running `view.reveal_schematic_object`");
+    assert_eq!(*modal_error.details(), json!({}));
+    assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), before_modal);
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(h.state().session.inspect(), history);
-    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), encode_documents(before).unwrap());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+    h.state_mut().dialog = Dialog::None;
+    h.run();
+
+    // Delete the net label and confirm its former UUID returns not_found while the same-name
+    // hierarchical port survivor still opens its own non-origin sheet and anchor.
+    live(
+        h.state_mut(),
+        "engine.execute",
+        json!({"command":pcbcraft_engine::net_labels::DELETE,"params":{"sheet":power.id(),"id":net_uuid,"expected_revision":revision},"inspect":false}),
+    )
+    .unwrap();
+    let after_delete = h.state().session.snapshot().unwrap();
+    let after_delete_bytes = encode_documents(after_delete.clone()).unwrap();
+    let after_delete_revision = h.state().session.revision();
+    let after_delete_history = h.state().session.inspect();
+    assert_eq!(after_delete_revision, revision + 1);
+    reveal(h.state_mut(), &results[0].1, after_delete_revision).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main_sheet)));
+
+    let before_deleted = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    let deleted_error = reveal(h.state_mut(), &net_uuid, after_delete_revision).unwrap_err();
+    assert_eq!(deleted_error.code(), "not_found", "{deleted_error}");
+    assert_eq!(*deleted_error.details(), json!({}));
+    assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), before_deleted);
+    assert!(std::sync::Arc::ptr_eq(&after_delete, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), after_delete_revision);
+    assert_eq!(h.state().session.inspect(), after_delete_history);
+
+    reveal(h.state_mut(), &port_uuid, after_delete_revision).unwrap();
+    let port_view = h.state().views.active.id();
+    h.run();
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(signals)));
+    let survivor = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    let survivor_entry = view_entry(&survivor, port_view);
+    assert_eq!(survivor_entry["sheet_id"], signals.id().to_string());
+    assert!(survivor_entry["center"]["x_nm"].as_i64().unwrap().abs_diff(port_x) <= 8, "{survivor_entry}");
+    assert!(survivor_entry["center"]["y_nm"].as_i64().unwrap().abs_diff(port_y) <= 8, "{survivor_entry}");
+    assert!(std::sync::Arc::ptr_eq(&after_delete, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), after_delete_revision);
+    assert_eq!(h.state().session.inspect(), after_delete_history);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), after_delete_bytes);
 }
 
 /// The schema tests consume the same inputs. Valid addresses reach lookup, not just a
