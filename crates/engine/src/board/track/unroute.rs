@@ -20,11 +20,13 @@ use serde_json::Map;
 
 type Prepared = Result<(Option<Project>, Value), CommandError>;
 
-// Counts candidate items copied or checked and extra delta walks, so a regression can
-// bound per-step work and verify unrelated nets are skipped. Calling test thread only.
+// Counts candidate items copied or checked, cooperative planning units, and extra delta
+// walks, so a regression can bound per-step work and verify unrelated nets are skipped.
+// Calling test thread only.
 #[cfg(test)]
 std::thread_local! {
     static CANDIDATE_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PLAN_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DELTA_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -37,8 +39,14 @@ pub(super) struct Planner {
 
 impl Planner {
     /// Capture only owned inputs; the first planning unit runs when polled.
-    pub(super) fn new(snapshot: std::sync::Arc<Project>, target: BoardTarget, params: Value) -> Self {
-        Self { work: Box::pin(async move { prepare(&snapshot, target, &params).await }), completed: 0 }
+    /// `command` selects pad-to-pad or part unroute; both share the contact walk and yields.
+    pub(super) fn new(command: &str, snapshot: std::sync::Arc<Project>, target: BoardTarget, params: Value) -> Self {
+        let work: Pin<Box<dyn Future<Output = Prepared> + Send>> = if command == part::UNROUTE_PART {
+            Box::pin(async move { part::prepare(&snapshot, target, &params).await })
+        } else {
+            Box::pin(async move { prepare(&snapshot, target, &params).await })
+        };
+        Self { work, completed: 0 }
     }
 
     /// Consume at most `budget` units, retaining traversal state between polls.
@@ -58,6 +66,8 @@ impl Planner {
         self.completed
     }
 }
+
+pub(super) mod part;
 
 /// Remove the copper arm leaving one pad, keeping the connections between other pads.
 pub const UNROUTE_CONNECTION: &str = "pcb.unroute_connection";
@@ -118,6 +128,13 @@ async fn candidate_unit() {
     yield_unit().await;
     #[cfg(test)]
     CANDIDATE_ITEMS.with(|items| items.set(items.get() + 1));
+}
+
+/// One unit of cooperative board projection or membership resolution, counted by tests.
+pub(super) async fn plan_unit() {
+    yield_unit().await;
+    #[cfg(test)]
+    PLAN_ITEMS.with(|items| items.set(items.get() + 1));
 }
 
 /// Build the shared deletion command's candidate one item per unit. Retained copper gets the
@@ -255,35 +272,31 @@ struct Cut {
     unrouted: Vec<Value>,
 }
 
-/// Find a removable arm on a stable shortest contact path, reserving the paths back to `to`
-/// from every other pad. Refuse alternate routes or collateral breaks instead of cutting more
-/// than the selected arm. Validate before the deletion code sees any IDs.
-async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, CommandError> {
+/// Project placed footprints' physical lands one footprint and one pad per unit, skipping
+/// graphics and display net names. Refuses layer-specific plated pads and per-instance pad
+/// overrides because split-layer lands are not bridged across layers in `Contacts`.
+async fn project_lands(view: BoardView<'_>, unsupported_message: &'static str) -> Result<Vec<Land>, CommandError> {
     let mut lands = Vec::new();
-    let addresses = [from, to].map(|value| (value["footprint"].as_str(), value["pad"].as_str()));
-    let mut endpoints = [None; 2];
     let project = view.project();
     for footprint in project.board.footprints() {
-        yield_unit().await;
+        plan_unit().await;
         // Match the resolved footprint view, but skip graphics and unused display-net names.
         if footprint.reference_on(project).is_none() {
             continue;
         }
         let Some(definition) = project.board.definition_for(footprint) else { continue };
-        if definition.has_padstacks() || !footprint.pad_overrides.is_empty() {
-            return Err(CommandError::Unavailable("Unroute connection does not yet support layer-specific plated pads.".into()));
+        if !footprint.pad_overrides.is_empty() {
+            return Err(CommandError::Unavailable(unsupported_message.into()));
         }
         let id = format!("footprint-{}", footprint.id);
         for pad in &definition.pads {
-            yield_unit().await;
+            plan_unit().await;
+            if pad.opposite_copper.is_some() || pad.pad_stack.is_some() {
+                return Err(CommandError::Unavailable(unsupported_message.into()));
+            }
             let Some(number) = crate::schematic::PinNumber::new(&pad.number) else { continue };
             let number = number.as_str();
             let CopperLayers::Resolved { layers, .. } = CopperLayers::resolve(view.setup(), pad.copper, footprint.bottom) else { continue };
-            for (endpoint, address) in endpoints.iter_mut().zip(addresses) {
-                if address == (Some(id.as_str()), Some(number)) {
-                    endpoint.get_or_insert(lands.len());
-                }
-            }
             let center = footprint.point(pad.center);
             lands.push(Land {
                 key: (id.clone(), number.to_owned()),
@@ -298,6 +311,24 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 corner_radius_nm: pad.corner_radius_nm,
                 size_nm: (pad.width_nm, pad.height_nm),
             });
+        }
+    }
+    Ok(lands)
+}
+
+/// Find a removable arm on a stable shortest contact path, reserving the paths back to `to`
+/// from every other pad. Refuse alternate routes or collateral breaks instead of cutting more
+/// than the selected arm. Validate before the deletion code sees any IDs.
+async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, CommandError> {
+    let lands = project_lands(view, "Unroute connection does not yet support layer-specific plated pads.").await?;
+    let addresses = [from, to].map(|value| (value["footprint"].as_str(), value["pad"].as_str()));
+    let mut endpoints = [None; 2];
+    for (index, land) in lands.iter().enumerate() {
+        plan_unit().await;
+        for (endpoint, address) in endpoints.iter_mut().zip(addresses) {
+            if address == (Some(land.key.0.as_str()), Some(land.key.1.as_str())) {
+                endpoint.get_or_insert(index);
+            }
         }
     }
     let [Some(from), Some(to)] = endpoints else {
@@ -567,16 +598,27 @@ impl Contacts {
     /// Mark and return one component in breadth-first order. Reusing marks avoids
     /// revisiting components while enumerating disconnected pads for the report.
     async fn walk(&self, root: usize, remove: &[bool], parent: &mut [Option<usize>]) -> Vec<usize> {
-        let mut queue = vec![root];
         parent[root] = Some(root);
+        self.walk_from(vec![root], |node, neighbor| {
+            if remove[neighbor] || parent[neighbor].is_some() {
+                return false;
+            }
+            parent[neighbor] = Some(node);
+            true
+        })
+        .await
+    }
+
+    /// Traverse contacts from premarked roots. `discover` marks a candidate and returns true
+    /// only when it is eligible and has not already been reached.
+    async fn walk_from(&self, mut queue: Vec<usize>, mut discover: impl FnMut(usize, usize) -> bool) -> Vec<usize> {
         let mut i = 0;
         while let Some(&node) = queue.get(i) {
             yield_unit().await;
             i += 1;
             for neighbor in self.contacts(node, false).await {
                 yield_unit().await;
-                if !remove[neighbor] && parent[neighbor].is_none() {
-                    parent[neighbor] = Some(node);
+                if discover(node, neighbor) {
                     queue.push(neighbor);
                 }
             }

@@ -63,6 +63,14 @@ report without changing copper, revision or undo. A stale revision returns `stal
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
 
+`pcb.unroute_part` takes `board`, `expected_revision` and one `footprint` ID.
+It returns `revision`, `dry_run`, `footprint` and `removed_by_net` even with
+`inspect: false`. Each nonempty group has a snapshot-local `net` index, a
+nullable display `name`, and sorted `tracks` and `vias` UUID lists. The index
+is not a saved net identity. Reports list only actual deletions (or would-be
+deletions in a dry run). An unknown footprint returns `not_found`. See
+[Unroute a part](../pcb/unroute.md#unroute-a-part) for preservation rules.
+
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
 representative `at` point and `items`), `counts` per kind and the `total`, listing at

@@ -21,7 +21,13 @@ pub fn is_copper_edit(command: &str) -> bool {
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
+            | unroute::part::UNROUTE_PART
     )
+}
+
+/// Unroute commands plan cooperatively instead of through the edit candidate phases.
+fn is_unroute(command: &str) -> bool {
+    matches!(command, unroute::UNROUTE_CONNECTION | unroute::part::UNROUTE_PART)
 }
 
 /// Pitch changes pad locations as well as copper. Keep other alignment modes on their existing path.
@@ -327,7 +333,8 @@ impl CopperEditJob {
     /// Keep the unroute continuation private until the shared deletion checks finish.
     fn advance_unroute(&mut self, budget: usize) -> Result<bool, CommandError> {
         let source = &self.context.source;
-        let planner = self.unroute.get_or_insert_with(|| unroute::Planner::new(source.snapshot.clone(), source.target(), (*self.params).clone()));
+        let planner =
+            self.unroute.get_or_insert_with(|| unroute::Planner::new(self.command, source.snapshot.clone(), source.target(), (*self.params).clone()));
         let prepared = planner.step(budget);
         self.work = planner.completed();
         let Some(prepared) = prepared else { return Ok(false) };
@@ -381,10 +388,14 @@ impl CopperEditJob {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
         }
-        if self.command == unroute::UNROUTE_CONNECTION {
+        if is_unroute(self.command) {
             let done = self.phase == 5;
             return Progress {
-                stage: if done { "Prepared" } else { "Planning connection unroute" },
+                stage: match (done, self.command) {
+                    (true, _) => "Prepared",
+                    (false, unroute::part::UNROUTE_PART) => "Planning part unroute",
+                    _ => "Planning connection unroute",
+                },
                 completed: self.work,
                 total: self.work.saturating_add(usize::from(!done)),
             };
@@ -489,7 +500,7 @@ impl CopperEditJob {
     }
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
-        if self.command == unroute::UNROUTE_CONNECTION {
+        if is_unroute(self.command) {
             return self.advance_unroute(budget);
         }
         if self.command == MERGE_TRACKS && self.phase == 0 {

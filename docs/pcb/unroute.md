@@ -17,3 +17,22 @@ the command refuses the whole request. It also refuses when the pad to detach
 overlaps another pad, or when overlapping pads elsewhere would keep the two
 sides joined. This is a shared command available in
 headless and live MCP, not a canvas tool or a net-wide removal.
+
+## Unroute a part
+
+`pcb.unroute_part` starts at the assigned pads of one placed footprint. It
+removes the routed arms it can reach from those pads without cutting the
+paths between other pads, locked copper, and explicitly assigned vias. Copper
+on a separate island, even on the same net, is untouched. If an arm could be
+part of an alternate path between retained contacts, the command leaves that
+branch alone. Automatic vias that still touch retained routing stay, including
+vias at a retained junction. An island with overlapping pads or conflicting net
+intent is left alone rather than guessing which pieces belong to the selected pad.
+
+Preview with `dry_run: true`. The result lists only removed track and via IDs,
+grouped by the board's current net membership. Locked or shared copper can
+leave a pad partly routed. A nonempty apply on any number of nets is one Undo
+step; an empty result leaves the board and Undo history unchanged. Like
+`pcb.unroute_connection`, the command refuses boards with layer-specific plated
+pads or per-instance pad overrides, as well as non-linear copper such as
+circular arcs or teardrops, without modifying the board.

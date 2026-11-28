@@ -56,7 +56,7 @@ pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
-    UNROUTE_CONNECTION,
+    UNROUTE_CONNECTION, UNROUTE_PART,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use session_scope::{SessionScope, is_read_command};
@@ -3058,6 +3058,17 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: UNROUTE_PART,
+        title: "Unroute Part",
+        summary: "Remove routed copper leading from a footprint's assigned pads, keeping shared paths and locked copper. Execute reports removed IDs by net; dry_run changes nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "footprint", required: true, summary: "Placed footprint whose pad routes should be removed", kind: ParamKind::FootprintId },
+            Param { name: "dry_run", required: false, summary: "Return the validated deletion without editing the board", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: nets::PROMOTE,
         title: "Promote Net",
         summary: "Give a meaningful derived network a persistent UUID without changing connectivity. Existing identities are retained.",
@@ -4175,6 +4186,7 @@ impl Session {
             | SET_VIA_SIZE
             | DELETE_TRACKS
             | UNROUTE_CONNECTION
+            | UNROUTE_PART
             | SET_COPPER_LOCKED
             | SET_TEST_POINT
             | DRAW_WIRE
@@ -4491,6 +4503,9 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
+        if id == UNROUTE_PART {
+            return self.unroute_part(params);
+        }
         self.apply(id, params)?;
         if id == no_connect::CHECK {
             return self.no_connect_report();
@@ -4698,6 +4713,7 @@ impl Session {
                 | SET_VIA_SIZE
                 | DELETE_TRACKS
                 | UNROUTE_CONNECTION
+                | UNROUTE_PART
                 | SET_COPPER_LOCKED
                 | SET_TEST_POINT
         ) {
@@ -5093,6 +5109,9 @@ impl Session {
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
+            }
+            UNROUTE_PART => {
+                self.unroute_part(params)?;
             }
             ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?

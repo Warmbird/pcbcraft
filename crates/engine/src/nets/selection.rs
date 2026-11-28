@@ -195,4 +195,83 @@ impl Project {
         }
         result
     }
+
+    /// Resolve active persistent net identities cooperatively, reusing a caller-built
+    /// accepted terminal index when present and yielding between registry and anchor steps.
+    pub(crate) async fn board_intent_memberships_cooperative(
+        &self,
+        accepted: Option<&BTreeMap<(u64, &str), usize>>,
+    ) -> crate::board::via_nets::Memberships {
+        use crate::board::work::yield_unit;
+
+        let mut result = crate::board::via_nets::Memberships::default();
+        if self.net_registry.records.is_empty() {
+            return result;
+        }
+        yield_unit().await;
+        let Ok(graph) = Graph::build(self) else { return result };
+        yield_unit().await;
+        let electrical = self.borrowed_electrical_connectivity();
+        let mut active = BTreeMap::new();
+        for record in &self.net_registry.records {
+            yield_unit().await;
+            if matches!(record.state, super::State::Active {})
+                && let Some(network) = graph.network(&record.primary)
+            {
+                active.insert(network, record.id);
+            }
+        }
+        let mut terminals = BTreeMap::new();
+        for (anchor, network) in &graph.by_anchor {
+            yield_unit().await;
+            if anchor.kind == AnchorKind::Terminal {
+                terminals.insert((anchor.object, anchor.terminal.as_str()), active.get(network).copied());
+            }
+        }
+        let mut accepted_ids = BTreeMap::<usize, BTreeSet<Option<uuid::Uuid>>>::new();
+        if let Some(accepted) = accepted {
+            for (key, member) in accepted {
+                yield_unit().await;
+                accepted_ids.entry(*member).or_default().insert(terminals.get(key).copied().flatten());
+            }
+        }
+        let base = self.board.baseline.as_ref().map_or(electrical.nets.len(), |b| b.nets.len());
+        for (offset, record) in self.net_registry.records.iter().enumerate() {
+            yield_unit().await;
+            if !matches!(record.state, super::State::Active {}) {
+                continue;
+            }
+            let Some(network) = graph.network(&record.primary) else { continue };
+            let anchors = &graph.networks[network].anchors;
+            let mut raw = BTreeSet::new();
+            for anchor in anchors {
+                yield_unit().await;
+                if anchor.kind != AnchorKind::Terminal {
+                    continue;
+                }
+                let member = if let Some(accepted) = accepted {
+                    accepted.get(&(anchor.object, anchor.terminal.as_str())).copied()
+                } else {
+                    endpoint(self, anchor).and_then(|end| electrical.net_index_for_endpoint(end))
+                };
+                if let Some(member) = member {
+                    raw.insert(member);
+                }
+            }
+            let alias = raw
+                .first()
+                .copied()
+                .filter(|member| raw.len() == 1 && accepted.is_none_or(|_| accepted_ids.get(member) == Some(&BTreeSet::from([Some(record.id)]))));
+            let member = alias.unwrap_or(base + offset);
+            let name = anchors
+                .iter()
+                .find_map(|a| electrical.net_index_for_endpoint(endpoint(self, a)?))
+                .map(|n| electrical.net_name(n))
+                .unwrap_or_else(|| record.generated_number.map(super::numbering::name).unwrap_or_else(|| "Unresolved net".into()));
+            let name = alias.and_then(|n| self.board.baseline.as_ref()?.net_name(n)).unwrap_or(name);
+            result.ids.insert(record.id, member);
+            result.names.insert(member, name);
+        }
+        result
+    }
 }
