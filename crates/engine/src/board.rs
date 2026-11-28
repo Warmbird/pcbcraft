@@ -38,6 +38,7 @@ pub mod origin;
 pub mod outline;
 pub mod output_recipe;
 mod pair_index;
+pub mod query;
 pub mod ratsnest;
 pub mod reference;
 pub mod route;
