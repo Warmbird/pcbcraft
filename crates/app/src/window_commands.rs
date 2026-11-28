@@ -201,6 +201,8 @@ mod live {
     use pcbcraft_chrome::workspace::PanelStyle;
 
     const REVEAL_SCHEMATIC_OBJECT: &str = "view.reveal_schematic_object";
+    // These two fields have the same exact 0..=u64::MAX wire domain as a remap runtime ID.
+    const REVEAL_ID: pcbcraft_engine::authoring::remap::Scalar = pcbcraft_engine::authoring::remap::Scalar::Runtime;
     const CANONICAL_UUID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
     /// Read only the lowercase, hyphenated form that schematic inspection reports.
@@ -241,8 +243,8 @@ mod live {
         LibraryDocument,
         /// A library document revision from inspect_editor.library_editors.
         LibraryRevision,
-        /// The revision of the project snapshot that produced a result.
-        ProjectRevision,
+        /// A view ID or project revision encoded as an exact decimal string for reveal.
+        RevealId,
         /// A stable primitive ID from library inspection.
         LibraryPrimitive,
         /// A bounded group of distinct positive library primitive IDs.
@@ -366,15 +368,10 @@ mod live {
                         "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
-                Self::View
-                | Self::Window
-                | Self::Arrangement
-                | Self::LibraryDocument
-                | Self::LibraryRevision
-                | Self::ProjectRevision
-                | Self::LibraryPrimitive => {
+                Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
                     json!({"type": "integer", "minimum": 0})
                 }
+                Self::RevealId => REVEAL_ID.schema(),
                 Self::Object => json!({"type":"string","format":"uuid"}),
                 Self::ZipMember => json!({"type":"string","minLength":1,"maxLength":65_535}),
                 Self::CanonicalUuid => json!({"type":"string","format":"uuid","maxLength":36,"pattern":CANONICAL_UUID_PATTERN}),
@@ -434,13 +431,10 @@ mod live {
                     serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= pcbcraft_engine::authoring::MAX_BYTES)
                         && serde_json::from_value::<pcbcraft_engine::authoring::Action>(value.clone()).is_ok()
                 }
-                Self::View
-                | Self::Window
-                | Self::Arrangement
-                | Self::LibraryDocument
-                | Self::LibraryRevision
-                | Self::ProjectRevision
-                | Self::LibraryPrimitive => value.as_u64().is_some(),
+                Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
+                    value.as_u64().is_some()
+                }
+                Self::RevealId => REVEAL_ID.parse(value).is_ok(),
                 Self::Query => value.as_str().is_some_and(|s| s.len() <= 512),
                 Self::Name => value.as_str().is_some(),
                 Self::Bool => value.is_boolean(),
@@ -472,7 +466,7 @@ mod live {
                 Self::LibraryAction => "must be a bounded native authoring Action".into(),
                 Self::LibraryDocument => "must be a library document ID from inspect_editor.library_editors".into(),
                 Self::LibraryRevision => "must be the library document revision from inspect_editor.library_editors".into(),
-                Self::ProjectRevision => "must be the project revision that produced the result".into(),
+                Self::RevealId => "must be a canonical decimal string from 0 through 18446744073709551615".into(),
                 Self::LibraryPrimitive => "must be a primitive ID from library inspection".into(),
                 Self::View => "must be a view ID from inspect_editor".to_owned(),
                 Self::Window => "must be a window ID from inspect_editor".to_owned(),
@@ -1094,13 +1088,13 @@ mod live {
             title: "Reveal Schematic Object",
             summary: "Open the object's sheet and pan on its next visible canvas paint. The reply may show the previous center.",
             params: &[
-                VIEW,
+                Param { name: "view", summary: "View ID from editor inspection as a decimal string", required: true, kind: Kind::RevealId },
                 Param { name: "uuid", summary: "Lowercase, hyphenated UUID of the schematic object", required: true, kind: Kind::CanonicalUuid },
                 Param {
                     name: "expected_revision",
-                    summary: "Project revision that produced the result",
+                    summary: "Project revision that produced the result, as a decimal string",
                     required: true,
-                    kind: Kind::ProjectRevision,
+                    kind: Kind::RevealId,
                 },
             ],
         },
@@ -1910,9 +1904,9 @@ mod live {
                 return self.run_checked_window_command(ctx, id, params).map_err(Failure::from);
             }
             let invalid = |name| Failure::new(ErrorCode::InvalidParams, format!("Invalid `{name}` for `{id}`"));
-            let view = ViewId(params["view"].as_u64().ok_or_else(|| invalid("view"))?);
+            let view = ViewId(REVEAL_ID.parse(&params["view"]).map_err(|_| invalid("view"))?);
             let object = canonical_uuid(&params["uuid"]).ok_or_else(|| invalid("uuid"))?;
-            let revision = params["expected_revision"].as_u64().ok_or_else(|| invalid("expected_revision"))?;
+            let revision = REVEAL_ID.parse(&params["expected_revision"]).map_err(|_| invalid("expected_revision"))?;
             self.view_window(view)?;
             if self.views.view(view).is_some_and(|view| view.auxiliary()) {
                 return Err(Failure::from("Use app.library_view for definition selection and navigation."));

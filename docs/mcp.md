@@ -285,10 +285,16 @@ edits or reach file controls. Headless sessions cannot run them.
 ### Reveal a known schematic object
 
 In a live desktop session, take a symbol placement, net label or hierarchical
-port `uuid` and its `revision` from `inspect_project`. Pass the UUID, that number
-as `expected_revision`, and the originating `view` ID from `inspect_editor` to
-`view.reveal_schematic_object`. It opens or reuses the object's sheet tab in that
-pane and requests a pan to the anchor at that tab's current zoom. The execute
+port `uuid` and its `revision` from `inspect_project`, and the originating view ID
+from `inspect_editor`. Pass the UUID and encode both `expected_revision` and `view`
+as canonical decimal strings, for example `"expected_revision":"27","view":"1"`.
+Both fields accept `"0"` through `"18446744073709551615"` with no leading zeros,
+signs or whitespace. JSON numbers (including `1`, `1.0` and `1e0`) are rejected so
+IDs and revisions do not round through floating point. Read large inspection
+numbers with a lossless JSON parser before converting them to strings. This
+encoding applies only to `view.reveal_schematic_object`, at every API version.
+The command opens or reuses the object's sheet tab in that pane and requests a
+pan to the anchor at that tab's current zoom. The execute
 reply can still show the previous `views[].center`: the destination canvas must
 be visible and paint before centering takes effect. If Home is showing, return
 to the workspace (`app.set_home` with `shown: false`), then use `inspect_editor`

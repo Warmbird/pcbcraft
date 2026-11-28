@@ -81,11 +81,11 @@ fn reveal_schematic_objects_across_three_sheets_preserves_history() {
     set_home(h.state_mut(), false);
     h.run();
     let source = h.state().views.active.id();
-    let reveal = |app: &mut PcbApp, uuid: &str, expected_revision| {
+    let reveal = |app: &mut PcbApp, uuid: &str, expected_revision: u64| {
         live(
             app,
             "engine.execute",
-            json!({"command":"view.reveal_schematic_object","params":{"view":source.0,"uuid":uuid,"expected_revision":expected_revision}}),
+            json!({"command":"view.reveal_schematic_object","params":{"view":source.0.to_string(),"uuid":uuid,"expected_revision":expected_revision.to_string()}}),
         )
     };
     let view_center = |inspection: &Value, view: crate::ViewId| {
@@ -148,6 +148,63 @@ fn reveal_schematic_objects_across_three_sheets_preserves_history() {
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(h.state().session.inspect(), history);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), encode_documents(before).unwrap());
+}
+
+/// The schema tests consume the same inputs. Valid addresses reach lookup, not just a
+/// syntactic check, and a missing view reports the same exact ID even beyond 2^53.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reveal_addresses_match_published_schema_cases() {
+    let mut h = sheet_harness(1400.0);
+    let ctx = h.ctx.clone();
+    let source = h.state().views.active.id().0.to_string();
+    let session = &mut h.state_mut().session;
+    session.apply("project.rename", &json!({"name":"Redo control"})).unwrap();
+    session.apply("edit.undo", &json!({})).unwrap();
+    let revision = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    let bytes = encode_documents(snapshot.clone()).unwrap();
+    let history = session.inspect();
+    assert_eq!(history["can_undo"], true);
+    assert_eq!(history["can_redo"], true);
+
+    let live = |app: &mut PcbApp, method: &str, params: Value| {
+        pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &json!({"method":method,"params":params}))
+    };
+    let editor = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    let revision_text = revision.to_string();
+    let cases: Vec<(Value, bool)> = serde_json::from_str(include_str!("fixtures/reveal-addresses.json")).unwrap();
+    for field in ["view", "expected_revision"] {
+        for (value, valid) in &cases {
+            let mut params = json!({"view":source,"expected_revision":revision_text,"uuid":"00000000-0000-0000-0000-000000000000"});
+            params[field] = value.clone();
+            let error = live(h.state_mut(), "engine.execute", json!({"command":"view.reveal_schematic_object","params":params})).unwrap_err();
+            if !*valid {
+                assert_eq!(error.code(), "invalid_params", "{field} {value}: {error}");
+                assert!(error.message().contains(field), "{field} {value}: {error}");
+            } else {
+                let exact = value.as_str().unwrap();
+                let code = match field {
+                    "view" if exact != source => {
+                        assert!(error.message().starts_with(&format!("There is no open view {exact}.")), "{error}");
+                        "unavailable"
+                    }
+                    "expected_revision" if exact != revision_text => {
+                        assert_eq!(*error.details(), json!({"current_revision":revision}));
+                        "stale_revision"
+                    }
+                    _ => "not_found",
+                };
+                assert_eq!(error.code(), code, "{field} {value}: {error}");
+            }
+            assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), editor);
+            let session = &h.state().session;
+            assert_eq!(session.revision(), revision);
+            assert_eq!(session.inspect(), history);
+            assert!(std::sync::Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        }
+    }
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
 
 /// Open a real Browser row's contextual actions with separate press/release input frames.
