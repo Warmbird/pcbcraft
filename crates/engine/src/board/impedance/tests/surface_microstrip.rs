@@ -32,6 +32,40 @@ fn assert_unsupported(result: &ImpedanceResult) {
     assert_eq!((result.z0_ohm, result.zdiff_ohm, result.width_nm, result.gap_nm), (None, None, None, None));
 }
 
+struct SessionState {
+    snapshot: Arc<crate::Project>,
+    revision: u64,
+    undo: Vec<crate::HistoryEntry>,
+    redo: Vec<crate::HistoryEntry>,
+}
+
+/// Populate both Undo and Redo without changing the active stack, then snapshot all session state.
+fn capture_with_redo(session: &mut Session) -> TestResult<SessionState> {
+    let setup = session.project().and_then(|project| project.board_setup()).ok_or("missing board setup")?;
+    let mut changed = serde_json::to_value(setup)?;
+    let height = changed["stackup"]["strata"][1]["thickness_nm"].as_i64().ok_or("missing dielectric thickness")?;
+    changed["stackup"]["strata"][1]["thickness_nm"] = json!(height + 1);
+    apply_setup(session, changed);
+    session.apply("edit.undo", &serde_json::Value::Null)?;
+    assert!(!session.undo.is_empty() && !session.redo.is_empty());
+    Ok(SessionState {
+        snapshot: session.snapshot().ok_or("missing initial snapshot")?,
+        revision: session.revision(),
+        undo: session.undo.clone(),
+        redo: session.redo.clone(),
+    })
+}
+
+/// Assert that read-only commands kept the exact snapshot allocation, revision and Undo/Redo entries.
+fn assert_state_unchanged(session: &Session, before: &SessionState) -> TestResult {
+    assert_eq!(session.revision(), before.revision);
+    assert!(Arc::ptr_eq(&before.snapshot, &session.snapshot().ok_or("missing final snapshot")?));
+    assert_eq!((session.undo.len(), session.redo.len()), (before.undo.len(), before.redo.len()));
+    assert!(session.undo.iter().zip(&before.undo).all(|(after, expected)| after.same_entry(expected)));
+    assert!(session.redo.iter().zip(&before.redo).all(|(after, expected)| after.same_entry(expected)));
+    Ok(())
+}
+
 /// Compare 200 points to the independently calculated Decimal table and check monotonicity
 /// separately for each of the eight laminate/thickness combinations.
 #[test]
@@ -70,9 +104,7 @@ fn surface_microstrip_matches_reference_grid_and_is_monotone() -> TestResult {
 #[test]
 fn surface_microstrip_uses_vacuum_impedance_scale() -> TestResult {
     let (mut session, mut request) = stack(200_000, 1, 1_000_000)?;
-    let snapshot = session.snapshot().ok_or("missing initial snapshot")?;
-    let revision = session.revision();
-    let history = (session.undo.len(), session.redo.len());
+    let before = capture_with_redo(&mut session)?;
 
     request.width_nm = Some(200_000);
     let forward = query(&mut session, &request)?;
@@ -96,9 +128,7 @@ fn surface_microstrip_uses_vacuum_impedance_scale() -> TestResult {
     assert_unsupported(&outside);
     assert_eq!(outside.range.in_range, Some(false));
     assert_eq!(outside.inputs.target_z0_milliohm, Some(400_800));
-    assert_eq!(session.revision(), revision);
-    assert_eq!((session.undo.len(), session.redo.len()), history);
-    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().ok_or("missing final snapshot")?));
+    assert_state_unchanged(&session, &before)?;
     Ok(())
 }
 
@@ -107,8 +137,7 @@ fn surface_microstrip_uses_vacuum_impedance_scale() -> TestResult {
 #[test]
 fn surface_microstrip_inverse_round_trips_at_reported_width() -> TestResult {
     let (mut session, mut request) = stack(200_000, 35_000, 4_200_000)?;
-    let snapshot = session.snapshot().ok_or("missing initial snapshot")?;
-    let revision = session.revision();
+    let before = capture_with_redo(&mut session)?;
     for width in [2_400, 15_000, 110_000, 360_000, 1_200_000, 10_000_000] {
         request.width_nm = Some(width);
         let initial = query(&mut session, &request)?.z0_ohm.ok_or("missing forward impedance")?;
@@ -128,8 +157,7 @@ fn surface_microstrip_inverse_round_trips_at_reported_width() -> TestResult {
         assert_eq!(forward.z0_ohm, Some(z0));
         assert_eq!(forward.inputs.target_z0_milliohm, None);
     }
-    assert_eq!(session.revision(), revision);
-    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().ok_or("missing final snapshot")?));
+    assert_state_unchanged(&session, &before)?;
     Ok(())
 }
 
@@ -137,15 +165,7 @@ fn surface_microstrip_inverse_round_trips_at_reported_width() -> TestResult {
 #[test]
 fn surface_microstrip_inverse_respects_forward_width_ceiling() -> TestResult {
     let (mut session, mut request) = stack(10_000_000, 35_000, 4_200_000)?;
-    let setup = session.project().and_then(|project| project.board_setup()).ok_or("missing board setup")?;
-    let mut changed = serde_json::to_value(setup)?;
-    changed["stackup"]["strata"][1]["thickness_nm"] = json!(10_000_001);
-    apply_setup(&mut session, changed);
-    session.apply("edit.undo", &serde_json::Value::Null)?;
-    assert!(!session.undo.is_empty() && !session.redo.is_empty());
-    let (undo, redo) = (session.undo.clone(), session.redo.clone());
-    let snapshot = session.snapshot().ok_or("missing initial snapshot")?;
-    let revision = session.revision();
+    let before = capture_with_redo(&mut session)?;
 
     // The last legal forward width is just above 1806 mΩ. One more nanometer
     // is still inside the model's ratios, but the public command refuses it.
@@ -181,11 +201,7 @@ fn surface_microstrip_inverse_respects_forward_width_ceiling() -> TestResult {
     assert_eq!(forward.status, CalculationStatus::Ok);
     assert_eq!(forward.z0_ohm, Some(z0));
 
-    assert_eq!(session.revision(), revision);
-    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().ok_or("missing final snapshot")?));
-    assert_eq!((session.undo.len(), session.redo.len()), (undo.len(), redo.len()));
-    assert!(session.undo.iter().zip(&undo).all(|(after, before)| after.same_entry(before)));
-    assert!(session.redo.iter().zip(&redo).all(|(after, before)| after.same_entry(before)));
+    assert_state_unchanged(&session, &before)?;
     Ok(())
 }
 
@@ -194,6 +210,7 @@ fn surface_microstrip_inverse_respects_forward_width_ceiling() -> TestResult {
 #[test]
 fn surface_microstrip_refuses_first_out_of_range_input() -> TestResult {
     let (mut session, mut request) = stack(100_000, 1, 1_000_000)?;
+    let before = capture_with_redo(&mut session)?;
     for (width, supported) in [(999, false), (1_000, true), (9_999_995, true), (9_999_996, false), (10_000_001, false)] {
         request.width_nm = Some(width);
         let result = query(&mut session, &request)?;
@@ -203,14 +220,19 @@ fn surface_microstrip_refuses_first_out_of_range_input() -> TestResult {
         } else {
             assert_unsupported(&result);
         }
+        assert_state_unchanged(&session, &before)?;
     }
     for (t, dk, supported) in [(30_000, 127_999_999, true), (30_001, 127_999_999, false), (30_000, 128_000_000, false)] {
         let (mut session, request) = stack(100_000, t, dk)?;
+        let before = capture_with_redo(&mut session)?;
         let result = query(&mut session, &request)?;
         assert_eq!(result.range.in_range, Some(supported), "{t}/{dk}: {result:?}");
-        if !supported {
+        if supported {
+            assert_eq!(result.status, CalculationStatus::Ok);
+        } else {
             assert_unsupported(&result);
         }
+        assert_state_unchanged(&session, &before)?;
     }
     Ok(())
 }
@@ -220,6 +242,7 @@ fn surface_microstrip_refuses_first_out_of_range_input() -> TestResult {
 #[test]
 fn surface_microstrip_inverse_refuses_unreachable_targets() -> TestResult {
     let (mut session, request) = stack(4, 1, 4_200_000)?;
+    let before = capture_with_redo(&mut session)?;
     let mut inverse = ImpedanceRequest { mode: CalculationMode::InverseWidth, width_nm: None, ..request.clone() };
     for milliohm in [1, 1_000_000, (1_u64 << 53) + 1] {
         inverse.target_z0_milliohm = Some(milliohm);
@@ -229,6 +252,7 @@ fn surface_microstrip_inverse_refuses_unreachable_targets() -> TestResult {
         assert_eq!(result.range.in_range, Some(false));
         assert_eq!(result.inputs.target_z0_milliohm, Some(milliohm));
         assert!(result.unsupported_reason.is_some_and(|reason| reason.contains("outside")));
+        assert_state_unchanged(&session, &before)?;
     }
     let a = query(&mut session, &ImpedanceRequest { width_nm: Some(1), ..request.clone() })?.z0_ohm.ok_or("missing Z at 1 nm")?;
     let b = query(&mut session, &ImpedanceRequest { width_nm: Some(2), ..request })?.z0_ohm.ok_or("missing Z at 2 nm")?;
@@ -242,6 +266,7 @@ fn surface_microstrip_inverse_refuses_unreachable_targets() -> TestResult {
     assert_eq!(result.range.in_range, Some(true));
     assert_eq!(result.inputs.target_z0_milliohm, Some(target_milliohm));
     assert!(result.unsupported_reason.is_some_and(|reason| reason.contains("0.1%")));
+    assert_state_unchanged(&session, &before)?;
     Ok(())
 }
 
@@ -249,6 +274,7 @@ fn surface_microstrip_inverse_refuses_unreachable_targets() -> TestResult {
 #[test]
 fn surface_microstrip_keeps_preference_separate_from_solver() -> TestResult {
     let (mut session, mut request) = stack(200_000, 35_000, 4_200_000)?;
+    let before = capture_with_redo(&mut session)?;
     let default = query(&mut session, &request)?;
     assert_eq!(default.status, CalculationStatus::Ok);
     assert_eq!(default.trust, ResultTrust::Estimated);
@@ -272,5 +298,6 @@ fn surface_microstrip_keeps_preference_separate_from_solver() -> TestResult {
     assert_ne!(not_registered.model, "hammerstad-jensen");
     assert_eq!(not_registered.requested_model.as_deref(), Some("hammerstad-jensen"));
     assert!(!not_registered.range.checked && not_registered.accuracy_stated.is_none());
+    assert_state_unchanged(&session, &before)?;
     Ok(())
 }
