@@ -1,5 +1,7 @@
 use super::*;
 
+mod swap;
+
 /// Build a synthetic quad with four identical amplifier drawings and two shared supply pins.
 fn quad() -> Session {
     quad_with_pin_order(false)
@@ -12,6 +14,16 @@ fn quad_with_pin_order(reverse_second: bool) -> Session {
 
 /// Define the same alternate input function on the specified terminals of the quad.
 fn quad_with_alternates(reverse_second: bool, alternate_inputs: &[&str]) -> Session {
+    session_with_symbol(&quad_document_with_alternates(reverse_second, alternate_inputs).to_string())
+}
+
+/// Produce the native quad definition independently of session state or serialized projects.
+fn quad_document(reverse_second: bool) -> Value {
+    quad_document_with_alternates(reverse_second, &[])
+}
+
+/// Produce the native quad definition with the alternate input function on the specified terminals.
+fn quad_document_with_alternates(reverse_second: bool, alternate_inputs: &[&str]) -> Value {
     let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
     symbol["name"] = json!("Illustrative quad amplifier");
     symbol["default_value"] = json!("Quad amplifier");
@@ -39,7 +51,7 @@ fn quad_with_alternates(reverse_second: bool, alternate_inputs: &[&str]) -> Sess
             }
         }
     }
-    session_with_symbol(&symbol.to_string())
+    symbol
 }
 
 /// Place a separate package with the same exact original symbol, not another unit of an existing owner.
@@ -359,29 +371,21 @@ fn package_completion_preserves_saved_net_and_sheet_identities() {
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 }
 
-/// Sheet-scoped preview and Apply refuse a wired transfer if a meaningful net on
-/// another sheet has no saved number, even though the transfer's own net is numbered.
-#[test]
-fn package_completion_refuses_unnumbered_net_on_another_sheet() {
-    let mut session = quad();
-    place_loose(&mut session, 1, None);
-    let donor = session.project().unwrap().symbols()[1].id();
-    apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":donor,"terminal":"5"},"to":{"symbol":donor,"terminal":"6"}}));
-    let root = session.project().unwrap().sheet_target();
+/// Add a second, unrelated meaningful net and keep the original one-net registry.
+fn add_remote_net(session: &mut Session) -> Arc<crate::nets::Registry> {
     let numbered = session.project().unwrap().net_registry.clone();
     assert_eq!(numbered.records.len(), 1);
     assert!(numbered.records[0].generated_number.is_some());
 
-    apply(&mut session, sheets::CREATE_SHEET, json!({"name":"Remote"}));
+    apply(session, sheets::CREATE_SHEET, json!({"name":"Remote"}));
     let remote = session.project().unwrap().sheets().nth(1).unwrap().target;
-    apply(&mut session, crate::net_labels::ADD, json!({"sheet":remote.id(),"name":"REMOTE","style":"local","x_nm":0,"y_nm":0}));
+    apply(session, crate::net_labels::ADD, json!({"sheet":remote.id(),"name":"REMOTE","style":"local","x_nm":0,"y_nm":0}));
     assert_eq!(session.project().unwrap().net_registry.records.len(), 2);
-    let params = |revision, dry_run| json!({"scope":"sheet","sheet":root.id(),"expected_revision":revision,"dry_run":dry_run});
-    let preview = session.execute(COMPLETE_PACKAGES, &params(session.revision(), true)).unwrap();
-    assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
-    assert_eq!(preview["changes"][0]["remapped_terminals"], json!({"5":"7","6":"8"}));
+    numbered
+}
 
-    // Keep the remote label but omit its record from an otherwise valid current project.
+/// Keep the remote label but omit its record from an otherwise valid current project.
+fn reopen_without_remote_net_identity(session: &mut Session, numbered: Arc<crate::nets::Registry>) {
     let mut sparse = session.project().unwrap().clone();
     Arc::make_mut(&mut sparse.net_registry).records.retain(|record| record.id == numbered.records[0].id);
     assert_eq!(sparse.net_registry, numbered);
@@ -391,8 +395,25 @@ fn package_completion_refuses_unnumbered_net_on_another_sheet() {
     session.apply("project.rename", &json!({"name":"Before refusal"})).unwrap();
     session.apply("project.rename", &json!({"name":"Redo witness"})).unwrap();
     session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().net_registry, numbered);
+}
+
+/// Sheet-scoped preview and Apply refuse a wired transfer if a meaningful net on
+/// another sheet has no saved number, even though the transfer's own net is numbered.
+#[test]
+fn package_completion_refuses_unnumbered_net_on_another_sheet() {
+    let mut session = quad();
+    place_loose(&mut session, 1, None);
+    let donor = session.project().unwrap().symbols()[1].id();
+    apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":donor,"terminal":"5"},"to":{"symbol":donor,"terminal":"6"}}));
+    let root = session.project().unwrap().sheet_target();
+    let numbered = add_remote_net(&mut session);
+    let params = |revision, dry_run| json!({"scope":"sheet","sheet":root.id(),"expected_revision":revision,"dry_run":dry_run});
+    let preview = session.execute(COMPLETE_PACKAGES, &params(session.revision(), true)).unwrap();
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["changes"][0]["remapped_terminals"], json!({"5":"7","6":"8"}));
+    reopen_without_remote_net_identity(&mut session, numbered);
     let before = session.snapshot().unwrap();
-    assert_eq!(before.net_registry, numbered);
     let (undo, redo) = (session.undo.len(), session.redo.len());
     assert_eq!((undo, redo), (1, 1));
     let revision = session.revision();

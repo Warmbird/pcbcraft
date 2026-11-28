@@ -334,6 +334,6 @@ net resolution.
   <a name="stating-a-version"></a>[version pins](automation/command-api.md#stating-a-version) and
   <a name="error-codes"></a>[error codes](automation/command-api.md#error-codes)
 - <a name="headless-mcp"></a>[Headless MCP](automation/headless-mcp.md)
-- <a name="native-part-definitions-and-quantities"></a>[Native part and quantity commands](automation/part-commands.md)
+- <a name="native-part-definitions-and-quantities"></a>[Native part and quantity commands](automation/part-commands.md), including [swapping placed units](automation/part-commands.md#swap-placed-units)
 - [Board and connectivity commands](automation/board-commands.md)
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)

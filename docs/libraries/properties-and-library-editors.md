@@ -383,8 +383,10 @@ after disconnection. Inspection remains available; separate `ui.*` automation ha
 input lifecycle rather than the document/presentation modal gate.
 
 The new `remap_pins` action is refused by generic `app.library_edit`; existing primitive
-replacement actions keep their prior behavior. Project adoption, terminal/gate
-swapping on placed instances and native package-map editing are separate work.
+replacement actions keep their prior behavior. Placed units can be exchanged
+with `schematic.swap_units`. Project adoption of these pin remaps, swapping
+individual pins on placed instances, and native package-map editing are separate
+work.
 
 These two commands use canonical decimal **strings**, not JSON numbers, for their
 remap identities and revisions. A string contains only ASCII digits, with no sign,

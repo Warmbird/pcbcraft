@@ -443,6 +443,18 @@ To group equivalent loose units, opt in through the headless or live MCP
 command. Preview with `dry_run: true` before applying. Locked owners stay as
 placed; ordinary placement does not complete packages automatically.
 
+### Swap placed units
+
+Right-click a placed multi-unit symbol and choose **Swap Units…**, or select it
+and press **Alt+U**. Click a destination or use **Up/Down** to preview it. Review
+the pin number changes, then choose **Swap** or press **Enter**. **Esc** closes
+the dialog without applying. Both drawings and their schematic connections stay
+in place. Use **Update PCB** separately to review pad-net changes. A designator
+lock protects all units of that part. In the browser, the chooser defers projects
+with named net labels, hierarchical wiring, copper zones, or large connection
+counts to the desktop app. See [swap eligibility](libraries/symbol-schema.md#swap-placed-units)
+and the [shared command](automation/part-commands.md#swap-placed-units).
+
 ## Inspect a board beside its schematic
 
 [![Schematic and PCB Layout open side by side on the same LED flasher project.](book/images/split.png)](book/images/split.png)

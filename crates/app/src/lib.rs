@@ -90,6 +90,7 @@ mod sheet_split;
 mod sheet_text;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
+mod unit_swap;
 mod unsaved;
 mod window_commands;
 mod wire_cleanup;
@@ -163,6 +164,7 @@ const ZOOM_IN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Pl
 const ZOOM_IN_UNSHIFTED: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Equals);
 const ZOOM_OUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Minus);
 const EDIT_FIELDS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::E);
+const SWAP_SELECTED_UNIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::U);
 const COMMAND_COMMA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 /// KiCad's key for switching the display units.
 const SWITCH_UNITS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::U);
@@ -306,6 +308,7 @@ enum Dialog {
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
     /// Expanded selection properties retain their originating view and revision.
     EditFields(Box<properties::Edit>),
+    SwapUnits(Box<unit_swap::Edit>),
     /// Closing a definition or quitting protects authoring documents separately from the project.
     LibraryClose(Option<u64>),
     LibraryProperties(u64, ViewId),
@@ -374,6 +377,9 @@ pub struct PcbApp {
     remote_copper: live_control::RemoteCopper,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_unit_swap: Option<live_control::RemoteUnitSwap>,
+    unit_swap_worker: unit_swap::Worker,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
     preferences: Preferences,
@@ -942,6 +948,7 @@ impl PcbApp {
                     .and_then(|p| p.symbols().iter().find(|s| s.id() == id).and_then(|s| p.component(s)).map(|c| c.id()));
                 self.begin_footprint_assignment(component);
             }
+            SymbolAction::SwapUnits => self.begin_unit_swap(&id),
             SymbolAction::EditFields => {
                 if let Some(edit) = self.read_property_edit() {
                     self.dialog = Dialog::EditFields(Box::new(edit));
@@ -2612,6 +2619,10 @@ impl PcbApp {
             if !hierarchy_hovered && self.views.active.schematic.tool.is_none() && pressed(&EDIT_FIELDS) {
                 self.views.active.schematic.edit_requested = true;
             }
+            if self.views.active.schematic.tool.is_none() && pressed(&SWAP_SELECTED_UNIT) {
+                self.edit_selected(SymbolAction::SwapUnits);
+                return;
+            }
             // Shift+N first: an unshifted pattern also matches a shifted key.
             if pressed(&COARSER_GRID) {
                 self.cycle_grid(false);
@@ -2721,6 +2732,7 @@ impl PcbApp {
                 }
             }
             Dialog::EditFields(edit) => self.symbol_properties_dialog(ctx, *edit),
+            Dialog::SwapUnits(edit) => self.unit_swap_dialog(ctx, edit),
             Dialog::LibraryClose(id) => self.library_close_dialog(ctx, id),
             Dialog::LibraryProperties(id, view) => self.library_properties_dialog(ctx, id, view),
             Dialog::LibraryPublish(draft) => self.library_publish_dialog(ctx, draft),
@@ -2977,6 +2989,10 @@ impl PcbApp {
             self.start_remote_package_completion(ctx, request, false);
             return;
         }
+        if live_control::is_unit_swap(request.body()) {
+            self.start_remote_unit_swap(ctx, request, false);
+            return;
+        }
         let revision = self.session.revision();
         let result = request.dispatch(self, ctx);
         if let Some(live) = &self.live_control {
@@ -3082,6 +3098,7 @@ impl PcbApp {
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_package_completion(&ctx);
+            self.poll_remote_unit_swap(&ctx);
             self.poll_live_control(&ctx);
         }
         self.poll_route_previews();
@@ -3289,6 +3306,7 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     list.push(("Schematic", "Rotate symbol or hovered field", key(&ROTATE)));
     list.push(("Schematic", "Open component datasheet", "D".to_owned()));
     list.push(("Schematic", "Edit the selected symbol's fields", key(&EDIT_FIELDS)));
+    list.push(("Schematic", "Swap the selected unit", key(&SWAP_SELECTED_UNIT)));
     list.push(("Schematic", "Delete selected items or segment", "Del".to_owned()));
     list.push(("Schematic", "Cancel the current tool", "Esc".to_owned()));
     list.push(("PCB Layout", "Delete selected items", "Del or Backspace".to_owned()));

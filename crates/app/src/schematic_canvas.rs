@@ -267,6 +267,7 @@ pub(crate) enum SymbolAction {
     Mirror(pcbcraft_engine::schematic::MirrorAxis),
     EditFields,
     AssignFootprint,
+    SwapUnits,
     Delete,
 }
 
@@ -1019,15 +1020,20 @@ pub(crate) fn show(
                 ("Mirror Vertically", "Y", SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Vertical)),
                 ("Edit Fields…", "E", SymbolAction::EditFields),
                 ("Assign Footprint…", "", SymbolAction::AssignFootprint),
+                ("Swap Units…", "Alt+U", SymbolAction::SwapUnits),
                 ("Delete", "Del", SymbolAction::Delete),
             ];
-            rows.into_iter().find_map(|(label, key, action)| {
-                MenuItem::new(label)
-                    .shortcut(key)
-                    .enabled(action != SymbolAction::AssignFootprint || project.board_target().is_some())
-                    .show(ui)
-                    .then(|| Click::Edit(action, id.clone()))
-            })
+            rows.into_iter()
+                .filter(|(_, _, action)| {
+                    *action != SymbolAction::SwapUnits || project.symbols().iter().any(|s| s.id() == id && s.definition.units().len() > 1)
+                })
+                .find_map(|(label, key, action)| {
+                    MenuItem::new(label)
+                        .shortcut(key)
+                        .enabled(action != SymbolAction::AssignFootprint || project.board_target().is_some())
+                        .show(ui)
+                        .then(|| Click::Edit(action, id.clone()))
+                })
         });
         if let Some(click) = picked.and_then(|shown| shown.inner) {
             return Some(click);

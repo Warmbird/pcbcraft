@@ -1,4 +1,6 @@
-//! Explicit package completion for equivalent schematic units.
+//! Package completion and atomic exchanges of equivalent schematic unit drawings.
+
+pub(crate) mod swap;
 
 use crate::{COMPLETE_PACKAGES, CommandError, Project, Session, SymbolPlacement, Terminal, WireEndpoint};
 use serde_json::{Value, json};
@@ -147,7 +149,7 @@ impl PackageCompletionJob {
             }
             let (prepared, highest) =
                 Session::prepare_change_from_snapshot(Some(before), self.source.defer_net_reconciliation, next, |candidate, _| {
-                    candidate.rekey_nets(before, &terminals)
+                    candidate.rekey_nets(before, &terminals, "Package completion")
                 })?;
             if self.dry_run {
                 None
@@ -230,7 +232,7 @@ impl Session {
 }
 
 impl Move<'_> {
-    /// Report all part/unit transfers and terminal-number changes; the source part is retired.
+    /// Report the placement's part/unit transfer and terminal-number changes.
     fn report(&self) -> Value {
         let symbol = self.symbol;
         let terminals: BTreeMap<_, _> = self.pins.iter().filter(|(from, to)| from != to).map(|(from, to)| (from.number(), to.number())).collect();
@@ -415,41 +417,8 @@ fn plan_moves<'a>(
 /// Apply only to a detached candidate. Rewrite exact wire and generated-leg endpoints while keeping
 /// stable geometry; retire desired package choices without changing accepted board placements.
 fn transfer(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal, Terminal>) {
-    let by_symbol: BTreeMap<_, _> = moves.iter().map(|change| (change.symbol.ordinal, change)).collect();
+    let (mut next, terminals) = transfer_drawings(before, moves);
     let retired: BTreeSet<_> = moves.iter().map(|change| change.symbol.component).collect();
-    let terminals: BTreeMap<_, _> = moves.iter().flat_map(|change| change.pins.iter().copied()).filter(|(from, to)| from != to).collect();
-    let remap = |end| match end {
-        WireEndpoint::Terminal(pin) => WireEndpoint::Terminal(terminals.get(&pin).copied().unwrap_or(pin)),
-        _ => end,
-    };
-    let mut next = before.clone();
-    let units = Arc::make_mut(&mut next.units);
-    for sheet in Arc::make_mut(&mut next.sheets) {
-        if !sheet.symbols.iter().any(|symbol| by_symbol.contains_key(&symbol.ordinal)) {
-            continue;
-        }
-        for symbol in Arc::make_mut(&mut sheet.symbols) {
-            if let Some(change) = by_symbol.get(&symbol.ordinal) {
-                units.remove(&(symbol.component, symbol.unit.clone()));
-                symbol.component = change.target;
-                symbol.definition = before.components[&change.target].definition.clone();
-                symbol.unit_index = change.slot;
-                symbol.unit = symbol.definition.units[change.slot].unit_id().to_owned();
-                units.insert((symbol.component, symbol.unit.clone()), symbol.ordinal);
-            }
-        }
-        for wire in Arc::make_mut(&mut sheet.wires) {
-            wire.endpoints = wire.endpoints.map(remap);
-            // Save and reopen use canonical endpoint order only for undirected links.
-            if wire.bends.is_none() {
-                wire.endpoints.sort_unstable();
-            }
-        }
-        for leg in Arc::make_mut(&mut sheet.generated_legs) {
-            [leg.end, leg.other] = [leg.end, leg.other].map(remap);
-        }
-        sheet.connectivity = Arc::default();
-    }
     let drops_assignments = before.package_assignments().keys().any(|id| retired.contains(id));
     if before.board_target().is_some() {
         if drops_assignments || before.board.baseline.is_some() {
@@ -470,5 +439,48 @@ fn transfer(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal
         packages.definitions.retain(|key, _| used.contains(key));
     }
     Arc::make_mut(&mut next.components).retain(|id, _| !retired.contains(id));
+    (next, terminals)
+}
+
+/// Move placement ownership and remap both authored and generated wire endpoints. Clear the
+/// moving index keys as a set before insertion, since an exchange targets occupied slots.
+fn transfer_drawings(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal, Terminal>) {
+    let by_symbol: BTreeMap<_, _> = moves.iter().map(|change| (change.symbol.ordinal, change)).collect();
+    let terminals: BTreeMap<_, _> = moves.iter().flat_map(|change| change.pins.iter().copied()).filter(|(from, to)| from != to).collect();
+    let remap = |end| match end {
+        WireEndpoint::Terminal(pin) => WireEndpoint::Terminal(terminals.get(&pin).copied().unwrap_or(pin)),
+        _ => end,
+    };
+    let mut next = before.clone();
+    next.named_graph = Arc::default();
+    let units = Arc::make_mut(&mut next.units);
+    for change in moves {
+        units.remove(&(change.symbol.component, change.symbol.unit.clone()));
+    }
+    for sheet in Arc::make_mut(&mut next.sheets) {
+        if !sheet.symbols.iter().any(|symbol| by_symbol.contains_key(&symbol.ordinal)) {
+            continue;
+        }
+        for symbol in Arc::make_mut(&mut sheet.symbols) {
+            if let Some(change) = by_symbol.get(&symbol.ordinal) {
+                symbol.component = change.target;
+                symbol.definition = before.components[&change.target].definition.clone();
+                symbol.unit_index = change.slot;
+                symbol.unit = symbol.definition.units[change.slot].unit_id().to_owned();
+                units.insert((symbol.component, symbol.unit.clone()), symbol.ordinal);
+            }
+        }
+        for wire in Arc::make_mut(&mut sheet.wires) {
+            wire.endpoints = wire.endpoints.map(remap);
+            // Save and reopen use canonical endpoint order only for undirected links.
+            if wire.bends.is_none() {
+                wire.endpoints.sort_unstable();
+            }
+        }
+        for leg in Arc::make_mut(&mut sheet.generated_legs) {
+            [leg.end, leg.other] = [leg.end, leg.other].map(remap);
+        }
+        sheet.connectivity = Arc::default();
+    }
     (next, terminals)
 }

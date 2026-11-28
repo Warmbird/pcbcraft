@@ -505,6 +505,9 @@ impl PcbApp {
             Dialog::EditFields(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::SwapUnits(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::NetLabel(edit) => {
                 self.views.bind(edit.source.view());
             }

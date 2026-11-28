@@ -118,7 +118,20 @@
 
 ### Remaining scope
 
-- Manual unit swapping is not included.
+- Exchanging occupied slots is the separate unit swap below.
+
+## Unit swap
+
+### Available
+
+- [Swap Units…](../libraries/symbol-schema.md#swap-placed-units) exchanges equivalent occupied slots,
+  preserving schematic connectivity and leaving PCB changes for review; shared GUI/MCP command, preview
+  and one-step undo.
+
+### Remaining scope
+
+- Owner designator locks only; no separate unit-letter lock, individual pin swap, or PCB-to-schematic
+  back-annotation.
 
 ## Schematic annotation
 

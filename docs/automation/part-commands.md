@@ -92,3 +92,21 @@ shows it), `units` (placed schematic units), `fields` (field ID to `{name, value
 and `footprint` (`library`, `definition`, `definition_revision` and the definition's
 `name`, or null when no package is assigned). The editor's component table shows these
 rows.
+## Swap placed units
+
+Send `schematic.swap_units` with two occupied slots and the current revision:
+
+```json
+{"a":{"part_instance":"component-2","unit":"a"},"b":{"part_instance":"component-5","unit":"b"},"expected_revision":12,"dry_run":true}
+```
+
+Use the canonical `component-…` part instance ID reported by inspection (not
+the reference or symbol ID). Each slot resolves across the project, so no sheet
+parameter is needed. Both modes return `{revision, changes}` even with
+`inspect: false`. Each of the two changes names the `sheet`, `symbol`,
+`from_part`, `from_unit`, `to_part`, `to_unit` and `remapped_terminals` (changed
+pin numbers only). Neither part is retired. Repeat with `dry_run: false` or
+omit it to apply against the same revision. An intervening edit invalidates that
+revision. A read-only session refuses the command with `out_of_scope`, even for
+a dry run. The [symbol contract](../libraries/symbol-schema.md#swap-placed-units)
+describes eligibility, lock protection and board review.

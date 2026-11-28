@@ -1816,6 +1816,7 @@ fn dragging_a_symbol_preserves_connectivity_and_is_one_undo_step() {
 mod live_mcp {
     mod coordinate_properties;
     mod file_commands;
+    mod unit_swap;
 
     use std::{
         thread,
@@ -1831,6 +1832,11 @@ mod live_mcp {
 
     /// Run the MCP request on a separate thread while the real editor handles its frames.
     fn tool(harness: &mut Harness<'_, PcbApp>, connection: (u16, &str), name: &str, arguments: Value) -> Value {
+        timed_tool(harness, connection, name, arguments).0
+    }
+
+    /// Run the MCP request on a separate thread while tracking the slowest editor frame.
+    fn timed_tool(harness: &mut Harness<'_, PcbApp>, connection: (u16, &str), name: &str, arguments: Value) -> (Value, Duration) {
         thread::scope(|scope| {
             let request = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
             let worker = scope.spawn(move || {
@@ -1844,12 +1850,15 @@ mod live_mcp {
                 server.handle(request)
             });
             let deadline = Instant::now() + Duration::from_secs(6);
+            let mut max_frame = Duration::ZERO;
             while !worker.is_finished() && Instant::now() < deadline {
+                let frame = Instant::now();
                 harness.step();
+                max_frame = max_frame.max(frame.elapsed());
                 thread::sleep(Duration::from_millis(2));
             }
             assert!(worker.is_finished(), "MCP call timed out: {name}");
-            worker.join().unwrap().unwrap()["result"].clone()
+            (worker.join().unwrap().unwrap()["result"].clone(), max_frame)
         })
     }
 

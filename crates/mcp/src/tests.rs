@@ -187,6 +187,48 @@ fn bus_label_preview_and_apply_share_mcp_dispatch() {
     assert!(session.project().unwrap().net_labels().is_empty());
 }
 
+/// Two same-slot drawings can trade packages through the shared MCP dispatch.
+#[test]
+fn swap_units_preserves_dry_run_and_apply_reports_with_inspect_false() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"swap-test","documents":{
+            "library.json":r#"{"format":"pcbcraft-library/1","id":"parts-demo","name":"Test parts","license":"MIT OR Apache-2.0"}"#,
+            "symbols/dual.json":include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let search = s.execute("library.search", &json!({"query":"dual-amplifier","kind":"symbol"})).unwrap();
+    assert_eq!(search[0]["units"], json!(["a", "b"]));
+    for x in [0, 25_400_000] {
+        s.apply(
+            PLACE_SYMBOL,
+            &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+            "definition_digest":search[0]["digest"],"x_nm":x,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let before = s.snapshot().unwrap();
+    let slots = before.symbols();
+    let rev = s.revision();
+    let mut args = json!({"command":pcbcraft_engine::SWAP_UNITS,"inspect":false,"params":{
+        "a":{"part_instance":slots[0].component_id(),"unit":"a"},"b":{"part_instance":slots[1].component_id(),"unit":"a"},
+        "dry_run":true,"expected_revision":rev
+    }});
+    let preview = crate::backend::call_session(&mut s, "engine.execute", &args).unwrap();
+    assert_eq!(preview["revision"], rev);
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 2);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    args["params"]["dry_run"] = json!(false);
+    let applied = crate::backend::call_session(&mut s, "engine.execute", &args).unwrap();
+    assert_eq!(applied["changes"], preview["changes"]);
+    assert_eq!(applied["revision"], rev + 1);
+    let after = s.project().unwrap();
+    assert_eq!(after.symbols()[0].component_id(), slots[1].component_id());
+}
+
 /// An opt-in package dry run returns its report even when broad project inspection is suppressed.
 #[test]
 fn package_completion_report_survives_inspect_false() {

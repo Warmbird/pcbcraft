@@ -213,3 +213,29 @@ accepted board footprints and copper are unchanged until reviewed through
 [Update PCB](../pcb/single-board-update.md#preview-and-apply). The operation adds no
 saved format and Undo restores the previous grouping in one step. See the
 [MCP parameters and report](../automation/part-commands.md#native-part-definitions-and-quantities).
+
+### Swap placed units
+
+Use **Swap Units…** on a placed multi-unit symbol to preview and exchange its
+occupied slot with one from another part instance, on the same or another sheet.
+Both parts must use the same pinned symbol definition and revision. An exchange
+between different slots requires matching drawings and unambiguous correspondence
+of pin names, electrical types, declared alternate functions, positions and
+appearances.
+
+For example, swapping `U1 A` and `U2 B` leaves each drawing and its wires in place.
+The drawing at `U1 A` takes the `U2 B` slot and pin numbers, and vice versa. Both
+part IDs, references and footprint assignments remain; net IDs and generated names
+stay with the original connected drawings. An owner designator lock protects all
+its units. A connected shared pin, a no-connect mark or a selected alternate
+function on a terminal of a selected unit prevents the exchange, because each
+stays with its physical pin. Placed footprints require an accepted board-update
+baseline. If the swap changes net anchors, every meaningful net in the project,
+including nets on sheets untouched by the swap, must have an active identity
+record with a saved net number. Otherwise both preview and Apply refuse the
+swap without changing the project or its Undo or Redo history.
+
+The dry run and Apply use the same checks; Apply makes one undo step and adds no
+saved format. Use [Update PCB](../pcb/single-board-update.md#preview-and-apply) to
+review changed pad-net membership. The exchange itself does not edit the board.
+See the [MCP command](../automation/part-commands.md#swap-placed-units).

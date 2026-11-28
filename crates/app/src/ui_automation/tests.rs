@@ -2051,3 +2051,114 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     click_handle(&mut h, "catalog:cancel");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// Swap Units exposes scoped context-menu, destination-choice, and dialog-footer handles.
+#[test]
+fn named_swap_units_dialog_previews_cancels_and_applies_through_handles() {
+    use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, library::sources};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    h.state_mut().start_new_project_in(crate::Workspace::Schematic);
+    h.state_mut().views.active.camera = crate::canvas_camera::Camera::default();
+    h.run();
+    let mut symbol: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
+    for terminal in symbol["terminals"].as_array_mut().unwrap() {
+        match terminal["id"].as_str().unwrap() {
+            "1" | "6" => terminal["name"] = json!("OUT"),
+            "2" | "5" => terminal["name"] = json!("IN"),
+            _ => {}
+        }
+    }
+    symbol["units"][1]["drawing"] = symbol["units"][0]["drawing"].clone();
+    let session = &mut h.state_mut().session;
+    session
+        .execute(
+            sources::LOAD,
+            &json!({"source":"swap-ui-test","documents":{
+                "library.json":include_str!("../../../../examples/native-parts/library.json"),
+                "symbols/dual.json":symbol.to_string(),
+            }}),
+        )
+        .unwrap();
+    let definition = session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let digest = sources::symbol_digest(&definition).unwrap();
+    let root = session.project().unwrap().sheet_target();
+    for (unit, x) in [("a", 0_i64), ("b", 25_400_000_i64)] {
+        session
+            .apply(
+                PLACE_SYMBOL,
+                &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+                    "definition_digest":digest,"sheet":root.id(),"unit":unit,"x_nm":x,"y_nm":0,"auto_heal":false,
+                    "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let symbols = session.project().unwrap().symbols();
+    let (a, b) = (symbols[0].clone(), symbols[1].clone());
+    for (sym, from, to) in [(&a, "1", "2"), (&b, "5", "6")] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"sheet":root.id(),"from":{"symbol":sym.id(),"terminal":from},"to":{"symbol":sym.id(),"terminal":to},
+                    "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    let view = h.state().views.active.id().0;
+    let scope = format!("swap_units:{view}");
+    let menu_item = format!("canvas_menu:{view}:schematic:symbol:{}:Swap Units…", a.id());
+    let choice = format!("{scope}:choice:{}:{}", b.component_id(), b.unit_id());
+    let swap = format!("{scope}:swap");
+    let cancel = format!("{scope}:cancel");
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+
+    let open_and_pick = |h: &mut Harness<'_, PcbApp>| {
+        let at = project(h, view, 0, 0).unwrap();
+        command(h, "ui.click", json!({"window":0,"button":"right","target":{"x":at["x"],"y":at["y"]}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+        click_handle(h, &menu_item);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while command(h, "ui.at", json!({"window":0,"handle":&choice})).is_err() && Instant::now() < deadline {
+            tick(h);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(command(h, "ui.at", json!({"window":0,"handle":&choice})).is_ok());
+        assert!(command(h, "ui.at", json!({"window":0,"handle":&swap})).unwrap_err().contains("disabled"));
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:")})).unwrap();
+        assert!(handles["handles"].as_array().unwrap().iter().any(|row| row["name"] == choice && row["enabled"] == true), "{handles}");
+        assert!(handles["handles"].as_array().unwrap().iter().any(|row| row["name"] == cancel && row["enabled"] == true), "{handles}");
+        click_handle(h, &choice);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while command(h, "ui.at", json!({"window":0,"handle":&swap})).is_err() && Instant::now() < deadline {
+            tick(h);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(command(h, "ui.at", json!({"window":0,"handle":&swap})).is_ok());
+    };
+
+    open_and_pick(&mut h);
+    click_handle(&mut h, &cancel);
+    assert!(!matches!(h.state().dialog, crate::Dialog::SwapUnits(_)));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    open_and_pick(&mut h);
+    click_handle(&mut h, &swap);
+    assert!(!matches!(h.state().dialog, crate::Dialog::SwapUnits(_)));
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().symbols()[0].component_id(), b.component_id());
+    h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}

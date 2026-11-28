@@ -397,6 +397,21 @@ impl RemotePackageCompletion {
         pcbcraft_mcp::live::MAX_REPLY_BYTES
     }
 }
+
+/// A deferred unit exchange retains the authenticated request until completion or cancellation.
+#[derive(Debug)]
+pub(super) struct RemoteUnitSwap {
+    request: Request,
+    chat: bool,
+    listener: Option<Arc<AtomicBool>>,
+    pending: crate::unit_swap::Pending<Result<pcbcraft_engine::PreparedUnitSwap, pcbcraft_engine::CommandError>>,
+}
+
+/// Recognize the existing command; this changes scheduling, not the public method or reply.
+pub(super) fn is_unit_swap(body: &Value) -> bool {
+    body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::SWAP_UNITS
+}
+
 impl std::fmt::Debug for Request {
     /// Diagnostic output omits request contents and response channels.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -669,6 +684,35 @@ impl PcbApp {
         }
     }
 
+    /// Check live policy and the requested API version before capturing immutable swap input.
+    pub(super) fn start_remote_unit_swap(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        if request.expired() {
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Unit swap request expired or disconnected")));
+            return;
+        }
+        if self.remote_unit_swap.is_some() {
+            request.answer(Err(Failure::new(ErrorCode::Busy, "A live unit swap is already preparing")));
+            return;
+        }
+        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::SWAP_UNITS) {
+            request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
+            return;
+        }
+        let params = &request.body()["params"];
+        if let Err(failure) = check_deferred_version(pcbcraft_engine::SWAP_UNITS, params) {
+            request.answer(Err(failure));
+            return;
+        }
+        match self.session.unit_swap_job(&params["params"]).and_then(|job| self.unit_swap_worker.start(ctx, move || job.prepare())) {
+            Ok(pending) => {
+                let listener = self.live_control.as_ref().map(|endpoint| endpoint.stop.clone());
+                self.remote_unit_swap = Some(RemoteUnitSwap { request, chat, listener, pending });
+                ctx.request_repaint();
+            }
+            Err(error) => request.answer(Err(error.into())),
+        }
+    }
+
     /// Recheck endpoint, turn, modal, snapshot currency, reply size and commit grant immediately
     /// before atomic publication. Refused, oversized, stale or canceled runs never alter history.
     pub(super) fn poll_remote_package_completion(&mut self, ctx: &egui::Context) {
@@ -743,6 +787,59 @@ impl PcbApp {
         request.answer(result);
     }
 
+    /// Never publish a disconnected, displaced, stale or newly disallowed remote edit. An Apply
+    /// takes the socket's one publication grant after preparation, so a server timeout cannot
+    /// answer `cancelled` for a swap the editor then publishes; a dry run never takes it.
+    pub(super) fn poll_remote_unit_swap(&mut self, ctx: &egui::Context) {
+        let Some(mut live) = self.remote_unit_swap.take() else { return };
+        let valid = !live.request.expired()
+            && if live.chat {
+                self.assistant.turn_open() && self.assistant.generation() == Some(live.request.generation())
+            } else {
+                self.live_control.as_ref().is_some_and(|endpoint| {
+                    live.listener.as_ref().is_some_and(|listener| Arc::ptr_eq(listener, &endpoint.stop))
+                        && !endpoint.stop.load(Ordering::Acquire)
+                        && endpoint.current() == live.request.generation()
+                })
+            };
+        if !valid {
+            live.request.answer(Err(Failure::new(ErrorCode::Cancelled, "Unit swap request expired or disconnected")));
+            return;
+        }
+        let Some(result) = live.pending.take() else {
+            self.remote_unit_swap = Some(live);
+            ctx.request_repaint_after(Duration::from_millis(8));
+            return;
+        };
+        let revision = self.session.revision();
+        let apply = live.request.body()["params"]["params"]["dry_run"].as_bool() != Some(true);
+        let result = if live.request.expired() {
+            Err(Failure::new(ErrorCode::Cancelled, "Unit swap request expired or disconnected"))
+        } else if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::SWAP_UNITS) {
+            Err(Failure::new(ErrorCode::Unavailable, reason))
+        } else {
+            let authority = &live.request.authority;
+            let deadline = live.request.deadline;
+            result.map_err(|error| Failure::new(ErrorCode::Unavailable, error)).and_then(|reply| {
+                let ready = reply?;
+                if apply && !authority.grant_commit(deadline) {
+                    return Err(Failure::new(ErrorCode::Cancelled, "Unit swap request expired or disconnected before publication"));
+                }
+                self.session.finish_unit_swap(ready, apply).map_err(Failure::from)
+            })
+        };
+        if self.session.revision() != revision {
+            self.views.sync(&self.session);
+            self.message = None;
+            self.file_notice = Some(if live.chat { "Swap Units by the Assistant" } else { "Swap Units through MCP" }.into());
+            if live.chat {
+                self.assistant.note("Edited: Swap Units. Undo reverts it.".into());
+            }
+            self.repaint_editors(ctx);
+        }
+        live.request.answer(result);
+    }
+
     /// Serve the in-app chat's endpoint on the editor thread while a message is being answered:
     /// run the tool calls the person answered, then gate the next request. Reading and allowed commands run through the same
     /// dispatcher as live MCP, with its refusals; the rest wait in the chat for Allow or Deny.
@@ -804,6 +901,10 @@ impl PcbApp {
         }
         if self.defer_package_completion(request.body()) {
             self.start_remote_package_completion(ctx, request, true);
+            return;
+        }
+        if is_unit_swap(request.body()) {
+            self.start_remote_unit_swap(ctx, request, true);
             return;
         }
         let revision = self.session.revision();
@@ -1112,6 +1213,76 @@ mod tests {
         }
     }
 
+    /// A remote swap Apply holds the socket's publication grant, so a later server timeout waits
+    /// for the editor's answer; a dry run never takes it, and a cancelled request cannot publish.
+    #[test]
+    fn unit_swap_apply_takes_the_live_commit_grant() {
+        use pcbcraft_engine::{PLACE_SYMBOL, SWAP_UNITS, library::sources};
+
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({})).unwrap();
+        app.session
+            .execute(
+                sources::LOAD,
+                &json!({"source":"swap-test","documents":{
+                    "library.json":include_str!("../../../examples/native-parts/library.json"),
+                    "symbols/dual.json":include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+                }}),
+            )
+            .unwrap();
+        let definition = app.session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+        let digest = sources::symbol_digest(&definition).unwrap();
+        for x in [0, 25_400_000] {
+            app.session
+                .apply(
+                    PLACE_SYMBOL,
+                    &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+                            "definition_digest":digest,"x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}),
+                )
+                .unwrap();
+        }
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let parts: Vec<_> = before.symbols().iter().map(|symbol| symbol.component_id()).collect();
+        for (dry_run, cancelled) in [(true, false), (false, true), (false, false)] {
+            let body = json!({"method":"engine.execute","params":{"command":SWAP_UNITS,"inspect":false,"params":{
+                "a":{"part_instance":parts[0],"unit":"a"},"b":{"part_instance":parts[1],"unit":"a"},
+                "expected_revision":revision,"dry_run":dry_run}}});
+            let (r, reply, authority) = super::copper_tests::request(&app, body);
+            app.start_remote_unit_swap(&ctx, r, false);
+            if cancelled {
+                authority.cancel();
+            }
+            let until = Instant::now() + Duration::from_secs(10);
+            let answer = loop {
+                app.poll_remote_unit_swap(&ctx);
+                if let Ok(answer) = reply.try_recv() {
+                    break answer;
+                }
+                assert!(Instant::now() < until, "the unit swap did not finish");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert!(app.remote_unit_swap.is_none());
+            app.unit_swap_worker.wait_idle(Duration::from_secs(10));
+            if dry_run || cancelled {
+                if cancelled {
+                    assert_eq!(answer["code"], "cancelled", "{answer}");
+                } else {
+                    assert_eq!(answer["result"]["revision"], revision, "{answer}");
+                }
+                assert_eq!(authority.next_wait(Instant::now()), None);
+                assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            } else {
+                assert_eq!(answer["result"]["revision"], revision + 1, "{answer}");
+                assert_eq!(authority.next_wait(Instant::now()), Some(ACCEPT_POLL));
+                app.session.apply("edit.undo", &Value::Null).unwrap();
+                assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            }
+        }
+    }
+
     /// A silent peer must not hold up a valid request until the authentication timeout.
     #[test]
     fn accepts_authenticated_requests_while_another_peer_is_silent() -> io::Result<()> {
@@ -1264,7 +1435,7 @@ mod copper_tests {
         (app, ctx, body)
     }
     /// Keep the request's response and cancellation authority available for failure-path tests.
-    fn request(app: &PcbApp, body: Value) -> (Request, Receiver<Value>, Arc<RequestAuthority>) {
+    pub(super) fn request(app: &PcbApp, body: Value) -> (Request, Receiver<Value>, Arc<RequestAuthority>) {
         let (reply, receive) = mpsc::sync_channel(1);
         let authority = Arc::new(RequestAuthority::default());
         (

@@ -103,6 +103,7 @@ selection action.
 | Q | No-connect | Pointer over a pin lead or open wire end: marks it no-connect. Elsewhere on the canvas: starts the no-connect tool, which then marks the next clicked target. No active tool; pointer on the canvas. |
 | Delete / Backspace | Delete | Removes the selection; on a hovered or selected net label, text note or sheet symbol removes that item instead. With the wire tool active, Backspace removes the last placed vertex (see below). |
 | Esc | Cancel | Cancels the active tool first; with no tool, clears the selection. Panels and popups get it first (order above). |
+| Alt+U | Swap units | With one symbol selected and no active tool, opens Swap Units. A placed multi-unit symbol is required to choose a swap. Up/Down preview, Enter applies a successful preview, and Esc cancels. |
 | Alt+Backspace | Leave sheet | Returns from a subsheet to its parent. |
 
 ## Keys while a schematic tool is running
@@ -138,6 +139,7 @@ listed beside it.
 | R | `PcbApp::shortcuts` → `rotate_requested` or the active tool's turns; `net_labels.rs` rotates a placing/hovered label; `Click::RotateField` rotates a field | `tests/grab.rs` (pickup rotation), `tests/net_labels.rs` |
 | X, Y | `PcbApp::shortcuts` → `mirror_requested` → `SymbolAction::Mirror`, or `schematic.mirror_items` for a multi-item selection | `tests/mirror.rs` (`x_and_y_mirror_hovered_symbols…`, `box_selected_groups_mirror…`) |
 | E | `PcbApp::shortcuts` → `edit_requested`; labels/sheets route through `net_labels.rs`/`hierarchy.rs` `Action::Properties`/`Edit` | `tests/net_labels.rs`, `tests/hierarchy.rs` |
+| Alt+U | `PcbApp::shortcuts` → `SymbolAction::SwapUnits`; the dialog handles Up/Down, Enter and Esc in `unit_swap.rs` | `swap_units_editor_keyboard_and_large_chooser` |
 | D | `PcbApp::shortcuts` → `datasheet_requested` → `open_datasheet` | — |
 | Q | `schematic_canvas.rs` → `Click::BeginNoConnect`/`NoConnect` | `tests/no_connect.rs` |
 | Delete/Backspace | `PcbApp::shortcuts` → `delete_selection`; labels/sheets route through `net_labels.rs`/`hierarchy.rs` `Action::Delete` | — |

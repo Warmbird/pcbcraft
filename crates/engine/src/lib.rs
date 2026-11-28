@@ -29,6 +29,7 @@ pub mod netlist;
 pub mod nets;
 pub mod no_connect;
 pub mod package_completion;
+pub use package_completion::swap::{PreparedUnitSwap, UnitSwapJob};
 pub mod parameters;
 pub mod part_authoring;
 pub mod part_groups;
@@ -292,6 +293,7 @@ enum ParamKind {
     ParameterScope,
     /// `none`, `sheet` or `project` for opt-in package completion.
     PackageScope,
+    SwapUnitTarget,
     /// A parameter name: an ASCII letter, then letters, digits and `_`.
     ParameterName,
     /// A bounded parameter value, or null to remove it.
@@ -495,6 +497,7 @@ impl ParamKind {
             }
             Self::ParameterScope => json!({"type":"string", "enum":["project","sheet"]}),
             Self::PackageScope => json!({"type":"string", "enum":["none","sheet","project"], "default":"none"}),
+            Self::SwapUnitTarget => package_completion::swap::target_schema(),
             Self::ParameterName => json!({"type":"string", "pattern":"^[A-Za-z][A-Za-z0-9_]*$", "maxLength":parameters::MAX_NAME_LEN}),
             Self::ParameterValue => json!({"type":["string","null"], "maxLength":parameters::MAX_VALUE_LEN}),
             Self::ParameterText => json!({"type":"string", "maxLength":parameters::MAX_TEXT_LEN}),
@@ -971,6 +974,7 @@ impl ParamKind {
             Self::SheetTemplate if value.is_null() || serde_json::from_value::<sheets::template::TemplateRef>(value.clone()).is_ok() => Ok(()),
             Self::ParameterScope if matches!(value.as_str(), Some("project" | "sheet")) => Ok(()),
             Self::PackageScope if matches!(value.as_str(), Some("none" | "sheet" | "project")) => Ok(()),
+            Self::SwapUnitTarget if package_completion::swap::valid_target(value) => Ok(()),
             Self::ParameterName if value.as_str().is_some_and(parameters::valid_name) => Ok(()),
             Self::LogicalPartTerminal if no_connect::Target::parse(value).is_some() => Ok(()),
             Self::LogicalPartTerminal => Err("must be a logical {part, terminal} address"),
@@ -1048,6 +1052,7 @@ impl ParamKind {
             Self::Orientation => Err("must be landscape or portrait"),
             Self::ParameterScope => Err("must be project or sheet"),
             Self::PackageScope => Err("must be none, sheet or project"),
+            Self::SwapUnitTarget => Err("must contain a component-N part_instance address and a native unit ID"),
             Self::ParameterName => Err("must be 1 to 64 ASCII letters, digits and _, starting with a letter"),
             Self::ParameterValue => Err("must be a string of at most 1000 bytes, or null"),
             Self::ParameterText => Err("must be a string of at most 4096 bytes"),
@@ -1178,6 +1183,8 @@ pub const PLACE_RESISTOR: &str = "schematic.place_resistor";
 pub const PLACE_UNIT: &str = "schematic.place_unit";
 /// Complete equivalent loose units into packages only with an explicit sheet or project scope.
 pub const COMPLETE_PACKAGES: &str = "schematic.complete_packages";
+/// Exchange two placed units of different part instances; supports validated dry runs.
+pub const SWAP_UNITS: &str = "schematic.swap_units";
 
 /// Place a new part from a native symbol and select its initial schematic unit.
 pub const PLACE_SYMBOL: &str = "schematic.place_symbol";
@@ -1809,6 +1816,17 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::SheetId,
             },
             Param { required: false, name: "dry_run", summary: "Report the transfers without applying them", kind: ParamKind::Flag },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: SWAP_UNITS,
+        title: "Swap Units",
+        summary: "Exchange two compatible occupied package slots, keeping the drawings and their nets in place. Undoable.",
+        params: &[
+            Param { required: true, name: "a", summary: "First placed part instance and unit", kind: ParamKind::SwapUnitTarget },
+            Param { required: true, name: "b", summary: "Second placed part instance and unit", kind: ParamKind::SwapUnitTarget },
+            Param { required: false, name: "dry_run", summary: "Report both transfers without applying them", kind: ParamKind::Flag },
             EXPECTED_REVISION,
         ],
     },
@@ -4170,6 +4188,7 @@ impl Session {
             | PLACE_SYMBOL
             | PLACE_UNIT
             | COMPLETE_PACKAGES
+            | SWAP_UNITS
             | part_instances::PLACE_PART
             | part_instances::SET_PART
             | part_instances::SET_FIELDS
@@ -4460,6 +4479,9 @@ impl Session {
         if id == COMPLETE_PACKAGES {
             return self.complete_packages(params);
         }
+        if id == SWAP_UNITS {
+            return self.swap_units(params);
+        }
         if id == PREVIEW_ASSEMBLY_PROFILE {
             self.validate_project_command(id, params)?;
             return self.preview_assembly_profile(params);
@@ -4599,6 +4621,10 @@ impl Session {
         }
         if id == COMPLETE_PACKAGES {
             self.complete_packages(params)?;
+            return Ok(self.revision);
+        }
+        if id == SWAP_UNITS {
+            self.swap_units(params)?;
             return Ok(self.revision);
         }
         if id == part_instances::SET_FIELDS {
@@ -4830,6 +4856,7 @@ impl Session {
                 | PLACE_SYMBOL
                 | PLACE_UNIT
                 | COMPLETE_PACKAGES
+                | SWAP_UNITS
                 | part_instances::PLACE_PART
                 | part_instances::SET_PART
                 | part_instances::SET_FIELDS

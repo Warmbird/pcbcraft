@@ -158,9 +158,9 @@ them, and the records above leave room to add them later.
 
 - **A separate logical record.** This would split terminals and units out of the
   symbol. Stable terminal IDs already give pin maps and connectivity what they
-  need. A separate record becomes useful once one symbol needs several
-  drawings, or pin and unit swapping is supported. Stable terminal IDs make a
-  later split possible but don't make it automatic. Adopting it needs its own
+  need, including for exchanging placed units. A separate record could become
+  useful for several drawings of one symbol or for individual pin swapping.
+  Stable terminal IDs make a later split possible but don't make it automatic. Adopting it needs its own
   compatibility review of the codec, existing pinned symbols, connections and
   no-op saves. Until then, simple parts never show the user a "logical" layer.
 - **Part inheritance.** This deferral is a proposal for the #217 participants to
