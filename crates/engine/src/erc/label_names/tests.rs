@@ -95,19 +95,21 @@ fn every_spelling_and_power_names_join_one_case_only_finding() {
         json!({"sheet":main.id(),"library":"power","definition":"gnd","definition_revision":definition.revision(),"definition_digest":digest,"x_nm":at.x_nm,"y_nm":at.y_nm}),
     );
     label(&mut s, main, "gnd", "local", 40 * G);
+    label(&mut s, main, "GND", "local", 50 * G);
     let report = s.project().unwrap().check_label_names();
     assert_eq!(report.findings.iter().map(|finding| finding.key.as_str()).collect::<Vec<_>>(), ["case_only_names/clk", "case_only_names/gnd"]);
     assert_eq!(names(&report.findings[0]), ["CLK", "Clk", "clk"]);
     assert_eq!(report.findings[0].total_names, 3);
     let gnd = &report.findings[1];
     assert_eq!(names(gnd), ["GND", "gnd"]);
-    assert_eq!(gnd.names[0].placements[0].source, Source::Power);
-    assert_eq!(gnd.names[0].placements[0].at, at);
+    let power = &gnd.names[0].placements[1];
+    assert_eq!(gnd.names[0].placements[0].source, Source::Local);
+    assert_eq!(power.source, Source::Power);
+    assert_eq!(power.at, at);
 }
 
 /// One local/global finding per name, however many sheets use it: two local EN labels on
-/// two sheets and one global EN give one finding listing all three placements. A power
-/// symbol of the same name as a local label is not a global label.
+/// two sheets and one global EN give one finding listing all three placements.
 #[test]
 fn one_local_global_finding_per_name_across_sheets() {
     let (mut s, main, second) = session();
@@ -120,6 +122,28 @@ fn one_local_global_finding_per_name_across_sheets() {
     assert_eq!(placements.total_placements, 3);
     let sources = placements.placements.iter().map(|at| at.source).collect::<Vec<_>>();
     assert_eq!(sources, [Source::Local, Source::Local, Source::Global]);
+}
+
+/// The report retains sixteen placements at the boundary, then reports a precise omitted count.
+#[test]
+fn erc_reports_the_placement_limit_and_preserves_total() {
+    let (mut s, main, second) = session();
+    label(&mut s, second, "EN", "global", 0);
+    for x in 0..15 {
+        label(&mut s, main, "EN", "local", x * 10 * G);
+    }
+    for total in [16, 17] {
+        if total == 17 {
+            label(&mut s, main, "EN", "local", 150 * G);
+        }
+        let ran = s.execute(RUN, &json!({})).unwrap();
+        let report = &ran["erc_report"]["rules"][2]["result"]["label_names"];
+        assert_eq!(report["truncated"], total > 16);
+        assert_eq!(report["total_findings"], 1);
+        let usage = &report["findings"][0]["names"][0];
+        assert_eq!(usage["total_placements"], total);
+        assert_eq!(usage["placements"].as_array().unwrap().len(), 16);
+    }
 }
 
 /// The ERC run carries the rule third, with the same findings as the direct check, and a run
