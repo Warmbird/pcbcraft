@@ -141,6 +141,27 @@ class LibrarySchemaTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, r"Unicode scalar values|does not match"):
                             checker.validate([], [source])
 
+    def test_offline_release_decoder_rejects_surrogates_inside_enclosed_native(self):
+        base_native = json.dumps(self.symbol)
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            path = source / "symbols" / "resistor.pcrelease.json"
+            path.parent.mkdir()
+            for escape in (r"\ud800", r"\udc00", r"\udc00\ud800"):
+                with self.subTest(escape=escape):
+                    bad_native = base_native.replace('"name": "Resistor"', f'"name": "Bad {escape}"')
+                    self.assertNotEqual(bad_native, base_native)
+                    release = {"format": checker.RELEASE_FORMAT, "change": {"reason": "other", "note": "Check native"},
+                               "native": bad_native}
+                    path.write_text(json.dumps(release), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "Unicode scalar values"):
+                        checker.validate([], [source])
+            good_native = base_native.replace('"name": "Resistor"', r'"name": "Good \ud83d\ude00"')
+            release = {"format": checker.RELEASE_FORMAT, "change": {"reason": "other", "note": "Check native"},
+                       "native": good_native}
+            path.write_text(json.dumps(release), encoding="utf-8")
+            checker.validate([], [source])
+
     def test_release_note_schema_matches_runtime_contract(self):
         validator = self.checks[checker.RELEASE_SCHEMA]
         cases_path = ROOT / "crates/engine/tests/fixtures/library-release-notes.json"

@@ -228,7 +228,8 @@ fn catalog_refresh_visits_each_key_once_at_file_limit() {
     let before = session.libraries().generation();
     assert_eq!(session.libraries().history["local"].seen.len(), MAX_KNOWN_REVISIONS);
     assert_eq!(session.libraries().highest_revision("local-demo", Kind::Symbol, "first-0"), 2);
-    assert!(session.libraries().item(&first.items()[0].key).is_err());
+    let missing = session.libraries().item(&first.items()[0].key).unwrap_err();
+    assert!(missing.contains("Unavailable Symbol"), "{missing}");
     // At the exact cap, a known key is still allowed, but one new key refuses atomically.
     session.install_library_source("local", disjoint.clone()).unwrap();
     let mut overflow = documents();
@@ -239,6 +240,35 @@ fn catalog_refresh_visits_each_key_once_at_file_limit() {
     assert_eq!(session.libraries().generation(), before + 1);
     assert_eq!(session.libraries().history["local"].seen.len(), MAX_KNOWN_REVISIONS);
     assert!(session.libraries().item(&disjoint.items()[0].key).is_ok());
+}
+
+/// Release wrappers must refuse unpaired UTF-16 surrogate escapes inside the enclosed native JSON,
+/// matching the offline schema checker, while accepting valid surrogate pairs.
+#[test]
+fn release_wrapper_rejects_unpaired_surrogates_inside_enclosed_native() {
+    use super::super::revision_change::{Change, Reason};
+    let change = Change { reason: Reason::Other, note: "Check enclosed surrogate escapes".into() };
+    for (escape, expected_err) in
+        [(r"\ud800", "lone leading surrogate"), (r"\udc00", "unexpected trailing surrogate"), (r"\udc00\ud800", "unexpected trailing surrogate")]
+    {
+        let mut files = documents();
+        files.remove("symbols/resistor.json");
+        files.remove("footprints/resistor.json");
+        let native = SYMBOL.replace(r#""name":"Resistor""#, &format!(r#""name":"Bad {escape}""#));
+        files.insert("symbols/resistor.pcrelease.json".into(), change.encode_record(&native).unwrap());
+        let source = NativeSource::load(&files).unwrap();
+        assert!(source.items().is_empty(), "expected refusal for {escape}");
+        assert!(source.problems().iter().any(|problem| problem.contains(expected_err)), "expected {expected_err:?} in {:?}", source.problems());
+    }
+    let mut files = documents();
+    files.remove("symbols/resistor.json");
+    files.remove("footprints/resistor.json");
+    let native = SYMBOL.replace(r#""name":"Resistor""#, r#""name":"Good \ud83d\ude00""#);
+    files.insert("symbols/resistor.pcrelease.json".into(), change.encode_record(&native).unwrap());
+    let source = NativeSource::load(&files).unwrap();
+    assert!(source.problems().is_empty(), "{:?}", source.problems());
+    assert_eq!(source.items().len(), 1);
+    assert_eq!(source.items()[0].name, "Good 😀");
 }
 
 /// Failed/stale placements and conflicting pinned definitions leave the exact project/history intact.

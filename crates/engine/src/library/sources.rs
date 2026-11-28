@@ -385,6 +385,12 @@ impl Item {
         self.change.as_ref()
     }
 
+    /// Fingerprint the normalized native record together with any release metadata once at load time.
+    pub(super) fn record_digest(canonical: &Value, change: &Option<super::revision_change::Change>) -> Result<[u8; 32], String> {
+        let record = serde_json::to_vec(&(canonical, change)).map_err(|error| error.to_string())?;
+        Ok(Sha256::digest(record).into())
+    }
+
     /// A source cannot replace either the native content or the reason at a fixed address.
     fn same_source_record(&self, other: &Self) -> bool {
         self.record_digest == other.record_digest
@@ -630,8 +636,7 @@ impl NativeSource {
         let change = decoded.map(|(change, _)| change);
         // The typed parser has normalized the native record; fingerprint it with its metadata
         // once at load time, not when the editor installs a prepared source snapshot.
-        let record = serde_json::to_vec(&(&canonical, &change)).map_err(|error| error.to_string())?;
-        let record_digest = Sha256::digest(record).into();
+        let record_digest = Item::record_digest(&canonical, &change)?;
         Ok(Item { key, name, license, file: file.into(), definition, canonical, record_digest, change })
     }
 }

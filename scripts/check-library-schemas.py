@@ -60,6 +60,18 @@ def distinct_object(pairs):
     return result
 
 
+def parse_json(text):
+    """Parse JSON while rejecting duplicate keys and unpaired UTF-16 surrogate escapes."""
+    value = json.loads(text, object_pairs_hook=distinct_object)
+    # Python's JSON reader permits lone surrogate escapes; Rust strings and the
+    # native wire contract require Unicode scalars. Valid surrogate pairs combine.
+    try:
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("JSON text must contain only Unicode scalar values") from error
+    return value
+
+
 def read_json(path):
     """Bound regular native records to the source loader's per-file limit."""
     if path.is_symlink() or not path.is_file():
@@ -68,7 +80,7 @@ def read_json(path):
         data = source.read(1024 * 1024 + 1)
     if len(data) > 1024 * 1024:
         raise ValueError(f"{path}: native record exceeds 1 MiB")
-    return json.loads(data.decode("utf-8"), object_pairs_hook=distinct_object)
+    return parse_json(data.decode("utf-8"))
 
 
 def validators():
@@ -101,14 +113,7 @@ def validate(paths, sources):
                 if directory is not None and not path.name.endswith(RELEASE_SUFFIX):
                     raise ValueError(f"Release records require the {RELEASE_SUFFIX} suffix")
                 checks[RELEASE_SCHEMA].validate(value)
-                # Python's JSON reader permits lone surrogate escapes; Rust strings and the
-                # native wire contract require Unicode scalars. Valid surrogate pairs combine.
-                try:
-                    value["change"]["note"].encode("utf-8")
-                    value["native"].encode("utf-8")
-                except UnicodeEncodeError as error:
-                    raise ValueError("Release text must contain only Unicode scalar values") from error
-                value = json.loads(value["native"], object_pairs_hook=distinct_object)
+                value = parse_json(value["native"])
             format_tag = value.get("format") if isinstance(value, dict) else None
             if not isinstance(format_tag, str) or format_tag not in FORMATS:
                 raise ValueError("Unsupported native record format")

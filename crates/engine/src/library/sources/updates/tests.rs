@@ -233,7 +233,9 @@ fn same_registration_metadata_refresh_refuses_adoption_without_editing() {
                 documents.insert(wrapped.into(), "not a native item".into());
             }
             session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
-            assert!(session.execute(PREVIEW_ADOPTION, &params).is_err());
+            assert!(
+                matches!(session.execute(PREVIEW_ADOPTION, &params), Err(CommandError::InvalidParams(message)) if message.contains("Matches source"))
+            );
             if !malformed {
                 // Reappearance alone is allowed. Omit it again before sending divergent text.
                 documents.insert(wrapped.into(), unchanged);
