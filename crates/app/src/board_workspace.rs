@@ -252,14 +252,34 @@ impl PcbApp {
                 menu_check: None,
             })
             .collect();
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let fanout = RibbonTool {
+            icon: ToolIcon::Via,
+            label: "Preview Peripheral Fan-Out",
+            description: "Preview outward track and through-via pairs for the selected footprint",
+            shortcut: "",
+            enabled: selected && idle && !editing && !self.views.active.board.tracks.committing(),
+            active: false,
+            menu_check: None,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (commands, alignment_start) = ([delete, merge, fanout], 6);
+        // The desktop queue uses a background thread. Its browser fallback executes copper
+        // batches on the UI thread, so don't offer full-document fan-out validation there.
+        #[cfg(target_arch = "wasm32")]
+        let (commands, alignment_start) = ([delete, merge], 5);
+        let menu: Vec<_> = commands.into_iter().chain(aligns).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
             Some(2) => self.views.active.board.flip_requested = true,
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
-            Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(5) => self.preview_selected_fanout(),
+            Some(index) if (alignment_start..alignment_start + ALIGNMENTS.len()).contains(&index) => {
+                self.align_footprints(ALIGNMENTS[index - alignment_start].1);
+            }
             _ => {}
         }
     }

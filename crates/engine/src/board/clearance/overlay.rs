@@ -55,13 +55,30 @@ fn rule_key(id: ObstacleId) -> String {
 /// Disposable query data, never authored geometry or an authorization to publish an edit.
 /// The source index remains immutable and the overlay has bounded capacity.
 pub struct Overlay<'a> {
-    query: &'a ClearanceQuery,
+    query: Query<'a>,
     changed: BTreeMap<usize, Option<Object>>,
     added: BTreeMap<Uuid, Object>,
     added_from: BTreeMap<Uuid, Option<usize>>,
     identity: Arc<()>,
     generation: u64,
     limit: usize,
+}
+
+enum Query<'a> {
+    Borrowed(&'a ClearanceQuery),
+    Shared(Arc<ClearanceQuery>),
+}
+
+impl std::ops::Deref for Query<'_> {
+    type Target = ClearanceQuery;
+
+    /// Access the same immutable query whether borrowed by a gesture or owned by a continuation.
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(query) => query,
+            Self::Shared(query) => query,
+        }
+    }
 }
 
 impl ClearanceQuery {
@@ -72,15 +89,21 @@ impl ClearanceQuery {
 
     /// Bind capacity to the owner of the disposable work.
     fn overlay_with_limit(&self, limit: usize) -> Overlay<'_> {
-        Overlay {
-            query: self,
-            changed: BTreeMap::new(),
-            added: BTreeMap::new(),
-            added_from: BTreeMap::new(),
-            identity: Arc::new(()),
-            generation: 0,
-            limit,
-        }
+        Overlay::new(Query::Borrowed(self), limit)
+    }
+}
+
+impl Overlay<'static> {
+    /// Retain the immutable query across batches without rebuilding the small overlay.
+    pub(crate) fn shared(query: Arc<ClearanceQuery>, limit: usize) -> Self {
+        Self::new(Query::Shared(query), limit)
+    }
+}
+
+impl<'a> Overlay<'a> {
+    /// Initialise an empty, bounded overlay with private gesture identity.
+    fn new(query: Query<'a>, limit: usize) -> Self {
+        Self { query, changed: BTreeMap::new(), added: BTreeMap::new(), added_from: BTreeMap::new(), identity: Arc::new(()), generation: 0, limit }
     }
 }
 

@@ -759,6 +759,20 @@ fn outline_anchors(contour: &Contour) -> [Point; 4] {
 }
 
 impl Outline {
+    /// Build a reusable spatial index of outline edges for repeated clearance queries.
+    pub(super) fn edge_tree(&self) -> super::clearance::index::Tree {
+        let bounds = self
+            .edges
+            .iter()
+            .map(|edge| {
+                let (x0, x1) = (edge.start.x_nm.min(edge.end.x_nm) as f64, edge.start.x_nm.max(edge.end.x_nm) as f64);
+                let (y0, y1) = (edge.start.y_nm.min(edge.end.y_nm) as f64, edge.start.y_nm.max(edge.end.y_nm) as f64);
+                [x0, y0, x1, y1]
+            })
+            .collect();
+        super::clearance::index::Tree::new(bounds)
+    }
+
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
         if self.polygons.is_empty() {
@@ -826,6 +840,22 @@ impl Outline {
             .boolean(&board, Operation::Difference)
             .map_err(|error| error.to_string())?;
         Ok((board, holes))
+    }
+
+    /// Equivalent to [`Self::allows_copper`], querying only edges whose bounds reach within
+    /// `clearance_nm` of `contour` via a prebuilt [`Self::edge_tree`].
+    pub(super) fn allows_copper_indexed(&self, tree: &super::clearance::index::Tree, contour: &Contour, clearance_nm: i64) -> bool {
+        if self.polygons.is_empty() {
+            return true;
+        }
+        let clearance = clearance_nm.max(0) as f64;
+        for index in tree.candidates(contour.bounds(), clearance) {
+            let (gap, penetrates) = self.edges[index].measure(contour);
+            if penetrates || gap < clearance_nm as f64 {
+                return false;
+            }
+        }
+        self.contains(contour)
     }
 
     /// Whether every core anchor of the copper lies on the board. A point is on the board when

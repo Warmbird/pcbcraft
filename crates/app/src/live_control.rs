@@ -507,6 +507,15 @@ impl PcbApp {
                 .is_some_and(|command| command == APPLY_FOOTPRINT_REVISION || can_prepare_copper_edit(command, &call["params"]))
     }
 
+    /// Pure fan-out preview reads only the immutable snapshot like project inspection; all
+    /// effects still honor the normal editor restrictions at admission and publication.
+    fn remote_copper_refusal(&mut self, ctx: &egui::Context, command: &str, params: &Value) -> Option<String> {
+        if pcbcraft_engine::board::fanout::is_preview(command, params) {
+            return None;
+        }
+        (LiveEditor { app: self, ctx }).refusal(command)
+    }
+
     /// Capture a read-only preparation job after policy checks, without executing a mutation.
     pub(super) fn start_remote_copper(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
         let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
@@ -520,7 +529,7 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
-        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(&command) {
+        if let Some(reason) = self.remote_copper_refusal(ctx, &command, &request.body()["params"]["params"]) {
             request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
             return;
         }
@@ -574,7 +583,7 @@ impl PcbApp {
         {
             let revision = self.session.revision();
             let command = request.body()["params"]["command"].as_str().unwrap_or_default();
-            let refusal = (LiveEditor { app: self, ctx }).refusal(command);
+            let refusal = self.remote_copper_refusal(ctx, command, &request.body()["params"]["params"]);
             let subject = edit_subject(command);
             let obsolete_message = || format!("{subject} canceled or project changed");
             let result = if request.expired() {
@@ -1454,6 +1463,107 @@ mod copper_tests {
             assert!(!app.remote_copper.queue.busy());
         }
     }
+    /// Fan-out uses the remote worker even for preview. Read-only results pass the modal
+    /// guard; expired or preempted edits cannot publish, and a fresh Apply needs one Undo.
+    #[test]
+    fn deferred_fanout_matches_preview_and_needs_current_commit_grant() {
+        use engine::board::fanout::FANOUT;
+        use pcbcraft_engine as engine;
+        use pcbcraft_mcp::{Backend, Headless};
+
+        let (mut app, ctx, body) = fixture();
+        let board = body["params"]["params"]["board"].clone();
+        let apply = |s: &mut Session, command, mut args: Value| {
+            args["expected_revision"] = json!(s.revision());
+            s.apply(command, &args).unwrap();
+        };
+        for x_nm in [0, 10_000_000] {
+            apply(&mut app.session, engine::PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":0}));
+            let symbol = app.session.project().unwrap().symbols().last().unwrap().id();
+            apply(
+                &mut app.session,
+                engine::PLACE_FOOTPRINT,
+                json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":0}),
+            );
+        }
+        let symbols = app.session.project().unwrap().symbols();
+        let connection = json!({"from":{"symbol":symbols[0].id(),"terminal":"1"},"to":{"symbol":symbols[1].id(),"terminal":"1"}});
+        apply(&mut app.session, engine::CONNECT_PINS, connection);
+        apply(&mut app.session, engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+        let view = app.session.project().unwrap().boards().next().unwrap();
+        let footprint = view.footprints().find(|f| f.position.x_nm == 0).unwrap().id;
+        let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let p = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
+        let points = [p(-5_000_000, -5_000_000), p(15_000_000, -5_000_000), p(15_000_000, 5_000_000), p(-5_000_000, 5_000_000)];
+        let before_outline = app.session.snapshot().unwrap();
+        apply(&mut app.session, engine::ADD_DRAWING, json!({"layer":layer,"points":points,"closed":true}));
+        let snapshot = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let params = |dry_run| json!({"board":board,"footprint":footprint,"expected_revision":revision,"dry_run":dry_run});
+        let body = |dry_run| json!({"method":"engine.execute","params":{"command":FANOUT,"inspect":false,"params":params(dry_run)}});
+        let poll = |app: &mut PcbApp, reply: Receiver<Value>| {
+            (0..256)
+                .find_map(|_| {
+                    app.poll_remote_copper(&ctx);
+                    reply.try_recv().ok()
+                })
+                .expect("fan-out request must answer")
+        };
+
+        let mut headless = Headless::with_scope(engine::SessionScope::ReadOnly, Some(snapshot.clone()));
+        let headless_revision = headless.call("project.inspect", Value::Null).unwrap()["revision"].clone();
+        let mut read = body(true)["params"].clone();
+        read["params"]["expected_revision"] = headless_revision;
+        let mut preview = headless.call("engine.execute", read.clone()).unwrap();
+        assert_eq!(preview["fanout"]["pads"]["1"]["state"], "fanned", "{preview}");
+        read["params"]["dry_run"] = json!(false);
+        assert!(headless.call("engine.execute", read).is_err());
+        preview["revision"] = json!(revision);
+        preview["fanout"]["revision"] = json!(revision);
+        app.dialog = Dialog::About;
+        assert!(app.defer_copper(&body(true)) && app.defer_copper(&body(false)));
+        let (req, reply, _) = request(&app, body(true));
+        app.start_remote_copper(&ctx, req, false);
+        assert_eq!(poll(&mut app, reply)["result"], preview);
+        let (req, reply, _) = request(&app, body(false));
+        app.start_remote_copper(&ctx, req, false);
+        assert_eq!(poll(&mut app, reply)["code"], "unavailable");
+        app.dialog = Dialog::None;
+
+        for spent_grant in [false, true] {
+            let (req, reply, authority) = request(&app, body(false));
+            app.start_remote_copper(&ctx, req, false);
+            app.poll_remote_copper(&ctx);
+            assert!(app.remote_copper.queue.busy());
+            if spent_grant {
+                assert!(authority.grant_commit(Instant::now() + Duration::from_secs(10)));
+            } else {
+                authority.cancel();
+            }
+            assert_eq!(poll(&mut app, reply)["code"], "cancelled");
+            assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+            assert_eq!(app.session.revision(), revision);
+        }
+        // The canceled edits did not add history entries or consume the existing Undo/Redo pair.
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before_outline, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.redo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        let mut fresh = body(false);
+        let revision = app.session.revision();
+        fresh["params"]["params"]["expected_revision"] = json!(revision);
+        let (req, reply, authority) = request(&app, fresh);
+        app.start_remote_copper(&ctx, req, false);
+        let result = poll(&mut app, reply);
+        assert_eq!(result["result"]["applied"], true);
+        assert_eq!(result["result"]["fanout"]["pads"], preview["fanout"]["pads"]);
+        assert_eq!(app.session.revision(), revision + 1);
+        authority.cancel();
+        assert!(!authority.cancelled());
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+    }
+
     /// A valid unroute is deferred and cannot publish after its lease expires. A fresh
     /// request returns the same report as headless preview and publishes exactly once.
     #[test]

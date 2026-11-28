@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 mod planning;
 mod preparation;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use preparation::FanoutPreview;
 
 /// Screen distance within which the pointer snaps to a pad center, track end or via.
 const SNAP_PX: f32 = 8.;

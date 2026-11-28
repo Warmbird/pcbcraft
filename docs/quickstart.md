@@ -693,6 +693,18 @@ applicable hard limits, and unresolved defaults report an error without creating
 copper. `pcb.route_rules` inspects a contact's dimensions, sources and conflicts;
 see the [consumer contract](formats/net-class-consumers.md).
 
+In the desktop editor, select a peripheral SMD footprint to escape to the opposite copper layer
+and choose **Modify → Preview Peripheral Fan-Out**. Review the proposed pairs and the skip reason
+for each remaining pad, then choose **Apply Fan-Out** to add the clear pairs in one Undo step.
+If the board changes, preview again. The same command, `pcb.fanout`, takes `board`, `footprint`,
+and `expected_revision` from inspection. It previews by default; `dry_run: false` applies.
+Both modes check the native document capacity before accepting a candidate.
+
+This command requires two copper layers, a closed Board Outline, and a footprint with 1–128 pads.
+It does not support copper zones, arc tracks, stored teardrops, or BGA escape. It skips interior,
+ambiguous corner, and already routed lands. Dog-bones don't connect the rest of each net, so
+unrouted airwires can remain.
+
 Run **Analyze → DRC** to check the board. The check shows its current stage while
 pan and zoom remain available. **Cancel check**, **Esc** or leaving the view stops
 unfinished work; **Run again** replaces it with a check of the current revision.

@@ -2950,6 +2950,22 @@ const CATALOG: &[Command] = &[
         params: &[BOARD],
     },
     Command {
+        id: board::fanout::FANOUT,
+        title: "Fan Out Peripheral Footprint",
+        summary: "Plan outward, through-via dog-bones for one peripheral SMD footprint on a two-layer board. Preview by default; apply the clear candidates as one edit with dry_run:false.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "footprint", required: true, summary: "Placed footprint ID", kind: ParamKind::FootprintId },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Preview without editing (default); false applies at the addressed revision",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
         summary: "Check the board for clearance, track width, annular ring, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report.",
@@ -4193,6 +4209,7 @@ impl Session {
             | board::class_rules::ROUTE_RULES
             | board::power::TRACK_CAPACITY
             | board::route::PLAN_ROUTE
+            | board::fanout::FANOUT
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
             | ADD_TRACKS
@@ -4338,7 +4355,7 @@ impl Session {
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
     /// returns a stale query outcome, as `pcb.plan_route` does.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
-        self.authorize_command(id)?;
+        self.authorize_with_params(id, params)?;
         self.refuse_stale(id, params)?;
         if matches!(id, board::arc::SET_ARCS | board::teardrop::EDIT_TEARDROPS) {
             let before = self.revision;
@@ -4482,6 +4499,9 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
         }
+        if id == board::fanout::FANOUT {
+            return self.fanout(params);
+        }
         if id == CHECK_ASSEMBLY {
             self.validate_project_command(id, params)?;
             return self.assembly_check(params);
@@ -4556,7 +4576,7 @@ impl Session {
     /// from their prepared publication path, which also serves direct prepared commits.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
-        self.authorize_command(id)?;
+        self.authorize_with_params(id, params)?;
         self.refuse_stale(id, params)?;
         if id == board::clipboard::CUT {
             self.cut_board(params)?;
@@ -4725,6 +4745,7 @@ impl Session {
                 | board::class_rules::ROUTE_RULES
                 | board::power::TRACK_CAPACITY
                 | board::route::PLAN_ROUTE
+                | board::fanout::FANOUT
                 | EXPORT_FABRICATION
                 | netlist::EXPORT_BOARD_NETLIST
                 | ADD_TRACKS
@@ -5114,6 +5135,9 @@ impl Session {
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
+            }
+            board::fanout::FANOUT => {
+                self.fanout(params)?;
             }
             CHECK_ASSEMBLY => {
                 self.assembly_check(params)?;

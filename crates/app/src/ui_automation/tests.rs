@@ -2051,3 +2051,134 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     click_handle(&mut h, "catalog:cancel");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// Peripheral fan-out preview uses shared modal chrome with named Apply and Close controls,
+/// disables Apply for unready, read-only and stale states, and applies in one Undo step.
+#[test]
+fn named_peripheral_fanout_preview_apply_and_dismiss() {
+    use pcbcraft_engine::{
+        ADD_DRAWING, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_RESISTOR, Session, SessionScope,
+        board::setup::LayerPurpose,
+    };
+
+    let mut h = ready_board();
+    let apply = |s: &mut Session, id: &str, mut args: Value| {
+        args["expected_revision"] = json!(s.revision());
+        s.apply(id, &args).unwrap();
+    };
+    {
+        let session = &mut h.state_mut().session;
+        apply(session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+        let mut placed = Vec::new();
+        for x_nm in [5_000_000, 15_000_000, 25_000_000] {
+            apply(session, PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":10_000_000}));
+            let symbol = session.project().unwrap().symbols().last().unwrap().id();
+            apply(
+                session,
+                PLACE_FOOTPRINT,
+                json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":10_000_000}),
+            );
+            placed.push(symbol);
+        }
+        apply(session, CONNECT_PINS, json!({"from":{"symbol":placed[0],"terminal":"1"},"to":{"symbol":placed[1],"terminal":"1"}}));
+        apply(session, INITIALIZE_UPDATE_BASELINE, json!({}));
+        let layer = session.project().unwrap().boards().next().unwrap().layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let p = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
+        let points = [p(-10_000_000, -10_000_000), p(35_000_000, -10_000_000), p(35_000_000, 20_000_000), p(-10_000_000, 20_000_000)];
+        apply(session, ADD_DRAWING, json!({"layer":layer,"points":points,"closed":true}));
+    }
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let ready_fp = board.footprints().find(|f| f.position.x_nm == 5_000_000 && f.position.y_nm == 10_000_000).unwrap().id;
+    let unready_fp = board.footprints().find(|f| f.position.x_nm == 25_000_000 && f.position.y_nm == 10_000_000).unwrap().id;
+    {
+        let app = h.state_mut();
+        app.views.sync(&app.session);
+    }
+    h.run();
+
+    let open_preview = |h: &mut Harness<'_, PcbApp>| {
+        click_handle(h, "tab:Layout");
+        click_handle(h, "toolbar:Modify:menu");
+        click_handle(h, "toolbar:Modify:menu:Preview Peripheral Fan-Out");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(h.state().dialog, crate::Dialog::FanoutPreview(_)) {
+            assert!(Instant::now() < deadline, "Peripheral Fan-Out Preview dialog did not open");
+            tick(h);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        h.run();
+    };
+    let handle_enabled = |h: &mut Harness<'_, PcbApp>, name: &str| -> Option<bool> {
+        let targets = command(h, "ui.handles", json!({"window":0,"prefix":"button:"})).unwrap();
+        targets["handles"].as_array().unwrap().iter().find(|target| target["name"] == name).and_then(|target| target["enabled"].as_bool())
+    };
+
+    // Unready footprint (0 netted pads): Apply is disabled and header close dismisses cleanly.
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().views.active.board.selection = [unready_fp].into();
+    h.run();
+    open_preview(&mut h);
+    assert_eq!(handle_enabled(&mut h, "button:Apply Fan-Out"), Some(false));
+    assert_eq!(handle_enabled(&mut h, "button:Close"), Some(true));
+    assert_eq!(handle_enabled(&mut h, "button:Close Peripheral Fan-Out Preview"), Some(true));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Apply Fan-Out"})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "button:Close Peripheral Fan-Out Preview");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // Stale selection disables Apply without mutating the board, and Close dismisses cleanly.
+    h.state_mut().views.active.board.selection = [ready_fp.clone()].into();
+    h.run();
+    open_preview(&mut h);
+    assert_eq!(handle_enabled(&mut h, "button:Apply Fan-Out"), Some(true));
+    h.state_mut().views.active.board.selection.clear();
+    h.run();
+    assert_eq!(handle_enabled(&mut h, "button:Apply Fan-Out"), Some(false));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Apply Fan-Out"})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "button:Close");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // Fresh editable preview applies in one atomic Undo step and Undo restores the snapshot.
+    h.state_mut().views.active.board.selection = [ready_fp.clone()].into();
+    h.run();
+    open_preview(&mut h);
+    assert_eq!(handle_enabled(&mut h, "button:Apply Fan-Out"), Some(true));
+    click_handle(&mut h, "button:Apply Fan-Out");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().session.revision() != revision + 1 {
+        assert!(Instant::now() < deadline, "Apply Fan-Out did not publish");
+        tick(&mut h);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.run();
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.tracks().len(), 1);
+    assert_eq!(board.vias().len(), 1);
+    assert_eq!(h.state().message.as_deref(), Some("Peripheral fan-out applied. Undo reverts it in one step."));
+    h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // Read-only session still previews through the same menu control with Apply disabled.
+    let mut read_only = Session::with_scope(SessionScope::ReadOnly);
+    read_only.open_snapshot(before.clone());
+    {
+        let app = h.state_mut();
+        app.session = read_only;
+        app.views.active.bind_opened_project(&app.session);
+        app.views.active.switch(crate::editor_view::Workspace::Board, &app.session);
+        app.views.sync(&app.session);
+        app.views.active.board.selection = [ready_fp].into();
+    }
+    h.run();
+    open_preview(&mut h);
+    assert_eq!(handle_enabled(&mut h, "button:Apply Fan-Out"), Some(false));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Apply Fan-Out"})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "button:Close");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}

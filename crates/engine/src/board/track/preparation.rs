@@ -2,6 +2,7 @@
 use super::*;
 use crate::board::transform::{ALIGN_FOOTPRINTS, alignment_candidate};
 use crate::board::{
+    fanout::{self, FANOUT},
     view::BoardTarget,
     work::{Progress, Source},
 };
@@ -20,6 +21,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | SET_VIA_SIZE
             | DELETE_TRACKS
             | MERGE_TRACKS
+            | FANOUT
             | unroute::UNROUTE_CONNECTION
     )
 }
@@ -124,6 +126,7 @@ pub struct CopperEditJob {
     builder: Option<IslandBuilder>,
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
+    fanout: Option<fanout::Planner>,
     merge_report_budget: usize,
     report: Option<Value>,
     work: usize,
@@ -220,7 +223,7 @@ impl Session {
 
     /// Check scope before stale revisions or resolving a preparation context.
     fn admit_copper_edit(&self, command: &str, params: &Value) -> Result<(&'static str, BoardTarget), CommandError> {
-        self.authorize_command(command)?;
+        self.authorize_with_params(command, params)?;
         self.refuse_stale(command, params)?;
         if !can_prepare_copper_edit(command, params) {
             return Err(CommandError::InvalidParams("command does not prepare copper".into()));
@@ -256,6 +259,7 @@ impl Session {
             builder: None,
             unroute: None,
             merge: None,
+            fanout: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
             work: 0,
@@ -303,7 +307,7 @@ impl Session {
 
     /// Recheck command scope, then publish an edit or finish a preview and return its report, if any.
     pub fn commit_copper_edit_with_report(&mut self, mut prepared: PreparedCopperEdit) -> Result<(u64, Option<Value>), CommandError> {
-        self.authorize_command(prepared.command)?;
+        self.authorize_with_params(prepared.command, &prepared.params)?;
         if !prepared.source.is_current(self) {
             return Err(CommandError::InvalidParams("prepared copper edit is stale".into()));
         }
@@ -372,6 +376,58 @@ impl CopperEditJob {
         Ok(false)
     }
 
+    /// Prepare the shared obstacle index, incrementally plan pads, then pass the candidate
+    /// through the same contact, net-rule and snapshot checks for preview and Apply.
+    fn advance_fanout(&mut self, budget: usize) -> Result<bool, CommandError> {
+        if self.fanout.is_none() {
+            let footprint = self.params["footprint"].as_str().unwrap_or_default();
+            if self.work == 0 {
+                let view = self
+                    .context
+                    .source
+                    .snapshot
+                    .board_view(self.context.source.target)
+                    .ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
+                fanout::check_supported(view, footprint)?;
+                self.work = 1;
+            }
+            let query = match self.context.replacement_source.try_lock() {
+                Ok(mut pending) => pending.step(budget)?,
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Fan-out obstacle preparation failed.".into())),
+            };
+            let Some(query) = query else { return Ok(false) };
+            self.fanout = Some(fanout::Planner::new(query, footprint)?);
+            return Ok(false);
+        }
+        let Some(plan) = self
+            .fanout
+            .as_mut()
+            .map(|planner| {
+                let plan = planner.step(budget);
+                self.work = planner.completed();
+                plan
+            })
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(false);
+        };
+        self.fanout = None;
+        let (candidate, added) = fanout::candidate(&self.context.source.snapshot, &plan)?;
+        let applied = candidate.is_some() && !fanout::is_preview(self.command, &self.params);
+        self.report = Some(json!({"fanout": plan, "applied": applied}));
+        self.added = added;
+        self.candidate = candidate.map(Arc::new);
+        if self.candidate.is_none() {
+            self.finish_prepared()?;
+            return Ok(true);
+        }
+        self.phase = 1;
+        self.work = 0;
+        Ok(false)
+    }
+
     /// Captured source authority; the host also owns and validates its input generation.
     pub fn source(&self) -> &Source {
         &self.context.source
@@ -380,6 +436,10 @@ impl CopperEditJob {
     pub fn progress(&self) -> Progress {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
+        }
+        if self.command == FANOUT && self.phase == 0 {
+            let total = self.fanout.as_ref().map_or_else(|| self.work.saturating_add(1), |planner| planner.total().max(1));
+            return Progress { stage: "Planning peripheral fan-out", completed: self.work.min(total), total };
         }
         if self.command == unroute::UNROUTE_CONNECTION {
             let done = self.phase == 5;
@@ -436,12 +496,12 @@ impl CopperEditJob {
     }
     /// Finish the existing path immediately after its own checks. Compound routes reach this
     /// only after replacement validation, avoiding an extra browser batch for ordinary edits.
-    /// For `MERGE_TRACKS`, run shared candidate validation and document-size checking here on
-    /// the worker so committing on the editor thread only publishes the prepared snapshot.
+    /// Merge and fan-out run document-size checking here on the worker, leaving only publication
+    /// for the editor thread. A fan-out preview validates the same candidate but cannot publish.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
         let mut prepared_highest = None;
-        if self.command == MERGE_TRACKS
+        if matches!(self.command, MERGE_TRACKS | FANOUT)
             && let Some(project) = candidate.take()
         {
             let (prepared, highest) = Session::prepare_change_from_snapshot(
@@ -450,8 +510,10 @@ impl CopperEditJob {
                 (*project).clone(),
                 Project::reconcile_nets,
             )?;
-            candidate = Some(Arc::new(prepared));
-            prepared_highest = Some(highest);
+            if !fanout::is_preview(self.command, &self.params) {
+                candidate = Some(Arc::new(prepared));
+                prepared_highest = Some(highest);
+            }
         }
         self.result = Some(Ok(PreparedCopperEdit {
             displacements: if self.command == RESHAPE_TRACKS { self.displacements.take() } else { None },
@@ -494,6 +556,9 @@ impl CopperEditJob {
         }
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return self.advance_merge(budget);
+        }
+        if self.command == FANOUT && self.phase == 0 {
+            return self.advance_fanout(budget);
         }
         if self.phase == 0 && self.command == RESHAPE_TRACKS && self.params.get("mode").is_some() && self.displacements.is_none() {
             return self.advance_drag(budget);
@@ -619,6 +684,7 @@ impl CopperEditJob {
                         reject_short(CommandError::InvalidParams(format!("this track would connect nets {a} and {b}")))?;
                     }
                     if self.check_route_vias
+                        || self.command == FANOUT
                         || self.replacement_origins.is_some()
                         || candidate.has_dimensional_net_classes()
                         || candidate.board.vias.iter().any(|v| v.net_assignment.is_some())
@@ -677,11 +743,13 @@ impl CopperEditJob {
                                 reject_short(CommandError::InvalidParams("This copper would connect distinct intended nets.".into()))?;
                             }
                             if let Some(policy) = context.rules_for(&item.name).filter(|policy| policy.has_dimensions()) {
-                                if let Some(track) = view.tracks().iter().find(|track| track.id == id) {
-                                    policy.track_width(Some(track.width_nm))?;
+                                let tracks = view.tracks();
+                                if let Ok(index) = tracks.binary_search_by_key(&id, |track| track.id) {
+                                    policy.track_width(Some(tracks[index].width_nm))?;
                                 }
-                                if let Some(via) = view.vias().iter().find(|via| via.id == id) {
-                                    policy.via_sizes(Some(via.diameter_nm), Some(via.drill_nm))?;
+                                let vias = view.vias();
+                                if let Ok(index) = vias.binary_search_by_key(&id, |via| via.id) {
+                                    policy.via_sizes(Some(vias[index].diameter_nm), Some(vias[index].drill_nm))?;
                                 }
                             }
                         }

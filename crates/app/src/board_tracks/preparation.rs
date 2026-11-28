@@ -6,7 +6,10 @@ use crate::{
 };
 use pcbcraft_engine::{
     Session,
-    board::track::preparation::{CopperEditJob, CopperPreparation, PreparedCopperEdit},
+    board::{
+        fanout::FANOUT,
+        track::preparation::{CopperEditJob, CopperPreparation, PreparedCopperEdit},
+    },
 };
 use serde_json::Value;
 
@@ -26,6 +29,14 @@ struct Wanted {
 struct Ready {
     key: Key,
     edit: PreparedCopperEdit,
+}
+
+/// Captured single-revision peripheral fan-out preview waiting for review or application.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct FanoutPreview {
+    pub(crate) source: ViewInput,
+    report: Value,
 }
 
 /// One running route job, one coalesced request and one ready candidate. Context projection
@@ -268,10 +279,101 @@ impl PcbApp {
             self.message = Some(error.into());
         }
     }
+    /// Queue the selected footprint's pure preview; remember only a result from the current view.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn preview_selected_fanout(&mut self) {
+        if !matches!(self.dialog, crate::Dialog::None) {
+            return;
+        }
+        let view = &self.views.active;
+        let (Some(source), Some(board), Some(footprint)) = (view.input(&self.session), view.board.target, view.board.selection.first()) else {
+            return;
+        };
+        if view.board.selection.len() != 1 {
+            return;
+        }
+        let params = json!({"board":board.board,"footprint":footprint,"expected_revision":source.revision,"dry_run":true});
+        self.prepare_canvas_copper(Command::new(source, FANOUT, params));
+    }
+
+    /// Present the exact-revision peripheral fan-out report in shared modal dialog chrome.
+    /// Review every skipped land; Apply replans through the same command and stays disabled
+    /// for read-only sessions, zero ready pads, or obsolete view/selection authority.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn fanout_preview_dialog(&mut self, ctx: &egui::Context, preview: Box<FanoutPreview>) {
+        let Some(footprint) = preview.report["fanout"]["footprint"].as_str() else { return };
+        let Some(pads) = preview.report["fanout"]["pads"].as_object() else { return };
+        let usable = self.views.view(preview.source.view()).is_some_and(|view| {
+            view.accepts(preview.source, &self.session) && view.board.selection.len() == 1 && view.board.selection.contains(footprint)
+        });
+        let can_edit = self.session.scope() == pcbcraft_engine::SessionScope::Edit
+            && !self.views.active.board.tracks.committing()
+            && !self.files.busy()
+            && !self.project_action_pending()
+            && !self.parts.is_modal();
+        let ready = pads.values().filter(|pad| pad["state"] == "fanned").count();
+        let can_apply = ready > 0 && usable && can_edit;
+        let mut apply = false;
+        let mut close = false;
+        let closing = pcbcraft_chrome::shell::form_dialog_width(
+            ctx,
+            "peripheral_fanout_preview",
+            "Peripheral Fan-Out Preview",
+            420.,
+            &mut (),
+            |ui, _| {
+                ui.label(format!("{footprint}: {ready} of {} pads can be fanned out", pads.len()));
+                if !usable {
+                    ui.label(pcbcraft_chrome::shell::error("This preview is no longer current. Select the footprint and preview again."));
+                } else if self.session.scope() != pcbcraft_engine::SessionScope::Edit {
+                    ui.label("Read-only session: preview only; Apply is disabled.");
+                }
+                for (pad, outcome) in pads {
+                    let reason = match outcome["detail"].as_str() {
+                        Some("no_net") => "No intended net",
+                        Some("already_routed") => "Pad already connects to routed copper",
+                        Some("unsupported_pad") => "Not a supported single-layer peripheral land",
+                        Some("rule_conflict") => "Conflicting nets or routing rules",
+                        Some("copper_clearance") => "No clear dog-bone site",
+                        Some("board_edge") => "No site inside the board edge clearance",
+                        Some("capacity") => "The board has no room for another track/via pair",
+                        _ if outcome["state"] == "fanned" => "Ready to add one track and one through-via",
+                        _ => "Unknown result",
+                    };
+                    let text = format!("Pad {pad}: {reason}");
+                    ui.add(egui::Label::new(&text).truncate()).on_hover_text(text);
+                }
+            },
+            |ui, _| {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    apply = pcbcraft_chrome::controls::enabled_button(ui, can_apply, "Apply Fan-Out").clicked();
+                    close = pcbcraft_chrome::controls::button(ui, "Close").clicked();
+                });
+            },
+        );
+        if apply && can_apply {
+            self.prepare_canvas_copper(Command::new(
+                preview.source,
+                FANOUT,
+                json!({
+                    "board": preview.report["fanout"]["board"]["board"],
+                    "footprint": footprint,
+                    "expected_revision": preview.source.revision,
+                    "dry_run": false,
+                }),
+            ));
+        } else if !close && !closing {
+            self.dialog = crate::Dialog::FanoutPreview(preview);
+        }
+    }
+
     /// Publish only current view-owned prepared commands through the shared session transaction.
     /// Polling never waits on a worker, and a source change invalidates other views' pending edits.
     pub(crate) fn poll_copper_preparations(&mut self, ctx: &egui::Context) {
         let mut changed = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut fanout_preview = None;
         let blocked = self.close_allowed
             || !matches!(self.dialog, crate::Dialog::None)
             || self.files.busy()
@@ -339,16 +441,27 @@ impl PcbApp {
                     if Some(input) != source {
                         return Err("route input changed before publication".into());
                     }
-                    self.session.commit_copper_edit(edit).map_err(|e| e.to_string())
+                    let is_fanout = edit.command() == FANOUT;
+                    let (revision, report) = self.session.commit_copper_edit_with_report(edit).map_err(|e| e.to_string())?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if is_fanout
+                        && revision == input.revision
+                        && let Some(report) = report
+                    {
+                        fanout_preview = Some(FanoutPreview { source: input, report });
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = report;
+                    Ok((revision != input.revision, is_fanout))
                 });
                 tracks.committed = None;
                 tracks.committed_ends.clear();
                 tracks.committed_move = None;
                 match result {
-                    Ok(_) => {
+                    Ok((edited, is_fanout)) => {
                         tracks.retry_route = None;
-                        self.message = None;
-                        changed = true;
+                        self.message = (edited && is_fanout).then(|| "Peripheral fan-out applied. Undo reverts it in one step.".into());
+                        changed |= edited || !is_fanout;
                     }
                     Err(error) => {
                         if let Some(draft) = tracks.retry_route.take().filter(|d| Some(d.source) == source) {
@@ -365,6 +478,13 @@ impl PcbApp {
             {
                 ctx.request_repaint();
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(preview) = fanout_preview
+            && matches!(self.dialog, crate::Dialog::None)
+        {
+            self.dialog = crate::Dialog::FanoutPreview(Box::new(preview));
+            self.repaint_editors(ctx);
         }
         if changed {
             self.views.sync(&self.session);

@@ -301,6 +301,8 @@ enum Dialog {
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
     BoardProperties(Box<board_properties::Edit>),
+    #[cfg(not(target_arch = "wasm32"))]
+    FanoutPreview(Box<board_tracks::FanoutPreview>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
@@ -2743,6 +2745,8 @@ impl PcbApp {
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::FanoutPreview(preview) => self.fanout_preview_dialog(ctx, preview),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
@@ -3220,6 +3224,8 @@ impl PcbApp {
             .or_else(|| self.rule_dialog_host())
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
+                #[cfg(not(target_arch = "wasm32"))]
+                Dialog::FanoutPreview(preview) => self.views.owner(preview.source.view()),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())

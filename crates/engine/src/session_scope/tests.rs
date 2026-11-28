@@ -258,6 +258,30 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             sources::PREPARE_PUBLICATION => item_publication.clone(),
             check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
             sources::lifecycle::LOOKUP => json!({"library":"parts-demo","assertion":"resistor-assessment","assertion_revision":1}),
+            board::fanout::FANOUT => {
+                // Preview (`dry_run` absent or true) is a read and matches an unrestricted host;
+                // Apply (`dry_run: false`) and malformed `dry_run` remain out of scope.
+                for preview in [
+                    json!({"board":board,"footprint":"footprint-999","expected_revision":revision}),
+                    json!({"board":board,"footprint":"footprint-999","expected_revision":revision,"dry_run":true}),
+                ] {
+                    let expected = control.execute(id, &preview).unwrap_err();
+                    assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                    for error in [reader.execute(id, &preview).unwrap_err(), reader.apply(id, &preview).unwrap_err()] {
+                        assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                    }
+                }
+                for denied in [
+                    json!({"expected_revision":revision + 1,"dry_run":false,"extra":true}),
+                    json!({"expected_revision":revision + 1,"dry_run":"true","extra":true}),
+                ] {
+                    for error in [reader.execute(id, &denied).unwrap_err(), reader.apply(id, &denied).unwrap_err()] {
+                        assert_eq!(error.code(), ErrorCode::OutOfScope, "{id}: {error}");
+                        assert_eq!(error.details(), json!({"command":id,"scope":"read_only"}));
+                    }
+                }
+                continue;
+            }
             _ => {
                 let invalid = json!({"expected_revision":revision + 1,"extra":true});
                 let executed = reader.execute(id, &invalid).unwrap_err();

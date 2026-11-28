@@ -499,6 +499,10 @@ impl PcbApp {
             Dialog::BoardProperties(edit) => {
                 self.views.bind(edit.source.view());
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::FanoutPreview(preview) => {
+                self.views.bind(preview.source.view());
+            }
             Dialog::NativePart(edit) => {
                 self.views.bind(edit.source.view());
             }

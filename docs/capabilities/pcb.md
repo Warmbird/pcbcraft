@@ -48,6 +48,11 @@
   [track shove](../pcb/route-planning.md#track-shove). Shove keeps pads and locked copper fixed,
   protects branch and free-end contacts, and can move ordinary bends in uniform traces.
   It can displace through vias, preserves spacing by default and can merge same-net copper.
+- On desktop, **Modify → Preview Peripheral Fan-Out** uses the shared `pcb.fanout` command to check
+  outward dog-bones for one peripheral SMD footprint on a two-copper-layer board. The preview
+  reports each skipped pad; **Apply Fan-Out** adds the clear track/via pairs in one Undo step.
+  See the [quickstart](../quickstart.md) for supported boards. Fan-out does not move existing
+  copper or complete the net's route.
 - A route retains its starting net through vertices and vias and refuses foreign-net adoption
   from unconnected pads. Layer-colored previews remain stable during background preparation and
   show a clearance halo and pointer-following crosshair. Held Ctrl overrides proximity-based grid

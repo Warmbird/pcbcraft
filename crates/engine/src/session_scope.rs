@@ -39,8 +39,15 @@ impl Session {
         self.scope
     }
 
-    /// Allow reviewed read commands; new commands require explicit review before they are
-    /// admitted to read-only sessions. Refuse before interpreting user-supplied edit parameters.
+    /// Allow the explicitly identified pure fan-out mode without authorizing its apply mode.
+    pub(crate) fn authorize_with_params(&self, id: &str, params: &serde_json::Value) -> Result<(), CommandError> {
+        if board::fanout::is_preview(id, params) {
+            return Ok(());
+        }
+        self.authorize_command(id)
+    }
+
+    /// Pure commands are explicitly allowlisted; other commands require Edit scope.
     pub(crate) fn authorize_command(&self, id: &str) -> Result<(), CommandError> {
         if self.scope == SessionScope::Edit || is_read_command(id) {
             return Ok(());
