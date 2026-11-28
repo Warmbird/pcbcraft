@@ -952,3 +952,91 @@ fn first_board_setup_rejects_invalid_fields_without_creating_ownership() {
     let target = h.state().session.project().unwrap().board_target().unwrap();
     assert_eq!(h.state().session.project().unwrap().board_view(target).unwrap().silkscreen().text_height_nm, 2_000_000);
 }
+
+/// Selecting single-copper metal base in Board setup initializes and edits a metal-base board
+/// through the shared setup commands, hides dielectric fitting, and undoes/redoes atomically.
+#[test]
+fn metal_base_board_setup_creates_edits_and_undoes() {
+    let mut h = harness(1200.0);
+    click(&mut h, "Board setup");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Board construction").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Single-copper metal base").click();
+    h.run();
+    assert!(h.query_by_label("1 · front only").is_some());
+    page(&mut h, "Physical stackup");
+    assert!(h.query_by_label("Adjust dielectric thickness").is_none());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Thermal dielectric");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Aluminium base").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Base metal").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Base metal").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Copper").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Copper base");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pinned material");
+    replace(&mut h, "Thermal dielectric thickness", "0.15 mm");
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    assert!(setup.has_metal_base());
+    assert_eq!(setup.copper_layer_count(), 1);
+    assert!(matches!(setup.stackup().strata.get(1), Some(Stratum::ThermalDielectric { thickness_nm: 150_000, .. })));
+    let Some(Stratum::MetalBase { metal: BaseMetal::Copper, material, .. }) = setup.stackup().strata.get(2) else {
+        panic!("expected copper metal-base stratum");
+    };
+    assert_eq!(setup.materials().iter().find(|m| m.reference() == *material).map(|m| m.name.as_str()), Some("Copper base"));
+    let expected = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let roundtrip = decode_documents(&expected).unwrap();
+    assert_eq!(encode_documents(roundtrip).unwrap(), expected);
+
+    click(&mut h, "Undo");
+    assert!(h.state().session.project().unwrap().board_setup().is_none());
+    click(&mut h, "Redo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), expected);
+
+    click(&mut h, "Board setup");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Board construction").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Rigid").click();
+    h.run();
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let rigid = h.state().session.project().unwrap().board_setup().unwrap();
+    assert!(!rigid.has_metal_base());
+    assert_eq!(rigid.copper_layer_count(), 2);
+    click(&mut h, "Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), expected);
+}
+
+/// Screenshot state: Board editor layers with single-copper metal base selected ("1 · front only").
+#[test]
+fn shots_metal_base_layers_open() {
+    let mut h = harness(1200.0);
+    click(&mut h, "Board setup");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Board construction").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Single-copper metal base").click();
+    h.run();
+    assert!(h.query_by_label("1 · front only").is_some());
+}
+
+/// Screenshot state: Physical stackup with single-copper metal base strata, base metal and pinned material.
+#[test]
+fn shots_metal_base_stackup_open() {
+    let mut h = harness(1200.0);
+    click(&mut h, "Board setup");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Board construction").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Single-copper metal base").click();
+    h.run();
+    page(&mut h, "Physical stackup");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Aluminium base").click();
+    h.run();
+    assert!(h.query_by_label("Adjust dielectric thickness").is_none());
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Base metal");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pinned material");
+}

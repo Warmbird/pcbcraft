@@ -122,6 +122,8 @@ pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
 pub(crate) const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
 /// Board-only placements use a local reference instead of a schematic owner.
 pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
+/// The newest readable board vocabulary, with a required single-copper metal-base stack.
+pub(crate) const METAL_BASE_BOARD_FORMAT: &str = "pcbcraft-board/75";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1118,7 +1120,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_board_only = board.format == BOARD_ONLY_FORMAT;
+    let metal_base_format = board.format == METAL_BASE_BOARD_FORMAT;
+    let supports_board_only = metal_base_format || board.format == BOARD_ONLY_FORMAT;
     if !supports_board_only && board.footprints.iter().any(|footprint| footprint.board_reference.is_some()) {
         return Err("board.json: board-only footprints require board format 61".into());
     }
@@ -1132,6 +1135,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
         return Err(format!("board.json: test-point marks require format 43 or {CURRENT_BOARD_FORMAT} and a nonempty array."));
+    }
+    if metal_base_format && board.teardrops.is_some() {
+        return Err("board.json: via teardrops are not supported on a single-copper metal-base board.".into());
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!current && !grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
@@ -1439,10 +1445,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT,
+            METAL_BASE_BOARD_FORMAT
+            | BOARD_ONLY_FORMAT
+            | PAD_OVERRIDE_BOARD_FORMAT
+            | CURRENT_BOARD_FORMAT
+            | MARKED_BOARD_FORMAT
+            | UNMARKED_BOARD_FORMAT
+            | GROUP_BOARD_FORMAT,
             Some(value),
         ) => Some(decode_setup(&value, false)?),
-        (BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
+        (
+            METAL_BASE_BOARD_FORMAT
+            | BOARD_ONLY_FORMAT
+            | PAD_OVERRIDE_BOARD_FORMAT
+            | CURRENT_BOARD_FORMAT
+            | MARKED_BOARD_FORMAT
+            | UNMARKED_BOARD_FORMAT,
+            None,
+        ) => None,
         (
             ARC_BOARD_FORMAT
             | LOCKED_FOOTPRINT_BOARD_FORMAT
@@ -1506,6 +1526,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
+    }
+    let has_metal_base = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_metal_base);
+    if metal_base_format != has_metal_base {
+        return Err("board.json: metal-base construction requires board format 75; format 75 requires a metal base.".into());
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
@@ -1770,6 +1794,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut zones = board.zones.unwrap_or_default().iter().map(|zone| decode_zone(zone, has_island_policy)).collect::<Result<Vec<_>, _>>()?;
     zones.sort_by_key(|zone| zone.id);
     Arc::make_mut(&mut project_data.board).zones = zones;
+    project_data.board.validate_placement_surfaces().map_err(|error| format!("board.json: {error}"))?;
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     validate_watermark(&project)?;
@@ -1900,7 +1925,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = BOARD_ONLY_FORMAT;
+    const NEWEST: &'static str = METAL_BASE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3252,7 +3277,9 @@ impl BoardChecks {
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if self.has_board_only {
+        if board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_metal_base) {
+            METAL_BASE_BOARD_FORMAT
+        } else if self.has_board_only {
             BOARD_ONLY_FORMAT
         } else if board.pad_override_format || self.has_pad_overrides {
             PAD_OVERRIDE_BOARD_FORMAT

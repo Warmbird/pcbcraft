@@ -704,6 +704,8 @@ impl BoardView<'_> {
     /// X2 attributes describe pad, track and via functions and intended copper membership.
     /// Ambiguous routed copper does not acquire an arbitrary net name.
     /// A placed slot is refused until the plated machining output can preserve its geometry.
+    /// Metal-base boards emit only front artwork and refuse drilled features until metal-base
+    /// drilling has a manufacturing profile; exporting them as conventional plated holes is unsafe.
     pub fn fabrication(self) -> Result<Fabrication, String> {
         self.fabrication_selection(Selection::default())
     }
@@ -743,6 +745,12 @@ impl BoardView<'_> {
             return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
         }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
+        let metal_base = setup.has_metal_base();
+        if metal_base && (!self.vias().is_empty() || self.footprints().flat_map(|footprint| footprint.pads).any(|pad| pad.drill_nm.is_some())) {
+            return Err(
+                "Metal-base drill tooling and clearance are not supported; remove drilled features before generating fabrication outputs.".into()
+            );
+        }
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         // Copper layers in physical stack order, top first.
         let order: Vec<uuid::Uuid> = setup
@@ -773,8 +781,18 @@ impl BoardView<'_> {
         } else {
             None
         };
-        let (plated, non_plated) =
-            if selection.drill() { (self.plated_drill_hits()?, self.non_plated_drill_hits()?) } else { (BTreeMap::new(), BTreeMap::new()) };
+        let (plated, non_plated) = if selection.drill() {
+            (self.plated_drill_hits()?, self.non_plated_drill_hits()?)
+        } else if metal_base {
+            (BTreeMap::new(), self.non_plated_drill_hits()?)
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
+        if metal_base && !non_plated.is_empty() {
+            return Err(
+                "Metal-base drill tooling and clearance are not supported; remove drilled features before generating fabrication outputs.".into()
+            );
+        }
         let frame_id = same_coordinates_id(origin);
         let base = selection.0.map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
         let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
@@ -852,7 +870,7 @@ impl BoardView<'_> {
         let back = order.last().copied().filter(|_| order.len() > 1);
         for (side, label, layer) in [("Top", "Mask_Top", front), ("Bot", "Mask_Bottom", back)] {
             let surface = if side == "Top" { Side::Front } else { Side::Back };
-            if !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
+            if (metal_base && surface == Side::Back) || !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
                 continue;
             }
             let mut gerber = Gerber::new(frame);
@@ -867,7 +885,7 @@ impl BoardView<'_> {
         }
         for (side, label, layer) in [("Top", "Paste_Top", front), ("Bot", "Paste_Bottom", back)] {
             let surface = if side == "Top" { Side::Front } else { Side::Back };
-            if !selection.purpose(&layers, LayerPurpose::Paste, Some(surface)) {
+            if (metal_base && surface == Side::Back) || !selection.purpose(&layers, LayerPurpose::Paste, Some(surface)) {
                 continue;
             }
             let mut gerber = Gerber::new(frame);
@@ -882,7 +900,7 @@ impl BoardView<'_> {
         }
 
         for (side, position, label) in [(Side::Front, "Top", "Silkscreen_Top"), (Side::Back, "Bot", "Silkscreen_Bottom")] {
-            if !selection.purpose(&layers, LayerPurpose::Silkscreen, Some(side)) {
+            if (metal_base && side == Side::Back) || !selection.purpose(&layers, LayerPurpose::Silkscreen, Some(side)) {
                 continue;
             }
             let mut silk = Gerber::new(frame);
@@ -909,9 +927,9 @@ impl BoardView<'_> {
             }
             files.push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive", &frame_id) });
         }
-        let span = order.len();
         let drill_chart = DrillChart::new(&plated, &non_plated);
-        if selection.drill() {
+        if selection.drill() && !metal_base {
+            let span = order.len();
             files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
             if !non_plated.is_empty() {
                 files.push(Output {

@@ -336,7 +336,7 @@ impl super::Edit {
         }
         properties::section(ui, "Material families");
         let mut starter = None;
-        let can_use = candidate.setup.stackup().strata.len() == 3;
+        let can_use = candidate.setup.copper_layer_count() == 2;
         ui.columns(2, |columns| {
             use pcbcraft_engine::board::materials::StarterMaterial;
             for (i, family) in StarterMaterial::ALL.into_iter().enumerate() {

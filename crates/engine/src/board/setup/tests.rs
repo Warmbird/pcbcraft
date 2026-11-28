@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 mod enums;
 mod integers;
+mod metal_base;
 
 /// The reader's reason for refusing the stack fields under an older header.
 const STACK_REFUSAL: &str = "require board format 23";
