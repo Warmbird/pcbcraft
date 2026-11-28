@@ -14,7 +14,7 @@ use pcbcraft_engine::persistence::Encoding;
 use pcbcraft_engine::{
     Project, Session,
     persistence::{
-        CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT, project_board_path,
+        CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT, board_write_format, project_board_path,
     },
 };
 
@@ -53,7 +53,7 @@ fn has_document_format(documents: &Documents, path: &str, expected: &str) -> boo
 /// Reuse the full source only when its managed documents use current write formats.
 fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
     has_document_format(documents, ENTRY_POINT, CURRENT_PROJECT_FORMAT)
-        && snapshot.board_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_BOARD_FORMAT))
+        && snapshot.board_document_path().is_none_or(|path| has_document_format(documents, &path, board_write_format(snapshot)))
         && snapshot.instances_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets().all(|sheet| has_document_format(documents, &format!("sheets/{}.json", sheet.target.id()), CURRENT_SHEET_FORMAT))
 }
@@ -67,6 +67,7 @@ fn retain_unchanged_documents(
     original: &Documents,
     old_board: Option<&str>,
     new_board: Option<&str>,
+    new_board_format: &str,
 ) -> Result<(), String> {
     let current = has_document_format(original, ENTRY_POINT, CURRENT_PROJECT_FORMAT);
     let canonical_board = project_board_path(&canonical[ENTRY_POINT])?;
@@ -76,7 +77,7 @@ fn retain_unchanged_documents(
         }
         let (comparison, source) = if Some(path.as_str()) == new_board {
             let source = old_board.unwrap_or(path);
-            if !has_document_format(original, source, CURRENT_BOARD_FORMAT) {
+            if !has_document_format(original, source, new_board_format) {
                 continue;
             }
             (canonical_board.as_deref().unwrap_or(path), source)
@@ -92,6 +93,21 @@ fn retain_unchanged_documents(
         }
     }
     Ok(())
+}
+
+/// Build a current-layout metal-base project for the desktop and browser save tests.
+#[cfg(test)]
+fn metal_base_test_snapshot() -> Arc<Project> {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, board::setup::BaseMetal};
+    use serde_json::json;
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Metal-base save","create_board":true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    let setup = session.project().unwrap().board_setup().unwrap().with_metal_base(BaseMetal::Aluminium).unwrap();
+    session.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()})).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    Arc::new(snapshot.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap())
 }
 
 /// Suggest a file name, without extension, for a project's first desktop save or a browser

@@ -1,7 +1,7 @@
 //! Incremental browser download preparation, testable without a browser or a download side effect.
 use pcbcraft_engine::{
     Project,
-    persistence::{Documents, DocumentsEncoder},
+    persistence::{Documents, DocumentsEncoder, board_write_format},
 };
 use std::sync::Arc;
 
@@ -35,6 +35,7 @@ pub(super) struct Encoder {
     original: Option<Arc<Documents>>,
     old_board: Option<String>,
     new_board: Option<String>,
+    new_board_format: &'static str,
 }
 impl Encoder {
     /// Prepare layout changes and retain an independent immutable baseline; no encoding or I/O yet.
@@ -48,6 +49,7 @@ impl Encoder {
         Ok(Self {
             old_board: original.as_ref().and_then(|source| source.snapshot.board_document_path()),
             new_board: snapshot.board_document_path(),
+            new_board_format: board_write_format(&snapshot),
             current: DocumentsEncoder::new(snapshot),
             previous: original.as_ref().map(|source| DocumentsEncoder::new(source.snapshot.clone())),
             original: original.map(|source| source.documents),
@@ -66,7 +68,14 @@ impl Encoder {
         }
         let Some(mut documents) = self.current.step(records)? else { return Ok(None) };
         if let (Some(canonical), Some(original)) = (&self.canonical, &self.original) {
-            super::retain_unchanged_documents(&mut documents, canonical, original, self.old_board.as_deref(), self.new_board.as_deref())?;
+            super::retain_unchanged_documents(
+                &mut documents,
+                canonical,
+                original,
+                self.old_board.as_deref(),
+                self.new_board.as_deref(),
+                self.new_board_format,
+            )?;
         }
         Ok(Some(documents))
     }

@@ -3064,6 +3064,20 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
     bytes.write_all(DOCUMENT_END).map_err(|error| error.to_string())
 }
 
+/// The format written for this project's board, if it has a board document.
+pub fn board_write_format(project: &Project) -> &'static str {
+    let board = &project.board;
+    if board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_metal_base) {
+        METAL_BASE_BOARD_FORMAT
+    } else if board.footprints().iter().any(|footprint| footprint.board_reference.is_some()) {
+        BOARD_ONLY_FORMAT
+    } else if board.pad_override_format || board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
+        PAD_OVERRIDE_BOARD_FORMAT
+    } else {
+        CURRENT_BOARD_FORMAT
+    }
+}
+
 /// Emit the current header for folder saves, packed saves and board size preflight. Zone, arc,
 /// teardrop, pad-stack and write-format checks ran in the preceding metered passes; optional records are omitted when absent.
 fn board_metadata_header(bytes: &mut impl Write, project: &Project, format: &str) -> Result<(), String> {

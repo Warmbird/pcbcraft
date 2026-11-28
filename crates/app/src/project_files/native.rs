@@ -10,7 +10,7 @@ use std::{
 use pcbcraft_engine::{
     Project, UNTITLED,
     persistence::{
-        Documents, ENTRY_POINT, Encoding, decode_documents, decode_packed, encode_deflated_packed_documents, encode_documents,
+        Documents, ENTRY_POINT, Encoding, board_write_format, decode_documents, decode_packed, encode_deflated_packed_documents, encode_documents,
         encode_packed_documents, read_bytes,
     },
 };
@@ -322,6 +322,7 @@ fn working_documents(snapshot: &Arc<Project>, previous: Option<&Arc<Project>>, o
             original,
             old.board_document_path().as_deref(),
             snapshot.board_document_path().as_deref(),
+            board_write_format(snapshot),
         )?;
     }
     Ok(documents)
