@@ -2,8 +2,8 @@
 //!
 //! Staging a valid preview stores an immutable [`ImportPlan`] (with its source text and base
 //! revision) on the active symbol document without creating pins or altering document/project
-//! history. The plan stays in memory and is not saved; symbol generation in units and re-import
-//! difference, the next slices of #78, will consume it.
+//! history; the plan stays in memory and is not saved. "Generate symbol" stages the plan and then
+//! replaces the symbol's units with the units laid out from it, as one undoable edit.
 
 use super::*;
 use pcbcraft_chrome::{
@@ -71,6 +71,9 @@ pub(crate) struct Draft {
     mapping: ColumnMapping,
     manual_mapping: bool,
     preview: Preview,
+    /// Why the valid preview cannot become symbol units (a side over its capacity), computed with
+    /// the preview rather than every frame.
+    generation_error: Option<String>,
     findings_only: bool,
     page: usize,
     file_job: Option<Receiver<Result<Option<LoadedFile>, String>>>,
@@ -94,6 +97,7 @@ impl Draft {
         };
         let preview = pin_table::preview(&raw_text, delimiter, has_header, mapping_override);
         let mapping = preview.mapping;
+        let generation_error = preview.generation_error();
         Self {
             document,
             revision,
@@ -104,6 +108,7 @@ impl Draft {
             mapping,
             manual_mapping,
             preview,
+            generation_error,
             findings_only: false,
             page: 0,
             file_job: None,
@@ -136,6 +141,7 @@ impl Draft {
         let override_map = self.manual_mapping.then_some(self.mapping);
         self.preview = pin_table::preview(&self.raw_text, self.delimiter, self.has_header, override_map);
         self.mapping = self.preview.mapping;
+        self.generation_error = self.preview.generation_error();
         if self.preview.rows_with_findings_count() == 0 {
             self.findings_only = false;
         }
@@ -367,8 +373,7 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Stage a validated [`ImportPlan`] in memory on the owning symbol document for symbol
-    /// generation in units (next slice of #78).
+    /// Stage a validated [`ImportPlan`] in memory on the owning symbol document.
     /// Never mutates symbol geometry or project undo history.
     pub(super) fn stage_library_pin_table(&mut self, draft: &Draft, plan: ImportPlan) -> Result<(), String> {
         let doc = self.library_editors.documents.get_mut(&draft.document).ok_or("Symbol document was closed before staging.")?;
@@ -389,7 +394,24 @@ impl PcbApp {
             manual_mapping: draft.manual_mapping,
         });
         self.library_editors.notice = Some(format!(
-            "Pin table staged ({pin_count} {} across {unit_count} {}). Symbol generation is not yet enabled; no pins were created.",
+            "Pin table staged ({pin_count} {} across {unit_count} {}); no pins were created. Click Generate symbol in the pin table dialog to create them.",
+            plural(pin_count, "pin", "pins"),
+            plural(unit_count, "unit", "units"),
+        ));
+        Ok(())
+    }
+
+    /// Stage a validated plan, then replace the symbol's units with the units laid out from it
+    /// through the shared engine transaction, so one undo restores the previous units. A refused
+    /// generation leaves the symbol unchanged; the plan stays staged.
+    pub(super) fn generate_library_pin_table(&mut self, draft: &Draft, plan: ImportPlan) -> Result<(), String> {
+        let pins = plan.pins.clone();
+        let pin_count = pins.len();
+        let unit_count = plan.units.len();
+        self.stage_library_pin_table(draft, plan)?;
+        self.library_editors.edit(draft.document, draft.revision, Action::GenerateFromPinTable { pins })?;
+        self.library_editors.notice = Some(format!(
+            "Generated {pin_count} {} across {unit_count} {} from the pin table. Undo restores the previous symbol.",
             plural(pin_count, "pin", "pins"),
             plural(unit_count, "unit", "units"),
         ));
@@ -431,6 +453,7 @@ impl PcbApp {
         let mut auto_map = false;
         let mut changed = false;
         let mut stage = false;
+        let mut generate = false;
         let mut clear_staged = false;
         let mut refresh_revision = false;
         let mut cancel = false;
@@ -439,10 +462,11 @@ impl PcbApp {
         let loading = draft.file_job.is_some();
         let is_empty = draft.raw_text.trim().is_empty();
         let can_stage = !is_empty && draft.preview.can_accept() && !loading;
+        let can_generate = can_stage && draft.generation_error.is_none();
 
         let dismissed = shell::scrolling_dialog_width(ctx, "library_pin_table", "Pin table preview", DIALOG_WIDTH, |ui| {
             ui.label(shell::dim(
-                "Paste a CSV or TSV pin table or load a UTF-8 file to check it. Staging keeps the validated plan with this open symbol for symbol generation; it creates no pins and is not written to disk.",
+                "Paste a CSV or TSV pin table or load a UTF-8 file to check it. Staging keeps the validated plan with this open symbol and creates no pins. Generate symbol replaces the symbol's units with one unit per table unit, as one undoable edit.",
             ));
             ui.add_space(tokens.space_8);
 
@@ -715,10 +739,16 @@ impl PcbApp {
                     format!("Resolve {finding_count} {} before staging.", plural(finding_count, "finding", "findings"))
                 };
                 ui.label(shell::dim(readiness));
+                if can_stage && let Some(error) = &draft.generation_error {
+                    ui.label(shell::dim(format!("Generate symbol is unavailable: {error}")));
+                }
                 ui.add_space(tokens.space_4);
                 ui.horizontal(|ui| {
                     if controls::named_button(ui, can_stage, "Stage pin table", format!("{scope}:stage")).clicked() {
                         stage = true;
+                    }
+                    if controls::named_button(ui, can_generate, "Generate symbol", format!("{scope}:generate")).clicked() {
+                        generate = true;
                     }
                     if has_staged && controls::named_button(ui, !loading, "Clear staged plan", format!("{scope}:clear_staged")).clicked() {
                         clear_staged = true;
@@ -784,8 +814,15 @@ impl PcbApp {
             draft.recompute();
         }
 
-        if stage && can_stage {
-            match draft.preview.into_import_plan(draft.revision).and_then(|plan| self.stage_library_pin_table(&draft, plan)) {
+        let generate = generate && can_generate;
+        if (stage && can_stage) || generate {
+            let plan = draft.preview.into_import_plan(draft.revision);
+            let outcome = if generate {
+                plan.and_then(|plan| self.generate_library_pin_table(&draft, plan))
+            } else {
+                plan.and_then(|plan| self.stage_library_pin_table(&draft, plan))
+            };
+            match outcome {
                 Ok(()) => return,
                 Err(error) => {
                     draft.revision_stale =
@@ -914,6 +951,7 @@ mod tests {
         }
     }
 
+    /// Advances keyboard focus with Tab until the pin-table source text field is focused.
     fn tab_to_source_field(h: &mut Harness<'_, PcbApp>) -> egui::Id {
         let source_id = egui::Id::unique(SOURCE_TEXT_ID);
         for _ in 0..12 {
@@ -1056,6 +1094,67 @@ mod tests {
         h.run();
         click(&mut h, "Clear staged plan");
         assert!(h.state().library_editors.documents.get(&doc_id).unwrap().staged_pin_table.is_none());
+    }
+
+    /// A 256-pin table with 16 pins per side in each of 4 units: "Generate symbol" closes the
+    /// dialog, stages the plan and creates 4 units of 64 pins as one library undo step. The
+    /// 32-per-side table of the staging test cannot be placed, so Generate symbol stays disabled
+    /// and says which unit side is over its capacity.
+    #[test]
+    fn dialog_generates_256_pins_in_4_units_and_one_undo_restores_the_symbol() {
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        let original = h.state().library_editors.documents.get(&doc_id).unwrap().session.snapshot();
+        let revision = h.state().library_editors.documents.get(&doc_id).unwrap().session.revision();
+
+        // 32 pins per side are more than a unit side holds: staging stays possible, generation does not.
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = synthetic_256_csv(false);
+            draft.recompute();
+            assert!(draft.generation_error.as_deref().is_some_and(|error| error.contains("Unit 'bank-1' has 32 pins on its")));
+        }
+        h.run();
+        assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Stage pin table").accesskit_node().is_disabled());
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Generate symbol").accesskit_node().is_disabled());
+
+        let mut csv = String::from("Number,Name,Type,Unit,Side\n");
+        for i in 1..=256 {
+            let unit = (i - 1) / 64 + 1;
+            let side = ["left", "right", "top", "bottom"][(i - 1) % 64 / 16];
+            let etype = if i % 2 == 0 { "output" } else { "input" };
+            csv.push_str(&format!("{i},SIG_{i},{etype},bank-{unit},{side}\n"));
+        }
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = csv;
+            draft.recompute();
+            assert_eq!(draft.generation_error, None);
+        }
+        h.run();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        click(&mut h, "Generate symbol");
+
+        assert!(matches!(h.state().dialog, Dialog::None));
+        let doc = h.state().library_editors.documents.get(&doc_id).unwrap();
+        assert_eq!(doc.session.revision(), revision + 1);
+        assert_eq!(doc.staged_pin_table.as_ref().map(|staged| staged.plan.pins.len()), Some(256));
+        let item = doc.session.snapshot();
+        assert_eq!(item.unit_order, ["bank-1", "bank-2", "bank-3", "bank-4"]);
+        let symbol = item.symbol().unwrap();
+        assert_eq!(symbol.units().len(), 4);
+        assert!(symbol.units().iter().all(|unit| unit.pins().len() == 64));
+        assert!(doc.selection.is_empty());
+        assert!(h.state().library_editors.notice.as_deref().unwrap_or_default().contains("Generated 256 pins across 4 units"));
+
+        // One undo step restores the starting symbol.
+        h.state_mut().library_editors.edit(doc_id, revision + 1, Action::Undo).unwrap();
+        let restored = h.state().library_editors.documents.get(&doc_id).unwrap().session.snapshot();
+        assert_eq!(restored.native().unwrap(), original.native().unwrap());
     }
 
     /// Column remapping via the labelled ComboBox updates the preview live; Escape closes an open
@@ -1589,6 +1688,116 @@ mod tests {
         h.run();
         h.get_by_label("Symbol changed while the pin-table dialog was open; click Refresh revision to stage on the current revision.");
         assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh revision").accesskit_node().is_disabled());
+        assert!(matches!(h.state().dialog, Dialog::LibraryPinTable(_)));
+    }
+
+    /// A valid two-unit table that every unit can place.
+    const TWO_UNIT_TABLE: &str = "Number,Name,Type,Unit,Side\n\
+                                  1,VCC,power_in,power,top\n\
+                                  2,GND,power_in,power,bottom\n\
+                                  3,SDA/GPIO2,I/O,io,left\n\
+                                  4,TXD,output,io,right\n";
+
+    /// Snapshot state: a valid table ready to stage, with Generate symbol enabled.
+    #[test]
+    fn shot_generate_enabled() {
+        let (mut h, _doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = TWO_UNIT_TABLE.into();
+            draft.recompute();
+            assert_eq!(draft.generation_error, None);
+        }
+        h.run();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        assert!(h.query_by_label_contains("Generate symbol is unavailable").is_none());
+        assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Stage pin table").accesskit_node().is_disabled());
+        assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Generate symbol").accesskit_node().is_disabled());
+        assert!(matches!(h.state().dialog, Dialog::LibraryPinTable(_)));
+    }
+
+    /// Snapshot state: a valid table with 18 left pins beside a top pin; Stage pin table stays enabled,
+    /// Generate symbol is disabled, and the footer says which unit side to split.
+    #[test]
+    fn shot_generate_unavailable() {
+        let (mut h, _doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        let mut csv = String::from("Number,Name,Type,Unit,Side\n");
+        for i in 1..=18 {
+            csv.push_str(&format!("{i},IN_{i},input,main,left\n"));
+        }
+        // A top pin makes left a side with occupied neighbours, so it holds 17 pins, not 21.
+        csv.push_str("19,OUT,output,main,right\n20,AUX,input,main,top\n");
+        let line = {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = csv;
+            draft.recompute();
+            let error = draft.generation_error.clone().unwrap();
+            assert!(error.contains("Unit 'main' has 18 pins on its left side"), "{error}");
+            format!("Generate symbol is unavailable: {error}")
+        };
+        h.run();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        h.get_by_label(&line);
+        assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Stage pin table").accesskit_node().is_disabled());
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Generate symbol").accesskit_node().is_disabled());
+        assert!(matches!(h.state().dialog, Dialog::LibraryPinTable(_)));
+    }
+
+    /// Snapshot state: the symbol editor after Generate symbol, with the dialog closed, the
+    /// generated units in place and the notice that names the counts and Undo.
+    #[test]
+    fn shot_after_generate() {
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = TWO_UNIT_TABLE.into();
+            draft.recompute();
+        }
+        h.run();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        click(&mut h, "Generate symbol");
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert_eq!(
+            h.state().library_editors.notice(),
+            Some("Generated 4 pins across 2 units from the pin table. Undo restores the previous symbol.")
+        );
+        let item = h.state().library_editors.documents.get(&doc_id).unwrap().session.snapshot();
+        assert_eq!(item.unit_order, ["power", "io"]);
+    }
+
+    /// Snapshot state: Generate symbol refused because the symbol changed while the dialog was
+    /// open; the dialog stays open with the error and Refresh revision, and nothing changed.
+    #[test]
+    fn shot_generate_refused() {
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = TWO_UNIT_TABLE.into();
+            draft.recompute();
+        }
+        h.run();
+        h.state_mut().library_editors.edit(doc_id, 0, Action::AddUnit { unit: "aux".into() }).unwrap();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        let before_refusal = history_fingerprint(&h, doc_id);
+        click(&mut h, "Generate symbol");
+        assert!(h.state().library_editors.documents.get(&doc_id).unwrap().staged_pin_table.is_none());
+        assert_history_unchanged(&h, doc_id, &before_refusal);
+        h.get_by_label("Refresh revision").scroll_to_me();
+        h.run();
+        h.get_by_label("Symbol changed while the pin-table dialog was open; click Refresh revision to stage on the current revision.");
         assert!(matches!(h.state().dialog, Dialog::LibraryPinTable(_)));
     }
 

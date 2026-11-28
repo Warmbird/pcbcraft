@@ -15363,6 +15363,7 @@
                   "array",
                   "metadata",
                   "generate_courtyard",
+                  "generate_from_pin_table",
                   "undo",
                   "redo"
                 ],

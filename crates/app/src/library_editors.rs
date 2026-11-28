@@ -469,12 +469,13 @@ impl Document {
     /// Validate a shared transaction and invalidate cached forms/tools after an effective edit.
     /// Only an unchanged RemapPins transaction preserves UI state; legacy no-op actions still
     /// invalidate their cached forms/tools. Selecting a unit clears primitive selection rather
-    /// than treating its existing objects as inserts.
+    /// than treating its existing objects as inserts; generating a symbol from a pin table also
+    /// clears it, because every object is new.
     fn execute(&mut self, revision: u64, action: Action) -> Result<(), String> {
         if self.pending() {
             return Err("Apply or reset the property fields before editing the document.".into());
         }
-        let selecting_unit = matches!(&action, Action::SelectUnit { .. } | Action::AddUnit { .. });
+        let clears_selection = matches!(&action, Action::SelectUnit { .. } | Action::AddUnit { .. } | Action::GenerateFromPinTable { .. });
         let remapping = matches!(&action, Action::RemapPins { .. });
         let transforming = matches!(&action, Action::Transform { .. });
         let previous_selected = self.selected;
@@ -489,7 +490,7 @@ impl Document {
         }
         let inserted: std::collections::BTreeSet<_> = next.objects.keys().filter(|id| !old.objects.contains_key(id)).copied().collect();
         self.selection.retain(|id| next.objects.contains_key(id));
-        if selecting_unit {
+        if clears_selection {
             self.selection.clear();
         } else if !inserted.is_empty() {
             self.selection = inserted;

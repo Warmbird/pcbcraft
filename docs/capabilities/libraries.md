@@ -106,9 +106,15 @@ Symbol **Library → Preview pin table…** (and the Library ribbon **Pin table*
 and read-only `library.preview_pin_table` parse, column-map and validate CSV/TSV pin
 tables (up to 256 KiB, 4096 rows, 1024 pins, 32 units) with per-row findings and
 grid-aligned unit body estimates. Staging keeps the validated plan in memory with the
-open symbol, without creating pins, altering symbol history or writing to disk; it is
-the input for multi-unit symbol generation, which with re-import diffing remains a
-subsequent step.
+open symbol, without creating pins, altering symbol history or writing to disk.
+**Generate symbol** in the same dialog, and the live `app.library_edit` operation
+`generate_from_pin_table`, replace the symbol's units with one unit per table unit
+(in table order) as one undo step: a body rectangle and every pin on its stated side
+with its stated electrical type. Pins stay on the 1.27 mm grid within 12.7 mm of the
+unit center, so a unit side holds at most 17 pins (21 when the neighboring sides
+are empty); a larger side is refused with the unit and side named, and the preview
+reply reports it as `generation_error` with `can_generate` false. Re-import
+diffing remains a subsequent step.
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective
