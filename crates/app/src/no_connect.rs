@@ -361,7 +361,7 @@ impl PcbApp {
                 let revision = report_revision.unwrap_or_default();
                 for index in range {
                     let Some(Row { target, summary, show_label, position, removable }) = rows.get(index) else { continue };
-                    ui.add(egui::Label::new(summary.as_str()).truncate()).on_hover_text(summary.as_str());
+                    ui.add(egui::Label::new(summary.as_str()).truncate());
                     ui.horizontal(|ui| {
                         let show = input.is_some() && position.is_some();
                         if controls::named_button(ui, show, show_label.as_str(), format!("erc_report:report:{revision}:row:{index}:show"))

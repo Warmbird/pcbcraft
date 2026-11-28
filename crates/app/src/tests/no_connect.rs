@@ -12,7 +12,7 @@ fn editor(width: f32, dark: bool) -> Harness<'static, PcbApp> {
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
-    let mut h = Harness::builder().with_size(egui::vec2(width, 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(width, 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     h
 }
@@ -1040,7 +1040,7 @@ fn erc_dialog_empty_state_says_no_problems_found() {
     app.parts.open = false;
     app.properties_open = false;
     app.run("project.new", &json!({}));
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     h.get_by_label("No-connect markers: 0 · Findings: 0");
@@ -1260,6 +1260,12 @@ fn erc_dialog_cancellation_and_stale_changes_do_not_publish() {
     h.get_by_label("Electrical rules check canceled.");
     assert!(h.state().session.erc_report().is_none());
     click(&mut h, "Close");
+    assert!(h.state().erc.notice().is_none(), "closing the ERC dialog must clear a prior cancel notice");
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.run();
+    assert!(h.query_by_label("Electrical rules check canceled.").is_none(), "reopening after Close must not show a stale cancel notice");
+    click(&mut h, "Close");
 
     // 2. Escape while pending closes the dialog and cancels without publishing.
     h.state_mut().run_erc();
@@ -1358,7 +1364,7 @@ fn erc_dialog_caches_rows_across_frames_and_avoids_rescanning() {
         let rev = app.session.revision();
         app.run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":(i % 16) * 25_400_000,"y_nm":(i / 16) * 25_400_000,"expected_revision":rev}));
     }
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     h.state_mut().run_erc();
     h.run();
@@ -1374,10 +1380,21 @@ fn erc_dialog_caches_rows_across_frames_and_avoids_rescanning() {
         h.step();
     }
     assert_eq!(h.state().erc.row_build_count(), builds_after_publish, "unchanged dialog frames must reuse cached rows");
+    // Replacing the session's ERC report at the same revision must invalidate cached rows via
+    // Arc::ptr_eq while CachedRows retains the prior Arc to prevent ABA pointer reuse.
+    let before_rev = h.state().session.revision();
+    h.state_mut().session.execute(pcbcraft_engine::erc::RUN, &json!({})).unwrap();
+    let (after_report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(h.state().session.revision(), before_rev);
+    assert!(!Arc::ptr_eq(&report, &after_report));
+    assert_eq!(Arc::strong_count(&report), 2, "CachedRows must retain the prior Arc until replaced");
+    h.step();
+    assert_eq!(h.state().erc.row_build_count(), builds_after_publish + 1, "a new report snapshot at the same revision must rebuild cached rows");
+    assert_eq!(Arc::strong_count(&report), 1, "rebuilding cached rows must release the prior Arc");
 }
 
 /// Long unresolved library/footprint identities truncate cleanly inside the ERC dialog without
-/// overflowing its width, while exposing the full finding text on the row label.
+/// overflowing its width, while exposing the full finding text on the row label and hover tooltip.
 #[test]
 fn erc_dialog_long_unresolved_footprint_truncates_inside_dialog_width() {
     let mut app = PcbApp::default();
@@ -1387,7 +1404,7 @@ fn erc_dialog_long_unresolved_footprint_truncates_inside_dialog_width() {
     let rev = app.session.revision();
     app.run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":rev}));
     assert!(app.message.is_none(), "{:?}", app.message);
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     let long_lib = "very-long-custom-electronics-vendor-footprint-library-name";
     let long_fp = "ultra-fine-pitch-qfn-64-9x9mm-thermal-pad-rev-extended-variant";
@@ -1409,6 +1426,28 @@ fn erc_dialog_long_unresolved_footprint_truncates_inside_dialog_width() {
     h.state_mut().session.execute(pcbcraft_engine::library::sources::REMOVE, &json!({"source": long_lib})).unwrap();
     open_erc(&mut h);
     let expected = format!("R1 · Footprint {long_lib}/{long_fp} (r4) not found in libraries");
-    let row = h.get_by_label(&expected);
-    assert!(row.rect().width() <= 540.0 + 1.0, "row must truncate inside the 540px dialog (got {})", row.rect().width());
+    let row_rect = h.get_by_label(&expected).rect();
+    assert!(row_rect.width() <= 540.0 + 1.0, "row must truncate inside the 540px dialog (got {})", row_rect.width());
+    let text_shapes = |h: &Harness<'_, PcbApp>, text: &str, elided: bool| {
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == text && glyphs.galley.elided == elided))
+            .count()
+    };
+    assert_eq!(text_shapes(&h, &expected, true), 1, "long ERC finding row must be elided inside the dialog");
+    assert_eq!(text_shapes(&h, &expected, false), 0, "full-text hover tooltip must stay hidden before hovering");
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    h.hover_at(row_rect.center());
+    h.run_steps(3);
+    assert_eq!(text_shapes(&h, &expected, false), 1, "hovering an elided ERC row must show one full-text tooltip without duplicating it");
+    let short_label = "R1 pin 1 · Unconnected pin";
+    let short_rect = h.get_by_label(short_label).rect();
+    h.hover_at(short_rect.center());
+    h.run_steps(3);
+    assert_eq!(text_shapes(&h, short_label, true), 0, "short ERC row must not be elided");
+    assert_eq!(text_shapes(&h, short_label, false), 1, "hovering a non-elided ERC row must not open a redundant tooltip");
 }

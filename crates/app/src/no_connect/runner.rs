@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Work units processed per incremental batch or native cancellation check.
 const BATCH_BUDGET: usize = 256;
 
-/// Cached dialog rows keyed by the exact immutable report pointer and project revision.
+/// Cached dialog rows keyed by the exact immutable report snapshot and project revision.
 struct CachedRows {
-    report_ptr: usize,
+    report: Arc<erc::Report>,
     revision: u64,
     rows: Vec<Row>,
 }
@@ -262,7 +262,7 @@ impl ErcRunner {
         if let Some(active) = self.active.as_mut() {
             active.cancel();
         }
-        if was_busy {
+        if notice.is_none() || was_busy {
             self.notice = notice.map(str::to_owned);
         }
     }
@@ -360,16 +360,15 @@ impl ErcRunner {
 
     /// Populate cached dialog rows once per published report snapshot and revision.
     pub(crate) fn ensure_rows(&mut self, session: &Session, report: &Arc<erc::Report>) {
-        let report_ptr = Arc::as_ptr(report) as usize;
         let revision = session.revision();
-        let hit = self.cached_rows.as_ref().is_some_and(|cached| cached.report_ptr == report_ptr && cached.revision == revision);
+        let hit = self.cached_rows.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.report, report) && cached.revision == revision);
         if !hit {
             let rows = build_rows(session, report);
             #[cfg(test)]
             {
                 self.row_builds += 1;
             }
-            self.cached_rows = Some(CachedRows { report_ptr, revision, rows });
+            self.cached_rows = Some(CachedRows { report: Arc::clone(report), revision, rows });
         }
     }
 

@@ -3120,7 +3120,7 @@ impl PcbApp {
     fn poll_erc(&mut self, ctx: &egui::Context) {
         let was_busy = self.erc.pending();
         if !matches!(self.dialog, Dialog::NoConnects(_)) {
-            if was_busy {
+            if was_busy || self.erc.notice().is_some() {
                 self.erc.cancel(None);
             }
             self.erc.clear_rows();
