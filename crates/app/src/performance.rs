@@ -971,9 +971,10 @@ mod tests {
             assert_eq!(row["identical_results"], true);
             assert!(row["target_speedup"].is_null(), "the reference recipe does not have an eight-core target");
         }
-        assert!(parallel::run(&artifact, environment(), 0, 8).is_err());
-        assert!(parallel::run(&artifact, environment(), 1, 0).is_err());
-        assert!(parallel::run(&artifact, environment(), 1, 257).is_err());
+        assert_eq!(parallel::run(&artifact, environment(), 0, 8), Err("parallel iterations must be between 1 and 1000".into()));
+        for threads in [0, 257] {
+            assert_eq!(parallel::run(&artifact, environment(), 1, threads), Err("parallel thread count must be between 1 and 256".into()));
+        }
     }
 
     /// Envelope-board 8-thread vs 1-thread scaling check; run in release mode to measure

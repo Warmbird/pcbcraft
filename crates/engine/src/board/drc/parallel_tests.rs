@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 const MM: i64 = 1_000_000;
 
+/// Applies a fixture command, adding the current revision to object parameters for the guarded edit.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     if let Some(object) = params.as_object_mut() {
         object.insert("expected_revision".into(), json!(session.revision()));

@@ -846,6 +846,7 @@ fn contact_forests(workers: usize, total: usize, nodes: usize, run: impl Fn(usiz
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
+/// Checks that dense contacts use bounded parent storage and preserve serial connectivity.
 fn dense_contact_forest_storage_is_bounded_and_matches_serial() {
     const NODES: usize = 512;
     const WORKERS: usize = 2;
@@ -887,6 +888,7 @@ const PAD_CONTACTS_PER_WORKER: usize = 256;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
+/// Exercises the parallel pad sweep and checks that only the touching pair is joined.
 fn direct_pad_contacts_take_parallel_path_and_merge_expected_pair() {
     let layer = Uuid::from_u128(1);
     let lands: Vec<_> = (0..2 * PAD_CONTACTS_PER_WORKER)

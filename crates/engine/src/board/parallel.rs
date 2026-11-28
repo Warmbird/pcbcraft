@@ -132,6 +132,7 @@ pub(crate) fn fold_workers<T: Send + Default>(workers: usize, total: usize, chun
 mod tests {
     use super::*;
 
+    /// Checks that small workloads stay serial and that WebAssembly never starts extra workers.
     #[test]
     fn effective_workers_bounds_and_wasm_fallback() {
         assert!(default_worker_count() >= 1);
@@ -150,6 +151,7 @@ mod tests {
         }
     }
 
+    /// Compares each worker count with an independently chunked result in input order.
     #[test]
     fn map_chunks_preserves_chunk_order_across_worker_counts() {
         let expected: Vec<Vec<usize>> =
@@ -161,6 +163,7 @@ mod tests {
         assert!(map_chunks(8, 0, 17, |start, end| start..end).is_empty());
     }
 
+    /// Checks that worker-local folds cover every input exactly once.
     #[test]
     fn fold_workers_visits_every_index_exactly_once() {
         let expected: Vec<usize> = (0..1_000).collect();

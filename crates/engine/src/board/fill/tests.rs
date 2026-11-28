@@ -86,6 +86,7 @@ fn drc_uses_current_fill_and_stricter_diagnostics_do_not_replace_it() {
     assert!(Arc::ptr_eq(&before, &v.filled_zones().unwrap().unwrap()));
 }
 
+/// Checks that cold zoned DRC forwards the worker budget and warm DRC reuses the cached fill.
 #[test]
 fn cold_zoned_drc_honors_requested_workers_and_reuses_fill() {
     for workers in [1, 4] {
