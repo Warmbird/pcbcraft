@@ -612,7 +612,9 @@ first require **Use current state**, which adopts today's schematic, packages an
 connections as the starting point rather than reconstructing earlier history.
 Review **Changes to Be Applied** and uncheck anything that should wait. Related
 rows are checked together. Missing packages skip only the related choices;
-uncheck the removal of a locked footprint, or Update PCB refuses and names it. Choose **Update PCB** to accept the remaining checked changes; reopen
+uncheck the removal of a locked footprint, or Update PCB refuses and names it. If
+the dialog warns about too many removals, uncheck enough removal choices or check
+**Confirm part removals**. Choose **Update PCB** to accept the remaining checked changes; reopen
 the review to see what is still pending. The PCB opens with accepted new footprints on the cursor;
 click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose

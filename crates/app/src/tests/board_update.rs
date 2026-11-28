@@ -179,6 +179,70 @@ fn selective_apply_checkbox_leaves_assignment_pending() {
     assert_eq!(h.state().session.project().unwrap().footprint_assignments()[1]["pending_update"], true);
 }
 
+/// Require explicit confirmation in a short host and clear it after changing checked rows.
+#[test]
+fn over_limit_removals_require_fresh_dialog_confirmation() {
+    let mut h = fixture(true);
+    let session = &mut h.state_mut().session;
+    let package = session.project().unwrap().footprint_catalog().into_iter().find(|pkg| pkg.id == "resistor-0402").unwrap();
+    for index in 1..12 {
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().last().unwrap().id();
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":package.library,"definition":package.id,
+            "definition_revision":package.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().take(11).map(|symbol| symbol.id()).collect();
+    for symbol in symbols {
+        session.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    }
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    h.set_size(egui::vec2(620.0, 650.0));
+    h.run();
+    open(&mut h);
+    let confirm = "Confirm part removals";
+    let first = "Remove footprint R1: basic-components / resistor-0402 · r4.";
+    let primary = "Update PCB";
+    h.get_by_label("This update would remove 11 of 12 accepted parts (limit 10). Uncheck removals or confirm to continue.");
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    click(&mut h, confirm);
+    h.run();
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, first);
+    h.run();
+    assert!(h.query_by_label(confirm).is_none());
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, first);
+    h.run();
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+
+    click(&mut h, confirm);
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    h.get_by_label(confirm).focus();
+    h.run();
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    h.key_press(Key::Space);
+    h.run();
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, "Place new footprints after updating");
+    click(&mut h, primary);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().footprint_assignments().len(), 1);
+}
+
 /// Returning from a package correction cannot silently approve a previously unchecked change.
 #[test]
 fn package_correction_requires_fresh_selection_review() {

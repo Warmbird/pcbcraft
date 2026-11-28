@@ -34,6 +34,7 @@ pub(crate) struct CachedPlan {
     proposed: Baseline,
     changes: Preview,
     selection: Selection,
+    removal_safety: RemovalSafety,
 }
 
 /// Complete bounded review information without duplicating the whole project inspection.
@@ -53,9 +54,11 @@ pub struct BoardUpdatePreview<'a> {
     pub changes: &'a Preview,
     /// Choices aligned with component changes, removed nets and added nets, in that order.
     pub change_choices: &'a [ChangeChoice],
-    /// True when blockers are empty, including a no-op. Views use `changes.is_noop()`
-    /// separately when displaying whether there is anything to accept.
+    /// True when row blockers are empty, including a no-op. Removal confirmation
+    /// and whether anything is selected are separate Apply checks.
     pub can_apply: bool,
+    /// Threshold and unblocked removal count for this immutable plan, before exclusions.
+    pub removal_safety: &'a RemovalSafety,
     #[serde(rename = "component_details")]
     details: ComponentDetails<'a>,
 }
@@ -77,6 +80,38 @@ impl<'a> BoardUpdatePreview<'a> {
     /// removed part has no proposed record even though `component` labels it.
     pub fn proposed_component(&self, id: u64) -> Option<&'a PartInstanceState> {
         self.details.proposed.get(&id)
+    }
+}
+
+/// Counts accepted part instances, including those that are still unplaced.
+#[derive(Debug, Serialize)]
+pub struct RemovalSafety {
+    /// Parts in the accepted predecessor, before any additions or removals.
+    pub accepted_parts: usize,
+    /// Greatest removal count permitted without explicit confirmation.
+    pub limit: usize,
+    /// Individually counted removals in unblocked groups, before any exclusions.
+    pub unblocked_removals: usize,
+    #[serde(skip)]
+    choices: Vec<u32>,
+}
+
+impl RemovalSafety {
+    /// Capture one choice ID per eligible removal, not one per dependency group.
+    /// Each previously accepted part can contribute at most one such row.
+    fn new(accepted_parts: usize, changes: &Preview, selection: &Selection) -> Self {
+        let choices: Vec<_> = changes
+            .components
+            .iter()
+            .zip(&selection.choices)
+            .filter_map(|(change, choice)| (matches!(change, ComponentChange::Removed { .. }) && choice.blocked_by.is_none()).then_some(choice.id))
+            .collect();
+        Self { accepted_parts, limit: 10.max(accepted_parts / 4), unblocked_removals: choices.len(), choices }
+    }
+
+    /// Count removals the caller would actually apply, excluding all rows in deferred groups.
+    pub fn selected_removals(&self, excluded: &BTreeSet<u32>) -> usize {
+        if excluded.is_empty() { self.unblocked_removals } else { self.choices.iter().filter(|id| !excluded.contains(id)).count() }
     }
 }
 
@@ -125,6 +160,7 @@ impl CachedPlan {
             changes: &self.changes,
             change_choices: &self.selection.choices,
             can_apply: self.changes.blockers.is_empty(),
+            removal_safety: &self.removal_safety,
             details: ComponentDetails { proposed: &self.proposed.components, accepted: &self.accepted.components, changes: &self.changes.components },
         }
     }
@@ -171,6 +207,7 @@ impl Session {
         let proposed = Baseline::proposed(&snapshot, &Baseline::current_choices(&snapshot), source).map_err(CommandError::InvalidParams)?;
         let changes = preview(&accepted, &proposed).map_err(CommandError::InvalidParams)?;
         let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
+        let removal_safety = RemovalSafety::new(accepted.components.len(), &changes, &selection);
         let plan = CachedPlan {
             token: crate::fresh_id()?,
             revision: self.revision,
@@ -180,6 +217,7 @@ impl Session {
             proposed,
             changes,
             selection,
+            removal_safety,
         };
         serde_json::to_writer(ReportSize { bytes: 0 }, &plan.report())
             .map_err(|error| CommandError::Unavailable(format!("board update preview is too large to review: {error}")))?;
@@ -187,8 +225,8 @@ impl Session {
         Ok(())
     }
 
-    /// Validate a session-local capability and an optional exclusion list. Build and
-    /// check one complete physical candidate before publishing any history.
+    /// Validate the capability, exclusions and mass-removal confirmation before building
+    /// a physical candidate. A missing confirmation leaves the current plan usable.
     pub(crate) fn apply_board_update(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let token = plan_token(params)?;
@@ -201,13 +239,22 @@ impl Session {
             self.update_plan = None;
             return Err(CommandError::Unavailable("board update preview is stale; preview again".into()));
         }
-        let next = if let Some(ids) = params.get("exclude_changes") {
-            let ids = ids.as_array().ok_or_else(|| CommandError::InvalidParams("expected a board update exclusion list".into()))?;
-            let excluded = ids.iter().filter_map(|id| u32::try_from(id.as_u64()?).ok()).collect::<BTreeSet<_>>();
-            if excluded.len() != ids.len() {
-                return Err(CommandError::InvalidParams("excluded change IDs must be unique positive integers".into()));
-            }
-            let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, &excluded).map_err(CommandError::InvalidParams)?;
+        let excluded = params.get("exclude_changes").map(excluded_changes).transpose()?;
+        if let Some(excluded) = &excluded {
+            plan.selection.validate_excluded(excluded).map_err(CommandError::InvalidParams)?;
+        } else if !plan.changes.blockers.is_empty() {
+            return Err(CommandError::Unavailable("resolve the preview's board update blockers and preview again".into()));
+        }
+        let safety = &plan.removal_safety;
+        let removals = excluded.as_ref().map_or(safety.unblocked_removals, |ids| safety.selected_removals(ids));
+        if removals > safety.limit && params.get("confirm_removals").and_then(Value::as_bool) != Some(true) {
+            return Err(CommandError::InvalidParams(format!(
+                "Board update would remove {removals} of {} accepted parts (limit {}). Exclude removals or explicitly set confirm_removals to true.",
+                safety.accepted_parts, safety.limit
+            )));
+        }
+        let next = if let Some(excluded) = &excluded {
+            let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, excluded).map_err(CommandError::InvalidParams)?;
             match selected {
                 Some(selected) if selected == plan.proposed => apply_candidate(&plan.snapshot, &plan.accepted, &selected).map(|(next, _)| next),
                 Some(selected) => apply_selected_candidate(&plan.snapshot, &plan.accepted, &selected),
@@ -217,9 +264,6 @@ impl Session {
                 }
             }
         } else {
-            if !plan.changes.blockers.is_empty() {
-                return Err(CommandError::Unavailable("resolve the preview's board update blockers and preview again".into()));
-            }
             if plan.changes.is_noop() {
                 self.update_plan = None;
                 return Ok(());
@@ -243,6 +287,16 @@ impl Session {
         self.update_plan = None;
         Ok(())
     }
+}
+
+/// Parse a unique set of positive preview-local IDs; membership is checked by the plan.
+fn excluded_changes(ids: &Value) -> Result<BTreeSet<u32>, CommandError> {
+    let ids = ids.as_array().ok_or_else(|| CommandError::InvalidParams("expected a board update exclusion list".into()))?;
+    let excluded = ids.iter().filter_map(|id| u32::try_from(id.as_u64()?).ok().filter(|id| *id != 0)).collect::<BTreeSet<_>>();
+    if excluded.len() != ids.len() {
+        return Err(CommandError::InvalidParams("excluded change IDs must be unique positive integers".into()));
+    }
+    Ok(excluded)
 }
 
 /// Parse the opaque runtime capability without accepting project/object IDs as authority.

@@ -74,6 +74,8 @@ pub struct ReportAction {
     pub row: Option<usize>,
     /// Request a clipboard copy of the full report, independently of filters.
     pub copy: bool,
+    /// Whether a report checkbox changed the requested selection.
+    pub selection_changed: bool,
 }
 
 /// Keep the header, Close and primary action fixed while the bounded body scrolls. Lifecycle-only
@@ -199,6 +201,7 @@ pub fn report(
                             crate::controls::named_checkbox(ui, &mut included, &message.text, format!("{scope}:row:{index}:choice"))
                         });
                         if response.inner.changed() {
+                            action.selection_changed = true;
                             if included {
                                 selection.excluded.remove(&choice.id);
                             } else {

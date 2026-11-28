@@ -128,6 +128,97 @@ fn stage_parts(session: &mut Session, count: u64, assign: bool) -> Vec<u64> {
         .collect()
 }
 
+/// Build an accepted board of the requested size using only project, schematic and PCB commands.
+fn removal_fixture(accepted_parts: u64, connected: bool) -> Session {
+    let mut session = super::super::tests::fixture();
+    stage_parts(&mut session, accepted_parts - 2, true);
+    if connected {
+        let symbols = &session.project().unwrap().symbols;
+        let (first, second) = (symbols[0].id(), symbols[1].id());
+        edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    }
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    session
+}
+
+/// Delete schematic symbols, leaving their accepted board predecessors pending review.
+fn stage_removals(session: &mut Session, count: usize) {
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().take(count).map(|symbol| symbol.id()).collect();
+    assert_eq!(symbols.len(), count);
+    for symbol in symbols {
+        edit(session, DELETE_SYMBOL, json!({"symbol":symbol}));
+    }
+}
+
+/// Removing 30% is refused through both Apply modes without confirmation, with no
+/// authored mutation. The same plan can be explicitly confirmed and undone in one step.
+#[test]
+fn removal_safety_refuses_thirty_percent_without_confirmation() {
+    let mut session = removal_fixture(40, false);
+    stage_removals(&mut session, 12);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    let report = plan(&mut session);
+    assert_eq!(report["removal_safety"], json!({"accepted_parts":40,"limit":10,"unblocked_removals":12}));
+    let token = &report["plan_token"];
+    let revision = session.revision();
+    let before = session.snapshot().unwrap();
+    for mut params in [json!({}), json!({"exclude_changes":[]}), json!({"confirm_removals":false})] {
+        params["plan_token"] = token.clone();
+        params["expected_revision"] = json!(revision);
+        let error = session.apply(APPLY_UPDATE, &params).unwrap_err();
+        assert!(error.to_string().contains("remove 12 of 40 accepted parts (limit 10)"), "{error}");
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.board_update_report().unwrap(), report);
+    }
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"confirm_removals":true}));
+    assert_eq!(session.revision(), revision + 1);
+    let accepted = session.snapshot().unwrap();
+    assert_eq!(accepted.board.baseline.as_ref().unwrap().components.len(), 28);
+    assert!(accepted.board.footprints().is_empty());
+    assert!(session.cached_board_update().is_none());
+    let updated = encode_documents(accepted).unwrap();
+    assert_eq!(encode_documents(decode_documents(&updated).unwrap()).unwrap(), updated);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Fractional thresholds round down, and added parts do not dilute the old population.
+#[test]
+fn removal_safety_uses_accepted_population_and_inclusive_boundary() {
+    for (accepted_parts, limit) in [(43, 10), (44, 11)] {
+        let mut session = removal_fixture(accepted_parts, false);
+        stage_removals(&mut session, 11);
+        stage_parts(&mut session, 1, true);
+        let report = plan(&mut session);
+        assert_eq!(report["removal_safety"], json!({"accepted_parts":accepted_parts,"limit":limit,"unblocked_removals":11}));
+        let revision = session.revision();
+        let result = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision}));
+        assert_eq!(result.is_ok(), limit == 11, "{result:?}");
+        assert_eq!(session.revision(), revision + u64::from(limit == 11));
+    }
+}
+
+/// Count parts, not checkboxes. Deferring a shared choice omits both connected removals.
+#[test]
+fn removal_safety_counts_each_part_in_a_selected_group() {
+    let mut session = removal_fixture(20, true);
+    stage_removals(&mut session, 11);
+    let report = plan(&mut session);
+    let choices = &report["change_choices"];
+    let group = &choices[0]["id"];
+    assert_eq!(*group, choices[1]["id"]);
+    let revision = session.revision();
+    let error =
+        session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[],"expected_revision":revision})).unwrap_err();
+    assert!(error.to_string().contains("remove 11 of 20 accepted parts (limit 10)"), "{error}");
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[group]}));
+    let residual = plan(&mut session);
+    assert_eq!(residual["removal_safety"], json!({"accepted_parts":11,"limit":10,"unblocked_removals":2}));
+    assert_eq!(session.project().unwrap().board.footprints().len(), 2);
+}
+
 /// Leave one of five independent changes pending across save/reopen, with exactly one undo step.
 #[test]
 fn selective_apply_leaves_one_of_five_pending() {
@@ -307,6 +398,7 @@ fn selective_apply_protects_locked_footprint_and_accepts_independent_change() {
     let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
     assert!(refusal.to_string().contains("board update blockers"));
     assert_eq!(session.revision(), revision);
+    assert_eq!(report["removal_safety"]["unblocked_removals"], 1, "the locked removal is checked, not blocked");
     let before = session.snapshot().unwrap();
     let params = json!({"plan_token":report["plan_token"],"expected_revision":revision,"exclude_changes":[]});
     let refusal = session.apply(APPLY_UPDATE, &params).unwrap_err();

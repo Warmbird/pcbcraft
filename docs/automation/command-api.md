@@ -10,13 +10,16 @@ output limit and uses `describe_command` to get an individual command's full
 descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part, also given as the result's `structuredContent`, reads
-`{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`.
+`{"command_api_version": 2, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`.
 These are three separate things:
 
 - `command_api_version` is one number for the whole public command contract,
   `COMMAND_API_VERSION` in `crates/engine/src/command_api.rs`. It rises only
   when a published change breaks existing callers, by an explicit decision, and
-  never falls. There is no version per command.
+  never falls. Version 2 requires explicit `confirm_removals: true` to apply an
+  update that exceeds the [removal limit](../pcb/single-board-update.md#preview-and-apply).
+  Clients should preview and count selected removals before requesting
+  confirmation. There is no version per command.
 - `catalog_revision` is the SHA-256 of every command this session describes,
   sorted by id, with object keys sorted and titles, summaries and descriptions
   included. It changes whenever a command is added or removed or a description

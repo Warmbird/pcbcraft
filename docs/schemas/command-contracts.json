@@ -1,5 +1,5 @@
 {
-  "command_api_version": 1,
+  "command_api_version": 2,
   "commands": {
     "annotate.apply": {
       "params": {
@@ -3989,6 +3989,9 @@
           "board": {
             "format": "uuid",
             "type": "string"
+          },
+          "confirm_removals": {
+            "type": "boolean"
           },
           "exclude_changes": {
             "items": {

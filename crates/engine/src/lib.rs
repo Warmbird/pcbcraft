@@ -2218,11 +2218,17 @@ const CATALOG: &[Command] = &[
     Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
-        summary: "Accept one current preview atomically, optionally excluding named changes. Stale, replaced or foreign-session tokens are refused.",
+        summary: "Accept a current preview atomically, optionally excluding choices. Over-limit part removals require explicit confirmation. Stale, replaced or foreign-session tokens are refused.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
             UPDATE_PLAN_TOKEN,
+            Param {
+                required: false,
+                name: "confirm_removals",
+                summary: "Confirm removals above max(10, 25% of previously accepted parts); does not override locks",
+                kind: ParamKind::Flag,
+            },
             Param {
                 required: false,
                 name: "exclude_changes",

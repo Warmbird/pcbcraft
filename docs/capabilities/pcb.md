@@ -293,7 +293,9 @@ objects for editing. Current DRC rows highlight the owners of reported pads and
 footprints; findings without linked parts still center the PCB on the marker.
 Uncheck individual changes to leave them for a later review. Rows needed together
 share a choice, missing footprint choices do not block independent updates, and
-checked removals of locked footprints are refused by name. By default,
+checked removals of locked footprints are refused by name. Checked removals above
+the [removal limit](../pcb/single-board-update.md#preview-and-apply) require
+explicit confirmation. By default,
 the dialog hands accepted unplaced parts to a spaced cursor group for one-click
 placement, with quarter-turn rotation and cancellation. Package assignment returns
 to the review; previously unchecked choices require a fresh review. Compatible

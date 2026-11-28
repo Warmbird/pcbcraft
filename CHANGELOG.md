@@ -96,6 +96,11 @@ The whole merge is one undo step, and a dry run returns the same diff without
 changing the project. In the PCB editor, **Layout → Modify → Merge Tracks** runs
 it on the selected tracks.
 
+Update PCB now asks for explicit confirmation when the checked changes would
+remove more than ten previously accepted parts or a quarter of them, whichever
+limit is higher. `pcb.apply_update` requires `confirm_removals: true` in that
+case (command API version 2); confirmation does not override footprint locks.
+
 Agents can plan a route before adding it: `pcb.plan_route` returns H/V/45° points
 on one copper layer that go round existing pads, tracks and vias, locked or not,
 keeping the effective track width, net-class clearances and board-edge clearance.

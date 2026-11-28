@@ -52,6 +52,11 @@ Reference/value fields remain shared project data. Reference-based relinking,
 group transfer and selective field synchronization are not options in this dialog.
 It does not remove locked footprints.
 
+If the checked changes would exceed the removal limit, the dialog shows the
+count and disables **Update PCB** until you uncheck enough removals or check
+**Confirm part removals**. Changing the selection or reviewing a new plan clears
+that confirmation. It does not override locks or other blockers.
+
 **Update PCB** accepts the captured plan and opens PCB layout in the originating
 pane. New accepted footprints follow the cursor together in an initial spaced
 grid. Click to place, **R**/**Shift+R** to rotate, or **Esc**/right-click to cancel.
@@ -82,10 +87,13 @@ altering history or consuming an update preview token.
 `pcb.preview_update` takes `board` and `expected_revision`. It freezes the
 current authored input and returns `board_update_preview` with an opaque
 `plan_token`, captured source identity, complete component/connectivity changes
-and package blockers. It changes no project bytes, revision, dirty state or undo
+and package blockers. `removal_safety` gives the count of previously `accepted_parts`, the
+unconfirmed `limit`, and `unblocked_removals` before excluding any choices.
+It changes no project bytes, revision, dirty state or undo
 history. This query returns its requested data even when MCP uses `inspect:false`.
 Ordinary project inspection includes a smaller cached-preview summary.
-`can_apply` means the entire preview is unblocked, including for a no-op.
+`can_apply` means the entire preview has no row blockers, including for a no-op;
+it does not imply that an over-limit removal was confirmed.
 `change_choices` parallels `changes.components`, then `changes.removed_nets`, then
 `changes.added_nets`. Each entry has a positive `id` valid only within this plan;
 rows with the same ID are one choice. A `blocked_by` component ID links to a
@@ -116,6 +124,16 @@ recorded origin while adding another with an origin. The board is unchanged.
 Resolve blockers, check all changes and apply the whole update once to record
 net names or origins before selecting individual changes again. For MCP, omit
 `exclude_changes` to apply the whole update.
+
+If the update would remove more than `max(10, floor(accepted_parts / 4))` part
+instances, including previously accepted but unplaced parts, Apply refuses
+unless `confirm_removals` is `true`. Count each selected removal row, even if
+several share one choice ID; blocked and excluded rows are not counted.
+Additions do not change the denominator. An over-limit refusal preserves bytes,
+revision, history and the current preview token so the caller can revise the
+selection or explicitly retry. Confirmation does not unlock a footprint, skip
+other validation, or allow a stale token. This changes command API behavior
+(version 2), not a project file format.
 
 `pcb.cancel_update` takes `plan_token` and revokes only that runtime preview.
 There is one cached plan per session. A new preview replaces its predecessor;

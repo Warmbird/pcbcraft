@@ -79,8 +79,19 @@ impl Selection {
         Ok(Self { choices })
     }
 
-    /// Build the accepted subset from the frozen predecessor and proposal. The
-    /// physical transaction still has to validate this candidate before commit.
+    /// Refuse IDs that do not address a choice in the current immutable preview.
+    pub(super) fn validate_excluded(&self, excluded: &BTreeSet<u32>) -> Result<(), String> {
+        if !excluded.is_empty() {
+            let ids: BTreeSet<_> = self.choices.iter().map(|choice| choice.id).collect();
+            if !excluded.is_subset(&ids) {
+                return Err("excluded change IDs must belong to the current board update preview".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Build the accepted subset from the frozen predecessor and proposal using
+    /// validated choice IDs. The physical transaction still validates the candidate.
     pub(super) fn baseline(
         &self,
         before: &Baseline,
@@ -88,10 +99,6 @@ impl Selection {
         changes: &Preview,
         excluded: &BTreeSet<u32>,
     ) -> Result<Option<Baseline>, String> {
-        let ids: BTreeSet<_> = self.choices.iter().map(|choice| choice.id).collect();
-        if !excluded.is_subset(&ids) {
-            return Err("excluded change IDs must belong to the current board update preview".into());
-        }
         let included = |row: usize| self.choices.get(row).is_some_and(|choice| choice.blocked_by.is_none() && !excluded.contains(&choice.id));
         if !(0..self.choices.len()).any(included) {
             return Ok(None);

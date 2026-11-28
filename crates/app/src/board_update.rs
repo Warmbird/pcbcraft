@@ -36,6 +36,8 @@ pub(super) struct Edit {
     place_new_footprints: bool,
     filters: form::Filters,
     excluded: BTreeSet<u32>,
+    selected_removals: usize,
+    confirm_removals: bool,
     selection_needs_review: bool,
     report: Vec<ReportRow>,
 }
@@ -92,6 +94,11 @@ impl Edit {
         self.phase == Phase::Applied
     }
 
+    /// Only the current selection may use the user's confirmation.
+    fn removals_authorized(&self, limit: Option<usize>) -> bool {
+        self.confirm_removals || limit.is_none_or(|limit| self.selected_removals <= limit)
+    }
+
     /// Changed chooser or project inputs invalidate a successful update result. Preserve the
     /// explicit creation/adoption steps, which capture their inputs when the user accepts them.
     pub(super) fn invalidate_review(&mut self) {
@@ -99,6 +106,7 @@ impl Edit {
             self.phase = Phase::Review;
         }
         self.plan = None;
+        self.confirm_removals = false;
     }
 }
 
@@ -129,6 +137,8 @@ impl PcbApp {
             place_new_footprints: true,
             filters: form::Filters::default(),
             excluded: BTreeSet::new(),
+            selected_removals: 0,
+            confirm_removals: false,
             selection_needs_review: false,
             report: Vec::new(),
         };
@@ -161,6 +171,8 @@ impl PcbApp {
         edit.plan = Some(preview.plan_token);
         edit.source = source;
         edit.excluded.clear();
+        edit.selected_removals = preview.removal_safety.unblocked_removals;
+        edit.confirm_removals = false;
         edit.selection_needs_review = false;
         edit.report = report_entries(&preview);
         edit.phase = Phase::Review;
@@ -184,6 +196,7 @@ impl PcbApp {
             return;
         }
         edit.plan = None;
+        edit.confirm_removals = false;
         edit.error = None;
         if let Some(source) = self.views.view(edit.source.view()).and_then(|view| view.input(&self.session)) {
             edit.source = source;
@@ -213,6 +226,7 @@ impl PcbApp {
                     .as_ref()
                     .is_some_and(|preview| preview.change_choices.iter().any(|choice| choice.blocked_by.is_none() && !excluded.contains(&choice.id)))
         };
+        let removal_limit = preview.as_ref().filter(|_| current_plan).map(|preview| preview.removal_safety.limit);
         let stale = !context || !source_current || (edit.phase == Phase::Review && !current_plan);
         if stale != edit.stale {
             edit.stale = stale;
@@ -222,6 +236,7 @@ impl PcbApp {
         }
         let project = self.session.snapshot();
         let mut action = Action::None;
+        let mut selection_changed = false;
         let missing_legacy_package = project.as_ref().is_some_and(|project| {
             let choices = Baseline::current_choices(project);
             project.components().any(|component| {
@@ -231,7 +246,7 @@ impl PcbApp {
         let (primary, enabled) = match edit.phase {
             Phase::Create => ("Create board", context && source_current),
             Phase::Initialize => ("Use current state", context && source_current && !missing_legacy_package),
-            _ => ("Update PCB", can_apply(&edit.excluded)),
+            _ => ("Update PCB", can_apply(&edit.excluded) && edit.removals_authorized(removal_limit)),
         };
         let has_report = matches!(edit.phase, Phase::Review | Phase::Applied) && context;
         let report_scope = edit.plan.map_or_else(
@@ -276,7 +291,19 @@ impl PcbApp {
                             if !preview.changes.is_noop() {
                                 ui.label("Uncheck changes to leave them for later. Related rows are checked together.");
                             }
-                            draw_report(ui, &mut edit, &mut action, preview.changes.is_noop(), true, &report_scope);
+                            let safety = preview.removal_safety;
+                            if edit.selected_removals > safety.limit {
+                                ui.label(format!(
+                                    "This update would remove {} of {} accepted parts (limit {}). Uncheck removals or confirm to continue.",
+                                    edit.selected_removals, safety.accepted_parts, safety.limit
+                                ));
+                                pcbcraft_chrome::controls::checkbox(ui, &mut edit.confirm_removals, "Confirm part removals");
+                            }
+                            selection_changed = draw_report(ui, &mut edit, &mut action, preview.changes.is_noop(), true, &report_scope);
+                            if selection_changed {
+                                edit.selected_removals = safety.selected_removals(&edit.excluded);
+                                edit.confirm_removals = false;
+                            }
                             if let Some(project) = project.as_ref() {
                                 draw_unplaced(ui, project, &mut action, preview.changes.is_noop());
                             }
@@ -366,11 +393,12 @@ impl PcbApp {
                 }
                 if edit.phase == Phase::Review { self.review_board_update(&mut edit) } else { Ok(()) }
             }
-            Action::Apply if can_apply(&edit.excluded) => self
+            Action::Apply if can_apply(&edit.excluded) && !selection_changed && edit.removals_authorized(removal_limit) => self
                 .session
                 .apply(
                     APPLY_UPDATE,
-                    &json!({"board":edit.board.map(|board|board.board),"plan_token":edit.plan,"expected_revision":edit.source.revision,"exclude_changes":edit.excluded}),
+                    &json!({"board":edit.board.map(|board|board.board),"plan_token":edit.plan,"expected_revision":edit.source.revision,
+                        "exclude_changes":edit.excluded,"confirm_removals":edit.confirm_removals}),
                 )
                 .map_err(|error| error.to_string())
                 .map(|_| {
@@ -591,8 +619,8 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
     rows
 }
 
-/// Keep navigation, checkbox state, explicit assignment and clipboard export separate from plan authority.
-fn draw_report(ui: &mut egui::Ui, edit: &mut Edit, action: &mut Action, trailing_actions: bool, current: bool, scope: &str) {
+/// Keep navigation and export separate from plan authority; report any change to checked rows.
+fn draw_report(ui: &mut egui::Ui, edit: &mut Edit, action: &mut Action, trailing_actions: bool, current: bool, scope: &str) -> bool {
     let rows = &edit.report;
     let messages: Vec<_> = rows.iter().map(|row| &row.message).collect();
     let selection = form::Selection { excluded: &mut edit.excluded, editable: current && edit.phase == Phase::Review };
@@ -605,6 +633,7 @@ fn draw_report(ui: &mut egui::Ui, edit: &mut Edit, action: &mut Action, trailing
     if selected.copy {
         ui.ctx().copy_text(rows.iter().map(|row| row.message.text.as_str()).collect::<Vec<_>>().join("\n"));
     }
+    selected.selection_changed
 }
 
 /// Display terminal membership in a captured connection group using board annotations.
