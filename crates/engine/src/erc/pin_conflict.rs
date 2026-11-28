@@ -85,6 +85,10 @@ pub struct Finding {
     /// Documented default rationale for this cell when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
+    /// Whether the evaluated table sets this cell to a severity other than its documented
+    /// default, as a project's own table may. Omitted when the cell has its default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub customized: bool,
     /// Exact count of endpoints of `first_kind` on this net (or sheet-local net).
     pub first_count: usize,
     /// Exact count of endpoints of `second_kind` on this net (or sheet-local net).
@@ -482,6 +486,7 @@ fn evaluate_buckets(
                 net: context.net_name.to_owned(),
                 sheet: context.sheet,
                 reason: ConflictTable::default_reason(pair.first(), pair.second()),
+                customized: severity != ConflictTable::default_cell(pair.first(), pair.second()).severity,
                 first_count,
                 second_count,
                 total_members,

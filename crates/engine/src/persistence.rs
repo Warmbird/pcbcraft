@@ -524,6 +524,9 @@ impl Encoder {
         if project.net_registry.has_authored_intent() {
             return Err("Authored electrical intent requires split documents or a packed archive.".into());
         }
+        if !project.erc_pin_conflicts().is_default() {
+            return Err("ERC pin-conflict tables require split documents or a packed archive.".into());
+        }
         if !project.part_groups.groups.is_empty() {
             return Err("Part groups require split documents or a packed archive.".into());
         }
@@ -1099,6 +1102,7 @@ fn validate_with_hierarchy(
         name,
         components: Arc::new(components),
         pin_functions: Arc::default(),
+        erc_pin_conflicts: Arc::default(),
         units: Arc::new(units),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),

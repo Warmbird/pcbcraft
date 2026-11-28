@@ -10,8 +10,9 @@ pairs).
 > **Scope and status:** This document defines the default conflict table data
 > model, its documented rationale, and the per-net `pin_conflict` ERC rule in
 > `crates/engine/src/erc/pin_conflict.rs` (evaluated by `schematic.run_erc`).
-> Project-file storage and editing commands, unspecified-pin library warnings
-> and the GUI grid editor remain follow-up work under
+> Each project stores its own table and edits it with one command
+> ([below](#project-table)). Unspecified-pin library warnings and the GUI grid
+> editor remain follow-up work under
 > [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
 
 ## Axes and orientation
@@ -138,7 +139,7 @@ drive or constrain a net by themselves.
 ## Per-net evaluation (`pin_conflict`)
 
 The `pin_conflict` rule in `crates/engine/src/erc/pin_conflict.rs` runs as part
-of `schematic.run_erc` using the default table:
+of `schematic.run_erc` using the project's table:
 
 - **Type counts, never pin pairs:** at most `66` symmetric `pin x pin` cells
   are evaluated per whole-project net and at most `70` interface-involving cells
@@ -155,6 +156,40 @@ of `schematic.run_erc` using the default table:
   group produces one finding naming the table cell, severity, exact per-kind
   counts and a deterministic bounded sample of participating pins/interfaces
   with navigable appearances.
+
+## Project table
+
+Each project carries its own table, which starts as the default matrix above.
+ERC evaluates the project's table, so the table travels with the project file
+and not with the installation.
+
+`schematic.set_erc_pin_conflict` edits it. With `expected_revision` set to the
+current revision, pass `{"cell":"output:output","severity":"warning"}` to change
+one symmetric cell. `cell` is the canonical key that findings report, and
+`severity` is `ok`, `warning` or `error`. Pass `reset: true` instead of cell and
+severity to restore the exact defaults. Use `dry_run: true` to preview without
+editing. A real change is one undoable revision and does not change wiring or
+other project data; a no-op creates no revision. Read-only sessions cannot edit
+or preview. The `erc_pin_conflict_change` reply reports the cell's `before`,
+`after` and `default` severities, whether it `changed`, the `customized_cells`
+count and the resulting `revision`; reset takes the place of the cell fields.
+A finding from a cell whose severity differs from its default carries
+`"customized": true`; `reason` is still the documented default rationale, when
+the cell has one.
+
+`project.json` stores only the cells that differ from the defaults, one sorted
+line per cell in table order:
+
+```json
+  "erc_pin_conflicts": {
+    "input:output": "warning",
+    "output:output": "warning"
+  },
+```
+
+A default table omits `erc_pin_conflicts`. Resetting removes the block without
+changing the current project format. Editing a stored cell changes exactly
+its one line. See [native project storage](../formats/native-project-storage.md#erc-pin-conflict-table).
 
 ## What a pairwise table does not check
 

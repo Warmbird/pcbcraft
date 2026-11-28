@@ -256,6 +256,10 @@ enum ParamKind {
     RouteBudget,
     /// A bounded text whose references are resolved.
     ParameterText,
+    /// A canonical ERC pin-conflict cell key, `<first>:<second>`.
+    ErcCell,
+    /// An ERC pin-conflict severity: `ok`, `warning` or `error`.
+    ErcSeverity,
     /// Bounded CSV/TSV pin-table text for preview.
     PinTableText,
     /// Delimiter spelling for pin-table parsing.
@@ -406,6 +410,8 @@ impl ParamKind {
                 json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["library","name","revision"],"properties":{"library":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":64},"revision":{"type":"integer","minimum":1}}}]})
             }
             Self::ParameterScope => json!({"type":"string", "enum":["project","sheet"]}),
+            Self::ErcCell => json!({"type":"string", "enum":erc::ConflictPair::all().map(erc::ConflictPair::key).collect::<Vec<_>>()}),
+            Self::ErcSeverity => json!({"type":"string", "enum":erc::ConflictSeverity::ALL.map(erc::ConflictSeverity::as_str)}),
             Self::PackageScope => json!({"type":"string", "enum":["none","sheet","project"], "default":"none"}),
             Self::ParameterName => json!({"type":"string", "pattern":"^[A-Za-z][A-Za-z0-9_]*$", "maxLength":parameters::MAX_NAME_LEN}),
             Self::ParameterValue => json!({"type":["string","null"], "maxLength":parameters::MAX_VALUE_LEN}),
@@ -848,6 +854,8 @@ impl ParamKind {
             Self::Orientation if value.as_str().and_then(sheets::page::Orientation::parse).is_some() => Ok(()),
             Self::SheetTemplate if value.is_null() || serde_json::from_value::<sheets::template::TemplateRef>(value.clone()).is_ok() => Ok(()),
             Self::ParameterScope if matches!(value.as_str(), Some("project" | "sheet")) => Ok(()),
+            Self::ErcCell if value.as_str().is_some_and(|key| erc::ConflictPair::parse_key(key).is_some_and(|pair| pair.key() == key)) => Ok(()),
+            Self::ErcSeverity if value.as_str().and_then(erc::ConflictSeverity::parse).is_some() => Ok(()),
             Self::PackageScope if matches!(value.as_str(), Some("none" | "sheet" | "project")) => Ok(()),
             Self::ParameterName if value.as_str().is_some_and(parameters::valid_name) => Ok(()),
             Self::LogicalPartTerminal if no_connect::Target::parse(value).is_some() => Ok(()),
@@ -921,6 +929,8 @@ impl ParamKind {
             Self::SheetTemplate => Err("must be {library, name, revision} or null"),
             Self::Orientation => Err("must be landscape or portrait"),
             Self::ParameterScope => Err("must be project or sheet"),
+            Self::ErcCell => Err("must be a canonical ERC pin-conflict cell, lower-indexed kind first, such as output:output"),
+            Self::ErcSeverity => Err("must be ok, warning or error"),
             Self::PackageScope => Err("must be none, sheet or project"),
             Self::ParameterName => Err("must be 1 to 64 ASCII letters, digits and _, starting with a letter"),
             Self::ParameterValue => Err("must be a string of at most 1000 bytes, or null"),
@@ -1207,6 +1217,23 @@ const CATALOG: &[Command] = &[
         title: "Run ERC",
         summary: "Run every registered electrical rule on the current revision and keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
         params: &[],
+    },
+    Command {
+        id: erc::SET_PIN_CONFLICT,
+        title: "Set ERC Pin Conflict",
+        summary: "Set one cell of the project's ERC pin-type conflict table to ok, warning or error, or reset the whole table to the documented defaults. Saved with the project. Wiring is unchanged. Undoable.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "cell",
+                kind: ParamKind::ErcCell,
+                required: false,
+                summary: "Canonical table cell `<first>:<second>`, as ERC findings name it; required unless reset",
+            },
+            Param { name: "severity", kind: ParamKind::ErcSeverity, required: false, summary: "New severity of the cell; required unless reset" },
+            Param { name: "reset", kind: ParamKind::Flag, required: false, summary: "Restore every cell to the documented default table" },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Report without changing the project or history" },
+        ],
     },
     Command {
         id: erc::REPORT,
@@ -3281,6 +3308,8 @@ pub struct Project {
     components: Arc<BTreeMap<u64, PartInstance>>,
     /// Part-owned choices kept separately to share the component table across selection edits.
     pin_functions: Arc<pin_functions::Selections>,
+    /// The ERC pin-type conflict table; the documented defaults unless the project changed cells.
+    erc_pin_conflicts: Arc<erc::ConflictTable>,
     /// Derived index of each placed component unit to its symbol ID.
     units: Arc<BTreeMap<(u64, String), u64>>,
     /// Unplaced package choices are project-owned while no physical board exists.
@@ -3887,6 +3916,7 @@ impl Session {
             | no_connect::CHECK
             | erc::RUN
             | erc::REPORT
+            | erc::SET_PIN_CONFLICT
             | net_classes::CREATE
             | net_classes::UPDATE
             | net_classes::REMOVE
@@ -4247,6 +4277,15 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.parameter_query(id, params);
         }
+        if id == erc::SET_PIN_CONFLICT {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.set_erc_pin_conflict(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(json!({"revision":self.revision,"erc_pin_conflict_change":report}));
+        }
         if id == pin_functions::SET {
             self.validate_project_command(id, params)?;
             let before = self.revision;
@@ -4494,6 +4533,7 @@ impl Session {
                 | no_connect::CHECK
                 | erc::RUN
                 | erc::REPORT
+                | erc::SET_PIN_CONFLICT
                 | net_classes::CREATE
                 | net_classes::UPDATE
                 | net_classes::REMOVE
@@ -4594,6 +4634,7 @@ impl Session {
                     sheet_index: 0,
                     components: Arc::default(),
                     pin_functions: Arc::default(),
+                    erc_pin_conflicts: Arc::default(),
                     units: Arc::default(),
                     schematic_packages: Arc::default(),
                     board: Arc::new(Board::for_new_project(params["create_board"].as_bool().unwrap_or(false))?),
@@ -4624,6 +4665,9 @@ impl Session {
             }
             board::identity::CREATE_BOARD => self.create_board(params)?,
             no_connect::SET => self.set_no_connect(params)?,
+            erc::SET_PIN_CONFLICT => {
+                self.set_erc_pin_conflict(params)?;
+            }
             pin_functions::SET => {
                 self.set_pin_function(params)?;
             }

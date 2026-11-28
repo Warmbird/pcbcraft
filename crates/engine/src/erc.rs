@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 pub mod conflict_table;
 pub mod pin_conflict;
+pub mod project_table;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
+pub use project_table::SET_PIN_CONFLICT;
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
@@ -56,9 +58,9 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
-/// Evaluate per-net pin-type and hierarchical-interface conflicts against the default table.
+/// Evaluate per-net pin-type and hierarchical-interface conflicts against the project's table.
 fn pin_conflict_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::PinConflictCheck(project.check_pin_conflicts(revision))
+    RuleResult::PinConflictCheck(project.check_pin_conflicts_with_table(revision, project.erc_pin_conflicts()))
 }
 
 /// The output of one rule, in that rule's existing result shape.

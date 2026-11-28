@@ -131,7 +131,7 @@ fn unchanged_native_save_migrates_pre_intent_envelopes() {
     canonical.get_mut(&board).unwrap().extend_from_slice(b"\n  ");
     let mut original = canonical.clone();
     for (path, current, previous) in
-        [(ENTRY_POINT, "pcbcraft-project/68", "pcbcraft-project/63"), (instance.as_str(), "pcbcraft-instances/12", "pcbcraft-instances/10")]
+        [(ENTRY_POINT, CURRENT_PROJECT_FORMAT, "pcbcraft-project/63"), (instance.as_str(), "pcbcraft-instances/12", "pcbcraft-instances/10")]
     {
         let bytes = String::from_utf8(canonical[path].clone()).unwrap();
         assert!(bytes.contains(current));

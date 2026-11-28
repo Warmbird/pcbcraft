@@ -306,4 +306,5 @@ definitions. An invalid or repeated electrical target rejects the entire edit.
 - <a name="headless-mcp"></a>[Headless MCP](automation/headless-mcp.md)
 - <a name="native-part-definitions-and-quantities"></a>[Native part and quantity commands](automation/part-commands.md)
 - [Board and connectivity commands](automation/board-commands.md)
+- [ERC pin-conflict table commands](schematic/erc-pin-conflict-table.md#project-table)
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)

@@ -1,0 +1,219 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use crate::erc::{ConnectionKind, RUN};
+use crate::persistence::{CURRENT_PROJECT_FORMAT, Documents, ENTRY_POINT, decode_documents, decode_packed, encode, encode_documents, encode_packed};
+use crate::schematic::ElectricalType;
+use crate::{CONNECT_PINS, CommandError, PLACE_SYMBOL};
+
+const OUTPUT: ConnectionKind = ConnectionKind::Pin(ElectricalType::Output);
+
+/// Two op-amp outputs joined on one net: one `output:output` error under the default table.
+fn driven_net() -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for x_nm in [0, 50_800_000] {
+        session.apply(PLACE_SYMBOL, &json!({"definition":"op-amp","x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    }
+    let project = session.project().unwrap();
+    let out = |index: usize| project.symbols()[index].terminals().into_iter().find(|terminal| terminal.number() == "OUT").unwrap().inspect();
+    let params = json!({"from":out(0),"to":out(1),"expected_revision":session.revision()});
+    session.apply(CONNECT_PINS, &params).unwrap();
+    session
+}
+
+fn set(session: &mut Session, cell: &str, severity: &str) -> Value {
+    session.execute(SET_PIN_CONFLICT, &json!({"cell":cell,"severity":severity,"expected_revision":session.revision()})).unwrap()
+}
+
+/// The single pin-conflict finding of a fresh run, or `None` when the net passes.
+fn conflict(session: &mut Session) -> Option<Value> {
+    let ran = session.execute(RUN, &json!({})).unwrap();
+    let findings = ran["erc_report"]["rules"][1]["result"]["pin_conflict_check"]["findings"].as_array().unwrap().clone();
+    assert!(findings.len() <= 1, "{findings:?}");
+    findings.into_iter().next()
+}
+
+fn entry(documents: &Documents) -> String {
+    String::from_utf8(documents[ENTRY_POINT].clone()).unwrap()
+}
+
+/// Lines present in `after` but not in `before`, and the reverse, as a minimal line diff.
+fn changed_lines(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
+    let before: Vec<_> = before.lines().collect();
+    let after: Vec<_> = after.lines().collect();
+    let removed = before.iter().filter(|line| !after.contains(line)).map(|line| (*line).to_owned()).collect();
+    let added = after.iter().filter(|line| !before.contains(line)).map(|line| (*line).to_owned()).collect();
+    (removed, added)
+}
+
+/// The project's table drives ERC; the finding marks a cell that differs from its default.
+/// Undo and Redo move the table with the project like any other edit.
+#[test]
+fn project_table_sets_finding_severity_and_undo_restores_the_default() {
+    let mut session = driven_net();
+    let finding = conflict(&mut session).unwrap();
+    assert_eq!((finding["cell"].as_str(), finding["severity"].as_str()), (Some("output:output"), Some("error")));
+    assert!(finding.get("customized").is_none());
+
+    let revision = session.revision();
+    let reply = set(&mut session, "output:output", "warning");
+    assert_eq!(
+        reply,
+        json!({"revision":revision + 1,"erc_pin_conflict_change":{"dry_run":false,"cell":"output:output","before":"error","after":"warning",
+            "default":"error","changed":true,"customized_cells":1,"revision":revision + 1}})
+    );
+    assert_eq!(session.project().unwrap().erc_pin_conflicts().get(OUTPUT, OUTPUT), ConflictSeverity::Warning);
+    let finding = conflict(&mut session).unwrap();
+    assert_eq!((finding["severity"].as_str(), finding["customized"].as_bool()), (Some("warning"), Some(true)));
+    assert_eq!(finding["reason"], json!(ConflictTable::default_reason(OUTPUT, OUTPUT)));
+
+    set(&mut session, "output:output", "ok");
+    assert!(conflict(&mut session).is_none());
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(conflict(&mut session).unwrap()["severity"], "warning");
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert!(session.project().unwrap().erc_pin_conflicts().is_default());
+    assert_eq!(conflict(&mut session).unwrap()["severity"], "error");
+    session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(conflict(&mut session).unwrap()["severity"], "warning");
+}
+
+/// Dry runs, unchanged cells, stale revisions and malformed requests leave the snapshot,
+/// revision and history exactly as they were.
+#[test]
+fn previews_no_ops_and_refusals_create_no_history() {
+    let mut session = driven_net();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let unchanged = |session: &Session| {
+        assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (revision, history.0, history.1));
+    };
+
+    let preview =
+        session.execute(SET_PIN_CONFLICT, &json!({"cell":"output:output","severity":"ok","dry_run":true,"expected_revision":revision})).unwrap();
+    assert_eq!(preview["erc_pin_conflict_change"]["changed"], true);
+    assert_eq!(preview["erc_pin_conflict_change"]["customized_cells"], 1);
+    unchanged(&session);
+    let same = set(&mut session, "output:output", "error");
+    assert_eq!(same["erc_pin_conflict_change"]["changed"], false);
+    let reset = session.execute(SET_PIN_CONFLICT, &json!({"reset":true,"expected_revision":revision})).unwrap();
+    assert_eq!(reset["erc_pin_conflict_change"], json!({"dry_run":false,"reset":true,"changed":false,"customized_cells":0,"revision":revision}));
+    unchanged(&session);
+
+    let stale = session.execute(SET_PIN_CONFLICT, &json!({"cell":"output:output","severity":"ok","expected_revision":revision - 1}));
+    assert!(matches!(stale, Err(CommandError::StaleRevision { .. })), "{stale:?}");
+    for params in [
+        json!({"cell":"output:input","severity":"ok"}),
+        json!({"cell":"output","severity":"ok"}),
+        json!({"cell":"output:output","severity":"fatal"}),
+        json!({"cell":"output:output"}),
+        json!({"severity":"ok"}),
+        json!({"reset":true,"cell":"output:output"}),
+        json!({"reset":true,"severity":"ok"}),
+    ] {
+        let mut params = params;
+        params["expected_revision"] = json!(revision);
+        let refused = session.execute(SET_PIN_CONFLICT, &params);
+        assert!(matches!(refused, Err(CommandError::InvalidParams(_))), "{params}: {refused:?}");
+        unchanged(&session);
+    }
+}
+
+/// A default table writes nothing. The first change adds the block without changing the header;
+/// another edit of the same cell changes exactly that line. Reset restores the original bytes.
+/// Folder and packed saves both reopen the table; the diagnostic single-file writer refuses it.
+#[test]
+fn table_is_stored_as_sorted_lines_and_round_trips() {
+    let mut session = driven_net();
+    let original = encode_documents(session.snapshot().unwrap()).unwrap();
+    let original_entry = entry(&original);
+    assert!(!original_entry.contains("erc_pin_conflicts"));
+
+    set(&mut session, "output:output", "warning");
+    let first = encode_documents(session.snapshot().unwrap()).unwrap();
+    let (removed, added) = changed_lines(&original_entry, &entry(&first));
+    assert!(removed.is_empty(), "the first edit only adds a field: {removed:?}");
+    assert_eq!(added, ["  \"erc_pin_conflicts\": {", "    \"output:output\": \"warning\"", "  },"]);
+    assert!(encode(session.snapshot().unwrap()).unwrap_err().contains("ERC pin-conflict tables require split documents"));
+    assert_eq!(original.keys().collect::<Vec<_>>(), first.keys().collect::<Vec<_>>());
+    assert!(original.iter().all(|(path, bytes)| path == ENTRY_POINT || first[path] == *bytes));
+
+    set(&mut session, "output:output", "ok");
+    let second = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(
+        changed_lines(&entry(&first), &entry(&second)),
+        (vec!["    \"output:output\": \"warning\"".into()], vec!["    \"output:output\": \"ok\"".into()])
+    );
+
+    set(&mut session, "passive:input", "warning");
+    set(&mut session, "input:output", "error");
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let text = entry(&saved);
+    let block = text.split("\"erc_pin_conflicts\": {\n").nth(1).unwrap().split("\n  },").next().unwrap();
+    assert_eq!(block, "    \"passive:input\": \"warning\",\n    \"input:output\": \"error\",\n    \"output:output\": \"ok\"");
+
+    for reopened in [decode_documents(&saved).unwrap(), decode_packed(&encode_packed(session.snapshot().unwrap()).unwrap()).unwrap().project] {
+        assert_eq!(reopened.erc_pin_conflicts(), session.project().unwrap().erc_pin_conflicts());
+        assert_eq!(encode_documents(reopened).unwrap(), saved);
+    }
+
+    let reset = session.execute(SET_PIN_CONFLICT, &json!({"reset":true,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(reset["erc_pin_conflict_change"]["customized_cells"], 0);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+}
+
+/// Stored tables are read back exactly as a save writes them: anything else is refused
+/// rather than silently normalized or dropped.
+#[test]
+fn malformed_stored_tables_are_refused() {
+    let mut session = driven_net();
+    set(&mut session, "output:output", "warning");
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let text = entry(&saved);
+    let line = "    \"output:output\": \"warning\"";
+    let format = format!("\"format\": \"{CURRENT_PROJECT_FORMAT}\"");
+    let cases = [
+        ("unknown cell", "non-canonical ERC pin-conflict cell `output:fuse`", text.replace(line, "    \"output:fuse\": \"warning\"")),
+        ("non-canonical cell", "non-canonical ERC pin-conflict cell `output:input`", text.replace(line, "    \"output:input\": \"warning\"")),
+        ("unknown severity", "unknown variant `fatal`", text.replace(line, "    \"output:output\": \"fatal\"")),
+        ("default severity", "cell `output:output` repeats its default", text.replace(line, "    \"output:output\": \"error\"")),
+        ("duplicate cell", "duplicate ERC pin-conflict cell `output:output`", text.replace(line, &format!("{line},\n{line}"))),
+        ("empty table", "an empty ERC pin-conflict table must be omitted", text.replace(&format!("{line}\n"), "")),
+        ("null table", "expected a map of ERC pin-conflict cells to severities", text.replace(&format!("{{\n{line}\n  }}"), "null")),
+        ("older header", "erc_pin_conflicts requires", text.replace(&format, "\"format\": \"pcbcraft-project/68\"")),
+    ];
+    for (name, expected, changed) in cases {
+        assert_ne!(changed, text, "{name}: the case must change the entry point");
+        let mut documents = saved.clone();
+        documents.insert(ENTRY_POINT.into(), changed.into_bytes());
+        let error = decode_documents(&documents).err().unwrap_or_else(|| panic!("{name} must be refused"));
+        assert!(error.contains(expected), "{name}: {error}");
+    }
+}
+
+/// The previous canonical envelope opens without overrides and saves in the new format.
+#[test]
+fn previous_project_header_loads_with_the_default_table() {
+    let session = driven_net();
+    let current = encode_documents(session.snapshot().unwrap()).unwrap();
+    let old_entry = entry(&current).replacen(CURRENT_PROJECT_FORMAT, "pcbcraft-project/68", 1);
+    let mut old = current.clone();
+    old.insert(ENTRY_POINT.into(), old_entry.into_bytes());
+    let reopened = decode_documents(&old).unwrap();
+    assert!(reopened.erc_pin_conflicts().is_default());
+    assert_eq!(encode_documents(reopened).unwrap(), current);
+}
+
+/// A read-only session refuses the table edit before reading its parameters.
+#[test]
+fn read_only_sessions_refuse_table_edits() {
+    let session = driven_net();
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(session.snapshot().unwrap());
+    let refused = reader.execute(SET_PIN_CONFLICT, &json!({"cell":"output:output","severity":"ok","expected_revision":reader.revision()}));
+    assert!(matches!(refused, Err(CommandError::OutOfScope { .. })), "{refused:?}");
+    assert!(reader.project().unwrap().erc_pin_conflicts().is_default());
+}

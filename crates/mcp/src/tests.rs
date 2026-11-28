@@ -413,6 +413,71 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
 
+/// The project's ERC pin-conflict table is edited through MCP, saved and reopened with the
+/// project, and drives the rerun's severity. Undo restores the default. The saved project
+/// file shows the edit as lines, and a further edit of the same cell changes exactly one line.
+#[test]
+fn erc_pin_conflict_table_edit_saves_reopens_and_undoes_through_mcp() {
+    use pcbcraft_engine::{
+        erc,
+        persistence::{ENTRY_POINT, decode_documents, encode_documents, prepare_opened},
+    };
+    let execute = |s: &mut Session, command: &str, params: Value| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":params,"inspect":false})).unwrap()
+    };
+    // Severity of the single pin-conflict finding of a fresh run.
+    let rerun = |s: &mut Session| {
+        let ran = execute(s, erc::RUN, json!({}));
+        let check = &ran["erc_report"]["rules"][1]["result"]["pin_conflict_check"];
+        assert_eq!((check["total_findings"].as_u64(), check["findings"][0]["cell"].as_str()), (Some(1), Some("output:output")));
+        check["findings"][0]["severity"].as_str().unwrap().to_owned()
+    };
+    let saved_entry = |s: &Session| String::from_utf8(encode_documents(s.snapshot().unwrap()).unwrap()[ENTRY_POINT].clone()).unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for x_nm in [0, 50_800_000] {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"op-amp","x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let project = s.project().unwrap();
+    let out = |index: usize| project.symbols()[index].terminals().into_iter().find(|terminal| terminal.number() == "OUT").unwrap().inspect();
+    let params = json!({"from":out(0),"to":out(1),"expected_revision":s.revision()});
+    s.apply(CONNECT_PINS, &params).unwrap();
+    assert_eq!(rerun(&mut s), "error");
+    let default_entry = saved_entry(&s);
+
+    let revision = s.revision();
+    let set = execute(&mut s, erc::SET_PIN_CONFLICT, json!({"cell":"output:output","severity":"warning","expected_revision":revision}));
+    assert_eq!(set["revision"], revision + 1);
+    assert_eq!(set["erc_pin_conflict_change"]["before"], "error");
+    assert_eq!(set["erc_pin_conflict_change"]["after"], "warning");
+
+    // Save, then reopen the saved documents in a separate session and rerun.
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(prepare_opened(decode_documents(&saved).unwrap()).unwrap());
+    assert_eq!(rerun(&mut reopened), "warning");
+
+    // The first changed cell adds one table entry without changing the project header.
+    let entry = String::from_utf8(saved[ENTRY_POINT].clone()).unwrap();
+    let removed: Vec<_> = default_entry.lines().filter(|line| !entry.lines().any(|other| other == *line)).collect();
+    let added: Vec<_> = entry.lines().filter(|line| !default_entry.lines().any(|other| other == *line)).collect();
+    assert!(removed.is_empty());
+    assert_eq!(added, ["  \"erc_pin_conflicts\": {", "    \"output:output\": \"warning\"", "  },"]);
+
+    // Editing that cell again in the reopened project changes exactly one line of the file.
+    let revision = reopened.revision();
+    execute(&mut reopened, erc::SET_PIN_CONFLICT, json!({"cell":"output:output","severity":"ok","expected_revision":revision}));
+    let edited = saved_entry(&reopened);
+    let changed: Vec<_> = entry.lines().zip(edited.lines()).filter(|(before, after)| before != after).collect();
+    assert_eq!(entry.lines().count(), edited.lines().count());
+    assert_eq!(changed, [("    \"output:output\": \"warning\"", "    \"output:output\": \"ok\"")]);
+
+    // Undo in the editing session restores the default severity and the default file.
+    execute(&mut s, "edit.undo", json!({}));
+    assert_eq!(rerun(&mut s), "error");
+    assert_eq!(saved_entry(&s), default_entry);
+}
+
 /// The same public command accepts wire-end identity and returns termination findings even
 /// when callers omit the general inspection payload. No private GUI-only edit is involved.
 #[test]

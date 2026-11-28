@@ -86,10 +86,11 @@ does not confirm a durable write and does not clear the editor's dirty state.
 ### Native write policy
 
 Opening or inspecting a supported older project leaves its files untouched.
-Folder saves and packed exports write `pcbcraft-project/68` for `project.json`,
+Folder saves and packed exports write `pcbcraft-project/71` for `project.json`,
 and `pcbcraft-sheet/10` for each schematic sheet. A registered board uses
 `pcbcraft-board/59` for `board.json` and `pcbcraft-instances/12` for `instances.json`.
-Project version 68 adds optional authored electrical intent to version 63, and
+Project version 71 adds the optional [ERC pin-conflict table](#erc-pin-conflict-table)
+to version 68. Version 68 adds optional authored electrical intent to version 63, and
 instances version 12 adds optional board-owned net intent to version 10. Version
 63 added optional net wire appearance to version 62. Version 62 added optional
 output recipes to version 61, which made designator locks optional. Earlier
@@ -204,7 +205,8 @@ requires actual bindings.
 
 [Electrical intent](electrical-intent.md) is optional on a net registry record or
 net-class definition, stored as an optional `authored_intent` field under the
-[current project format](#native-write-policy), `pcbcraft-project/68`. Board-owned
+[current project format](#native-write-policy), `pcbcraft-project/71`, and is
+also readable in `pcbcraft-project/68`. Board-owned
 net intent requires `pcbcraft-instances/12`; schematic-only net intent stays
 under `schematic_instances.net_registry`. The project envelope versions class
 intent too, so the nested `pcbcraft-net-classes/1` header is unchanged. There is no
@@ -450,7 +452,7 @@ Projects saved by earlier recipe writers remain readable.
 requiring profiles), `/57` (recipes with an active designator lock, otherwise
 following project/51) and `/60` (recipes with alternate pin functions, otherwise
 following project/56 with optional locks) each require a nonempty
-`output_recipes` array, and the next save writes project/68. Other earlier
+`output_recipes` array, and the next save writes project/71. Other earlier
 project formats do not accept `output_recipes`.
 The diagnostic single-file writer also refuses recipes rather than losing them.
 
@@ -466,9 +468,21 @@ resolved snapshot; changes to those records do not invalidate a native save.
 Unknown members and null values inside the record are refused.
 
 `pcb.set_output_recipe` creates, replaces or removes a recipe in one Undo step.
-With no recipes, a save omits the field and keeps project/68. The existing export
+With no recipes, a save omits the field and keeps project/71. The existing export
 command does not consume recipes yet; no export path, generated files or release
 records are part of this document.
+
+### ERC pin-conflict table
+
+`project.json` can contain `erc_pin_conflicts` in project version 71. The object
+holds one `"<first>:<second>": "<severity>"` line per cell that differs from the
+[documented defaults](../schematic/erc-pin-conflict-table.md#project-table), in
+canonical table order. Reset removes the field without changing the header.
+Readers reject the field under earlier headers, and reject empty or null maps,
+unknown or non-canonical keys, duplicate keys, invalid severities and entries
+that repeat a default. Older projects without this field use the default table.
+The diagnostic single-file writer refuses customized tables rather than
+silently omitting them.
 
 ### Assembly profiles and stack fields
 
@@ -597,7 +611,7 @@ advance the footprint format.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `project.json` | `pcbcraft-project/71` | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57, /60–/63 and /68 remain readable. |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy |
@@ -664,7 +678,7 @@ intent for their respective future output/simulation consumers.
 ### Board instance records
 
 A registered board's `instances.json` is written at `pcbcraft-instances/12` with
-`project.json` at project/68. Its `board` UUID must match the registration.
+`project.json` at project/71. Its `board` UUID must match the registration.
 The instance document requires one `circuit_uses` entry and a
 `sheet_occurrences` entry for each sheet. It may carry `net_registry`,
 including class bindings, generated numbers, differential pairs, wire appearance
@@ -859,7 +873,7 @@ Schematic-only projects keep the same embedded registry home.
 Setting the first lock adopts storage, allocation-watermark and sheet-occurrence
 metadata in that same undoable transaction if the older project lacks them.
 Opening, inspection and an unchanged edit never create a lock. Unlocking the
-last part omits the last lock flag while keeping project/68. Undo restores the
+last part omits the last lock flag while keeping project/71. Undo restores the
 prior authored content. If no intervening Save has adopted storage metadata,
 Undo also removes layout and occurrence metadata added by the lock edit, and
 restores the exact prior documents for an already-watermarked project. Undo
@@ -998,8 +1012,8 @@ hundredths of a point. The object must specify at least one channel. Missing
 channels use the theme default.
 
 Schematic-only projects store the registry in `project.json`. Registered boards
-store it in `instances.json`. The current project/68 and instances/12 envelopes
-support appearance. So do the previous production envelopes project/63 and
+store it in `instances.json`. Project/71 and /68 with instances/12 support
+appearance. So do the previous production envelopes project/63 and
 instances/10 and the preview project/52 and instances/9. Production project/61
 and /62 reject appearance records. Resetting an override omits the
 field on the next save while retaining the current versions and the net identity.
