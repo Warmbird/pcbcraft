@@ -144,8 +144,10 @@ or query cache. Net class, part and numeric property selectors remain syntax-onl
 `Session::query_schematic_parts` searches an explicitly addressed project or
 sheet document. `value = "10k" and footprint = "resistor-0402"` matches authored
 part text and the assigned footprint definition ID, without looking up a live
-library, formatting quantities, or using board pose. `kind = "part"` and
-`part_reference` are also supported. `property("value")`,
+library, formatting quantities, or using board pose. A project-owned choice
+wins; without one, a legacy physical placement supplies the definition ID only
+if it has both a library and a pad mapping. `kind = "part"` and `part_reference`
+are also supported. `property("value")`,
 `property("part_reference")`, and `property("footprint")` take quoted operands;
 unknown property keys, numeric operands on these keys and unsupported selectors
 refuse the entire request. String equality is case-sensitive. A missing footprint
@@ -197,4 +199,10 @@ read-only snapshot/history checks, zone-fill invariance, baseline and
 baseline-free net catalogs, unnamed-group isolation and 1,000-label scale),
 `board::clearance::tests::board_net_query_omits_pad_contact_short_with_or_without_assigned_via`
 and `board::teardrop::edit::tests::command_adds_eight_reports_two_and_round_trips_intent`.
-These tests cover engine syntax and copper evaluation, not UI acceptance.
+Schematic part evaluation is tested in `schematic::query::tests` (value,
+footprint, reference, kind and quoted property filters, legacy placement
+fallback and precedence, empty versus missing footprint comparisons, multi-unit
+grouping across sheets, typed refusals, missing UUID refusal with Undo/Redo
+preservation, and read-only, redo-stale and foreign-session checks).
+These tests cover engine syntax, board copper and schematic part evaluation,
+not UI acceptance.
