@@ -2538,6 +2538,54 @@ fn netlist_comparison_survives_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// Multi-input and full-tree comparisons through MCP (accepted and refused) keep project state,
+/// revision and Undo/Redo history untouched.
+#[test]
+fn mcp_compare_inputs_and_full_preserve_project_and_undo_history() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"name":"Initial"})).unwrap();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before_rename = body(&call(&mut server, "inspect_project", json!({})));
+    let renamed = call(&mut server, "execute", json!({"command":"project.rename","params":{"name":"Named"}}));
+    assert_ne!(renamed["isError"], true, "{renamed}");
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let exported = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::netlist::EXPORT_NETLIST,"params":{},"inspect":false})));
+    let text = exported["netlist"]["files"][0]["contents"].clone();
+
+    for inspect in [false, true] {
+        let params = json!({"inputs":["open",{"netlist":text}],"report":"full"});
+        let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::netlist::COMPARE_NETLIST,"params":params,"inspect":inspect}));
+        assert_ne!(response["isError"], true, "{response}");
+        let result = body(&response);
+        assert_eq!(result["revision"], before["revision"]);
+        assert_eq!(result["comparison"]["matches"], true);
+        assert_eq!(result["comparison"]["identical"], true);
+        assert_eq!(result["comparison"]["comparisons"].as_array().unwrap().len(), 1);
+        assert!(result["comparison"]["nets"].is_array());
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    }
+
+    for refused in [
+        json!({}),
+        json!({"netlist":text,"inputs":["open","open"]}),
+        json!({"inputs":["open"]}),
+        json!({"inputs":vec!["open"; pcbcraft_engine::netlist::compare::MAX_INPUTS + 1]}),
+        json!({"inputs":["open",{"netlist":text}],"report":"tree"}),
+    ] {
+        let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::netlist::COMPARE_NETLIST,"params":refused,"inspect":false}));
+        assert_eq!(response["isError"], true, "{refused}: {response}");
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    }
+
+    let undone = call(&mut server, "execute", json!({"command":"edit.undo","params":{}}));
+    assert_ne!(undone["isError"], true, "{undone}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"]["name"], before_rename["project"]["name"]);
+    let redone = call(&mut server, "execute", json!({"command":"edit.redo","params":{}}));
+    assert_ne!(redone["isError"], true, "{redone}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"]["name"], before["project"]["name"]);
+}
+
 /// Board Copy/Cut return native payloads with inspect:false, and a same-project cut can relocate
 /// its existing logical component through the ordinary shared paste transaction.
 #[test]

@@ -346,6 +346,8 @@ pub struct PcbApp {
     remote_copper: live_control::RemoteCopper,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_netlist_comparison: live_control::RemoteNetlistComparison,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
     preferences: Preferences,
@@ -2790,6 +2792,10 @@ impl PcbApp {
             self.start_remote_package_completion(ctx, request, false);
             return;
         }
+        if self.defer_netlist_comparison(request.body()) {
+            self.start_remote_netlist_comparison(ctx, request, false);
+            return;
+        }
         let revision = self.session.revision();
         let result = request.dispatch(self, ctx);
         if let Some(live) = &self.live_control {
@@ -2887,6 +2893,7 @@ impl PcbApp {
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_package_completion(&ctx);
+            self.poll_remote_netlist_comparison(&ctx);
             self.poll_live_control(&ctx);
         }
         self.poll_route_previews();

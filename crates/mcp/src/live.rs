@@ -408,21 +408,28 @@ fn call_editor_with_commit_limit(
 
 /// Cap the live board export and retain its headless export and dry-run guidance.
 fn board_netlist_reply(result: Value) -> Result<Value, Failure> {
-    bounded_netlist_reply(
+    bounded_netlist_reply_with_limit(
         result,
+        MAX_REPLY_BYTES,
         "Board netlist reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_netlist in a headless session for the full export, or use dry_run for findings only.",
     )
 }
 
 /// Cap the live comparison reply using the same budget as a board export.
 fn comparison_netlist_reply(result: Value) -> Result<Value, Failure> {
-    bounded_netlist_reply(result, "Netlist comparison reply exceeds the live editor's 16 MiB limit.")
+    comparison_netlist_reply_with_limit(result, MAX_REPLY_BYTES)
+}
+
+/// Cap a live comparison reply against `limit`, failing with `unavailable` when the escaped
+/// `result` frame would exceed it.
+pub fn comparison_netlist_reply_with_limit(result: Value, limit: usize) -> Result<Value, Failure> {
+    bounded_netlist_reply_with_limit(result, limit, "Netlist comparison reply exceeds the live editor's 16 MiB limit.")
 }
 
 /// Measure the escaped payload including its `result` envelope, without allocating another
 /// buffer. The framing newline is not counted by `Connection::receive`. An oversized reply
 /// fails with `unavailable` and the caller's message.
-fn bounded_netlist_reply(result: Value, too_large: &str) -> Result<Value, Failure> {
+fn bounded_netlist_reply_with_limit(result: Value, limit: usize, too_large: &str) -> Result<Value, Failure> {
     struct ReplyBudget(usize);
 
     impl io::Write for ReplyBudget {
@@ -436,7 +443,7 @@ fn bounded_netlist_reply(result: Value, too_large: &str) -> Result<Value, Failur
         }
     }
 
-    serde_json::to_writer(ReplyBudget(MAX_REPLY_BYTES - b"{\"result\":}".len()), &result)
+    serde_json::to_writer(ReplyBudget(limit.saturating_sub(b"{\"result\":}".len())), &result)
         .map_err(|_| Failure::new(ErrorCode::Unavailable, too_large))?;
     Ok(result)
 }

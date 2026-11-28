@@ -1052,6 +1052,9 @@ impl Command {
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
+        if self.id == netlist::COMPARE_NETLIST {
+            schema["oneOf"] = json!([{"required":["netlist"]}, {"required":["inputs"]}]);
+        }
         json!({
             "id": self.id,
             "title": self.title,

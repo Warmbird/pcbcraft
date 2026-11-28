@@ -12,6 +12,10 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use uuid::Uuid;
 
@@ -307,12 +311,59 @@ fn members(net: &Net) -> BTreeSet<Key<'_>> {
     net.terminals.iter().map(|terminal| (terminal.part.as_str(), terminal.terminal.as_str())).collect()
 }
 
+/// Cooperative cancellation check used across multi-input export, parsing, pairing and tree builds.
+fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Zero-sized in non-test builds; lets unit tests assert export, reference-index and pairing reuse.
+#[derive(Default)]
+struct WorkStats {
+    #[cfg(test)]
+    project_exports: usize,
+    #[cfg(test)]
+    reference_places_builds: usize,
+    #[cfg(test)]
+    pairings: usize,
+}
+
+impl WorkStats {
+    fn record_export(&mut self) {
+        #[cfg(test)]
+        {
+            self.project_exports += 1;
+        }
+    }
+
+    fn record_reference_places(&mut self) {
+        #[cfg(test)]
+        {
+            self.reference_places_builds += 1;
+        }
+    }
+
+    fn record_pairing(&mut self) {
+        #[cfg(test)]
+        {
+            self.pairings += 1;
+        }
+    }
+}
+
 /// Pair each expected net with at most one found net: by equal persistent ID, then by an
 /// identical terminal set, then greedily by the most shared terminals. Among equal overlaps the
 /// pair with the fewest unshared terminals wins, then the earlier expected and the earlier found
 /// net. This is deterministic tie-breaking, not a recovery of missing net identity.
-/// Returns the found index for each expected net.
-fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_>, Place>) -> Vec<Option<usize>> {
+/// Returns the found index for each expected net, or `None` if `cancelled` was set.
+fn pair_nets_cancellable(
+    expected: &Netlist,
+    found: &Netlist,
+    found_places: &BTreeMap<Key<'_>, Place>,
+    cancelled: Option<&AtomicBool>,
+) -> Option<Vec<Option<usize>>> {
+    if is_cancelled(cancelled) {
+        return None;
+    }
     let mut pairs = vec![None; expected.nets.len()];
     let mut taken = vec![false; found.nets.len()];
     let mut by_id = BTreeMap::new();
@@ -329,11 +380,20 @@ fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_
             taken[index] = true;
         }
     }
+    if is_cancelled(cancelled) {
+        return None;
+    }
     let mut by_members = BTreeMap::<_, VecDeque<usize>>::new();
     for (index, net) in found.nets.iter().enumerate().filter(|(index, _)| !taken[*index]) {
+        if is_cancelled(cancelled) {
+            return None;
+        }
         by_members.entry(members(net)).or_default().push_back(index);
     }
     for (pair, net) in pairs.iter_mut().zip(&expected.nets).filter(|(pair, _)| pair.is_none()) {
+        if is_cancelled(cancelled) {
+            return None;
+        }
         // Only this loop takes from these lists, so the front candidate is still free.
         if let Some(index) = by_members.get_mut(&members(net)).and_then(VecDeque::pop_front) {
             *pair = Some(index);
@@ -343,6 +403,9 @@ fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_
     let found_sizes: Vec<usize> = found.nets.iter().map(|net| members(net).len()).collect();
     let mut overlaps = Vec::new();
     for (expected_index, net) in expected.nets.iter().enumerate().filter(|(index, _)| pairs[*index].is_none()) {
+        if is_cancelled(cancelled) {
+            return None;
+        }
         let own = members(net);
         let size = own.len();
         let mut shared = BTreeMap::<usize, usize>::new();
@@ -358,6 +421,9 @@ fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_
             (Reverse(count), union, expected_index, found_index)
         }));
     }
+    if is_cancelled(cancelled) {
+        return None;
+    }
     overlaps.sort_unstable();
     for (_, _, expected_index, found_index) in overlaps {
         if pairs[expected_index].is_none() && !taken[found_index] {
@@ -365,7 +431,20 @@ fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_
             taken[found_index] = true;
         }
     }
-    pairs
+    Some(pairs)
+}
+
+/// Precomputed reference-side lookups shared across every peer in one multi-input comparison.
+struct ReferenceIndex<'a> {
+    places: BTreeMap<Key<'a>, Place>,
+    component_ids: BTreeSet<&'a str>,
+    counts: Counts,
+}
+
+impl<'a> ReferenceIndex<'a> {
+    fn of(expected: &'a Netlist, counts: Counts) -> Self {
+        Self { places: places(expected), component_ids: expected.components.iter().map(|component| component.id.as_str()).collect(), counts }
+    }
 }
 
 /// Identify a terminal's place without copying a potentially long net name.
@@ -390,6 +469,27 @@ fn compare_with_budget<'a>(expected: &'a Netlist, found: &'a Netlist, bytes: usi
 
 /// Assemble one comparison's rows within a budget that other parts of the report may share.
 fn compare_within<'a>(expected: &'a Netlist, found: &'a Netlist, budget: &mut Budget) -> Result<Comparison<'a>, CommandError> {
+    let reference = ReferenceIndex::of(expected, Counts::of(expected));
+    let found_places = places(found);
+    let pairs = pair_nets_cancellable(expected, found, &found_places, None).unwrap_or_default();
+    compare_within_indexed(expected, found, &reference, &found_places, &pairs, budget, None)?
+        .ok_or_else(|| CommandError::Unavailable("netlist comparison canceled".into()))
+}
+
+/// Assemble one comparison's rows reusing precomputed reference lookups, peer places and net
+/// pairings, stopping cooperatively if `cancelled` is set.
+fn compare_within_indexed<'a>(
+    expected: &'a Netlist,
+    found: &'a Netlist,
+    reference: &ReferenceIndex<'a>,
+    found_places: &BTreeMap<Key<'_>, Place>,
+    pairs: &[Option<usize>],
+    budget: &mut Budget,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Option<Comparison<'a>>, CommandError> {
+    if is_cancelled(cancelled) {
+        return Ok(None);
+    }
     let mut report = Report { budget, differences: Vec::new(), notes: Vec::new() };
     if expected.project.id != found.project.id {
         report
@@ -407,12 +507,11 @@ fn compare_within<'a>(expected: &'a Netlist, found: &'a Netlist, budget: &mut Bu
     compare_boards(expected, found, &mut report)?;
 
     let found_parts: BTreeMap<_, _> = found.components.iter().rev().map(|component| (component.id.as_str(), component)).collect();
-    let expected_ids: BTreeSet<_> = expected.components.iter().map(|component| component.id.as_str()).collect();
-    let expected_places = places(expected);
-    let found_places = places(found);
-    let pairs = pair_nets(expected, found, &found_places);
     let mut paired = vec![false; found.nets.len()];
     for component in &expected.components {
+        if is_cancelled(cancelled) {
+            return Ok(None);
+        }
         let Some(other) = found_parts.get(component.id.as_str()) else {
             report.difference(Difference::new(Kind::PartMissing, "Part is missing from the file.").at(&component.id, None))?;
             continue;
@@ -421,7 +520,7 @@ fn compare_within<'a>(expected: &'a Netlist, found: &'a Netlist, budget: &mut Bu
         let numbers: BTreeSet<&str> = other.terminals.iter().map(|terminal| terminal.terminal.as_str()).collect();
         for terminal in component.terminals.iter().filter(|terminal| numbers.contains(terminal.terminal.as_str())) {
             let key = (component.id.as_str(), terminal.terminal.as_str());
-            let was = expected_places.get(&key).copied().unwrap_or(Place::Unlisted);
+            let was = reference.places.get(&key).copied().unwrap_or(Place::Unlisted);
             let is = found_places.get(&key).copied().unwrap_or(Place::Unlisted);
             let same = match was {
                 Place::Net(index) => pairs.get(index).copied().flatten().map(Place::Net) == Some(is),
@@ -436,11 +535,17 @@ fn compare_within<'a>(expected: &'a Netlist, found: &'a Netlist, budget: &mut Bu
             }
         }
     }
-    for component in found.components.iter().filter(|component| !expected_ids.contains(component.id.as_str())) {
+    for component in found.components.iter().filter(|component| !reference.component_ids.contains(component.id.as_str())) {
+        if is_cancelled(cancelled) {
+            return Ok(None);
+        }
         report.difference(Difference::new(Kind::PartExtra, "File has an extra part.").at(&component.id, None))?;
     }
 
-    for (index, (net, pair)) in expected.nets.iter().zip(&pairs).enumerate() {
+    for (index, (net, pair)) in expected.nets.iter().zip(pairs).enumerate() {
+        if is_cancelled(cancelled) {
+            return Ok(None);
+        }
         let Some((other_index, other)) = pair.and_then(|i| found.nets.get(i).map(|net| (i, net))) else {
             report.difference(Difference::new(Kind::NetMissing, "Design net has no counterpart.").nets(Some(index), None))?;
             continue;
@@ -471,16 +576,19 @@ fn compare_within<'a>(expected: &'a Netlist, found: &'a Netlist, budget: &mut Bu
         }
     }
     for (index, _) in paired.iter().enumerate().filter(|(_, matched)| !**matched) {
+        if is_cancelled(cancelled) {
+            return Ok(None);
+        }
         report.difference(Difference::new(Kind::NetExtra, "File net has no counterpart.").nets(None, Some(index)))?;
     }
-    Ok(Comparison {
+    Ok(Some(Comparison {
         matches: report.differences.is_empty(),
         identical: expected == found,
-        expected: Counts::of(expected),
+        expected: reference.counts,
         found: Counts::of(found),
         differences: report.differences,
         notes: report.notes,
-    })
+    }))
 }
 
 /// A different board, or a board on only one side, is a difference; another name or accepted
@@ -659,19 +767,42 @@ fn project_netlist(project: &Project, name: &str, basis: Option<(Basis, Option<U
     design.map(|export| export.netlist).map_err(CommandError::Unavailable)
 }
 
-/// Turn every input into a netlist; a project follows the first document's basis and board.
-fn resolve(inputs: Vec<Input<'_>>) -> Result<Vec<Netlist>, CommandError> {
+/// Turn every input into a shared netlist; a project follows the first document's basis and board,
+/// and repeated references to the same project share one export within the request.
+fn resolve_cancellable(
+    inputs: Vec<Input<'_>>,
+    cancelled: Option<&AtomicBool>,
+    stats: &mut WorkStats,
+) -> Result<Option<Vec<Arc<Netlist>>>, CommandError> {
+    if is_cancelled(cancelled) {
+        return Ok(None);
+    }
     let basis = inputs.iter().find_map(|input| match input {
         Input::Document(netlist) => Some((netlist.basis, netlist.board.as_ref().map(|board| board.id))),
         Input::Project { .. } => None,
     });
-    inputs
-        .into_iter()
-        .map(|input| match input {
-            Input::Document(netlist) => Ok(*netlist),
-            Input::Project { project, name } => project_netlist(project, name, basis),
-        })
-        .collect()
+    let mut cached: Vec<(*const Project, Arc<Netlist>)> = Vec::new();
+    let mut resolved = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        if is_cancelled(cancelled) {
+            return Ok(None);
+        }
+        match input {
+            Input::Document(netlist) => resolved.push(Arc::new(*netlist)),
+            Input::Project { project, name } => {
+                let key = std::ptr::from_ref(project);
+                if let Some((_, existing)) = cached.iter().find(|(ptr, _)| *ptr == key) {
+                    resolved.push(Arc::clone(existing));
+                } else {
+                    stats.record_export();
+                    let netlist = Arc::new(project_netlist(project, name, basis)?);
+                    cached.push((key, Arc::clone(&netlist)));
+                    resolved.push(netlist);
+                }
+            }
+        }
+    }
+    Ok(Some(resolved))
 }
 
 /// Each later netlist's comparison with the first and, for a full report, the net rows.
@@ -680,44 +811,122 @@ type Assembled<'a> = (Vec<Comparison<'a>>, Option<Vec<NetRow<'a>>>);
 /// Compare every later netlist with the first, and for a full report list every net, all within
 /// one 16 MiB and 16,384-entry budget. `wrapped` reserves room for an enclosing object or the
 /// net list.
-fn assemble(netlists: &[Netlist], detail: Detail, wrapped: bool) -> Result<Assembled<'_>, CommandError> {
+fn assemble_cancellable<'a>(
+    netlists: &[&'a Netlist],
+    detail: Detail,
+    wrapped: bool,
+    cancelled: Option<&AtomicBool>,
+    stats: &mut WorkStats,
+) -> Result<Option<Assembled<'a>>, CommandError> {
     let headers = REPORT_HEADER_BYTES.saturating_mul(netlists.len().saturating_sub(1) + usize::from(wrapped));
-    assemble_within(netlists, detail, Budget { bytes: ByteBudget(MAX_REPORT_BYTES.saturating_sub(headers)), rows_left: MAX_REPORT_ROWS })
+    assemble_refs(
+        netlists,
+        detail,
+        Budget { bytes: ByteBudget(MAX_REPORT_BYTES.saturating_sub(headers)), rows_left: MAX_REPORT_ROWS },
+        cancelled,
+        stats,
+    )
 }
 
-/// [`assemble`] within `budget`, which every comparison and every net row draw on.
-fn assemble_within(netlists: &[Netlist], detail: Detail, mut budget: Budget) -> Result<Assembled<'_>, CommandError> {
-    let Some((reference, others)) = netlists.split_first() else {
-        return Ok((Vec::new(), None));
+/// [`assemble_cancellable`] within `budget`, which every comparison and every net row draw on.
+#[cfg(test)]
+fn assemble_within(netlists: &[Netlist], detail: Detail, budget: Budget) -> Result<Assembled<'_>, CommandError> {
+    let refs: Vec<&Netlist> = netlists.iter().collect();
+    assemble_refs(&refs, detail, budget, None, &mut WorkStats::default())?
+        .ok_or_else(|| CommandError::Unavailable("netlist comparison canceled".into()))
+}
+
+/// Assemble comparisons and an optional net tree reusing reference lookups, peer places and net
+/// pairings across both phases, and fast-pathing repeated slots backed by the same `Netlist`.
+fn assemble_refs<'a>(
+    netlists: &[&'a Netlist],
+    detail: Detail,
+    mut budget: Budget,
+    cancelled: Option<&AtomicBool>,
+    stats: &mut WorkStats,
+) -> Result<Option<Assembled<'a>>, CommandError> {
+    if is_cancelled(cancelled) {
+        return Ok(None);
+    }
+    let Some((&reference, others)) = netlists.split_first() else {
+        return Ok(Some((Vec::new(), None)));
     };
+    let expected_counts = Counts::of(reference);
+    let mut reference_index: Option<ReferenceIndex<'a>> = None;
     let mut comparisons = Vec::with_capacity(others.len());
-    for other in others {
-        comparisons.push(compare_within(reference, other, &mut budget)?);
+    let mut all_pairs = Vec::with_capacity(if detail == Detail::Full { others.len() } else { 0 });
+    for &other in others {
+        if is_cancelled(cancelled) {
+            return Ok(None);
+        }
+        if std::ptr::eq(reference, other) {
+            comparisons.push(Comparison {
+                matches: true,
+                identical: true,
+                expected: expected_counts,
+                found: expected_counts,
+                differences: Vec::new(),
+                notes: Vec::new(),
+            });
+            if detail == Detail::Full {
+                all_pairs.push((0..reference.nets.len()).map(Some).collect());
+            }
+            continue;
+        }
+        let ref_index = reference_index.get_or_insert_with(|| {
+            stats.record_reference_places();
+            ReferenceIndex::of(reference, expected_counts)
+        });
+        let found_places = places(other);
+        stats.record_pairing();
+        let Some(pairs) = pair_nets_cancellable(reference, other, &found_places, cancelled) else {
+            return Ok(None);
+        };
+        let Some(comparison) = compare_within_indexed(reference, other, ref_index, &found_places, &pairs, &mut budget, cancelled)? else {
+            return Ok(None);
+        };
+        comparisons.push(comparison);
+        if detail == Detail::Full {
+            all_pairs.push(pairs);
+        }
     }
     let nets = match detail {
         Detail::Summary => None,
-        Detail::Full => Some(net_tree(netlists, &mut budget)?),
+        Detail::Full => match net_tree_refs(netlists, &all_pairs, &mut budget, cancelled)? {
+            Some(rows) => Some(rows),
+            None => return Ok(None),
+        },
     };
-    Ok((comparisons, nets))
+    Ok(Some((comparisons, nets)))
 }
 
 /// List the reference's nets in order, each paired with its counterpart in every other input,
 /// then each other input's nets with no counterpart in the reference, in input order. Each row
-/// is one entry of `budget`.
-fn net_tree<'a>(netlists: &'a [Netlist], budget: &mut Budget) -> Result<Vec<NetRow<'a>>, CommandError> {
-    let Some((reference, others)) = netlists.split_first() else {
-        return Ok(Vec::new());
+/// is one entry of `budget`. Reuses the pairings computed during comparison.
+fn net_tree_refs<'a>(
+    netlists: &[&'a Netlist],
+    pairs: &[Vec<Option<usize>>],
+    budget: &mut Budget,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Option<Vec<NetRow<'a>>>, CommandError> {
+    let Some((&reference, others)) = netlists.split_first() else {
+        return Ok(Some(Vec::new()));
     };
-    let pairs: Vec<Vec<Option<usize>>> = others.iter().map(|other| pair_nets(reference, other, &places(other))).collect();
     let mut rows = Vec::new();
     for (index, net) in reference.nets.iter().enumerate() {
+        if is_cancelled(cancelled) {
+            return Ok(None);
+        }
         let mut indices = vec![Some(index)];
         indices.extend(pairs.iter().map(|pairs| pairs.get(index).copied().flatten()));
         let row = net_row(netlists, &net.name, indices);
         budget.entry(&row)?;
         rows.push(row);
     }
-    for (position, (other, pairs)) in others.iter().zip(&pairs).enumerate() {
+    for (position, (&other, pairs)) in others.iter().zip(pairs).enumerate() {
+        if is_cancelled(cancelled) {
+            return Ok(None);
+        }
         let mut paired = vec![false; other.nets.len()];
         for &index in pairs.iter().flatten() {
             if let Some(slot) = paired.get_mut(index) {
@@ -725,6 +934,9 @@ fn net_tree<'a>(netlists: &'a [Netlist], budget: &mut Budget) -> Result<Vec<NetR
             }
         }
         for (index, net) in other.nets.iter().enumerate().filter(|(index, _)| !paired[*index]) {
+            if is_cancelled(cancelled) {
+                return Ok(None);
+            }
             let mut indices = vec![None; netlists.len()];
             indices[position + 1] = Some(index);
             let row = net_row(netlists, &net.name, indices);
@@ -732,44 +944,66 @@ fn net_tree<'a>(netlists: &'a [Netlist], budget: &mut Budget) -> Result<Vec<NetR
             rows.push(row);
         }
     }
-    Ok(rows)
+    Ok(Some(rows))
 }
 
 /// Build one net's row from the net each input has in it, if any.
-fn net_row<'a>(netlists: &'a [Netlist], name: &'a str, indices: Vec<Option<usize>>) -> NetRow<'a> {
-    let nets: Vec<Option<&Net>> = netlists.iter().zip(&indices).map(|(netlist, index)| index.and_then(|index| netlist.nets.get(index))).collect();
-    let sets: Vec<BTreeSet<Key<'_>>> = nets.iter().map(|net| net.map(members).unwrap_or_default()).collect();
-    let empty = BTreeSet::new();
-    let reference = sets.first().unwrap_or(&empty);
+fn net_row<'a>(netlists: &[&'a Netlist], name: &'a str, indices: Vec<Option<usize>>) -> NetRow<'a> {
+    let nets: Vec<Option<&'a Net>> = netlists.iter().zip(&indices).map(|(netlist, index)| index.and_then(|index| netlist.nets.get(index))).collect();
     let has_reference = nets.first().is_some_and(Option::is_some);
+    let reference_netlist = netlists.first().copied();
+    let reference_index = indices.first().copied().flatten();
+    let same_as_reference = |position: usize| {
+        position > 0
+            && has_reference
+            && reference_netlist.is_some_and(|reference| std::ptr::eq(reference, netlists[position]))
+            && reference_index.is_some()
+            && indices[position] == reference_index
+    };
+    let sets: Vec<Option<BTreeSet<Key<'a>>>> =
+        nets.iter().enumerate().map(|(position, net)| if same_as_reference(position) { None } else { net.map(members) }).collect();
+    let empty = BTreeSet::new();
+    let reference = sets.first().and_then(Option::as_ref).unwrap_or(&empty);
     let status = nets
         .iter()
-        .zip(&sets)
-        .map(|(net, set)| match net {
+        .enumerate()
+        .map(|(position, net)| match net {
             None => Status::Missing,
-            Some(_) if has_reference && set == reference => Status::Same,
+            Some(_) if same_as_reference(position) => Status::Same,
+            Some(_) if has_reference && sets[position].as_ref() == Some(reference) => Status::Same,
             Some(_) => Status::Differs,
         })
         .collect();
     let mut seen = BTreeSet::new();
     let mut terminals = Vec::new();
-    for terminal in nets.iter().flatten().flat_map(|net| &net.terminals) {
-        let key = (terminal.part.as_str(), terminal.terminal.as_str());
-        if !seen.insert(key) {
+    for (position, net) in nets.iter().enumerate() {
+        if same_as_reference(position) {
             continue;
         }
-        let listed = reference.contains(&key);
-        let status = sets
-            .iter()
-            .enumerate()
-            .map(|(position, set)| match (listed, set.contains(&key)) {
-                (false, _) if position == 0 => Status::Missing,
-                (here, there) if here == there => Status::Same,
-                (true, _) => Status::Missing,
-                (false, _) => Status::Differs,
-            })
-            .collect();
-        terminals.push(TerminalRow { part: key.0, terminal: key.1, status });
+        let Some(net) = net else {
+            continue;
+        };
+        for terminal in &net.terminals {
+            let key = (terminal.part.as_str(), terminal.terminal.as_str());
+            if !seen.insert(key) {
+                continue;
+            }
+            let listed = reference.contains(&key);
+            let status = sets
+                .iter()
+                .enumerate()
+                .map(|(slot, set)| {
+                    let present = if same_as_reference(slot) { listed } else { set.as_ref().is_some_and(|set| set.contains(&key)) };
+                    match (listed, present) {
+                        (false, _) if slot == 0 => Status::Missing,
+                        (here, there) if here == there => Status::Same,
+                        (true, _) => Status::Missing,
+                        (false, _) => Status::Differs,
+                    }
+                })
+                .collect();
+            terminals.push(TerminalRow { part: key.0, terminal: key.1, status });
+        }
     }
     NetRow { name, indices, status, terminals }
 }
@@ -786,11 +1020,26 @@ fn to_value(report: &impl Serialize) -> Result<Value, CommandError> {
 /// 16,384-entry budget. Fails for too few or too many inputs, a project without the board an
 /// accepted document names, a failed export, or a report over its budget.
 pub fn compare_inputs(inputs: Vec<Input<'_>>, detail: Detail) -> Result<Value, CommandError> {
+    compare_inputs_inner(inputs, detail, None, &mut WorkStats::default())?
+        .ok_or_else(|| CommandError::Unavailable("netlist comparison canceled".into()))
+}
+
+fn compare_inputs_inner(
+    inputs: Vec<Input<'_>>,
+    detail: Detail,
+    cancelled: Option<&AtomicBool>,
+    stats: &mut WorkStats,
+) -> Result<Option<Value>, CommandError> {
     if !(MIN_INPUTS..=MAX_INPUTS).contains(&inputs.len()) {
         return Err(CommandError::InvalidParams(format!("a comparison reads {MIN_INPUTS} to {MAX_INPUTS} inputs, not {}", inputs.len())));
     }
-    let netlists = resolve(inputs)?;
-    let (comparisons, nets) = assemble(&netlists, detail, true)?;
+    let Some(netlists) = resolve_cancellable(inputs, cancelled, stats)? else {
+        return Ok(None);
+    };
+    let refs: Vec<&Netlist> = netlists.iter().map(Arc::as_ref).collect();
+    let Some((comparisons, nets)) = assemble_cancellable(&refs, detail, true, cancelled, stats)? else {
+        return Ok(None);
+    };
     let mut report = json!({
         "matches": comparisons.iter().all(|comparison| comparison.matches),
         "identical": comparisons.iter().all(|comparison| comparison.identical),
@@ -799,7 +1048,7 @@ pub fn compare_inputs(inputs: Vec<Input<'_>>, detail: Detail) -> Result<Value, C
     if let Some(nets) = nets {
         report["nets"] = to_value(&nets)?;
     }
-    Ok(report)
+    Ok(Some(report))
 }
 
 /// The open project as an input.
@@ -812,7 +1061,222 @@ fn input_error(index: usize) -> impl Fn(String) -> CommandError {
     move |error| CommandError::InvalidParams(format!("input {index}: {error}"))
 }
 
+/// Runtime authority for a deferred read-only netlist comparison, detecting session changes,
+/// project reopenings, or any edit/Undo/Redo while the comparison runs off the editor thread.
+#[derive(Clone, Debug)]
+pub struct NetlistComparisonSource {
+    snapshot: Option<Arc<Project>>,
+    session: Arc<()>,
+    opening: u64,
+    revision: u64,
+}
+
+impl NetlistComparisonSource {
+    /// Revision captured when preparation started.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Reject a different session, project reopening, or any edit/Undo/Redo since capture.
+    pub fn is_current(&self, session: &Session) -> bool {
+        Arc::ptr_eq(&self.session, &session.clearance_identity)
+            && self.opening == session.history_root_revision()
+            && self.revision == session.revision()
+            && match &self.snapshot {
+                Some(captured) => session.snapshot().is_some_and(|current| Arc::ptr_eq(captured, &current)),
+                None => true,
+            }
+    }
+}
+
+enum RawInput {
+    Open,
+    Text(String),
+}
+
+enum RawComparison {
+    Single(String),
+    Many(Vec<RawInput>),
+}
+
+enum RawInputRef<'a> {
+    Open,
+    Text(&'a str),
+}
+
+enum RawComparisonRef<'a> {
+    Single(&'a str),
+    Many(Vec<RawInputRef<'a>>),
+}
+
+/// Validated read-only netlist comparison work that can parse, export and compare off the editor
+/// thread without mutating session state. Dropping or cancelling it leaves the project untouched.
+pub struct NetlistComparisonJob {
+    source: NetlistComparisonSource,
+    detail: Detail,
+    comparison: RawComparison,
+}
+
+impl NetlistComparisonJob {
+    /// Captured snapshot authority for staleness checks while work is in flight.
+    pub fn source(&self) -> &NetlistComparisonSource {
+        &self.source
+    }
+
+    /// Run the comparison to completion synchronously, returning the command's `execute` payload.
+    pub fn finish(self) -> Result<Value, CommandError> {
+        let revision = self.source.revision;
+        let comparison =
+            self.run_report(None, &mut WorkStats::default())?.ok_or_else(|| CommandError::Unavailable("netlist comparison canceled".into()))?;
+        Ok(json!({"revision": revision, "comparison": comparison}))
+    }
+
+    /// Run parsing, export and comparison off the editor thread, stopping cooperatively if
+    /// `cancelled` is set. Returns `Ok(None)` when canceled.
+    pub fn run_cancellable(self, cancelled: &AtomicBool) -> Result<Option<Value>, CommandError> {
+        let revision = self.source.revision;
+        Ok(self.run_report(Some(cancelled), &mut WorkStats::default())?.map(|comparison| json!({"revision": revision, "comparison": comparison})))
+    }
+
+    fn run_report(&self, cancelled: Option<&AtomicBool>, stats: &mut WorkStats) -> Result<Option<Value>, CommandError> {
+        let raw = match &self.comparison {
+            RawComparison::Single(text) => RawComparisonRef::Single(text.as_str()),
+            RawComparison::Many(items) => RawComparisonRef::Many(
+                items
+                    .iter()
+                    .map(|item| match item {
+                        RawInput::Open => RawInputRef::Open,
+                        RawInput::Text(text) => RawInputRef::Text(text.as_str()),
+                    })
+                    .collect(),
+            ),
+        };
+        run_raw_comparison(self.source.snapshot.as_deref(), self.detail, raw, cancelled, stats)
+    }
+
+    #[cfg(test)]
+    fn finish_with_stats(self) -> Result<(Value, WorkStats), CommandError> {
+        let revision = self.source.revision;
+        let mut stats = WorkStats::default();
+        let comparison = self.run_report(None, &mut stats)?.ok_or_else(|| CommandError::Unavailable("netlist comparison canceled".into()))?;
+        Ok((json!({"revision": revision, "comparison": comparison}), stats))
+    }
+}
+
+fn run_raw_comparison(
+    snapshot: Option<&Project>,
+    detail: Detail,
+    raw: RawComparisonRef<'_>,
+    cancelled: Option<&AtomicBool>,
+    stats: &mut WorkStats,
+) -> Result<Option<Value>, CommandError> {
+    if is_cancelled(cancelled) {
+        return Ok(None);
+    }
+    match raw {
+        RawComparisonRef::Single(text) => {
+            let project = snapshot.ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+            let found = Netlist::parse(text).map_err(CommandError::InvalidParams)?;
+            let Some(netlists) = resolve_cancellable(vec![open_input(project), Input::Document(Box::new(found))], cancelled, stats)? else {
+                return Ok(None);
+            };
+            let refs: Vec<&Netlist> = netlists.iter().map(Arc::as_ref).collect();
+            let Some((comparisons, nets)) = assemble_cancellable(&refs, detail, detail == Detail::Full, cancelled, stats)? else {
+                return Ok(None);
+            };
+            let comparison = comparisons.first().ok_or_else(|| CommandError::Unavailable("the comparison produced no report".into()))?;
+            let mut report = to_value(comparison)?;
+            if let Some(nets) = nets {
+                report["nets"] = to_value(&nets)?;
+            }
+            Ok(Some(report))
+        }
+        RawComparisonRef::Many(items) => {
+            let mut inputs = Vec::with_capacity(items.len());
+            for (index, item) in items.into_iter().enumerate() {
+                if is_cancelled(cancelled) {
+                    return Ok(None);
+                }
+                match item {
+                    RawInputRef::Open => {
+                        let project = snapshot.ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+                        inputs.push(open_input(project));
+                    }
+                    RawInputRef::Text(text) => {
+                        let parsed = Netlist::parse(text).map_err(input_error(index))?;
+                        inputs.push(Input::Document(Box::new(parsed)));
+                    }
+                }
+            }
+            compare_inputs_inner(inputs, detail, cancelled, stats)
+        }
+    }
+}
+
 impl Session {
+    /// Validate scope and parameter shape synchronously and capture an immutable snapshot handle
+    /// (when an open project is needed), moving owned parameter strings into a background job
+    /// without parsing, exporting or comparing on the caller's thread.
+    pub fn prepare_netlist_comparison_owned(&self, params: Value) -> Result<NetlistComparisonJob, CommandError> {
+        self.authorize_command(COMPARE_NETLIST)?;
+        self.validate_project_command(COMPARE_NETLIST, &params)?;
+        self.prepare_netlist_comparison_validated(params)
+    }
+
+    /// Borrowed counterpart of [`Self::prepare_netlist_comparison_owned`].
+    pub fn prepare_netlist_comparison(&self, params: &Value) -> Result<NetlistComparisonJob, CommandError> {
+        self.authorize_command(COMPARE_NETLIST)?;
+        self.validate_project_command(COMPARE_NETLIST, params)?;
+        self.prepare_netlist_comparison_validated(params.clone())
+    }
+
+    fn prepare_netlist_comparison_validated(&self, mut params: Value) -> Result<NetlistComparisonJob, CommandError> {
+        let detail = Detail::parse(&params["report"])?;
+        let object = params.as_object_mut().ok_or_else(|| CommandError::InvalidParams("parameters must be an object".into()))?;
+        let (netlist, inputs) = (object.remove("netlist"), object.remove("inputs"));
+        let (snapshot, comparison) = match (netlist, inputs) {
+            (Some(Value::String(text)), None) => {
+                let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+                (Some(snapshot), RawComparison::Single(text))
+            }
+            (Some(_), None) => return Err(CommandError::InvalidParams("`netlist` must be netlist text".into())),
+            (None, Some(Value::Array(list))) => {
+                let mut snapshot = None;
+                let mut items = Vec::with_capacity(list.len());
+                for (index, item) in list.into_iter().enumerate() {
+                    match item {
+                        Value::String(tag) if tag == "open" => {
+                            if snapshot.is_none() {
+                                snapshot = Some(self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?);
+                            }
+                            items.push(RawInput::Open);
+                        }
+                        Value::Object(mut entry) => {
+                            let Some(Value::String(text)) = entry.remove("netlist") else {
+                                return Err(input_error(index)("must be \"open\" or {\"netlist\": text}".into()));
+                            };
+                            items.push(RawInput::Text(text));
+                        }
+                        _ => return Err(input_error(index)("must be \"open\" or {\"netlist\": text}".into())),
+                    }
+                }
+                (snapshot, RawComparison::Many(items))
+            }
+            (None, Some(_)) => return Err(CommandError::InvalidParams("`inputs` must be a list".into())),
+            _ => return Err(CommandError::InvalidParams(format!("`{COMPARE_NETLIST}` needs `netlist` or `inputs`, not both"))),
+        };
+        Ok(NetlistComparisonJob {
+            source: NetlistComparisonSource {
+                snapshot,
+                session: Arc::clone(&self.clearance_identity),
+                opening: self.history_root_revision(),
+                revision: self.revision(),
+            },
+            detail,
+            comparison,
+        })
+    }
+
     /// Compare netlists without editing anything. With `params["netlist"]`, compare that text
     /// with what the open project exports now: the project netlist for a `schematic` document,
     /// or the accepted netlist of the board it names for an `accepted` one; the file is the found
@@ -823,38 +1287,37 @@ impl Session {
     /// in the project, the export fails, or the report exceeds its budget.
     pub(crate) fn compare_netlist(&self, params: &Value) -> Result<Value, CommandError> {
         let detail = Detail::parse(&params["report"])?;
-        match (params.get("netlist"), params.get("inputs")) {
+        let (snapshot, raw) = match (params.get("netlist"), params.get("inputs")) {
             (Some(text), None) => {
                 let project = self.open_project()?;
                 let text = text.as_str().ok_or_else(|| CommandError::InvalidParams("`netlist` must be netlist text".into()))?;
-                let found = Netlist::parse(text).map_err(CommandError::InvalidParams)?;
-                let netlists = resolve(vec![open_input(project), Input::Document(Box::new(found))])?;
-                let (comparisons, nets) = assemble(&netlists, detail, detail == Detail::Full)?;
-                let comparison = comparisons.first().ok_or_else(|| CommandError::Unavailable("the comparison produced no report".into()))?;
-                let mut report = to_value(comparison)?;
-                if let Some(nets) = nets {
-                    report["nets"] = to_value(&nets)?;
-                }
-                Ok(report)
+                (Some(project), RawComparisonRef::Single(text))
             }
             (None, Some(list)) => {
                 let list = list.as_array().ok_or_else(|| CommandError::InvalidParams("`inputs` must be a list".into()))?;
-                let inputs = list
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| match item.as_str() {
-                        Some("open") => Ok(open_input(self.open_project()?)),
+                let mut snapshot = None;
+                let mut items = Vec::with_capacity(list.len());
+                for (index, item) in list.iter().enumerate() {
+                    match item.as_str() {
+                        Some("open") => {
+                            if snapshot.is_none() {
+                                snapshot = Some(self.open_project()?);
+                            }
+                            items.push(RawInputRef::Open);
+                        }
                         _ => {
                             let text =
                                 item["netlist"].as_str().ok_or_else(|| input_error(index)("must be \"open\" or {\"netlist\": text}".into()))?;
-                            Netlist::parse(text).map(|netlist| Input::Document(Box::new(netlist))).map_err(input_error(index))
+                            items.push(RawInputRef::Text(text));
                         }
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                compare_inputs(inputs, detail)
+                    }
+                }
+                (snapshot, RawComparisonRef::Many(items))
             }
-            _ => Err(CommandError::InvalidParams(format!("`{COMPARE_NETLIST}` needs `netlist` or `inputs`, not both"))),
-        }
+            _ => return Err(CommandError::InvalidParams(format!("`{COMPARE_NETLIST}` needs `netlist` or `inputs`, not both"))),
+        };
+        run_raw_comparison(snapshot, detail, raw, None, &mut WorkStats::default())?
+            .ok_or_else(|| CommandError::Unavailable("netlist comparison canceled".into()))
     }
 }
 

@@ -277,9 +277,14 @@ or null), `status` and `terminals`. Each terminal row has `part`, `terminal` and
   the terminal on the net, otherwise `missing`.
 
 Each net row is one entry toward the 16,384-entry limit, and its encoded bytes
-count toward the 16 MiB limit. A netlist records connectivity only, not where
-or on which side a footprint sits, so a board and its mirrored twin compare
-identical, and twins that differ by one pin list only that pin.
+count toward the 16 MiB limit. Moving or flipping footprints alone does not
+change a board's accepted netlist export, because placement coordinates,
+rotation and board side are not recorded in the netlist. A mirrored layout of
+the same project and board therefore compares identical when project/board
+identities and other netlist fields are unchanged, and moving one terminal in
+that export lists only that pin change. Independently copied projects or boards
+with different IDs or metadata report those differences or notes even when
+connectivity matches.
 
 From a terminal, `pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]`
 (`--full` may come anywhere in the list) runs the

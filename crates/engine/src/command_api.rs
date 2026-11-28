@@ -250,8 +250,12 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 /// - `items`, `additionalProperties`: a schema or `true`/`false`; loosened (from `false`, or to
 ///   accept anything) is compatible, tightened breaking, schemas compared in turn.
 /// - `anyOf`: alternatives appended is compatible, removed breaking; common ones are compared.
-/// - `oneOf`: any change is breaking, because a value that matched one alternative may then
-///   match two, and `oneOf` refuses it; common alternatives are still compared for the path.
+/// - `oneOf`: adding `oneOf` to a closed object schema that had none is compatible when every
+///   branch has only a non-empty `required` list, exactly one branch requires only properties
+///   already required by the old schema, and every other branch requires at least one property
+///   absent from the old schema. Any other `oneOf` change is breaking, because a value that
+///   matched one alternative may then match two, and `oneOf` refuses it; common alternatives are
+///   still compared for the path.
 /// - `prefixItems`: compared item by item; a changed length is breaking.
 /// - `examples`: an annotation, so compatible.
 /// - `if`/`then`/`else`: adding `if` and `then` together with no `else` is compatible for an
@@ -344,16 +348,54 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
     };
     let closed = old_object.get("additionalProperties") == Some(&Value::Bool(false)) && !old_object.contains_key("patternProperties");
     let compatible_if_then = is_disjoint_if_then(old_object, new_object, closed);
+    let compatible_one_of = is_disjoint_required_one_of(old_object, new_object, closed);
     for key in old_object.keys().chain(new_object.keys()).collect::<BTreeSet<_>>() {
         let (before, after) = (old_object.get(key), new_object.get(key));
         if before != after {
-            if compatible_if_then && matches!(key.as_str(), "if" | "then") {
+            if (compatible_if_then && matches!(key.as_str(), "if" | "then")) || (compatible_one_of && key == "oneOf") {
                 walk.push(false, &format!("{path}.{key}"), format!("changed from {} to {}", shown(before), shown(after)));
             } else {
                 keyword(walk, &format!("{path}.{key}"), key, before, after, closed);
             }
         }
     }
+}
+
+/// Adding `oneOf` to a closed object schema is compatible when every branch only names required
+/// properties, exactly one branch is already satisfied by every valid old object, and every other
+/// branch requires a property the old closed schema disallowed.
+fn is_disjoint_required_one_of(old: &Map<String, Value>, new: &Map<String, Value>, closed: bool) -> bool {
+    if !closed || old.contains_key("oneOf") || old.get("type").and_then(Value::as_str) != Some("object") {
+        return false;
+    }
+    let Some(old_props) = old.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(old_required) = old.get("required").and_then(Value::as_array) else {
+        return false;
+    };
+    let old_required: BTreeSet<&str> = old_required.iter().filter_map(Value::as_str).collect();
+    let Some(branches) = new.get("oneOf").and_then(Value::as_array).filter(|branches| !branches.is_empty()) else {
+        return false;
+    };
+    let mut matched_old = 0usize;
+    for branch in branches {
+        let Some(object) = branch.as_object().filter(|object| object.len() == 1) else {
+            return false;
+        };
+        let Some(required) = object.get("required").and_then(Value::as_array).filter(|names| !names.is_empty()) else {
+            return false;
+        };
+        let Some(names) = required.iter().map(Value::as_str).collect::<Option<Vec<_>>>() else {
+            return false;
+        };
+        if names.iter().all(|name| old_props.contains_key(*name) && old_required.contains(name)) {
+            matched_old += 1;
+        } else if names.iter().all(|name| old_props.contains_key(*name)) {
+            return false;
+        }
+    }
+    matched_old == 1
 }
 
 /// Whether two JSON values are equal under JSON Schema equality (where `1` and `1.0` are equal).

@@ -10593,6 +10593,18 @@
     "project.compare_netlist": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "netlist"
+            ]
+          },
+          {
+            "required": [
+              "inputs"
+            ]
+          }
+        ],
         "properties": {
           "inputs": {
             "items": {
