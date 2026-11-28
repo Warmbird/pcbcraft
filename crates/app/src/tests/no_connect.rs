@@ -1069,7 +1069,13 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {} · {}", read["revision"], erc::NO_CONNECT.title, erc::REFERENCE_DESIGNATORS.title));
+    h.get_by_label(&format!(
+        "Revision {} · {} · {} · {}",
+        read["revision"],
+        erc::NO_CONNECT.title,
+        erc::REFERENCE_DESIGNATORS.title,
+        erc::MULTI_UNIT_CONSISTENCY.title
+    ));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);

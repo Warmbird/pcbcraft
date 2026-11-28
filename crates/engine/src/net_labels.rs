@@ -160,6 +160,7 @@ impl Project {
         self.build_graph(false)
     }
 
+    /// Resolve wire, hierarchy and naming links before applying the chosen shared-pin policy.
     fn build_graph(&self, alias_shared_pins: bool) -> Connectivity {
         let symbols: Vec<_> = self.all_symbols().cloned().collect();
         let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
