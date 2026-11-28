@@ -131,6 +131,36 @@ arrays describe pins and `wire_markers`/`wire_findings` describe wire ends.
 Totals and truncation cover both. These markers record intent without changing
 the real netlist or physical DRC. See the [contract](../schematic/no-connect-markers.md).
 
+## Electrical rules check
+
+`schematic.run_erc` runs every rule in the ERC registry, in a fixed order, on
+the open project and keeps the result as the session's ERC report. It takes no
+parameters, changes no project data, revision or undo history, and works with
+`inspect:false`. The reply is `{"revision","status":"current","erc_report"}`.
+`erc_report` holds `project`, the `revision` it ran on, `total_findings` and a
+`rules` array; each entry has the rule's stable `rule` id, `title`,
+`total_findings`, `truncated` and a `result` keyed by the result kind. The
+registered rules are:
+
+- `no_connect`: result `{"no_connect_check": ...}`, identical to the object
+  `schematic.check_no_connects` returns under that key, with the same finding keys.
+- `no_connect_pin_connected`: result `{"pin_findings": {"project", "revision",
+  "findings", "total_findings", "truncated"}}`. It reports an `error` for each
+  placed pin whose effective electrical type is `no_connect` and that is
+  connected to a net, including by a stub, label or direct contact. A selected
+  alternate pin function supplies the type; otherwise the primary type applies.
+  The finding key is
+  `no_connect_pin_connected/<part>/<terminal>`. An intent marker does not suppress it.
+
+Two runs on one revision return identical bytes.
+
+`schematic.erc_report` reads the kept report without running anything. Before
+any run it returns `status: "not_run"`. After a project edit, or an Undo or Redo of one, the report
+is `status: "stale"`: the reply gives `report_revision` and no findings, and
+`rerun` names the command to run again. Opening another project discards it.
+The schematic ERC dialog shows this same report and asks you to run it again
+when it is stale. `schematic.check_no_connects` keeps its original response.
+
 Schematic selections may include an optional `no_connects` array of the same
 pin/wire target objects. `view.select` exposes marker selection and
 `view.set_selection_filters` accepts `no_connects`. Passing these targets to
