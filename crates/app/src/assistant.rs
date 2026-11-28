@@ -1450,6 +1450,45 @@ mod chat_tests {
         Ok(())
     }
 
+    /// A real Assistant tool call enters the deferred fabrication slot. Stop revokes its
+    /// pending scan, rather than letting a result arrive in the stopped conversation.
+    #[test]
+    fn assistant_fabrication_stop_revokes_pending_reply() -> Result<(), Box<dyn std::error::Error>> {
+        let mut h = crate::tests::large_fabrication_editor();
+        let ctx = h.ctx.clone();
+        let script = Arc::new(Mutex::new(Script::default()));
+        let endpoint = h.state_mut().assistant.chat.attach_with_endpoint(&ctx, Box::new(Fake(script)), entry());
+        h.state_mut().assistant.chat.state = State::Ready;
+        h.state_mut().assistant.settings.agents.ai_permissions = craft_agents::agents::Mode::Edits;
+        open_turn(&mut h);
+        let snapshot = h.state().session.snapshot().unwrap();
+        let revision = h.state().session.revision();
+        let result = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(10);
+                remote.call(
+                    "engine.execute",
+                    json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"expected_revision":revision},"inspect":false}),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !h.state().remote_fabrication.pending() && !worker.is_finished() && Instant::now() < deadline {
+                h.step();
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(h.state().remote_fabrication.pending(), "the real tool dispatcher must return to the frame with the export pending");
+            h.state_mut().assistant.chat.stop();
+            h.run_steps(2);
+            assert!(!h.state().remote_fabrication.pending());
+            worker.join().unwrap()
+        });
+        assert_eq!(result.unwrap_err().code(), "cancelled");
+        assert_eq!(h.state().session.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+        assert!(!h.state().session.available("edit.undo") && !h.state().session.available("edit.redo"));
+        Ok(())
+    }
+
     /// Only this chat's bridge, by its random name, gets the agent's permission questions
     /// answered for it; a server under the old fixed name is asked about like any other tool.
     #[test]

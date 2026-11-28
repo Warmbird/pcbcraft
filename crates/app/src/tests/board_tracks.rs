@@ -2018,22 +2018,19 @@ fn board_lifecycle_warning_details_open_from_the_keyboard() {
     assert_visible_lifecycle_details(&mut h, true);
 }
 
-/// At the native 4,096-component limit, the actual editor action yields partway through the
-/// advisory. Escape and an intervening revision each revoke that generation before publication.
-#[test]
-fn large_editor_lifecycle_check_yields_and_rejects_canceled_or_stale_results() {
-    use pcbcraft_engine::persistence::decode_documents;
-    use std::sync::Arc;
+pub(crate) const LIFECYCLE_COMPONENTS: usize = 4096;
 
-    const COMPONENTS: usize = 4096;
-    let mut h = routable();
+/// Fill the native component limit without adding extra physical footprints to the two-part
+/// routing fixture. Reuse its exact symbol and footprint definitions across all instances.
+fn expand_lifecycle_board(h: &mut Harness<'_, PcbApp>) {
+    use pcbcraft_engine::persistence::decode_documents;
     let mut docs = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let mut entry: Value = serde_json::from_slice(&docs["project.json"]).unwrap();
     let sheet_path = docs.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
     let mut sheet: Value = serde_json::from_slice(&docs[&sheet_path]).unwrap();
     let prototype = entry["components"][0].clone();
     let placement = sheet["symbols"][0].clone();
-    for part in 2..COMPONENTS {
+    for part in 2..LIFECYCLE_COMPONENTS {
         let mut instance = prototype.clone();
         instance["id"] = json!(10_000 + part);
         instance["reference_number"] = json!(part + 1);
@@ -2045,18 +2042,34 @@ fn large_editor_lifecycle_check_yields_and_rejects_canceled_or_stale_results() {
         sheet["symbols"].as_array_mut().unwrap().push(symbol);
     }
     if let Some(watermark) = entry.get_mut("numeric_id_high_water") {
-        *watermark = json!(20_000 + COMPONENTS);
+        *watermark = json!(20_000 + LIFECYCLE_COMPONENTS);
     }
     docs.insert("project.json".into(), serde_json::to_vec(&entry).unwrap());
     docs.insert(sheet_path, serde_json::to_vec(&sheet).unwrap());
     let large = decode_documents(&docs).unwrap();
-    assert_eq!(large.components().count(), COMPONENTS);
-    {
-        let app = h.state_mut();
-        app.session.open_snapshot(large.clone());
-        app.views.bind_opened_project(&app.session);
-    }
+    assert_eq!(large.components().count(), LIFECYCLE_COMPONENTS);
+    let app = h.state_mut();
+    app.session.open_snapshot(large);
+    app.views.bind_opened_project(&app.session);
     h.run();
+}
+
+/// The same native-limit fixture with a valid fabrication outline.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn large_fabrication_editor() -> Harness<'static, PcbApp> {
+    let mut h = routable();
+    add_fabrication_outline(&mut h);
+    expand_lifecycle_board(&mut h);
+    h
+}
+
+/// At the native 4,096-component limit, the actual editor action yields partway through the
+/// advisory. Escape and an intervening revision each revoke that generation before publication.
+#[test]
+fn large_editor_lifecycle_check_yields_and_rejects_canceled_or_stale_results() {
+    let mut h = routable();
+    expand_lifecycle_board(&mut h);
+    let large = h.state().session.snapshot().unwrap();
     let begin_check = |h: &mut Harness<'_, PcbApp>| {
         click(h, "Analyze");
         queue_click(h, "Run design rules check");
@@ -2093,9 +2106,20 @@ fn large_editor_lifecycle_check_yields_and_rejects_canceled_or_stale_results() {
 
     begin_check(&mut h);
     finish_drc(&mut h);
-    assert!(h.query_by_label(&format!("Library lifecycle · {} warnings", COMPONENTS + 2)).is_some());
+    assert!(h.query_by_label(&format!("Library lifecycle · {} warnings", LIFECYCLE_COMPONENTS + 2)).is_some());
     assert_eq!(h.state().session.revision(), edited_revision);
     assert!(Arc::ptr_eq(&edited, &h.state().session.snapshot().unwrap()));
+}
+
+fn add_fabrication_outline(h: &mut Harness<'_, PcbApp>) {
+    let outline = layer_named(h, "Board Outline");
+    let revision = h.state().session.revision();
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({"layer":outline,"points":[p(-5_000_000,-5_000_000),p(15_000_000,-5_000_000),p(15_000_000,5_000_000),p(-5_000_000,5_000_000)],"closed":true,"expected_revision":revision}),
+    );
+    h.run();
 }
 
 /// Outputs explains a missing outline, then captures the engine's complete ZIP without editing.
@@ -2106,14 +2130,7 @@ fn outputs_export_one_archive_of_fabrication_files() {
     click(&mut h, "Manufacture");
     click(&mut h, "Generate fabrication outputs");
     assert!(h.state().message.as_deref().is_some_and(|m| m.contains("closed Board Outline")), "{:?}", h.state().message);
-    let outline = layer_named(&h, "Board Outline");
-    let revision = h.state().session.revision();
-    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
-    h.state_mut().run(
-        pcbcraft_engine::ADD_DRAWING,
-        &json!({"layer":outline,"points":[p(-5_000_000,-5_000_000),p(15_000_000,-5_000_000),p(15_000_000,5_000_000),p(-5_000_000,5_000_000)],"closed":true,"expected_revision":revision}),
-    );
-    h.run();
+    add_fabrication_outline(&mut h);
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     click(&mut h, "Manufacture");
     click(&mut h, "Generate fabrication outputs");
@@ -2164,6 +2181,72 @@ fn outputs_export_one_archive_of_fabrication_files() {
     h.run();
     assert_eq!(h.state().file_notice.as_deref(), Some("Requested fabrication ZIP download; check your browser"));
     assert!(h.query_by_label(writes_notice).is_none());
+}
+
+/// Output preflight owns its own publication queue. An edit during an in-flight scan must
+/// discard its result without revoking the independent ZIP or changing the authored history.
+#[test]
+fn output_preflight_discards_an_edited_capture_and_publishes_a_fresh_one() {
+    let mut h = routable();
+    add_fabrication_outline(&mut h);
+    expand_lifecycle_board(&mut h);
+    let original = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let before = encode_documents(original.clone()).unwrap();
+    let expected_archive = h.state().session.export_fabrication_archive(&json!({})).unwrap();
+    assert!(!h.state().session.available("edit.undo") && !h.state().session.available("edit.redo"));
+    click(&mut h, "Manufacture");
+    queue_click(&mut h, "Generate fabrication outputs");
+    h.run_steps(2);
+    assert!(h.query_by_label("Output preflight checking…").is_some());
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(!h.state().session.available("edit.undo"));
+    assert!(Arc::ptr_eq(&original, &h.state().session.snapshot().unwrap()));
+    let (name, archive) = h.state().fabrication_exports.captured.clone().expect("ZIP handed to the save worker before warnings finish");
+    assert_eq!(archive.bytes(), expected_archive.bytes());
+
+    let target = original.board_target().unwrap();
+    let rules = pcbcraft_engine::board::rules::Values { min_track_width_nm: 200_000, ..Default::default() };
+    let args = json!({"board":target.board,"rules":rules,"expected_revision":revision});
+    h.state_mut().session.apply(pcbcraft_engine::SET_RULES, &args).unwrap();
+    let edited = h.state().session.snapshot().unwrap();
+    let edited_revision = h.state().session.revision();
+    let edited_docs = encode_documents(edited.clone()).unwrap();
+    assert_ne!(edited_docs, before);
+    h.run_steps(2);
+    assert!(h.query_by_label("Output preflight unavailable").is_some(), "revoke the pending scan on the next frame, before it could finish");
+    h.run_steps(24);
+    assert!(h.query_by_label_contains("Output preflight ·").is_none(), "the retired generation cannot publish even a stale panel");
+    assert!(h.state().fabrication_exports.busy());
+    assert_eq!(h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes(), expected_archive.bytes());
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+    assert!(h.query_by_label("Saved fabrication ZIP").is_some());
+
+    click(&mut h, "Manufacture");
+    queue_click(&mut h, "Generate fabrication outputs");
+    h.run_steps(2);
+    assert!(h.query_by_label("Output preflight checking…").is_some());
+    let summary = format!("Output preflight · {} warnings", LIFECYCLE_COMPONENTS + 2);
+    for _ in 0..24 {
+        if h.query_by_label(&summary).is_some() {
+            break;
+        }
+        h.step();
+    }
+    assert!(h.query_by_label(&summary).is_some(), "the same editor publishes a fresh capture without a stale qualifier");
+    assert_eq!(h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes(), expected_archive.bytes());
+    assert_eq!(h.state().session.revision(), edited_revision);
+    assert!(Arc::ptr_eq(&edited, &h.state().session.snapshot().unwrap()));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), edited_docs);
+
+    let session = &mut h.state_mut().session;
+    assert!(session.available("edit.undo") && !session.available("edit.redo"));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_same_content(&original, &session.snapshot().unwrap());
+    assert!(!session.available("edit.undo") && session.available("edit.redo"));
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), edited_docs);
 }
 
 /// Right-click cancels a copper move without editing, and the ribbon's Move starts one when only

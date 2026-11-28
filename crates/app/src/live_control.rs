@@ -13,8 +13,9 @@ use std::{
 
 use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
-    APPLY_FOOTPRINT_REVISION, CommandError, Session,
+    APPLY_FOOTPRINT_REVISION, CommandError, EXPORT_FABRICATION, Session,
     board::{
+        fabrication::ReportJob,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -275,6 +276,41 @@ pub(super) struct RemoteCheck {
     request: Option<(Request, bool, u16)>,
 }
 
+/// One live fabrication request shares the bounded snapshot worker pool. Reply authority stays
+/// on the editor: a worker can neither answer the peer nor read a later live project.
+#[derive(Debug, Default)]
+pub(super) struct RemoteFabrication {
+    queue: crate::board_drc::jobs::Queue<ReportJob>,
+    request: Option<(Request, crate::ui_automation::Owner)>,
+}
+
+#[cfg(test)]
+impl RemoteFabrication {
+    pub(super) fn pending(&self) -> bool {
+        self.request.is_some()
+    }
+}
+
+impl crate::board_drc::jobs::Work for ReportJob {
+    type Output = Result<Value, CommandError>;
+
+    fn source(&self) -> &Source {
+        self.source()
+    }
+
+    fn progress(&self) -> Progress {
+        self.progress()
+    }
+
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result())
+    }
+}
+
 /// One deferred mutation shares the checker worker limit and retains an authenticated lease.
 #[derive(Debug, Default)]
 pub(super) struct RemoteCopper {
@@ -423,7 +459,88 @@ fn obsolete(valid: bool, message: &str, revision: u64) -> Failure {
     }
 }
 
+pub(super) fn defer_fabrication(body: &Value) -> bool {
+    body["method"] == "engine.execute" && body["params"]["command"] == EXPORT_FABRICATION
+}
+
 impl PcbApp {
+    fn fabrication_reply_owner(&self, chat: bool, generation: u64) -> Option<crate::ui_automation::Owner> {
+        if chat {
+            if !self.assistant.turn_open() || self.assistant.generation() != Some(generation) {
+                return None;
+            }
+            self.assistant.automation_owner(generation)
+        } else {
+            self.live_control.as_ref().filter(|live| live.current() == generation).map(|live| live.automation_owner(false, generation))
+        }
+    }
+
+    fn fabrication_reply_current(&self, request: &Request, owner: &crate::ui_automation::Owner) -> bool {
+        !request.expired()
+            && !owner.stopped.load(Ordering::Acquire)
+            && self.fabrication_reply_owner(owner.chat, request.generation()).is_some_and(|live| Arc::ptr_eq(&live.stopped, &owner.stopped))
+    }
+
+    /// Keep the ordinary live refusal/version order, and capture without running the export.
+    pub(super) fn start_remote_fabrication(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        let job = (|| {
+            let canceled = || Failure::new(ErrorCode::Cancelled, "Fabrication request expired or was revoked");
+            let owner = self.fabrication_reply_owner(chat, request.generation()).ok_or_else(canceled)?;
+            if !self.fabrication_reply_current(&request, &owner) {
+                return Err(canceled());
+            }
+            let call = &request.body()["params"];
+            if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(EXPORT_FABRICATION) {
+                return Err(Failure::new(ErrorCode::Unavailable, reason));
+            }
+            check_deferred_version(EXPORT_FABRICATION, call)?;
+            let job = self.session.fabrication_report_job(&call["params"])?;
+            if self.remote_fabrication.queue.busy() {
+                return Err(Failure::new(ErrorCode::Busy, "A live fabrication export is already running; retry after it completes"));
+            }
+            Ok((owner, job))
+        })();
+        match job {
+            Ok((owner, job)) => {
+                self.remote_fabrication.queue.submit(crate::board_drc::jobs::Request { id: 0, job });
+                self.remote_fabrication.request = Some((request, owner));
+                ctx.request_repaint();
+            }
+            Err(error) => request.answer(Err(error)),
+        }
+    }
+
+    /// Reply only for the same opening/revision, authenticated peer and Assistant turn.
+    pub(super) fn poll_remote_fabrication(&mut self, ctx: &egui::Context) {
+        let current =
+            |app: &Self| app.remote_fabrication.request.as_ref().is_some_and(|(request, owner)| app.fabrication_reply_current(request, owner));
+        let valid = current(self);
+        let failure =
+            |valid| obsolete(valid, "Fabrication request canceled or project changed; retry against the current revision", self.session.revision());
+        if self.remote_fabrication.request.is_some() && (!valid || !self.remote_fabrication.queue.authority_current(&self.session)) {
+            self.remote_fabrication.queue.cancel();
+            if let Some((request, _)) = self.remote_fabrication.request.take() {
+                request.answer(Err(failure(valid)));
+            }
+        }
+        if let Some(completion) = self.remote_fabrication.queue.poll() {
+            let valid = current(self);
+            if let Some((request, _)) = self.remote_fabrication.request.take() {
+                let result = if !valid || !completion.source.is_current(&self.session) {
+                    Err(failure(valid))
+                } else {
+                    completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| {
+                        report.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Fabrication request canceled"))?.map_err(Failure::from)
+                    })
+                };
+                request.answer(result);
+            }
+        }
+        if self.remote_fabrication.queue.busy() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
+    }
+
     /// Recognize the existing read-only command while preserving the live dispatcher's policy.
     pub(super) fn defer_design_check(&mut self, _ctx: &egui::Context, body: &Value) -> bool {
         body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
@@ -792,6 +909,10 @@ impl PcbApp {
     /// dropped unrun: its caller has already given up.
     fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
         if request.expired() {
+            return;
+        }
+        if defer_fabrication(request.body()) {
+            self.start_remote_fabrication(ctx, request, true);
             return;
         }
         if self.defer_design_check(ctx, request.body()) {
@@ -1165,6 +1286,106 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Drive the real Local MCP editor frame with an already-authenticated request. Use an
+    /// injected channel to place the cancellation deterministically between advisory batches.
+    #[test]
+    fn live_fabrication_dispatch_yields_and_rejects_canceled_or_stale_capture() {
+        use crate::tests::{LIFECYCLE_COMPONENTS, large_fabrication_editor};
+        use pcbcraft_engine::persistence::encode_documents;
+
+        let mut h = large_fabrication_editor();
+        let mut control = LiveControl::start(&h.ctx).unwrap();
+        let (send, requests) = mpsc::sync_channel(1);
+        control.requests = requests;
+        h.state_mut().live_control = Some(control);
+        let body = |params| json!({"method":"engine.execute","params":{"command":EXPORT_FABRICATION,"params":params,"inspect":false}});
+        let enqueue = |body| {
+            let (reply, receive) = mpsc::sync_channel(1);
+            let authority = Arc::new(RequestAuthority::default());
+            send.try_send(Request { body, deadline: Instant::now() + Duration::from_secs(30), reply, generation: 0, authority: authority.clone() })
+                .unwrap();
+            (receive, authority)
+        };
+        let original = h.state().session.snapshot().unwrap();
+        let board = original.board_target().unwrap();
+        let revision = h.state().session.revision();
+        let params = json!({"board":board.board, "expected_revision":revision});
+        let mut incompatible = body(params.clone());
+        incompatible["params"]["version"] = json!(u32::MAX);
+        for (request, modal) in [(incompatible, false), (body(json!({"board":"unknown"})), false), (body(params.clone()), true)] {
+            if modal {
+                h.state_mut().dialog = Dialog::LocalMcp { error: None, copied: false };
+            }
+            let expected = {
+                let ctx = h.ctx.clone();
+                pcbcraft_mcp::live::call_editor(&mut LiveEditor { app: h.state_mut(), ctx: &ctx }, &request).unwrap_err()
+            };
+            let (rx, _) = enqueue(request);
+            h.step();
+            assert_eq!(rx.try_recv().unwrap(), failed_reply(&expected));
+            assert!(!h.state().remote_fabrication.queue.busy());
+            h.state_mut().dialog = Dialog::None;
+        }
+        let (rx, authority) = enqueue(body(params.clone()));
+        h.step();
+        assert!(h.state().remote_fabrication.pending());
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        // A subsequent frame already ran while the worker still had advisory instances left.
+        h.run_steps(3);
+        let progress = h.state().remote_fabrication.queue.progress().unwrap();
+        assert_eq!(progress.stage, "Checking library lifecycle");
+        assert!(progress.completed > 0 && progress.completed < LIFECYCLE_COMPONENTS);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        authority.cancel();
+        h.step();
+        let canceled = rx.try_recv().unwrap();
+        assert_eq!(canceled["code"], "cancelled");
+        assert!(canceled.get("result").is_none());
+        assert!(!h.state().remote_fabrication.queue.busy());
+        assert_eq!(h.state().session.revision(), revision);
+        assert!(Arc::ptr_eq(&original, &h.state().session.snapshot().unwrap()));
+        assert!(!h.state().session.available("edit.undo") && !h.state().session.available("edit.redo"));
+
+        let (rx, _) = enqueue(body(params.clone()));
+        h.run_steps(4);
+        assert!(h.state().remote_fabrication.pending());
+        let rules = pcbcraft_engine::board::rules::Values { min_track_width_nm: 200_000, ..Default::default() };
+        h.state_mut().session.apply(pcbcraft_engine::SET_RULES, &json!({"board":board.board,"rules":rules,"expected_revision":revision})).unwrap();
+        let edited = h.state().session.snapshot().unwrap();
+        let edited_revision = h.state().session.revision();
+        h.step();
+        let stale = rx.try_recv().unwrap();
+        assert_eq!(stale["code"], "stale_revision");
+        assert_eq!(stale["details"]["current_revision"], edited_revision);
+        assert!(stale.get("result").is_none());
+
+        // The same stale expected revision is also refused before a new worker is queued.
+        let (rx, _) = enqueue(body(params));
+        h.step();
+        assert_eq!(rx.try_recv().unwrap()["code"], "stale_revision");
+        assert!(!h.state().remote_fabrication.queue.busy());
+        let params = json!({"board":board.board, "expected_revision":edited_revision});
+        let (rx, _) = enqueue(body(params.clone()));
+        h.run_steps(24);
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply["result"]["fabrication"]["preflight_warnings"].as_array().unwrap().len(), LIFECYCLE_COMPONENTS + 2);
+        let mut headless = Session::default();
+        headless.open_snapshot(edited.clone());
+        let headless_params = json!({"board":board.board,"expected_revision":headless.revision()});
+        let expected = headless.execute(EXPORT_FABRICATION, &headless_params).unwrap();
+        assert_eq!(reply["result"]["fabrication"], expected["fabrication"]);
+        assert_eq!(reply["result"]["revision"], edited_revision);
+        assert_eq!(h.state().session.revision(), edited_revision);
+        assert!(Arc::ptr_eq(&edited, &h.state().session.snapshot().unwrap()));
+        let session = &mut h.state_mut().session;
+        assert!(session.available("edit.undo") && !session.available("edit.redo"));
+        session.apply("edit.undo", &Value::Null).unwrap();
+        crate::tests::assert_same_content(&original, &session.snapshot().unwrap());
+        assert!(!session.available("edit.undo") && session.available("edit.redo"));
+        session.apply("edit.redo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), encode_documents(edited).unwrap());
     }
 
     /// A valid wire pin enters the ordinary policy path; a missing one never reaches the queue.

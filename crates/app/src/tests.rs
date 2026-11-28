@@ -23,6 +23,8 @@ mod board_nudge;
 mod board_properties;
 mod board_ratsnest;
 mod board_tracks;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use board_tracks::{LIFECYCLE_COMPONENTS, large_fabrication_editor};
 mod board_update;
 mod board_via_nets;
 mod board_views;

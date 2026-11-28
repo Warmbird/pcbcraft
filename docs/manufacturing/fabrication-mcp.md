@@ -29,8 +29,11 @@ Each row names the instance and reference and carries severity, assessment and
 paths. Non-released revisions use `kind: placed_revision_state` with `revision`,
 `state` and `state_source: revision_state`; missing or unmapped assessments
 instead use a diagnostic `rule_id` and `target`. Warnings never stop export.
-A present array is complete, even when empty. The live editor omits it if needed
-to preserve files at the 16 MiB reply limit and includes
+A present array is complete, even when empty. Local MCP and the Assistant capture
+the addressed board at dispatch and prepare the reply on a desktop snapshot worker.
+If the project changes before publication, retry the export against the current
+revision; a canceled or expired call does not publish the captured files or warnings.
+The live editor omits the array if needed to preserve files at the 16 MiB reply limit and includes
 `preflight_warnings_complete: false` when that flag fits. An absent array is not a
 zero count. Use **Output preflight** in the editor for the full capture; headless
 execution includes the array.

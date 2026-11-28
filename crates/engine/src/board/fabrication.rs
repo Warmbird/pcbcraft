@@ -30,6 +30,7 @@ use super::{
     origin::{Frame, Resolved},
     setup::{LayerPurpose, Side, Stratum},
     view::{BoardView, CopperLayers, PadView},
+    work::{Progress, Source},
 };
 use crate::{CommandError, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
@@ -952,18 +953,76 @@ impl Session {
         project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))
     }
 
-    /// Return file text, origin, drill chart, ZIP member records and separate advisory preflight warnings.
+    /// Validate the fabrication command exactly as in a headless session, then capture its
+    /// source without generating outputs or scanning advisory data on the calling thread.
+    pub fn fabrication_report_job(&self, params: &Value) -> Result<ReportJob, CommandError> {
+        self.authorize_command(EXPORT_FABRICATION)?;
+        self.refuse_stale(EXPORT_FABRICATION, params)?;
+        self.validate_project_command(EXPORT_FABRICATION, params)?;
+        let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let preflight = self.lifecycle_job(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        Ok(ReportJob { preflight, files: None })
+    }
+
+    /// Headless execution drives the same captured export to completion synchronously.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
-        let board = self.fabrication_board(params)?;
-        let fabrication = board.fabrication().map_err(CommandError::Unavailable)?;
+        let mut job = self.fabrication_report_job(params)?;
+        while !job.step(256) {}
+        job.take_result().ok_or_else(|| CommandError::Unavailable("fabrication report unavailable".into()))?
+    }
+}
+
+/// One read-only command result. Existing output generation runs as one worker step;
+/// the added lifecycle scan is resumable and the worker assembles its JSON before returning.
+pub struct ReportJob {
+    preflight: lifecycle::Job,
+    files: Option<Result<Fabrication, CommandError>>,
+}
+
+impl ReportJob {
+    /// Project opening, revision and board addressed at dispatch.
+    pub fn source(&self) -> &Source {
+        self.preflight.source()
+    }
+
+    /// Describe the active phase without walking the board.
+    pub fn progress(&self) -> Progress {
+        if self.files.is_none() { Progress { stage: "Generating fabrication files", completed: 0, total: 1 } } else { self.preflight.progress() }
+    }
+
+    /// Allow cancellation between file generation and advisory work, and between advisory batches.
+    pub fn step(&mut self, budget: usize) -> bool {
+        match &self.files {
+            None => {
+                let source = self.source();
+                let files = source.snapshot.board_view(source.target()).ok_or_else(|| CommandError::Unavailable("board unavailable".into()));
+                self.files = Some(files.and_then(|board| board.fabrication().map_err(CommandError::Unavailable)));
+                self.files.as_ref().is_some_and(Result::is_err)
+            }
+            Some(Err(_)) => true,
+            Some(Ok(_)) => self.preflight.step(budget),
+        }
+    }
+
+    /// Assemble the complete wire value on the worker, with the same files and refusal
+    /// order as headless execution. Never return a partially assembled warning list.
+    pub fn take_result(&mut self) -> Option<Result<Value, CommandError>> {
+        if self.files.as_ref()?.is_err() {
+            return self.files.take().and_then(Result::err).map(Err);
+        }
+        let warnings = self.preflight.take_report()?.warnings;
+        let fabrication = self.files.take()?.ok()?;
         let manifest = Manifest::from_outputs(&fabrication.files);
-        Ok(json!({
-            "files": fabrication.files,
-            "origin": fabrication.origin,
-            "drill_chart": fabrication.drill_chart,
-            "manifest": manifest,
-            "preflight_warnings": board.lifecycle_report().warnings,
-        }))
+        Some(Ok(json!({
+            "revision": self.source().revision(),
+            "fabrication": {
+                "files": fabrication.files,
+                "origin": fabrication.origin,
+                "drill_chart": fabrication.drill_chart,
+                "manifest": manifest,
+                "preflight_warnings": warnings,
+            },
+        })))
     }
 }
 

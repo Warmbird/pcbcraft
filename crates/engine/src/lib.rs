@@ -4105,6 +4105,9 @@ impl Session {
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
     /// returns a stale query outcome, as `pcb.plan_route` does.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if id == EXPORT_FABRICATION {
+            return self.fabrication_report(params);
+        }
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
         if matches!(id, board::arc::SET_ARCS | board::teardrop::EDIT_TEARDROPS) {
@@ -4188,10 +4191,6 @@ impl Session {
         if id == PREVIEW_ASSEMBLY_PROFILE {
             self.validate_project_command(id, params)?;
             return self.preview_assembly_profile(params);
-        }
-        if id == EXPORT_FABRICATION {
-            self.validate_project_command(id, params)?;
-            return Ok(json!({"revision":self.revision,"fabrication":self.fabrication_report(params)?}));
         }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;

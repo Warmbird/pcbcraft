@@ -344,6 +344,8 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     remote_check: live_control::RemoteCheck,
     #[cfg(not(target_arch = "wasm32"))]
+    remote_fabrication: live_control::RemoteFabrication,
+    #[cfg(not(target_arch = "wasm32"))]
     remote_copper: live_control::RemoteCopper,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
@@ -2779,6 +2781,10 @@ impl PcbApp {
             }
             Some(Ok(Some(request))) => request,
         };
+        if live_control::defer_fabrication(request.body()) {
+            self.start_remote_fabrication(ctx, request, false);
+            return;
+        }
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;
@@ -2886,6 +2892,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.poll_remote_check(&ctx);
+            self.poll_remote_fabrication(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_package_completion(&ctx);
             self.poll_live_control(&ctx);
