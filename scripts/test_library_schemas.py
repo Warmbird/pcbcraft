@@ -105,13 +105,41 @@ class LibrarySchemaTests(unittest.TestCase):
             checker.validate([path], [])
             with self.assertRaisesRegex(ValueError, "does not belong in symbols/"):
                 checker.validate([], [source])
-            path.write_text(json.dumps(self.symbol), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "suffix"):
-                checker.validate([], [source])
             path.write_text(json.dumps(release), encoding="utf-8")
             path.rename(path.with_name("resistor.json"))
             with self.assertRaisesRegex(ValueError, "suffix"):
                 checker.validate([], [source])
+
+    def test_legacy_release_suffix_and_malformed_wrapper_diagnostics(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            path = source / "symbols" / "resistor.pcrelease.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps(self.symbol), encoding="utf-8")
+            checker.validate([], [source])
+
+            broken = {"format": checker.RELEASE_FORMAT, "change": {"reason": "other"},
+                      "native": json.dumps(self.symbol)}
+            path.write_text(json.dumps(broken), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "'note' is a required property"):
+                checker.validate([], [source])
+
+    def test_offline_release_decoder_requires_unicode_scalar_notes(self):
+        fixture = ROOT / "crates/engine/tests/fixtures/library-release-note-escapes.json"
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            path = source / "symbols" / "resistor.pcrelease.json"
+            path.parent.mkdir()
+            for literal, expected in json.loads(fixture.read_text(encoding="utf-8")):
+                with self.subTest(literal=literal):
+                    raw = ('{"format":"' + checker.RELEASE_FORMAT + '","change":{"reason":"other","note":' + literal
+                           + '},"native":' + json.dumps(json.dumps(self.symbol)) + '}')
+                    path.write_text(raw, encoding="utf-8")
+                    if expected:
+                        checker.validate([], [source])
+                    else:
+                        with self.assertRaisesRegex(ValueError, r"Unicode scalar values|does not match"):
+                            checker.validate([], [source])
 
     def test_release_note_schema_matches_runtime_contract(self):
         validator = self.checks[checker.RELEASE_SCHEMA]

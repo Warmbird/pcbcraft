@@ -23,6 +23,8 @@ pub use updates::adoption::{APPLY_FOOTPRINT_REVISION, FootprintRevisionJob, Prep
 pub const MAX_SOURCES: usize = 32;
 /// Maximum files in a source, including its manifest.
 pub const MAX_FILES: usize = 8192;
+// Allow two full, disjoint snapshots while bounding registration-lifetime memory.
+const MAX_KNOWN_REVISIONS: usize = 2 * (MAX_FILES - 1);
 /// Maximum UTF-8 bytes in one native file.
 pub const MAX_FILE_BYTES: usize = 1 << 20;
 /// Maximum UTF-8 bytes in one source snapshot.
@@ -374,6 +376,7 @@ pub struct Item {
     pub file: String,
     definition: Definition,
     canonical: Value,
+    record_digest: [u8; 32],
     change: Option<super::revision_change::Change>,
 }
 impl Item {
@@ -384,7 +387,7 @@ impl Item {
 
     /// A source cannot replace either the native content or the reason at a fixed address.
     fn same_source_record(&self, other: &Self) -> bool {
-        self.canonical == other.canonical && self.change == other.change
+        self.record_digest == other.record_digest
     }
 
     /// Inspect explicit identities and provenance without embedding large geometry in search results.
@@ -464,26 +467,36 @@ fn refresh_key(item: &Item) -> &Key {
     &item.key
 }
 
-/// Keep one representative per exact key, or None when its previous copies disagree. For a
-/// disagreeing group every incoming value differs from at least one previous copy, even if it
-/// matches the first or last copy. Missing keys do not represent a change at an existing address.
-fn record_refresh_conflicts(previous: &[Item], incoming: &[Item], changed: &mut BTreeSet<Key>) {
-    let mut prior: BTreeMap<&Key, Option<&Item>> = BTreeMap::new();
-    for item in previous {
-        prior
-            .entry(refresh_key(item))
-            .and_modify(|record| {
-                if record.is_some_and(|first| !first.same_source_record(item)) {
-                    *record = None;
-                }
-            })
-            .or_insert(Some(item));
-    }
-    for item in incoming {
-        let key = refresh_key(item);
-        if prior.get(key).is_some_and(|record| record.is_none_or(|old| !old.same_source_record(item))) {
-            changed.insert(key.clone());
+/// Remember exact revisions until the registration is explicitly removed. Only fingerprints
+/// survive omission: neither old definitions nor notes are kept by the comparison history.
+#[derive(Clone, Debug, Default)]
+struct RegistrationHistory {
+    seen: BTreeMap<Key, [u8; 32]>,
+    quarantined: BTreeSet<Key>,
+}
+
+impl RegistrationHistory {
+    /// Refuse an overflowing refresh before touching either the history or the live source.
+    fn record(&mut self, incoming: &[Item]) -> Result<(), String> {
+        if self.seen.len() + incoming.len() > MAX_KNOWN_REVISIONS {
+            let new: BTreeSet<_> = incoming.iter().map(refresh_key).filter(|key| !self.seen.contains_key(*key)).collect();
+            if self.seen.len() + new.len() > MAX_KNOWN_REVISIONS {
+                return Err(format!(
+                    "Native source registration has seen more than {MAX_KNOWN_REVISIONS} distinct revisions; remove it explicitly before reloading"
+                ));
+            }
         }
+        for item in incoming {
+            let key = refresh_key(item);
+            if let Some(first) = self.seen.get(key) {
+                if *first != item.record_digest {
+                    self.quarantined.insert(key.clone());
+                }
+            } else {
+                self.seen.insert(key.clone(), item.record_digest);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -571,7 +584,7 @@ impl NativeSource {
 
     /// Parse an individual native item and bind its identity to the manifest, never its filename.
     fn parse_item(&self, file: &str, text: &str) -> Result<Item, String> {
-        let decoded = file.ends_with(super::revision_change::SUFFIX).then(|| super::revision_change::decode_record(text)).transpose()?;
+        let decoded = super::revision_change::decode_source_record(file, text)?;
         let native = decoded.as_ref().map_or(text, |(_, native)| native.as_str());
         let (definition, key, name, license, canonical) = if file.starts_with("symbols/") {
             let mut symbol = parse_symbol(native)?;
@@ -614,7 +627,12 @@ impl NativeSource {
             let canonical = serde_json::to_value(category.as_ref()).map_err(|e| e.to_string())?;
             (Definition::Category(category.clone()), key, category.name.clone(), category.license.clone(), canonical)
         };
-        Ok(Item { key, name, license, file: file.into(), definition, canonical, change: decoded.map(|(change, _)| change) })
+        let change = decoded.map(|(change, _)| change);
+        // The typed parser has normalized the native record; fingerprint it with its metadata
+        // once at load time, not when the editor installs a prepared source snapshot.
+        let record = serde_json::to_vec(&(&canonical, &change)).map_err(|error| error.to_string())?;
+        let record_digest = Sha256::digest(record).into();
+        Ok(Item { key, name, license, file: file.into(), definition, canonical, record_digest, change })
     }
 }
 
@@ -701,8 +719,8 @@ pub struct Catalog {
     /// Trusted delivery origin, assigned only by the embedded-source adapter.
     builtin: BTreeSet<String>,
     unavailable: BTreeSet<String>,
-    /// Keep changed revisions quarantined for this registration until it is removed.
-    changed: BTreeMap<String, BTreeSet<Key>>,
+    /// Retain fingerprints of omitted keys and sticky conflict flags for live registrations.
+    history: BTreeMap<String, RegistrationHistory>,
     conflicts: BTreeSet<Key>,
     /// Exact available definitions are indexed once per source generation.
     index: BTreeMap<Key, (String, usize)>,
@@ -751,13 +769,10 @@ pub fn manufacturer_digest(part: &ManufacturerPart) -> String {
 impl Catalog {
     /// Keep allocation above every known revision, including unavailable or quarantined copies.
     pub fn highest_revision(&self, library: &str, kind: Kind, id: &str) -> u32 {
-        self.sources
-            .values()
-            .flat_map(|source| &source.items)
-            .filter(|item| item.key.library == library && item.key.kind == kind && item.key.id == id)
-            .map(|item| item.key.revision)
-            .max()
-            .unwrap_or(0)
+        let ceiling = Key { library: library.into(), kind, id: id.into(), revision: u32::MAX };
+        let known = self.history.values().filter_map(|history| history.seen.range(..=&ceiling).next_back().map(|(key, _)| key));
+        let embedded = self.builtin.iter().filter_map(|source| self.sources.get(source)).flat_map(|source| source.items.iter().map(|item| &item.key));
+        known.chain(embedded).filter(|key| key.library == library && key.kind == kind && key.id == id).map(|key| key.revision).max().unwrap_or(0)
     }
     /// Resolve an exact item, refusing missing, conflicting and unavailable definitions without fallback.
     fn exact(&self, reference: &Reference, kind: Kind) -> Result<&Item, String> {
@@ -927,14 +942,7 @@ impl Catalog {
         {
             return Err("At most 32 native sources may be loaded".into());
         }
-        let mut changed = self.changed.get(id).cloned().unwrap_or_default();
-        if let Some(previous) = self.sources.get(id) {
-            record_refresh_conflicts(&previous.items, &source.items, &mut changed);
-        }
-        if changed.len() > MAX_FILES {
-            return Err("Too many conflicting revisions in this source registration; correct the source or remove it".into());
-        }
-        self.changed.insert(id.into(), changed);
+        self.history.entry(id.into()).or_default().record(&source.items)?;
         self.sources.insert(id.into(), source);
         self.unavailable.remove(id);
         self.rebuild_conflicts();
@@ -947,7 +955,7 @@ impl Catalog {
         if self.sources.remove(id).is_none() {
             return Err("Unknown native source ID".into());
         }
-        self.changed.remove(id);
+        self.history.remove(id);
         self.unavailable.remove(id);
         self.rebuild_conflicts();
         self.generation = self.generation.wrapping_add(1);
@@ -965,7 +973,7 @@ impl Catalog {
     /// source change. Drop all cached dependency outcomes so missing/conflicting peers can recover.
     fn rebuild_conflicts(&mut self) {
         let mut known: BTreeMap<&Key, &Item> = BTreeMap::new();
-        let mut conflicts: BTreeSet<_> = self.changed.values().flatten().cloned().collect();
+        let mut conflicts: BTreeSet<_> = self.history.values().flat_map(|history| history.quarantined.iter().cloned()).collect();
         for item in self.sources.iter().filter(|(id, _)| !self.disabled_builtin.contains(*id)).flat_map(|(_, source)| &source.items) {
             if let Some(previous) = known.insert(&item.key, item)
                 && !previous.same_source_record(item)

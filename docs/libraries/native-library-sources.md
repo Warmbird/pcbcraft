@@ -124,12 +124,14 @@ source and comply with the asset's redistribution terms when sharing it.
 Definitions with the same library, kind, item ID and revision must have identical
 content. Conflicting copies are reported and excluded from search and placement.
 A conflicting latest revision does not silently fall back to an older one.
-Refreshing a registration also compares incoming items against an index of its previous
-exact revisions. Changing native content, the release reason or note, or whether the item has a
-release wrapper quarantines that revision. If previous copies disagree, a refresh matching just
-one of them does not clear the conflict. Give a changed definition a new revision.
-Removing a registration forgets its disposable source cache, but a project still
-refuses a new placement that conflicts with its already pinned revision.
+A registration remembers fingerprints of exact revisions it has loaded, even when a revision
+is temporarily omitted or its file cannot be parsed. Changing native content, the release reason
+or note, or whether the item has a release wrapper quarantines that revision. Reloading one of
+the conflicting copies does not clear quarantine. Give a changed definition a new revision.
+Each registration remembers at most 16,382 distinct exact revisions; a refresh exceeding that
+bound is refused without replacing the current catalog snapshot. Explicit removal clears this
+session-local history, but a project still refuses a new placement that conflicts with its
+already pinned revision.
 
 External symbols retain portable library-name and license attribution with their
 pinned definition, alongside the existing library/item/revision identity.
@@ -291,13 +293,15 @@ and changed package maps are not adopted by these commands. A conflict, unresolv
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 
-A source can explicitly supply an immutable note for a revision in one
-`.pcrelease.json` record in the item's normal directory. The
-[`pcbcraft-library-release/1` record](../schemas/library-release-v1.schema.json)
-contains the ordinary native record's UTF-8 text and `{reason, note}`. The
-normal native reader still validates the enclosed item. Changing the reason or
-note at the same source address conflicts just like changing native content.
-Preview surfaces this exact source metadata as `change` (or null if absent).
+A source can supply an immutable note for a revision with both the `.pcrelease.json` suffix
+and the [`pcbcraft-library-release/1` format](../schemas/library-release-v1.schema.json).
+An ordinary native record remains valid with that filename suffix. The wrapper in the item's
+normal directory contains the native record's UTF-8 text and `{reason, note}`. The native reader
+still validates the enclosed item. Notes are one line of 1–1,024 Unicode scalars: no controls,
+line or paragraph separators, or leading or trailing whitespace or U+FEFF. Changing the reason
+or note at the same source address conflicts just like changing native content.
+Preview surfaces this metadata as `change` (or null if absent). The desktop preview and adoption
+result show up to eight changes per page, with the full note visible in its row.
 It is user-authored metadata, not evidence that the checker was run. The
 checker-gated authoring path and reporting are not part of this source slice.
 **Save Library Copy** still saves the draft without running publication checks.

@@ -199,13 +199,15 @@ fn adoption_preview_reports_change_reason_from_the_exact_revision() {
 
 /// Replacing only a note, only a reason, or removing the wrapper under the same registration
 /// quarantines the exact candidate and refuses both a new review and a previously reviewed apply.
+/// Compare across valid omissions, an unchanged reappearance, and a per-file parse failure too.
 #[test]
 fn same_registration_metadata_refresh_refuses_adoption_without_editing() {
     use crate::library::revision_change::{Change, Reason};
     let original = Change { reason: Reason::ErrorFix, note: "Correct the symbol title".into() };
     let changed_note = Change { reason: original.reason, note: "Retitle the symbol".into() };
     let changed_reason = Change { reason: Reason::Customer, note: original.note.clone() };
-    for replaced in [Some(changed_note), Some(changed_reason), None] {
+    let cases = [(Some(false), Some(changed_note.clone())), (Some(true), Some(changed_note)), (None, Some(changed_reason)), (None, None)];
+    for (malformed_gap, replaced) in cases {
         let (mut documents, key) = symbols(2);
         let native = documents.remove("symbols/later-r2.json").unwrap();
         let wrapped = "symbols/later-r2.pcrelease.json";
@@ -225,6 +227,22 @@ fn same_registration_metadata_refresh_refuses_adoption_without_editing() {
         let review = session.execute(PREVIEW_ADOPTION, &params).unwrap();
         assert_eq!(review["changes"][0]["change"], json!(original));
 
+        if let Some(malformed) = malformed_gap {
+            let unchanged = documents.remove(wrapped).unwrap();
+            if malformed {
+                documents.insert(wrapped.into(), "not a native item".into());
+            }
+            session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+            assert!(session.execute(PREVIEW_ADOPTION, &params).is_err());
+            if !malformed {
+                // Reappearance alone is allowed. Omit it again before sending divergent text.
+                documents.insert(wrapped.into(), unchanged);
+                session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+                assert_eq!(session.execute(PREVIEW_ADOPTION, &params).unwrap()["changes"][0]["change"], json!(original));
+                documents.remove(wrapped);
+                session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+            }
+        }
         documents.remove(wrapped);
         if let Some(change) = replaced {
             documents.insert(wrapped.into(), change.encode_record(&native).unwrap());

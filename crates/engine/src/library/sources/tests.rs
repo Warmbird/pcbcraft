@@ -105,6 +105,33 @@ fn native_validation_reports_paths_and_bounds_before_adoption() {
     assert!(NativeSource::load(&files).is_err());
 }
 
+/// A suffix alone was a legal native basename; malformed wrappers still get per-file diagnostics.
+#[test]
+fn legacy_release_suffix_does_not_hide_native_items() {
+    let mut files = documents();
+    files.remove("symbols/resistor.json");
+    files.insert("symbols/resistor.pcrelease.json".into(), SYMBOL.into());
+    files.insert(
+        "symbols/malformed.pcrelease.json".into(),
+        json!({"format":"pcbcraft-library-release/1", "change":{"reason":"other"}, "native":SYMBOL}).to_string(),
+    );
+    files.insert(
+        "symbols/unsupported.pcrelease.json".into(),
+        json!({"format":"pcbcraft-library-release/2", "change":{"reason":"other","note":"An explanation"}, "native":SYMBOL}).to_string(),
+    );
+    let mut session = Session::default();
+    let catalog = session.execute(LOAD, &json!({"source":"local","documents":files})).unwrap();
+    let local = catalog.as_array().unwrap().iter().find(|entry| entry["source"] == "local").unwrap();
+    let problems = local["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 2);
+    assert!(problems[0].as_str().unwrap().contains("symbols/malformed.pcrelease.json: missing field `note`"));
+    assert!(problems[1].as_str().unwrap().contains("symbols/unsupported.pcrelease.json: Unsupported library release record format"));
+    let rows = session.execute(SEARCH, &json!({"query":"resistor", "kind":"symbol"})).unwrap();
+    let item = rows.as_array().unwrap().iter().find(|entry| entry["source"] == "local").unwrap();
+    assert_eq!(item["file"], "symbols/resistor.pcrelease.json");
+    assert!(item.get("change").is_none());
+}
+
 /// No source ordering or filename may silently resolve conflicting content at the same revision.
 #[test]
 fn conflicts_are_quarantined_within_between_and_across_source_refreshes() {
@@ -152,7 +179,7 @@ fn duplicate_refresh_preserves_quarantine() {
         let mut different = original.clone();
         different.insert(path.into(), divergent.clone());
         catalog.remove("local").unwrap();
-        // On first install the disagreement is only a current conflict, not a sticky refresh conflict.
+        // A disagreement on the first install is remembered even across a later omission.
         catalog.install("local", load(&different)).unwrap();
         assert!(catalog.search("", Some(Kind::Symbol)).is_empty());
         catalog.install("local", load(&original)).unwrap();
@@ -163,7 +190,7 @@ fn duplicate_refresh_preserves_quarantine() {
         assert_eq!(catalog.search("", Some(Kind::Symbol)).len(), 1);
         // A divergent copy among the incoming records also makes a sticky conflict.
         catalog.install("local", load(&different)).unwrap();
-        assert!(!catalog.changed["local"].is_empty());
+        assert!(!catalog.history["local"].quarantined.is_empty());
     }
 }
 
@@ -190,12 +217,28 @@ fn catalog_refresh_visits_each_key_once_at_file_limit() {
     let disjoint = source("other");
     let mut session = Session::default();
     session.install_library_source("local", first.clone()).unwrap();
-    for next in [first, disjoint] {
+    for (operation, next) in [("unchanged", first.clone()), ("disjoint", disjoint.clone())] {
         REFRESH_KEY_VISITS.with(|visits| visits.set(0));
+        let started = std::time::Instant::now();
         session.install_library_source("local", next.clone()).unwrap();
-        REFRESH_KEY_VISITS.with(|visits| assert_eq!(visits.get(), 2 * (MAX_FILES - 1)));
+        eprintln!("install {operation}: {} incoming keys, {:?}", next.items().len(), started.elapsed());
+        REFRESH_KEY_VISITS.with(|visits| assert_eq!(visits.get(), MAX_FILES - 1));
         assert!(next.items().iter().all(|item| session.libraries().item(&item.key).is_ok()));
     }
+    let before = session.libraries().generation();
+    assert_eq!(session.libraries().history["local"].seen.len(), MAX_KNOWN_REVISIONS);
+    assert_eq!(session.libraries().highest_revision("local-demo", Kind::Symbol, "first-0"), 2);
+    assert!(session.libraries().item(&first.items()[0].key).is_err());
+    // At the exact cap, a known key is still allowed, but one new key refuses atomically.
+    session.install_library_source("local", disjoint.clone()).unwrap();
+    let mut overflow = documents();
+    overflow.remove("footprints/resistor.json");
+    let overflow = Arc::new(NativeSource::load(&overflow).unwrap());
+    let error = session.install_library_source("local", overflow).unwrap_err();
+    assert!(error.to_string().contains("distinct revisions"));
+    assert_eq!(session.libraries().generation(), before + 1);
+    assert_eq!(session.libraries().history["local"].seen.len(), MAX_KNOWN_REVISIONS);
+    assert!(session.libraries().item(&disjoint.items()[0].key).is_ok());
 }
 
 /// Failed/stale placements and conflicting pinned definitions leave the exact project/history intact.

@@ -38,6 +38,7 @@ pub struct Change {
 }
 
 const RECORD_FORMAT: &str = "pcbcraft-library-release/1";
+const RECORD_FORMAT_PREFIX: &str = "pcbcraft-library-release/";
 const MAX_NOTE_CHARS: usize = 1024;
 /// An explicit opted-in source record, stored atomically with the exact native document.
 pub(crate) const SUFFIX: &str = ".pcrelease.json";
@@ -72,7 +73,7 @@ fn keyed<'de, D: de::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) ->
     Keyed::deserialize(deserializer).map(|Keyed(value)| value)
 }
 
-/// Leading or trailing characters rejected by both runtime validation and ECMA-262 `\s`.
+/// Leading or trailing Unicode White_Space or byte-order mark, as in the published schema.
 fn is_edge_whitespace(ch: char) -> bool {
     ch.is_whitespace() || ch == '\u{feff}'
 }
@@ -91,7 +92,7 @@ struct Record {
 impl Change {
     /// Bound authored explanations. An empty, padded or control-bearing note is not a reason.
     pub fn validate(&self) -> Result<(), String> {
-        if self.note.trim_matches(is_edge_whitespace) != self.note {
+        if self.note.trim_matches(is_edge_whitespace) != self.note || self.note.contains(['\u{2028}', '\u{2029}']) {
             return Err(format!("`change note` must be 1 to {MAX_NOTE_CHARS} characters on one line"));
         }
         super::check_text("change note", &self.note, MAX_NOTE_CHARS)
@@ -114,6 +115,20 @@ impl Change {
         }
         Ok(text)
     }
+}
+
+/// A suffix is not enough to opt in: older sources could use it for ordinary native items.
+/// Probe only the discriminator; the full decoder still reports malformed wrapper fields.
+pub(crate) fn decode_source_record(file: &str, text: &str) -> Result<Option<(Change, String)>, String> {
+    if !file.ends_with(SUFFIX) {
+        return Ok(None);
+    }
+    #[derive(Deserialize)]
+    struct Header {
+        format: Option<String>,
+    }
+    let Keyed(header): Keyed<Header> = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    if header.format.is_some_and(|format| format.starts_with(RECORD_FORMAT_PREFIX)) { decode_record(text).map(Some) } else { Ok(None) }
 }
 
 /// Unwrap metadata without asserting that the supplied record passed any check. The caller must
@@ -163,6 +178,15 @@ mod tests {
         for (raw, expected) in cases {
             let error = decode_record(raw).err().unwrap();
             assert!(error.contains(expected), "expected {expected:?} in {error:?} for {raw}");
+        }
+    }
+
+    #[test]
+    fn decode_record_requires_unicode_scalar_notes() {
+        let cases: Vec<(String, bool)> = serde_json::from_str(include_str!("../../tests/fixtures/library-release-note-escapes.json")).unwrap();
+        for (literal, expected) in cases {
+            let raw = format!(r#"{{"format":"{RECORD_FORMAT}","change":{{"reason":"other","note":{literal}}},"native":"{{}}"}}"#);
+            assert_eq!(decode_record(&raw).is_ok(), expected, "{literal}");
         }
     }
 

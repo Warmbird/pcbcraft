@@ -22,7 +22,8 @@ if tuple(int(part) for part in version("jsonschema").split(".")[:2]) < (4, 18):
     raise SystemExit('This checker requires jsonschema 4.18 or later.')
 
 ROOT = Path(__file__).resolve().parent.parent
-RELEASE_FORMAT = "pcbcraft-library-release/1"
+RELEASE_FORMAT_PREFIX = "pcbcraft-library-release/"
+RELEASE_FORMAT = RELEASE_FORMAT_PREFIX + "1"
 RELEASE_SCHEMA = "urn:pcbcraft:schema:library-release:1"
 RELEASE_SUFFIX = ".pcrelease.json"
 FORMATS = {
@@ -95,11 +96,18 @@ def validate(paths, sources):
     for path, directory in inputs:
         try:
             value = read_json(path)
-            wrapped = isinstance(value, dict) and value.get("format") == RELEASE_FORMAT
-            if directory is not None and path.name.endswith(RELEASE_SUFFIX) != wrapped:
-                raise ValueError(f"Release records and only release records use the {RELEASE_SUFFIX} suffix")
-            if wrapped:
+            outer_format = value.get("format") if isinstance(value, dict) else None
+            if isinstance(outer_format, str) and outer_format.startswith(RELEASE_FORMAT_PREFIX):
+                if directory is not None and not path.name.endswith(RELEASE_SUFFIX):
+                    raise ValueError(f"Release records require the {RELEASE_SUFFIX} suffix")
                 checks[RELEASE_SCHEMA].validate(value)
+                # Python's JSON reader permits lone surrogate escapes; Rust strings and the
+                # native wire contract require Unicode scalars. Valid surrogate pairs combine.
+                try:
+                    value["change"]["note"].encode("utf-8")
+                    value["native"].encode("utf-8")
+                except UnicodeEncodeError as error:
+                    raise ValueError("Release text must contain only Unicode scalar values") from error
                 value = json.loads(value["native"], object_pairs_hook=distinct_object)
             format_tag = value.get("format") if isinstance(value, dict) else None
             if not isinstance(format_tag, str) or format_tag not in FORMATS:
