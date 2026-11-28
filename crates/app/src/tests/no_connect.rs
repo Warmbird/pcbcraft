@@ -1104,7 +1104,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(rerun["erc_report"], serde_json::to_value(&*latest).unwrap());
     assert_eq!(rerun["erc_report"], read["erc_report"], "same revision, same bytes");
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(Arc::ptr_eq(&latest, &h.state().session.erc_report().unwrap().0), "showing the dialog reads, it does not rerun");
@@ -1115,7 +1115,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     let stale = call(&mut h, erc::REPORT, json!({})).unwrap();
     assert_eq!(stale, json!({"revision":h.state().session.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
     h.get_by_label("Run again");
@@ -1196,7 +1196,7 @@ fn erc_dialog_not_run_state_offers_run_again() {
     let mut h = marked_editor();
     assert!(h.state().session.erc_report().is_none());
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
     h.get_by_label("Not run");
     assert!(h.query_by_label_contains("No-connect markers").is_none());
@@ -1204,4 +1204,63 @@ fn erc_dialog_not_run_state_offers_run_again() {
     h.run();
     assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
     h.get_by_label("No-connect markers: 1 · Findings: 3");
+}
+
+/// One conflict shows the resolved name, rule and both locations in the display unit.
+/// Visiting either location leaves the revision and saved report unchanged.
+#[test]
+fn erc_dialog_shows_the_resolution_and_visits_both_conflicting_labels() {
+    use pcbcraft_engine::{DRAW_WIRE, net_labels, schematic::GRID_NM};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let project = app.session.project().unwrap();
+    let target = project.sheet_target();
+    let sheet = target.id();
+    let sheet_name = project.sheet_name().to_owned();
+    let placements = [("SDA", 0), ("I2C_DATA", 10 * GRID_NM)];
+    let mut ends = Vec::new();
+    for (name, x) in placements {
+        app.run(net_labels::ADD, &json!({"sheet":sheet,"name":name,"style":"local","x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}));
+        let label = app.session.project().unwrap().for_sheet(target).unwrap().net_labels().last().unwrap().clone();
+        ends.push((label.inspect()["endpoint"].clone(), label.id));
+    }
+    app.run(DRAW_WIRE, &json!({"sheet":sheet,"from":ends[0].0,"to":ends[1].0,"bends":[],"expected_revision":app.session.revision()}));
+    let revision = app.session.revision();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.net_names().unwrap().total_findings, 1);
+    h.get_by_label("Net name conflicts: 1");
+    h.get_by_label("Net has more than one name · net I2C_DATA");
+    h.get_by_label("Resolved name: I2C_DATA · Rule: UTF-8 bytewise smallest name");
+    assert!(h.query_by_label("No problems found.").is_none());
+    assert!(h.query_by_label("Remove marker").is_none(), "a name conflict has no marker to remove");
+    h.get_by_label(&format!("SDA · {sheet_name} · (0.00, 0.00) mil"));
+    h.get_by_label(&format!("I2C_DATA · {sheet_name} · (500.00, 0.00) mil"));
+    click(&mut h, "Close");
+    click(&mut h, "Units: mil");
+    h.get_by_label("Units: mm");
+    let mm = ["0.0000", "12.7000"];
+    for (((name, x), (_, label)), x_mm) in placements.into_iter().zip(ends).zip(mm) {
+        if matches!(h.state().dialog, Dialog::None) {
+            let source = h.state().views.active.input(&h.state().session).unwrap();
+            h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+            h.run();
+        }
+        h.get_by_label(&format!("{name} · {sheet_name} · ({x_mm}, 0.0000) mm"));
+        click(&mut h, &format!("Show {name}"));
+        assert!(matches!(h.state().dialog, Dialog::None));
+        let view = &h.state().views.active;
+        assert_eq!(view.schematic.selection.single_net_label(), Some(label), "Show selects {name}");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let center = view.camera.center();
+            assert!(center.x_nm.abs_diff(x) <= 100 && center.y_nm.abs_diff(0) <= 100, "Show centers on {name}: {center:?}");
+        }
+        assert_eq!(h.state().session.revision(), revision, "checking and showing edit nothing");
+        assert!(Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "Show uses the kept report");
+    }
 }

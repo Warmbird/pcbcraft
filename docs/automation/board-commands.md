@@ -158,9 +158,28 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The only rule so far is `no_connect`; its `result.no_connect_check` matches
-what `schematic.check_no_connects` returns under that key. Two runs on one
-revision return identical bytes.
+The rules run in this order:
+
+- `no_connect`: `result.no_connect_check` matches what
+  `schematic.check_no_connects` returns under that key.
+- `net_names`: `result.net_names` contains `findings`, `total_findings` and
+  `truncated`. A `multiple_net_names` warning is reported for each connected
+  net with more than one distinct local label, global label or power name.
+  Hierarchical interface names can affect connectivity's resolved name but do
+  not count towards a conflict. Each finding gives the qualified display name
+  (`net`), the chosen name before qualification (`resolved_name`), and the
+  choice rule (`resolution`, `bytewise_smallest_name`). Its `key` is
+  `multiple_net_names/` followed by the qualified name with UTF-8 bytes escaped:
+  ASCII letters, digits, `_`, `-` and `+` are kept; other bytes become `%HH`
+  in uppercase hex. For example, `Root::I2C_DATA` gives
+  `multiple_net_names/Root%3A%3AI2C_DATA`. The conflict `names` are listed in
+  byte order, with `placements` (`source` of `local`, `global` or `power`,
+  `sheet`, `object` and `at`) and their `total_placements`. The detail lists
+  show at most 256 findings, 64 names per finding and 16 placements per name.
+  Totals include omitted entries, and `truncated` flags omitted details.
+  Running the rule does not change the resolved name or the connectivity.
+
+Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or

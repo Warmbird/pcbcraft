@@ -6,7 +6,10 @@
 //! editor and MCP read the same results; once the project changes, that run is reported as
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
-//! `schematic.check_no_connects` response stay as they were.
+//! `schematic.check_no_connects` response stay as they were. The second rule reports net name
+//! conflicts ([`net_names`]) and leaves the name connectivity resolved untouched.
+
+pub mod net_names;
 
 use crate::{CommandError, Project, Session, no_connect};
 use serde::Serialize;
@@ -37,8 +40,11 @@ impl Rule {
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
 
+/// The net name conflict rule: one net carrying more than one authored name.
+pub const NET_NAMES: Rule = Rule { id: "net_names", title: "Net name conflicts", evaluate: net_names_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT];
+static RULES: &[Rule] = &[NO_CONNECT, NET_NAMES];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -50,12 +56,19 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
+/// Report net name conflicts over the whole project; the revision is stamped on the run.
+fn net_names_rule(project: &Project, _revision: u64) -> RuleResult {
+    RuleResult::NetNames(project.check_net_names())
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// Nets that carry more than one authored name.
+    NetNames(net_names::Report),
 }
 
 impl RuleResult {
@@ -63,6 +76,7 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::NetNames(report) => report.total_findings,
         }
     }
 
@@ -70,6 +84,7 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::NetNames(report) => report.truncated,
         }
     }
 
@@ -77,6 +92,15 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
+            Self::NetNames(_) => None,
+        }
+    }
+
+    /// This result as the net-name report, when it is the net-name rule's result.
+    pub fn net_names(&self) -> Option<&net_names::Report> {
+        match self {
+            Self::NetNames(report) => Some(report),
+            Self::NoConnectCheck(_) => None,
         }
     }
 }
@@ -121,6 +145,11 @@ impl Report {
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
+    }
+
+    /// The net-name rule's report.
+    pub fn net_names(&self) -> Option<&net_names::Report> {
+        self.rules.iter().find_map(|run| run.result.net_names())
     }
 }
 
