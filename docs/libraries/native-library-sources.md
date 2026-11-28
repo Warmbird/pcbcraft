@@ -124,8 +124,10 @@ source and comply with the asset's redistribution terms when sharing it.
 Definitions with the same library, kind, item ID and revision must have identical
 content. Conflicting copies are reported and excluded from search and placement.
 A conflicting latest revision does not silently fall back to an older one.
-Refreshing a registration also detects content changes under an existing
-revision. Correct the source or give a changed definition a new revision.
+Refreshing a registration also compares incoming items against an index of its previous
+exact revisions. Changing native content, the release reason or note, or whether the item has a
+release wrapper quarantines that revision. If previous copies disagree, a refresh matching just
+one of them does not clear the conflict. Give a changed definition a new revision.
 Removing a registration forgets its disposable source cache, but a project still
 refuses a new placement that conflicts with its already pinned revision.
 

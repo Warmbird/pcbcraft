@@ -452,6 +452,41 @@ impl Item {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static REFRESH_KEY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count row visits at the refresh comparison boundary in tests, not tree-internal comparisons.
+fn refresh_key(item: &Item) -> &Key {
+    #[cfg(test)]
+    REFRESH_KEY_VISITS.with(|visits| visits.set(visits.get() + 1));
+    &item.key
+}
+
+/// Keep one representative per exact key, or None when its previous copies disagree. For a
+/// disagreeing group every incoming value differs from at least one previous copy, even if it
+/// matches the first or last copy. Missing keys do not represent a change at an existing address.
+fn record_refresh_conflicts(previous: &[Item], incoming: &[Item], changed: &mut BTreeSet<Key>) {
+    let mut prior: BTreeMap<&Key, Option<&Item>> = BTreeMap::new();
+    for item in previous {
+        prior
+            .entry(refresh_key(item))
+            .and_modify(|record| {
+                if record.is_some_and(|first| !first.same_source_record(item)) {
+                    *record = None;
+                }
+            })
+            .or_insert(Some(item));
+    }
+    for item in incoming {
+        let key = refresh_key(item);
+        if prior.get(key).is_some_and(|record| record.is_none_or(|old| !old.same_source_record(item))) {
+            changed.insert(key.clone());
+        }
+    }
+}
+
 /// Immutable parsed source. Invalid files are diagnosed individually; an invalid manifest fails the load.
 #[derive(Clone, Debug)]
 pub struct NativeSource {
@@ -894,11 +929,7 @@ impl Catalog {
         }
         let mut changed = self.changed.get(id).cloned().unwrap_or_default();
         if let Some(previous) = self.sources.get(id) {
-            for item in &source.items {
-                if previous.items.iter().any(|old| old.key == item.key && !old.same_source_record(item)) {
-                    changed.insert(item.key.clone());
-                }
-            }
+            record_refresh_conflicts(&previous.items, &source.items, &mut changed);
         }
         if changed.len() > MAX_FILES {
             return Err("Too many conflicting revisions in this source registration; correct the source or remove it".into());

@@ -132,6 +132,72 @@ fn conflicts_are_quarantined_within_between_and_across_source_refreshes() {
     assert_eq!(catalog.search("", Some(Kind::Footprint)).len(), 1);
 }
 
+/// Duplicates in a refreshed source must not overwrite each other in the comparison index.
+#[test]
+fn duplicate_refresh_preserves_quarantine() {
+    let original = documents();
+    let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
+    symbol["default_value"] = json!("2k");
+    let divergent = symbol.to_string();
+    let mut catalog = Catalog::default();
+    let load = |files| Arc::new(NativeSource::load(files).unwrap());
+    let mut identical = original.clone();
+    identical.insert("symbols/another-copy.json".into(), SYMBOL.into());
+    catalog.install("local", load(&identical)).unwrap();
+    catalog.install("local", load(&original)).unwrap();
+    assert_eq!(catalog.search("", Some(Kind::Symbol)).len(), 1);
+
+    // Arrange for the conflicting copy to sort both before and after the unchanged copy.
+    for path in ["symbols/another-copy.json", "symbols/zz-copy.json"] {
+        let mut different = original.clone();
+        different.insert(path.into(), divergent.clone());
+        catalog.remove("local").unwrap();
+        // On first install the disagreement is only a current conflict, not a sticky refresh conflict.
+        catalog.install("local", load(&different)).unwrap();
+        assert!(catalog.search("", Some(Kind::Symbol)).is_empty());
+        catalog.install("local", load(&original)).unwrap();
+        assert!(catalog.search("", Some(Kind::Symbol)).is_empty());
+        assert_eq!(catalog.search("", Some(Kind::Footprint)).len(), 1);
+        catalog.remove("local").unwrap();
+        catalog.install("local", load(&original)).unwrap();
+        assert_eq!(catalog.search("", Some(Kind::Symbol)).len(), 1);
+        // A divergent copy among the incoming records also makes a sticky conflict.
+        catalog.install("local", load(&different)).unwrap();
+        assert!(!catalog.changed["local"].is_empty());
+    }
+}
+
+/// Use the same install boundary as the desktop after loading a full source on its worker.
+#[test]
+fn catalog_refresh_visits_each_key_once_at_file_limit() {
+    let source = |prefix: &str| {
+        let mut files = documents();
+        files.retain(|path, _| path == "library.json");
+        let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
+        for i in 0..MAX_FILES - 1 {
+            let id = format!("{prefix}-{i}");
+            files.insert(format!("symbols/{id}.json"), {
+                symbol["id"] = json!(id);
+                symbol.to_string()
+            });
+        }
+        let source = NativeSource::load(&files).unwrap();
+        assert!(source.problems().is_empty(), "{:?}", source.problems().first());
+        assert_eq!(source.items().len(), MAX_FILES - 1);
+        Arc::new(source)
+    };
+    let first = source("first");
+    let disjoint = source("other");
+    let mut session = Session::default();
+    session.install_library_source("local", first.clone()).unwrap();
+    for next in [first, disjoint] {
+        REFRESH_KEY_VISITS.with(|visits| visits.set(0));
+        session.install_library_source("local", next.clone()).unwrap();
+        REFRESH_KEY_VISITS.with(|visits| assert_eq!(visits.get(), 2 * (MAX_FILES - 1)));
+        assert!(next.items().iter().all(|item| session.libraries().item(&item.key).is_ok()));
+    }
+}
+
 /// Failed/stale placements and conflicting pinned definitions leave the exact project/history intact.
 #[test]
 fn source_refresh_cannot_replace_pinned_geometry_or_bypass_revision_checks() {
