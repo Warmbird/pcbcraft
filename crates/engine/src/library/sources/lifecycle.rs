@@ -12,7 +12,7 @@ mod adoption;
 mod placement;
 pub(crate) use adoption::COMMANDS;
 pub use adoption::{ADOPT, Assessments, INSPECT, LOOKUP};
-pub use placement::{FINDINGS, PLACED_REVISION_STATE, PlacedRevisionState, StateSource};
+pub use placement::{FINDINGS, PLACED_REVISION_STATE, PlacedRevisionState, StateSource, is_advised_placement};
 
 /// Native source document format for an immutable publisher assertion revision.
 pub const FORMAT: &str = "pcbcraft-lifecycle-assertion/1";

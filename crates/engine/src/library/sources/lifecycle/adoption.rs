@@ -93,6 +93,11 @@ impl Assessments {
         self.policies.get(&assertion.scheme)?.disposition(&assertion.state)
     }
 
+    /// An absent assessment or an all-allow policy set needs no component lookup.
+    pub(super) fn warns_on_placement(&self) -> bool {
+        !self.is_empty() && self.policies.values().any(|policy| policy.states.iter().any(|state| state.on_place == OnPlace::Warn))
+    }
+
     /// Return the adopted assertion and the policy's placement action for its state, or None
     /// for an absent pin, unknown scheme or unmapped state.
     pub fn on_place(&self, key: &Key) -> Option<(&Assertion, OnPlace)> {

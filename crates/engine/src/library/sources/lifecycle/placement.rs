@@ -1,10 +1,9 @@
 //! Placement findings from the adopted lifecycle policy. They advise; they never refuse a placement.
 
-use super::{Key, OnPlace, Reference};
+use super::{Assessments, Key, OnPlace, Reference};
 use crate::{CommandError, PartInstance, Project, Session, library::sources::Kind};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 
 /// List placed parts whose adopted lifecycle state the project policy maps to `warn`.
 pub const FINDINGS: &str = "project.lifecycle_findings";
@@ -31,45 +30,57 @@ pub struct PlacedRevisionState {
     pub assertion: Reference,
 }
 
-/// The exact revisions a part instance places: its reusable part, if selected, and its symbol.
-fn placed_revisions(part: &PartInstance) -> Vec<Key> {
+/// Ordinary new placements, excluding additional units, paste, and changes to an existing part.
+pub fn is_advised_placement(id: &str) -> bool {
+    matches!(id, crate::PLACE_SYMBOL | crate::PLACE_RESISTOR | crate::part_instances::PLACE_PART)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static ADVISORY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Check only this instance's exact reusable part (if selected) and symbol, in that order.
+fn revision_states<'a>(lifecycle: &'a Assessments, part: &'a PartInstance) -> impl Iterator<Item = PlacedRevisionState> + 'a {
+    #[cfg(test)]
+    ADVISORY_VISITS.with(|count| count.set(count.get() + 1));
     let symbol = &part.definition;
-    let mut keys = Vec::with_capacity(2);
-    if let Some(selection) = &part.part {
+    let reusable = part.part.as_ref().map(|selection| {
         let definition = &selection.resolved.definition;
-        keys.push(Key { library: definition.library.clone(), kind: Kind::Part, id: definition.id.clone(), revision: definition.revision });
-    }
-    keys.push(Key { library: symbol.library.clone(), kind: Kind::Symbol, id: symbol.id.clone(), revision: symbol.revision() });
-    keys
+        Key { library: definition.library.clone(), kind: Kind::Part, id: definition.id.clone(), revision: definition.revision }
+    });
+    reusable
+        .into_iter()
+        .chain(std::iter::once(Key { library: symbol.library.clone(), kind: Kind::Symbol, id: symbol.id.clone(), revision: symbol.revision() }))
+        .filter_map(move |revision| {
+            let (assertion, on_place) = lifecycle.on_place(&revision)?;
+            (on_place == OnPlace::Warn).then(|| PlacedRevisionState {
+                kind: PLACED_REVISION_STATE,
+                instance: part.id(),
+                reference: part.reference().into(),
+                state: assertion.state.clone(),
+                state_source: StateSource::LifecycleAssessment,
+                assertion: assertion.address.clone(),
+                revision,
+            })
+        })
 }
 
 impl Project {
-    /// Findings for the given component IDs, or all placed parts when `only` is None, in component
-    /// order. No assessment, an unknown scheme or an unmapped state gives no finding.
-    pub(crate) fn placed_revision_states(&self, only: Option<&BTreeSet<u64>>) -> Vec<PlacedRevisionState> {
-        let lifecycle = self.lifecycle();
-        self.components()
-            .filter(|part| only.is_none_or(|ids| ids.contains(&part.ordinal)))
-            .flat_map(|part| {
-                placed_revisions(part).into_iter().filter_map(move |revision| {
-                    let (assertion, on_place) = lifecycle.on_place(&revision)?;
-                    (on_place == OnPlace::Warn).then(|| PlacedRevisionState {
-                        kind: PLACED_REVISION_STATE,
-                        instance: part.id(),
-                        reference: part.reference().into(),
-                        state: assertion.state.clone(),
-                        state_source: StateSource::LifecycleAssessment,
-                        assertion: assertion.address.clone(),
-                        revision,
-                    })
-                })
-            })
-            .collect()
+    /// Resolve a committed ordinal in the component map, without traversing other placements.
+    pub(crate) fn new_placement_states(&self, ordinal: u64) -> Vec<PlacedRevisionState> {
+        if !self.lifecycle.warns_on_placement() {
+            return Vec::new();
+        }
+        self.components.get(&ordinal).into_iter().flat_map(|part| revision_states(&self.lifecycle, part)).collect()
     }
 
-    /// The IDs of the current part instances, to tell which ones a placement added.
-    pub(crate) fn component_ids(&self) -> BTreeSet<u64> {
-        self.components().map(|part| part.ordinal).collect()
+    /// The explicit warning list visits all components once, in component order, only on demand.
+    pub(crate) fn placed_revision_states(&self) -> Vec<PlacedRevisionState> {
+        if !self.lifecycle.warns_on_placement() {
+            return Vec::new();
+        }
+        self.components().flat_map(|part| revision_states(&self.lifecycle, part)).collect()
     }
 }
 
@@ -78,6 +89,6 @@ impl Session {
     pub(crate) fn lifecycle_findings(&self, params: &Value) -> Result<Value, CommandError> {
         crate::check_params(&super::COMMANDS[3], params)?;
         let project = self.open_project()?;
-        Ok(json!({"project":project.id(),"revision":self.revision(),"findings":project.placed_revision_states(None)}))
+        Ok(json!({"project":project.id(),"revision":self.revision(),"findings":project.placed_revision_states()}))
     }
 }

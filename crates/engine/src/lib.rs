@@ -3537,7 +3537,10 @@ impl Project {
 
     /// Return the logical components in stable component ID order.
     pub fn components(&self) -> impl Iterator<Item = &PartInstance> {
-        self.components.values()
+        let components = self.components.values();
+        #[cfg(test)]
+        let components = components.inspect(|_| library::sources::lifecycle::count_component_iteration());
+        components
     }
 
     /// Adopt storage metadata after an edit introduces a locked part. Decoding already
@@ -4383,12 +4386,7 @@ impl Session {
             return Ok(result);
         }
         if id == library::sources::lifecycle::ADOPT {
-            let before = self.revision();
-            let result = self.adopt_lifecycle(params)?;
-            if self.revision() != before {
-                self.report_committed(id, params);
-            }
-            return Ok(result);
+            return self.adopt_lifecycle(params);
         }
         if id == library::sources::lifecycle::INSPECT {
             return self.inspect_lifecycle(params);
@@ -4496,21 +4494,15 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
-        // A new part instance is checked against the adopted lifecycle policy; the placement itself
-        // is never refused for it.
-        let placed_before = matches!(id, PLACE_SYMBOL | PLACE_RESISTOR | part_instances::PLACE_PART)
-            .then(|| self.project.as_ref().map(|project| project.component_ids()))
-            .flatten();
-        self.apply(id, params)?;
-        if let (Some(before), Some(project)) = (placed_before, self.project.as_ref()) {
-            let added: std::collections::BTreeSet<u64> = project.component_ids().difference(&before).copied().collect();
-            let findings = project.placed_revision_states(Some(&added));
+        if library::sources::lifecycle::is_advised_placement(id) {
+            let findings = self.apply_with_placement_findings(id, params)?;
             let mut inspected = self.inspect();
             if !findings.is_empty() {
                 inspected["findings"] = json!(findings);
             }
             return Ok(inspected);
         }
+        self.apply(id, params)?;
         if id == no_connect::CHECK {
             return self.no_connect_report();
         }
@@ -4541,34 +4533,58 @@ impl Session {
     /// from their prepared publication path, which also serves direct prepared commits.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
+        self.apply_recording_placement(id, params)?;
+        Ok(self.revision)
+    }
+
+    /// Run a command without building an inspection snapshot. A successful new symbol or part
+    /// placement carries just that instance's non-blocking lifecycle findings.
+    pub fn apply_with_placement_findings(
+        &mut self,
+        id: &str,
+        params: &Value,
+    ) -> Result<Vec<library::sources::lifecycle::PlacedRevisionState>, CommandError> {
+        let placed = self.apply_recording_placement(id, params)?;
+        Ok(match (placed, self.project.as_deref()) {
+            (Some(ordinal), Some(project)) => project.new_placement_states(ordinal),
+            _ => Vec::new(),
+        })
+    }
+
+    /// Return the new component ordinal only after the shared edit has successfully published.
+    fn apply_recording_placement(&mut self, id: &str, params: &Value) -> Result<Option<u64>, CommandError> {
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
         if id == board::clipboard::CUT {
             self.cut_board(params)?;
-            return Ok(self.revision);
+            return Ok(None);
         }
         if is_document_preview(id, params) {
             self.preview_edit(id, params)?;
-            return Ok(self.revision);
+            return Ok(None);
         }
         if id == COMPLETE_PACKAGES {
             self.complete_packages(params)?;
-            return Ok(self.revision);
+            return Ok(None);
+        }
+        if id == library::sources::lifecycle::ADOPT {
+            self.adopt_lifecycle(params)?;
+            return Ok(None);
         }
         if id == part_instances::SET_FIELDS {
             self.set_part_fields(params)?;
-            return Ok(self.revision);
+            return Ok(None);
         }
         if id == JOIN_WIRES {
             self.join_wires(params)?;
-            return Ok(self.revision);
+            return Ok(None);
         }
         let before = self.revision;
-        let revision = self.apply_command(id, params)?;
-        if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
+        let placed = self.apply_command(id, params)?;
+        if self.revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
             self.report_committed(id, params);
         }
-        Ok(revision)
+        Ok(placed)
     }
 
     /// Replace the open project with one imported from the KiCad schematic text in `params`, as
@@ -4605,35 +4621,31 @@ impl Session {
     }
 
     /// Route a command to its query, library, sheet or project handler. See [`Self::apply`].
-    fn apply_command(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
+    fn apply_command(&mut self, id: &str, params: &Value) -> Result<Option<u64>, CommandError> {
         if id == board::arc::SET_ARCS {
             self.set_arc_tracks(params)?;
-            return Ok(self.revision());
+            return Ok(None);
         }
         if id == board::teardrop::EDIT_TEARDROPS {
             self.edit_teardrops(params)?;
-            return Ok(self.revision());
+            return Ok(None);
         }
         // A read-only query that needs no project: accepted like `execute`, changing nothing.
         if id == sheets::page::LIST_TEMPLATES {
             check_params(command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?, params)?;
-            return Ok(self.revision);
+            return Ok(None);
         }
         if id.starts_with("library.") {
             self.library_command(id, params)?;
-            return Ok(self.revision);
-        }
-        if id == library::sources::lifecycle::ADOPT {
-            self.adopt_lifecycle(params)?;
-            return Ok(self.revision);
+            return Ok(None);
         }
         if id == library::sources::lifecycle::INSPECT {
             self.inspect_lifecycle(params)?;
-            return Ok(self.revision);
+            return Ok(None);
         }
         if id == library::sources::lifecycle::FINDINGS {
             self.lifecycle_findings(params)?;
-            return Ok(self.revision);
+            return Ok(None);
         }
         if sheets::scoped_command(id) {
             return self.apply_to_sheet(id, params);
@@ -4846,7 +4858,8 @@ impl Session {
 
     /// Dispatch validated commands inside one atomic sheet transaction or the project session.
     /// External symbol placement names missing revision/digest guards before catalog resolution.
-    fn apply_inner(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
+    fn apply_inner(&mut self, id: &str, params: &Value) -> Result<Option<u64>, CommandError> {
+        let mut placed = None;
         self.validate_project_command(id, params)?;
         match id {
             kicad_import::IMPORT => self.import_kicad(params).map(|_| ())?,
@@ -4961,9 +4974,9 @@ impl Session {
                     .libraries
                     .latest_symbol("basic-components", "resistor")
                     .ok_or_else(|| CommandError::Unavailable("Basic components has no resistor symbol".to_owned()))?;
-                self.place_symbol(resistor, params)?;
+                placed = Some(self.place_symbol(resistor, params)?);
             }
-            part_instances::PLACE_PART => self.place_library_part(params)?,
+            part_instances::PLACE_PART => placed = Some(self.place_library_part(params)?),
             part_instances::SET_PART => self.edit_library_part(params)?,
             PLACE_UNIT => {
                 self.check_revision(params)?;
@@ -4996,7 +5009,7 @@ impl Session {
                 {
                     return Err(CommandError::InvalidParams("symbol content changed; search the library again".into()));
                 }
-                self.place_symbol(definition, params)?;
+                placed = Some(self.place_symbol(definition, params)?);
             }
             CONNECT_PINS => self.connect_pins(params)?,
             DRAW_WIRE => self.draw_wire(params)?,
@@ -5124,7 +5137,7 @@ impl Session {
             "edit.redo" => self.step(true),
             _ => return Err(CommandError::Unknown(id.to_owned())),
         }
-        Ok(self.revision)
+        Ok(placed)
     }
 
     /// Borrow the current project or report that the command has no target.
@@ -5139,7 +5152,7 @@ impl Session {
     /// Explicit native selections reject conflicting pinned content. Calls omitting all
     /// selection qualifiers retain the compatibility behavior of reusing saved definitions.
     /// Placing a version-5 or later symbol adopts current project storage in the same undoable edit.
-    fn place_symbol(&mut self, definition: Arc<SymbolDefinition>, params: &Value) -> Result<(), CommandError> {
+    fn place_symbol(&mut self, definition: Arc<SymbolDefinition>, params: &Value) -> Result<u64, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         if project.all_symbols().count() >= MAX_SYMBOLS {
@@ -5231,7 +5244,7 @@ impl Session {
         project.sheet_mut().connectivity = Arc::default();
         let project = project.healed(self.open_project()?, self.revision(), wire::auto_heal(params))?;
         self.change(project)?;
-        Ok(())
+        Ok(component_id)
     }
 
     /// Move a placement as one undo step, retaining connections by default. With `disconnect`,

@@ -75,6 +75,7 @@ mod placement_filters;
 mod preferences;
 mod project_browser;
 mod project_files;
+mod project_lifecycle;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
@@ -258,6 +259,7 @@ enum Dialog {
     /// Project-wide component rows with a previewed grouped field edit.
     ComponentTable(Box<component_table::Table>),
     AddLibrary(Option<String>),
+    ProjectLifecycle(Box<project_lifecycle::View>),
     DeleteLibrary(native_sources::lifecycle::DeleteDraft),
     #[cfg(not(target_arch = "wasm32"))]
     DeleteLibraryItem(Box<native_sources::items::Draft>),
@@ -405,6 +407,8 @@ pub struct PcbApp {
     startup_reports: Vec<String>,
     /// Why the last command failed, until the next one runs.
     message: Option<String>,
+    /// Advisory from the last completed canvas placement, separate from errors and tool state.
+    placement_notice: Option<(u64, String)>,
     /// Selection inspector visibility belongs to this native host.
     properties_open: bool,
     /// Set once closing the window has been answered for, so the next close request passes.
@@ -607,6 +611,7 @@ impl PcbApp {
     /// Share command errors, recovery and view synchronization with immediate canvas nudges.
     fn run_project_command(&mut self, id: &str, params: &Value, nudge: Option<&mut Option<pcbcraft_engine::board::movement::NudgeBurst>>) {
         self.file_notice = None;
+        self.placement_notice = None;
         let mut params = params.clone();
         if pcbcraft_engine::command(id).is_some_and(|c| c.params.iter().any(|p| p.name == "auto_heal"))
             && let Some(params) = params.as_object_mut()
@@ -634,9 +639,15 @@ impl PcbApp {
             None
         };
         let result = if let Some(state) = nudge {
-            pcbcraft_engine::board::movement::NudgeBurst::step(state, &mut self.session, id, &params)
+            pcbcraft_engine::board::movement::NudgeBurst::step(state, &mut self.session, id, &params).map(|_| ())
+        } else if pcbcraft_engine::library::sources::lifecycle::is_advised_placement(id) {
+            self.session.apply_with_placement_findings(id, &params).map(|findings| {
+                if !findings.is_empty() {
+                    self.placement_notice = Some((self.session.revision(), project_lifecycle::placement_notice(&findings)));
+                }
+            })
         } else {
-            self.session.apply(id, &params)
+            self.session.apply(id, &params).map(|_| ())
         };
         self.message = result.err().map(|e| e.to_string());
         #[cfg(not(target_arch = "wasm32"))]
@@ -867,6 +878,9 @@ impl PcbApp {
         }
         if self.command_row(ui, "project.rename", "…", "", MenuIcon::Rename) {
             self.ask_name("project.rename");
+        }
+        if MenuItem::new("Project Lifecycle…").enabled(!self.home && file_ready && self.session.project().is_some()).show(ui) {
+            self.open_project_lifecycle();
         }
 
         if !self.home {
@@ -1680,6 +1694,8 @@ impl PcbApp {
                 }
                 if let Some(message) = message {
                     ui.label(shell::error(message));
+                } else if let Some((_, notice)) = self.placement_notice.as_ref().filter(|(rev, _)| *rev == self.session.revision() && !self.home) {
+                    ui.add(egui::Label::new(notice.as_str()).truncate()).on_hover_text(notice);
                 } else if self.views.active.board.clipboard.active() {
                     ui.label(dim("Paste · Click to place · R rotate · Esc cancel"));
                 } else if self.views.active.workspace == Workspace::Board && self.views.active.board.placement.is_some() {
@@ -2676,6 +2692,7 @@ impl PcbApp {
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
+            Dialog::ProjectLifecycle(view) => self.project_lifecycle_dialog(ctx, *view),
             Dialog::DeleteLibrary(draft) => self.delete_library_dialog(ctx, draft),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::DeleteLibraryItem(draft) => self.delete_library_item_dialog(ctx, *draft),

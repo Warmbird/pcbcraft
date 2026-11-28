@@ -228,7 +228,7 @@ pub fn scoped_command(id: &str) -> bool {
 impl Session {
     /// Execute against an immutable sheet projection in an isolated transaction. A failure or
     /// no-op preserves the exact canonical snapshot and history; success commits once project-wide.
-    pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
+    pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<Option<u64>, CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
         check_params(command, params)?;
         let project = self.open_project()?;
@@ -242,7 +242,7 @@ impl Session {
             defer_net_reconciliation: true,
             ..Self::default()
         };
-        transaction.apply_inner(id, params)?;
+        let placed = transaction.apply_inner(id, params)?;
         if transaction.revision != self.revision {
             let mut project = transaction.open_project()?.clone();
             if project.components.len() > MAX_SYMBOLS || project.sheets.iter().map(|s| s.wires.len()).sum::<usize>() > MAX_WIRES {
@@ -250,8 +250,9 @@ impl Session {
             }
             project.sheet_index = 0;
             self.change(project)?;
+            return Ok(placed);
         }
-        Ok(self.revision)
+        Ok(None)
     }
 
     /// Create, rename or delete a sheet in one project undo step. Names are unique without case;
