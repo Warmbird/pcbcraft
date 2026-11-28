@@ -275,6 +275,29 @@ pub(super) struct RemoteCheck {
     request: Option<(Request, bool, u16)>,
 }
 
+pub(super) fn is_adoption(body: &Value) -> bool {
+    use pcbcraft_engine::library::sources::{APPLY_ADOPTION, PREVIEW_ADOPTION};
+    body["method"] == "engine.execute" && matches!(body["params"]["command"].as_str(), Some(APPLY_ADOPTION | PREVIEW_ADOPTION))
+}
+
+pub(super) struct RemoteAdoption {
+    preparation: crate::adoption_work::Preparation,
+    request: Request,
+    chat: bool,
+    endpoint: Option<Arc<AtomicBool>>,
+}
+
+/// Pending desktop and MCP adoption use the same editor modal/file guard.
+pub(crate) fn adoption_refusal(app: &mut PcbApp, ctx: &egui::Context, command: &str) -> Option<String> {
+    (LiveEditor { app, ctx }).refusal(command)
+}
+
+impl std::fmt::Debug for RemoteAdoption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteAdoption").field("chat", &self.chat).finish_non_exhaustive()
+    }
+}
+
 /// One deferred mutation shares the checker worker limit and retains an authenticated lease.
 #[derive(Debug, Default)]
 pub(super) struct RemoteCopper {
@@ -743,6 +766,87 @@ impl PcbApp {
         request.answer(result);
     }
 
+    /// Capture the request without cloning its selection or walking project records.
+    pub(super) fn start_remote_adoption(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
+        let result = (|| {
+            if request.expired() {
+                return Err(Failure::new(ErrorCode::Cancelled, "Library adoption request expired or disconnected"));
+            }
+            if self.remote_adoption.is_some() {
+                return Err(Failure::new(ErrorCode::Busy, "A library adoption request is already preparing"));
+            }
+            let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
+            if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(&command) {
+                return Err(Failure::new(ErrorCode::Unavailable, reason));
+            }
+            check_deferred_version(&command, &request.body()["params"])?;
+            let params = request.take_command_params();
+            let job = self.session.prepare_library_adoption(&command, params)?;
+            // The retained request no longer has command arguments; size the same wire wrapper
+            // without cloning any unrecognized envelope fields.
+            let envelope = json!({"method":"engine.execute","params":{"command":command}});
+            crate::adoption_work::Preparation::start(ctx, job, move |prepared| {
+                pcbcraft_mcp::live::check_library_adoption_reply_size(&envelope, prepared.report(), pcbcraft_mcp::live::MAX_REPLY_BYTES)
+            })
+        })();
+        match result {
+            Ok(preparation) => {
+                let endpoint = self.live_control.as_ref().map(|control| control.stop.clone());
+                self.remote_adoption = Some(RemoteAdoption { preparation, request, chat, endpoint });
+                ctx.request_repaint();
+            }
+            Err(error) => request.answer(Err(error)),
+        }
+    }
+
+    /// Only the editor publishes; scope, endpoint and latest review must still match.
+    pub(super) fn poll_remote_adoption(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.remote_adoption.take() else { return };
+        let request = &pending.request;
+        let current = if pending.chat {
+            self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+        } else {
+            self.live_control.as_ref().is_some_and(|live| {
+                pending.endpoint.as_ref().is_some_and(|endpoint| Arc::ptr_eq(endpoint, &live.stop))
+                    && !live.stop.load(Ordering::Acquire)
+                    && live.current() == request.generation()
+            })
+        };
+        let command = request.body()["params"]["command"].as_str().unwrap_or_default();
+        let result = if !current || request.expired() {
+            Err(Failure::new(ErrorCode::Cancelled, "Library adoption request expired or disconnected"))
+        } else if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(command) {
+            Err(Failure::new(ErrorCode::Unavailable, reason))
+        } else {
+            let Some(result) = pending.preparation.poll() else {
+                self.remote_adoption = Some(pending);
+                return;
+            };
+            let before = self.session.revision();
+            let result = result.and_then(|prepared| {
+                self.session.commit_library_adoption(prepared, || {
+                    if request.authority.grant_commit(request.deadline) {
+                        Ok(())
+                    } else {
+                        Err(Failure::new(ErrorCode::Cancelled, "Library adoption request expired or disconnected before publication"))
+                    }
+                })
+            });
+            if self.session.revision() != before {
+                self.views.sync(&self.session);
+                self.message = None;
+                self.file_notice =
+                    Some(if pending.chat { "Applied library adoption by the Assistant" } else { "Applied library adoption through MCP" }.into());
+                if pending.chat {
+                    self.assistant.note("Edited: Apply library adoption. Undo reverts it.".into());
+                }
+                self.repaint_editors(ctx);
+            }
+            result
+        };
+        pending.request.answer(result);
+    }
+
     /// Serve the in-app chat's endpoint on the editor thread while a message is being answered:
     /// run the tool calls the person answered, then gate the next request. Reading and allowed commands run through the same
     /// dispatcher as live MCP, with its refusals; the rest wait in the chat for Allow or Deny.
@@ -804,6 +908,10 @@ impl PcbApp {
         }
         if self.defer_package_completion(request.body()) {
             self.start_remote_package_completion(ctx, request, true);
+            return;
+        }
+        if is_adoption(request.body()) {
+            self.start_remote_adoption(ctx, request, true);
             return;
         }
         let revision = self.session.revision();
@@ -1283,6 +1391,52 @@ mod copper_tests {
             authority,
         )
     }
+    /// The actual deferred live caller must not publish a denied Apply or replace its review.
+    #[test]
+    fn deferred_library_adoption_denied_commit_preserves_the_current_review() {
+        use pcbcraft_engine::library::sources::{APPLY_ADOPTION, PREVIEW_ADOPTION};
+        let (mut app, ctx, _) = fixture();
+        crate::library_workspace::place_reviewable_symbol(&mut app, true);
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let id = before.components().next().unwrap().id();
+        let params = json!({"instances":[id],"expected_revision":revision});
+        let review = app.session.execute(PREVIEW_ADOPTION, &params).unwrap();
+        let send = |app: &mut PcbApp, command, params, deny_grant| {
+            let body = json!({"method":"engine.execute","params":{"command":command,"params":params}});
+            assert!(is_adoption(&body));
+            let (request, reply, authority) = request(app, body);
+            if deny_grant {
+                assert!(authority.grant_commit(request.deadline)); // No second grant; not yet expired.
+            }
+            app.start_remote_adoption(&ctx, request, false);
+            assert!(app.remote_adoption.is_some());
+            assert_eq!(app.session.revision(), revision);
+            assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.poll_remote_adoption(&ctx);
+                if let Ok(reply) = reply.try_recv() {
+                    break reply;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for deferred library adoption");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        assert_eq!(send(&mut app, PREVIEW_ADOPTION, params.clone(), true)["code"], "cancelled");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        let mut apply = params;
+        apply["preview"] = review["preview"].clone();
+        assert_eq!(send(&mut app, APPLY_ADOPTION, apply.clone(), true)["code"], "cancelled");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(send(&mut app, APPLY_ADOPTION, apply, false)["result"]["applied"], true);
+        assert_eq!(app.session.revision(), revision + 1);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    }
+
     /// The native request path captures large Apply jobs without a synchronous commit. In the
     /// test scheduler one poll runs at most one 256-record batch, and disconnects cannot publish.
     #[test]

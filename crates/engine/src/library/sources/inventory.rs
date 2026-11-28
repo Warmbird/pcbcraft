@@ -27,8 +27,14 @@ impl Inventory {
     /// Collect the same dependency closure as native Save, including unselected packages and
     /// accepted board history. Unreferenced definition-cache entries are deliberately excluded.
     pub fn from_project(project: &Project) -> Result<Self, String> {
+        Self::from_project_checked(project, &|| Ok(()))
+    }
+
+    /// Allow adoption workers to stop between inventory records.
+    pub(super) fn from_project_checked(project: &Project, check: &impl Fn() -> Result<(), &'static str>) -> Result<Self, String> {
         let mut inventory = Self::default();
         for component in project.components() {
+            check()?;
             let used_by = component.reference();
             inventory.insert(Definition::Symbol(component.definition.clone()), used_by)?;
             if let Some(selection) = &component.part {
@@ -39,6 +45,7 @@ impl Inventory {
                     inventory.insert(Definition::Category(category.clone()), used_by)?;
                 }
                 for footprint in resolved.footprints.values() {
+                    check()?;
                     inventory.insert(Definition::Footprint(footprint.clone()), used_by)?;
                 }
                 if let Some(manufacturer) = &selection.manufacturer {
@@ -51,12 +58,14 @@ impl Inventory {
             (&project.board.assignments, &project.board.definitions),
         ] {
             for assignment in assignments.values() {
+                check()?;
                 let definition = definitions.get(&assignment.key()).ok_or("Missing pinned package definition")?;
                 let reference = project.components.get(&assignment.component).map(|component| component.reference()).unwrap_or("Board");
                 inventory.insert(Definition::Footprint(definition.clone()), reference)?;
             }
         }
         for footprint in project.board.footprints() {
+            check()?;
             if let Some(key) = footprint.key() {
                 let definition = project.board.definitions.get(&key).ok_or("Missing pinned board footprint")?;
                 let reference = project.components.get(&footprint.component).map(|component| component.reference()).unwrap_or("Retained on board");
@@ -65,6 +74,7 @@ impl Inventory {
         }
         if let Some(baseline) = &project.board.baseline {
             for key in baseline.package_keys() {
+                check()?;
                 let definition = project.board.definitions.get(&key).ok_or("Missing accepted board package")?;
                 inventory.insert(Definition::Footprint(definition.clone()), "Accepted board history")?;
             }

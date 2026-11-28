@@ -17,6 +17,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 pub(crate) use updates::adopt::Preview as AdoptionPreview;
+pub use updates::adopt::{AdoptionJob, PreparedAdoption};
 pub(crate) use updates::adoption::COMMAND as FOOTPRINT_REVISION_COMMAND;
 pub use updates::adoption::{APPLY_FOOTPRINT_REVISION, FootprintRevisionJob, PreparedFootprintRevision};
 
@@ -1205,7 +1206,7 @@ impl Session {
                 let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
                 updates::inspect(project, &self.libraries, self.revision()).map_err(CommandError::InvalidParams)
             }
-            PREVIEW_ADOPTION | APPLY_ADOPTION => updates::adopt::run(self, params, id == APPLY_ADOPTION),
+            PREVIEW_ADOPTION | APPLY_ADOPTION => updates::adopt::run(self, id, params),
             WHERE_USED => {
                 let kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
                 let key = Key {

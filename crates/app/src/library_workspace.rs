@@ -16,6 +16,8 @@ use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use tests::place_reviewable_symbol;
 
 /// Disposable navigation is copied when opening beside and retained by its own pane.
 #[derive(Clone, Debug, Default)]

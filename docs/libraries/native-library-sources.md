@@ -269,7 +269,11 @@ such as a color change, undo that edit first. A project or source change clears 
 open the review again to see the current state. A pending library folder
 operation temporarily prevents review and adoption in the desktop and live
 MCP editor; the pane then shows that refusal in place of the review button.
-Previews are read-only and also run in read-only headless sessions.
+On desktop, Preview and Apply prepare against a captured project and catalog
+outside the editor thread. **Cancel preparation** stops a pending pane action
+without changing the project or replacing the last completed preview. The
+browser and headless use the same engine preparation directly. Preview does not
+edit the project and also runs in read-only headless sessions.
 
 `library.preview_adoption` reviews the latest loaded symbol or generic-part root
 for the chosen `instances` (a nonempty list of distinct `component-N` IDs).
@@ -282,7 +286,9 @@ metadata, or a source change requires a new preview. A different selection also
 requires its own preview. If apply refuses a stale preview, get a new preview
 rather than updating the revision of the old request. A successful apply consumes
 the token and makes one edit with one Undo step. Both commands return the change
-record to live and headless MCP even with `inspect: false`.
+record to live and headless MCP even with `inspect: false`. Live requests must
+still be authorized when their prepared result is ready. A canceled, refused or
+oversized live response neither replaces the last preview nor makes an edit.
 
 For plain symbols, this slice allows a new name or default value while preserving
 all placed values, geometry and electrical behavior. Generic-part updates allow

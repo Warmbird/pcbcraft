@@ -2,7 +2,7 @@
 use super::{body, call, server};
 use crate::{
     Backend, Failure, Headless, Server,
-    live::{Editor, call_editor},
+    live::{Editor, call_editor, call_editor_with_package_commit},
 };
 use pcbcraft_engine::{
     APPLY_FOOTPRINT_REVISION, ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, PLACE_SYMBOL, Session, SessionScope,
@@ -286,10 +286,22 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
     let load = json!({"command":LOAD,"params":{"source":"adopt-demo","documents":documents},"inspect":false});
     headless.call("engine.execute", load.clone()).unwrap();
     call_editor(&mut editor, &json!({"method":"engine.execute","params":load})).unwrap();
-    let params = json!({"instances":[instance],"expected_revision":editor.session.revision()});
+    // Populate both histories with distinguishable entries; local history traversal leaves
+    // the authored revision and reviewed snapshot unchanged for the subsequent positive case.
+    editor.session.record_local_edit("next undo");
+    editor.session.record_local_edit("next redo");
+    editor.session.apply("edit.undo", &Value::Null).unwrap();
+    let _ = editor.session.take_local_history_step();
+    let before = editor.session.snapshot().unwrap();
+    let revision = editor.session.revision();
+    let params = json!({"instances":[instance],"expected_revision":revision});
     let request = json!({"command":PREVIEW_ADOPTION,"params":params,"inspect":false});
     let mut preview = headless.call("engine.execute", request.clone()).unwrap();
-    let mut live_preview = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    let preview_request = json!({"method":"engine.execute","params":request});
+    let mut live_preview = call_editor(&mut editor, &preview_request).unwrap();
+    let deny = || Err(Failure::new(ErrorCode::Cancelled, "grant denied"));
+    assert_eq!(call_editor_with_package_commit(&mut editor, &preview_request, deny).unwrap_err().code(), "cancelled");
+    assert_refused_adoption_preserved(&mut editor.session, &before, revision);
     let token = preview.as_object_mut().unwrap().remove("preview").unwrap();
     let live_token = live_preview.as_object_mut().unwrap().remove("preview").unwrap();
     assert_ne!(token, live_token);
@@ -301,10 +313,14 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
     assert!(
         call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err().message().contains("different or superseded")
     );
+    assert_refused_adoption_preserved(&mut editor.session, &before, revision);
     let mut result = headless.call("engine.execute", request).unwrap();
     params["preview"] = live_token;
-    let request = json!({"command":APPLY_ADOPTION,"params":params,"inspect":false});
-    let mut live_result = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    let request = json!({"method":"engine.execute","params":{"command":APPLY_ADOPTION,"params":params,"inspect":false}});
+    assert_eq!(call_editor_with_package_commit(&mut editor, &request, deny).unwrap_err().code(), "cancelled");
+    assert_refused_adoption_preserved(&mut editor.session, &before, revision);
+    // The denied preview did not replace this token; the denied apply did not spend it.
+    let mut live_result = call_editor(&mut editor, &request).unwrap();
     result.as_object_mut().unwrap().remove("preview");
     live_result.as_object_mut().unwrap().remove("preview");
     assert_eq!(result, live_result);
@@ -316,6 +332,21 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
         call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
         assert_eq!(headless.call("project.inspect", json!({})).unwrap(), editor.session.inspect());
     }
+}
+
+fn assert_refused_adoption_preserved(session: &mut Session, before: &Arc<pcbcraft_engine::Project>, revision: u64) {
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(before, &session.snapshot().unwrap()));
+    for (command, text, forward) in
+        [("edit.redo", "next redo", true), ("edit.undo", "next redo", false), ("edit.undo", "next undo", false), ("edit.redo", "next undo", true)]
+    {
+        session.apply(command, &Value::Null).unwrap();
+        let action = session.take_local_history_step().unwrap();
+        assert_eq!(action.forward, forward);
+        assert_eq!(action.edit.downcast_ref::<&str>(), Some(&text));
+    }
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(before, &session.snapshot().unwrap()));
 }
 
 /// Exercise the ordinary live ownership adapter without opening an OS window.

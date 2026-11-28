@@ -8,7 +8,41 @@ use crate::{
     library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, Documents, LOAD, PREVIEW_ADOPTION, REMOVE, symbol_digest},
     persistence::{decode_documents, encode_documents},
 };
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
+
+struct AdoptionState {
+    project: Arc<crate::Project>,
+    revision: u64,
+    undo: Vec<crate::HistoryEntry>,
+    redo: Vec<crate::HistoryEntry>,
+    review: Option<Arc<adopt::Preview>>,
+}
+
+impl AdoptionState {
+    fn capture(session: &Session) -> Self {
+        Self {
+            project: session.snapshot().unwrap(),
+            revision: session.revision(),
+            undo: session.undo.clone(),
+            redo: session.redo.clone(),
+            review: session.adoption_preview.clone(),
+        }
+    }
+
+    fn assert_unchanged(&self, session: &Session) {
+        assert!(Arc::ptr_eq(&self.project, &session.snapshot().unwrap()));
+        assert_eq!(self.revision, session.revision());
+        for (before, now) in [(&self.undo, &session.undo), (&self.redo, &session.redo)] {
+            assert_eq!(before.len(), now.len());
+            assert!(before.iter().zip(now).all(|(a, b)| a.same_entry(b)));
+        }
+        match (&self.review, &session.adoption_preview) {
+            (Some(a), Some(b)) => assert!(Arc::ptr_eq(a, b)),
+            (None, None) => (),
+            _ => panic!("pending review changed"),
+        }
+    }
+}
 
 /// Publish independent synthetic symbols through the native authoring encoder.
 fn symbols(last: u32) -> (Documents, Key) {
@@ -169,11 +203,12 @@ fn adoption_refuses_stale_project_preview_even_when_expected_revision_is_restamp
     params["preview"] = preview["preview"].clone();
     session.apply("project.rename", &json!({"name":"New name after preview"})).unwrap();
     let current = session.snapshot().unwrap();
-    let inspection = session.inspect();
+    let state = AdoptionState::capture(&session);
     assert!(matches!(session.execute(APPLY_ADOPTION, &params), Err(CommandError::StaleRevision { .. })));
+    state.assert_unchanged(&session);
     params["expected_revision"] = json!(session.revision());
     assert!(session.execute(APPLY_ADOPTION, &params).unwrap_err().to_string().contains("project changed after review"));
-    assert_eq!(session.inspect(), inspection);
+    state.assert_unchanged(&session);
     assert!(Arc::ptr_eq(&current, &session.snapshot().unwrap()));
 }
 
@@ -191,9 +226,9 @@ fn adoption_refuses_preview_after_saved_name_adoption_at_the_same_revision() {
     let saved = Arc::new(original.renamed("Named on disk").unwrap());
     assert!(session.adopt_saved_metadata(&original, &saved));
     assert_eq!(session.revision(), revision);
-    let inspection = session.inspect();
+    let state = AdoptionState::capture(&session);
     assert!(session.execute(APPLY_ADOPTION, &params).unwrap_err().to_string().contains("project changed after review"));
-    assert_eq!(session.inspect(), inspection);
+    state.assert_unchanged(&session);
     assert!(Arc::ptr_eq(&saved, &session.snapshot().unwrap()));
 }
 
@@ -212,16 +247,17 @@ fn adoption_uses_only_the_latest_unspent_preview() {
     assert_eq!(first["changes"], latest["changes"]);
     assert_ne!(first["preview"], latest["preview"]);
     params["preview"] = first["preview"].clone();
+    let state = AdoptionState::capture(&session);
     assert!(session.execute(APPLY_ADOPTION, &params).unwrap_err().to_string().contains("different or superseded"));
-    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    state.assert_unchanged(&session);
     params["preview"] = latest["preview"].clone();
     let result = session.execute(APPLY_ADOPTION, &params).unwrap();
     assert_eq!(result["changes"], latest["changes"]);
     assert_eq!(session.revision(), revision + 1);
-    let applied = session.snapshot().unwrap();
+    let state = AdoptionState::capture(&session);
     params["expected_revision"] = json!(session.revision());
     assert!(session.execute(APPLY_ADOPTION, &params).unwrap_err().to_string().contains("no review is pending"));
-    assert!(Arc::ptr_eq(&applied, &session.snapshot().unwrap()));
+    state.assert_unchanged(&session);
 }
 
 /// A source change need not edit the project to invalidate its reviewed exact pins.
@@ -236,8 +272,91 @@ fn adoption_refuses_stale_catalog_generation_without_changing_the_project() {
     params["preview"] = preview["preview"].clone();
     session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
     assert_eq!(session.revision(), preview["revision"].as_u64().unwrap());
+    let state = AdoptionState::capture(&session);
     assert!(session.execute(APPLY_ADOPTION, &params).unwrap_err().to_string().contains("library sources changed after review"));
-    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    state.assert_unchanged(&session);
+}
+
+/// A newer review or an equal-revision save invalidates detached results before the grant.
+#[test]
+fn prepared_adoption_rechecks_review_and_same_revision_snapshot_before_grant() {
+    let (mut session, _, key) = fixture(2);
+    place(&mut session, &key);
+    let base = session.snapshot().unwrap();
+    let id = base.components().next().unwrap().id();
+    let mut params = json!({"instances":[id],"expected_revision":session.revision()});
+    let reviewed = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    params["preview"] = reviewed["preview"].clone();
+    let cancel = AtomicBool::new(false);
+    let stale_apply = session.prepare_library_adoption(APPLY_ADOPTION, params.clone()).unwrap().run(&cancel).ok().unwrap();
+    params.as_object_mut().unwrap().remove("preview");
+    session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    let state = AdoptionState::capture(&session);
+    let grant = || -> Result<(), CommandError> { panic!("stale preparation must not request a commit grant") };
+    assert!(session.commit_library_adoption(stale_apply, grant).unwrap_err().to_string().contains("review changed during preparation"));
+    state.assert_unchanged(&session);
+    let stale_preview = session.prepare_library_adoption(PREVIEW_ADOPTION, params).unwrap().run(&cancel).ok().unwrap();
+    let saved = Arc::new(base.renamed("New save name").unwrap());
+    assert!(session.adopt_saved_metadata(&base, &saved));
+    let state = AdoptionState::capture(&session);
+    assert!(session.commit_library_adoption(stale_preview, grant).unwrap_err().to_string().contains("project changed during preparation"));
+    state.assert_unchanged(&session);
+}
+
+/// Build the maximum supported schematic directly so setup doesn't perform thousands of unrelated
+/// transactions. Check both a tiny selection in that project and the command's 4096-instance bound.
+#[test]
+fn prepared_adoption_handles_max_selection_in_a_large_project() {
+    let (mut session, _, key) = fixture(2);
+    place(&mut session, &key);
+    let mut project = session.project().unwrap().clone();
+    let part = project.components().next().unwrap().clone();
+    let drawing = project.symbols()[0].clone();
+    let component_count = crate::schematic::MAX_SYMBOLS;
+    let selected = 4096;
+    let mut placements = Vec::with_capacity(component_count);
+    let mut components = BTreeMap::new();
+    for index in 0..component_count {
+        let number = index + 1;
+        let mut part = part.clone();
+        part.ordinal = 2 * u64::try_from(number).unwrap();
+        part.reference_number = number;
+        part.reference = format!("U{number}");
+        let mut placement = drawing.clone();
+        placement.component = part.ordinal;
+        placement.ordinal = part.ordinal + 1;
+        placement.position.x_nm = 10_000_000 + i64::try_from(index % 100).unwrap() * 1_000_000;
+        placement.position.y_nm = 10_000_000 + i64::try_from(index / 100).unwrap() * 1_000_000;
+        components.insert(part.ordinal, part);
+        placements.push(placement);
+    }
+    project.components = Arc::new(components);
+    project.sheet_mut().symbols = Arc::new(placements);
+    session.open_snapshot(Arc::new(project));
+    let state = AdoptionState::capture(&session);
+    let ids: Vec<_> = state.project.components().take(selected).map(|c| c.id()).collect();
+    let mut params = json!({"instances":ids,"expected_revision":session.revision()});
+    let canceled = AtomicBool::new(true);
+    let pending = session.prepare_library_adoption(PREVIEW_ADOPTION, params.clone()).unwrap();
+    assert!(matches!(pending.run(&canceled), Err(CommandError::Unavailable(_))));
+    state.assert_unchanged(&session);
+    let one = json!({"instances":[ids[0]],"expected_revision":session.revision()});
+    let small_review = session.execute(PREVIEW_ADOPTION, &one).unwrap();
+    assert_eq!(small_review["changes"].as_array().unwrap().len(), 1);
+    let timed = std::time::Instant::now();
+    let review = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    eprintln!("adoption preview: {component_count} components, {selected} selected, {:?}", timed.elapsed());
+    assert_eq!(review["changes"].as_array().unwrap().len(), selected);
+    params["preview"] = review["preview"].clone();
+    let timed = std::time::Instant::now();
+    let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
+    eprintln!("adoption apply: {component_count} components, {selected} selected, {:?}", timed.elapsed());
+    assert_eq!(applied["changes"], review["changes"]);
+    let project = session.project().unwrap();
+    assert_eq!(project.components().filter(|c| c.definition.revision() == 2).count(), selected);
+    assert_eq!(project.symbols().iter().filter(|p| p.definition.revision() == 2).count(), selected);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &state.project));
 }
 
 /// Missing, unavailable and older-only sources are unknown, not evidence of being current;

@@ -8,6 +8,7 @@ use pcbcraft_engine::{
     CommandError, Session,
     command_api::{self, COMMAND_API_VERSION, DEPRECATIONS},
     error_codes::ErrorCode,
+    library::sources::{APPLY_ADOPTION, PREVIEW_ADOPTION},
 };
 use serde_json::{Value, json};
 
@@ -53,6 +54,16 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
             "Package completion preview exceeds the 16 MiB live reply limit; no edit was applied. Run with sheet scope or in a headless session."
         };
         Failure::new(ErrorCode::CapExceeded, message)
+    })
+}
+
+/// Measure the prepared library report before installing a review or changing the project.
+pub fn check_library_adoption_reply_size(request: &Value, report: &Value, max_bytes: usize) -> Result<(), Failure> {
+    check_execute_reply_size(request, report, max_bytes).map_err(|_| {
+        Failure::new(
+            ErrorCode::CapExceeded,
+            "Library adoption report exceeds the 16 MiB live reply limit; use fewer instances or a headless session.",
+        )
     })
 }
 
@@ -296,9 +307,9 @@ pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Fa
     call_editor_with_package_commit(editor, request, || Ok(()))
 }
 
-/// Dispatch through the same live policy, letting the host authorize effectful package completion
-/// and bulk component edits after preparation and reply-size validation. Previews and no-ops
-/// do not invoke the supplied authorization.
+/// Dispatch through the same live policy, letting the host authorize package completion, bulk
+/// edits, and adoption after preparation and reply-size validation. Adoption previews also ask
+/// for authorization because they supersede the pending review.
 pub fn call_editor_with_package_commit(
     editor: &mut dyn Editor,
     request: &Value,
@@ -375,6 +386,13 @@ fn call_editor_with_commit_limit(
                     }
                     Ok(())
                 });
+            }
+            if matches!(id, PREVIEW_ADOPTION | APPLY_ADOPTION) {
+                check_deferred_version(id, params)?;
+                let prepared =
+                    editor.session().prepare_library_adoption(id, params["params"].clone())?.run(&std::sync::atomic::AtomicBool::new(false))?;
+                check_library_adoption_reply_size(request, prepared.report(), reply_limit)?;
+                return editor.session().commit_library_adoption(prepared, authorize);
             }
             if !is_window_command(id) {
                 let result = call_session(editor.session(), method, params)?;

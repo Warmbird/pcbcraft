@@ -12,7 +12,7 @@ use std::{
 };
 
 /// A pane-local list and its current review. A new list never retains an old confirmation.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct Review {
     baseline: Weak<Project>,
     revision: u64,
@@ -21,6 +21,25 @@ pub(super) struct Review {
     selected: BTreeSet<String>,
     preview: Option<Value>,
     result: Option<Value>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: Option<(bool, crate::adoption_work::Preparation)>,
+}
+
+impl Clone for Review {
+    /// Another pane may copy navigation but does not inherit a running publication.
+    fn clone(&self) -> Self {
+        Self {
+            baseline: self.baseline.clone(),
+            revision: self.revision,
+            generation: self.generation,
+            list: self.list.clone(),
+            selected: self.selected.clone(),
+            preview: self.preview.clone(),
+            result: self.result.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending: None,
+        }
+    }
 }
 
 /// Open a fresh list from the live project. This is a query, not an authored edit.
@@ -35,6 +54,8 @@ pub(super) fn discover(app: &mut PcbApp) -> Result<Review, String> {
         selected: BTreeSet::new(),
         preview: None,
         result: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        pending: None,
     })
 }
 
@@ -51,7 +72,14 @@ pub(super) fn panel(ui: &mut egui::Ui, app: &mut PcbApp, state: &mut Option<Revi
     }
     // The ribbon's Project › Updates opens the review and names any refusal; the browser
     // keeps the pane until then.
-    if app.library_sources.command_refusal(AVAILABLE_REVISIONS).is_some() {
+    if let Some(reason) = app.library_sources.command_refusal(AVAILABLE_REVISIONS) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(review) = state.as_mut()
+            && review.pending.take().is_some()
+        {
+            app.message = Some(reason.into());
+        }
+        let _ = reason;
         return state.is_some();
     }
     if state.is_none() {
@@ -83,8 +111,93 @@ pub(super) fn panel(ui: &mut egui::Ui, app: &mut PcbApp, state: &mut Option<Revi
 }
 
 impl Review {
+    /// Take a ready result only while the pane and its command are still eligible.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll(&mut self, app: &mut PcbApp, ctx: &egui::Context) {
+        let Some((apply, pending)) = &self.pending else { return };
+        let apply = *apply;
+        let command = if apply { APPLY_ADOPTION } else { PREVIEW_ADOPTION };
+        if let Some(reason) = crate::live_control::adoption_refusal(app, ctx, command) {
+            self.pending = None;
+            app.message = Some(reason);
+            return;
+        }
+        let Some(result) = pending.poll() else { return };
+        self.pending = None;
+        let report = result.and_then(|prepared| app.session.commit_library_adoption(prepared, || Ok(()))).map_err(|e| e.to_string());
+        self.finish(app, ctx, apply, report);
+        ctx.request_repaint();
+    }
+
+    /// Capture this pane's selection without walking the project on the native editor thread.
+    fn start(&mut self, app: &mut PcbApp, ctx: &egui::Context, apply: bool, params: Value) {
+        let command = if apply { APPLY_ADOPTION } else { PREVIEW_ADOPTION };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(reason) = crate::live_control::adoption_refusal(app, ctx, command) {
+                app.message = Some(reason);
+                return;
+            }
+            let pending = app
+                .session
+                .prepare_library_adoption(command, params)
+                .map_err(pcbcraft_mcp::Failure::from)
+                .and_then(|job| crate::adoption_work::Preparation::start(ctx, job, |_| Ok(())));
+            match pending {
+                Ok(pending) => {
+                    self.pending = Some((apply, pending));
+                    app.message = None;
+                    ctx.request_repaint();
+                }
+                Err(error) => app.message = Some(error.to_string()),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let result = app.session.execute(command, &params).map_err(|e| e.to_string());
+            self.finish(app, ctx, apply, result);
+        }
+    }
+
+    /// Keep the report tied to the revision it describes, and sync views only after an edit.
+    fn finish(&mut self, app: &mut PcbApp, ctx: &egui::Context, apply: bool, report: Result<Value, String>) {
+        match report {
+            Ok(report) if apply => {
+                if let Some(project) = app.session.snapshot() {
+                    self.baseline = Arc::downgrade(&project);
+                }
+                self.revision = app.session.revision();
+                self.preview = None;
+                self.result = Some(report);
+                app.file_notice = None;
+                app.message = None;
+                app.views.sync(&app.session);
+                app.repaint_editors(ctx);
+            }
+            Ok(report) => {
+                self.preview = Some(report);
+                app.message = None;
+            }
+            Err(error) => {
+                self.preview = None;
+                app.message = Some(error);
+            }
+        }
+    }
+
     /// Accumulate the chosen instance IDs, then require explicit review before Apply.
     fn show(&mut self, ui: &mut egui::Ui, app: &mut PcbApp) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.pending.is_some() {
+            ui.label("Preparing library adoption…");
+            if controls::button(ui, "Cancel preparation").clicked() {
+                self.pending = None;
+                ui.ctx().request_repaint();
+            } else {
+                self.poll(app, ui.ctx());
+            }
+            return;
+        }
         if let Some(result) = &self.result {
             ui.heading("Library revisions adopted");
             show_changes(ui, result);
@@ -128,16 +241,8 @@ impl Review {
         }
         if controls::enabled_button(ui, !self.selected.is_empty(), "Preview selected updates").clicked() {
             let params = json!({"instances":self.selected,"expected_revision":self.list["revision"]});
-            match app.session.execute(PREVIEW_ADOPTION, &params) {
-                Ok(preview) => {
-                    self.preview = Some(preview);
-                    app.message = None;
-                }
-                Err(error) => {
-                    self.preview = None;
-                    app.message = Some(error.to_string());
-                }
-            }
+            self.start(app, ui.ctx(), false, params);
+            return;
         }
         let Some(preview) = &self.preview else { return };
         ui.separator();
@@ -145,22 +250,7 @@ impl Review {
         show_changes(ui, preview);
         if controls::button(ui, "Apply reviewed updates").clicked() {
             let params = json!({"instances":self.selected,"expected_revision":preview["revision"],"preview":preview["preview"]});
-            // Keep the canonical engine history and refresh every project pane as for manual edits.
-            match app.session.execute(APPLY_ADOPTION, &params) {
-                Ok(result) => {
-                    if let Some(project) = app.session.snapshot() {
-                        self.baseline = Arc::downgrade(&project);
-                    }
-                    self.revision = app.session.revision();
-                    self.result = Some(result);
-                    app.file_notice = None;
-                    app.message = None;
-                    app.views.sync(&app.session);
-                    app.repaint_editors(ui.ctx());
-                }
-                Err(error) => app.message = Some(error.to_string()),
-            }
-            self.preview = None;
+            self.start(app, ui.ctx(), true, params);
         }
     }
 }

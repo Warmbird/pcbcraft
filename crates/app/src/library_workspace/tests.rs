@@ -29,7 +29,7 @@ fn fixture(width: f32) -> Harness<'static, PcbApp> {
 /// Install a source with a renamed second revision (or only the first) and place its first
 /// revision; returns the placed instance's checkbox label and its original name.
 #[allow(clippy::unwrap_used)]
-fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
+pub(crate) fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
     use pcbcraft_engine::authoring::{
         Item as Draft, Kind as DraftKind,
         publishing::{new_library, prepare},
@@ -71,6 +71,15 @@ fn adoption_review(renamed: bool) -> (Harness<'static, PcbApp>, String, String) 
     (h, label, name)
 }
 
+fn wait_for_adoption_ui(h: &mut Harness<'static, PcbApp>, label: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.query_by_label(label).is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        h.run();
+    }
+    h.get_by_label(label);
+}
+
 /// Open the actual desktop pane and complete a preview for one placed revision.
 #[allow(clippy::unwrap_used)]
 fn adoption_fixture() -> Harness<'static, PcbApp> {
@@ -78,6 +87,7 @@ fn adoption_fixture() -> Harness<'static, PcbApp> {
     let before = h.state().session.snapshot().unwrap();
     click(&mut h, &label);
     click(&mut h, "Preview selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     h
 }
@@ -102,7 +112,7 @@ fn adoption_preview_shows_the_exact_changes_before_apply() {
     let before = h.state().session.snapshot().unwrap();
     click(&mut h, &label);
     click(&mut h, "Preview selected updates");
-    h.get_by_label("Review selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
     h.get_by_label(&format!("name: {name} → GUI renamed symbol"));
     assert!(!h.get_by_label("Apply reviewed updates").accesskit_node().is_disabled());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
@@ -148,13 +158,16 @@ fn adoption_review_is_keyboard_operable() {
     assert!(h.get_by_label("Preview selected updates").is_focused());
     h.key_press(egui::Key::Enter);
     h.run();
-    h.get_by_label("Review selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
+    // The interim preparation view removes the controls from the focus chain.
+    h.get_by_label("Preview selected updates").focus();
+    h.run();
     h.key_press(egui::Key::Tab);
     h.run();
     assert!(h.get_by_label("Apply reviewed updates").is_focused());
     h.key_press(egui::Key::Enter);
     h.run();
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
 }
 
@@ -180,7 +193,7 @@ fn review_library_updates_through_the_desktop_panel() {
     let mut h = adoption_fixture();
     let before = h.state().session.snapshot().unwrap();
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
     click(&mut h, "Undo adoption");
     h.get_by_label("Review library updates");
@@ -194,7 +207,7 @@ fn review_library_updates_through_the_desktop_panel() {
 fn undo_adoption_never_undoes_a_later_local_edit() {
     let mut h = adoption_fixture();
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     let adopted = h.state().session.snapshot().unwrap();
     let revision = h.state().session.revision();
     // A personal color change records this kind of entry without changing the revision.
@@ -240,8 +253,9 @@ fn pending_refresh_interlocks_desktop_and_live_adoption() {
     h.run();
     // The generation did not change on cancellation; obtain fresh confirmation then apply.
     click(&mut h, "Preview selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
 }
 
 /// An Undo through live control invalidates the originating pane's now-historical result.
@@ -250,7 +264,7 @@ fn pending_refresh_interlocks_desktop_and_live_adoption() {
 fn external_undo_clears_the_desktop_adoption_result() {
     let mut h = adoption_fixture();
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     let ctx = h.ctx.clone();
     let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
     let request = json!({"method":"engine.execute","params":{"command":"edit.undo","params":{},"inspect":false}});
