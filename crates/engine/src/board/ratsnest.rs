@@ -112,6 +112,7 @@ impl BoardView<'_> {
         self.poll_ratsnest(copper, None)
     }
 
+    /// Falls back to serial when there is too little work; otherwise keeps board and baseline provenance and returns results and errors in net order.
     pub(super) fn ratsnest_with_copper_and_workers(self, copper: &super::track::Copper, workers: usize) -> Result<Ratsnest, String> {
         let count = self.project().board.baseline.as_ref().map_or(0, |base| base.nets.len());
         let active = super::parallel::effective_workers(workers, count, 32);

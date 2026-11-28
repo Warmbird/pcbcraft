@@ -91,6 +91,7 @@ impl BoardView<'_> {
         self.fill_reporting_with_workers(super::super::parallel::default_worker_count(), report)
     }
 
+    /// Refuses disabled pours and reuses a populated fill slot; the worker budget and progress callback apply only on a cache miss.
     fn fill_reporting_with_workers(self, workers: usize, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
         if !self.zone_fill_enabled() {
             return Err("Copper pours are removed. Use Pour copper to fill zones.".into());

@@ -21,6 +21,7 @@ fn speedup(single_ms: f64, multi_ms: f64) -> Option<f64> {
     (single_ms.is_finite() && multi_ms.is_finite() && multi_ms > 0.0).then_some(single_ms / multi_ms)
 }
 
+/// Reports measured speedup regardless of target eligibility; target fields are populated only when `target_applies` is true.
 fn scaling_row(operation: &str, single: &Metric, multi: &Metric, target_applies: bool) -> serde_json::Value {
     let ratio_p50 = speedup(single.p50_ms, multi.p50_ms);
     let ratio_p95 = speedup(single.p95_ms, multi.p95_ms);

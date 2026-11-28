@@ -480,6 +480,8 @@ pub(super) fn with_pad_contacts(lands: &[Land], copper: &Copper, members: Vec<Ve
     with_pad_contacts_with_workers(lands, copper, members, super::parallel::default_worker_count())
 }
 
+/// Merges islands through direct pad contacts, using the requested worker budget without changing island or member order.
+/// `copper` must map each land to its matching index in `members`.
 pub(super) fn with_pad_contacts_with_workers(lands: &[Land], copper: &Copper, members: Vec<Vec<usize>>, workers: usize) -> Vec<Vec<usize>> {
     let contours: Vec<_> = lands.iter().map(Land::contour).collect();
     let bounds: Vec<_> = contours.iter().map(PadContour::bounds).collect();
@@ -868,6 +870,7 @@ fn dense_contact_forest_storage_is_bounded_and_matches_serial() {
     assert_eq!(find(&mut parallel, NODES - 1), 0);
 }
 
+/// Replays each worker's parent links; those links preserve every connected component without retaining redundant contact pairs.
 fn merge_contact_forests(parent: &mut [usize], forests: Vec<Vec<usize>>) {
     for forest in forests {
         for (i, root) in forest.into_iter().enumerate() {
@@ -943,6 +946,7 @@ thread_local! {
     pub(in crate::board) static PAD_CONTACT_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Visits contacts with the first pad in `range` of the left-sorted `order` and the second later in `order`, even beyond `range`.
 fn sweep_pad_contacts(
     lands: &[Land],
     contours: &[PadContour],
