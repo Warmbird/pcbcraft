@@ -900,6 +900,45 @@ fn inputs_and_tree_share_one_report_budget() {
     assert!(refused(assemble_within(&pair, Detail::Full, budget(difference, 100))));
 }
 
+/// A peer `Netlist` behind two slots is placed, paired and compared once, yet each slot still
+/// charges its rows: the same budgets that refuse two distinct moved copies refuse one shared
+/// copy in two slots, and the tree reuses the shared pairing in both columns.
+#[test]
+fn shared_peer_is_paired_once_but_charged_per_slot() {
+    let (reference, moved) = (Netlist::parse(&five_nets(false)).unwrap(), Netlist::parse(&five_nets(true)).unwrap());
+    let budget = |bytes: usize, rows: usize| Budget { bytes: ByteBudget(bytes), rows_left: rows };
+    let refused = |result: Result<Option<Assembled<'_>>, CommandError>| matches!(result, Err(CommandError::Unavailable(_)));
+    let shared = [&reference, &moved, &moved];
+
+    let mut stats = WorkStats::default();
+    let (comparisons, nets) = assemble_refs(&shared, Detail::Summary, budget(1 << 20, 2), None, &mut stats).unwrap().unwrap();
+    assert_eq!((stats.reference_places_builds, stats.pairings), (1, 1), "one distinct peer is paired once");
+    assert!(nets.is_none());
+    assert_eq!(comparisons.len(), 2);
+    assert_eq!(comparisons[0], comparisons[1]);
+    assert_eq!(kinds(&serde_json::to_value(&comparisons[1].differences).unwrap()), vec!["terminal_moved"]);
+
+    // Rows: one difference per slot.
+    assert!(refused(assemble_refs(&shared, Detail::Summary, budget(1 << 20, 1), None, &mut WorkStats::default())));
+    // Bytes: each slot's difference and its list separator.
+    let difference = serde_json::to_vec(&comparisons[0].differences[0]).unwrap().len() + 1;
+    assert!(assemble_refs(&shared, Detail::Summary, budget(2 * difference, 100), None, &mut WorkStats::default()).is_ok());
+    assert!(refused(assemble_refs(&shared, Detail::Summary, budget(2 * difference - 1, 100), None, &mut WorkStats::default())));
+
+    // Full: two differences plus five net rows, with the pairing reused for both peer columns.
+    let mut stats = WorkStats::default();
+    let (_, nets) = assemble_refs(&shared, Detail::Full, budget(1 << 20, 7), None, &mut stats).unwrap().unwrap();
+    assert_eq!(stats.pairings, 1);
+    let nets = nets.unwrap();
+    assert_eq!(nets.len(), 5);
+    for row in &nets {
+        let row = serde_json::to_value(row).unwrap();
+        assert_eq!(row["indices"][1], row["indices"][2], "{row}");
+        assert_eq!(row["status"][1], row["status"][2], "{row}");
+    }
+    assert!(refused(assemble_refs(&shared, Detail::Full, budget(1 << 20, 6), None, &mut WorkStats::default())));
+}
+
 /// The exported accepted netlist of a board's current state.
 fn board_netlist(s: &mut Session) -> String {
     s.execute(EXPORT_BOARD_NETLIST, &json!({})).unwrap()["netlist"]["files"][0]["contents"].as_str().unwrap().to_owned()
@@ -907,10 +946,8 @@ fn board_netlist(s: &mut Session) -> String {
 
 /// Mirrored layout of the same project and board: flipping footprints to the back does not change
 /// the accepted netlist export when project/board identities and other fields stay unchanged, so
-/// the original and flipped exports compare identical, and moving R2.1 in that export lists only
-/// that pin change.
-/// moved onto the R2.2 net, lists exactly that pin: one difference, no notes, and only that pin's
-/// rows in the tree.
+/// the original and flipped exports compare identical, and moving R2.1 onto the R2.2 net in that
+/// export lists exactly that pin: one difference, no notes, and only that pin's rows in the tree.
 #[test]
 fn mirrored_twin_differing_by_one_pin_lists_exactly_that_pin() {
     let mut s = Session::default();
@@ -1118,8 +1155,9 @@ fn inputs_and_full_preserve_project_snapshot_and_undo_history() {
 }
 
 /// Prepared comparisons reuse one open-project export across repeated `"open"` inputs, reuse
-/// reference lookups and net pairings across summary and full-tree assembly, work without an open
-/// project for file-only `inputs`, and stop cooperatively when canceled.
+/// reference lookups and net pairings across summary and full-tree assembly, pair a peer shared
+/// by several slots once, work without an open project for file-only `inputs`, and stop
+/// cooperatively when canceled.
 #[test]
 fn prepared_comparison_reuses_open_export_pairings_and_honours_cancellation() {
     let Fixture { mut session, .. } = fixture();
@@ -1154,6 +1192,23 @@ fn prepared_comparison_reuses_open_export_pairings_and_honours_cancellation() {
     assert_eq!(file_reply["revision"], json!(0));
     assert_eq!(file_reply["comparison"]["comparisons"].as_array().unwrap().len(), 2);
     assert_eq!(file_reply["comparison"]["nets"].as_array().unwrap().len(), 5);
+
+    // A file reference against two open inputs: both open slots share one export, which is
+    // paired and compared once, and both report the same moved terminal.
+    let Fixture { session: mut open_session, u1, .. } = fixture();
+    let mut edited: Value = serde_json::from_str(&exported(&mut open_session)).unwrap();
+    let to = net_of(&edited, &u1, "1");
+    move_terminal(&mut edited, &u1, "2", to);
+    let mixed_job =
+        open_session.prepare_netlist_comparison_owned(json!({"inputs":[{"netlist":edited.to_string()},"open","open"],"report":"full"})).unwrap();
+    let (mixed_reply, mixed_stats) = mixed_job.finish_with_stats().unwrap();
+    assert_eq!(mixed_stats.project_exports, 1, "two open inputs export the project once");
+    assert_eq!(mixed_stats.reference_places_builds, 1);
+    assert_eq!(mixed_stats.pairings, 1, "one shared open export behind two slots is paired once");
+    let mixed = &mixed_reply["comparison"]["comparisons"];
+    assert_eq!(mixed.as_array().unwrap().len(), 2);
+    assert_eq!(mixed[0], mixed[1]);
+    assert_eq!(kinds(&mixed[1]["differences"]), vec!["terminal_moved"]);
 
     // Cooperative cancellation short-circuits before doing work.
     let canceled = AtomicBool::new(true);

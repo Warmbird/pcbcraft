@@ -837,7 +837,12 @@ fn assemble_within(netlists: &[Netlist], detail: Detail, budget: Budget) -> Resu
 }
 
 /// Assemble comparisons and an optional net tree reusing reference lookups, peer places and net
-/// pairings across both phases, and fast-pathing repeated slots backed by the same `Netlist`.
+/// pairings across both phases. A slot backed by the same `Netlist` as the reference is identical
+/// without any work. A peer `Netlist` that backs several slots (such as one shared open-project
+/// export behind repeated `"open"` inputs) is placed, paired and compared once; each later slot
+/// copies that comparison and pairing but still charges its rows to `budget`, so the size and
+/// entry limits apply exactly as if every slot were compared afresh. Separate documents with equal
+/// text are separate `Netlist`s and are compared separately.
 fn assemble_refs<'a>(
     netlists: &[&'a Netlist],
     detail: Detail,
@@ -854,7 +859,10 @@ fn assemble_refs<'a>(
     let expected_counts = Counts::of(reference);
     let mut reference_index: Option<ReferenceIndex<'a>> = None;
     let mut comparisons = Vec::with_capacity(others.len());
-    let mut all_pairs = Vec::with_capacity(if detail == Detail::Full { others.len() } else { 0 });
+    let mut all_pairs: Vec<Vec<Option<usize>>> = Vec::with_capacity(if detail == Detail::Full { others.len() } else { 0 });
+    // The comparison index of each distinct peer already compared, keyed by its address; at most
+    // seven entries, so a linear search is enough.
+    let mut compared: Vec<(*const Netlist, usize)> = Vec::new();
     for &other in others {
         if is_cancelled(cancelled) {
             return Ok(None);
@@ -873,6 +881,19 @@ fn assemble_refs<'a>(
             }
             continue;
         }
+        let key = std::ptr::from_ref(other);
+        if let Some(&(_, first)) = compared.iter().find(|(ptr, _)| *ptr == key) {
+            let comparison = comparisons[first].clone();
+            for row in comparison.differences.iter().chain(&comparison.notes) {
+                budget.entry(row)?;
+            }
+            comparisons.push(comparison);
+            if detail == Detail::Full {
+                let pairs = all_pairs[first].clone();
+                all_pairs.push(pairs);
+            }
+            continue;
+        }
         let ref_index = reference_index.get_or_insert_with(|| {
             stats.record_reference_places();
             ReferenceIndex::of(reference, expected_counts)
@@ -885,6 +906,7 @@ fn assemble_refs<'a>(
         let Some(comparison) = compare_within_indexed(reference, other, ref_index, &found_places, &pairs, &mut budget, cancelled)? else {
             return Ok(None);
         };
+        compared.push((key, comparisons.len()));
         comparisons.push(comparison);
         if detail == Detail::Full {
             all_pairs.push(pairs);
@@ -1077,7 +1099,10 @@ impl NetlistComparisonSource {
         self.revision
     }
 
-    /// Reject a different session, project reopening, or any edit/Undo/Redo since capture.
+    /// Reject a different session, project reopening, or any edit/Undo/Redo since capture. This is
+    /// deliberately conservative: it applies to file-only `inputs` too, which read no open
+    /// project, because every reply reports the revision it was prepared at, so any edit since
+    /// capture makes such a comparison stale.
     pub fn is_current(&self, session: &Session) -> bool {
         Arc::ptr_eq(&self.session, &session.clearance_identity)
             && self.opening == session.history_root_revision()
