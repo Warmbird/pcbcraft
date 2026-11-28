@@ -55,9 +55,13 @@ for their import, pinning and update contract.
 `forward` mode or a positive `target_z0_milliohm` in `inverse_width` mode (50 Ω is `50000`).
 For inverse width, `inputs.target_z0_milliohm` preserves the exact request target
 whether or not the solver returns an estimate. The inverse reports the whole-nanometer
-width with the least impedance error and the forward impedance at that width. A target
-outside the supported width bracket returns `unsupported` with `range.in_range: false`.
-If the target is inside that bracket but no whole-nanometer width reaches it within
+width with the least impedance error and the forward impedance at that width. Forward
+widths are limited to 987,300,000 nm by the command. For both modes, the legal width
+bracket starts at `ceil(h/100)` nm and ends at the largest whole-nanometer width at or
+below `100h` and the command limit that also satisfies corrected `W/h ≤ 100`.
+An inverse target outside the impedances at those two endpoints returns `unsupported`
+with `range.in_range: false`; it is not rounded to an endpoint. If the target is inside
+that bracket but no whole-nanometer width reaches it within
 0.1%, the result is still `unsupported`, with `range.in_range: true`. Neither refusal
 returns a width or impedance. The 0.1% is a numerical target tolerance, not the
 accuracy of a fabricated board.

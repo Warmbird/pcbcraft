@@ -6,6 +6,7 @@ use super::{
     AccuracyClaim, CalculationMode, CalculationStatus, ImpedanceResult, ImpedanceSolver, ResolvedStackInputs, ResultTrust, Topology,
     UNVERIFIED_LABEL, ValidityRange,
 };
+use crate::schematic::MAX_CENTER_NM;
 
 const MODEL_ID: &str = "hammerstad-jensen";
 const SOURCE: &str = "E. Hammerstad and Ø. Jensen, Accurate Models for Microstrip Computer-Aided Design (1980), doi:10.1109/MWSYM.1980.1124303";
@@ -26,7 +27,7 @@ impl ImpedanceSolver for SurfaceMicrostrip {
 
     fn validity_range(&self) -> ValidityRange {
         ValidityRange {
-            description: "Hammerstad–Jensen (1980), bare quasi-static surface microstrip: 0.01 ≤ W/h ≤ 100 and corrected W/h ≤ 100; 1 ≤ Dk < 128; implementation limit 0 ≤ t/h ≤ 0.3; no mask, dispersion, roughness or etch compensation".into(),
+            description: "Hammerstad–Jensen (1980), bare quasi-static surface microstrip: 0.01 ≤ W/h ≤ 100 and corrected W/h ≤ 100, within the command's trace-width limit; 1 ≤ Dk < 128; implementation limit 0 ≤ t/h ≤ 0.3; no mask, dispersion, roughness or etch compensation".into(),
             checked: false,
             in_range: None,
         }
@@ -118,17 +119,17 @@ impl Microstrip {
         Ok(Self { height_nm, t_over_h: thickness as f64 / height_nm as f64, dk: f64::from(inputs.dk_millionths) / 1e6 })
     }
 
-    /// Bound physical integer-nanometer widths without overflow or rounding at the limits.
-    fn physical_width_bounds(&self) -> (i64, i64) {
+    /// Intersect the physical width limits with the command's `RuleLength` ceiling.
+    fn width_bounds(&self) -> (i64, i64) {
         let h = i128::from(self.height_nm);
         let low = ((h + WIDTH_LIMIT_SCALE - 1) / WIDTH_LIMIT_SCALE) as i64;
-        let high = (h * WIDTH_LIMIT_SCALE).min(i128::from(i64::MAX)) as i64;
+        let high = (h * WIDTH_LIMIT_SCALE).min(i128::from(MAX_CENTER_NM)) as i64;
         (low, high)
     }
 
-    /// Choose forward evaluation or invert only the single-ended width.
+    /// Apply the same width bounds in both modes, then evaluate or invert the single-ended model.
     fn evaluate(&self, inputs: &ResolvedStackInputs) -> Result<(i64, f64), Refusal> {
-        let (low, high) = self.physical_width_bounds();
+        let (low, high) = self.width_bounds();
         let corrected_in_range = |width| self.corrected_ratio(width) <= 100.0;
         match inputs.mode {
             CalculationMode::Forward => {

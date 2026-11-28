@@ -12,6 +12,7 @@ fn stack(height: i64, thickness: i64, dk: u32) -> TestResult<(Session, Impedance
     value["materials"] = json!([material]);
     value["stackup"]["strata"][0]["thickness_nm"] = json!(thickness);
     value["stackup"]["strata"][1]["thickness_nm"] = json!(height);
+    value["stackup"]["strata"][2]["thickness_nm"] = json!(thickness);
     value["stackup"]["strata"][1]["construction"] = json!(Construction::Core { material: Some(mat_ref), glass_construction: None });
     apply_setup(&mut fixture.session, value);
     Ok((fixture.session, forward_request(fixture.top, vec![fixture.bottom], Topology::SurfaceMicrostrip)))
@@ -129,6 +130,62 @@ fn surface_microstrip_inverse_round_trips_at_reported_width() -> TestResult {
     }
     assert_eq!(session.revision(), revision);
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().ok_or("missing final snapshot")?));
+    Ok(())
+}
+
+/// Use a wide stack where the command limit is tighter than either model ratio limit.
+#[test]
+fn surface_microstrip_inverse_respects_forward_width_ceiling() -> TestResult {
+    let (mut session, mut request) = stack(10_000_000, 35_000, 4_200_000)?;
+    let setup = session.project().and_then(|project| project.board_setup()).ok_or("missing board setup")?;
+    let mut changed = serde_json::to_value(setup)?;
+    changed["stackup"]["strata"][1]["thickness_nm"] = json!(10_000_001);
+    apply_setup(&mut session, changed);
+    session.apply("edit.undo", &serde_json::Value::Null)?;
+    assert!(!session.undo.is_empty() && !session.redo.is_empty());
+    let (undo, redo) = (session.undo.clone(), session.redo.clone());
+    let snapshot = session.snapshot().ok_or("missing initial snapshot")?;
+    let revision = session.revision();
+
+    // The last legal forward width is just above 1806 mΩ. One more nanometer
+    // is still inside the model's ratios, but the public command refuses it.
+    let ceiling = crate::schematic::MAX_CENTER_NM;
+    request.width_nm = Some(ceiling);
+    let boundary = query(&mut session, &request)?;
+    assert_eq!(boundary.status, CalculationStatus::Ok);
+    let boundary_z0 = boundary.z0_ohm.ok_or("missing boundary impedance")?;
+    assert!(1.806 < boundary_z0 && boundary_z0 < 1.807, "{boundary_z0}");
+    request.width_nm = Some(ceiling + 1);
+    let params = serde_json::to_value(&request)?;
+    assert!(matches!(session.execute(CALCULATE_IMPEDANCE, &params), Err(crate::CommandError::InvalidParams(reason)) if reason.contains("width_nm")));
+
+    let mut inverse = ImpedanceRequest { mode: CalculationMode::InverseWidth, width_nm: None, ..request.clone() };
+    for target in [1_800, 1_806] {
+        inverse.target_z0_milliohm = Some(target);
+        let refused = query(&mut session, &inverse)?;
+        assert_unsupported(&refused);
+        assert!(refused.range.checked);
+        assert_eq!(refused.range.in_range, Some(false));
+        assert_eq!(refused.inputs.target_z0_milliohm, Some(target));
+    }
+    inverse.target_z0_milliohm = Some(1_807);
+    let solved = query(&mut session, &inverse)?;
+    assert_eq!(solved.status, CalculationStatus::Ok);
+    assert_eq!(solved.inputs.target_z0_milliohm, Some(1_807));
+    let width = solved.width_nm.ok_or("missing solved width")?;
+    assert!(width <= ceiling);
+    let z0 = solved.z0_ohm.ok_or("missing solved impedance")?;
+    assert!((z0 - 1.807).abs() <= 1.807 * 0.001);
+    request.width_nm = Some(width);
+    let forward = query(&mut session, &request)?;
+    assert_eq!(forward.status, CalculationStatus::Ok);
+    assert_eq!(forward.z0_ohm, Some(z0));
+
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().ok_or("missing final snapshot")?));
+    assert_eq!((session.undo.len(), session.redo.len()), (undo.len(), redo.len()));
+    assert!(session.undo.iter().zip(&undo).all(|(after, before)| after.same_entry(before)));
+    assert!(session.redo.iter().zip(&redo).all(|(after, before)| after.same_entry(before)));
     Ok(())
 }
 

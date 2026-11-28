@@ -88,8 +88,8 @@
   Stripline provenance identifies each reference and gap by physical side, with separate heights;
   symmetric stripline requires equal heights. Crossed spans and embedded microstrip (which needs
   the other side's dielectric model) do not reach a solver. For bare surface microstrip, the command
-  estimates single-ended impedance from width or solves width from a target. It reports the assigned
-  solver, range and published fit claims alongside the estimate and marks it unverified. Other
+  estimates single-ended impedance from width or solves width from a target within the same
+  forward width limits. It reports the assigned solver, range and published fit claims alongside the estimate and marks it unverified. Other
   topologies and out-of-range inputs produce no numeric result. An optional `model` input is returned
   separately as `requested_model`; it does not select a solver or change its range or accuracy.
   See [the limits and units](../pcb/board-materials.md#surface-microstrip-estimates).
