@@ -843,8 +843,13 @@ address (replace these example values with your library item's address):
 See [where-used](libraries/native-library-sources.md#find-where-a-revision-is-used) for
 what counts as a use and how to distinguish assignments from board placements.
 
-If a loaded source has a publisher lifecycle assertion, use
-[`library.lifecycle_assertion`](libraries/native-library-sources.md#lifecycle-assertions)
+**File → Project Lifecycle…** shows the project's policies and the parts that
+match their placement-warning states. To adopt an assertion from a loaded
+library, inspect the publishing library ID, assertion ID and exact revision,
+then choose which states should warn before adopting. A matching canvas
+placement still succeeds; look for the warning in the status bar.
+
+From MCP, use [`library.lifecycle_assertion`](libraries/native-library-sources.md#lifecycle-assertions)
 with its exact assertion revision. Pass the returned digest and the project
 revision to `project.adopt_lifecycle`; `dry_run: true` previews the assessment
 without editing. `project.inspect_lifecycle` works offline after adoption. This

@@ -53,6 +53,8 @@
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
+- **File → Project Lifecycle…** inspects exact assertions, adopts a project's placement-warning
+  policy and lists warnings offline; ordinary canvas placement shows matching non-blocking warnings.
 - [source guide](../libraries/native-library-sources.md).
 
 ### Remaining scope

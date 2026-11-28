@@ -354,13 +354,23 @@ sent with `inspect: false` returns only the revision; use
 `project.lifecycle_findings` there. `schematic.paste` and `part.set_selection`
 report no finding either; their parts appear in `project.lifecycle_findings`.
 
+In the editor, **File → Project Lifecycle…** shows current policy mappings and
+placement warnings, even offline. To adopt an assertion, load its publishing
+library, enter the library ID, assertion ID and exact revision, then select
+**Inspect**. Before adopting, choose which states should warn on placement for
+that exact scheme revision. The editor edits the placement action on an existing
+mapping or on the standard mapping; authoring a custom mapping for a new scheme
+uses the command above. Source changes are never automatically adopted.
+
+Ordinary canvas placement shows the same advisory in the status bar without
+stopping the placement tool. Hover over a truncated warning for the full text.
+The placement checks only the newly committed instance, while the warning list
+is queried on demand. A `warn` state never changes placement eligibility.
+
 These are shared engine commands accessible through MCP. A
 [read-only session](../mcp.md) runs the lookup and inspection; adoption returns
-`out_of_scope` there. There is no dedicated
-lifecycle editor or publisher action in this slice. Source changes are never
-automatically adopted. The [project storage contract](../formats/native-project-storage.md#adopted-lifecycle-assessments)
-describes offline pins. Lifecycle metadata never changes placement eligibility;
-a `warn` state only adds the finding above.
+`out_of_scope` there. The [project storage contract](../formats/native-project-storage.md#adopted-lifecycle-assessments)
+describes offline pins.
 
 ## Find where a revision is used
 

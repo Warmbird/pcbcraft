@@ -148,7 +148,7 @@ fn edited(session: &Session, params: &Value, mut selection: Selection) -> Result
 }
 impl Session {
     /// Build an isolated ordinary symbol/assignment transaction, then publish its complete result once.
-    pub(crate) fn place_library_part(&mut self, params: &Value) -> Result<(), CommandError> {
+    pub(crate) fn place_library_part(&mut self, params: &Value) -> Result<u64, CommandError> {
         self.check_revision(params)?;
         let reference = Reference {
             library: params["library"].as_str().unwrap_or_default().into(),
@@ -181,9 +181,8 @@ impl Session {
         if let Some(value) = selection.primary_value() {
             symbol_params["value"] = json!(value);
         }
-        transaction.place_symbol(selection.resolved.schematic_symbol().map_err(CommandError::InvalidParams)?.clone(), &symbol_params)?;
+        let id = transaction.place_symbol(selection.resolved.schematic_symbol().map_err(CommandError::InvalidParams)?.clone(), &symbol_params)?;
         let mut candidate = transaction.open_project()?.clone();
-        let id = candidate.symbols().last().ok_or_else(|| CommandError::InvalidParams("Part placement produced no unit.".into()))?.component;
         // Reuse the project's accepted attribution for an otherwise identical legacy pinned symbol.
         let symbol =
             candidate.components.get(&id).ok_or_else(|| CommandError::InvalidParams("Part instance disappeared.".into()))?.definition.clone();
@@ -198,7 +197,7 @@ impl Session {
         super::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
         crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
         self.change(candidate)?;
-        Ok(())
+        Ok(id)
     }
     /// Pin and assign a selected package through the ordinary assignment validator, without creating geometry.
     fn assign_selected_package(&mut self, id: u64) -> Result<(), CommandError> {
