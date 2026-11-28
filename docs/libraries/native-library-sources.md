@@ -275,10 +275,12 @@ MCP editor; the pane then shows that refusal in place of the review button.
 Previews are read-only and also run in read-only headless sessions.
 
 `library.preview_adoption` reviews the latest loaded symbol or generic-part root
-for the chosen `instances` (a nonempty list of distinct `component-N` IDs).
-Use the `expected_revision` from project inspection. The result lists the exact
-old and new pins, candidate digest and changed text per instance without making
-an edit. Pass the returned `preview` fingerprint with the same parameters to
+for the chosen `instances` (a nonempty list of distinct part instance UUIDs from
+`library.available_revisions`). Use the `expected_revision` from project
+inspection. The result lists the exact old and new pins, candidate digest and
+changed text per instance without making an edit. In both preview and apply
+results, `changes[].part_instance` is a display handle (`component-N`), not an
+API 2 input address. Pass the returned `preview` fingerprint with the same parameters to
 `library.apply_adoption`. It refuses a different change set and otherwise makes
 one revision-checked edit with one Undo step. Both return the change record to
 live and headless MCP even with `inspect: false`.

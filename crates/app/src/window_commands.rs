@@ -190,7 +190,7 @@ mod live {
         Minutes,
         /// A schematic point in nanometres within the coordinate bounds.
         Point,
-        /// Symbol, wire and optional named-net anchor ID lists, as the project's group commands take.
+        /// Schematic selection advertised with UUIDs; the editor validator sees resolved local IDs.
         Selection,
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
@@ -287,12 +287,17 @@ mod live {
                     json!({"type": "object", "properties": {"x_nm": coordinate, "y_nm": coordinate}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
                 }
                 Self::Inspection => {
-                    json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::schema()})
+                    json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::command_schema()})
                 }
                 Self::Selection => {
+                    let uuid = pcbcraft_engine::identity::schematic_uuid_schema();
+                    let ids = json!({"type":"array","uniqueItems":true,"items":uuid});
                     let mut labels = ids.clone();
                     labels["maxItems"] = json!(pcbcraft_engine::net_labels::MAX_LABELS);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut markers = pcbcraft_engine::selection::Selection::marker_schema();
+                    markers["items"]["oneOf"][0]["properties"]["part"] = uuid.clone();
+                    markers["items"]["oneOf"][1]["properties"]["junction"] = uuid;
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "no_connects": markers}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -2491,7 +2496,7 @@ mod live {
         /// share one address path (`window_selection_handles`), each with its own target schema:
         /// version 2 refuses a symbol display handle with `invalid_params` and leaves the selection
         /// alone, version 1 accepts the handle, and version 2 accepts the symbol's UUID with the
-        /// same result.
+        /// same result. The published schemas advertise API 2, not the legacy compatibility path.
         #[test]
         fn live_window_selections_follow_the_stated_address_version() {
             use pcbcraft_engine::board::correspondence::{Source, TerminalTarget};
@@ -2513,6 +2518,27 @@ mod live {
                 pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &request)
             };
             let select = |symbol: &Value| json!({"view":view.0,"items":{"symbols":[symbol],"wires":[]}});
+            let snapshot: Value = serde_json::from_str(include_str!("../../../docs/schemas/command-contracts.json")).unwrap();
+            let catalog = window_catalog();
+            let advertised = |id: &str, pointer: &str| {
+                let entry = catalog.iter().find(|entry| entry["id"] == id).unwrap();
+                let schema = entry["params"].pointer(pointer).unwrap();
+                assert_eq!(schema, snapshot["window_commands"][id]["params"].pointer(pointer).unwrap());
+                schema.clone()
+            };
+            let uuid_schema = pcbcraft_engine::identity::schematic_uuid_schema();
+            for property in [
+                "symbols/items",
+                "wires/items",
+                "net_labels/items",
+                "no_connects/items/oneOf/0/properties/part",
+                "no_connects/items/oneOf/1/properties/junction",
+            ] {
+                assert_eq!(advertised("view.select", &format!("/properties/items/properties/{property}")), uuid_schema);
+            }
+            let prefix = "/properties/targets/items/oneOf";
+            assert_eq!(advertised("view.select_inspection", &format!("{prefix}/0/properties/symbol"))["pattern"], uuid_schema["pattern"]);
+            assert_eq!(advertised("view.select_inspection", &format!("{prefix}/1/properties/footprint"))["pattern"], "^footprint-[1-9][0-9]*$");
 
             let refused = call(&mut app, "view.select", 2, select(&handle)).unwrap_err();
             assert_eq!(refused.code(), "invalid_params", "{refused}");

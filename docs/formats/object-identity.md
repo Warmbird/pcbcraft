@@ -113,8 +113,8 @@ canonical lower-case, hyphenated UUIDs at these positions and refuses display
 IDs. Requests that state command API version 1, or no version, accept either
 form, with identical results for one object; see
 [stating a version](../automation/command-api.md#stating-a-version). A UUID in free text, such as a
-name or value, remains text. The live-window selection commands take either
-form, listed under [Gaps and limits](#gaps-and-limits).
+name or value, remains text. The same version rule applies to live-window
+schematic selection, as described under [Gaps and limits](#gaps-and-limits).
 
 An object a command creates gets a random UUID (version 4) when the edit is
 committed. The project holds it, so undo, redo and saves keep it. Independent
@@ -151,15 +151,13 @@ general byte or depth limit before this scan, so those callers must bound their
 inputs. Temporary parameter copies are separate from the shared identity tables
 retained in Undo.
 
-The live-window selection commands take a UUID or a display `id` at every API
-version: `view.select` for its `symbols`, `wires`, `net_labels` and `no_connects`
-targets (`{"part":…,"terminal":…}` or `{"junction":…}`), and
-`view.select_inspection` for its terminal `symbol`. Their published schemas
-still give the counter patterns; a UUID there is resolved to the same object
-before selection. Pad `footprint` targets keep footprint IDs. `cross_probe`
-likewise accepts a symbol's UUID or display ID. Project commands such as
-`schematic.delete_items` and `schematic.set_no_connect` require UUIDs under
-command API 2.
+Command API 2 and its published schemas require UUIDs in live `view.select`
+for `symbols`, `wires`, `net_labels` and no-connect owners (`part` or
+`junction`), and in `view.select_inspection` for the terminal owner `symbol`.
+Version 1 and unversioned requests also accept display IDs at those positions.
+Pad targets still use `footprint-N` and the pad token: these owners have not
+moved to UUIDs. The separate `cross_probe` tool accepts and returns a symbol
+UUID; see [pin/pad correspondence](pin-pad-correspondence.md).
 
 The kinds without a persistent UUID are footprint instance and library item, plus
 pad, whose token rests on the footprint counter. Footprint counters will follow the

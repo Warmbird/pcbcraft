@@ -16559,6 +16559,10 @@
             "properties": {
               "net_labels": {
                 "items": {
+                  "format": "uuid",
+                  "maxLength": 36,
+                  "minLength": 36,
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                   "type": "string"
                 },
                 "maxItems": 256,
@@ -16572,7 +16576,10 @@
                       "additionalProperties": false,
                       "properties": {
                         "part": {
-                          "pattern": "^component-[1-9][0-9]*$",
+                          "format": "uuid",
+                          "maxLength": 36,
+                          "minLength": 36,
+                          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                           "type": "string"
                         },
                         "terminal": {
@@ -16590,7 +16597,10 @@
                       "additionalProperties": false,
                       "properties": {
                         "junction": {
-                          "pattern": "^junction-[1-9][0-9]*$",
+                          "format": "uuid",
+                          "maxLength": 36,
+                          "minLength": 36,
+                          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                           "type": "string"
                         }
                       },
@@ -16607,6 +16617,10 @@
               },
               "symbols": {
                 "items": {
+                  "format": "uuid",
+                  "maxLength": 36,
+                  "minLength": 36,
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                   "type": "string"
                 },
                 "type": "array",
@@ -16614,6 +16628,10 @@
               },
               "wires": {
                 "items": {
+                  "format": "uuid",
+                  "maxLength": 36,
+                  "minLength": 36,
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                   "type": "string"
                 },
                 "type": "array",
@@ -16712,7 +16730,8 @@
                       "type": "string"
                     },
                     "symbol": {
-                      "pattern": "^symbol-[1-9][0-9]*$",
+                      "format": "uuid",
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                       "type": "string"
                     },
                     "terminal": {

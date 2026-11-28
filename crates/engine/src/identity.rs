@@ -707,6 +707,11 @@ pub(crate) fn handle_kinds(pattern: &str) -> Vec<Kind> {
 /// The public spelling of a permanent schematic UUID.
 pub(crate) const UUID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
+/// JSON schema for the canonical permanent object address required by command API 2.
+pub fn schematic_uuid_schema() -> Value {
+    serde_json::json!({"type":"string","format":"uuid","minLength":36,"maxLength":36,"pattern":UUID_PATTERN})
+}
+
 /// Parse only the canonical lower-case hyphenated form that inspection reports.
 pub(crate) fn parse_uuid(text: &str) -> Option<Uuid> {
     if text.len() != 36 {

@@ -56,7 +56,7 @@ struct Owner {
     label: String,
     target: Value,
     net: Option<Uuid>,
-    anchor: Option<Value>,
+    anchor: Option<Anchor>,
     historical: bool,
 }
 
@@ -223,7 +223,7 @@ impl Edit {
                     label: format!("Net · {label}"),
                     target: json!({"kind":"net","address":address}),
                     net: Some(id),
-                    anchor: Some(row["anchor"].clone()),
+                    anchor: Some(anchor.clone()),
                     historical: false,
                 });
                 // Only a named net can be chosen as a new reference, matching the engine rule.
@@ -265,7 +265,7 @@ impl Edit {
                 !owner.historical
                     && match selected {
                         ClassTarget::Persistent { net, .. } => owner.net == Some(*net),
-                        ClassTarget::Derived { anchor } => owner.anchor.is_some() && owner.anchor == serde_json::to_value(anchor).ok(),
+                        ClassTarget::Derived { anchor } => owner.anchor.as_ref() == Some(anchor),
                     }
             })
         });

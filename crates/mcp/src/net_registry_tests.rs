@@ -494,6 +494,31 @@ fn net_appearance_shares_live_headless_commands_and_rejects_stale_requests() {
     );
 }
 
+/// API 2 can submit a derived appearance reply unchanged, including before promotion.
+#[test]
+fn api_two_derived_appearance_target_round_trips() {
+    let project = legacy_circuit();
+    let anchor = project.inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    let target = json!({"kind":"derived","anchor":anchor});
+    let query = |target: &Value| json!({"version":2,"command":nets::INSPECT_APPEARANCE,"inspect":false,"params":{"target":target}});
+    let params = query(&target);
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":params})).unwrap();
+    assert_eq!(report["status"], "derived");
+    assert_eq!(report["target"], target);
+    assert_eq!(headless.call("engine.execute", query(&report["target"])).unwrap(), report);
+
+    let edit = json!({"version":2,"command":nets::SET_APPEARANCE,"inspect":false,"params":{
+        "target":report["target"],"appearance":{"width_cp":300},"expected_revision":live.session.revision()}});
+    assert_eq!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap(), headless.call("engine.execute", edit).unwrap());
+    let reply = headless.call("engine.execute", query(&report["target"])).unwrap();
+    assert_eq!(reply["status"], "ready");
+    assert_eq!(reply["appearance"]["width_cp"], 300);
+}
+
 /// Read-only discovery supplies typed derived anchors before any persistent ID exists. Both
 /// hosts then promote and bind in one transaction, without a separate promotion history step.
 #[test]

@@ -984,7 +984,7 @@ fn require_object_uuids(schema: &mut Value) -> bool {
             let handle = object.get("type").and_then(Value::as_str) == Some("string")
                 && object.get("pattern").and_then(Value::as_str).is_some_and(|pattern| !identity::handle_kinds(pattern).is_empty());
             if handle {
-                *schema = json!({"type":"string","format":"uuid","minLength":36,"maxLength":36,"pattern":identity::UUID_PATTERN});
+                *schema = identity::schematic_uuid_schema();
                 return true;
             }
             object.values_mut().fold(false, |found, value| require_object_uuids(value) | found)

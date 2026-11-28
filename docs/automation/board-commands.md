@@ -132,10 +132,10 @@ Totals and truncation cover both. These markers record intent without changing
 the real netlist or physical DRC. See the [contract](../schematic/no-connect-markers.md).
 
 Schematic selections may include an optional `no_connects` array of the same
-pin/wire target objects, given by UUID in project commands. `view.select`
-exposes marker selection and, like the rest of that window command, takes the
-owner's UUID or its display ID (`{"part":"component-N","terminal":"1"}` or
-`{"junction":"junction-N"}`); see [object identity](../formats/object-identity.md#gaps-and-limits).
+pin/wire target objects. Under command API 2, both project commands and the
+live `view.select` command require the owner's permanent UUID. API 1 and
+unversioned requests also accept the display ID (`{"part":"component-N","terminal":"1"}`
+or `{"junction":"junction-N"}`); see [object identity](../formats/object-identity.md#gaps-and-limits).
 `view.set_selection_filters` accepts `no_connects`. Passing these targets to
 `schematic.delete_items` removes only the selected markers, or combines them
 with ordinary owner deletion in one undoable transaction. Target validation is
