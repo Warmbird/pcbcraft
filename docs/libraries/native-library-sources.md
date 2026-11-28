@@ -366,10 +366,12 @@ it. Adoption rechecks the inspected assertion and current project before adding
 an Undo step. Source changes are never automatically adopted.
 
 Ordinary canvas placement shows the same advisory in the schematic status bar
-without stopping the placement tool or replacing PCB status. Hover over a
-truncated warning for the full text. The placement checks only the newly
-committed instance, while the warning list is queried on demand. A `warn` state
-never changes placement eligibility.
+without stopping the placement tool or replacing PCB status. It never hides
+another schematic hint: it shows beside the hint of an earlier selection, gives
+way to file operations, and clears on Escape, a new selection, paste, another
+schematic tool or the next edit. Hover over a truncated warning for the full
+text. The placement checks only the newly committed instance, while the warning
+list is queried on demand. A `warn` state never changes placement eligibility.
 
 These are shared engine commands accessible through MCP. A
 [read-only session](../mcp.md) runs the lookup and inspection; adoption returns

@@ -663,8 +663,9 @@ mod tests {
     }
 
     /// Immediately after a warned schematic placement, the advisory remains visible (including
-    /// while Repeat placement stays armed), but yields/clears at the same revision on Escape,
-    /// starting another schematic tool, selecting schematic items, pasting, or running a file job.
+    /// while Repeat placement stays armed, and beside the hint of a selection made before the
+    /// placement), but yields/clears at the same revision on Escape, starting another schematic
+    /// tool, selecting schematic items, pasting, or running a file job.
     #[test]
     fn editor_placement_notice_yields_to_same_revision_schematic_tools_and_escape() {
         let mut h = harness();
@@ -783,17 +784,42 @@ mod tests {
         h.run();
         assert!(!h.state().views.active.schematic.clipboard.active());
 
-        // 4. Starting another non-PlaceSymbol schematic tool (NoConnect) at the same revision
-        //    clears the notice and displays the active tool hint.
+        // A selection made before the placement neither hides the fresh advisory nor is hidden by
+        // it: both show at the same revision, and Escape clears the advisory with the selection.
+        let (symbol_id, reference) = {
+            let project = h.state().session.project().unwrap();
+            let symbol = project.symbols().first().unwrap();
+            (symbol.id(), project.reference(symbol))
+        };
+        h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(symbol_id));
+        h.run();
+        let selected = format!("{reference} selected · R rotate · E edit fields · Del delete");
+        let (rev, notice) = place_warned(&mut h, false, -280.0);
+        assert_eq!(h.state().views.active.schematic.selection.len(), 1);
+        h.get_by_label(selected.as_str());
+        h.get_by_label(notice.as_str());
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().views.active.schematic.selection.is_empty());
+        assert!(h.state().placement_notice.is_none());
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        assert!(h.query_by_label(selected.as_str()).is_none());
+
+        // 4. Another schematic tool armed without a dedicated entry point (as a canvas drag arms
+        //    Move, Field, Reshape or a sheet gesture) retires the notice at the same revision, so
+        //    ending that tool without an edit does not bring the advisory back.
         let (rev, notice) = place_warned(&mut h, false, 200.0);
-        h.state_mut().begin_no_connect();
+        h.state_mut().views.active.schematic.tool = Some(crate::Tool::NoConnect { revision: rev });
         h.run();
         assert_eq!(h.state().session.revision(), rev);
         assert!(h.state().placement_notice.is_none());
         h.get_by_label("No connect · Esc cancel");
         assert!(h.query_by_label(notice.as_str()).is_none());
-        h.key_press(egui::Key::Escape);
+        h.state_mut().views.active.schematic.tool = None;
         h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.query_by_label(notice.as_str()).is_none());
 
         // 5. While a file operation is in progress at the same revision, status_bar prefers
         //    "File operation in progress" over placement_notice even if placement_notice is set.
