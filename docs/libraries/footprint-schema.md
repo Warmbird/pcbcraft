@@ -112,7 +112,7 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
 | `orientation` | Optional in formats 7 through 9 and 18 and forbidden in formats 1, 4, 5 and 6 | Polarity, pin 1 pad and stated zero orientation for assembly |
-| `jumpers` | Optional in format 18; each group has a whole-valued `group` number 1…1,024 and `pads`, 2…1,024 distinct pad numbers | Treat resolved, accepted same-net endpoints in the same placement and group as joined in the ratsnest (and DRC unconnected-pad findings derived from it) |
+| `jumpers` | Optional in format 18; each group has a whole-valued `group` number 1…1,024 and `pads`, 2…1,024 distinct pad numbers | Treat resolved, accepted same-net endpoints in the same placement and group as joined in the ratsnest (and DRC unconnected-pad findings derived from it); report cross-net groups in DRC as `jumper_nets` |
 
 Source strings are nonempty, trimmed and free of control characters. Their UTF-8
 byte limits are 64 for `kind`, 2,048 for `reference` and 1,024 for `locator`.

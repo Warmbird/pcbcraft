@@ -75,7 +75,8 @@ object's reference point for a zone-to-object clearance. Saved board defaults ap
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
 `clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
-`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance` and `courtyard_overlap`.
+`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`
+and `jumper_nets`.
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
 union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while
 disjoint closed outlines still nest by even-odd parity so a cut-out away from an overlap remains
@@ -84,6 +85,11 @@ non-plated hole inside a cut-out also lists the cut-out drawing's UUID after tha
 `courtyard_overlap` lists both footprints and marks a point inside the overlap; touching
 courtyards pass. When unsupported courtyard geometry (circles, arcs, open paths) decided
 the finding by bounds, its message says the comparison is conservative.
+A `jumper_nets` finding is one wire-jumper group of a placed footprint whose pads are on
+different intended nets: its `items` list every pad of the group in sorted order, its `nets`
+name each conflicting net with its terminals (as for a `short`), and `at` marks the first
+netted pad in sorted pad order. It runs on both configured and unconfigured boards and does
+not appear in physical-only copper short queries.
 
 See [fabrication through MCP](../manufacturing/fabrication-mcp.md) for board output.
 

@@ -334,6 +334,6 @@ fn find_root(parent: &mut [usize], mut node: usize) -> usize {
 }
 
 #[cfg(test)]
-mod jumper_tests;
+pub(crate) mod jumper_tests;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -14,7 +14,7 @@ use crate::{
 use serde_json::{Value, json};
 
 /// Two 0.6 mm square surface pads `pitch_nm` apart, optionally joined as jumper group 1.
-fn two_pads(id: &str, pitch_nm: i64, jumper: bool) -> Value {
+pub(crate) fn two_pads(id: &str, pitch_nm: i64, jumper: bool) -> Value {
     let pad = |number: &str, x_nm: i64| {
         json!({"number":number,"center":{"x_nm":x_nm,"y_nm":0},"width_nm":600_000,"height_nm":600_000,
             "rotation":0,"shape":"rectangle","copper":"component_side"})

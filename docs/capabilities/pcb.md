@@ -72,8 +72,9 @@
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
-  clearance to resolved pad contours, width, annular ring, unrouted connections, board edges and
-  courtyard overlap. Findings appear in the results card, canvas and status.
+  wire-jumper net conflicts, clearance to resolved pad contours, width, annular ring, unrouted
+  connections, board edges and courtyard overlap. Findings appear in the results card, canvas and
+  status.
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced

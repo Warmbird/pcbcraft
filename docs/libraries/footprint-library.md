@@ -179,10 +179,13 @@ an unsupported assembly orientation statement is also present.
 The ratsnest treats resolved, accepted endpoints in the same net, placement and
 jumper group as already joined, so no airwire is drawn between them and DRC
 unconnected-pad findings (which consume ratsnest lines) clear once any member is
-connected. This does not change router, copper topology, or clearance/short
-checks. Board inspection lists `jumpers` only for placements whose pinned
-definitions have groups. Groups do not connect different nets, and design checks
-do not yet report a group whose pads are on different nets.
+connected. This does not change router, copper topology, or physical
+clearance/short checks. Board inspection lists `jumpers` only for placements
+whose pinned definitions have groups. Groups do not connect different nets: the
+design check reports each placed jumper group whose pads have distinct intended
+nets as one `jumper_nets` finding naming the nets, terminals and group pads (on
+both configured and unconfigured boards; physical-only copper short queries omit
+internal jumpers).
 
 ## Definition and placement contract
 

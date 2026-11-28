@@ -74,8 +74,9 @@ more of its pads inside the part. The Footprint Editor authors and lists the
 groups. The ratsnest treats resolved, accepted endpoints in the same placement,
 net and jumper group as joined, which also clears DRC unconnected-pad findings
 between those pads because DRC consumes the ratsnest lines. Router, copper
-topology, and clearance/short checks are unchanged; design checks do not yet
-report groups that span nets.
+topology, and clearance/physical-short checks are unchanged. Design checks
+report each placed jumper group whose pads have different intended nets as one
+`jumper_nets` finding.
 
 [Plated footprint slots](../libraries/footprint-library.md#definition-and-placement-contract)
 are authored and inspected independently from the copper land. The board shows
