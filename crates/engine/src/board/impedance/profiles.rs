@@ -79,8 +79,23 @@ pub struct Layer {
     pub dimensions: Option<Dimensions>,
 }
 
-/// A versioned board record. The only supported status is target-only: no dimensions,
-/// declared references or nominal target certify electrical behavior.
+/// Engine-owned warning, not a measurement or a qualification.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+enum Status {
+    #[serde(rename = "stale")]
+    Stale,
+}
+
+impl<'de> Deserialize<'de> for Status {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "stale" => Ok(Self::Stale),
+            other => Err(serde::de::Error::unknown_variant(other, &["stale"])),
+        }
+    }
+}
+
+/// A board-owned target and its declared geometry.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -93,6 +108,8 @@ pub struct Profile {
     /// dimensions. The binding lives with the board because each board has its own stack.
     #[serde(default, deserialize_with = "optional_profile_ids", skip_serializing_if = "Option::is_none")]
     pub classes: Option<Vec<Uuid>>,
+    #[serde(default, deserialize_with = "crate::persistence::present", skip_serializing_if = "Option::is_none")]
+    status: Option<Status>,
 }
 
 impl Profile {
@@ -104,7 +121,16 @@ impl Profile {
 
     /// Start a target-only draft with a fresh stable identity and no layer declarations.
     pub fn new_target(name: String, target: Target) -> Result<Self, CommandError> {
-        Ok(Self { id: crate::fresh_id()?, name, target, layers: Vec::new(), classes: None })
+        Ok(Self { id: crate::fresh_id()?, name, target, layers: Vec::new(), classes: None, status: None })
+    }
+
+    /// Has a physical edit invalidated this profile's stack context?
+    pub fn is_stale(&self) -> bool {
+        self.status.is_some()
+    }
+
+    pub(crate) fn mark_stale(&mut self) {
+        self.status = Some(Status::Stale);
     }
 
     /// Bound class identities; an unbound profile has none.
@@ -120,6 +146,8 @@ pub struct Binding {
     pub profile: Uuid,
     pub name: String,
     pub layers: BTreeMap<Uuid, Dimensions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<Status>,
 }
 
 /// Index one canonical board snapshot's class bindings. Only matched profiles materialize
@@ -160,6 +188,7 @@ impl BindingIndex {
                         let profile = &profiles[index];
                         Arc::new(Binding {
                             profile: profile.id,
+                            status: profile.status,
                             name: profile.name.clone(),
                             layers: profile.layers.iter().filter_map(|row| Some((row.signal, row.dimensions.clone()?))).collect(),
                         })
@@ -168,6 +197,41 @@ impl BindingIndex {
             })
             .collect()
     }
+}
+
+/// Index unchanged physical runs once per setup proposal. Endpoints in the same run
+/// bound an identical inclusive slice, even if edits elsewhere shifted its position.
+/// A row without a reference has no narrower span than the whole stack.
+pub(crate) fn affected_profiles(profiles: &[Profile], before: &BoardSetup, after: &BoardSetup) -> BTreeSet<Uuid> {
+    let old = &before.stackup().strata;
+    let new = &after.stackup().strata;
+    if profiles.is_empty() || old == new {
+        return BTreeSet::new();
+    }
+    let positions: BTreeMap<_, _> = new.iter().enumerate().filter_map(|(i, s)| match s {
+        Stratum::Copper { layer, .. } => Some((*layer, i)),
+        _ => None,
+    }).collect();
+    let mut runs = BTreeMap::new();
+    let mut previous: Option<(usize, usize)> = None;
+    let mut run = 0;
+    for (i, s) in old.iter().enumerate() {
+        let Stratum::Copper { layer, .. } = s else { continue };
+        let Some(&j) = positions.get(layer).filter(|&&j| new[j] == *s) else {
+            previous = None;
+            continue;
+        };
+        if !previous.is_some_and(|(a,b)| j.checked_sub(b) == Some(i-a) && old[a..=i] == new[b..=j]) {
+            run += 1;
+        }
+        runs.insert(*layer, run);
+        previous = Some((i,j));
+    }
+    profiles.iter().filter(|profile| profile.layers.iter().any(|row| {
+        let signal = runs.get(&row.signal);
+        signal.is_none() || (row.reference_above.is_none() && row.reference_below.is_none()) ||
+            [row.reference_above, row.reference_below].into_iter().flatten().any(|layer| runs.get(&layer) != signal)
+    })).map(|profile| profile.id).collect()
 }
 
 /// Refuse class bindings that name no class in the project catalog. Kept apart from `validate`
@@ -479,6 +543,7 @@ async fn prepare(source: Source, params: Value) -> Result<PreparedProfiles, Comm
     let Some(rows) = value.as_array().filter(|rows| rows.len() <= MAX_PROFILES) else {
         return Err(CommandError::InvalidParams(format!("profiles must be an array with no more than {MAX_PROFILES} entries")));
     };
+    let existing: BTreeMap<_, _> = project.board.impedance_profiles.iter().map(|profile| (profile.id, profile.status)).collect();
     let mut profiles = Vec::<Profile>::with_capacity(rows.len());
     for row in rows {
         yield_unit().await;
@@ -493,7 +558,12 @@ async fn prepare(source: Source, params: Value) -> Result<PreparedProfiles, Comm
                 crate::net_classes::MAX_CLASSES
             )));
         }
-        profiles.push(Profile::deserialize(row).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
+        if row.get("status").is_some() {
+            return Err(CommandError::InvalidParams("impedance profile status is read-only".into()));
+        }
+        let mut profile = Profile::deserialize(row).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+        profile.status = existing.get(&profile.id).copied().flatten();
+        profiles.push(profile);
     }
     canonicalize(&mut profiles, project.board.setup.as_ref()).map_err(CommandError::InvalidParams)?;
     validate_bindings(&profiles, &project.net_classes).map_err(CommandError::InvalidParams)?;

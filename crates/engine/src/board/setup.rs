@@ -837,6 +837,12 @@ impl Session {
             super::impedance::validate(&project.board.impedance_profiles, Some(&setup)).map_err(CommandError::InvalidParams)?;
             let mut project = project.clone();
             let board = std::sync::Arc::make_mut(&mut project.board);
+            let affected = super::impedance::affected_profiles(&board.impedance_profiles, before, &setup);
+            for profile in &mut board.impedance_profiles {
+                if affected.contains(&profile.id) {
+                    profile.mark_stale();
+                }
+            }
             board.setup = Some(setup);
             if silk_changed {
                 board.silkscreen = silkscreen;

@@ -27,8 +27,17 @@ pub struct SetupChanges {
     pub renumbered_layers: Vec<LayerPosition>,
     pub affected_objects: Vec<AffectedObject>,
     pub affected_groups: Vec<super::groups::UserLayerGroup>,
+    /// Profiles whose declared electrical context would be stale after this stack edit.
+    pub stale_impedance_profiles: Vec<StaleImpedanceProfile>,
     /// Memberships discarded during normalization, keyed by proposed group UUID.
     pub pruned_group_memberships: Vec<super::groups::PrunedGroupMembership>,
+}
+
+/// Identify an affected impedance profile in the setup review without changing its dimensions.
+#[derive(Debug, Serialize)]
+pub struct StaleImpedanceProfile {
+    pub id: Uuid,
+    pub name: String,
 }
 
 /// A surviving copper layer whose one-based physical position changes.
@@ -223,6 +232,7 @@ fn changes(
         })
         .map(|l| l.id)
         .collect();
+    let affected = crate::board::impedance::affected_profiles(&project.board.impedance_profiles, before, after);
     let mut report = SetupChanges {
         removed_layers: before.layers().iter().filter(|l| !after.layers().iter().any(|n| n.id == l.id)).cloned().collect(),
         added_layers: after.layers().iter().filter(|l| !before.layers().iter().any(|n| n.id == l.id)).cloned().collect(),
@@ -234,6 +244,13 @@ fn changes(
             .collect(),
         affected_objects: Vec::new(),
         affected_groups: before.stackup.layer_groups.iter().filter(|group| !after.stackup.layer_groups.contains(group)).cloned().collect(),
+        stale_impedance_profiles: project
+            .board
+            .impedance_profiles
+            .iter()
+            .filter(|profile| affected.contains(&profile.id))
+            .map(|profile| StaleImpedanceProfile { id: profile.id, name: profile.name.clone() })
+            .collect(),
         pruned_group_memberships,
     };
     let mut budget = ReportSize::new(MAX_CHANGES_BYTES);

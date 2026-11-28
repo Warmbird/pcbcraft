@@ -152,6 +152,31 @@ fn board_setup_cannot_move_a_declared_reference_to_the_wrong_side() {
     assert_eq!(s.inspect()["project"]["boards"][0]["impedance_profiles"], before["project"]["boards"][0]["impedance_profiles"]);
 }
 
+/// Changing a disjoint dielectric does not mark the other profile; a layer rename
+/// and an unreferenced material edit do not mark either profile.
+#[test]
+fn stack_review_only_marks_profiles_with_affected_spans() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut session, _, records) = fixture();
+    set(&mut session, &records)?;
+    let mut setup = serde_json::to_value(session.project().and_then(|p| p.board_setup()).ok_or("expected board setup")?)?;
+    setup["layers"][0]["name"] = json!("Display label only");
+    setup["materials"] = json!([{"id":Uuid::from_u128(98),"revision":1,"name":"Unused","family":"Core"}]);
+    let reply = session.execute(crate::PREVIEW_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()}))?;
+    assert_eq!(reply["board_setup_preview"]["can_apply"], true);
+    assert_eq!(reply["board_setup_preview"]["changes"]["stale_impedance_profiles"], json!([]));
+    session.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()}))?;
+    setup["stackup"]["strata"][5]["construction"] = json!({"kind":"core","material":{"id":Uuid::from_u128(98),"revision":1}});
+    let reply = session.execute(crate::PREVIEW_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()}))?;
+    assert_eq!(reply["board_setup_preview"]["can_apply"], true);
+    assert_eq!(reply["board_setup_preview"]["changes"]["stale_impedance_profiles"], json!([{"id":records[1]["id"],"name":records[1]["name"]}]));
+    session.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()}))?;
+    let inspect = session.inspect();
+    let profiles = &inspect["project"]["boards"][0]["impedance_profiles"];
+    assert_eq!(profiles[0]["status"], "stale");
+    assert!(profiles[1].get("status").is_none());
+    Ok(())
+}
+
 #[test]
 fn persisted_profiles_require_the_new_header_and_a_nonempty_valid_catalog() {
     let (mut s, _, records) = fixture();

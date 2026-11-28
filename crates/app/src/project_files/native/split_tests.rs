@@ -988,17 +988,22 @@ fn legacy_board_save_migrates_once_and_groups_keep_the_current_format() {
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&cleared_docs[&path]).unwrap()["format"], CURRENT_BOARD_FORMAT);
 }
 
-/// Current impedance boards, with and without class bindings, keep their exact source bytes
+/// Current impedance boards, with class bindings, stale profiles, or neither, keep their exact source bytes
 /// when the project is saved without edits.
 #[test]
 fn impedance_board_format_keeps_unedited_native_bytes() {
     use pcbcraft_engine::{
-        INITIALIZE_BOARD_SETUP,
+        INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP,
         board::impedance,
         net_classes,
-        persistence::{IMPEDANCE_BINDING_BOARD_FORMAT, IMPEDANCE_BOARD_FORMAT},
+        persistence::{IMPEDANCE_BINDING_BOARD_FORMAT, IMPEDANCE_BOARD_FORMAT, STALE_IMPEDANCE_BOARD_FORMAT},
     };
-    for (bound, format) in [(false, IMPEDANCE_BOARD_FORMAT), (true, IMPEDANCE_BINDING_BOARD_FORMAT)] {
+    for (bound, stale, format) in [
+        (false, false, IMPEDANCE_BOARD_FORMAT),
+        (true, false, IMPEDANCE_BINDING_BOARD_FORMAT),
+        (false, true, STALE_IMPEDANCE_BOARD_FORMAT),
+        (true, true, STALE_IMPEDANCE_BOARD_FORMAT),
+    ] {
         let mut s = session();
         apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
         let mut profile = json!({"id":uuid::Uuid::from_u128(1),"name":"Target 50",
@@ -1007,7 +1012,15 @@ fn impedance_board_format_keeps_unedited_native_bytes() {
             apply(&mut s, net_classes::CREATE, json!({"name":"Fifty ohm","rules":{}}));
             profile["classes"] = json!([s.project().unwrap().net_classes().definitions.iter().find(|class| class.name == "Fifty ohm").unwrap().id]);
         }
+        let mut setup = s.inspect()["project"]["board"]["setup"].clone();
+        if stale {
+            profile["layers"] = json!([{"signal":setup["stackup"]["strata"][0]["layer"],"reference_below":setup["stackup"]["strata"][2]["layer"]}]);
+        }
         apply(&mut s, impedance::SET, json!({"profiles":[profile]}));
+        if stale {
+            setup["stackup"]["strata"][1]["thickness_nm"] = json!(230_000);
+            apply(&mut s, SET_BOARD_SETUP, json!({"setup":setup}));
+        }
         let path = s.project().unwrap().board_document_path().unwrap();
         let mut source = encode_documents(s.snapshot().unwrap()).unwrap();
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&source[&path]).unwrap()["format"], format);

@@ -15,7 +15,7 @@ use pcbcraft_engine::{
     Project, Session,
     persistence::{
         CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT,
-        IMPEDANCE_BINDING_BOARD_FORMAT, IMPEDANCE_BOARD_FORMAT, project_board_path,
+        IMPEDANCE_BINDING_BOARD_FORMAT, IMPEDANCE_BOARD_FORMAT, STALE_IMPEDANCE_BOARD_FORMAT, project_board_path,
     },
 };
 
@@ -58,7 +58,10 @@ fn has_document_format(documents: &Documents, path: &str, expected: &str) -> boo
 
 /// Boards with and without impedance profiles or their class bindings all have a current write header.
 fn has_current_board_format(documents: &Documents, path: &str) -> bool {
-    matches!(document_format(documents, path).as_deref(), Some(CURRENT_BOARD_FORMAT | IMPEDANCE_BOARD_FORMAT | IMPEDANCE_BINDING_BOARD_FORMAT))
+    matches!(
+        document_format(documents, path).as_deref(),
+        Some(CURRENT_BOARD_FORMAT | IMPEDANCE_BOARD_FORMAT | IMPEDANCE_BINDING_BOARD_FORMAT | STALE_IMPEDANCE_BOARD_FORMAT)
+    )
 }
 
 /// Reuse the full source only when its managed documents use current write formats.

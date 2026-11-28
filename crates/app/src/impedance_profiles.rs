@@ -97,8 +97,14 @@ impl Draft {
     }
 
     fn submit(&mut self, session: &Session, preview: bool) -> Result<(), CommandError> {
+        let mut profiles = json!(self.profiles);
+        if let Some(rows) = profiles.as_array_mut() {
+            for row in rows.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+                row.remove("status"); // Engine-owned; never submit it as an authored field.
+            }
+        }
         let job = session.prepare_impedance_profiles(json!({
-            "board": self.board.board, "expected_revision": self.revision, "profiles": self.profiles, "dry_run": preview
+            "board": self.board.board, "expected_revision": self.revision, "profiles": profiles, "dry_run": preview
         }))?;
         self.pending.submit(Request { id: u64::from(preview), job });
         Ok(())
@@ -144,6 +150,9 @@ impl Draft {
         });
         let (before, rest) = self.profiles.split_at_mut(self.selected);
         let Some((profile, after)) = rest.split_first_mut() else { return changed };
+        if profile.is_stale() {
+            ui.label("Stale: the physical stack changed. Review this profile's declared dimensions.");
+        }
         if !self.classes.is_empty() {
             let owners: HashMap<_, _> =
                 before.iter().chain(after.iter()).flat_map(|p| p.bound_classes().iter().map(move |&id| (id, p.name.as_str()))).collect();
