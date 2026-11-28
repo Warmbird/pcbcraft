@@ -247,6 +247,43 @@ fn selective_relink_preserves_accepted_unplaced_assignment() {
     assert_eq!(residual["changes"]["blockers"], json!([{"kind":"missing_package","component":deferred}]));
 }
 
+/// Partial Apply restores the placed relink's assignment without moving its footprint or touching the deferred link.
+#[test]
+fn selective_relink_preserves_accepted_placed_assignment() {
+    let mut session = initialized();
+    let [accepted_old, deferred_old]: [u64; 2] = session.project().unwrap().components.keys().copied().collect::<Vec<_>>().try_into().unwrap();
+    let project = session.project().unwrap();
+    let old_index = project.board.by_component[&accepted_old];
+    let mut footprint = project.board.footprints()[old_index].clone();
+    let deferred_footprint = project.board.footprints()[project.board.by_component[&deferred_old]].clone();
+    let mut expected = project.package_assignments()[&accepted_old].clone();
+    let accepted = replace_part(&mut session, accepted_old, "R1");
+    let deferred = replace_part(&mut session, deferred_old, "R2");
+    footprint.component = accepted;
+    expected.component = accepted;
+
+    let report = recovery(&mut session);
+    assert_eq!(
+        report["changes"]["components"],
+        json!([
+            {"kind":"relinked","previous_part_instance":accepted_old,"component":accepted},
+            {"kind":"relinked","previous_part_instance":deferred_old,"component":deferred}
+        ])
+    );
+    let choices = &report["change_choices"];
+    assert_ne!(choices[0]["id"], choices[1]["id"]);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[choices[1]["id"]]}));
+
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let project = decode_documents(&docs).unwrap();
+    assert_eq!(project.package_assignments().get(&accepted), Some(&expected));
+    assert!(!project.package_assignments().contains_key(&deferred));
+    assert_eq!(project.board.footprints()[project.board.by_component[&accepted]], footprint);
+    assert_eq!(project.board.footprints()[project.board.by_component[&deferred_old]], deferred_footprint);
+    assert!(!project.board.by_component.contains_key(&accepted_old));
+    assert!(!project.board.by_component.contains_key(&deferred));
+}
+
 /// Turning off a relink leaves its prior ID, package and accepted connectivity intact.
 #[test]
 fn relink_choice_can_be_deferred_with_dependent_net_changes() {

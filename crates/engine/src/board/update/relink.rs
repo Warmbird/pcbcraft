@@ -17,8 +17,8 @@ pub(super) fn unique_designators<'a>(parts: impl IntoIterator<Item = (u64, &'a s
 
 /// Match only orphaned accepted parts to unmatched live parts. Both designators
 /// must be unique in their whole source, and recovery must preserve the pinned
-/// symbol, terminals, package and mapping. A different terminal set or explicit
-/// package remains ordinary update work, not authority to move correspondence.
+/// symbol, terminals, package and mapping. A different terminal set or package,
+/// or a native Part without a selected package, remains ordinary update work.
 pub(super) fn pairs(project: &Project, accepted: &Baseline, desired: &mut BTreeMap<u64, Package>) -> BTreeMap<u64, u64> {
     // Relinking requires captured display names; do not derive them from remapped IDs.
     if accepted.nets.iter().any(|net| net.display_name.is_none()) {
@@ -36,9 +36,14 @@ pub(super) fn pairs(project: &Project, accepted: &Baseline, desired: &mut BTreeM
         {
             continue;
         }
-        let (Some(previous), Some(current)) = (accepted.components.get(&old), project.components.get(&new).map(|part| &part.definition)) else {
+        let (Some(previous), Some(live_part)) = (accepted.components.get(&old), project.components.get(&new)) else {
             continue;
         };
+        // A native Part's missing package is explicit intent, not a lost choice.
+        if live_part.part.as_ref().is_some_and(|selection| selection.package.is_none()) {
+            continue;
+        }
+        let current = &live_part.definition;
         let Some(package) = &previous.package else { continue };
         if package.library.is_none()
             || previous.library != current.library

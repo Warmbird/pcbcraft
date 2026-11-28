@@ -852,7 +852,8 @@ fn validate_predecessor(project: &Project, accepted: &Baseline) -> Result<(), St
 }
 
 /// Publish physical changes into a detached project. Recovered links keep the
-/// footprint IDs used by board-local geometry; a subset retains deferred intent.
+/// footprint IDs used by board-local geometry. A subset restores missing
+/// assignments for accepted relinks, while retaining deferred intent.
 fn install_candidate(project: &Project, proposed: &Baseline, preserve_intent: bool, recovered: &BTreeMap<u64, u64>) -> Result<Project, String> {
     let mut next = project.clone();
     let board = Arc::make_mut(&mut next.board);
@@ -904,13 +905,11 @@ fn install_candidate(project: &Project, proposed: &Baseline, preserve_intent: bo
             project.components.contains_key(id) && !project.component_is_board_eligible(*id)
         }
     });
-    // In a subset, a historical package must not become live intent unless the
-    // user accepted its relink. An unplaced recovery has no placement to supply
-    // that package, so materialize it only when there is no authored assignment.
+    // In a subset, restore a historical assignment only for an accepted relink.
+    // Library update and where-used queries need the assignment even when placed.
     if preserve_intent {
         for &id in recovered.values() {
-            if !board.by_component.contains_key(&id)
-                && let Entry::Vacant(entry) = board.assignments.entry(id)
+            if let Entry::Vacant(entry) = board.assignments.entry(id)
                 && let Some(assignment) =
                     proposed.components.get(&id).and_then(|part| part.package.as_ref()).and_then(|package| package.assignment(id))
             {

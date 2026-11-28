@@ -113,13 +113,16 @@ from the live project can pair with a board-eligible live part not already in
 accepted state. The designator must match exactly (including case), be unique
 on both sides and have no `?` placeholder. The pinned symbol revision must
 match and any explicitly chosen package and mapping must equal the accepted
-ones. Recovery requires pinned packages and captured net display names.
-Other parts remain ordinary update rows; recovery does not infer a new
-package or guess between duplicate matches. A `relinked` change gives
+ones. A native Part with no selected package remains an ordinary addition
+with a missing-package blocker; recovery does not override that choice.
+Recovery requires pinned packages and captured net display names and does not
+guess between duplicate matches. A `relinked` change gives
 `previous_part_instance` and the live `component`; its accepted metadata is
 shown under the live component key for comparison. Changed nets that touch
 that link share its choice. Apply retains the existing footprint ID, pose,
 package, lock and board-local geometry, and adopts the new schematic address.
+An accepted relink also restores a missing package assignment at that address,
+whether placed or unplaced; deferred links keep their prior state.
 The accepted links use the existing saved records; the recovery option itself
 is not saved.
 
