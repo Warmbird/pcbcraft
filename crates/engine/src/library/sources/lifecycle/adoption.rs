@@ -1,7 +1,7 @@
 //! Project-owned exact pins and policy, adopted atomically through the shared command path.
 
 use super::{Assertion, Disposition, Key, OnPlace, Policy, Reference};
-use crate::{Command, CommandError, Param, ParamKind, Session};
+use crate::{Command, CommandError, Param, ParamKind, Project, Session, persistence::DocumentsEncoder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -120,6 +120,16 @@ impl Assessments {
         Ok(bytes)
     }
 
+    /// Share bounded policy records with the editor without constructing an inspection reply.
+    pub fn policies(&self) -> impl Iterator<Item = &Arc<Policy>> {
+        self.policies.values()
+    }
+
+    /// Count adopted assertions without enumerating them.
+    pub fn assessment_count(&self) -> usize {
+        self.assertions.len()
+    }
+
     /// Refuse duplicate targets/addresses, orphaned or duplicate policies and unbounded data before adoption.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_BYTES {
@@ -197,41 +207,209 @@ fn address(params: &Value) -> Result<Reference, CommandError> {
     })
 }
 
+/// Incremental check of the canonical pretty encoding and strict reader for each exact record.
+/// Its fixed envelope is the `Stored` object (two arrays); global uniqueness, policy ownership
+/// and count invariants are enforced by `adopting` before any record is written.
+struct StorageCheck {
+    length: usize,
+    assertions: std::vec::IntoIter<Arc<Assertion>>,
+    policies: std::vec::IntoIter<Arc<Policy>>,
+    phase: u8,
+    first: bool,
+}
+
+impl StorageCheck {
+    /// Capture immutable record handles without serializing any record.
+    fn new(assessments: &Assessments) -> Self {
+        let Stored { assertions, policies } = assessments.stored();
+        Self { length: b"{\n  \"assertions\": [".len(), assertions: assertions.into_iter(), policies: policies.into_iter(), phase: 0, first: true }
+    }
+
+    /// Check one exact record and count its bytes, including serde's two-level array indent.
+    fn record<T: Serialize + for<'a> Deserialize<'a> + PartialEq>(&mut self, row: &T) -> Result<(), String> {
+        let encoded = serde_json::to_vec_pretty(row).map_err(|error| error.to_string())?;
+        let super::Object(decoded): super::Object<T> = serde_json::from_slice(&encoded).map_err(|error| error.to_string())?;
+        if &decoded != row {
+            return Err("A lifecycle record did not round trip".into());
+        }
+        self.length += usize::from(!self.first) + 5 + encoded.len() + 4 * encoded.split(|byte| *byte == b'\n').skip(1).count();
+        self.first = false;
+        self.bound()
+    }
+
+    /// Stop before the native byte limit can be exceeded.
+    fn bound(&self) -> Result<(), String> {
+        if self.length > MAX_BYTES { Err("Project lifecycle data exceeds 4 MiB".into()) } else { Ok(()) }
+    }
+
+    /// Check one record or finish one array, returning true when both arrays are complete.
+    fn step(&mut self) -> Result<bool, String> {
+        match self.phase {
+            0 => {
+                if let Some(row) = self.assertions.next() {
+                    self.record(row.as_ref())?;
+                } else {
+                    self.length += 3 * usize::from(!self.first) + b"],\n  \"policies\": [".len();
+                    self.phase = 1;
+                    self.first = true;
+                }
+            }
+            1 => {
+                if let Some(row) = self.policies.next() {
+                    self.record(row.as_ref())?;
+                } else {
+                    self.length += 3 * usize::from(!self.first) + b"]\n}\n".len();
+                    self.bound()?;
+                    self.phase = 2;
+                }
+            }
+            _ => {}
+        }
+        Ok(self.phase == 2)
+    }
+}
+
+/// A detached metadata-only adoption. Each step validates at most one bounded native record.
+/// Dropping the job or its result never edits the project.
+pub struct AdoptionJob {
+    result: Option<PreparedAdoption>,
+    storage: Option<StorageCheck>,
+    documents: Option<DocumentsEncoder>,
+}
+
+/// A validated adoption, usable only once and bound to its originating session and snapshot.
+#[derive(Debug)]
+pub struct PreparedAdoption {
+    identity: Arc<()>,
+    source: Arc<Project>,
+    revision: u64,
+    assertion: Arc<Assertion>,
+    params: Value,
+    report: Value,
+    candidate: Option<Arc<Project>>,
+}
+
+impl std::fmt::Debug for AdoptionJob {
+    /// Do not format the captured project or candidate as part of editor diagnostics.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdoptionJob").field("validating", &self.storage.is_some()).finish_non_exhaustive()
+    }
+}
+
+impl AdoptionJob {
+    /// A codec error permanently retires the candidate, even if a caller retries `step`.
+    pub fn step(&mut self) -> Result<Option<PreparedAdoption>, CommandError> {
+        match self.check_batch() {
+            Ok(true) => Ok(self.result.take()),
+            Ok(false) => Ok(None),
+            Err(error) => {
+                self.storage = None;
+                self.documents = None;
+                self.result = None;
+                Err(CommandError::InvalidParams(error))
+            }
+        }
+    }
+
+    /// Validate one lifecycle record, then advance the shared native writer in bounded record
+    /// batches. The writer enforces aggregate project byte and document counts. On native this
+    /// runs on the adoption worker, including the final independent reopen check. The browser
+    /// uses the same incremental writer as Save, and checks only the changed lifecycle payload
+    /// with the strict reader rather than synchronously decoding the unchanged documents.
+    fn check_batch(&mut self) -> Result<bool, String> {
+        if let Some(storage) = &mut self.storage {
+            if storage.step()? {
+                self.storage = None;
+            }
+            return Ok(false);
+        }
+        if let Some(encoder) = &mut self.documents {
+            let Some(_encoded) = encoder.step(256)? else { return Ok(false) };
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::persistence::decode_documents(&_encoded)?;
+            self.documents = None;
+        }
+        Ok(true)
+    }
+}
+
 impl Session {
-    /// Decode and adopt through the revision-checked edit path, or return the same proposed change without committing.
-    pub(crate) fn adopt_lifecycle(&mut self, params: &Value) -> Result<Value, CommandError> {
-        crate::check_params(&COMMANDS[0], params)?;
-        self.check_revision(params)?;
+    /// Check authority and pin the exact inspected assertion before scheduling any storage work.
+    pub fn prepare_lifecycle_adoption(&self, params: Value) -> Result<AdoptionJob, CommandError> {
+        self.authorize_command(ADOPT)?;
+        crate::check_params(&COMMANDS[0], &params)?;
+        self.check_revision(&params)?;
         let fail = CommandError::InvalidParams;
-        let assertion = self.libraries().lifecycle_assertion(&address(params)?).map_err(fail)?.clone();
+        let assertion = self.libraries().lifecycle_assertion(&address(&params)?).map_err(fail)?.clone();
         if params["digest"].as_str() != Some(assertion.digest().map_err(fail)?.as_str()) {
             return Err(fail("Lifecycle assertion content changed; inspect the exact revision and retry".into()));
         }
         self.libraries().item(&assertion.target).map_err(fail)?;
         let policy = params.get("policy").map(|value| Policy::from_value(value.clone())).transpose().map_err(fail)?;
-        let old = self.open_project()?;
+        let old = self.project.clone().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let candidate = old.lifecycle.adopting(assertion.clone(), policy).map_err(fail)?;
         let changed = candidate != *old.lifecycle;
         let policy_changed = candidate.policies != old.lifecycle.policies;
         let dry_run = params["dry_run"] == true;
-        let mut report = json!({"target":assertion.target,"before":old.lifecycle.assertion(&assertion.target).map(|old| &old.address),
+        let report = json!({"target":assertion.target,"before":old.lifecycle.assertion(&assertion.target).map(|old| &old.address),
             "after":assertion.address,"disposition_before":old.lifecycle.disposition(&assertion.target),
             "disposition_after":candidate.disposition(&assertion.target),"changed":changed,"policy_changed":policy_changed,"dry_run":dry_run});
-        if changed {
-            let mut project = old.clone();
-            project.lifecycle = Arc::new(candidate);
-            let (prepared, highest) = self.prepare_change(project)?;
-            let prepared = self.retain_allocation_watermark(Arc::new(prepared));
-            // Refuse this explicit adoption before publishing if it would make the project
-            // exceed native storage limits or fail to reopen; ordinary Save does not run an adoption check.
-            let encoded = crate::persistence::encode_documents(prepared.clone()).map_err(fail)?;
-            crate::persistence::decode_documents(&encoded).map_err(fail)?;
-            if !dry_run {
-                self.publish_change(prepared, highest);
+        // The lifecycle document is independent of electrical preparation, but native storage
+        // also has aggregate limits. Check the complete encoding before either Apply or Preview.
+        let storage = changed.then(|| StorageCheck::new(&candidate));
+        let next = changed.then(|| Arc::new(Project { lifecycle: Arc::new(candidate), ..Project::clone(&old) }));
+        let documents = next.as_ref().map(|next| DocumentsEncoder::new(next.clone()));
+        let candidate = if dry_run { None } else { next };
+        Ok(AdoptionJob {
+            result: Some(PreparedAdoption {
+                identity: self.clearance_identity.clone(),
+                source: old,
+                revision: self.revision(),
+                assertion,
+                params,
+                report,
+                candidate,
+            }),
+            storage,
+            documents,
+        })
+    }
+
+    /// Publish one validated candidate only if the exact snapshot and inspected source still match.
+    /// A preview, no-op, stale snapshot or changed source cannot add a history step.
+    pub fn commit_lifecycle_adoption(&mut self, mut prepared: PreparedAdoption) -> Result<Value, CommandError> {
+        self.authorize_command(ADOPT)?;
+        if prepared.revision != self.revision()
+            || !Arc::ptr_eq(&prepared.identity, &self.clearance_identity)
+            || self.project.as_ref().is_none_or(|project| !Arc::ptr_eq(&prepared.source, project))
+        {
+            return Err(CommandError::StaleRevision { current: self.revision() });
+        }
+        let fail = CommandError::InvalidParams;
+        let current = self.libraries().lifecycle_assertion(&prepared.assertion.address).map_err(fail)?;
+        // The captured content was digest-checked at admission. Equal immutable contents
+        // guarantee the same digest even if an unrelated library registration changed.
+        if !Arc::ptr_eq(current, &prepared.assertion) && current != &prepared.assertion {
+            return Err(fail("Lifecycle assertion content changed; inspect the exact revision and retry".into()));
+        }
+        self.libraries().item(&current.target).map_err(fail)?;
+        if let Some(candidate) = prepared.candidate {
+            // No object IDs or non-lifecycle fields changed; the source already owns its watermark.
+            self.publish_change(candidate, prepared.revision);
+            self.report_committed(ADOPT, &prepared.params);
+        }
+        prepared.report["revision"] = json!(self.revision());
+        Ok(prepared.report)
+    }
+
+    /// Drive the same checked transaction synchronously for command clients without an editor.
+    pub(crate) fn adopt_lifecycle(&mut self, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.prepare_lifecycle_adoption(params.clone())?;
+        loop {
+            if let Some(prepared) = job.step()? {
+                return self.commit_lifecycle_adoption(prepared);
             }
         }
-        report["revision"] = json!(self.revision());
-        Ok(report)
     }
 
     /// Report adopted publisher content and the project mapping without requiring live sources.
