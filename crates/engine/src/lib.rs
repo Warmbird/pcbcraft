@@ -4224,12 +4224,7 @@ impl Session {
             return self.unroute_connection(params);
         }
         if id == part_instances::EDIT_VALUES {
-            let before = self.revision;
-            let result = self.run_part_value_edits(params)?;
-            if self.revision != before {
-                self.report_committed(id, params);
-            }
-            return Ok(result);
+            return self.run_part_value_edits(params);
         }
         let request_params = params;
         let resolved = self.resolve_object_uuids(id, params)?;
@@ -4411,6 +4406,10 @@ impl Session {
             self.set_part_fields(params)?;
             return Ok(self.revision);
         }
+        if id == part_instances::EDIT_VALUES {
+            self.run_part_value_edits(params)?;
+            return Ok(self.revision);
+        }
         if board::track::preparation::can_prepare_copper_edit(id, params) {
             self.edit_tracks(id, params)?;
             return Ok(self.revision);
@@ -4475,10 +4474,6 @@ impl Session {
         if id == board::teardrop::EDIT_TEARDROPS {
             self.edit_teardrops(params)?;
             return Ok(self.revision());
-        }
-        if id == part_instances::EDIT_VALUES {
-            self.run_part_value_edits(params)?;
-            return Ok(self.revision);
         }
         // A read-only query that needs no project: accepted like `execute`, changing nothing.
         if id == sheets::page::LIST_TEMPLATES {

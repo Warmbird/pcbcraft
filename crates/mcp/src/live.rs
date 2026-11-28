@@ -393,6 +393,17 @@ fn dispatch_editor(
                     Ok(())
                 });
             }
+            if id == pcbcraft_engine::part_instances::EDIT_VALUES {
+                check_deferred_version(id, params)?;
+                return editor.session().edit_part_values_with_commit(&params["params"], |reply, effectful| {
+                    check_execute_reply_size(request, reply, reply_limit)
+                        .map_err(|_| Failure::new(ErrorCode::CapExceeded, "Part value report exceeds the live reply limit; no edit was applied."))?;
+                    if effectful {
+                        authorize()?;
+                    }
+                    Ok(())
+                });
+            }
             if !is_window_command(id) {
                 let result = call_session(editor.session(), method, params)?;
                 if matches!(id, "edit.undo" | "edit.redo") {
@@ -604,6 +615,37 @@ mod reply_size_tests {
         assert_eq!(editor.0.revision(), revision + 1);
         editor.0.apply("edit.undo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+    }
+
+    /// A refused reply or commit authorization leaves every part value and the snapshot untouched.
+    #[test]
+    fn part_value_reply_and_authority_are_checked_before_publication() -> Result<(), Failure> {
+        use pcbcraft_engine::{PLACE_RESISTOR, part_instances::EDIT_VALUES};
+
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({}))?;
+        editor.0.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":editor.0.revision()}))?;
+        let before = editor.0.inspect();
+        let part = &before["project"]["components"][0]["uuid"];
+        let project = editor.0.project().map(|p| p.id());
+        let revision = editor.0.revision();
+        let request = |dry_run| {
+            json!({"method":"engine.execute","params":{"command":EDIT_VALUES,"inspect":false,"params":{
+                "project":project,"expected_revision":revision,"edits":[{"part":part,"value":"22k"}],"dry_run":dry_run}}})
+        };
+        let deny = || Err(Failure::new(ErrorCode::Cancelled, "test host refused publication"));
+        let preview = call_editor_with_package_commit(&mut editor, &request(true), deny)?;
+        assert_eq!(preview["count"], 1);
+        assert_eq!(preview["revision"], revision);
+        let oversized = call_editor_with_commit_limit(&mut editor, &request(false), 1, deny);
+        assert!(matches!(oversized, Err(ref err) if err.code() == ErrorCode::CapExceeded.as_str()));
+        let denied = call_editor_with_package_commit(&mut editor, &request(false), deny);
+        assert!(matches!(denied, Err(ref err) if err.code() == ErrorCode::Cancelled.as_str()));
+        assert_eq!(editor.0.inspect(), before);
+        let applied = call_editor(&mut editor, &request(false))?;
+        assert_eq!(applied["changes"], preview["changes"]);
+        assert_eq!(applied["revision"], revision + 1);
+        Ok(())
     }
 
     /// Package completion enforces the exact live frame cap before publication and on dry runs,

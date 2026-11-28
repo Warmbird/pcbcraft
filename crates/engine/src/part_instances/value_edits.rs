@@ -51,19 +51,31 @@ fn primary_requirement(part: &PartInstance) -> Option<&crate::library::parts::Re
 }
 
 impl Session {
+    /// Run the value edit without a host-specific reply or publication check.
+    pub(crate) fn run_part_value_edits(&mut self, params: &Value) -> Result<Value, CommandError> {
+        self.edit_part_values_with_commit(params, |_, _| Ok(()))
+    }
+
     /// Resolve only the supplied physical part IDs, then use the same transaction staging
     /// for preview and apply. Normal field validation supplies the canonical value; omitted
     /// metadata, layout and pose remain untouched. Each placed part needs only one unit.
     /// Refuse power markers because changing their value can rename a global net. The rows
     /// therefore leave net topology alone, so nets are reconciled once for the whole batch
-    /// against the live snapshot rather than once per row.
-    pub(crate) fn run_part_value_edits(&mut self, params: &Value) -> Result<Value, CommandError> {
+    /// against the live snapshot rather than once per row. The host sees the final reply
+    /// before publication and can refuse it without changing the snapshot or history.
+    pub fn edit_part_values_with_commit<E: From<CommandError>>(
+        &mut self,
+        params: &Value,
+        check_reply: impl FnOnce(&Value, bool) -> Result<(), E>,
+    ) -> Result<Value, E> {
+        self.authorize_command(EDIT_VALUES)?;
+        self.refuse_stale(EDIT_VALUES, params)?;
         self.validate_project_command(EDIT_VALUES, params)?;
         let dry_run =
             params.get("dry_run").and_then(Value::as_bool).ok_or_else(|| CommandError::InvalidParams("dry_run must be a boolean".into()))?;
         let project = self.open_project()?;
         if params.get("project").and_then(Value::as_str).and_then(identity::parse_uuid) != Some(project.id()) {
-            return Err(CommandError::NotFound("unknown project UUID".into()));
+            return Err(CommandError::NotFound("unknown project UUID".into()).into());
         }
         let edits = params.get("edits").and_then(Value::as_array).ok_or_else(|| CommandError::InvalidParams("edits must be an array".into()))?;
         let edits: Vec<_> = edits.iter().map(cell).collect();
@@ -89,11 +101,11 @@ impl Session {
             let (id, value) =
                 edit.ok_or_else(|| row_error(index, CommandError::InvalidParams("each edit needs only a part UUID and a value string".into())))?;
             if !seen.insert(id) {
-                return Err(row_error(index, CommandError::InvalidParams(format!("part instance {id} appears more than once"))));
+                return Err(row_error(index, CommandError::InvalidParams(format!("part instance {id} appears more than once"))).into());
             }
             let part = parts.get(&id).ok_or_else(|| row_error(index, CommandError::NotFound(format!("unknown part instance {id}"))))?;
             if part.definition.power_terminal().is_some() {
-                return Err(row_error(index, CommandError::InvalidParams("power-marker values name global nets".into())));
+                return Err(row_error(index, CommandError::InvalidParams("power-marker values name global nets".into())).into());
             }
             let (sheet, unit) =
                 units.get(&part.ordinal).ok_or_else(|| row_error(index, CommandError::NotFound(format!("part instance {id} has no placed unit"))))?;
@@ -126,10 +138,15 @@ impl Session {
                 }
             }
         }
-        if !dry_run && let Some(candidate) = staged {
+        let apply = staged.filter(|_| !dry_run);
+        let revision = apply.as_ref().map_or(self.revision(), |p| (self.revision() + 1).max(p.highest_id()));
+        let reply = json!({"revision":revision,"dry_run":dry_run,"count":changes.len(),"changes":changes});
+        check_reply(&reply, apply.is_some())?;
+        if let Some(candidate) = apply {
             self.publish_staged_transaction(candidate);
+            self.report_committed(EDIT_VALUES, params);
         }
-        Ok(json!({"revision":self.revision(),"dry_run":dry_run,"count":changes.len(),"changes":changes}))
+        Ok(reply)
     }
 }
 
