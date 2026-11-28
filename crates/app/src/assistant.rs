@@ -562,10 +562,15 @@ impl Assistant {
                 self.chat.answer_agent(*key, option);
             }
             chat::Source::Tool { command, .. } => {
-                if answer == Answer::AlwaysAllow {
+                let answer = if answer != Answer::AlwaysAllow {
+                    answer
+                } else if chat::permits_remembered_approval(command) {
                     let command = command.clone();
                     self.remember(&command);
-                }
+                    answer
+                } else {
+                    Answer::Deny
+                };
                 self.answers.push((approval, answer));
             }
         }
@@ -626,17 +631,24 @@ impl Assistant {
         for approval in &self.chat.approvals {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.strong(&approval.title);
-                if !approval.detail.is_empty() {
+                if let chat::Source::Tool { command, .. } = &approval.source
+                    && command == pcbcraft_engine::APPLY_TRANSACTION
+                {
+                    ScrollArea::vertical().id_salt(approval.id).max_height(180.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&approval.detail).monospace()).wrap());
+                    });
+                } else if !approval.detail.is_empty() {
                     ui.label(dim(&approval.detail));
                 }
                 ui.horizontal_wrapped(|ui| match &approval.source {
-                    chat::Source::Tool { .. } => {
+                    chat::Source::Tool { command, .. } => {
                         if pcbcraft_chrome::controls::button(ui, "Allow").clicked() {
                             answered = Some((approval.id, Answer::Allow));
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Always allow")
-                            .on_hover_text("Allow this command for this agent from now on")
-                            .clicked()
+                        if chat::permits_remembered_approval(command)
+                            && pcbcraft_chrome::controls::button(ui, "Always allow")
+                                .on_hover_text("Allow this command for this agent from now on")
+                                .clicked()
                         {
                             answered = Some((approval.id, Answer::AlwaysAllow));
                         }
@@ -1302,6 +1314,53 @@ mod chat_tests {
             harness.run_steps(2);
             worker.join().unwrap_or_else(|_| Err("worker panicked".into()))
         })
+    }
+
+    /// Ask mode discloses a later, different edit past the ordinary summary and cannot grant a
+    /// permanent approval; declining the whole request preserves the live snapshot.
+    #[test]
+    fn ask_transaction_discloses_later_target_and_deny_preserves_project() -> Result<(), Box<dyn std::error::Error>> {
+        use pcbcraft_engine::{APPLY_TRANSACTION, SET_PLACEMENT_ORIGIN, SET_SYMBOL_FIELDS};
+        let (mut harness, _script, endpoint) = harness_with_agent()?;
+        harness.state_mut().assistant.settings.agents.ai_permissions = Mode::Ask;
+        let session = &mut harness.state_mut().session;
+        session.apply(pcbcraft_engine::board::identity::CREATE_BOARD, &json!({"expected_revision":session.revision()}))?;
+        let revision = session.revision();
+        let before = session.snapshot().unwrap();
+        let board = before.board_target().unwrap().board;
+        let symbol = session.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+        assert!(symbol.as_str().is_some_and(|id| id.starts_with("symbol-")));
+        open_turn(&mut harness);
+        let mut steps = vec![json!({"command":SET_SYMBOL_FIELDS,"params":{"symbol":symbol,"reference":"R1","value":"12k"}}); 4];
+        steps.push(json!({"command":SET_PLACEMENT_ORIGIN,"params":{"board":board,"origin":{"kind":"point","x_nm":500,"y_nm":600}}}));
+        let params = json!({"command":APPLY_TRANSACTION,"inspect":false,"params":{"expected_revision":revision,"steps":steps}});
+        assert!(!params["params"].to_string().chars().take(300).collect::<String>().contains(SET_PLACEMENT_ORIGIN));
+        assert_eq!(super::gate(Mode::Ask, "engine.execute", Some(APPLY_TRANSACTION), |_| true), Verdict::Ask);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(10);
+                remote.call("engine.execute", params)
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // The host draws the Assistant before serving chat requests, so a queued card
+            // can exist in app state before its controls appear in the accessibility tree.
+            while harness.query_by_label("Deny").is_none() && !worker.is_finished() && Instant::now() < deadline {
+                harness.run_steps(1);
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(harness.query_by_label("Deny").is_some(), "the transaction approval card did not render");
+            let card = harness.state().assistant.chat.approvals.first().expect("rendered transaction approval must be pending");
+            assert!(card.detail.contains("5 steps (scroll to review all)"));
+            assert!(
+                card.detail.lines().any(|line| line.starts_with("5. ") && line.contains(SET_PLACEMENT_ORIGIN) && line.contains(&board.to_string()))
+            );
+            assert!(harness.query_by_label("Always allow").is_none());
+            click(&mut harness, "Deny");
+            assert_eq!(worker.join().unwrap().unwrap_err().code(), "denied");
+        });
+        assert_eq!(harness.state().session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &harness.state().session.snapshot().unwrap()));
+        Ok(())
     }
 
     /// Replies stream into the conversation as Markdown; the agent's questions about PCBCraft's

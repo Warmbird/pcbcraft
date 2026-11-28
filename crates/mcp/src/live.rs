@@ -132,6 +132,7 @@ impl Remote {
     /// A connect or send failure reports `connection_failed`; a lost or unreadable reply
     /// reports `no_reply`. Either can follow a delivered request, so inspect before retrying.
     fn request(&self, method: &str, params: Value) -> Result<Value, Failure> {
+        crate::backend::check_request_budget(method, &params)?;
         // An older editor ignores new fields on engine.execute. It refuses this distinct
         // method instead, so a pinned edit never runs without a version check.
         let method = if method == "engine.execute" && !params["version"].is_null() { VERSIONED_EXECUTE } else { method };

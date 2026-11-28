@@ -135,7 +135,7 @@ pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, always: impl
     if matches!(command, "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.cancel") {
         return Verdict::Run;
     }
-    if always(command) || pcbcraft_engine::headless_only(command) {
+    if (permits_remembered_approval(command) && always(command)) || pcbcraft_engine::headless_only(command) {
         return Verdict::Run;
     }
     match mode {
@@ -144,6 +144,11 @@ pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, always: impl
         Mode::Edits if asks_under_edits(command) => Verdict::Ask,
         Mode::Edits => Verdict::Run,
     }
+}
+
+/// A grant for a command name cannot cover the changing scope of a whole transaction.
+pub(super) fn permits_remembered_approval(command: &str) -> bool {
+    command != pcbcraft_engine::APPLY_TRANSACTION
 }
 
 /// Commands that touch files, replace the project or close a window: they ask even under Edits.
