@@ -952,3 +952,518 @@ fn first_board_setup_rejects_invalid_fields_without_creating_ownership() {
     let target = h.state().session.project().unwrap().board_target().unwrap();
     assert_eq!(h.state().session.project().unwrap().board_view(target).unwrap().silkscreen().text_height_nm, 2_000_000);
 }
+
+/// UTC timestamps emitted for IPC-2581 export headers match strict YYYY-MM-DDTHH:MM:SSZ.
+#[test]
+fn utc_timestamp_formatting_matches_ipc2581_pattern() {
+    assert_eq!(profiles::utc_timestamp_from_unix(0), "1970-01-01T00:00:00Z");
+    assert_eq!(profiles::utc_timestamp_from_unix(1_709_164_800), "2024-02-29T00:00:00Z");
+    assert_eq!(profiles::utc_timestamp_from_unix(1_767_225_600), "2026-01-01T00:00:00Z");
+}
+
+/// Seed a 6-layer board with complete thicknesses, tolerances and sourced material reports so
+/// strict IPC-2581 export succeeds without invented dimensions.
+fn exportable_ipc_harness(width: f32) -> (Harness<'static, PcbApp>, String) {
+    let mut h = harness(width);
+    let rev = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":6,"expected_revision":rev}));
+    assert!(h.state().message.is_none());
+    let mut setup = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    let material = Material::new("Synthetic laminate".into()).unwrap();
+    let reference = material.reference();
+    let mut material_json = json!(material);
+    material_json["dielectric"] = json!([{"dk_millionths":4_200_001,"df_millionths":15_001,"frequency_hz":1_000_000_000_u64,"basis":"typical","source":{"document":"Synthetic report"}}]);
+    material_json["tg"] = json!([{"temperature_milli_c":170_001,"method":"dsc","basis":"measured","source":{"document":"Synthetic report"}}]);
+    setup["materials"] = json!([material_json]);
+    for (index, stratum) in setup["stackup"]["strata"].as_array_mut().unwrap().iter_mut().enumerate() {
+        if index.is_multiple_of(2) {
+            stratum["thickness_nm"] = json!(35_001);
+            stratum["thickness_tolerance_nm"] = json!(100);
+            stratum["role"] = json!(if index == 4 { "plane" } else { "signal" });
+            stratum["base_copper"] = json!({"weight_milli_oz":1001});
+        } else {
+            stratum["thickness_nm"] = json!(200_003);
+            stratum["thickness_tolerance_nm"] = json!(1001);
+            stratum["construction"] = json!({"kind":"core","material":reference});
+        }
+    }
+    setup["stackup"]["finished_thickness_nm"] = json!(1_210_021);
+    setup["stackup"]["finished_thickness_tolerance_nm"] = json!(100_001);
+    let rev = h.state().session.revision();
+    h.state_mut().run(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":rev}));
+    assert!(h.state().message.is_none());
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let rev = h.state().session.revision();
+    let xml = h
+        .state_mut()
+        .session
+        .execute(
+            pcbcraft_engine::board::stack_exchange::EXPORT_STACKUP_IPC2581,
+            &json!({"board":board,"timestamp":"2026-01-01T00:00:00Z","expected_revision":rev}),
+        )
+        .unwrap()["ipc2581"]["xml"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (h, xml)
+}
+
+/// Produce a modified IPC-2581 XML with thicker top copper and an external material spec so
+/// preview stages warnings and transient reported material properties.
+fn modified_foreign_ipc_xml(h: &Harness<'_, PcbApp>, xml: &str) -> String {
+    let mat = &h.state().session.project().unwrap().board_setup().unwrap().materials()[0];
+    let spec_id = format!("material-{}-r{}", mat.id, mat.revision);
+    xml.replacen("thickness=\"0.035001\"", "thickness=\"0.036001\"", 1)
+        .replacen("overallThickness=\"1.210021\"", "overallThickness=\"1.211021\"", 1)
+        .replace(&spec_id, "external-material")
+}
+
+/// IPC-2581 UI import/export stages previews without mutating the board, adopts via Apply +
+/// plan_token with single-step Undo, revokes tokens on Discard/Cancel, and keeps export
+/// refusals inside the form without opening a file dialog.
+#[test]
+fn ipc2581_import_preview_apply_undo_discard_and_export_errors() {
+    // 1. Uninitialized board disables IPC-2581 controls; default board refuses strict export in-form.
+    let mut h = harness(1200.);
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Import IPC-2581…").accesskit_node().is_disabled());
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…").accesskit_node().is_disabled());
+    click(&mut h, "Apply board setup");
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    click(&mut h, "Export IPC-2581…");
+    assert!(!h.state().board_profile_files.busy());
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    assert!(edit.error.as_deref().is_some_and(|e| e.contains("strict IPC-2581 export requires specified")));
+    click(&mut h, "Cancel");
+
+    // 2. Full exportable 6-layer board: stage preview, verify read-only, discard, re-stage, Apply, Undo.
+    let (mut h, xml) = exportable_ipc_harness(1200.);
+    let original = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let foreign_xml = modified_foreign_ipc_xml(&h, &xml);
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::IpcImported(foreign_xml.clone()))).unwrap();
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+    assert!(h.state().session.board_setup_preview().is_some());
+    h.get_by_label("IPC-2581 preview");
+    h.get_by_label("6 copper layers (11 strata)");
+    h.get_by_label("Reported (not stored)");
+    click(&mut h, "Discard IPC-2581 preview");
+    assert!(h.state().session.board_setup_preview().is_none());
+    h.get_by_label("IPC-2581 preview discarded.");
+
+    // Re-import and Apply via plan_token, then Undo.
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::IpcImported(foreign_xml.clone()))).unwrap();
+    h.run();
+    assert!(h.state().session.board_setup_preview().is_some());
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.project().unwrap().board_setup().unwrap().stackup().strata[0].thickness_nm(), Some(36_001));
+    click(&mut h, "Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+
+    // Cancel revokes an active IPC-2581 preview token cleanly.
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::IpcImported(foreign_xml.clone()))).unwrap();
+    h.run();
+    assert!(h.state().session.board_setup_preview().is_some());
+    click(&mut h, "Cancel");
+    assert!(h.state().session.board_setup_preview().is_none());
+
+    // Stale revision rejects late IPC-2581 import; export completion reports unmapped fields.
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    edit.ipc_export_unmapped = vec!["layer.id".into()];
+    send.send(Ok(profile_io::Outcome::IpcExported)).unwrap();
+    h.run();
+    h.get_by_label("IPC-2581 stackup exported. Unmapped fields: layer.id.");
+
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    h.state_mut().run("project.rename", &json!({"name":"Changed while importing IPC"}));
+    send.send(Ok(profile_io::Outcome::IpcImported(foreign_xml))).unwrap();
+    h.run();
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    assert!(edit.error.as_deref().is_some_and(|e| e.contains("project or view changed")));
+    click(&mut h, "Cancel");
+}
+
+/// Visual state `open`: Profiles page on an initialized board with IPC-2581 controls enabled.
+#[test]
+fn ipc2581_shot_open() {
+    let (mut h, _xml) = exportable_ipc_harness(1200.);
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    h.get_by_label("IPC-2581 stackup");
+    assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Import IPC-2581…").accesskit_node().is_disabled());
+    assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…").accesskit_node().is_disabled());
+}
+
+/// Visual state `filled`: Profiles page with a staged IPC-2581 preview showing warnings and
+/// transient reported-not-stored material values.
+#[test]
+fn ipc2581_shot_filled() {
+    let (mut h, xml) = exportable_ipc_harness(1200.);
+    let foreign_xml = modified_foreign_ipc_xml(&h, &xml);
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::IpcImported(foreign_xml))).unwrap();
+    h.run();
+    h.get_by_label("IPC-2581 preview");
+    h.get_by_label("Reported (not stored)");
+}
+
+/// Visual state `error`: Profiles page showing an in-form IPC-2581 export refusal.
+#[test]
+fn ipc2581_shot_error() {
+    let mut h = harness(1200.);
+    click(&mut h, "Board setup");
+    click(&mut h, "Apply board setup");
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    click(&mut h, "Export IPC-2581…");
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    assert!(edit.error.as_deref().is_some_and(|e| e.contains("strict IPC-2581 export requires specified")));
+}
+
+/// Visual state `empty`: Profiles page on an uninitialized board with IPC-2581 buttons disabled.
+#[test]
+fn ipc2581_shot_empty() {
+    let mut h = harness(1200.);
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Import IPC-2581…").accesskit_node().is_disabled());
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…").accesskit_node().is_disabled());
+}
+
+/// Visual state `keyboard-focus`: Profiles page with keyboard focus inside the IPC-2581 stackup
+/// name field.
+#[test]
+fn ipc2581_shot_keyboard_focus() {
+    let (mut h, _xml) = exportable_ipc_harness(1200.);
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    replace(&mut h, "IPC-2581 stackup name", "MainStack");
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::TextInput, "IPC-2581 stackup name").value().as_deref(), Some("MainStack"));
+}
+
+/// Export IPC-2581 exports the board's applied setup, so it disables while unapplied draft
+/// edits or a staged IPC-2581 preview are pending and re-enables once reverted, discarded or
+/// applied.
+#[test]
+fn ipc2581_export_disables_until_draft_changes_are_applied_or_discarded() {
+    let (mut h, xml) = exportable_ipc_harness(1200.);
+    let foreign_xml = modified_foreign_ipc_xml(&h, &xml);
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…").accesskit_node().is_disabled());
+
+    // Editing a layer name makes the draft diverge from the applied setup and disables Export.
+    page(&mut h, "Board editor layers");
+    let original_top = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Layer name Top").value().unwrap();
+    replace(&mut h, "Layer name Top", "SignalTop");
+    page(&mut h, "Profiles");
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…").accesskit_node().is_disabled());
+
+    // Reverting the edit restores agreement with the applied setup and re-enables Export.
+    page(&mut h, "Board editor layers");
+    replace(&mut h, "Layer name Top", &original_top);
+    page(&mut h, "Profiles");
+    assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…").accesskit_node().is_disabled());
+
+    // Staging an IPC-2581 preview disables Export until discarded or applied.
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::IpcImported(foreign_xml))).unwrap();
+    h.run();
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…").accesskit_node().is_disabled());
+
+    click(&mut h, "Discard IPC-2581 preview");
+    assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…").accesskit_node().is_disabled());
+    click(&mut h, "Cancel");
+}
+
+/// An unapplicable IPC-2581 preview (removing an occupied copper layer) surfaces the preview
+/// refusal and affected object count immediately, disables Apply while unchanged, and never
+/// tells the user to click Apply to adopt.
+#[test]
+fn ipc2581_preview_surfaces_refusal_and_affected_objects_before_apply() {
+    let (mut h, mut xml) = exportable_ipc_harness(1200.);
+    let inner = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().nth(1).unwrap().layer;
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": inner,
+            "width_nm": 200_000,
+            "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0}],
+            "expected_revision": rev,
+        }),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let ranges: Vec<_> = xml
+        .match_indices("<StackupLayer ")
+        .skip(1)
+        .take(4)
+        .map(|(start, _)| {
+            let close = "</StackupLayer>";
+            start..(start + xml[start..].find(close).unwrap() + close.len())
+        })
+        .collect();
+    assert_eq!(ranges.len(), 4);
+    for range in ranges.into_iter().rev() {
+        xml.replace_range(range, "");
+    }
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::IpcImported(xml))).unwrap();
+    h.run();
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    let refusal = {
+        let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+        let preview = edit.ipc_preview.as_ref().expect("preview");
+        assert!(!preview.can_apply);
+        assert_eq!(preview.affected_object_count, 1);
+        let refusal = preview.refusal.as_deref().expect("refusal").to_owned();
+        assert_eq!(edit.error.as_deref(), Some(refusal.as_str()));
+        assert!(edit.ipc_notice.as_deref().is_some_and(|n| !n.contains("Click Apply board setup to adopt")));
+        refusal
+    };
+    h.get_by_label("Apply status");
+    h.get_by_label(&format!("Cannot apply as staged: {refusal}"));
+    h.get_by_label("Affected objects");
+    h.get_by_label("1 board object is affected by this stackup change.");
+    assert!(h.query_by_label("IPC-2581 stackup staged for review. Click Apply board setup to adopt.").is_none());
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Apply board setup").accesskit_node().is_disabled());
+    click(&mut h, "Discard IPC-2581 preview");
+    assert!(h.state().session.board_setup_preview().is_none());
+    assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Apply board setup").accesskit_node().is_disabled());
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    assert!(edit.error.is_none());
+    click(&mut h, "Cancel");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Large accepted IPC-2581 reported-property lists are capped per frame in the preview card
+/// with an explicit remaining-count summary instead of creating unbounded label widgets.
+#[test]
+fn ipc2581_preview_bounds_displayed_reported_properties() {
+    let (mut h, xml) = exportable_ipc_harness(1200.);
+    let mat = &h.state().session.project().unwrap().board_setup().unwrap().materials()[0];
+    let spec_id = format!("material-{}-r{}", mat.id, mat.revision);
+    let foreign = xml.replace(&spec_id, "external-material");
+    let extra: String = (1..=197).map(|i| format!("<Property value=\"4.{:06}\"/>", 100_000 + i)).collect();
+    let many_props = foreign.replacen("</Spec>", &format!("<Dielectric type=\"DIELECTRIC_CONSTANT\">{extra}</Dielectric></Spec>"), 1);
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::IpcImported(many_props))).unwrap();
+    h.run();
+    let (first, last_visible, first_hidden) = {
+        let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+        let preview = edit.ipc_preview.as_ref().expect("preview");
+        assert_eq!(preview.reported_properties.len(), 200);
+        (
+            preview.reported_properties[0].clone(),
+            preview.reported_properties[profiles::MAX_DISPLAYED_REPORTED_PROPERTIES - 1].clone(),
+            preview.reported_properties[profiles::MAX_DISPLAYED_REPORTED_PROPERTIES].clone(),
+        )
+    };
+    h.get_by_label(&first);
+    h.get_by_label(&last_visible);
+    assert!(h.query_by_label(&first_hidden).is_none());
+    h.get_by_label(&format!("… and {} more reported properties.", 200 - profiles::MAX_DISPLAYED_REPORTED_PROPERTIES));
+    click(&mut h, "Cancel");
+}
+
+/// Owned Board defaults and Net classes saves inside Board setup refresh a staged IPC-2581
+/// preview token against the new revision instead of leaving Apply stuck on a stale token,
+/// while a succeeded Apply over pending rule drafts clears the session preview cleanly.
+#[test]
+fn ipc2581_preview_refreshes_across_owned_rule_saves() {
+    for width in [1200., 700.] {
+        let (mut h, xml) = exportable_ipc_harness(width);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let foreign_xml = modified_foreign_ipc_xml(&h, &xml);
+
+        click(&mut h, "Board setup");
+        page(&mut h, "Profiles");
+        let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+        let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+        edit.profile_ticket = Some(ticket);
+        send.send(Ok(profile_io::Outcome::IpcImported(foreign_xml.clone()))).unwrap();
+        h.run();
+        let (token_0, warnings_0, reported_0) = {
+            let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+            let preview = edit.ipc_preview.as_ref().expect("preview");
+            assert!(preview.can_apply);
+            (preview.plan_token.clone(), preview.warnings.clone(), preview.reported_properties.clone())
+        };
+        assert_eq!(h.state().session.board_setup_preview().unwrap().plan_token.to_string(), token_0);
+
+        page(&mut h, "Board defaults");
+        click(&mut h, "Use built-in defaults");
+        replace(&mut h, "Copper clearance", "0.4 mm");
+        click(&mut h, "Apply board defaults");
+        assert!(matches!(h.state().dialog, Dialog::BoardSetup(_)));
+        let token_1 = {
+            let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+            let preview = edit.ipc_preview.as_ref().expect("refreshed preview after defaults");
+            assert!(preview.can_apply);
+            assert_ne!(preview.plan_token, token_0);
+            assert_eq!(preview.warnings, warnings_0);
+            assert_eq!(preview.reported_properties, reported_0);
+            assert!(edit.error.is_none());
+            preview.plan_token.clone()
+        };
+        assert_eq!(h.state().session.board_setup_preview().unwrap().plan_token.to_string(), token_1);
+
+        page(&mut h, "Net classes");
+        click(&mut h, "New class");
+        replace(&mut h, "Class name", "Signal");
+        click(&mut h, "Copper clearance");
+        replace(&mut h, "Copper clearance value", "0.35 mm");
+        click(&mut h, "Save class");
+        assert!(matches!(h.state().dialog, Dialog::BoardSetup(_)));
+        let token_2 = {
+            let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+            let preview = edit.ipc_preview.as_ref().expect("refreshed preview after net class");
+            assert!(preview.can_apply);
+            assert_ne!(preview.plan_token, token_1);
+            assert_eq!(preview.warnings, warnings_0);
+            assert_eq!(preview.reported_properties, reported_0);
+            assert!(edit.error.is_none());
+            preview.plan_token.clone()
+        };
+        assert_eq!(h.state().session.board_setup_preview().unwrap().plan_token.to_string(), token_2);
+
+        page(&mut h, "Profiles");
+        h.get_by_label("IPC-2581 preview");
+        h.get_by_label("Reported (not stored)");
+        click(&mut h, "Apply board setup");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(h.state().session.board_setup_preview().is_none());
+        let project = h.state().session.project().unwrap();
+        assert_eq!(project.board_setup().unwrap().stackup().strata[0].thickness_nm(), Some(36_001));
+        assert_eq!(project.boards().next().unwrap().effective_rules().values.clearance_nm, 400_000);
+        assert_eq!(project.net_classes().definitions[0].name, "Signal");
+        for _ in 0..3 {
+            h.state_mut().run("edit.undo", &json!({}));
+            h.run();
+        }
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+        // Apply board setup while a Board defaults draft is still pending must not recreate a
+        // dangling session preview token.
+        click(&mut h, "Board setup");
+        page(&mut h, "Profiles");
+        let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+        let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+        edit.profile_ticket = Some(ticket);
+        send.send(Ok(profile_io::Outcome::IpcImported(foreign_xml))).unwrap();
+        h.run();
+        page(&mut h, "Board defaults");
+        click(&mut h, "Use built-in defaults");
+        replace(&mut h, "Copper clearance", "0.45 mm");
+        page(&mut h, "Profiles");
+        click(&mut h, "Apply board setup");
+        assert!(matches!(h.state().dialog, Dialog::BoardSetup(_)));
+        assert_eq!(h.state().session.project().unwrap().board_setup().unwrap().stackup().strata[0].thickness_nm(), Some(36_001));
+        assert!(h.state().session.board_setup_preview().is_none());
+        let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+        assert!(edit.ipc_preview.is_none());
+        click(&mut h, "Cancel");
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+
+    // An unapplicable IPC-2581 preview stays blocked after an owned Board defaults save and
+    // revokes its refreshed token on Discard.
+    let (mut h, mut xml) = exportable_ipc_harness(1200.);
+    let inner = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().nth(1).unwrap().layer;
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": inner,
+            "width_nm": 200_000,
+            "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0}],
+            "expected_revision": rev,
+        }),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let ranges: Vec<_> = xml
+        .match_indices("<StackupLayer ")
+        .skip(1)
+        .take(4)
+        .map(|(start, _)| {
+            let close = "</StackupLayer>";
+            start..(start + xml[start..].find(close).unwrap() + close.len())
+        })
+        .collect();
+    for range in ranges.into_iter().rev() {
+        xml.replace_range(range, "");
+    }
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::IpcImported(xml))).unwrap();
+    h.run();
+    let token_before = {
+        let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+        let preview = edit.ipc_preview.as_ref().expect("preview");
+        assert!(!preview.can_apply);
+        preview.plan_token.clone()
+    };
+    page(&mut h, "Board defaults");
+    click(&mut h, "Use built-in defaults");
+    replace(&mut h, "Copper clearance", "0.4 mm");
+    click(&mut h, "Apply board defaults");
+    page(&mut h, "Profiles");
+    let token_after = {
+        let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+        let preview = edit.ipc_preview.as_ref().expect("refreshed blocked preview");
+        assert!(!preview.can_apply);
+        assert_eq!(preview.affected_object_count, 1);
+        assert!(preview.refusal.is_some());
+        assert_ne!(preview.plan_token, token_before);
+        preview.plan_token.clone()
+    };
+    assert_eq!(h.state().session.board_setup_preview().unwrap().plan_token.to_string(), token_after);
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Apply board setup").accesskit_node().is_disabled());
+    click(&mut h, "Discard IPC-2581 preview");
+    assert!(h.state().session.board_setup_preview().is_none());
+    click(&mut h, "Cancel");
+}

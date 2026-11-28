@@ -1,8 +1,9 @@
 //! Runtime authority for command dispatch. Project snapshots do not carry permission to edit.
 
 use crate::{
-    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
-    PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command,
+    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_FABRICATION, EXPORT_STACKUP_IPC2581,
+    INSPECT_LAYER_GROUPS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_STACKUP_IPC2581, PREVIEW_UPDATE, Session, annotation, board,
+    clipboard, clipboard_text, command,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -55,7 +56,9 @@ impl Session {
 /// not write files, and netlist comparison only reads the text it is given. Annotation
 /// preview keeps its proposal and Apply token only in the session. Sheet split and wire
 /// cleanup previews cache no proposal, and zone fill inspection starts no pour.
-/// Library checks only report findings. Lifecycle lookup and inspection only read exact pinned or loaded content.
+/// Library checks only report findings. Lifecycle lookup and inspection only read exact
+/// pinned or loaded content. IPC-2581 stack review only replaces the session-local setup
+/// preview; adopting it through `pcb.set_board_setup` is an edit.
 /// Applying annotation, splitting a sheet, cleaning up wires, loading or removing library
 /// sources, adopting lifecycle assertions, pouring or removing zone fill, and Cut mutate state.
 /// MCP also returns these read commands' own replies when a caller suppresses inspection.
@@ -81,6 +84,8 @@ pub fn is_read_command(id: &str) -> bool {
             | PREVIEW_BOARD_SETUP
             | CANCEL_BOARD_SETUP_PREVIEW
             | INSPECT_LAYER_GROUPS
+            | EXPORT_STACKUP_IPC2581
+            | PREVIEW_STACKUP_IPC2581
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
             | board::power::TRACK_CAPACITY

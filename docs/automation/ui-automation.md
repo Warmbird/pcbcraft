@@ -92,8 +92,10 @@ its available detail fields. Layer memberships use
 The technical layer form uses `board_setup:new_layer:name`, `purpose`,
 `side`, and `add` under the same prefix. Open the choosers for keys such as
 `purpose:mechanical` and `side:back`. Profiles publishes
-`board_setup:profiles:name`, `import`, and `export`. These handles reach
-the profile controls in PCBcraft. The file picker belongs to the OS.
+`board_setup:profiles:name`, `import`, and `export`, plus
+`board_setup:profiles:ipc2581:name`, `import`, `export`, and `discard` (while
+an IPC-2581 preview is staged). These handles reach the profile and IPC-2581
+controls in PCBcraft. The file picker belongs to the OS.
 
 On Materials, use `board_setup:materials:add` or choose a named starter
 family such as `board_setup:materials:starter:fr4`. Saved material actions

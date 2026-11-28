@@ -1,5 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod arcs;
+mod stack_exchange;
 
 use std::io::Cursor;
 

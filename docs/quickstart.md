@@ -781,6 +781,18 @@ definition requires a new revision and explicit reference changes.
 The Board setup dialog uses these same commands; live and headless MCP share them.
 The [representation plan](design/pcb-representation.md) describes the remaining work.
 
+To exchange only the physical stack, describe `pcb.export_stackup_ipc2581` and
+`pcb.preview_stackup_ipc2581`. Export takes a UTC timestamp and returns XML; it
+does not save a file. Preview takes XML text and the current revision and returns
+a candidate, warnings, transient material properties and a setup review token.
+Review these before passing that exact candidate and token to `pcb.set_board_setup`;
+Cancel uses `pcb.cancel_board_setup_preview`. Unqualified external Dk/Df/Tg are
+reported, not stored. The Board setup **Profiles** page exposes the same
+preview-before-apply import and atomic applied-setup export actions for `.xml`/`.cvg`
+files (Export disables while unapplied setup edits are pending); strict
+schema/external-file qualification is not yet established. Read the
+[stackup exchange guide](stackup-ipc2581.md) for required dimensions and limits.
+
 For the open desktop window instead, choose **Help → Connect AI assistants… →
 Enable local connection** and copy its configuration into your MCP client. If
 the CLI is not on PATH, replace the configuration's command with the absolute

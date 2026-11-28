@@ -1,6 +1,6 @@
 //! Disposable review of a complete setup candidate through the ordinary setup validator.
 
-use super::{BoardSetup, Layer};
+use super::{BoardSetup, Layer, groups::PrunedGroupMembership};
 use crate::{CommandError, Project, Session, board::view::CopperLayers};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -74,7 +74,7 @@ pub(crate) struct CachedPreview {
     snapshot: Arc<Project>,
     opening: u64,
     request: Value,
-    report: SetupPreview,
+    pub(in crate::board) report: SetupPreview,
 }
 
 impl CachedPreview {
@@ -97,11 +97,23 @@ impl Session {
     pub(crate) fn preview_board_setup(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let (setup, pruned) = super::groups::candidate(self.open_project()?, &params["setup"])?;
-        let request = setup_request(&setup, params)?;
+        self.setup_preview = Some(self.prepare_normalized_board_setup_preview(params, &setup, pruned)?);
+        Ok(())
+    }
+
+    /// Prepare review data without replacing current authority. Callers with an already
+    /// normalized setup retain the pruning evidence from the ordinary candidate validator.
+    pub(in crate::board) fn prepare_normalized_board_setup_preview(
+        &self,
+        params: &Value,
+        setup: &BoardSetup,
+        pruned: Vec<PrunedGroupMembership>,
+    ) -> Result<CachedPreview, CommandError> {
+        let request = setup_request(setup, params)?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let before = snapshot.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
         let target = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let changes = changes(&snapshot, before, &setup, pruned)?;
+        let changes = changes(&snapshot, before, setup, pruned)?;
         let refusal = self
             .board_setup_candidate(params)
             .and_then(|candidate| candidate.map(|project| self.prepare_change(project)).transpose())
@@ -112,15 +124,14 @@ impl Session {
             revision: self.revision(),
             project: target.project,
             board: target.board,
-            requires_populated_board_consent: !snapshot.board.footprints().is_empty() && !before.same_topology(&setup),
+            requires_populated_board_consent: !snapshot.board.footprints().is_empty() && !before.same_topology(setup),
             can_apply: refusal.is_none(),
             refusal,
             changes,
         };
         serde_json::to_writer(ReportSize::new(MAX_REPORT_BYTES), &report)
             .map_err(|e| CommandError::Unavailable(format!("board setup preview is too large to review: {e}")))?;
-        self.setup_preview = Some(CachedPreview { snapshot, opening: self.history_root_revision, request, report });
-        Ok(())
+        Ok(CachedPreview { snapshot, opening: self.history_root_revision, request, report })
     }
 
     /// Check optional review authority before any adoption. The token freezes the complete

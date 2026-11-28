@@ -194,6 +194,7 @@ pub(super) struct Edit {
     original_copper: u64,
     rules: Option<Box<crate::board_rules::Edit>>,
     classes: Option<Box<crate::net_class_editor::Edit>>,
+    initial_silkscreen: pcbcraft_engine::board::silkscreen::Settings,
     silkscreen: [Length; 3],
     candidate: Candidate,
     initializing: bool,
@@ -205,6 +206,11 @@ pub(super) struct Edit {
     profile_name: String,
     profile_ticket: Option<u64>,
     profile_notice: Option<String>,
+    ipc_stackup_name: String,
+    ipc_preview: Option<profiles::IpcPreview>,
+    ipc_export_unmapped: Vec<String>,
+    ipc_notice: Option<String>,
+    applied_setup: Option<serde_json::Value>,
     new_name: String,
     new_purpose: LayerPurpose,
     new_side: Option<Side>,
@@ -290,6 +296,7 @@ impl PcbApp {
             rules: None,
             classes: None,
             candidate: Candidate::new(setup, self.preferences.units),
+            initial_silkscreen: silkscreen,
             silkscreen: [silkscreen.text_height_nm, silkscreen.stroke_width_nm, silkscreen.pad_clearance_nm]
                 .map(|n| Length::new(Some(n), self.preferences.units)),
             initializing,
@@ -301,6 +308,11 @@ impl PcbApp {
             profile_name: "Board setup".into(),
             profile_ticket: None,
             profile_notice: None,
+            ipc_stackup_name: String::new(),
+            ipc_preview: None,
+            ipc_export_unmapped: Vec::new(),
+            ipc_notice: None,
+            applied_setup: board.and_then(|board| board.setup()).and_then(|setup| serde_json::to_value(setup).ok()),
             new_name: String::new(),
             new_purpose: LayerPurpose::User,
             new_side: None,
@@ -310,7 +322,7 @@ impl PcbApp {
 
     /// Rebind retained drafts only after this setup host's own validated command. Never adopt
     /// an external edit or a changed view/target/epoch; retained fields remain inspectable on error.
-    fn refresh_setup_rule_context(&self, edit: &mut Edit) -> bool {
+    fn refresh_setup_rule_context(&mut self, edit: &mut Edit) -> bool {
         let previous = edit.source;
         let mut source = previous;
         source.revision = self.session.revision();
@@ -336,6 +348,7 @@ impl PcbApp {
             classes.context_after_owned_command(source, project);
         }
         edit.error = None;
+        self.refresh_ipc_preview(edit);
         true
     }
 
@@ -363,7 +376,7 @@ impl PcbApp {
                     edit.material_edit.is_none()
                         && edit.classes.as_ref().is_some_and(|classes| classes.source() == edit.source && classes.can_apply())
                 }
-                _ => true,
+                _ => edit.material_edit.is_some() || !edit.ipc_preview_blocked(),
             };
         let profile_busy = self.board_profile_files.busy();
         let mut profile_action = None;
@@ -415,6 +428,7 @@ impl PcbApp {
             });
         });
         if action.close {
+            self.cancel_ipc_preview(&mut edit);
             return;
         }
         edit.page = page;
@@ -462,7 +476,7 @@ impl PcbApp {
         if let Some(action) = profile_action {
             self.start_setup_profile(ctx, &mut edit, action);
         }
-        let apply = action.primary && page == previous_page;
+        let apply = action.primary && can_apply && page == previous_page;
         if apply && valid && edit.profile_ticket.is_none() {
             if edit.material_edit.is_some() {
                 edit.error = edit.save_material().err();
@@ -478,11 +492,19 @@ impl PcbApp {
             };
             let result = edit.candidate.value(edit.unit).and_then(|setup| {
                 let silkscreen = edit.silk_style()?;
-                let mut value = serde_json::to_value(&setup).map_err(|e| e.to_string())?;
+                let raw = serde_json::to_value(&setup).map_err(|e| e.to_string())?;
+                let mut value = raw.clone();
                 if command == pcbcraft_engine::SET_BOARD_SETUP && setup.stackup().layer_groups.is_empty() {
                     value["stackup"]["layer_groups"] = json!([]);
                 }
-                Ok(json!({"setup":value,"silkscreen":silkscreen}))
+                if command == pcbcraft_engine::SET_BOARD_SETUP
+                    && silkscreen == edit.initial_silkscreen
+                    && let Some(preview) = edit.ipc_preview.as_ref().filter(|p| p.staged_setup == raw)
+                {
+                    Ok(json!({"setup":value,"plan_token":preview.plan_token}))
+                } else {
+                    Ok(json!({"setup":value,"silkscreen":silkscreen}))
+                }
             });
             match result {
                 Ok(mut params) => {
@@ -511,6 +533,8 @@ impl PcbApp {
                         if !edit.pending_rule_pages() {
                             return;
                         }
+                        edit.ipc_preview = None;
+                        edit.ipc_notice = None;
                         if self.refresh_setup_rule_context(&mut edit) {
                             // Keep the containing host open over remaining unsaved rule content.
                             if let Some(board) = self.session.project().and_then(|project| edit.board.and_then(|target| project.board_view(target)))
@@ -518,10 +542,12 @@ impl PcbApp {
                             {
                                 edit.candidate = Candidate::new(setup.clone(), edit.unit);
                                 edit.original_copper = setup.stackup().strata.len().div_ceil(2) as u64;
+                                edit.initial_silkscreen = board.silkscreen();
                                 edit.silkscreen =
                                     [board.silkscreen().text_height_nm, board.silkscreen().stroke_width_nm, board.silkscreen().pad_clearance_nm]
                                         .map(|value| Length::new(Some(value), edit.unit));
                                 edit.initializing = false;
+                                edit.applied_setup = serde_json::to_value(setup).ok();
                                 edit.locked.clear();
                                 edit.target_thickness.clear();
                             }
@@ -532,6 +558,17 @@ impl PcbApp {
             }
         }
         self.dialog = Dialog::BoardSetup(edit);
+    }
+}
+
+#[cfg(test)]
+impl PcbApp {
+    /// Deliver an IPC-2581 XML payload through the board-setup file worker for cross-module UI tests.
+    pub(crate) fn deliver_ipc2581_import_for_test(&mut self, xml: String) {
+        let (ticket, send) = self.board_profile_files.stand_in();
+        let Dialog::BoardSetup(edit) = &mut self.dialog else { panic!("board setup dialog not open") };
+        edit.profile_ticket = Some(ticket);
+        send.send(Ok(profile_io::Outcome::IpcImported(xml))).unwrap();
     }
 }
 

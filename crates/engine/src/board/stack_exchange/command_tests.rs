@@ -1,0 +1,335 @@
+//! Exchange queries use the same board, revision, preview authority and undo path as setup edits.
+use super::{EXPORT_STACKUP_IPC2581, PREVIEW_STACKUP_IPC2581, tests::fixture};
+use crate::{CANCEL_BOARD_SETUP_PREVIEW, CommandError, SET_BOARD_SETUP, Session, SessionScope, error_codes::ErrorCode, persistence};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// Export a command-generated board through the catalog, with an explicit physical owner.
+fn exported(session: &mut Session) -> String {
+    let board = session.project().unwrap().board_target().unwrap().board;
+    session
+        .execute(EXPORT_STACKUP_IPC2581, &json!({"board":board,"timestamp":"2026-01-01T00:00:00Z","expected_revision":session.revision()}))
+        .unwrap()["ipc2581"]["xml"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Request a new review at the current revision without adopting the normalized setup.
+fn preview(session: &mut Session, xml: &str) -> Value {
+    session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml":xml,"expected_revision":session.revision()})).unwrap()
+}
+
+/// Change one finished copper thickness and the corresponding declared overall dimension.
+fn thicker(xml: &str) -> String {
+    xml.replacen("thickness=\"0.035001\"", "thickness=\"0.036001\"", 1).replacen("overallThickness=\"1.210021\"", "overallThickness=\"1.211021\"", 1)
+}
+
+/// Consume precisely the reviewed candidate through the sole authored setup mutation.
+fn adopt(session: &mut Session, reviewed: &Value) -> Result<u64, CommandError> {
+    session.apply(
+        SET_BOARD_SETUP,
+        &json!({"setup":reviewed["setup"],"plan_token":reviewed["board_setup_preview"]["plan_token"],"expected_revision":session.revision()}),
+    )
+}
+
+/// Own six-layer export/re-import preserves every typed setup field, including sourced reports;
+/// a changed candidate is read-only until Apply and one Undo restores the original saved bytes.
+#[test]
+fn six_layer_shared_exchange_preview_apply_and_undo() {
+    let mut session = fixture();
+    let snapshot = session.snapshot().unwrap();
+    let before = session.inspect();
+    let saved = persistence::encode_documents(snapshot.clone()).unwrap();
+    let xml = exported(&mut session);
+    let own = preview(&mut session, &xml);
+    assert_eq!(own["setup"], json!(snapshot.board_setup().unwrap()));
+    assert_eq!(own["reported_properties"], json!([]));
+    assert_eq!(own["board_setup_preview"]["can_apply"], true);
+    let changed = preview(&mut session, &thicker(&xml));
+    assert_eq!(changed["setup"]["stackup"]["strata"][0]["thickness_nm"], 36_001);
+    assert_eq!(changed["setup"]["stackup"]["finished_thickness_nm"], 1_211_021);
+    assert_eq!(changed["revision"], session.revision());
+    assert_eq!(session.inspect(), before);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(persistence::encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    let revision = session.revision();
+    assert_eq!(adopt(&mut session, &changed).unwrap(), revision + 1);
+    assert_eq!(json!(session.project().unwrap().board_setup().unwrap()), changed["setup"]);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(persistence::encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// A retired copper member is reported by exact group/layer IDs while the token binds the pruned setup.
+#[test]
+fn exchange_review_reports_retired_group_members_and_applies_normalized_setup() {
+    let mut session = fixture();
+    let mut setup = json!(session.project().unwrap().board_setup().unwrap());
+    let group = crate::fresh_id().unwrap();
+    let kept = setup["stackup"]["strata"][0]["layer"].clone();
+    let retired = setup["stackup"]["strata"][2]["layer"].clone();
+    setup["stackup"]["layer_groups"] = json!([{"id":group,"name":"Synthetic signal group","layers":[kept, retired]}]);
+    session.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()})).unwrap();
+    let revision = session.revision();
+    let mut xml = exported(&mut session);
+    let ranges: Vec<_> = xml
+        .match_indices("<StackupLayer ")
+        .skip(1)
+        .take(4)
+        .map(|(start, _)| {
+            let close = "</StackupLayer>";
+            start..(start + xml[start..].find(close).unwrap() + close.len())
+        })
+        .collect();
+    assert_eq!(ranges.len(), 4);
+    for range in ranges.into_iter().rev() {
+        xml.replace_range(range, "");
+    }
+    let reviewed = preview(&mut session, &xml);
+    assert_eq!(reviewed["setup"]["stackup"]["layer_groups"][0]["layers"], json!([kept]));
+    assert_eq!(reviewed["board_setup_preview"]["changes"]["pruned_group_memberships"], json!([{"group":group,"layers":[retired]}]));
+    assert_eq!(reviewed["board_setup_preview"]["can_apply"], true, "{reviewed}");
+    assert_eq!(adopt(&mut session, &reviewed).unwrap(), revision + 1);
+    assert_eq!(json!(session.project().unwrap().board_setup().unwrap()), reviewed["setup"]);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(json!(session.project().unwrap().board_setup().unwrap().stackup().layer_groups[0].layers), json!([kept, retired]));
+}
+
+/// A foreign material identity keeps unqualified numeric data in the transient command result,
+/// not in newly authored reports, while the existing sourced catalog record is not rewritten.
+#[test]
+fn unqualified_exchange_properties_survive_review_but_not_native_adoption() {
+    let mut session = fixture();
+    let snapshot = session.snapshot().unwrap();
+    let saved = persistence::encode_documents(snapshot.clone()).unwrap();
+    let identity = super::material_spec_id(snapshot.board_setup().unwrap().materials()[0].reference());
+    let xml = exported(&mut session).replace(&identity, "external-material");
+    let reviewed = preview(&mut session, &xml);
+    let properties = reviewed["reported_properties"].as_array().unwrap();
+    assert_eq!(properties.len(), 3);
+    assert!(properties.iter().any(|p| p["quantity"] == "dk" && p["value"] == 4_200_001 && p["frequency_hz"] == 1_000_000_000_u64));
+    assert!(properties.iter().any(|p| p["quantity"] == "df" && p["value"] == 15_001));
+    assert!(properties.iter().any(|p| p["quantity"] == "tg" && p["value"] == 170_001 && p["method"] == "dsc"));
+    assert!(reviewed["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("reported, not stored")));
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    let revision = session.revision();
+    assert_eq!(adopt(&mut session, &reviewed).unwrap(), revision + 1);
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let original = &snapshot.board_setup().unwrap().materials()[0];
+    assert_eq!(setup.materials().iter().find(|m| m.id == original.id), Some(original));
+    let added = setup.materials().iter().find(|m| m.id != original.id).unwrap();
+    assert!(added.dielectric.is_empty());
+    assert!(added.tg.is_empty());
+    for stratum in &setup.stackup().strata {
+        if let crate::board::setup::Stratum::Dielectric {
+            construction: Some(crate::board::materials::Construction::Core { material: Some(reference), .. }),
+            ..
+        } = stratum
+        {
+            assert_eq!(*reference, added.reference());
+        }
+    }
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(persistence::encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Applying a foreign import once must not allocate another identity or store its transient values on re-import.
+#[test]
+fn foreign_material_reimport_after_apply_keeps_catalog_and_references_stable() {
+    let mut session = fixture();
+    let original = session.project().unwrap().board_setup().unwrap().materials()[0].clone();
+    let xml = exported(&mut session).replace(&super::material_spec_id(original.reference()), "external-material");
+    let first = preview(&mut session, &xml);
+    assert_eq!(first["setup"]["materials"].as_array().unwrap().len(), 2);
+    assert_eq!(first["reported_properties"].as_array().unwrap().len(), 3);
+    adopt(&mut session, &first).unwrap();
+    let applied = session.snapshot().unwrap();
+    assert!(applied.board_setup().unwrap().materials().contains(&original));
+    assert_eq!(first["setup"], json!(applied.board_setup().unwrap()));
+    let second = preview(&mut session, &xml);
+    assert_eq!(second["setup"], first["setup"]);
+    assert_eq!(second["reported_properties"], first["reported_properties"]);
+    assert!(Arc::ptr_eq(&applied, &session.snapshot().unwrap()));
+}
+
+/// A full catalog still accepts a reused placeholder, but refuses a new material without replacing the preview.
+#[test]
+fn foreign_material_catalog_limit_charges_only_new_placeholders() {
+    use crate::board::materials::{MAX_MATERIALS, Material};
+
+    let mut session = fixture();
+    let original = session.project().unwrap().board_setup().unwrap().materials()[0].clone();
+    let xml = exported(&mut session).replace(&super::material_spec_id(original.reference()), "external-material");
+    let mut setup = json!(session.project().unwrap().board_setup().unwrap());
+    let catalog = setup["materials"].as_array_mut().unwrap();
+    for index in 1..MAX_MATERIALS - 1 {
+        catalog.push(json!(Material::new(format!("Catalog-only material {index}")).unwrap()));
+    }
+    session.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()})).unwrap();
+    let last_good = preview(&mut session, &xml);
+    assert_eq!(last_good["setup"]["materials"].as_array().unwrap().len(), MAX_MATERIALS);
+    adopt(&mut session, &last_good).unwrap();
+    let reused = preview(&mut session, &xml);
+    assert_eq!(reused["setup"], last_good["setup"]);
+    let revision = session.revision();
+    let applied = session.snapshot().unwrap();
+    let other = xml.replace("Synthetic laminate", "Different foreign laminate");
+    let error = session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml":other,"expected_revision":revision})).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(message) if message == "IPC-2581 candidate exceeds native material catalog limits"));
+    assert!(Arc::ptr_eq(&applied, &session.snapshot().unwrap()));
+    assert_eq!(json!(session.board_setup_preview().unwrap()), reused["board_setup_preview"]);
+}
+
+/// Malformed, ambiguous, stale and foreign requests cannot revoke an earlier valid review;
+/// successful cancellation does revoke it, without an authored step or a different refusal path.
+#[test]
+fn invalid_exchange_requests_preserve_authority_and_cancel_revokes_it() {
+    let mut session = fixture();
+    let xml = exported(&mut session);
+    let reviewed = preview(&mut session, &thicker(&xml));
+    let token = reviewed["board_setup_preview"]["plan_token"].clone();
+    let revision = session.revision();
+    let before = session.inspect();
+    let snapshot = session.snapshot().unwrap();
+    let start = xml.find("<Stackup ").unwrap();
+    let end = xml.find("</Stackup>").unwrap() + "</Stackup>".len();
+    let multiple = xml.replace("</CadData>", &format!("{}</CadData>", &xml[start..end]));
+    for (params, reason, code) in [
+        (json!({"xml":"<IPC-2581","expected_revision":revision}), "well-formed XML without a DTD", "invalid_params"),
+        (
+            json!({"xml":"<!DOCTYPE IPC-2581 [<!ENTITY x SYSTEM 'file:///not-read'>]><IPC-2581 revision='C'/>","expected_revision":revision}),
+            "well-formed XML without a DTD",
+            "invalid_params",
+        ),
+        (json!({"xml":multiple,"expected_revision":revision}), "select exactly one", "invalid_params"),
+        (json!({"xml":xml,"stackup":"absent-stack","expected_revision":revision}), "select exactly one", "invalid_params"),
+        (json!({"xml":xml,"stackup":7,"expected_revision":revision}), "stackup", "invalid_params"),
+        (json!({"xml":xml,"board":crate::fresh_id().unwrap(),"expected_revision":revision}), "unknown board ID", "not_found"),
+        (json!({"xml":xml,"expected_revision":revision-1}), "project changed", "stale_revision"),
+        (json!({"xml":xml,"extra":true,"expected_revision":revision}), "extra", "invalid_params"),
+    ] {
+        let error = session.execute(PREVIEW_STACKUP_IPC2581, &params).unwrap_err();
+        assert_eq!(error.code().as_str(), code, "{error:?}");
+        if code == "stale_revision" {
+            assert!(matches!(error, CommandError::StaleRevision { current } if current == revision), "{error:?}");
+        }
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(json!(session.board_setup_preview().unwrap())["plan_token"], token);
+        assert_eq!(session.inspect(), before);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    }
+    assert_eq!(adopt(&mut session, &reviewed).unwrap(), revision + 1);
+    session.apply("edit.undo", &json!({})).unwrap();
+    let reviewed = preview(&mut session, &thicker(&xml));
+    let before = session.inspect();
+    session.execute(CANCEL_BOARD_SETUP_PREVIEW, &json!({"plan_token":reviewed["board_setup_preview"]["plan_token"]})).unwrap();
+    assert_eq!(session.inspect(), before);
+    let error = adopt(&mut session, &reviewed).unwrap_err();
+    assert!(matches!(error, CommandError::Unavailable(_)), "{error:?}");
+    assert!(error.to_string().contains("unknown, stale or replaced board setup preview"), "{error}");
+    assert_eq!(session.inspect(), before);
+}
+
+/// Open the same exportable six-layer snapshot in a read-only reader and an unrestricted control.
+fn reader_and_control() -> (Session, Session, Arc<crate::Project>) {
+    let snapshot = fixture().snapshot().unwrap();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(snapshot.clone());
+    let mut control = Session::default();
+    control.open_snapshot(snapshot.clone());
+    (reader, control, snapshot)
+}
+
+/// Stack export is a reviewed read: a read-only session returns the same XML as an edit
+/// session through both dispatch paths, and keeps the revision, snapshot, saved bytes and
+/// setup preview unchanged.
+#[test]
+fn read_only_sessions_export_stacks_like_edit_sessions() {
+    let (mut reader, mut control, snapshot) = reader_and_control();
+    let saved = persistence::encode_documents(snapshot.clone()).unwrap();
+    let before = reader.inspect();
+    let revision = reader.revision();
+    let params = json!({"timestamp":"2026-01-01T00:00:00Z","expected_revision":revision});
+    let expected = control.execute(EXPORT_STACKUP_IPC2581, &params).unwrap();
+    let actual = reader.execute(EXPORT_STACKUP_IPC2581, &params).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(actual, expected);
+    assert!(actual["ipc2581"]["xml"].as_str().is_some_and(|xml| xml.contains("Stackup")));
+    assert_eq!(reader.apply(EXPORT_STACKUP_IPC2581, &params).unwrap(), revision);
+    assert!(reader.board_setup_preview().is_none());
+    assert_eq!(reader.inspect(), before);
+    assert!(Arc::ptr_eq(&snapshot, &reader.snapshot().unwrap()));
+    assert_eq!(persistence::encode_documents(reader.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Stack review is a reviewed read on the catalog, apply and direct host paths: a read-only
+/// session gets the edit session's report and a setup preview token, but adopting it is
+/// still refused and cancelling leaves the project, revision and saved bytes unchanged.
+#[test]
+fn read_only_sessions_review_stacks_on_every_path_but_cannot_adopt() {
+    let (mut reader, mut control, snapshot) = reader_and_control();
+    let saved = persistence::encode_documents(snapshot.clone()).unwrap();
+    let xml = thicker(&exported(&mut control));
+    let before = reader.inspect();
+    let revision = reader.revision();
+    let params = json!({"xml":xml,"expected_revision":revision});
+    let without_token = |mut report: Value| {
+        let token = report["board_setup_preview"].as_object_mut().unwrap().remove("plan_token").unwrap();
+        assert!(token.is_string());
+        report
+    };
+    let expected = without_token(control.execute(PREVIEW_STACKUP_IPC2581, &params).unwrap());
+    let mut checked = false;
+    let direct = reader
+        .preview_stackup_ipc2581_with_reply_check(&params, |_| {
+            checked = true;
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(checked, "the direct path checks its reply");
+    assert_eq!(without_token(direct), expected);
+    assert_eq!(reader.apply(PREVIEW_STACKUP_IPC2581, &params).unwrap(), revision);
+    let reviewed = reader.execute(PREVIEW_STACKUP_IPC2581, &params).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(without_token(reviewed.clone()), expected);
+    let token = reviewed["board_setup_preview"]["plan_token"].clone();
+    assert_eq!(json!(reader.board_setup_preview().unwrap())["plan_token"], token);
+    assert_eq!(reader.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &reader.snapshot().unwrap()));
+
+    let error = adopt(&mut reader, &reviewed).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::OutOfScope, "{error}");
+    assert_eq!(error.details(), json!({"command":SET_BOARD_SETUP,"scope":"read_only"}));
+    assert_eq!(json!(reader.board_setup_preview().unwrap())["plan_token"], token);
+    reader.execute(CANCEL_BOARD_SETUP_PREVIEW, &json!({"plan_token":token})).unwrap();
+    assert!(reader.board_setup_preview().is_none());
+    assert_eq!(reader.revision(), revision);
+    assert_eq!(reader.inspect(), before);
+    assert!(Arc::ptr_eq(&snapshot, &reader.snapshot().unwrap()));
+    assert_eq!(persistence::encode_documents(reader.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Published command schemas carry the same byte, length and pattern bounds as runtime validation.
+#[test]
+fn exchange_command_schemas_publish_and_enforce_bounds() {
+    let export_schema = crate::command(EXPORT_STACKUP_IPC2581).unwrap().to_json();
+    let preview_schema = crate::command(PREVIEW_STACKUP_IPC2581).unwrap().to_json();
+    assert_eq!(export_schema["params"]["properties"]["timestamp"]["pattern"], json!("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"));
+    assert_eq!(preview_schema["params"]["properties"]["xml"]["maxLength"], json!(super::MAX_XML_BYTES));
+    assert_eq!(preview_schema["params"]["properties"]["stackup"]["minLength"], json!(1));
+    assert_eq!(preview_schema["params"]["properties"]["stackup"]["maxLength"], json!(super::MAX_STACKUP_NAME_CHARS));
+
+    let mut session = fixture();
+    let xml = exported(&mut session);
+    let revision = session.revision();
+    let bad_timestamp =
+        session.execute(EXPORT_STACKUP_IPC2581, &json!({"timestamp":"2026-01-01 00:00:00Z","expected_revision":revision})).unwrap_err();
+    assert!(matches!(bad_timestamp, CommandError::InvalidParams(_)), "{bad_timestamp:?}");
+    let empty_stackup = session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml":xml,"stackup":"","expected_revision":revision})).unwrap_err();
+    assert!(matches!(empty_stackup, CommandError::InvalidParams(_)), "{empty_stackup:?}");
+    let long_stackup = "s".repeat(super::MAX_STACKUP_NAME_CHARS + 1);
+    let overlong_stackup =
+        session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml":xml,"stackup":long_stackup,"expected_revision":revision})).unwrap_err();
+    assert!(matches!(overlong_stackup, CommandError::InvalidParams(_)), "{overlong_stackup:?}");
+    let oversized_xml = "x".repeat(super::MAX_XML_BYTES + 1);
+    let over_xml = session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml":oversized_xml,"expected_revision":revision})).unwrap_err();
+    assert!(matches!(over_xml, CommandError::InvalidParams(_)), "{over_xml:?}");
+}

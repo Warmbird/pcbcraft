@@ -315,6 +315,16 @@ Layer UUIDs and revision-checked candidates are the boundary for future external
 parametric/simulation adapters, not a live SolidCraft or FieldCraft connection.
 No rule-scope selector consumes these groups yet.
 
+## Stackup XML exchange
+
+[IPC-2581 stackup exchange](../stackup-ipc2581.md) exposes read-only revision C
+export and revision B/C import review through shared commands and live/headless
+MCP. Import adoption uses the same setup preview token and Apply command, not a
+second stack or mutation route. Existing exactly matching sourced reports can be
+retained; external Dk/Df/Tg without a stated basis are transient, with a warning.
+Such values are reported, not stored. Strict schema and external-file qualification
+remain not run; a synthetic round trip is not conformance proof.
+
 ## Silkscreen and portable setup profiles
 
 Silkscreen separates text/graphic dimensions from copper-pad clearance and previews

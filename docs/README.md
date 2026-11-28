@@ -71,6 +71,7 @@ supported versions and deferred work before extending a format or consumer.
 | KiCad interchange | [Schematic import](schematic/kicad-import.md) |
 | Altium interchange | [Altium ASCII reader](formats/altium-ascii-reader.md): record framing and limits for schematic saves |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
+| Physical stack exchange | [IPC-2581 stack-only commands, mappings and qualification limits](stackup-ipc2581.md) |
 | Schematic document output | [Schematic PDF writer](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |
 | Object-query parsing | [Syntax, trees and byte-offset diagnostics](design/object-queries.md), without evaluation or UI |

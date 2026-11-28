@@ -296,7 +296,7 @@ fn check_window_version(editor: &dyn Editor, id: &str, stated: &Value) -> Result
 /// returns a tool error without applying the edit. Headless-only engine commands are left out
 /// of the catalog and refused as unavailable before any other check or work.
 pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Failure> {
-    call_editor_with_package_commit(editor, request, || Ok(()))
+    call_editor_with_reply_limit(editor, request, MAX_REPLY_BYTES)
 }
 
 /// Dispatch through the same live policy, letting the host authorize effectful package completion
@@ -310,6 +310,14 @@ pub fn call_editor_with_package_commit(
     call_editor_with_commit_limit(editor, request, MAX_REPLY_BYTES, authorize)
 }
 
+/// Dispatch with the receiving transport's framed JSON limit.
+pub(crate) fn call_editor_with_reply_limit(editor: &mut dyn Editor, request: &Value, reply_limit: usize) -> Result<Value, Failure> {
+    call_editor_with_commit_limit(editor, request, reply_limit, || Ok(()))
+}
+
+/// Dispatch live commands, authorizing only effectful package completions and bulk component
+/// edits after their framed replies fit `reply_limit`. An IPC-2581 preview must also fit
+/// before replacing the staged preview, but does not require commit authorization.
 fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
@@ -341,6 +349,15 @@ fn call_editor_with_commit_limit(
             }
             if let Some(reason) = editor.refusal(id) {
                 return Err(Failure::new(ErrorCode::Unavailable, reason));
+            }
+            if id == pcbcraft_engine::PREVIEW_STACKUP_IPC2581 {
+                check_deferred_version(id, params)?;
+                return editor
+                    .session()
+                    .preview_stackup_ipc2581_with_reply_check(&params["params"], |result| {
+                        check_execute_reply_size(request, result, reply_limit).map_err(pcbcraft_engine::CommandError::Unavailable)
+                    })
+                    .map_err(Failure::from);
             }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES) {
                 check_deferred_version(id, params)?;

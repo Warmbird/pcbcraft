@@ -138,6 +138,12 @@ enum ParamKind {
     NetlistText,
     /// A KiCad schematic file's text, bounded so every transport can carry it.
     KicadSchematicText,
+    /// An IPC-2581 XML document, bounded before it is parsed.
+    Ipc2581Xml,
+    /// A caller-supplied UTC timestamp in `YYYY-MM-DDTHH:MM:SSZ` format.
+    UtcTimestamp,
+    /// A bounded IPC-2581 stackup selector name.
+    StackupName,
     ClipboardUnits,
     BoardSelection,
     SchematicPasteTargets,
@@ -331,6 +337,11 @@ impl ParamKind {
             }
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
+            Self::Ipc2581Xml => {
+                json!({"type":"string","maxLength":board::stack_exchange::MAX_XML_BYTES,"description":"IPC-2581 XML text, at most 16 MiB when encoded as UTF-8."})
+            }
+            Self::UtcTimestamp => json!({"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"}),
+            Self::StackupName => json!({"type":"string","minLength":1,"maxLength":board::stack_exchange::MAX_STACKUP_NAME_CHARS}),
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
             Self::BoardSelection => json!({"type":"object","properties":{
                 "footprints":{"type":"array","maxItems":4096,"uniqueItems":true,"items":ParamKind::FootprintId.schema()},
@@ -623,6 +634,16 @@ impl ParamKind {
             Self::NetlistText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::Ipc2581Xml if value.as_str().is_some_and(|s| s.len() <= board::stack_exchange::MAX_XML_BYTES) => Ok(()),
+            Self::Ipc2581Xml => Err("must be UTF-8 text of at most 16 MiB"),
+            Self::UtcTimestamp if value.as_str().is_some_and(board::stack_exchange::timestamp_pattern_valid) => Ok(()),
+            Self::UtcTimestamp => Err("must be a UTC timestamp in YYYY-MM-DDTHH:MM:SSZ format"),
+            Self::StackupName
+                if value.as_str().is_some_and(|s| !s.is_empty() && s.chars().count() <= board::stack_exchange::MAX_STACKUP_NAME_CHARS) =>
+            {
+                Ok(())
+            }
+            Self::StackupName => Err("must be a non-empty stackup name of at most 80 characters"),
             Self::ClipboardUnits => Err("must be mm or mil"),
             Self::BoardSelection if board::clipboard::BoardSelection::parse(value).is_some() => Ok(()),
             Self::SchematicPasteTargets
@@ -1233,6 +1254,7 @@ pub const INITIALIZE_BOARD_SETUP: &str = "pcb.initialize_board_setup";
 pub const SET_BOARD_SETUP: &str = "pcb.set_board_setup";
 pub use board::setup::groups::INSPECT_LAYER_GROUPS;
 pub use board::setup::preview::{CANCEL_BOARD_SETUP_PREVIEW, PREVIEW_BOARD_SETUP};
+pub use board::stack_exchange::{EXPORT_STACKUP_IPC2581, PREVIEW_STACKUP_IPC2581};
 /// Set board-local physical silkscreen text height, stroke width and pad clearance.
 pub const SET_SILKSCREEN: &str = "pcb.set_silkscreen";
 const BOARD: Param = Param {
@@ -2389,6 +2411,8 @@ const CATALOG: &[Command] = &[
             EXPECTED_REVISION,
         ],
     },
+    board::stack_exchange::COMMANDS[0],
+    board::stack_exchange::COMMANDS[1],
     Command {
         id: INSPECT_LAYER_GROUPS,
         title: "Inspect Layer Groups",
@@ -4261,7 +4285,9 @@ impl Session {
             | board::clipboard::DELETE
             | DELETE_ITEMS => self.project.is_some(),
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
-            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
+            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS | EXPORT_STACKUP_IPC2581 | PREVIEW_STACKUP_IPC2581 => {
+                self.project.as_ref().is_some_and(|p| p.board.setup.is_some())
+            }
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
             "edit.undo" => !self.undo.is_empty(),
             "edit.redo" => !self.redo.is_empty(),
@@ -4472,6 +4498,9 @@ impl Session {
             self.validate_project_command(id, params)?;
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
+        }
+        if matches!(id, EXPORT_STACKUP_IPC2581 | PREVIEW_STACKUP_IPC2581) {
+            return self.stackup_exchange(id, params);
         }
         if id == netlist::EXPORT_NETLIST {
             self.validate_project_command(id, params)?;
@@ -4736,6 +4765,8 @@ impl Session {
                 | PREVIEW_BOARD_SETUP
                 | CANCEL_BOARD_SETUP_PREVIEW
                 | INSPECT_LAYER_GROUPS
+                | EXPORT_STACKUP_IPC2581
+                | PREVIEW_STACKUP_IPC2581
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
@@ -5112,6 +5143,9 @@ impl Session {
             SET_BOARD_SETUP => self.set_board_setup(params)?,
             INSPECT_LAYER_GROUPS => {
                 self.execute(id, params)?;
+            }
+            EXPORT_STACKUP_IPC2581 | PREVIEW_STACKUP_IPC2581 => {
+                self.stackup_exchange(id, params)?;
             }
             PREVIEW_BOARD_SETUP => self.preview_board_setup(params)?,
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,

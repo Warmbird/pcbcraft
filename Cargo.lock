@@ -3037,11 +3037,13 @@ dependencies = [
  "pcbcraft-geometry",
  "pcbcraft-kicad",
  "pcbcraft-units",
+ "roxmltree",
  "rstar",
  "serde",
  "serde_json",
  "sha2",
  "uuid",
+ "xml-rs",
  "zip",
 ]
 

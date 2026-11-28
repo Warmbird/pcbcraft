@@ -1,0 +1,130 @@
+# IPC-2581 stackup exchange
+
+The engine, Board setup **Profiles** page and live/headless MCP expose
+stack-only XML exchange through `pcb.export_stackup_ipc2581` and
+`pcb.preview_stackup_ipc2581`. Export targets revision C; import accepts
+revision B or C. In Board setup, **Import IPC-2581…** stages the reviewed stackup, apply status
+and affected-object count, warnings and transient reported material values
+(capped per frame in the preview card) inside the dialog until **Apply board
+setup**, **Discard IPC-2581 preview** or **Cancel**;
+**Export IPC-2581…** exports the board's applied setup (disabled while unapplied
+setup edits or a staged preview are pending), validating through the engine before
+writing a new XML file without clobbering existing files. This is not a complete
+board importer or fabrication writer.
+
+The vocabulary and example-derived mapping do not establish conformance to the
+standard's text. Strict C-schema validation and qualification against external
+board exports have **not been run**. Synthetic round trips do not replace those
+checks. No schema, consortium sample or private board is included in the repository.
+
+Both commands are reads, so they also run in `--read-only` sessions. Export
+returns text without writing a file. Review only replaces the session's setup
+preview, as `pcb.preview_board_setup` does, and changes neither the project nor
+Undo. Adopting the reviewed candidate with `pcb.set_board_setup` is an edit, so a
+read-only session refuses that with `out_of_scope`.
+
+## Export
+
+`pcb.export_stackup_ipc2581` takes a caller-supplied `timestamp` in
+`YYYY-MM-DDTHH:MM:SSZ` form, with optional `board` and `expected_revision`.
+It returns the current `revision` and `ipc2581`, containing `xml` and
+`unmapped_fields`. It does not save a file, change the project, create an Undo
+step or replace an outstanding setup preview.
+
+Export requires specified finished board thickness and tolerance, every copper
+and dielectric thickness and tolerance, and core or prepreg construction for each
+gap. Missing required values cause refusal, not fabricated zeroes. An explicitly
+specified zero tolerance is different from unknown tolerance. The timestamp must
+be a real Gregorian date and time.
+
+Physical lengths are written as exact decimal millimeters. Layer order and copper
+role, finished copper thickness, base copper weight, dielectric construction kind,
+material name, Dk/Df with frequency and Tg with method have mappings. Fields with
+no lossless mapping are named in `unmapped_fields`; there is no private XML extension.
+These include native identities, native revision history and report provenance/conditions,
+plus applicable foil thickness, mixed copper role, ply recipes, user groups and
+additional thermal/electrical material reports. Exported XML is limited to 16 MiB,
+including escaped attributes and closing markup.
+
+## Review and apply
+
+1. Inspect the current board setup and revision. Describe
+   `pcb.preview_stackup_ipc2581` for its discovered parameter schema.
+2. Submit XML text as `xml`, with the current `expected_revision`. Include `board`
+   when targeting explicitly. If several stackups exist, select exactly one by
+   its `stackup` name; the reader does not choose the first.
+3. Review `setup`, `warnings`, `reported_properties` and `board_setup_preview` in
+   the result. No authored edit has happened. The preview reports affected objects
+   and the consent or refusal the ordinary setup command would give.
+4. To adopt it, pass that exact candidate to `pcb.set_board_setup`, with the same
+   board, revision and consent and the returned `plan_token`. This is one Undo
+   step when it changes the setup. Cancel with `pcb.cancel_board_setup_preview`.
+   See the [setup review contract](pcb/board-materials.md#review-a-setup-edit) for token
+   replacement, expiry, refusals and no-op consumption.
+
+An existing sourced material report survives our own export/re-import into the
+same setup when its exact pinned material revision, name and mapped values match.
+The writer uses a distinct `Spec`/`SpecRef` name for each pinned revision. Its original
+basis, source and conditions are retained, not reconstructed from XML. This is not
+a general lossless native import promise. External Dk, Df and Tg without a stated
+basis remain in `reported_properties` with a warning. **Such values are reported,
+not stored.** A single material specification referenced by a core can add a
+name-only catalog entry. Re-import reuses a matching name-only IPC-2581 entry,
+not a same-name authored definition. Prepreg and gaps with multiple material
+specifications do not add unused catalog entries. No authored numeric report or
+guessed `Typical` basis is created for the imported values.
+
+Copper names match existing copper-layer UUIDs; new names receive new identities.
+Existing user groups retain surviving members in the normalized candidate. The
+preview lists every membership pruned by group and retired copper UUID. XML names
+are not a cross-application stable-identity protocol.
+The native setup remains the only stack, with no new saved field or file version.
+
+## Reader limits and failures
+
+The writer emits `MILLIMETER` in `CadHeader`; the reader accepts `MILLIMETER`,
+`MM`, `MICRON`, `MILS` and `INCH` without float conversion or rounding. Explicit frequency context requires an exact value
+in `Hz`; absent frequency remains unknown. Unsupported or incomplete unit context
+is refused, not silently discarded. Tg uses the XML unit spelling `CELCIUS`;
+Dk/Df are dimensionless, without a `unit` attribute.
+
+Missing or zero physical thickness stays unknown with a warning. `tolPercent`
+accepts `true`/`1`, `false`/`0`, or omission (absolute); other explicit values are
+refused. Asymmetric or inexact percentage tolerances are not guessed. A unique complete sequence orders
+the stack; missing or duplicate sequence keeps document order with a warning.
+Coatings and unsupported non-laminate entries are omitted with warnings, not
+stored as native strata. Other board sections are not adopted or schema-validated.
+The resulting uniform stack must still satisfy native alternating-layer and
+copper-count rules.
+
+An import scans any given copper specification at most once, including one
+with no weight. Repeated references across layers reuse that result rather than
+rescanning its properties. The import-local cache has at most one entry per
+referenced specification and is not retained in the setup, preview or Undo.
+
+Raw XML is limited to 16 MiB; the MCP server separately caps the entire encoded
+JSON request at 16 MiB, so framing and escaping can reduce usable XML size. Parsed
+XML has a 250,000-node budget. If the whole document reaches that node limit, a streaming fallback
+validates the complete XML and discards only same-namespace `CadData/Step`
+subtrees before parsing the retained stack. The fallback bounds retained bytes,
+nesting and namespace count. DTDs, malformed XML (including in omitted geometry),
+ambiguous definitions, unresolved references, unsupported units and precision loss
+are refused. The reader checks material names before copying and caps aggregate
+UTF-8 material-name text retained in transient reports at 2 MiB. The engine
+bounds the serialized preview result to 16 MiB; the live editor additionally
+checks the complete 16 MiB success frame before publishing the new token.
+A failed import or oversized review retains prior preview authority. Parsing and
+serialization perform no filesystem or network access; clients own XML transport.
+
+## Verification and extension boundary
+
+`cargo test --locked -p pcbcraft-engine stack_exchange` selects the synthetic
+shared-command round-trip and parser/writer regressions. It does not perform
+schema validation or qualify external files. Those checks remain not run; their
+local inputs must be read in place, never copied into fixtures or commits.
+
+Future simulation or parametric adapters can read the board-scoped setup and
+submit revision-checked candidates through the same preview/Apply path. Stable
+native layer/material identities belong to that boundary; XML matching is a
+separate import concern. No live SolidCraft/FieldCraft connection, plugin runtime,
+board-outline update or automatic synchronization is implemented here.

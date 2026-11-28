@@ -18,6 +18,18 @@ Mixed copper belongs to plane and signal. Preview reports
 members of removed copper by proposed group UUID, even for newly added groups.
 See [layer groups](pcb/board-materials.md#layer-groups).
 
+`pcb.export_stackup_ipc2581` returns revision C stack-only XML and named unmapped
+fields. It requires a caller-supplied UTC `timestamp` and does not write a file.
+`pcb.preview_stackup_ipc2581` takes revision B/C `xml` and `expected_revision`, with
+optional `board`, `stackup` selector and populated-board consent. Its result
+includes the normalized `setup`, `warnings`, transient `reported_properties` and
+`board_setup_preview`, also with `inspect: false`. Apply that exact candidate with
+`pcb.set_board_setup` and its token; Cancel uses the ordinary setup-preview command.
+Unqualified external Dk/Df/Tg values are reported, not stored. Both commands are
+reads and also run in a `--read-only` session; that session still refuses the
+`pcb.set_board_setup` adoption. See the
+[exchange contract and qualification limits](stackup-ipc2581.md).
+
 The built-in Assistant instructions and the server instructions sent to external
 MCP clients ask agents working in a live editor to keep the area they are editing
 visible, unless the user requests otherwise. Agents are asked to inspect the
