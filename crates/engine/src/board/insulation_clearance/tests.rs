@@ -7,6 +7,8 @@ const MAINS: &[(u32, [u32; 4])] = &[(300_000, [1_500_000, 2_500_000, 4_000_000, 
 const IMPULSE: &[(u32, [u32; 3])] = &[
     (330_000, [10_000, 200_000, 800_000]),
     (800_000, [100_000, 200_000, 800_000]),
+    (1_500_000, [500_000, 500_000, 800_000]),
+    (2_000_000, [1_000_000; 3]),
     (2_500_000, [1_500_000; 3]),
     (4_000_000, [3_000_000; 3]),
     (5_000_000, [4_000_000; 3]),
@@ -60,6 +62,22 @@ fn mains_case_a_names_rows_and_sizes_basic_clearance() -> Result<(), ClearanceEr
     assert_eq!(out.peak_rows_mv, [500_000, 600_000]);
     assert_eq!(out.altitude_row_m, None);
     assert_eq!(out.required_clearance_nm, 3_000_000);
+    Ok(())
+}
+
+#[test]
+fn impulse_clearance_uses_f2_ceiling_between_rows() -> Result<(), ClearanceError> {
+    let tables = tables()?;
+    // The exact row must not round up; 1 mV above it must use the next row, not interpolate.
+    for (impulse_mv, row_mv, clearance_nm) in [(1_500_000, 1_500_000, 500_000), (1_500_001, 2_000_000, 1_000_000)] {
+        let out = tables.derive(ClearanceInput { impulse: ImpulseBasis::RequiredMv(impulse_mv), governing_peak_mv: 500_000, ..basic() })?;
+        assert_eq!(out.required_impulse_mv, impulse_mv);
+        assert_eq!(out.impulse_row_mv, row_mv);
+        assert_eq!(out.impulse_column, PollutionDegree::Two);
+        assert_eq!(out.impulse_clearance_nm, clearance_nm);
+        assert_eq!(out.peak_clearance_nm, 40_000);
+        assert_eq!(out.required_clearance_nm, clearance_nm);
+    }
     Ok(())
 }
 
@@ -172,10 +190,20 @@ fn peak_rejects_missing_breakpoint_and_preserves_adjacent_interpolation() -> Res
 }
 
 #[test]
+fn frequency_limit_accepts_30_khz_and_rejects_one_hz_above() -> Result<(), ClearanceError> {
+    let tables = tables()?;
+    let input = basic();
+    let out = tables.derive(ClearanceInput { frequency_hz: 30_000, ..input })?;
+    assert_eq!(out, tables.derive(input)?);
+    assert_eq!(out.required_clearance_nm, 3_000_000);
+    assert_eq!(tables.derive(ClearanceInput { frequency_hz: 30_001, ..input }), Err(ClearanceError::UnsupportedFrequency));
+    Ok(())
+}
+
+#[test]
 fn missing_or_uncovered_inputs_have_no_distance() -> Result<(), ClearanceError> {
     let tables = tables()?;
     for (input, expected) in [
-        (ClearanceInput { frequency_hz: 30_001, ..basic() }, ClearanceError::UnsupportedFrequency),
         (ClearanceInput { pollution_degree: PollutionDegree::Four, ..basic() }, ClearanceError::UnsupportedPollutionDegree),
         (ClearanceInput { governing_peak_mv: 0, ..basic() }, ClearanceError::MissingVoltage),
         (ClearanceInput { governing_peak_mv: 6_000_001, ..basic() }, ClearanceError::OutOfTable(Table::F7a)),
