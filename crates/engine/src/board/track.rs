@@ -363,28 +363,14 @@ impl<'a> BoardView<'a> {
         let physical_representatives = (include_ids && join_pads).then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
         let members = if join_pads { with_pad_contacts(&lands, &copper, members) } else { members };
         let intent = if include_ids { self.project().accepted_net_memberships() } else { self.project().board_intent_memberships() };
-        let intrinsic = super::via_nets::node_membership_with_arcs(self.project(), items, &intent);
-        let island_net: Vec<_> = members
-            .iter()
-            .map(|nodes| {
-                let unresolved = nodes
-                    .iter()
-                    .filter_map(|n| n.checked_sub(lands.len() + tracks.len()).and_then(|i| vias.get(i)))
-                    .any(|v| v.net_assignment.is_some_and(|a| self.project().via_net_state(a) != "active"));
-                let ids: BTreeSet<_> = nodes.iter().filter_map(|n| intrinsic[*n]).collect();
-                if unresolved || ids.len() != 1 {
-                    return None;
-                }
-                ids.first().copied()
-            })
-            .collect();
+        let island_net = island_memberships(self.project(), items, &members, &intent);
         let net_ids = if include_ids {
             let ids: BTreeMap<_, _> = intent.ids.iter().map(|(&id, &member)| (member, id)).collect();
             let group_ids = island_net.iter().map(|member| member.and_then(|index| ids.get(&index).copied()));
             if let Some(representatives) = physical_representatives {
                 // Pad contact groups are only used to resolve intent. Callers index with the
                 // original physical islands, so each receives its group's resolved ID.
-                let mut node_ids = vec![None; intrinsic.len()];
+                let mut node_ids = vec![None; lands.len() + tracks.len() + vias.len() + arcs.len()];
                 for (nodes, id) in members.iter().zip(group_ids) {
                     for &node in nodes {
                         node_ids[node] = id;
@@ -401,21 +387,68 @@ impl<'a> BoardView<'a> {
         for (nodes, member) in members.iter().zip(island_net) {
             let name = member.and_then(|member| intent.names.get(&member).cloned().or_else(|| nodes.iter().find_map(|n| lands.get(*n)?.net.clone())));
             let Some(name) = name else { continue };
-            for node in nodes {
-                if let Some(index) = node.checked_sub(lands.len()) {
-                    let id = tracks
-                        .get(index)
-                        .map(|t| t.id)
-                        .or_else(|| index.checked_sub(tracks.len()).and_then(|i| vias.get(i)).map(|v| v.id))
-                        .or_else(|| index.checked_sub(tracks.len() + vias.len()).and_then(|i| arcs.get(i)).map(|a| a.id));
-                    if let Some(id) = id {
-                        nets.insert(id, name.clone());
-                    }
-                }
+            for id in routed_ids(nodes, items) {
+                nets.insert(id, name.clone());
             }
         }
         Ok(CopperPresentation { copper, names: nets, net_ids })
     }
+
+    /// Resolve query memberships from authored linear copper, always including direct pad
+    /// contacts. Never read zone fill: caching a completed fill must not change query results.
+    /// Call only after the board has passed the linear-copper guard.
+    pub(super) fn copper_query_memberships(self, intent: &super::via_nets::Memberships) -> BTreeMap<Uuid, usize> {
+        let lands = lands(self);
+        let items = CopperItems { lands: &lands, tracks: self.tracks(), vias: self.vias(), arcs: &[] };
+        let (copper, members) = islands(items.lands, items.tracks, items.vias);
+        let members = with_pad_contacts(items.lands, &copper, members);
+        let memberships = island_memberships(self.project(), items, &members, intent);
+        members
+            .iter()
+            .zip(memberships)
+            .filter_map(|(nodes, membership)| membership.map(|membership| (nodes, membership)))
+            .flat_map(|(nodes, membership)| routed_ids(nodes, items).map(move |id| (id, membership)))
+            .collect()
+    }
+}
+
+/// Resolve one intended membership for each supplied group of contact nodes. Missing,
+/// conflicting, or unresolved intent yields no membership; names are not identity.
+fn island_memberships(
+    project: &Project,
+    items: CopperItems<'_>,
+    members: &[Vec<usize>],
+    intent: &super::via_nets::Memberships,
+) -> Vec<Option<usize>> {
+    let intrinsic = super::via_nets::node_membership_with_arcs(project, items, intent);
+    members
+        .iter()
+        .map(|nodes| {
+            let unresolved = nodes
+                .iter()
+                .filter_map(|n| n.checked_sub(items.lands.len() + items.tracks.len()).and_then(|i| items.vias.get(i)))
+                .any(|v| v.net_assignment.is_some_and(|a| project.via_net_state(a) != "active"));
+            let ids: BTreeSet<_> = nodes.iter().filter_map(|n| intrinsic[*n]).collect();
+            if unresolved || ids.len() != 1 {
+                return None;
+            }
+            ids.first().copied()
+        })
+        .collect()
+}
+
+/// Project routed identities from the node order used by the copper builder: lands first,
+/// then straight tracks, vias, and arcs. Lands do not produce routed identities.
+fn routed_ids<'a>(nodes: &'a [usize], items: CopperItems<'a>) -> impl Iterator<Item = Uuid> + 'a {
+    nodes.iter().filter_map(move |node| {
+        let index = node.checked_sub(items.lands.len())?;
+        items
+            .tracks
+            .get(index)
+            .map(|t| t.id)
+            .or_else(|| index.checked_sub(items.tracks.len()).and_then(|i| items.vias.get(i)).map(|v| v.id))
+            .or_else(|| index.checked_sub(items.tracks.len() + items.vias.len()).and_then(|i| items.arcs.get(i)).map(|a| a.id))
+    })
 }
 
 /// Resolve each physical pad's land, layers and net once per snapshot. Markers without
