@@ -193,80 +193,248 @@ impl Project {
             .flat_map(|wire| wire.terminals())
             .filter_map(|terminal| graph.net_index_for(terminal))
             .collect();
-        for sheet in self.sheets.iter() {
-            let target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
-            let Some(view) = self.for_sheet(target) else { continue };
-            for symbol in view.symbols() {
-                locations.insert(symbol.ordinal, (target, symbol.clone()));
+        for (sheet_index, sheet) in self.sheets.iter().enumerate() {
+            for (symbol_index, symbol) in sheet.symbols.iter().enumerate() {
+                locations.insert(symbol.ordinal, (sheet_index, symbol_index));
             }
         }
-        let appearances = |component, token: &str| {
-            self.component_terminals(component, token)
-                .filter_map(|terminal| {
-                    let (sheet, symbol) = locations.get(&terminal.symbol)?;
-                    let pin = symbol.unit_definition().pin_index(token)?;
-                    Some(Appearance { sheet: *sheet, symbol: symbol.id(), at: *symbol.pins().get(pin)? })
-                })
-                .collect::<Vec<_>>()
-        };
-        let connected = |component, token: &str| {
-            self.component_terminals(component, token)
-                .filter_map(|terminal| graph.net_index_for(terminal))
-                .any(|net| wired_nets.contains(&net) || !graph.net_names(net).is_empty())
-        };
-        let mut report = Report {
-            project: self.id(),
-            revision,
-            markers: Vec::new(),
-            total_markers: 0,
-            findings: Vec::new(),
-            total_findings: 0,
-            truncated: false,
-            wire_markers: Vec::new(),
-            wire_findings: Vec::new(),
-        };
+        let mut report = empty_report(self.id(), revision);
         for part in self.components.values() {
-            for (token, &expected) in &part.no_connects {
-                let target = Target { part: part.id(), terminal: token.clone() };
-                let positions = appearances(part.ordinal, token);
-                let pin = part.definition.pins().iter().find(|pin| pin.number == *token);
-                let mut issues = Vec::new();
-                if pin.is_none() || positions.is_empty() {
-                    issues.push("no_connect_missing_target");
-                }
-                if pin.is_some_and(|pin| self.effective_pin(part, pin).1 != expected) {
-                    issues.push("no_connect_incompatible_terminal");
-                }
-                if connected(part.ordinal, token) {
-                    issues.push("no_connect_connected");
-                }
-                for &rule in &issues {
-                    report.finding(rule, &target, positions.clone());
-                }
-                report.total_markers += 1;
-                if report.markers.len() < MAX_FINDINGS {
-                    report.markers.push(Marker { target, electrical_type: expected, appearances: positions, issues });
-                }
-            }
-            for pin in part.definition.pins() {
-                if !part.no_connects.contains_key(&pin.number)
-                    && self.effective_pin(part, pin).1 != ElectricalType::NoConnect
-                    && self.component_terminal(part.ordinal, &pin.number).is_some()
-                    && !connected(part.ordinal, &pin.number)
-                {
-                    let target = Target { part: part.id(), terminal: pin.number.clone() };
-                    report.finding(
-                        "unconnected_pin",
-                        &target,
-                        if report.findings.len() < MAX_FINDINGS { appearances(part.ordinal, &pin.number) } else { Vec::new() },
-                    );
-                }
-            }
+            check_component(self, graph, &locations, &wired_nets, part, &mut report);
         }
         self.check_wire_no_connects(&mut report);
-        report.truncated = report.total_findings > report.findings.len() + report.wire_findings.len()
-            || report.total_markers > report.markers.len() + report.wire_markers.len();
+        finalize_report(&mut report);
         report
+    }
+}
+
+fn empty_report(project: uuid::Uuid, revision: u64) -> Report {
+    Report {
+        project,
+        revision,
+        markers: Vec::new(),
+        total_markers: 0,
+        findings: Vec::new(),
+        total_findings: 0,
+        truncated: false,
+        wire_markers: Vec::new(),
+        wire_findings: Vec::new(),
+    }
+}
+
+fn finalize_report(report: &mut Report) {
+    report.truncated = report.total_findings > report.findings.len() + report.wire_findings.len()
+        || report.total_markers > report.markers.len() + report.wire_markers.len();
+}
+
+/// Evaluate one logical component's no-connect markers and unconnected pins.
+/// Shared by [`Project::check_no_connects`] and [`CheckJob`] so both emit identical bytes.
+fn check_component(
+    project: &Project,
+    graph: &crate::schematic::wiring::Connectivity,
+    locations: &BTreeMap<u64, (usize, usize)>,
+    wired_nets: &BTreeSet<usize>,
+    part: &crate::PartInstance,
+    report: &mut Report,
+) {
+    let project_id = project.id();
+    let appearances = |component, token: &str| {
+        project
+            .component_terminals(component, token)
+            .filter_map(|terminal| {
+                let &(sheet_index, symbol_index) = locations.get(&terminal.symbol)?;
+                let sheet = project.sheets.get(sheet_index)?;
+                let symbol = sheet.symbols.get(symbol_index)?;
+                let pin = symbol.unit_definition().pin_index(token)?;
+                Some(Appearance {
+                    sheet: SheetTarget { project: project_id, sheet: sheet.sheet_id },
+                    symbol: symbol.id(),
+                    at: *symbol.pins().get(pin)?,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let connected = |component, token: &str| {
+        project
+            .component_terminals(component, token)
+            .filter_map(|terminal| graph.net_index_for(terminal))
+            .any(|net| wired_nets.contains(&net) || !graph.net_names(net).is_empty())
+    };
+    for (token, &expected) in &part.no_connects {
+        let target = Target { part: part.id(), terminal: token.clone() };
+        let positions = appearances(part.ordinal, token);
+        let pin = part.definition.pins().iter().find(|pin| pin.number == *token);
+        let mut issues = Vec::new();
+        if pin.is_none() || positions.is_empty() {
+            issues.push("no_connect_missing_target");
+        }
+        if pin.is_some_and(|pin| project.effective_pin(part, pin).1 != expected) {
+            issues.push("no_connect_incompatible_terminal");
+        }
+        if connected(part.ordinal, token) {
+            issues.push("no_connect_connected");
+        }
+        for &rule in &issues {
+            report.finding(rule, &target, positions.clone());
+        }
+        report.total_markers += 1;
+        if report.markers.len() < MAX_FINDINGS {
+            report.markers.push(Marker { target, electrical_type: expected, appearances: positions, issues });
+        }
+    }
+    for pin in part.definition.pins() {
+        if !part.no_connects.contains_key(&pin.number)
+            && project.effective_pin(part, pin).1 != ElectricalType::NoConnect
+            && project.component_terminal(part.ordinal, &pin.number).is_some()
+            && !connected(part.ordinal, &pin.number)
+        {
+            if report.findings.len() < MAX_FINDINGS {
+                let target = Target { part: part.id(), terminal: pin.number.clone() };
+                report.finding("unconnected_pin", &target, appearances(part.ordinal, &pin.number));
+            } else {
+                report.total_findings += 1;
+            }
+        }
+    }
+}
+
+/// Resumable, bounded no-connect evaluation over an immutable project snapshot.
+pub(crate) struct CheckJob {
+    project: Arc<Project>,
+    phase: u8,
+    sheet_index: usize,
+    symbol_index: usize,
+    wire_index: usize,
+    locations: BTreeMap<u64, (usize, usize)>,
+    wired_nets: BTreeSet<usize>,
+    last_component: Option<u64>,
+    wire_sheet_index: usize,
+    completed: usize,
+    total: usize,
+    report: Option<Report>,
+}
+
+impl CheckJob {
+    pub(crate) fn new(project: Arc<Project>, revision: u64) -> Self {
+        let total = project.sheets.iter().map(|sheet| sheet.symbols.len() + sheet.wires.len() + 1).sum::<usize>()
+            + project.components.len()
+            + project.sheets.len();
+        let report = empty_report(project.id(), revision);
+        Self {
+            project,
+            phase: 0,
+            sheet_index: 0,
+            symbol_index: 0,
+            wire_index: 0,
+            locations: BTreeMap::new(),
+            wired_nets: BTreeSet::new(),
+            last_component: None,
+            wire_sheet_index: 0,
+            completed: 0,
+            total,
+            report: Some(report),
+        }
+    }
+
+    pub(crate) fn progress(&self) -> (usize, usize) {
+        (self.completed.min(self.total), self.total)
+    }
+
+    pub(crate) fn step(&mut self, budget: usize) -> bool {
+        let budget = budget.max(1);
+        match self.phase {
+            0 => {
+                let graph = self.project.borrowed_electrical_connectivity();
+                let mut remaining = budget;
+                while remaining > 0 && self.sheet_index < self.project.sheets.len() {
+                    let sheet = &self.project.sheets[self.sheet_index];
+                    if self.symbol_index < sheet.symbols.len() {
+                        let end = (self.symbol_index + remaining).min(sheet.symbols.len());
+                        for (offset, symbol) in sheet.symbols[self.symbol_index..end].iter().enumerate() {
+                            self.locations.insert(symbol.ordinal, (self.sheet_index, self.symbol_index + offset));
+                        }
+                        let processed = end - self.symbol_index;
+                        self.symbol_index = end;
+                        self.completed += processed;
+                        remaining -= processed;
+                        continue;
+                    }
+                    if self.wire_index < sheet.wires.len() {
+                        let end = (self.wire_index + remaining).min(sheet.wires.len());
+                        for wire in &sheet.wires[self.wire_index..end] {
+                            for terminal in wire.terminals() {
+                                if let Some(net) = graph.net_index_for(terminal) {
+                                    self.wired_nets.insert(net);
+                                }
+                            }
+                        }
+                        let processed = end - self.wire_index;
+                        self.wire_index = end;
+                        self.completed += processed;
+                        remaining -= processed;
+                        continue;
+                    }
+                    self.sheet_index += 1;
+                    self.symbol_index = 0;
+                    self.wire_index = 0;
+                    self.completed += 1;
+                    remaining -= 1;
+                }
+                if self.sheet_index >= self.project.sheets.len() {
+                    self.phase = 1;
+                }
+                false
+            }
+            1 => {
+                let Some(report) = self.report.as_mut() else {
+                    self.phase = 3;
+                    return true;
+                };
+                let graph = self.project.borrowed_electrical_connectivity();
+                let range = match self.last_component {
+                    None => self.project.components.range(..),
+                    Some(last) => self.project.components.range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded)),
+                };
+                let mut processed = 0;
+                for (&ordinal, part) in range.take(budget) {
+                    self.last_component = Some(ordinal);
+                    processed += 1;
+                    self.completed += 1;
+                    check_component(&self.project, graph, &self.locations, &self.wired_nets, part, report);
+                }
+                let more = processed == budget
+                    && self.last_component.is_some_and(|last| {
+                        self.project.components.range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded)).next().is_some()
+                    });
+                if !more {
+                    self.phase = 2;
+                }
+                false
+            }
+            2 => {
+                let Some(report) = self.report.as_mut() else {
+                    self.phase = 3;
+                    return true;
+                };
+                let end = (self.wire_sheet_index + budget).min(self.project.sheets.len());
+                for sheet_index in self.wire_sheet_index..end {
+                    self.project.check_wire_no_connects_sheet(sheet_index, report);
+                }
+                self.completed += end - self.wire_sheet_index;
+                self.wire_sheet_index = end;
+                if self.wire_sheet_index >= self.project.sheets.len() {
+                    finalize_report(report);
+                    self.phase = 3;
+                    return true;
+                }
+                false
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) fn take_report(&mut self) -> Option<Report> {
+        self.report.take()
     }
 }
 

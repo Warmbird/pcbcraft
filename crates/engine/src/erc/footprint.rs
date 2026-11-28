@@ -7,13 +7,13 @@
 //! identical bytes.
 
 use crate::{
-    Project, SheetTarget,
-    board::{FOOTPRINT_DEFINITION, FOOTPRINT_REVISION},
+    PartInstance, Project, SheetTarget,
+    board::{FOOTPRINT_DEFINITION, FOOTPRINT_REVISION, assignment::Assignment},
     library::sources::Catalog,
     schematic::Point,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Bound, sync::Arc};
 
 /// Bound detailed query allocation independently of total component count.
 const MAX_FINDINGS: usize = 256;
@@ -83,6 +83,12 @@ impl Report {
         }
         self.truncated = self.total_findings > self.findings.len();
     }
+
+    /// Count one finding beyond [`MAX_FINDINGS`] without allocating detailed fields.
+    fn record_truncated(&mut self) {
+        self.total_findings += 1;
+        self.truncated = self.total_findings > self.findings.len();
+    }
 }
 
 /// Resolved footprint assignment on a placed part, before checking library presence.
@@ -92,18 +98,94 @@ enum Assigned<'a> {
     Legacy { definition: &'a str, revision: u32 },
 }
 
+/// Materialize owned appearances only for retained findings within [`MAX_FINDINGS`].
+fn materialize_appearances(project: &Project, units: &[(usize, usize)]) -> Vec<Appearance> {
+    let project_id = project.id();
+    units
+        .iter()
+        .filter_map(|&(sheet_index, symbol_index)| {
+            let sheet = project.sheets.get(sheet_index)?;
+            let symbol = sheet.symbols.get(symbol_index)?;
+            Some(Appearance { sheet: SheetTarget { project: project_id, sheet: sheet.sheet_id }, symbol: symbol.id(), at: symbol.position })
+        })
+        .collect()
+}
+
+/// Evaluate one logical component's footprint assignment and library presence.
+/// Shared by [`check`] and [`CheckJob`] so synchronous and resumable runs emit identical bytes.
+fn check_component(
+    project: &Project,
+    libraries: &Catalog,
+    assignments: &BTreeMap<u64, Assignment>,
+    part: &PartInstance,
+    units: &[(usize, usize)],
+    report: &mut Report,
+) {
+    if part.metadata.attributes.exclude_from_board || units.is_empty() {
+        return;
+    }
+    let assigned = if let Some(assignment) = assignments.get(&part.ordinal) {
+        Assigned::Catalog { library: &assignment.library, definition: &assignment.definition, revision: assignment.definition_revision }
+    } else if let Some(placed) = project.board.footprint_for_part_instance(part.ordinal) {
+        match placed.library.as_deref() {
+            Some(library) => Assigned::Catalog { library, definition: &placed.definition, revision: placed.definition_revision },
+            None => Assigned::Legacy { definition: &placed.definition, revision: placed.definition_revision },
+        }
+    } else {
+        Assigned::None
+    };
+
+    match assigned {
+        Assigned::None => {
+            if report.findings.len() < MAX_FINDINGS {
+                let target = Target { part: part.id(), reference: part.reference().to_owned() };
+                let appearances = materialize_appearances(project, units);
+                report.finding("missing_footprint", target, None, appearances);
+            } else {
+                report.record_truncated();
+            }
+        }
+        Assigned::Catalog { library, definition, revision } => {
+            if libraries.footprint(library, definition, revision).is_none() {
+                if report.findings.len() < MAX_FINDINGS {
+                    let target = Target { part: part.id(), reference: part.reference().to_owned() };
+                    let appearances = materialize_appearances(project, units);
+                    report.finding(
+                        "footprint_not_found",
+                        target,
+                        Some(FootprintRef { library: Some(library.to_owned()), definition: definition.to_owned(), revision }),
+                        appearances,
+                    );
+                } else {
+                    report.record_truncated();
+                }
+            }
+        }
+        Assigned::Legacy { definition, revision } => {
+            if definition != FOOTPRINT_DEFINITION || revision != FOOTPRINT_REVISION {
+                if report.findings.len() < MAX_FINDINGS {
+                    let target = Target { part: part.id(), reference: part.reference().to_owned() };
+                    let appearances = materialize_appearances(project, units);
+                    report.finding(
+                        "footprint_not_found",
+                        target,
+                        Some(FootprintRef { library: None, definition: definition.to_owned(), revision }),
+                        appearances,
+                    );
+                } else {
+                    report.record_truncated();
+                }
+            }
+        }
+    }
+}
+
 /// Check every board-eligible placed part in `project` against `libraries`, stamped with `revision`.
 pub(crate) fn check(project: &Project, libraries: &Catalog, revision: u64) -> Report {
-    let mut appearances_by_component: BTreeMap<u64, Vec<Appearance>> = BTreeMap::new();
-    for sheet in project.sheets.iter() {
-        let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
-        let Some(view) = project.for_sheet(target) else { continue };
-        for symbol in view.symbols() {
-            appearances_by_component.entry(symbol.component).or_default().push(Appearance {
-                sheet: target,
-                symbol: symbol.id(),
-                at: symbol.position,
-            });
+    let mut appearances_by_component: BTreeMap<u64, Vec<(usize, usize)>> = BTreeMap::new();
+    for (sheet_index, sheet) in project.sheets.iter().enumerate() {
+        for (symbol_index, symbol) in sheet.symbols.iter().enumerate() {
+            appearances_by_component.entry(symbol.component).or_default().push((sheet_index, symbol_index));
         }
     }
 
@@ -111,51 +193,111 @@ pub(crate) fn check(project: &Project, libraries: &Catalog, revision: u64) -> Re
     let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
 
     for part in project.components() {
-        if !project.component_is_board_eligible(part.ordinal) {
-            continue;
-        }
-        let appearances = appearances_by_component.remove(&part.ordinal).unwrap_or_default();
-        if appearances.is_empty() {
-            continue;
-        }
-        let assigned = if let Some(assignment) = assignments.get(&part.ordinal) {
-            Assigned::Catalog { library: &assignment.library, definition: &assignment.definition, revision: assignment.definition_revision }
-        } else if let Some(placed) = project.board.footprint_for_part_instance(part.ordinal) {
-            match placed.library.as_deref() {
-                Some(library) => Assigned::Catalog { library, definition: &placed.definition, revision: placed.definition_revision },
-                None => Assigned::Legacy { definition: &placed.definition, revision: placed.definition_revision },
-            }
-        } else {
-            Assigned::None
-        };
-
-        let target = Target { part: part.id(), reference: part.reference().to_owned() };
-        match assigned {
-            Assigned::None => {
-                report.finding("missing_footprint", target, None, appearances);
-            }
-            Assigned::Catalog { library, definition, revision } => {
-                if libraries.footprint(library, definition, revision).is_none() {
-                    report.finding(
-                        "footprint_not_found",
-                        target,
-                        Some(FootprintRef { library: Some(library.to_owned()), definition: definition.to_owned(), revision }),
-                        appearances,
-                    );
-                }
-            }
-            Assigned::Legacy { definition, revision } => {
-                if definition != FOOTPRINT_DEFINITION || revision != FOOTPRINT_REVISION {
-                    report.finding(
-                        "footprint_not_found",
-                        target,
-                        Some(FootprintRef { library: None, definition: definition.to_owned(), revision }),
-                        appearances,
-                    );
-                }
-            }
-        }
+        let Some(units) = appearances_by_component.remove(&part.ordinal) else { continue };
+        check_component(project, libraries, assignments, part, &units, &mut report);
     }
 
     report
+}
+
+/// Resumable, bounded part-footprint evaluation over immutable project and catalog snapshots.
+pub(crate) struct CheckJob {
+    project: Arc<Project>,
+    libraries: Arc<Catalog>,
+    phase: u8,
+    sheet_index: usize,
+    symbol_index: usize,
+    appearances_by_component: BTreeMap<u64, Vec<(usize, usize)>>,
+    last_component: Option<u64>,
+    completed: usize,
+    total: usize,
+    report: Option<Report>,
+}
+
+impl CheckJob {
+    pub(crate) fn new(project: Arc<Project>, libraries: Arc<Catalog>, revision: u64) -> Self {
+        let total = project.sheets.iter().map(|sheet| sheet.symbols.len() + 1).sum::<usize>() + project.components.len();
+        let report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
+        Self {
+            project,
+            libraries,
+            phase: 0,
+            sheet_index: 0,
+            symbol_index: 0,
+            appearances_by_component: BTreeMap::new(),
+            last_component: None,
+            completed: 0,
+            total,
+            report: Some(report),
+        }
+    }
+
+    pub(crate) fn progress(&self) -> (usize, usize) {
+        (self.completed.min(self.total), self.total)
+    }
+
+    pub(crate) fn step(&mut self, budget: usize) -> bool {
+        let budget = budget.max(1);
+        match self.phase {
+            0 => {
+                let mut remaining = budget;
+                while remaining > 0 && self.sheet_index < self.project.sheets.len() {
+                    let symbols = &self.project.sheets[self.sheet_index].symbols;
+                    if self.symbol_index < symbols.len() {
+                        let end = (self.symbol_index + remaining).min(symbols.len());
+                        for (offset, symbol) in symbols[self.symbol_index..end].iter().enumerate() {
+                            self.appearances_by_component.entry(symbol.component).or_default().push((self.sheet_index, self.symbol_index + offset));
+                        }
+                        let processed = end - self.symbol_index;
+                        self.symbol_index = end;
+                        self.completed += processed;
+                        remaining -= processed;
+                        continue;
+                    }
+                    self.sheet_index += 1;
+                    self.symbol_index = 0;
+                    self.completed += 1;
+                    remaining -= 1;
+                }
+                if self.sheet_index >= self.project.sheets.len() {
+                    self.phase = 1;
+                }
+                false
+            }
+            1 => {
+                let Some(report) = self.report.as_mut() else {
+                    self.phase = 2;
+                    return true;
+                };
+                let assignments = self.project.package_assignments();
+                let range = match self.last_component {
+                    None => self.project.components.range(..),
+                    Some(last) => self.project.components.range((Bound::Excluded(last), Bound::Unbounded)),
+                };
+                let mut processed = 0;
+                for (&ordinal, part) in range.take(budget) {
+                    self.last_component = Some(ordinal);
+                    processed += 1;
+                    self.completed += 1;
+                    if let Some(units) = self.appearances_by_component.remove(&ordinal) {
+                        check_component(&self.project, &self.libraries, assignments, part, &units, report);
+                    }
+                }
+                let more = processed == budget
+                    && self
+                        .last_component
+                        .is_some_and(|last| self.project.components.range((Bound::Excluded(last), Bound::Unbounded)).next().is_some());
+                if !more {
+                    self.phase = 2;
+                    return true;
+                }
+                false
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) fn take_report(&mut self) -> Option<Report> {
+        self.report.take()
+    }
 }

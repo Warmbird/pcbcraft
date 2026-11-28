@@ -381,6 +381,8 @@ pub struct PcbApp {
     routing_presets: board_presets::Presets,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
+    /// Bounded ERC runner and cached findings rows for the open ERC dialog.
+    erc: no_connect::ErcRunner,
     net_inspector: net_inspector::NetInspector,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
@@ -3097,6 +3099,7 @@ impl PcbApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }
         }
+        self.poll_erc(&ctx);
         self.finish_arrangement_action(&ctx);
         self.checkpoint_arrangements();
         if let Some(notice) = self.arrangements.notice.take() {
@@ -3110,6 +3113,34 @@ impl PcbApp {
         }
         if before != (self.session.revision(), self.preferences, std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp()) {
             self.repaint_editors(&ctx);
+        }
+    }
+
+    /// Advance or collect any in-flight ERC run and keep its dialog cache bounded.
+    fn poll_erc(&mut self, ctx: &egui::Context) {
+        let was_busy = self.erc.pending();
+        if !matches!(self.dialog, Dialog::NoConnects(_)) {
+            if was_busy {
+                self.erc.cancel(None);
+            }
+            self.erc.clear_rows();
+        }
+        match self.erc.poll(&mut self.session, Some(ctx.clone())) {
+            no_connect::PollOutcome::Idle => {
+                if was_busy && !self.erc.pending() {
+                    ctx.request_repaint();
+                }
+            }
+            no_connect::PollOutcome::RunningIncremental | no_connect::PollOutcome::Published => {
+                ctx.request_repaint();
+            }
+            no_connect::PollOutcome::RunningNative => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
+            no_connect::PollOutcome::Failed(error) => {
+                self.message = Some(error);
+                ctx.request_repaint();
+            }
         }
     }
 

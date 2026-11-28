@@ -1323,7 +1323,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: erc::REPORT,
         title: "ERC Report",
-        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings until schematic.run_erc runs again.",
+        summary: "Read the latest ERC report. A report from an older revision or before a library change is stale and returns no findings until schematic.run_erc runs again.",
         params: &[],
     },
     Command {
@@ -3581,6 +3581,12 @@ impl Project {
     pub fn symbol(&self, id: &str) -> Option<&SymbolPlacement> {
         let id = schematic::wiring::parse_id(id, "symbol-")?;
         self.symbol_index(id).map(|index| &self.symbols[index])
+    }
+
+    /// Resolve a stable component ID without scanning every component in the project.
+    pub fn component_by_id(&self, id: &str) -> Option<&PartInstance> {
+        let ordinal = schematic::wiring::parse_id(id, "component-")?;
+        self.components.get(&ordinal)
     }
 
     /// Resolve a placement's owner in this snapshot. Foreign placements may have no component.

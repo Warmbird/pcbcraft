@@ -2073,6 +2073,7 @@ fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
         app.run_erc();
         app.bind_editor_host(HostId::ROOT);
     }
+    h.run();
     let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
     let source = inspection.source.view();
     assert_eq!(h.state().views.owner(source), Some(HostId(1)));

@@ -111,17 +111,6 @@ impl Project {
         degree
     }
 
-    /// Exact named/interface contacts are distinct from a name elsewhere on the same net.
-    fn wire_named_contacts(&self) -> BTreeSet<(i64, i64)> {
-        self.net_labels()
-            .iter()
-            .filter(|label| label.style.contact())
-            .map(|label| label.at)
-            .chain(self.power_terminals().map(|(_, _, at)| at))
-            .chain(self.hierarchy_endpoints().map(|(_, at)| at))
-            .map(|at| (at.x_nm, at.y_nm))
-            .collect()
-    }
 
     /// Pickable physical wire ends on this sheet, independent of the net's naming or membership.
     pub fn wire_end_targets(&self) -> impl Iterator<Item = (WireTarget, Point)> + '_ {
@@ -195,55 +184,82 @@ impl Project {
         }
     }
 
+    /// Report each unmarked free end separately on one sheet directly without cloning the project.
+    /// Marking an end suppresses only that warning; actual pin connectivity and other ERC/DRC rules
+    /// remain authoritative.
+    pub(super) fn check_wire_no_connects_sheet(&self, sheet_index: usize, report: &mut Report) {
+        let Some(sheet) = self.sheets.get(sheet_index) else { return };
+        let sheet_target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
+        let mut degree = BTreeMap::new();
+        for end in sheet.wires.iter().flat_map(|wire| wire.endpoints()) {
+            if let WireEndpoint::Junction(id) = end {
+                *degree.entry(id).or_insert(0usize) += 1;
+            }
+        }
+        let named: BTreeSet<(i64, i64)> = sheet
+            .net_labels
+            .iter()
+            .filter(|label| label.style.contact())
+            .map(|label| label.at)
+            .chain(sheet.symbols.iter().filter_map(|symbol| {
+                let number = symbol.definition.power_terminal()?;
+                let index = symbol.unit_definition().pin_index(number)?;
+                let _ = self.component(symbol)?;
+                symbol.pins().get(index).copied()
+            }))
+            .chain(sheet.labels.iter().map(|label| label.at))
+            .chain(sheet.subsheets.iter().flat_map(|block| self.sheet_pins(block).map(|pin| pin.at)))
+            .map(|at| (at.x_nm, at.y_nm))
+            .collect();
+        let mut owners = BTreeMap::new();
+        for wire in sheet.wires.iter() {
+            for end in wire.endpoints() {
+                if let WireEndpoint::Junction(id) = end {
+                    owners.entry(id).or_insert_with(|| wire.id());
+                }
+            }
+        }
+        for (&id, &at) in sheet.junctions.iter() {
+            let marked = sheet.no_connect_ends.contains(&id);
+            let free = degree.get(&id) == Some(&1);
+            let dangling = free && !named.contains(&(at.x_nm, at.y_nm));
+            if !marked && !dangling {
+                continue;
+            }
+            let Some(wire) = owners.get(&id) else { continue };
+            let target = WireTarget { junction: format!("junction-{id}") };
+            let appearance = WireAppearance { sheet: sheet_target, wire: wire.clone(), at };
+            let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
+            if marked {
+                report.total_markers += 1;
+                if report.markers.len() + report.wire_markers.len() < MAX_FINDINGS {
+                    report.wire_markers.push(WireMarker {
+                        target: target.clone(),
+                        appearance: appearance.clone(),
+                        issues: rule.into_iter().collect(),
+                    });
+                }
+            }
+            if let Some(rule) = rule {
+                report.total_findings += 1;
+                if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
+                    report.wire_findings.push(WireFinding {
+                        key: format!("{rule}/{}", target.junction),
+                        rule,
+                        severity: if marked { "error" } else { "warning" },
+                        target,
+                        appearance,
+                    });
+                }
+            }
+        }
+    }
+
     /// Report each unmarked free end separately. Marking an end suppresses only that warning;
     /// actual pin connectivity and other ERC/DRC rules remain authoritative.
     pub(super) fn check_wire_no_connects(&self, report: &mut Report) {
-        for sheet in self.sheets() {
-            let Some(view) = self.for_sheet(sheet.target) else { continue };
-            let degree = view.wire_end_degrees();
-            let named = view.wire_named_contacts();
-            let mut owners = BTreeMap::new();
-            for wire in view.wires() {
-                for end in wire.endpoints() {
-                    if let WireEndpoint::Junction(id) = end {
-                        owners.entry(id).or_insert_with(|| wire.id());
-                    }
-                }
-            }
-            for (&id, &at) in view.junctions.iter() {
-                let marked = view.no_connect_ends.contains(&id);
-                let free = degree.get(&id) == Some(&1);
-                let dangling = free && !named.contains(&(at.x_nm, at.y_nm));
-                if !marked && !dangling {
-                    continue;
-                }
-                let Some(wire) = owners.get(&id) else { continue };
-                let target = WireTarget { junction: format!("junction-{id}") };
-                let appearance = WireAppearance { sheet: sheet.target, wire: wire.clone(), at };
-                let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
-                if marked {
-                    report.total_markers += 1;
-                    if report.markers.len() + report.wire_markers.len() < MAX_FINDINGS {
-                        report.wire_markers.push(WireMarker {
-                            target: target.clone(),
-                            appearance: appearance.clone(),
-                            issues: rule.into_iter().collect(),
-                        });
-                    }
-                }
-                if let Some(rule) = rule {
-                    report.total_findings += 1;
-                    if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
-                        report.wire_findings.push(WireFinding {
-                            key: format!("{rule}/{}", target.junction),
-                            rule,
-                            severity: if marked { "error" } else { "warning" },
-                            target,
-                            appearance,
-                        });
-                    }
-                }
-            }
+        for sheet_index in 0..self.sheets.len() {
+            self.check_wire_no_connects_sheet(sheet_index, report);
         }
     }
 }

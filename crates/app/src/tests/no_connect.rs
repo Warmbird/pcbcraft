@@ -1224,3 +1224,191 @@ fn erc_dialog_navigates_part_footprint_findings() {
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(before.symbols()[0].id().as_str()));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// Custom single-footprint native library source for ERC staleness and long-label UI tests.
+fn erc_custom_library_source(library_id: &str, footprint_id: &str) -> Value {
+    let fp = include_str!("../../../../libraries/basic-components/footprints/resistor-0402.json")
+        .replace(r#""library": "basic-components""#, &format!(r#""library": "{library_id}""#))
+        .replace(r#""id": "resistor-0402""#, &format!(r#""id": "{footprint_id}""#));
+    let lib_text = format!(r#"{{"format":"pcbcraft-library/1","id":"{library_id}","name":"Custom ERC test library","license":"MIT OR Apache-2.0"}}"#);
+    json!({
+        "source": library_id,
+        "documents": {
+            "library.json": lib_text,
+            format!("footprints/{footprint_id}.json"): fp,
+        }
+    })
+}
+
+/// Canceling an in-flight ERC run (via Cancel check, Escape, or Close) or mutating the schematic
+/// or libraries mid-flight stops the pending run and never publishes a stale report.
+#[test]
+fn erc_dialog_cancellation_and_stale_changes_do_not_publish() {
+    let mut h = marked_editor();
+    assert!(h.state().session.erc_report().is_none());
+
+    // 1. Cancel check button cancels mid-flight without publishing.
+    h.state_mut().run_erc();
+    assert!(h.state().erc.pending());
+    h.step();
+    assert!(h.state().erc.pending());
+    h.get_by_label("Running electrical rules check…");
+    h.get_by_label("Cancel check").click();
+    h.run();
+    assert!(!h.state().erc.pending());
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    h.get_by_label("Electrical rules check canceled.");
+    assert!(h.state().session.erc_report().is_none());
+    click(&mut h, "Close");
+
+    // 2. Escape while pending closes the dialog and cancels without publishing.
+    h.state_mut().run_erc();
+    h.step();
+    assert!(h.state().erc.pending());
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!h.state().erc.pending());
+    assert!(h.state().session.erc_report().is_none());
+
+    // 3. A schematic edit mid-flight cancels the pending run and never publishes.
+    h.state_mut().run_erc();
+    h.step();
+    assert!(h.state().erc.pending());
+    h.state_mut().run("project.rename", &json!({"name":"Changed mid-flight"}));
+    h.run();
+    assert!(!h.state().erc.pending());
+    assert!(h.state().session.erc_report().is_none());
+    click(&mut h, "Close");
+
+    // 4. A library catalog change mid-flight cancels the pending run and never publishes.
+    h.state_mut().run_erc();
+    h.step();
+    assert!(h.state().erc.pending());
+    h.state_mut().session.execute(pcbcraft_engine::library::sources::LOAD, &erc_custom_library_source("erc-midflight-lib", "erc-fp")).unwrap();
+    h.run();
+    assert!(!h.state().erc.pending());
+    assert!(h.state().session.erc_report().is_none());
+}
+
+/// On native desktop builds, the real background worker thread respects cooperative cancellation
+/// and refuses stale publication when the session changes while the worker is running.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn erc_runner_native_worker_cancels_and_never_publishes_stale_work() {
+    let mut session = pcbcraft_engine::Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for i in 0..64 {
+        session
+            .apply(
+                PLACE_SYMBOL,
+                &json!({"definition":"resistor","x_nm":(i % 8) * 25_400_000,"y_nm":(i / 8) * 25_400_000,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let mut runner = crate::no_connect::ErcRunner { use_native: true, ..Default::default() };
+
+    // Cancel immediately after spawning on a background thread; draining must never publish.
+    runner.start(&session, None).unwrap();
+    runner.cancel(Some("canceled"));
+    for _ in 0..500 {
+        if matches!(runner.poll(&mut session, None), crate::no_connect::PollOutcome::Idle) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(session.erc_report().is_none());
+
+    // Mutate the session while the background worker runs; stale result must not publish.
+    runner.start(&session, None).unwrap();
+    session.apply("project.rename", &json!({"name":"Edited while native ERC running"})).unwrap();
+    for _ in 0..500 {
+        if matches!(runner.poll(&mut session, None), crate::no_connect::PollOutcome::Idle) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(session.erc_report().is_none());
+
+    // An undisturbed native worker completes and publishes a current report.
+    runner.start(&session, None).unwrap();
+    let mut published = false;
+    for _ in 0..1000 {
+        if matches!(runner.poll(&mut session, None), crate::no_connect::PollOutcome::Published) {
+            published = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(published, "native ERC worker must publish when session stays current");
+    let (report, status) = session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert_eq!(report.footprint().unwrap().total_findings, 64);
+}
+
+/// Dialog rows are built once per published report snapshot via indexed component lookup and
+/// reused across repeated redraw frames rather than rescanning project components per frame.
+#[test]
+fn erc_dialog_caches_rows_across_frames_and_avoids_rescanning() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for i in 0..270 {
+        let rev = app.session.revision();
+        app.run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":(i % 16) * 25_400_000,"y_nm":(i / 16) * 25_400_000,"expected_revision":rev}));
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.state_mut().run_erc();
+    h.run();
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert!(report.footprint().unwrap().truncated);
+    assert_eq!(report.footprint().unwrap().findings.len(), 256);
+    assert_eq!(report.footprint().unwrap().total_findings, 270);
+    h.get_by_label("Showing 0 marker records and 512 findings.");
+    let builds_after_publish = h.state().erc.row_build_count();
+    assert_eq!(builds_after_publish, 1, "rows must be constructed once per published report");
+    for _ in 0..5 {
+        h.step();
+    }
+    assert_eq!(h.state().erc.row_build_count(), builds_after_publish, "unchanged dialog frames must reuse cached rows");
+}
+
+/// Long unresolved library/footprint identities truncate cleanly inside the ERC dialog without
+/// overflowing its width, while exposing the full finding text on the row label.
+#[test]
+fn erc_dialog_long_unresolved_footprint_truncates_inside_dialog_width() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let rev = app.session.revision();
+    app.run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":rev}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let long_lib = "very-long-custom-electronics-vendor-footprint-library-name";
+    let long_fp = "ultra-fine-pitch-qfn-64-9x9mm-thermal-pad-rev-extended-variant";
+    h.state_mut().session.execute(pcbcraft_engine::library::sources::LOAD, &erc_custom_library_source(long_lib, long_fp)).unwrap();
+    let part_id = h.state().session.project().unwrap().symbols()[0].component_id();
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": part_id,
+            "library": long_lib,
+            "definition": long_fp,
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": rev,
+        }),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.state_mut().session.execute(pcbcraft_engine::library::sources::REMOVE, &json!({"source": long_lib})).unwrap();
+    open_erc(&mut h);
+    let expected = format!("R1 · Footprint {long_lib}/{long_fp} (r4) not found in libraries");
+    let row = h.get_by_label(&expected);
+    assert!(row.rect().width() <= 540.0 + 1.0, "row must truncate inside the 540px dialog (got {})", row.rect().width());
+}

@@ -476,3 +476,166 @@ fn excluded_parts_and_legacy_footprints_produce_no_footprint_errors() {
     s.execute(RUN, &json!({})).unwrap();
     assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 0);
 }
+
+/// Footprint findings retain up to 256 detailed rows and set `truncated` only once finding #257
+/// arrives, while always reporting the exact total count. Resumable [`RunJob`] matches [`run`]
+/// byte-for-byte across the truncation boundary.
+#[test]
+fn footprint_findings_truncate_at_256_and_keep_exact_totals() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for i in 0..256 {
+        s.apply(
+            PLACE_SYMBOL,
+            &json!({"definition":"resistor","x_nm":(i % 16) * 25_400_000,"y_nm":(i / 16) * 25_400_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let at_cap = run(s.project().unwrap(), s.libraries(), s.revision());
+    let fp_cap = at_cap.footprint().unwrap();
+    assert_eq!(fp_cap.findings.len(), 256);
+    assert_eq!(fp_cap.total_findings, 256);
+    assert!(!fp_cap.truncated);
+
+    // One more board-eligible part without a footprint crosses the 256-row cap.
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":17 * 25_400_000,"expected_revision":s.revision()})).unwrap();
+    let over_cap = run(s.project().unwrap(), s.libraries(), s.revision());
+    let fp_over = over_cap.footprint().unwrap();
+    assert_eq!(fp_over.findings.len(), 256);
+    assert_eq!(fp_over.total_findings, 257);
+    assert!(fp_over.truncated);
+
+    // Stepped RunJob produces byte-identical JSON across the truncation boundary.
+    let mut job = s.erc_run_job().unwrap();
+    let mut steps = 0;
+    while !job.step(32) {
+        steps += 1;
+        assert!(steps < 500, "RunJob must finish in bounded steps");
+    }
+    let stepped = job.take_report().unwrap();
+    assert_eq!(serde_json::to_vec(&stepped).unwrap(), serde_json::to_vec(&over_cap).unwrap());
+}
+
+/// Resumable [`RunJob`] evaluates all 64 sheets in bounded batches, emits bytes identical to
+/// [`run`], and refuses publication after any edit, library change, reopen or foreign session.
+#[test]
+fn run_job_steps_boundedly_across_64_sheets_matches_sync_run_and_guards_publication() {
+    fn assert_send<T: Send + 'static>() {}
+    assert_send::<RunJob>();
+    assert_send::<Source>();
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for index in 1..crate::sheets::MAX_SHEETS {
+        s.apply(crate::sheets::CREATE_SHEET, &json!({"name":format!("Sheet {index}"),"expected_revision":s.revision()})).unwrap();
+    }
+    assert_eq!(s.project().unwrap().sheets.len(), crate::sheets::MAX_SHEETS);
+
+    // Place two resistors per sheet across all 64 sheets (128 components total) and one wire stub.
+    let sheet_ids: Vec<_> = s.project().unwrap().sheets().map(|sheet| sheet.target.id()).collect();
+    for (sheet_idx, sheet_id) in sheet_ids.iter().enumerate() {
+        for slot in 0..2 {
+            s.apply(
+                PLACE_SYMBOL,
+                &json!({
+                    "sheet": sheet_id,
+                    "definition": "resistor",
+                    "x_nm": slot * 25_400_000,
+                    "y_nm": (sheet_idx as i64) * 2_540_000,
+                    "expected_revision": s.revision(),
+                }),
+            )
+            .unwrap();
+        }
+    }
+    let pin = s.project().unwrap().symbols()[0].terminals()[0];
+    s.apply(
+        DRAW_WIRE,
+        &json!({"sheet":sheet_ids[0],"from":pin.inspect(),"to":{"x_nm":-25_400_000,"y_nm":0},"bends":[],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    // Assign a bundled footprint to the first component so passing and failing parts mix.
+    let first_part = s.project().unwrap().symbols()[0].component_id();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": first_part,
+            "library": "basic-components",
+            "definition": "resistor-0402",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+
+    let expected = run(s.project().unwrap(), s.libraries(), s.revision());
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let mut job = s.erc_run_job().unwrap();
+    assert!(job.source().is_current(&s));
+    let mut steps = 0usize;
+    let mut prev_completed = 0usize;
+    while !job.step(16) {
+        steps += 1;
+        let p = job.progress();
+        assert!(p.completed >= prev_completed && p.completed <= p.total);
+        prev_completed = p.completed;
+        assert!(steps < 500, "bounded 64-sheet ERC job must finish");
+    }
+    assert!(steps >= 8, "64-sheet job must yield across bounded batches (took {steps})");
+    let stepped = job.take_report().unwrap();
+    assert_eq!(serde_json::to_vec(&stepped).unwrap(), serde_json::to_vec(&expected).unwrap());
+    assert_eq!(stepped.footprint().unwrap().total_findings, 127);
+
+    // Unchanged session accepts publication without mutating project state.
+    assert!(s.publish_erc_report(job.source(), stepped.clone()));
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    let (published, status) = s.erc_report().unwrap();
+    assert_eq!(status, Status::Current);
+
+    // An intervening edit makes the captured source stale and prevents publication.
+    let mut edited_job = s.erc_run_job().unwrap();
+    while !edited_job.step(64) {}
+    let edited_report = edited_job.take_report().unwrap();
+    s.apply("project.rename", &json!({"name":"Edited"})).unwrap();
+    assert!(!edited_job.source().is_current(&s));
+    assert!(!s.publish_erc_report(edited_job.source(), edited_report));
+    assert!(Arc::ptr_eq(&published, &s.erc_report().unwrap().0));
+    assert_eq!(s.erc_report().unwrap().1, Status::Stale);
+
+    // An intervening library change also refuses publication.
+    let mut lib_job = s.erc_run_job().unwrap();
+    while !lib_job.step(64) {}
+    let lib_report = lib_job.take_report().unwrap();
+    s.execute(sources::LOAD, &custom_footprint_source()).unwrap();
+    assert!(!lib_job.source().is_current(&s));
+    assert!(!s.publish_erc_report(lib_job.source(), lib_report));
+    assert!(Arc::ptr_eq(&published, &s.erc_report().unwrap().0));
+
+    // Reopening a project snapshot and a foreign session both refuse publication.
+    let mut reopen_job = s.erc_run_job().unwrap();
+    while !reopen_job.step(64) {}
+    let reopen_report = reopen_job.take_report().unwrap();
+    let cloned = Arc::new((*s.snapshot().unwrap()).clone());
+    s.open_snapshot(cloned);
+    assert!(!reopen_job.source().is_current(&s));
+    assert!(!s.publish_erc_report(reopen_job.source(), reopen_report.clone()));
+    assert!(s.erc_report().is_none());
+
+    let mut other = Session::default();
+    other.apply("project.new", &json!({})).unwrap();
+    assert!(!other.publish_erc_report(reopen_job.source(), reopen_report));
+    assert!(other.erc_report().is_none());
+}
+
+/// Command help for `schematic.erc_report` stays aligned with library-staleness runtime semantics.
+#[test]
+fn erc_report_command_summary_names_library_staleness() {
+    let summary = crate::command(REPORT).unwrap().summary;
+    assert!(summary.contains("older revision"), "{summary}");
+    assert!(summary.contains("library change"), "{summary}");
+    assert!(summary.contains(RUN), "{summary}");
+}

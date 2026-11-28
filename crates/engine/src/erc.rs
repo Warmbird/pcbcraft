@@ -159,6 +159,123 @@ pub(crate) struct Cached {
     library_generation: u64,
 }
 
+/// Immutable project and library catalog authority captured when an ERC job starts.
+/// A background result may publish only while [`Self::is_current`] still holds.
+#[derive(Clone, Debug)]
+pub struct Source {
+    snapshot: Arc<Project>,
+    session: Arc<()>,
+    opening: u64,
+    revision: u64,
+    library_identity: Arc<()>,
+    library_generation: u64,
+}
+
+impl Source {
+    /// Revision of the project snapshot this ERC run evaluates.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// True only while `session` still holds the exact same opening, project snapshot,
+    /// revision, and library catalog identity and generation.
+    pub fn is_current(&self, session: &Session) -> bool {
+        Arc::ptr_eq(&self.session, &session.clearance_identity)
+            && self.opening == session.history_root_revision()
+            && self.revision == session.revision()
+            && session.project.as_ref().is_some_and(|project| Arc::ptr_eq(&self.snapshot, project))
+            && Arc::ptr_eq(&self.library_identity, &session.libraries.cache_identity())
+            && self.library_generation == session.libraries.generation()
+    }
+}
+
+/// Bounded progress snapshot for interactive ERC scheduling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub stage: &'static str,
+    pub completed: usize,
+    pub total: usize,
+}
+
+/// Resumable, bounded ERC evaluation over one immutable project and catalog snapshot.
+/// Runs every registered rule in registry order and emits bytes identical to [`run`].
+pub struct RunJob {
+    source: Source,
+    phase: u8,
+    no_connect: no_connect::CheckJob,
+    footprint: footprint::CheckJob,
+    no_connect_report: Option<no_connect::Report>,
+    report: Option<Report>,
+}
+
+impl RunJob {
+    /// Immutable project and catalog authority captured when this job was created.
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// Coarse progress across all registered rules.
+    pub fn progress(&self) -> Progress {
+        let (nc_done, nc_total) = self.no_connect.progress();
+        let (fp_done, fp_total) = self.footprint.progress();
+        let total = (nc_total + fp_total).max(1);
+        let completed = (nc_done + fp_done).min(total);
+        let stage = match self.phase {
+            0 => NO_CONNECT.title,
+            1 => FOOTPRINT.title,
+            _ => "Finishing electrical rules check",
+        };
+        Progress { stage, completed, total }
+    }
+
+    /// Advance at most `budget` units of work and return `true` once the complete report is ready.
+    pub fn step(&mut self, budget: usize) -> bool {
+        let budget = budget.max(1);
+        match self.phase {
+            0 => {
+                if self.no_connect.step(budget) {
+                    self.no_connect_report = self.no_connect.take_report();
+                    self.phase = 1;
+                }
+                false
+            }
+            1 => {
+                if self.footprint.step(budget) {
+                    if let (Some(nc), Some(fp)) = (self.no_connect_report.take(), self.footprint.take_report()) {
+                        let rules = vec![
+                            RuleRun {
+                                rule: NO_CONNECT.id,
+                                title: NO_CONNECT.title,
+                                total_findings: nc.total_findings,
+                                truncated: nc.truncated,
+                                result: RuleResult::NoConnectCheck(nc),
+                            },
+                            RuleRun {
+                                rule: FOOTPRINT.id,
+                                title: FOOTPRINT.title,
+                                total_findings: fp.total_findings,
+                                truncated: fp.truncated,
+                                result: RuleResult::FootprintCheck(fp),
+                            },
+                        ];
+                        let total_findings = rules.iter().map(|run| run.total_findings).sum();
+                        self.report = Some(Report { project: self.source.snapshot.id(), revision: self.source.revision, rules, total_findings });
+                    }
+                    self.phase = 2;
+                    return true;
+                }
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Take the completed report once [`Self::step`] has returned `true`.
+    pub fn take_report(&mut self) -> Option<Report> {
+        self.report.take()
+    }
+}
+
 /// Evaluate every registered rule on `project` against `libraries`, stamped with `revision`. Read-only.
 pub fn run(project: &Project, libraries: &Catalog, revision: u64) -> Report {
     let rules = RULES
@@ -192,6 +309,46 @@ impl Session {
             Status::Stale
         };
         Some((cached.report.clone(), status))
+    }
+
+    /// Capture the current immutable project and catalog snapshots in O(1) for a bounded,
+    /// cancellable ERC run. Never mutates project data, history or revision.
+    pub fn erc_run_job(&self) -> Result<RunJob, CommandError> {
+        self.open_project()?;
+        let snapshot = self.project.clone().ok_or_else(|| CommandError::Unavailable("No open project".into()))?;
+        let libraries = self.libraries.clone();
+        let revision = self.revision();
+        let source = Source {
+            snapshot: snapshot.clone(),
+            session: self.clearance_identity.clone(),
+            opening: self.history_root_revision(),
+            revision,
+            library_identity: libraries.cache_identity(),
+            library_generation: libraries.generation(),
+        };
+        Ok(RunJob {
+            source,
+            phase: 0,
+            no_connect: no_connect::CheckJob::new(snapshot.clone(), revision),
+            footprint: footprint::CheckJob::new(snapshot, libraries, revision),
+            no_connect_report: None,
+            report: None,
+        })
+    }
+
+    /// Publish a completed background ERC report only while its captured project and library
+    /// authority remain current. Returns `false` and leaves the session cache untouched if any
+    /// edit, reopen, undo/redo or library change intervened.
+    pub fn publish_erc_report(&mut self, source: &Source, report: Report) -> bool {
+        if !source.is_current(self) {
+            return false;
+        }
+        self.erc = Some(Cached {
+            report: Arc::new(report),
+            library_identity: source.library_identity.clone(),
+            library_generation: source.library_generation,
+        });
+        true
     }
 
     /// Run the registry on the current revision and libraries and keep the result. Changes no
