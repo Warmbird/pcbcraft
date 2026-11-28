@@ -1,5 +1,9 @@
 //! The Parts Library review uses the same transactions and results as MCP.
 use crate::PcbApp;
+#[cfg(target_arch = "wasm32")]
+use crate::adoption_work::BrowserPreparation as Preparation;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::adoption_work::Preparation;
 use pcbcraft_chrome::controls;
 use pcbcraft_engine::{
     Project,
@@ -21,8 +25,7 @@ pub(super) struct Review {
     selected: BTreeSet<String>,
     preview: Option<Value>,
     result: Option<Value>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pending: Option<(bool, crate::adoption_work::Preparation)>,
+    pending: Option<(bool, Preparation)>,
 }
 
 impl Clone for Review {
@@ -36,7 +39,6 @@ impl Clone for Review {
             selected: self.selected.clone(),
             preview: self.preview.clone(),
             result: self.result.clone(),
-            #[cfg(not(target_arch = "wasm32"))]
             pending: None,
         }
     }
@@ -54,7 +56,6 @@ pub(super) fn discover(app: &mut PcbApp) -> Result<Review, String> {
         selected: BTreeSet::new(),
         preview: None,
         result: None,
-        #[cfg(not(target_arch = "wasm32"))]
         pending: None,
     })
 }
@@ -73,13 +74,11 @@ pub(super) fn panel(ui: &mut egui::Ui, app: &mut PcbApp, state: &mut Option<Revi
     // The ribbon's Project › Updates opens the review and names any refusal; the browser
     // keeps the pane until then.
     if let Some(reason) = app.library_sources.command_refusal(AVAILABLE_REVISIONS) {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(review) = state.as_mut()
-            && review.pending.take().is_some()
+            && review.cancel_pending()
         {
             app.message = Some(reason.into());
         }
-        let _ = reason;
         return state.is_some();
     }
     if state.is_none() {
@@ -110,52 +109,70 @@ pub(super) fn panel(ui: &mut egui::Ui, app: &mut PcbApp, state: &mut Option<Revi
     true
 }
 
-impl Review {
-    /// Take a ready result only while the pane and its command are still eligible.
+fn refusal(app: &mut PcbApp, ctx: &egui::Context, command: &str) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
+    return crate::live_control::adoption_refusal(app, ctx, command);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ctx;
+        app.library_sources.command_refusal(command).map(str::to_owned).or_else(|| {
+            (!matches!(app.dialog, crate::Dialog::None) || app.files.busy() || app.project_action_pending() || app.parts.is_modal())
+                .then(|| format!("Finish the current dialog or file operation in the editor before running `{command}`"))
+        })
+    }
+}
+
+impl Review {
+    pub(super) fn cancel_pending(&mut self) -> bool {
+        self.pending.take().is_some()
+    }
+
+    /// Take a ready result only while the pane and its command are still eligible.
     fn poll(&mut self, app: &mut PcbApp, ctx: &egui::Context) {
-        let Some((apply, pending)) = &self.pending else { return };
+        let Some((apply, pending)) = &mut self.pending else { return };
         let apply = *apply;
         let command = if apply { APPLY_ADOPTION } else { PREVIEW_ADOPTION };
-        if let Some(reason) = crate::live_control::adoption_refusal(app, ctx, command) {
+        if let Some(reason) = refusal(app, ctx, command) {
             self.pending = None;
             app.message = Some(reason);
             return;
         }
-        let Some(result) = pending.poll() else { return };
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = pending.poll();
+        #[cfg(target_arch = "wasm32")]
+        let result = pending.poll(ctx.cumulative_frame_nr());
+        let Some(result) = result else {
+            #[cfg(target_arch = "wasm32")]
+            ctx.request_repaint();
+            return;
+        };
         self.pending = None;
-        let report = result.and_then(|prepared| app.session.commit_library_adoption(prepared, || Ok(()))).map_err(|e| e.to_string());
+        let report = result.map_err(|error| error.to_string()).and_then(|prepared| {
+            app.session.commit_library_adoption::<pcbcraft_engine::CommandError>(prepared, || Ok(())).map_err(|error| error.to_string())
+        });
         self.finish(app, ctx, apply, report);
         ctx.request_repaint();
     }
 
-    /// Capture this pane's selection without walking the project on the native editor thread.
+    /// Capture this pane's selection; preparation starts on a desktop worker or later web frames.
     fn start(&mut self, app: &mut PcbApp, ctx: &egui::Context, apply: bool, params: Value) {
         let command = if apply { APPLY_ADOPTION } else { PREVIEW_ADOPTION };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let Some(reason) = crate::live_control::adoption_refusal(app, ctx, command) {
-                app.message = Some(reason);
-                return;
-            }
-            let pending = app
-                .session
-                .prepare_library_adoption(command, params)
-                .map_err(pcbcraft_mcp::Failure::from)
-                .and_then(|job| crate::adoption_work::Preparation::start(ctx, job, |_| Ok(())));
-            match pending {
-                Ok(pending) => {
-                    self.pending = Some((apply, pending));
-                    app.message = None;
-                    ctx.request_repaint();
-                }
-                Err(error) => app.message = Some(error.to_string()),
-            }
+        if let Some(reason) = refusal(app, ctx, command) {
+            app.message = Some(reason);
+            return;
         }
+        let pending = app.session.prepare_library_adoption(command, params).map_err(|error| error.to_string());
+        #[cfg(not(target_arch = "wasm32"))]
+        let pending = pending.and_then(|job| Preparation::start(ctx, job, |_| Ok(())).map_err(|error| error.to_string()));
         #[cfg(target_arch = "wasm32")]
-        {
-            let result = app.session.execute(command, &params).map_err(|e| e.to_string());
-            self.finish(app, ctx, apply, result);
+        let pending = pending.map(|job| Preparation::start(ctx.cumulative_frame_nr(), job));
+        match pending {
+            Ok(pending) => {
+                self.pending = Some((apply, pending));
+                app.message = None;
+                ctx.request_repaint();
+            }
+            Err(error) => app.message = Some(error),
         }
     }
 
@@ -187,7 +204,6 @@ impl Review {
 
     /// Accumulate the chosen instance IDs, then require explicit review before Apply.
     fn show(&mut self, ui: &mut egui::Ui, app: &mut PcbApp) {
-        #[cfg(not(target_arch = "wasm32"))]
         if self.pending.is_some() {
             ui.label("Preparing library adoption…");
             if controls::button(ui, "Cancel preparation").clicked() {

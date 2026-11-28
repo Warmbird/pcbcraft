@@ -1,15 +1,18 @@
 //! Prepare one all-or-nothing edit for a selection of non-geometric library updates.
 use super::{Catalog, Inventory, Key, Kind, inspect_revision, latest_key};
 use crate::library::sources::{APPLY_ADOPTION, PREVIEW_ADOPTION};
-use crate::{CommandError, Project, Session, board::assignment::component_ids, part_instances::Selection, schematic::SymbolDefinition};
+use crate::{CommandError, ParamKind, Project, Session, board::assignment::component_id, part_instances::Selection, schematic::SymbolDefinition};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    future::{Future, poll_fn},
+    pin::Pin,
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll, Waker},
 };
 
 /// A generic part keeps its exact dependency closure; a plain symbol replaces its drawing pin.
@@ -56,13 +59,12 @@ fn stale(reason: &str) -> CommandError {
 
 /// A captured session and proposal. Creating it does not visit any project records.
 pub struct AdoptionJob {
-    project: Arc<Project>,
+    project: Option<Arc<Project>>,
     catalog: Arc<Catalog>,
     session: Arc<()>,
     opening: u64,
     revision: u64,
     previous_review: Option<Arc<Preview>>,
-    defer_nets: bool,
     params: Value,
     apply: bool,
 }
@@ -76,7 +78,42 @@ pub struct PreparedAdoption {
 
 enum Update {
     Review(Arc<Preview>),
-    Edit { project: Arc<Project>, highest: u64 },
+    Edit(Arc<Project>),
+}
+
+type PreparationFuture = Pin<Box<dyn Future<Output = Result<PreparedAdoption, CommandError>> + Send>>;
+
+/// A resumable adoption consumed by either a native worker or the browser frame loop.
+/// Every suspension is a work boundary, not a wait on I/O or an executor.
+pub struct AdoptionPreparation {
+    future: Option<PreparationFuture>,
+}
+
+impl AdoptionPreparation {
+    /// Run at most `budget` work units. The owner never gets a publishable result after cancel.
+    pub fn step(&mut self, budget: usize, cancel: &AtomicBool) -> Poll<Result<PreparedAdoption, CommandError>> {
+        let mut cx = Context::from_waker(Waker::noop());
+        let canceled = || CommandError::Unavailable("Library adoption preparation canceled.".into());
+        for _ in 0..budget {
+            if cancel.load(Ordering::Relaxed) {
+                self.future = None;
+                return Poll::Ready(Err(canceled()));
+            }
+            let Some(future) = &mut self.future else {
+                return Poll::Ready(Err(CommandError::Unavailable("Library adoption preparation already ended.".into())));
+            };
+            if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+                self.future = None;
+                return Poll::Ready(if cancel.load(Ordering::Relaxed) { Err(canceled()) } else { result });
+            }
+        }
+        Poll::Pending
+    }
+}
+
+async fn checkpoint() {
+    let mut yielded = false;
+    poll_fn(|_| if std::mem::replace(&mut yielded, true) { Poll::Ready(()) } else { Poll::Pending }).await;
 }
 
 impl Session {
@@ -88,15 +125,13 @@ impl Session {
         }
         self.authorize_command(id)?;
         self.refuse_stale(id, &params)?;
-        let project = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         Ok(AdoptionJob {
-            project,
+            project: self.snapshot(),
             catalog: self.libraries.clone(),
             session: self.clearance_identity.clone(),
             opening: self.history_root_revision(),
             revision: self.revision(),
             previous_review: self.adoption_preview.clone(),
-            defer_nets: self.defer_net_reconciliation,
             params,
             apply: id == APPLY_ADOPTION,
         })
@@ -123,7 +158,7 @@ impl Session {
         self.authorize_command(id)?;
         if !Arc::ptr_eq(&job.session, &self.clearance_identity)
             || job.opening != self.history_root_revision()
-            || self.project.as_ref().is_none_or(|project| !Arc::ptr_eq(project, &job.project))
+            || !self.project.as_ref().zip(job.project.as_ref()).is_some_and(|(now, then)| Arc::ptr_eq(now, then))
             || self.revision() != job.revision
         {
             return Err(stale("project changed during preparation").into());
@@ -142,8 +177,9 @@ impl Session {
         authorize()?;
         match prepared.update {
             Update::Review(review) => self.adoption_preview = Some(review),
-            Update::Edit { project, highest } => {
-                self.publish_change(project, highest);
+            Update::Edit(project) => {
+                // No numeric identity was introduced; the source revision already covers them.
+                self.publish_change(project, job.revision);
                 self.adoption_preview = None;
                 if notify {
                     self.report_committed(id, &job.params);
@@ -172,76 +208,88 @@ impl AdoptionJob {
         if self.apply { APPLY_ADOPTION } else { PREVIEW_ADOPTION }
     }
 
-    /// Run only against captured immutable data. A canceled job can never publish.
+    /// Set up a continuation without visiting any input records.
+    pub fn into_preparation(self) -> AdoptionPreparation {
+        AdoptionPreparation { future: Some(Box::pin(self.prepare())) }
+    }
+
+    /// Native and headless callers drain the same bounded preparation as browser frames.
     pub fn run(self, cancel: &AtomicBool) -> Result<PreparedAdoption, CommandError> {
-        let check = || {
-            if cancel.load(Ordering::Relaxed) { Err("Library adoption preparation canceled.") } else { Ok(()) }
-        };
-        let canceled = |reason: &str| CommandError::Unavailable(reason.into());
-        check().map_err(canceled)?;
-        let id = self.command();
-        crate::check_params(crate::command(id).ok_or_else(|| CommandError::Unknown(id.into()))?, &self.params)?;
-        if self.params["expected_revision"].as_u64() != Some(self.revision) {
-            return Err(CommandError::StaleRevision { current: self.revision });
+        let mut preparation = self.into_preparation();
+        loop {
+            if let Poll::Ready(result) = preparation.step(64, cancel) {
+                return result;
+            }
         }
-        let mut ids = component_ids(&self.params["instances"]).ok_or_else(|| CommandError::InvalidParams("Select unique component IDs.".into()))?;
-        ids.sort_unstable();
+    }
+
+    async fn prepare(self) -> Result<PreparedAdoption, CommandError> {
+        checkpoint().await;
+        let id = self.command();
+        let command = crate::command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
+        let empty = serde_json::Map::new();
+        let given = crate::check_param_object(command, &self.params, &empty)?;
+        let mut unique = BTreeSet::new();
+        for param in command.params {
+            let Some(value) = crate::declared_value(command, param, given)? else { continue };
+            if matches!(param.kind, ParamKind::AdoptionIds) {
+                let invalid = || CommandError::InvalidParams("`instances` must contain unique component IDs within the symbol limit".into());
+                let rows = value.as_array().filter(|rows| (1..=crate::MAX_SYMBOLS).contains(&rows.len())).ok_or_else(invalid)?;
+                for row in rows {
+                    checkpoint().await;
+                    if !unique.insert(component_id(row).ok_or_else(invalid)?) {
+                        return Err(invalid());
+                    }
+                }
+            } else {
+                crate::check_param_value(command, param, value)?;
+            }
+        }
+        let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+        let mut ids = Vec::with_capacity(unique.len());
+        for id in unique {
+            checkpoint().await;
+            ids.push(id);
+        }
         let generation = self.catalog.generation();
         let reviewed = if self.apply {
             let preview = self.previous_review.as_ref().ok_or_else(|| stale("no review is pending in this session"))?;
-            preview.check(&self.params["preview"], &self.project, self.revision, generation, &ids)?;
+            preview.check(&self.params["preview"], project, self.revision, generation, &ids)?;
             Some(preview)
         } else {
             None
         };
-        let (candidate, changes) = prepare(&self.project, &self.catalog, &ids, &check).map_err(CommandError::InvalidParams)?;
-        let changes = Value::Array(changes);
-        let content = format!("{:x}", Sha256::digest(changes.to_string()));
-        check().map_err(canceled)?;
+        let (candidate, changes, content) = prepare_project(project, &self.catalog, &ids).await.map_err(CommandError::InvalidParams)?;
+        checkpoint().await;
         let (token, update, revision) = if let Some(preview) = reviewed {
             if preview.content != content {
                 return Err(stale("candidate content changed after review"));
             }
-            let (project, highest) = Session::prepare_change_from_snapshot(Some(&self.project), self.defer_nets, candidate, |project, before| {
-                check().map_err(canceled)?;
-                project.reconcile_nets(before)
-            })?;
-            let project = Project::with_allocation_watermark(Arc::new(project), self.project.numeric_id_high_water);
-            let revision = (self.revision + 1).max(highest);
-            (preview.token.clone(), Update::Edit { project, highest }, revision)
+            (preview.token.clone(), Update::Edit(Arc::new(candidate)), self.revision + 1)
         } else {
             let token = format!("{:x}", Sha256::digest(crate::fresh_id()?.as_bytes()));
-            let preview = Preview {
-                token: token.clone(),
-                project: Arc::downgrade(&self.project),
-                revision: self.revision,
-                generation,
-                instances: ids,
-                content,
-            };
+            let preview =
+                Preview { token: token.clone(), project: Arc::downgrade(project), revision: self.revision, generation, instances: ids, content };
             (token, Update::Review(Arc::new(preview)), self.revision)
         };
-        check().map_err(canceled)?;
-        let report = json!({"project":self.project.id(),"revision":revision,"catalog_generation":generation,"preview":token,"applied":self.apply,"changes":changes});
+        let mut report = json!({"project":project.id(),"revision":revision,"catalog_generation":generation,"preview":token,"applied":self.apply});
+        report["changes"] = Value::Array(changes);
         Ok(PreparedAdoption { job: self, update, report })
     }
 }
 
 /// Derive an immutable replacement plan before touching even a candidate snapshot. Reject the
 /// entire batch if a selection cannot be adopted or if its final project pins disagree.
-fn prepare(
-    project: &Project,
-    catalog: &Catalog,
-    ids: &[u64],
-    check: &impl Fn() -> Result<(), &'static str>,
-) -> Result<(Project, Vec<Value>), String> {
-    let inventory = Inventory::from_project_checked(project, check)?;
+async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64]) -> Result<(Project, Vec<Value>, String), String> {
+    let inventory = Inventory::collect(project, async || checkpoint().await).await?;
     let mut replacements = BTreeMap::new();
-    let mut changes = Vec::new();
+    let mut changes = Vec::with_capacity(ids.len());
+    let mut digest = Sha256::new();
+    digest.update(b"[");
     // Many instances usually share a few pinned roots; discover each root once, as `inspect` does.
     let mut discoveries: BTreeMap<Key, Value> = BTreeMap::new();
     for &id in ids {
-        check()?;
+        checkpoint().await;
         let instance = project.components.get(&id).ok_or_else(|| format!("No part instance component-{id}."))?;
         let key = if let Some(selection) = &instance.part {
             let part = &selection.resolved.definition;
@@ -298,47 +346,67 @@ fn prepare(
             let fields = changed_text([("name", &old.name, &next.name), ("default_value", &old.value, &next.value)]);
             (Replacement::Symbol(next), fields)
         };
-        changes.push(json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
-            "digest":discovery["latest_digest"],"fields":fields}));
+        let change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
+            "digest":discovery["latest_digest"],"fields":fields});
+        if !changes.is_empty() {
+            digest.update(b",");
+        }
+        digest.update(change.to_string());
+        changes.push(change);
         replacements.insert(id, replacement);
     }
+    digest.update(b"]");
+    let content = format!("{:x}", digest.finalize());
 
-    check()?;
+    // An adoption can only change definitions whose placements, terminal bindings and exact
+    // electrical dependencies were proven equal above. No board, zone, teardrop, group, marker,
+    // layout, ID or registry input changes; do not rebuild or revalidate their graphs. Validate
+    // the complete new pin closure instead, before handing a candidate to the common publisher.
     let mut candidate = project.clone();
-    let components = Arc::make_mut(&mut candidate.components);
+    let mut components = BTreeMap::new();
     let mut drawings = BTreeMap::new();
-    for (id, replacement) in replacements {
-        check()?;
-        let component = components.get_mut(&id).ok_or("Part instance disappeared during preparation.")?;
-        match replacement {
-            Replacement::Part(selection) => component.part = Some(selection),
-            Replacement::Symbol(symbol) => {
+    for (&id, original) in project.components.iter() {
+        checkpoint().await;
+        let mut component = original.clone();
+        match replacements.remove(&id) {
+            Some(Replacement::Part(selection)) => component.part = Some(selection),
+            Some(Replacement::Symbol(symbol)) => {
                 component.definition = symbol.clone();
                 drawings.insert(id, symbol);
             }
+            None => {}
         }
+        components.insert(id, component);
     }
+    candidate.components = Arc::new(components);
     if !drawings.is_empty() {
-        for sheet in Arc::make_mut(&mut candidate.sheets) {
-            check()?;
-            let mut hits = Vec::new();
-            for (index, placement) in sheet.symbols.iter().enumerate() {
-                check()?;
+        candidate.named_graph = Arc::default();
+        let mut sheets = Vec::with_capacity(project.sheets.len());
+        for original in project.sheets.iter() {
+            checkpoint().await;
+            let mut sheet = original.clone();
+            let mut symbols = Vec::with_capacity(sheet.symbols.len());
+            let mut changed = false;
+            for placement in original.symbols.iter() {
+                checkpoint().await;
+                let mut placement = placement.clone();
                 if let Some(symbol) = drawings.get(&placement.component) {
-                    hits.push((index, symbol));
+                    placement.definition = symbol.clone();
+                    changed = true;
                 }
+                symbols.push(placement);
             }
-            if !hits.is_empty() {
-                let symbols = Arc::make_mut(&mut sheet.symbols);
-                for (index, symbol) in hits {
-                    check()?;
-                    symbols[index].definition = symbol.clone();
-                }
+            if changed {
+                sheet.symbols = Arc::new(symbols);
             }
+            sheet.connectivity = Arc::default();
+            sheets.push(sheet);
         }
+        candidate.sheets = Arc::new(sheets);
     }
-    Inventory::from_project_checked(&candidate, check)?;
-    Ok((candidate, changes))
+    drop(inventory);
+    Inventory::collect(&candidate, async || checkpoint().await).await?;
+    Ok((candidate, changes, content))
 }
 
 /// Require structural and semantic equality aside from the revision, name and default value.

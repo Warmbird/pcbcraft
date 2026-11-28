@@ -254,6 +254,49 @@ fn footprint_revision_apply_has_live_and_headless_edit_parity() {
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
 }
 
+/// With no open project, malformed adoption parameters still take precedence over absence.
+#[test]
+fn adoption_closed_project_and_unsigned_id_range_have_live_headless_parity() {
+    let mut headless = Headless::default();
+    let mut editor = OpenEditor { session: Session::default(), blocked: false };
+    editor.session.record_local_edit("undo before refusal");
+    editor.session.record_local_edit("redo before refusal");
+    editor.session.apply("edit.undo", &Value::Null).unwrap();
+    let _ = editor.session.take_local_history_step();
+    let state = editor.session.inspect();
+    let headless_state = headless.call("project.inspect", json!({})).unwrap();
+    let revision = editor.session.revision();
+    for command in [PREVIEW_ADOPTION, APPLY_ADOPTION] {
+        for (instances, expected, code) in [
+            (json!([]), revision, ErrorCode::InvalidParams),
+            (json!(["component-18446744073709551616"]), revision, ErrorCode::InvalidParams),
+            (json!(["component-18446744073709551615"]), revision, ErrorCode::Unavailable),
+            (json!(["component-01"]), revision, ErrorCode::InvalidParams),
+            (json!(["component-1", "component-1"]), revision, ErrorCode::InvalidParams),
+            (json!([]), revision + 1, ErrorCode::StaleRevision),
+        ] {
+            let mut params = json!({"instances":instances,"expected_revision":expected});
+            if command == APPLY_ADOPTION {
+                params["preview"] = json!("0".repeat(64));
+            }
+            let request = json!({"command":command,"params":params,"inspect":false});
+            let headless_error = headless.call("engine.execute", request.clone()).unwrap_err();
+            let live_error = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err();
+            assert_eq!(live_error.code(), code.as_str());
+            assert_eq!(live_error, headless_error);
+            assert_eq!(editor.session.inspect(), state);
+            assert_eq!(headless.call("project.inspect", json!({})).unwrap(), headless_state);
+        }
+    }
+    for (command, marker) in [("edit.redo", "redo before refusal"), ("edit.undo", "redo before refusal"), ("edit.undo", "undo before refusal")] {
+        editor.session.apply(command, &Value::Null).unwrap();
+        let step = editor.session.take_local_history_step().unwrap();
+        assert_eq!(step.edit.downcast_ref::<&str>(), Some(&marker));
+    }
+    assert!(editor.session.snapshot().is_none());
+    assert_eq!(editor.session.revision(), revision);
+}
+
 /// Live and headless MCP share adoption, its readable result and the same normal Undo path.
 #[test]
 fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless() {

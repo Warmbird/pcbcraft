@@ -7,7 +7,6 @@
 use pcbcraft_chrome::menu::CheckKind;
 use std::sync::Arc;
 
-#[cfg(not(target_arch = "wasm32"))]
 mod adoption_work;
 mod app_workspace;
 mod arrangements;

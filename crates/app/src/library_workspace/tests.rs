@@ -258,6 +258,74 @@ fn pending_refresh_interlocks_desktop_and_live_adoption() {
     wait_for_adoption_ui(&mut h, "Library revisions adopted");
 }
 
+/// The browser uses the actual frame adapter: a second pass cannot resume a large job.
+#[test]
+fn browser_adoption_yields_between_frames_at_the_selection_limit() {
+    let mut session = pcbcraft_engine::Session::default();
+    let initial = session.inspect();
+    let instances: Vec<_> = (1..=4096).map(|id| format!("component-{id}")).collect();
+    let params = json!({"instances":instances,"expected_revision":session.revision()});
+    let job = session.prepare_library_adoption(sources::PREVIEW_ADOPTION, params.clone()).unwrap();
+    let mut pending = crate::adoption_work::BrowserPreparation::start(0, job);
+    assert!(pending.poll(0).is_none());
+    for frame in 1..=64 {
+        for _ in 0..3 {
+            assert!(pending.poll(frame).is_none(), "unexpected result in frame {frame}");
+        }
+    }
+    assert!(matches!(pending.poll(65), Some(Err(pcbcraft_engine::CommandError::Unavailable(_)))));
+    assert!(matches!(session.execute(sources::PREVIEW_ADOPTION, &params), Err(pcbcraft_engine::CommandError::Unavailable(_))));
+    assert_eq!(session.inspect(), initial);
+}
+
+/// A worker reaches a barrier while the editor remains free to hide and restore the pane.
+/// The two history markers detect a publication or loss of undo/redo across Home and Back.
+#[test]
+fn home_drops_pending_library_apply_without_publishing_on_back() {
+    use std::{
+        sync::{atomic::Ordering, mpsc},
+        time::Duration,
+    };
+    let mut h = adoption_fixture();
+    let editor_thread = std::thread::current().id();
+    let (entered, worker) = mpsc::sync_channel(1);
+    let (resume, released) = mpsc::sync_channel(1);
+    let (observed, canceled) = mpsc::sync_channel(1);
+    crate::adoption_work::on_next_start(Box::new(move |signal| {
+        entered.send(std::thread::current().id()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed.send(signal.load(Ordering::Relaxed)).unwrap();
+    }));
+    let session = &mut h.state_mut().session;
+    let before = session.snapshot().unwrap();
+    session.record_local_edit("before Home undo");
+    session.record_local_edit("before Home redo");
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let _ = session.take_local_history_step();
+    let state = session.inspect();
+    click(&mut h, "Apply reviewed updates");
+    assert_ne!(worker.recv_timeout(Duration::from_secs(5)).unwrap(), editor_thread);
+    assert_eq!(h.state().session.inspect(), state);
+    click(&mut h, "Home");
+    assert!(h.state().home);
+    resume.send(()).unwrap();
+    assert!(canceled.recv_timeout(Duration::from_secs(5)).unwrap());
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(!h.state().home);
+    h.get_by_label("Apply reviewed updates");
+    assert!(h.query_by_label("Preparing library adoption…").is_none());
+    assert!(h.query_by_label("Library revisions adopted").is_none());
+    let session = &mut h.state_mut().session;
+    assert_eq!(session.inspect(), state);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    for (command, marker) in [("edit.redo", "before Home redo"), ("edit.undo", "before Home redo"), ("edit.undo", "before Home undo")] {
+        session.apply(command, &Value::Null).unwrap();
+        assert_eq!(session.take_local_history_step().unwrap().edit.downcast_ref::<&str>(), Some(&marker));
+    }
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
 /// An Undo through live control invalidates the originating pane's now-historical result.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

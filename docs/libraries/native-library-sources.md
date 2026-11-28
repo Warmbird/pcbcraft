@@ -270,13 +270,16 @@ open the review again to see the current state. A pending library folder
 operation temporarily prevents review and adoption in the desktop and live
 MCP editor; the pane then shows that refusal in place of the review button.
 On desktop, Preview and Apply prepare against a captured project and catalog
-outside the editor thread. **Cancel preparation** stops a pending pane action
-without changing the project or replacing the last completed preview. The
-browser and headless use the same engine preparation directly. Preview does not
-edit the project and also runs in read-only headless sessions.
+on a worker. In the browser, the same preparation resumes in batches on later
+frames; headless sessions drain it synchronously. **Cancel preparation**, going
+to Home, or leaving the review discards its pending action without editing the
+project or replacing the last completed preview. Returning from Home does not
+restart an Apply. Preview does not edit the project and also runs in read-only
+headless sessions.
 
 `library.preview_adoption` reviews the latest loaded symbol or generic-part root
-for the chosen `instances` (a nonempty list of distinct `component-N` IDs).
+for the chosen `instances` (a nonempty list of distinct `component-N` IDs;
+`N` is a canonical positive decimal integer no greater than 18446744073709551615).
 Use the `expected_revision` from project inspection. The result lists the exact
 old and new pins, candidate digest and changed text per instance without making
 an edit. Pass the returned `preview` token with the same parameters to

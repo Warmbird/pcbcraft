@@ -45,6 +45,13 @@ pub(super) struct State {
     footprint_camera: crate::library_preview::Camera,
 }
 impl State {
+    /// Stop work owned by this pane without forgetting its visible review selection.
+    pub(super) fn cancel_adoption(&mut self) {
+        if let Some(review) = &mut self.adoption {
+            review.cancel_pending();
+        }
+    }
+
     /// Authoring actions retain the exact selected revision rather than choosing the latest item.
     pub(crate) fn selected_key(&self) -> Option<&Key> {
         self.selected.as_ref()

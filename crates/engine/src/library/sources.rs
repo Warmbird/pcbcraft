@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 pub(crate) use updates::adopt::Preview as AdoptionPreview;
-pub use updates::adopt::{AdoptionJob, PreparedAdoption};
+pub use updates::adopt::{AdoptionJob, AdoptionPreparation, PreparedAdoption};
 pub(crate) use updates::adoption::COMMAND as FOOTPRINT_REVISION_COMMAND;
 pub use updates::adoption::{APPLY_FOOTPRINT_REVISION, FootprintRevisionJob, PreparedFootprintRevision};
 
@@ -47,7 +47,18 @@ pub const PREVIEW_ADOPTION: &str = "library.preview_adoption";
 pub const APPLY_ADOPTION: &str = "library.apply_adoption";
 
 const ADOPTION_INSTANCES: Param =
-    Param { name: "instances", summary: "Unique part instance IDs from available revisions", required: true, kind: ParamKind::PartIds };
+    Param { name: "instances", summary: "Unique part instance IDs from available revisions", required: true, kind: ParamKind::AdoptionIds };
+
+/// Canonical decimal u64: 1–19 digits, or a 20-digit prefix strictly below MAX, or MAX.
+pub(crate) fn adoption_ids_schema() -> Value {
+    let pattern = concat!(
+        "^component-([1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|",
+        "18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|",
+        "18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|",
+        "18446744073709550[0-9]{3}|18446744073709551[0-5][0-9]{2}|1844674407370955160[0-9]|1844674407370955161[0-4]|18446744073709551615)$"
+    );
+    json!({"type":"array","minItems":1,"maxItems":crate::MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":pattern}})
+}
 
 /// List the current project's actual uses of one exact native item revision.
 pub const WHERE_USED: &str = "library.where_used";
@@ -1110,6 +1121,9 @@ impl Session {
     /// Revision discovery treats the saved dependency closure as input, so inconsistent pins
     /// are InvalidParams even when the command has no parameter fields.
     pub(crate) fn library_command(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if matches!(id, PREVIEW_ADOPTION | APPLY_ADOPTION) {
+            return updates::adopt::run(self, id, params);
+        }
         let command = crate::command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
         crate::check_params(command, params)?;
         match id {
@@ -1206,7 +1220,6 @@ impl Session {
                 let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
                 updates::inspect(project, &self.libraries, self.revision()).map_err(CommandError::InvalidParams)
             }
-            PREVIEW_ADOPTION | APPLY_ADOPTION => updates::adopt::run(self, id, params),
             WHERE_USED => {
                 let kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
                 let key = Key {

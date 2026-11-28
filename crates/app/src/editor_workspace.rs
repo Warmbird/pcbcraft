@@ -1080,6 +1080,16 @@ impl EditorViews {
         }
     }
 
+    /// Home replaces the main editor layout, not the independent native windows.
+    pub(super) fn cancel_home_adoption(&mut self) {
+        let hidden = self.hosts.get(&self.main).map(|host| host.layout.views()).unwrap_or_default();
+        for id in hidden {
+            if let Some(library) = self.view_mut(id).and_then(|view| view.library.as_mut()) {
+                library.cancel_adoption();
+            }
+        }
+    }
+
     /// Invalidate captured input across focus, layout and project transitions without editing.
     pub(super) fn suspend(&mut self) {
         self.pending_reveal.clear();

@@ -348,6 +348,16 @@ fn prepared_adoption_handles_max_selection_in_a_large_project() {
     eprintln!("adoption preview: {component_count} components, {selected} selected, {:?}", timed.elapsed());
     assert_eq!(review["changes"].as_array().unwrap().len(), selected);
     params["preview"] = review["preview"].clone();
+    // Validate cancellation during the new pin-closure pass, not merely before work:
+    // params, sorted IDs, old inventory, plans, components and placements each cost N
+    // checkpoints; entry and the single sheet cost two more. Advance into the last pass.
+    let state_at_apply = AdoptionState::capture(&session);
+    let cancel = AtomicBool::new(false);
+    let mut in_progress = session.prepare_library_adoption(APPLY_ADOPTION, params.clone()).unwrap().into_preparation();
+    assert!(in_progress.step(6 * selected + 2 + 12, &cancel).is_pending());
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(in_progress.step(1, &cancel), std::task::Poll::Ready(Err(CommandError::Unavailable(_)))));
+    state_at_apply.assert_unchanged(&session);
     let timed = std::time::Instant::now();
     let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
     eprintln!("adoption apply: {component_count} components, {selected} selected, {:?}", timed.elapsed());
@@ -357,6 +367,49 @@ fn prepared_adoption_handles_max_selection_in_a_large_project() {
     assert_eq!(project.symbols().iter().filter(|p| p.definition.revision() == 2).count(), selected);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &state.project));
+}
+
+/// Compare the narrowly allowed edit with ordinary edit preparation on a wired schematic.
+#[test]
+fn adoption_keeps_electrical_identity_and_unchanged_board_inputs() {
+    let (documents, key) = symbols(2);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    place(&mut session, &key);
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":25_400_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let drawings = session.project().unwrap().symbols();
+    let from = json!({"symbol":drawings[0].id(),"terminal":"1"});
+    let to = json!({"symbol":drawings[1].id(),"terminal":"1"});
+    session.apply(crate::CONNECT_PINS, &json!({"from":from,"to":to,"expected_revision":session.revision()})).unwrap();
+    let before = session.snapshot().unwrap();
+    let project = before.as_ref();
+    let instances: Vec<_> =
+        project.components().filter(|component| component.definition.library == key.library).map(|component| component.id()).collect();
+    let mut params = json!({"instances":instances,"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    params["preview"] = preview["preview"].clone();
+    let report = session.execute(APPLY_ADOPTION, &params).unwrap();
+    let after = session.snapshot().unwrap();
+    assert!(Arc::ptr_eq(&before.board, &after.board));
+    assert!(Arc::ptr_eq(&before.units, &after.units));
+    assert!(Arc::ptr_eq(&before.schematic_packages, &after.schematic_packages));
+    assert!(Arc::ptr_eq(&before.net_registry, &after.net_registry));
+    assert!(Arc::ptr_eq(&before.part_group_memberships, &after.part_group_memberships));
+    assert_eq!(before.numeric_id_high_water, after.numeric_id_high_water);
+    let old_nets = before.netlist().unwrap().netlist;
+    let new_nets = after.netlist().unwrap().netlist;
+    assert!(!old_nets.nets.is_empty());
+    assert_eq!(old_nets.nets, new_nets.nets);
+    assert_eq!(old_nets.unconnected, new_nets.unconnected);
+    assert_eq!(report["revision"], preview["revision"].as_u64().unwrap() + 1);
+    let adopted_bytes = encode_documents(after.clone()).unwrap();
+    let (general, _) = Session::prepare_change_from_snapshot(Some(&before), false, after.as_ref().clone(), crate::Project::reconcile_nets).unwrap();
+    assert_eq!(encode_documents(Arc::new(general)).unwrap(), adopted_bytes);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&after, &session.snapshot().unwrap()));
 }
 
 /// Missing, unavailable and older-only sources are unknown, not evidence of being current;
