@@ -159,6 +159,8 @@ enum ParamKind {
     NetLabelStyle,
     PasteLabelStyle,
     NetLabelId,
+    /// A hierarchical label or parent sheet pin on the addressed sheet, `label-N`.
+    HierarchicalLabelId,
     /// A free text note on the addressed sheet, `text-N`.
     SheetTextId,
     /// Letter height of a free text note, in nanometres.
@@ -500,6 +502,7 @@ impl ParamKind {
             Self::NetLabelStyle => json!({"type":"string","enum":["local","global","bus"]}),
             Self::PasteLabelStyle => json!({"type":"string","enum":["local","global"]}),
             Self::NetLabelId => json!({"type":"string","pattern":"^net-label-[1-9][0-9]*$"}),
+            Self::HierarchicalLabelId => json!({"type":"string","pattern":"^label-[1-9][0-9]*$"}),
             Self::SheetTextId => json!({"type":"string","pattern":"^text-[1-9][0-9]*$"}),
             Self::TextHeight => json!({"type":"integer","minimum":sheet_text::HEIGHT_RANGE_NM.start(),"maximum":sheet_text::HEIGHT_RANGE_NM.end()}),
             Self::TextAlign => json!({"type":"string","enum":["start","middle","end"]}),
@@ -994,6 +997,7 @@ impl ParamKind {
             Self::NetLabelStyle if serde_json::from_value::<net_labels::Style>(value.clone()).is_ok() => Ok(()),
             Self::PasteLabelStyle if matches!(value.as_str(), Some("local" | "global")) => Ok(()),
             Self::NetLabelId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "net-label-")).is_some() => Ok(()),
+            Self::HierarchicalLabelId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "label-")).is_some() => Ok(()),
             Self::SheetTextId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "text-")).is_some() => Ok(()),
             Self::TextHeight if value.as_i64().is_some_and(|n| sheet_text::HEIGHT_RANGE_NM.contains(&n)) => Ok(()),
             Self::TextAlign if serde_json::from_value::<schematic::TextAlign>(value.clone()).is_ok() => Ok(()),
@@ -1044,6 +1048,7 @@ impl ParamKind {
             Self::NetLabelStyle => Err("must be local, global or bus"),
             Self::PasteLabelStyle => Err("must be local or global"),
             Self::NetLabelId => Err("must identify a named net label"),
+            Self::HierarchicalLabelId => Err("must identify a hierarchical label or sheet pin"),
             Self::SheetTextId => Err("must identify a text note"),
             Self::TextHeight => Err("must be a letter height from 100000 to 10000000 nanometers"),
             Self::TextAlign => Err("must be start, middle or end"),
@@ -1226,6 +1231,12 @@ const LABEL_DRY_RUN: Param = Param {
     required: false,
     name: "dry_run",
     summary: "Validate without editing; return every changed native document before and after, with provisional identities",
+    kind: ParamKind::Flag,
+};
+const HIERARCHY_BUS: Param = Param {
+    required: false,
+    name: "bus",
+    summary: "Treat the hierarchical label as a vector or group bus entry instead of a single net; default false",
     kind: ParamKind::Flag,
 };
 const AUTO_HEAL: Param = Param {
@@ -1566,9 +1577,23 @@ const CATALOG: &[Command] = &[
     Command {
         id: net_labels::bus::INSPECT,
         title: "Inspect Bus Members",
-        summary: "List one bus label's member nets in range order on its sheet.",
+        summary: "List the members and boundary mismatches of one bus label on its sheet.",
         params: &[
             NET_OBJECT,
+            Param { name: "sheet", kind: ParamKind::SheetId, required: false, summary: "Sheet UUID; required when the project has multiple sheets." },
+        ],
+    },
+    Command {
+        id: net_labels::bus::INSPECT_ENTRY,
+        title: "Inspect Bus Entry",
+        summary: "List the members and boundary mismatches of one hierarchical bus label or sheet pin on its sheet.",
+        params: &[
+            Param {
+                name: "id",
+                kind: ParamKind::HierarchicalLabelId,
+                required: true,
+                summary: "Hierarchical bus label or sheet pin ID from inspection.",
+            },
             Param { name: "sheet", kind: ParamKind::SheetId, required: false, summary: "Sheet UUID; required when the project has multiple sheets." },
         ],
     },
@@ -1595,19 +1620,19 @@ const CATALOG: &[Command] = &[
         id: hierarchy::ADD_LABEL,
         title: "Add Hierarchical Label",
         summary: "Add a child interface label and synchronized parent pin. Undoable.",
-        params: &[INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, EXPECTED_REVISION],
+        params: &[INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, HIERARCHY_BUS, LABEL_DRY_RUN, EXPECTED_REVISION],
     },
     Command {
         id: hierarchy::EDIT_LABEL,
         title: "Edit Hierarchical Label",
         summary: "Rename, change direction or move a hierarchical label and its parent pin. Undoable.",
-        params: &[HIERARCHY_OBJECT, INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, EXPECTED_REVISION],
+        params: &[HIERARCHY_OBJECT, INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, HIERARCHY_BUS, LABEL_DRY_RUN, EXPECTED_REVISION],
     },
     Command {
         id: hierarchy::DELETE_LABEL,
         title: "Delete Hierarchical Label",
         summary: "Remove a label, parent pin and wires directly attached to either. Undoable.",
-        params: &[HIERARCHY_OBJECT, EXPECTED_REVISION],
+        params: &[HIERARCHY_OBJECT, LABEL_DRY_RUN, EXPECTED_REVISION],
     },
     Command {
         id: "project.new",
@@ -3707,8 +3732,8 @@ impl Project {
             "net_labels": self.net_labels.iter().map(net_labels::Label::inspect).collect::<Vec<_>>(),
             "texts": self.texts.iter().map(|text| text.inspect()).collect::<Vec<_>>(),
             "netlist": self.connectivity().inspect(),
-            "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-            "hierarchical_labels":self.labels.iter().map(|label|json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})).collect::<Vec<_>>(),
+            "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| net_labels::bus::pin_summary(&pin)).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "hierarchical_labels": self.labels.iter().map(net_labels::bus::port_summary).collect::<Vec<_>>(),
         })
     }
 
@@ -4095,6 +4120,7 @@ impl Session {
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
             | net_labels::bus::INSPECT
+            | net_labels::bus::INSPECT_ENTRY
             | nets::SET_APPEARANCE
             | nets::SET_PROPERTIES
             | nets::INSPECT_APPEARANCE
@@ -4432,6 +4458,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.inspect_bus_members(params);
         }
+        if id == net_labels::bus::INSPECT_ENTRY {
+            self.validate_project_command(id, params)?;
+            return self.inspect_bus_entry(params);
+        }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
             return self.sheet_overview_query(params);
@@ -4745,6 +4775,7 @@ impl Session {
                 | nets::intent::INSPECT
                 | nets::SHEET_OVERVIEW
                 | net_labels::bus::INSPECT
+                | net_labels::bus::INSPECT_ENTRY
                 | nets::SET_APPEARANCE
                 | nets::SET_PROPERTIES
                 | nets::INSPECT_APPEARANCE
@@ -4891,6 +4922,9 @@ impl Session {
             }
             net_labels::bus::INSPECT => {
                 self.inspect_bus_members(params)?;
+            }
+            net_labels::bus::INSPECT_ENTRY => {
+                self.inspect_bus_entry(params)?;
             }
             nets::SHEET_OVERVIEW => {
                 self.sheet_overview_query(params)?;
@@ -5806,9 +5840,18 @@ impl Session {
 }
 
 /// Whether this call is an edit's dry run, answered with the proposed native document changes
-/// instead of a new revision: symbol fields and net labels with `dry_run: true`.
+/// instead of a new revision: symbol fields, net labels and hierarchical labels with `dry_run: true`.
 pub fn is_document_preview(id: &str, params: &Value) -> bool {
-    matches!(id, SET_SYMBOL_FIELDS | net_labels::ADD | net_labels::SET | net_labels::DELETE) && params["dry_run"].as_bool() == Some(true)
+    matches!(
+        id,
+        SET_SYMBOL_FIELDS
+            | net_labels::ADD
+            | net_labels::SET
+            | net_labels::DELETE
+            | hierarchy::ADD_LABEL
+            | hierarchy::EDIT_LABEL
+            | hierarchy::DELETE_LABEL
+    ) && params["dry_run"].as_bool() == Some(true)
 }
 
 /// Generate a persistent document or board-record ID and report unavailable system entropy.

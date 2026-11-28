@@ -7,7 +7,7 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2, vec2};
 pub enum Style {
     Local,
     Global,
-    /// A vector bus label: local-style text over a heavy bus stub with a width slash. It makes
+    /// A vector or group bus label: local-style text over a heavy bus stub with a width slash. It makes
     /// no contact, so it never shows the open-pin ring.
     Bus,
 }

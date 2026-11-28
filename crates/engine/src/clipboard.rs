@@ -386,6 +386,13 @@ impl Fragment {
             if let Some(bus) = buses.find(|label| label.style == crate::net_labels::Style::Bus) {
                 return Err(invalid(format!("A net-name suffix cannot rename bus label {}; paste without a suffix, then rename the bus", bus.name)));
             }
+            let mut hierarchy_buses = self.project.sheets.iter().flat_map(|sheet| sheet.labels.iter());
+            if let Some(bus) = hierarchy_buses.find(|label| label.bus) {
+                return Err(invalid(format!(
+                    "A net-name suffix cannot rename bus hierarchical label {}; paste without a suffix, then rename the bus",
+                    bus.name
+                )));
+            }
         }
         if self.has_hierarchy() {
             return self.placed_hierarchy(destination, at, first_id, options);

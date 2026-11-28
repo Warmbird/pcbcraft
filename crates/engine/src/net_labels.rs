@@ -16,7 +16,7 @@ pub(crate) const BUS_WIRE_ENDPOINT_REFUSAL: &str = "a bus label cannot end a wir
 
 pub mod bus;
 
-/// Text labels are sheet-scoped, global or a sheet-scoped vector bus; power symbols use
+/// Text labels are sheet-scoped, global or a sheet-scoped vector/group bus; power symbols use
 /// native definitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,12 +186,13 @@ impl Project {
         let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
         if !self.requires_project_graph() {
             let mut graph = Connectivity::build(&symbols, &wires);
-            crate::nets::display::assign(self, &mut graph);
+            crate::nets::display::assign(self, &mut graph, &BTreeMap::new());
             return graph;
         }
         let mut links = Vec::new();
         let mut names = BTreeMap::new();
         let mut globals = BTreeMap::new();
+        let mut sheet_locals: BTreeMap<uuid::Uuid, BTreeMap<String, WireEndpoint>> = BTreeMap::new();
         for sheet in self.sheets() {
             let Some(project) = self.for_sheet(sheet.target) else {
                 continue;
@@ -202,14 +203,19 @@ impl Project {
             }
             let routes: Vec<_> = project.wires().iter().map(|wire| (wire.endpoints()[0], project.wire_path(wire))).collect();
             let mut local = BTreeMap::new();
-            for label in project.hierarchical_labels() {
+            for label in project.hierarchical_labels().iter().filter(|label| !label.bus) {
                 let end = WireEndpoint::Label(label.id);
                 links.push([end, end]);
                 names.insert(end, (1, label.name.clone()));
                 local.insert(label.name.clone(), end);
             }
             for block in project.sheet_symbols() {
-                links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
+                links.extend(
+                    project
+                        .sheet_pins(block)
+                        .filter(|pin| !pin.label.bus)
+                        .map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]),
+                );
             }
             // Bus labels make no contact of their own: their members take the nets of the
             // ordinary same-sheet anchors named here.
@@ -239,10 +245,31 @@ impl Project {
                     }
                 }
             }
+            sheet_locals.insert(sheet.target.id(), local);
+        }
+        // Resolve the named contacts on the addressed sheets; presentation preference follows
+        // only the actual links, never a matching pair of strings on a different network.
+        let mut bridged_aliases = Vec::new();
+        for bridge in bus::interface_bridges(self) {
+            if let (Some(&parent_end), Some(&child_end)) = (
+                sheet_locals.get(&bridge.parent_sheet).and_then(|anchors| anchors.get(&bridge.parent_name)),
+                sheet_locals.get(&bridge.child_sheet).and_then(|anchors| anchors.get(&bridge.child_name)),
+            ) {
+                links.push([parent_end, child_end]);
+                if bridge.parent_name != bridge.child_name {
+                    bridged_aliases.push((child_end, bridge.child_name));
+                }
+            }
         }
         let mut graph = Connectivity::build_linked(&symbols, &wires, links);
         graph.assign_names(&names);
-        crate::nets::display::assign(self, &mut graph);
+        let mut superseded = BTreeMap::<_, BTreeSet<_>>::new();
+        for (end, name) in bridged_aliases {
+            if let Some(net) = graph.overview_net_index(end) {
+                superseded.entry(net).or_default().insert(name);
+            }
+        }
+        crate::nets::display::assign(self, &mut graph, &superseded);
 
         graph
     }

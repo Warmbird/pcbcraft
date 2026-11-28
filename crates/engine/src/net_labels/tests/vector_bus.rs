@@ -438,5 +438,5 @@ fn dragging_a_bus_label_previews_its_pose_without_carrying_wires() {
     let moved = preview.net_labels().iter().find(|label| label.id == bus_id).unwrap();
     assert_eq!((moved.at, moved.rotation), (to, 90));
     assert_eq!(preview.wires(), before.wires(), "a bus label carries no wires");
-    assert!(before.dragged_net_label(bus_id, to, 45, s.revision(), true).is_err());
+    assert!(matches!(before.dragged_net_label(bus_id, to, 45, s.revision(), true), Err(CommandError::InvalidParams(_))));
 }

@@ -111,6 +111,7 @@ pub fn build_sheet_structure(occurrences: &[Occurrence], name: &str) -> Result<P
                 direction,
                 at: native_point(primary.at),
                 slot,
+                bus: false,
                 parent_pin: Some(parent_pin),
                 imported_aliases: Vec::new(),
                 // KiCad stores the axis in the angle and the side in justification.

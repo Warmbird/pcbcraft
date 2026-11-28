@@ -51,7 +51,12 @@ the members D0, D1 … D7, and `ADDR[15..0]` lists ADDR15 down to ADDR0 in that 
 The prefix cannot contain brackets, whitespace or control characters and cannot
 end in a digit, so `A1[0..3]` is refused rather than confused with `A[10..13]`.
 Indices run from 0 to 9999 without leading zeros, and one bus holds 2 to 64
-members. The label form explains a refused name before placement starts.
+members. For a named **group bus**, write `USB{DP DM}` to group `USB.DP` and
+`USB.DM`. Use single spaces between items; a vector inside a group, such as
+`DATA{D[0..3] CLK}`, contributes its expanded members. Group names, plain
+members and nested vector prefixes cannot contain braces, brackets, dots,
+whitespace or control characters. A group has 1–64 unique expanded members.
+The label form explains a refused name before placement starts.
 
 Each member joins the net of the same name on the bus label's sheet: place
 ordinary local labels D0 … D7 on the pins, and the bus groups them. A bus label
@@ -66,10 +71,13 @@ even if the edit also moves it. Its anchor makes an electrical connection, even
 inside a wire segment.
 
 Whole-project inspection includes each bus label's name and range.
-`schematic.inspect_bus_members` takes its `id` and the sheet UUID when the
-project has multiple sheets. It returns the label's members in range order,
-with the net each one joins on that sheet. A member has a `null` net when no
-ordinary label, hierarchical label or power symbol of that name exists there.
+`schematic.inspect_bus_members` takes a bus net label's `id` and the sheet UUID
+when the project has multiple sheets; `schematic.inspect_bus_entry` takes a
+hierarchical bus label's `label-N` ID on the child or its pin's ID on the
+parent. Both queries report `mismatches` for missing or ambiguous crossings.
+They return the members in written order, with the net each one joins on that
+sheet. A member has a `null` net when no ordinary label, hierarchical label or
+power symbol of that name exists there.
 
 ## Generated names and copper labels
 

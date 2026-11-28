@@ -72,6 +72,9 @@ pub struct Label {
     pub imported_aliases: Vec<u64>,
     /// Stable side-local slot: removing another label never moves this pin.
     pub slot: u8,
+    /// Whether this interface carries a vector or group bus instead of a single net.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bus: bool,
     /// An explicitly positioned parent pin, independent of its electrical direction.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "parent_pin_layout")]
     pub parent_pin: Option<ParentPin>,
@@ -270,11 +273,32 @@ impl Project {
     /// Bus labels are not endpoints: they name several nets, so no wire can end on one.
     pub fn hierarchy_endpoints(&self) -> impl Iterator<Item = (WireEndpoint, Point)> + '_ {
         self.net_labels.iter().filter(|label| label.style.contact()).map(|label| (WireEndpoint::NetLabel(label.id), label.at)).chain(
-            self.labels
-                .iter()
-                .map(|label| (WireEndpoint::Label(label.id), label.at))
-                .chain(self.subsheets.iter().flat_map(|block| self.sheet_pins(block).map(|pin| (WireEndpoint::SheetPin(pin.label.id), pin.at)))),
+            self.labels.iter().filter(|label| !label.bus).map(|label| (WireEndpoint::Label(label.id), label.at)).chain(
+                self.subsheets
+                    .iter()
+                    .flat_map(|block| self.sheet_pins(block).filter(|pin| !pin.label.bus).map(|pin| (WireEndpoint::SheetPin(pin.label.id), pin.at))),
+            ),
         )
+    }
+
+    /// Ordinary net labels and power symbols electrically join scalar interface anchors
+    /// they touch, even without an explicit wire.
+    fn has_named_marker_at(&self, at: Point) -> bool {
+        self.net_labels.iter().any(|label| label.style.contact() && label.at == at) || self.power_terminals().any(|(_, _, point)| point == at)
+    }
+
+    /// Check both old scalar anchors before a conversion can move or remove them.
+    fn interface_has_named_contact(&self, label: &Label) -> bool {
+        let child = self.sheet_target();
+        self.has_named_marker_at(label.at)
+            || self.parent_sheet(child).and_then(|target| self.for_sheet(target)).is_some_and(|parent| {
+                parent
+                    .subsheets
+                    .iter()
+                    .find(|block| block.child == child.sheet)
+                    .and_then(|block| parent.sheet_pins(block).find(|pin| pin.label.id == label.id))
+                    .is_some_and(|pin| parent.has_named_marker_at(pin.at))
+            })
     }
 
     /// Resolve all sheets through explicit parent/child pins and scoped named anchors.
@@ -284,10 +308,17 @@ impl Project {
     }
 
     /// Check interface identities, bounds and a single-parent acyclic tree before adoption.
+    /// Bus ports cannot end wires or carry imported scalar aliases.
     /// Called for codec input and completed commands; it never changes authored state.
     pub(crate) fn validate_hierarchy(&self) -> Result<(), String> {
+        let mut wire_visits = 0;
+        self.validate_hierarchy_counting_wires(&mut wire_visits)
+    }
+
+    fn validate_hierarchy_counting_wires(&self, wire_visits: &mut usize) -> Result<(), String> {
         let mut ids = BTreeSet::new();
         let mut parents = BTreeMap::new();
+        let mut wired_interface: Option<BTreeSet<WireEndpoint>> = None;
         for sheet in self.sheets.iter() {
             if sheet.labels.len() > MAX_LABELS || sheet.subsheets.len() >= sheets::MAX_SHEETS {
                 return Err("sheet exceeds its hierarchy interface limit".into());
@@ -297,6 +328,29 @@ impl Project {
             for label in sheet.labels.iter() {
                 persistence::validate_id(&mut ids, label.id)?;
                 check_label_name(&label.name)?;
+                if label.bus {
+                    if !label.imported_aliases.is_empty() {
+                        return Err("a bus hierarchical label cannot have imported scalar aliases".into());
+                    }
+                    net_labels::bus::parse(&label.name)?;
+                    let wired = wired_interface.get_or_insert_with(|| {
+                        let mut endpoints = BTreeSet::new();
+                        for s in self.sheets.iter() {
+                            *wire_visits += s.wires.len();
+                            for w in s.wires.iter() {
+                                for end in w.endpoints {
+                                    if matches!(end, WireEndpoint::Label(_) | WireEndpoint::SheetPin(_)) {
+                                        endpoints.insert(end);
+                                    }
+                                }
+                            }
+                        }
+                        endpoints
+                    });
+                    if wired.contains(&WireEndpoint::Label(label.id)) || wired.contains(&WireEndpoint::SheetPin(label.id)) {
+                        return Err("a bus hierarchical label cannot end a wire; connect its members through ordinary labels".into());
+                    }
+                }
                 if !wire::valid_point(&label.at)
                     || label.parent_pin.is_some_and(|pin| !(0..=2 * MAX_CENTER_NM).contains(&pin.offset_nm))
                     || label.imported_aliases.len() > crate::net_labels::MAX_LABELS
@@ -361,6 +415,7 @@ impl Session {
     /// Apply one hierarchy edit to an isolated sheet transaction. Cross-sheet pin cleanup is
     /// part of the same undo step, and validation failure never publishes partial state.
     /// Creating a child allocates its occurrence; reparenting retains the existing occurrence ID.
+    /// Only scalar-to-scalar renames propagate to matching imported local aliases.
     pub(super) fn edit_hierarchy(&mut self, id: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let mut project = self.open_project()?.clone();
@@ -460,6 +515,10 @@ impl Session {
                         )
                     })
                     .ok_or_else(|| CommandError::CapExceeded("no free sheet pin slot".into()))?;
+                let bus = match params.get("bus") {
+                    Some(value) => value.as_bool().ok_or_else(|| CommandError::InvalidParams("bus must be true or false".into()))?,
+                    None => existing.and_then(|i| project.labels.get(i)).is_some_and(|l| l.bus),
+                };
                 let label = Label {
                     id: match existing {
                         Some(index) => project.labels[index].id,
@@ -469,6 +528,7 @@ impl Session {
                     direction,
                     at: at()?,
                     slot,
+                    bus,
                     parent_pin: explicit_pin,
                     orientation: existing.and_then(|index| project.labels[index].orientation),
                     imported_aliases: existing.map_or_else(Vec::new, |index| project.labels[index].imported_aliases.clone()),
@@ -478,7 +538,17 @@ impl Session {
                     if *old == label {
                         return Ok(());
                     }
-                    if old.name != label.name && !label.imported_aliases.is_empty() {
+                    if !old.bus && label.bus {
+                        if !old.imported_aliases.is_empty() {
+                            return Err(CommandError::InvalidParams("a hierarchical label with imported aliases cannot become a bus".into()));
+                        }
+                        if project.interface_has_named_contact(old) {
+                            return Err(CommandError::InvalidParams(
+                                "a hierarchical label touching an electrical contact cannot become a bus".into(),
+                            ));
+                        }
+                    }
+                    if !old.bus && !label.bus && old.name != label.name && !label.imported_aliases.is_empty() {
                         let old_name = old.name.clone();
                         for alias in Arc::make_mut(&mut project.sheet_mut().net_labels) {
                             if alias.name == old_name

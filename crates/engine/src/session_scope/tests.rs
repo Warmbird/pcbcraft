@@ -161,6 +161,18 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL => json!({"board":board}),
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
             crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
+            crate::net_labels::bus::INSPECT_ENTRY => {
+                // A read: this single-sheet fixture has no hierarchical bus entry, so both hosts
+                // must give the same lookup failure, never a scope refusal. Successful read-only
+                // inspection of child labels and parent pins is in net_labels::tests::group_bus.
+                let params = json!({"id":"label-1"});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             no_connect::CHECK
             | sheets::page::LIST_TEMPLATES
             | netlist::EXPORT_NETLIST

@@ -28,11 +28,33 @@ occurrence; while repeated instances are refused, every sheet has exactly one. S
 [named nets and power symbols](net-labels.md) for local/global names and supplies.
 
 Names are case-sensitive and unique within a child. Label properties (**E** while
-hovering, or **Properties…** in its context menu) update the parent pin's name
-and direction without changing its identity. Input, bidirectional and passive
-pins occupy the left edge; output and tri-state pins occupy the right. Direction
-does not yet enforce electrical rules. Up to 64 labels fit on a sheet, with stable
-slots so removing one does not move neighboring pins.
+hovering, or **Properties…** in its context menu) update the parent pin's name,
+direction and **Bus entry** flag without changing its identity. Input,
+bidirectional and passive pins occupy the left edge; output and tri-state pins
+occupy the right. Direction does not yet enforce electrical rules. Up to 64 labels
+fit on a sheet, with stable slots so removing one does not move neighboring pins.
+
+A hierarchical label marked as a **Bus entry** (`bus: true`) carries a vector or
+group bus such as `USB{DP DM}` or `DATA{D[0..3] CLK}` across the sheet boundary.
+On the parent sheet, a bus label placed exactly at the pin takes precedence. If
+there is none there, parent bus labels with the same group name or vector prefix
+are used. If no parent bus label matches either rule, the entry's own spelling
+supplies the qualified parent names (such as `USB.DP` and `USB.DM`). The matching
+child anchors use the local member names `DP` and `DM`, never their positions.
+Neither the bus hierarchical label nor its parent sheet entry can end a
+single-net wire. An ordinary port cannot become a bus while a wire ends on it,
+a net label or power symbol touches either side, or it has repeated anchors from
+a KiCad import. Click or drag a bus pin to select or move the sheet symbol rather
+than start a wire. An unmatched member does not bridge and appears in `mismatches`.
+When paired labels would map a child member to distinct parent names, the member
+stays disconnected across the entry and reports `ambiguous_in_parent`; other
+members can still bridge. Query `schematic.inspect_bus_entry` with the pin ID
+and parent sheet UUID (or the hierarchical label ID and child sheet UUID) to list
+one row per child member: on the parent, `name` is the resolved parent spelling,
+or `null` if unmatched or ambiguous, and `net` is the matching parent net if its
+anchor exists. The bus flag does not change the
+[native sheet format](../formats/native-project-storage.md#current-sheet-records):
+ordinary sheets use /10 and sheets with explicit parent pin positions use /11.
 
 The sheet name sits above its outline. Drag either the body or name to move the
 sheet, preserving the initial grab offset. Click to select it, then drag any of
@@ -56,6 +78,15 @@ its footprint is removed immediately if it is outside the board’s accepted sta
 Accepted footprints stay pending a [reviewed PCB update](../pcb/single-board-update.md#initializing-accepted-state).
 Each operation is atomic and undoable. Save/reopen preserves hierarchy and
 connectivity in folders and packed projects; see the [storage contract](../formats/native-project-storage.md#hierarchical-sheet-records).
+
+`schematic.add_hierarchical_label`, `schematic.edit_hierarchical_label` and
+`schematic.delete_hierarchical_label` accept `dry_run: true`. The preview validates
+the proposed edit, including its revision check, without changing the project,
+revision, undo history or files. The reply contains the current `revision`,
+`provisional: true` and a `changes` list with the `path`, `before` and `after`
+contents of each native document that would change, including the parent sheet
+when affected. New identities in the preview are provisional; applying the edit
+allocates its own identities.
 
 Copy, Cut and Duplicate are also available for sheet bodies and hovered interface
 labels. A body copy carries its complete child subtree; duplication makes new

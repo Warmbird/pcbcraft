@@ -965,6 +965,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         if !current && (sheet.format == PAGE_SHEET_FORMAT) != sheet.page.is_some() {
             return Err(format!("{}: sheet format 9 and only sheet format 9 requires paper", reference.file));
         }
+        if !current && sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.bus)) {
+            return Err(format!("{}: bus hierarchical labels require {CURRENT_SHEET_FORMAT} or {SHEET_PIN_FORMAT}", reference.file));
+        }
         let mut metadata = crate::sheets::SchematicSheet::empty(reference.id, reference.name.clone());
         metadata.page =
             sheet.page.clone().map(crate::sheets::page::Page::try_from).transpose().map_err(|error| format!("{}: {error}", reference.file))?;

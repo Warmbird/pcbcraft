@@ -514,6 +514,7 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
             })
             .ok_or_else(|| CommandError::Unavailable(format!("port {} has no position on this sheet", port.name)))?;
         labels.push(hierarchy::Label {
+            bus: false,
             id: allocate(cursor)?,
             name: port.name.clone(),
             direction: port.direction,

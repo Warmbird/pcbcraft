@@ -249,37 +249,38 @@ fn component_table_rows_survive_inspect_false() {
     assert_eq!(result["components"][0]["reference"], "R1");
 }
 
+/// Project-only editor for live/headless command parity tests.
+#[cfg(not(target_arch = "wasm32"))]
+struct PreviewEditor(Session);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::live::Editor for PreviewEditor {
+    fn session(&mut self) -> &mut Session {
+        &mut self.0
+    }
+    fn refusal(&self, _command: &str) -> Option<String> {
+        None
+    }
+    fn window_commands(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    fn inspect(&self) -> Value {
+        Value::Null
+    }
+    fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+        Err("not a window command".into())
+    }
+}
+
 /// Annotation previews stay identical with inspection omitted; their distinct session-local
 /// tokens authorize only the originating session and apply one edit on either dispatcher.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn annotation_preview_survives_suppressed_inspection_in_live_and_headless_mcp() {
-    use crate::{
-        Backend, Failure,
-        live::{Editor, call_editor},
-    };
+    use crate::{Backend, live::call_editor};
     use pcbcraft_engine::annotation::PREVIEW;
 
-    struct OpenEditor(Session);
-    impl Editor for OpenEditor {
-        fn session(&mut self) -> &mut Session {
-            &mut self.0
-        }
-        fn refusal(&self, _command: &str) -> Option<String> {
-            None
-        }
-        fn window_commands(&self) -> Vec<Value> {
-            Vec::new()
-        }
-        fn inspect(&self) -> Value {
-            Value::Null
-        }
-        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
-            Err("not a window command".into())
-        }
-    }
-
-    let mut editor = OpenEditor(Session::default());
+    let mut editor = PreviewEditor(Session::default());
     editor.0.apply("project.new", &json!({})).unwrap();
     editor.0.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":editor.0.revision()})).unwrap();
     editor
@@ -309,6 +310,63 @@ fn annotation_preview_survives_suppressed_inspection_in_live_and_headless_mcp() 
     assert_eq!(result, json!({"revision":before["revision"].as_u64().unwrap() + 1}));
     assert_eq!(headless.call("engine.execute", apply(&report["token"])).unwrap(), json!({"revision":revision.as_u64().unwrap() + 1}));
     assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"], editor.0.inspect()["project"]);
+}
+
+/// Add/edit/delete bus variants report exact child document bytes with inspect:false over both
+/// adapters. Each preview is non-mutating, and applying the same request produces those bytes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hierarchical_bus_previews_match_applied_documents_with_inspect_false() {
+    use crate::live::call_editor;
+    use pcbcraft_engine::{hierarchy, persistence::encode_documents};
+
+    let mut editor = PreviewEditor(Session::default());
+    editor.0.apply("project.new", &json!({})).unwrap();
+    let parent = editor.0.project().unwrap().sheet_target();
+    editor
+        .0
+        .apply(
+            hierarchy::CREATE_CHILD,
+            &json!({
+                "sheet":parent.id(),"name":"BusChild","x_nm":0,"y_nm":0,"expected_revision":editor.0.revision()
+            }),
+        )
+        .unwrap();
+    let child = editor.0.project().unwrap().sheets().nth(1).unwrap().target;
+    let path = format!("sheets/{}.json", child.id());
+    for (cmd, next_name) in [(hierarchy::ADD_LABEL, "USB{DP DM}"), (hierarchy::EDIT_LABEL, "USB{DP}"), (hierarchy::DELETE_LABEL, "")] {
+        let before = editor.0.snapshot().unwrap();
+        let revision = editor.0.revision();
+        let mut params = json!({"sheet":child.id(),"expected_revision":revision,"dry_run":true});
+        if cmd != hierarchy::DELETE_LABEL {
+            params["name"] = json!(next_name);
+            params["direction"] = json!("input");
+            params["x_nm"] = json!(0);
+            params["y_nm"] = json!(0);
+            params["bus"] = json!(true);
+        }
+        if cmd != hierarchy::ADD_LABEL {
+            let id = before.for_sheet(child).unwrap().hierarchical_labels()[0].id;
+            params["id"] = json!(format!("label-{id}"));
+        }
+        let request = json!({"command":cmd,"params":params,"inspect":false});
+        let headless = crate::backend::call_session(&mut editor.0, "engine.execute", &request).unwrap();
+        let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+        assert_eq!(headless, live);
+        assert_eq!(live["revision"], revision);
+        assert_eq!(live["provisional"], true);
+        assert!(live.get("project").is_none());
+        assert!(std::sync::Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+        assert_eq!(editor.0.revision(), revision);
+        let changed = live["changes"].as_array().unwrap().iter().find(|row| row["path"] == path).unwrap();
+        let before_docs = encode_documents(before).unwrap();
+        assert_eq!(changed["before"].as_str().unwrap().as_bytes(), before_docs[&path]);
+        params.as_object_mut().unwrap().remove("dry_run");
+        editor.0.apply(cmd, &params).unwrap();
+        let after_docs = encode_documents(editor.0.snapshot().unwrap()).unwrap();
+        assert_eq!(changed["after"].as_str().unwrap().as_bytes(), after_docs[&path]);
+        assert_ne!(before_docs[&path], after_docs[&path]);
+    }
 }
 
 /// The split preview returns the same review data through live and headless dispatch with

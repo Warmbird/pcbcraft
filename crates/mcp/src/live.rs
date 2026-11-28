@@ -292,7 +292,7 @@ fn check_window_version(editor: &dyn Editor, id: &str, stated: &Value) -> Result
 /// Document/presentation commands obey the editor's refusal; UI automation uses its own input
 /// lifecycle and returns query data or a queue ticket. Other window commands answer with editor
 /// inspection (or only the unchanged revision when `inspect` is false); document commands answer
-/// as in a headless session. A symbol-field preview that exceeds the live reply limit
+/// as in a headless session. A document edit preview that exceeds the live reply limit
 /// returns a tool error without applying the edit. Headless-only engine commands are left out
 /// of the catalog and refused as unavailable before any other check or work.
 pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Failure> {
@@ -310,6 +310,7 @@ pub fn call_editor_with_package_commit(
     call_editor_with_commit_limit(editor, request, MAX_REPLY_BYTES, authorize)
 }
 
+/// Dispatch live calls, checking prepared replies before the host authorizes a commit.
 fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
@@ -387,7 +388,16 @@ fn call_editor_with_commit_limit(
                 // This dry run cannot publish an edit. Refuse an oversized reply before the
                 // host writes its frame, rather than truncating the proposed documents.
                 if pcbcraft_engine::is_document_preview(id, &params["params"]) && check_reply_size(&result).is_err() {
-                    let what = if id == pcbcraft_engine::SET_SYMBOL_FIELDS { "symbol-field" } else { "net-label" };
+                    let what = if id == pcbcraft_engine::SET_SYMBOL_FIELDS {
+                        "symbol-field"
+                    } else if matches!(
+                        id,
+                        pcbcraft_engine::hierarchy::ADD_LABEL | pcbcraft_engine::hierarchy::EDIT_LABEL | pcbcraft_engine::hierarchy::DELETE_LABEL
+                    ) {
+                        "hierarchical-label"
+                    } else {
+                        "net-label"
+                    };
                     return Err(Failure::new(
                         ErrorCode::CapExceeded,
                         format!("The {what} preview exceeds the 16 MiB live reply limit; no edit was applied."),

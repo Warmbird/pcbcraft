@@ -395,6 +395,44 @@ fn sheet_body_and_title_drag_and_four_corner_resize() {
     }
 }
 
+/// A bus pin has no scalar wiring target. At its anchor, click selects the sheet and drag moves it.
+#[test]
+fn bus_sheet_pin_selects_and_drags_the_sheet() {
+    let mut h = movable_sheet(1400.);
+    let child = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        engine::ADD_LABEL,
+        &json!({"sheet":child.id(),"name":"DATA{A B}","direction":"input","x_nm":0,"y_nm":0,"bus":true,"expected_revision":revision}),
+    );
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let parent = before.parent_sheet(child).unwrap();
+    let root = before.for_sheet(parent).unwrap();
+    let block = &root.sheet_symbols()[0];
+    let pin = root.sheet_pins(block).next().unwrap();
+    assert!(pin.label.bus);
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(parent)));
+    let from = screen(&h, pin.at);
+    point_click(&mut h, from);
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Sheet, block.id)));
+    let to = from + egui::vec2(50., 30.);
+    h.drag_at(from);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::SheetGesture { .. })));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    h.drop_at(to);
+    h.run();
+    let moved = h.state().session.snapshot().unwrap();
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let root = moved.for_sheet(parent).unwrap();
+    assert_eq!(root.sheet_symbols()[0].at, Point { x_nm: 5 * grid, y_nm: 3 * grid });
+    assert!(root.wires().is_empty());
+}
+
 /// Cancellation, leaving the canvas and stale source revisions cannot publish a resize.
 #[test]
 fn cancelled_and_stale_sheet_gestures_leave_the_document_unchanged() {

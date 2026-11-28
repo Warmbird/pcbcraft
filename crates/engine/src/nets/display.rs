@@ -38,7 +38,8 @@ fn path(project: &Project, mut sheet: uuid::Uuid) -> String {
 /// Derive all primary names together so qualification is project-wide, before sheet projection.
 /// Stored net numbers own generated names. Legacy graphs project the same numbers that their
 /// next topology transaction will adopt, without mutating the document during inspection.
-pub(crate) fn assign(project: &Project, graph: &mut Connectivity) {
+/// Only aliases on electrically bridged nets are superseded by their parent bus names.
+pub(crate) fn assign(project: &Project, graph: &mut Connectivity, superseded: &BTreeMap<usize, BTreeSet<String>>) {
     let mut endpoints = BTreeMap::new();
     let connected_symbols: BTreeSet<_> = graph.nets.iter().flatten().map(|terminal| terminal.symbol).collect();
     let mut named = BTreeMap::new();
@@ -50,7 +51,7 @@ pub(crate) fn assign(project: &Project, graph: &mut Connectivity) {
         named.extend(
             own.net_labels().iter().filter(|label| label.style.contact()).map(|label| (WireEndpoint::NetLabel(label.id), label.name.clone())),
         );
-        named.extend(own.hierarchical_labels().iter().map(|label| (WireEndpoint::Label(label.id), label.name.clone())));
+        named.extend(own.hierarchical_labels().iter().filter(|label| !label.bus).map(|label| (WireEndpoint::Label(label.id), label.name.clone())));
         named.extend(own.power_terminals().map(|(end, name, _)| (end, name.to_owned())));
         for symbol in own.symbols().iter().filter(|symbol| connected_symbols.contains(&symbol.ordinal)) {
             if !project.components.contains_key(&symbol.component) {
@@ -86,7 +87,7 @@ pub(crate) fn assign(project: &Project, graph: &mut Connectivity) {
     }
     // A parent sheet pin is another drawing of its child's port, not a second scoped anchor.
     for sheet in project.sheets.iter() {
-        for label in sheet.labels.iter() {
+        for label in sheet.labels.iter().filter(|label| !label.bus) {
             if let Some(port) = endpoints.get(&WireEndpoint::Label(label.id)).cloned() {
                 endpoints.insert(WireEndpoint::SheetPin(label.id), port);
             }
@@ -124,13 +125,26 @@ pub(crate) fn assign(project: &Project, graph: &mut Connectivity) {
         let terminal = anchors.keys().find(|anchor| anchor.kind == AnchorKind::Terminal && project.components.contains_key(&anchor.object));
         let number = numbering.as_ref().and_then(|plan| plan.networks[index]);
         fallback.push(graph.net_names(index).is_empty() && number.is_none());
-        let name =
-            graph.net_names(index).iter().min().cloned().or_else(|| number.map(super::numbering::name)).unwrap_or_else(|| "Unconnected".into());
+        let name = graph
+            .net_names(index)
+            .iter()
+            .filter(|candidate| !superseded.get(&index).is_some_and(|skip| skip.contains(*candidate)))
+            .min()
+            .or_else(|| graph.net_names(index).iter().min())
+            .cloned()
+            .or_else(|| number.map(super::numbering::name))
+            .unwrap_or_else(|| "Unconnected".into());
         // Explicit local names retain the occurrence that declares the chosen name, even when
         // hierarchy brings a lower component terminal onto the same resolved network.
-        let named_anchor = graph.net_names(index).first().and_then(|name| {
-            graph.endpoints(index).filter(|end| named.get(end) == Some(name)).filter_map(|end| endpoints.get(&end).map(|(anchor, _)| anchor)).min()
-        });
+        let named_anchor = (!graph.net_names(index).is_empty())
+            .then(|| {
+                graph
+                    .endpoints(index)
+                    .filter(|end| named.get(end) == Some(&name))
+                    .filter_map(|end| endpoints.get(&end).map(|(anchor, _)| anchor))
+                    .min()
+            })
+            .flatten();
         let selected = named_anchor.or(terminal).or_else(|| anchors.keys().next());
         let generated = graph.net_names(index).is_empty() && number.is_some();
         paths.push(if generated { "Generated".into() } else { selected.and_then(|key| anchors.get(key)).cloned().unwrap_or_default() });

@@ -11208,6 +11208,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "bus": {
+            "type": "boolean"
+          },
           "direction": {
             "enum": [
               "input",
@@ -11217,6 +11220,9 @@
               "passive"
             ],
             "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
           },
           "expected_revision": {
             "minimum": 0,
@@ -11903,6 +11909,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -12483,6 +12492,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "bus": {
+            "type": "boolean"
+          },
           "direction": {
             "enum": [
               "input",
@@ -12492,6 +12504,9 @@
               "passive"
             ],
             "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
           },
           "expected_revision": {
             "minimum": 0,
@@ -12632,6 +12647,25 @@
         "required": [
           "items",
           "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.inspect_bus_entry": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "pattern": "^label-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
         ],
         "type": "object"
       }

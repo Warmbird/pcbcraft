@@ -319,3 +319,73 @@ fn hierarchy_and_physical_footprints_round_trip_together() {
     assert_eq!(reopened.for_sheet(child).unwrap().hierarchical_labels()[0].name, "ENABLE");
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 }
+
+/// Validating bus hierarchical labels at native sheet, label and wire limits scans project wires
+/// at most once (and skips wire scanning entirely when no bus label exists), while still refusing
+/// any wire ending on a bus hierarchical label or bus sheet pin.
+#[test]
+fn validate_hierarchy_indexes_wired_endpoints_once_at_native_limits() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let mut project = s.project().unwrap().clone();
+    let sheets = Arc::make_mut(&mut project.sheets);
+    for index in 1..sheets::MAX_SHEETS {
+        sheets.push(sheets::SchematicSheet::empty(Uuid::from_u128(u128::try_from(index).unwrap() + 1), format!("Sheet {index}")));
+    }
+    let wires_per_sheet = schematic::wiring::MAX_WIRES / sheets::MAX_SHEETS;
+    let mut next_wire = 1_u64;
+    for sheet in sheets.iter_mut() {
+        sheet.wires = Arc::new(
+            (0..wires_per_sheet)
+                .map(|_| {
+                    let ordinal = next_wire;
+                    next_wire += 1;
+                    Wire { ordinal, endpoints: [WireEndpoint::Junction(ordinal * 2 - 1), WireEndpoint::Junction(ordinal * 2)], bends: None }
+                })
+                .collect(),
+        );
+    }
+
+    // Without bus labels, validate_hierarchy does not scan project wires at all.
+    let mut wire_visits = 0;
+    project.validate_hierarchy_counting_wires(&mut wire_visits).unwrap();
+    assert_eq!(wire_visits, 0);
+
+    // Populate MAX_LABELS (64) bus labels on every sheet (4,096 bus labels total).
+    let mut next_label = 1_u64;
+    for sheet in Arc::make_mut(&mut project.sheets).iter_mut() {
+        sheet.labels = Arc::new(
+            (0..MAX_LABELS)
+                .map(|slot| {
+                    let id = next_label;
+                    next_label += 1;
+                    Label {
+                        id,
+                        name: format!("G{slot}{{A B}}"),
+                        direction: Direction::Input,
+                        at: Point { x_nm: 0, y_nm: i64::try_from(slot).unwrap() * schematic::GRID_NM },
+                        orientation: None,
+                        imported_aliases: Vec::new(),
+                        slot: u8::try_from(slot).unwrap(),
+                        bus: true,
+                        parent_pin: None,
+                    }
+                })
+                .collect(),
+        );
+    }
+
+    let mut wire_visits = 0;
+    project.validate_hierarchy_counting_wires(&mut wire_visits).unwrap();
+    assert_eq!(wire_visits, schematic::wiring::MAX_WIRES);
+
+    let last_label_id = next_label - 1;
+    for forbidden in [WireEndpoint::Label(last_label_id), WireEndpoint::SheetPin(last_label_id)] {
+        let mut wired = project.clone();
+        Arc::make_mut(&mut Arc::make_mut(&mut wired.sheets)[0].wires)[0].endpoints[0] = forbidden;
+        assert_eq!(
+            wired.validate_hierarchy().unwrap_err(),
+            "a bus hierarchical label cannot end a wire; connect its members through ordinary labels"
+        );
+    }
+}

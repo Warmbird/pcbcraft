@@ -118,6 +118,7 @@ pub(super) struct Edit {
     at: Point,
     name: String,
     direction: Direction,
+    bus: bool,
     child: Option<SheetTarget>,
     error: Option<String>,
     focused: bool,
@@ -185,7 +186,11 @@ pub(super) fn paint(
                     (inward, align, width)
                 }
             };
-            painter.line_segment([pos, pos + inward * (step * PIN_LENGTH)], stroke);
+            let pin_stroke = if pin.label.bus { Stroke::new(stroke.width * 2., stroke.color) } else { stroke };
+            painter.line_segment([pos, pos + inward * (step * PIN_LENGTH)], pin_stroke);
+            if pin.label.bus {
+                paint_bus_slash(painter, pos + inward * (step * PIN_LENGTH / 2.), inward, step, stroke);
+            }
             if show_text(step) {
                 paint_bounded_text(
                     painter,
@@ -214,8 +219,13 @@ pub(super) fn paint(
     }
     for label in project.hierarchical_labels() {
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Label && *id == Some(label.id)).and_then(|(_, _, at)| at).unwrap_or(label.at);
+        let pos = camera.screen(at, rect);
         let color = if selected == Some((Kind::Label, label.id)) { tokens.accent } else { tokens.schematic_wire };
-        paint_label(painter, camera.screen(at, rect), &label.name, label.direction, label.orientation(), step, color);
+        if label.bus {
+            paint_bus_label(painter, pos, label, step, color);
+        } else {
+            paint_label(painter, pos, &label.name, label.direction, label.orientation(), step, color);
+        }
     }
     if let Some((kind, None, Some(at))) = moving {
         let pos = camera.screen(at, rect);
@@ -359,6 +369,28 @@ pub(super) fn paint_label(
     }
 }
 
+/// Draw the bundle slash relative to the label or pin direction.
+fn paint_bus_slash(painter: &Painter, center: Pos2, axis: Vec2, step: f32, stroke: Stroke) {
+    let slash = (axis - egui::vec2(-axis.y, axis.x)) * (step * 0.35);
+    painter.line_segment([center - slash, center + slash], stroke);
+}
+
+/// Keep the same port geometry for drawing and hit testing, and distinguish its bus ink.
+fn paint_bus_label(painter: &Painter, pos: Pos2, label: &engine::Label, step: f32, color: egui::Color32) {
+    let ink = label_ink(painter, pos, &label.name, label.direction, label.orientation(), step, color);
+    let axis = match label.orientation() {
+        PinOrientation::Right => Vec2::X,
+        PinOrientation::Left => -Vec2::X,
+        PinOrientation::Up => -Vec2::Y,
+        PinOrientation::Down => Vec2::Y,
+    };
+    painter.add(egui::Shape::closed_line(ink.outline, Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE * 2., color)));
+    paint_bus_slash(painter, pos + axis * (step * 0.5), axis, step, Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color));
+    if let Some(text) = ink.text {
+        painter.add(egui::Shape::Text(text));
+    }
+}
+
 /// Resolve an editor-local hierarchy hover for clipboard keys, using current view geometry and
 /// filters. The caller separately checks canvas input ownership and explicit selection priority.
 pub(super) fn clipboard_hover(project: &Project, camera: &Camera, ctx: &egui::Context, filters: crate::selection_filters::Filters) -> Option<String> {
@@ -464,7 +496,10 @@ pub(super) fn input(
                 .into_iter()
                 .find(|(pos, _)| pos.distance_sq(origin) <= theme::SCHEMATIC_HANDLE_HIT_RADIUS.powi(2))
                 .map(|(_, corner)| corner);
-            let pin = project.sheet_pins(block).any(|pin| camera.screen(pin.at, rect).distance_sq(origin) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2));
+            let pin = project
+                .sheet_pins(block)
+                .filter(|pin| !pin.label.bus)
+                .any(|pin| camera.screen(pin.at, rect).distance_sq(origin) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2));
             if corner.is_some()
                 || (!pin && hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::get().text))
             {
@@ -477,7 +512,8 @@ pub(super) fn input(
         for block in project.sheet_symbols() {
             for pin in project.sheet_pins(block) {
                 if camera.screen(pin.at, rect).distance_sq(pointer) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2) {
-                    response.clone().on_hover_text(format!("{} · {}", pin.label.name, direction_name(pin.label.direction)));
+                    let suffix = if pin.label.bus { " · Bus" } else { "" };
+                    response.clone().on_hover_text(format!("{} · {}{suffix}", pin.label.name, direction_name(pin.label.direction)));
                 }
             }
         }
@@ -569,7 +605,7 @@ pub(super) fn input(
                 .sheet_symbols()
                 .iter()
                 .find(|block| block.id == id)
-                .is_some_and(|block| project.sheet_pins(block).any(|pin| hits_anchor(pin.at))),
+                .is_some_and(|block| project.sheet_pins(block).filter(|pin| !pin.label.bus).any(|pin| hits_anchor(pin.at))),
         };
         if !wiring_target {
             return Some(Some(Click::SelectHierarchy(kind, id)));
@@ -653,6 +689,7 @@ impl PcbApp {
             };
             params["name"] = json!(label.name);
             params["direction"] = json!(label.direction);
+            params["bus"] = json!(label.bus);
         }
         self.run(if kind == Kind::Sheet { engine::MOVE_SHEET } else { engine::EDIT_LABEL }, &params);
     }
@@ -685,6 +722,7 @@ impl PcbApp {
             at,
             name,
             direction: label.map_or(Direction::Input, |l| l.direction),
+            bus: label.is_some_and(|l| l.bus),
             child: None,
             error: None,
             focused: false,
@@ -738,6 +776,8 @@ impl PcbApp {
                         }
                     });
                     automation::publish(ui, &response.response, format!("{scope}:direction"));
+                    let bus = ui.checkbox(&mut edit.bus, "Bus entry");
+                    automation::publish(ui, &bus, format!("{scope}:bus"));
                 }
                 if let Some(error) = &edit.error {
                     ui.label(shell::error(error));
@@ -762,6 +802,7 @@ impl PcbApp {
             let mut params = json!({"sheet":edit.sheet.id(),"x_nm":edit.at.x_nm,"y_nm":edit.at.y_nm,"expected_revision":edit.source.revision});
             if edit.kind == Kind::Label {
                 params["direction"] = json!(edit.direction);
+                params["bus"] = json!(edit.bus);
             }
             if let Some(child) = edit.child {
                 params["child"] = json!(child.id());

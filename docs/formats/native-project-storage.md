@@ -755,8 +755,12 @@ saved without the opening migration.
 A [bus label](../schematic/net-labels.md#buses) is an optional `"style": "bus"`
 record in the existing `net_labels` array. This record is valid in sheet formats
 /3–/11, which have that array. Adding or removing it does not change which sheet
-format the writer selects. Builds without bus-label support refuse
-the record rather than reading it as a different label style.
+format the writer selects. Builds without bus-label support refuse the record
+rather than reading it as a different label style. A bus hierarchical label
+records `"bus": true` in a `labels` entry of sheet/10 or /11; only explicit parent
+pin positions select /11. Ordinary ports omit the bus flag, and formats before
+/10 refuse active bus ports. Builds without bus hierarchical label support
+reject the unknown field.
 
 The first desktop Save or browser Download rewrites older sheets at the same
 paths even when their records are unchanged. Later unchanged saves preserve
@@ -1124,8 +1128,10 @@ native pin slots. The pin moves with its parent symbol and follows its edge
 when the symbol is resized. An optional label `orientation` (`left`, `right`,
 `up` or `down`) controls where the child-side glyph extends from its wire anchor
 independently of electrical direction. The optional `imported_aliases` list
-holds IDs of repeated anchors on the same sheet, so renaming the port also
-renames those anchors. Sheets without explicit pin positions still use sheet/10.
+holds IDs of repeated scalar anchors on the same sheet. Renaming a scalar port
+also renames its matching local aliases. Sheet/10 and sheet/11 reject bus ports
+with a nonempty `imported_aliases` list; a bus rename does not rename ordinary
+local labels. Sheets without explicit pin positions still use sheet/10.
 
 A stored `{"label":<id>}` endpoint addresses a child label; `{"sheet_pin":<id>}`
 addresses its distinct parent-side pin. Both resolve only within their owning

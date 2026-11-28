@@ -1,0 +1,718 @@
+//! Group bus labels and cross-sheet bus entries: grammar, netlist resolution, mismatch reporting,
+//! wire refusals, current sheet storage and dry-run previews.
+use super::*;
+use crate::net_labels::bus;
+
+/// Build a two-sheet fixture matching a parent group bus `USB{DP DM}` placed on a child bus sheet
+/// entry `USB{DP DM}` with local labels `USB.DP`/`USB.DM` on the parent and `DP`/`DM` on the
+/// child. Returns `(session, parent, child, child_bus_id, parent_bus_id, [p_dp, p_dm, c_dp, c_dm])`.
+fn usb_sheet_fixture() -> (Session, SheetTarget, SheetTarget, String, String, [Terminal; 4]) {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"UsbPort","x_nm":20*G,"y_nm":10*G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+
+    let p_dp = resistor(&mut s, parent, 0);
+    let p_dm = resistor(&mut s, parent, -20 * G);
+    label(&mut s, parent, p_dp, "USB.DP", "local");
+    label(&mut s, parent, p_dm, "USB.DM", "local");
+
+    let c_dp = resistor(&mut s, child, 0);
+    let c_dm = resistor(&mut s, child, 20 * G);
+    label(&mut s, child, c_dp, "DP", "local");
+    label(&mut s, child, c_dm, "DM", "local");
+
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"USB{DP DM}","direction":"bidirectional","x_nm":0,"y_nm":-10*G,"bus":true}));
+    let child_bus_id = format!("label-{}", s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id);
+    let pin_at = s
+        .project()
+        .unwrap()
+        .for_sheet(parent)
+        .unwrap()
+        .sheet_pins(&s.project().unwrap().for_sheet(parent).unwrap().sheet_symbols()[0])
+        .next()
+        .unwrap()
+        .at;
+    apply(&mut s, ADD, json!({"sheet":parent.id(),"name":"USB{DP DM}","style":"bus","x_nm":pin_at.x_nm,"y_nm":pin_at.y_nm}));
+    let parent_bus_id = s.project().unwrap().for_sheet(parent).unwrap().net_labels().last().unwrap().object_id();
+    (s, parent, child, child_bus_id, parent_bus_id, [p_dp, p_dm, c_dp, c_dm])
+}
+
+/// Net names of the exported netlist, sorted for deterministic comparison.
+fn sorted_net_names(s: &Session) -> Vec<String> {
+    let mut names: Vec<_> = s.project().unwrap().netlist().unwrap().netlist.nets.into_iter().map(|net| net.name).collect();
+    names.sort();
+    names
+}
+
+/// Parent `USB{DP DM}` placed on a child bus sheet entry `USB{DP DM}` with local `DP`/`DM` inside
+/// the child yields exactly two nets, `USB.DP` and `USB.DM`, each joining parent and child pins.
+/// Removing `DM` from the child's bus label reports the mismatch and splits `USB.DM` from child
+/// `DM`; one undo restores both connectivity and clean inspection.
+#[test]
+fn group_bus_through_sheet_entry_and_mismatch_undo() {
+    let (mut s, parent, child, child_bus_id, parent_bus_id, [p_dp, p_dm, c_dp, c_dm]) = usb_sheet_fixture();
+
+    assert_eq!(sorted_net_names(&s), ["USB.DM", "USB.DP"]);
+    let graph = s.project().unwrap().electrical_connectivity();
+    assert_eq!(graph.net_for(p_dp).unwrap(), graph.net_for(c_dp).unwrap());
+    assert_eq!(graph.net_for(p_dm).unwrap(), graph.net_for(c_dm).unwrap());
+    assert_ne!(graph.net_for(p_dp).unwrap(), graph.net_for(p_dm).unwrap());
+    assert!(s.project().unwrap().netlist().unwrap().netlist.nets.iter().all(|net| !net.names.iter().any(|name| name.contains('{'))));
+
+    let parent_view = s.project().unwrap().for_sheet(parent).unwrap().inspect_schematic();
+    let parent_bus = s.execute(bus::INSPECT, &json!({"sheet":parent.id(),"id":parent_bus_id})).unwrap();
+    assert!(parent_bus.get("mismatches").is_none());
+    let pin = &parent_view["sheet_symbols"][0]["pins"][0];
+    assert_eq!(pin["bus"], json!(true));
+    assert!(pin.get("members").is_none());
+    assert!(pin.get("endpoint").is_none());
+    assert!(pin.get("mismatches").is_none());
+
+    // Remove DM from the child's bus hierarchical label.
+    apply(
+        &mut s,
+        hierarchy::EDIT_LABEL,
+        json!({"sheet":child.id(),"id":child_bus_id,"name":"USB{DP}","direction":"bidirectional","x_nm":0,"y_nm":-10*G,"bus":true}),
+    );
+
+    assert_eq!(sorted_net_names(&s), ["DM", "USB.DM", "USB.DP"]);
+    let graph = s.project().unwrap().electrical_connectivity();
+    assert_eq!(graph.net_for(p_dp).unwrap(), graph.net_for(c_dp).unwrap());
+    assert_ne!(graph.net_for(p_dm).unwrap(), graph.net_for(c_dm).unwrap());
+
+    let parent_bus = s.execute(bus::INSPECT, &json!({"sheet":parent.id(),"id":parent_bus_id})).unwrap();
+    let label_mismatches = parent_bus["mismatches"].as_array().unwrap();
+    assert_eq!(label_mismatches.len(), 1);
+    assert_eq!(label_mismatches[0]["member"], "DM");
+    assert_eq!(label_mismatches[0]["reason"], "missing_in_child");
+
+    let pin_detail = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":parent.id(),"id":child_bus_id})).unwrap();
+    let pin_mismatches = pin_detail["mismatches"].as_array().unwrap();
+    assert_eq!(pin_mismatches.len(), 1);
+    assert_eq!(pin_mismatches[0]["member"], "DM");
+    assert_eq!(pin_mismatches[0]["reason"], "missing_in_child");
+
+    let child_detail = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":child.id(),"id":child_bus_id})).unwrap();
+    let child_mismatches = child_detail["mismatches"].as_array().unwrap();
+    assert_eq!(child_mismatches.len(), 1);
+    assert_eq!(child_mismatches[0]["member"], "DM");
+    assert_eq!(child_mismatches[0]["reason"], "missing_in_child");
+
+    // One undo restores the member, clears every mismatch and rejoins USB.DM.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(sorted_net_names(&s), ["USB.DM", "USB.DP"]);
+    let graph = s.project().unwrap().electrical_connectivity();
+    assert_eq!(graph.net_for(p_dm).unwrap(), graph.net_for(c_dm).unwrap());
+    let pin = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":parent.id(),"id":child_bus_id})).unwrap();
+    assert!(pin.get("mismatches").is_none());
+}
+
+/// Parent pin inspection uses the colocated parent's qualified name and ignores the unrelated
+/// scalar `USB.DP` that would have matched the child's spelling instead.
+#[test]
+fn bus_pin_inspects_the_paired_parent_prefix() {
+    let (mut s, parent, _, port_id, parent_bus_id, [unrelated, _, child_dp, _]) = usb_sheet_fixture();
+    let host_dp = resistor(&mut s, parent, 40 * G);
+    label(&mut s, parent, host_dp, "HOST.DP", "local");
+    let at = s.project().unwrap().for_sheet(parent).unwrap().net_labels().iter().find(|l| l.object_id() == parent_bus_id).unwrap().at;
+    apply(&mut s, SET, json!({"sheet":parent.id(),"id":parent_bus_id,"name":"HOST{DP}","style":"bus","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    let p = s.project().unwrap();
+    let graph = p.electrical_connectivity();
+    assert_eq!(graph.net_for(host_dp).unwrap(), graph.net_for(child_dp).unwrap());
+    assert_ne!(graph.net_for(unrelated).unwrap(), graph.net_for(child_dp).unwrap());
+    let pin = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":parent.id(),"id":port_id})).unwrap();
+    assert_eq!(
+        pin["members"],
+        json!([
+            {"name":"HOST.DP","local":"DP","net":"HOST.DP"},
+            {"name":null,"local":"DM","net":null}
+        ])
+    );
+}
+
+/// Distinct parent names at the same pin do not short through a child member. A nonambiguous
+/// sibling member still bridges without a false `missing_in_parent`, and inspection reports only
+/// the ambiguous member across both parent labels.
+#[test]
+fn coincident_parent_bus_labels_do_not_short_distinct_nets() {
+    let (mut s, parent, child, port_id, usb_bus_id, [usb_dp, usb_dm, child_dp, child_dm]) = usb_sheet_fixture();
+    let host_dp = resistor(&mut s, parent, 40 * G);
+    label(&mut s, parent, host_dp, "HOST.DP", "local");
+    let own = s.project().unwrap().for_sheet(parent).unwrap();
+    let sheet_symbol_id = format!("sheet-symbol-{}", own.sheet_symbols()[0].id);
+    let at = own.sheet_pins(&own.sheet_symbols()[0]).next().unwrap().at;
+    apply(&mut s, ADD, json!({"sheet":parent.id(),"name":"HOST{DP}","style":"bus","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    let host_bus_id = s.project().unwrap().for_sheet(parent).unwrap().net_labels().last().unwrap().object_id();
+    let p = s.project().unwrap();
+    let graph = p.electrical_connectivity();
+    let dp_nets = [usb_dp, host_dp, child_dp].map(|end| graph.net_for(end).unwrap());
+    assert_eq!(BTreeSet::from(dp_nets).len(), 3);
+    assert_eq!(graph.net_for(usb_dm).unwrap(), graph.net_for(child_dm).unwrap());
+
+    let expected_entry_mismatches = json!([
+        {"bus_label": usb_bus_id, "member": "DP", "reason": "ambiguous_in_parent"},
+        {"bus_label": host_bus_id, "member": "DP", "reason": "ambiguous_in_parent"}
+    ]);
+    let pin = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":parent.id(),"id":port_id})).unwrap();
+    assert_eq!(
+        pin["members"],
+        json!([
+            {"name": null, "local": "DP", "net": null},
+            {"name": "USB.DM", "local": "DM", "net": "USB.DM"}
+        ])
+    );
+    assert_eq!(pin["mismatches"], expected_entry_mismatches);
+
+    let child_port = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":child.id(),"id":port_id})).unwrap();
+    assert_eq!(child_port["mismatches"], expected_entry_mismatches);
+
+    let expected_label_mismatches = json!([
+        {"sheet_symbol": sheet_symbol_id, "pin": port_id, "member": "DP", "reason": "ambiguous_in_parent"}
+    ]);
+    let usb_bus = s.execute(bus::INSPECT, &json!({"sheet":parent.id(),"id":usb_bus_id})).unwrap();
+    assert_eq!(usb_bus["mismatches"], expected_label_mismatches);
+    let host_bus = s.execute(bus::INSPECT, &json!({"sheet":parent.id(),"id":host_bus_id})).unwrap();
+    assert_eq!(host_bus["mismatches"], expected_label_mismatches);
+}
+
+/// Split same-group parent bus labels (`USB{DP}` + `USB{DM}`) paired with a combined child bus
+/// entry (`USB{DP DM}`) bridge all members with zero mismatches. Adding an unmatched child member
+/// reports only that unmatched member as `missing_in_parent`.
+#[test]
+fn split_same_group_parent_bus_labels_bridge_without_false_mismatches() {
+    let (mut s, parent, child, port_id, first_bus_id, [p_dp, p_dm, c_dp, c_dm]) = usb_sheet_fixture();
+    let own = s.project().unwrap().for_sheet(parent).unwrap();
+    let sheet_symbol_id = format!("sheet-symbol-{}", own.sheet_symbols()[0].id);
+    apply(&mut s, SET, json!({"sheet":parent.id(),"id":first_bus_id,"name":"USB{DP}","style":"bus","x_nm":0,"y_nm":-10*G}));
+    apply(&mut s, ADD, json!({"sheet":parent.id(),"name":"USB{DM}","style":"bus","x_nm":10*G,"y_nm":-10*G}));
+    let second_bus_id = s.project().unwrap().for_sheet(parent).unwrap().net_labels().last().unwrap().object_id();
+
+    assert_eq!(sorted_net_names(&s), ["USB.DM", "USB.DP"]);
+    let graph = s.project().unwrap().electrical_connectivity();
+    assert_eq!(graph.net_for(p_dp).unwrap(), graph.net_for(c_dp).unwrap());
+    assert_eq!(graph.net_for(p_dm).unwrap(), graph.net_for(c_dm).unwrap());
+
+    let pin = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":parent.id(),"id":port_id})).unwrap();
+    assert_eq!(
+        pin["members"],
+        json!([
+            {"name": "USB.DP", "local": "DP", "net": "USB.DP"},
+            {"name": "USB.DM", "local": "DM", "net": "USB.DM"}
+        ])
+    );
+    assert!(pin.get("mismatches").is_none());
+    assert!(s.execute(bus::INSPECT_ENTRY, &json!({"sheet":child.id(),"id":port_id})).unwrap().get("mismatches").is_none());
+    assert!(s.execute(bus::INSPECT, &json!({"sheet":parent.id(),"id":first_bus_id})).unwrap().get("mismatches").is_none());
+    assert!(s.execute(bus::INSPECT, &json!({"sheet":parent.id(),"id":second_bus_id})).unwrap().get("mismatches").is_none());
+
+    // Add a genuinely unmatched child member ID; only ID is reported as missing_in_parent.
+    apply(
+        &mut s,
+        hierarchy::EDIT_LABEL,
+        json!({"sheet":child.id(),"id":port_id,"name":"USB{DP DM ID}","direction":"bidirectional","x_nm":0,"y_nm":-10*G,"bus":true}),
+    );
+    let pin = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":parent.id(),"id":port_id})).unwrap();
+    assert_eq!(
+        pin["members"],
+        json!([
+            {"name": "USB.DP", "local": "DP", "net": "USB.DP"},
+            {"name": "USB.DM", "local": "DM", "net": "USB.DM"},
+            {"name": null, "local": "ID", "net": null}
+        ])
+    );
+    assert_eq!(
+        pin["mismatches"],
+        json!([
+            {"bus_label": first_bus_id, "member": "ID", "reason": "missing_in_parent"},
+            {"bus_label": second_bus_id, "member": "ID", "reason": "missing_in_parent"}
+        ])
+    );
+    let expected_label_mismatches = json!([
+        {"sheet_symbol": sheet_symbol_id, "pin": port_id, "member": "ID", "reason": "missing_in_parent"}
+    ]);
+    assert_eq!(s.execute(bus::INSPECT, &json!({"sheet":parent.id(),"id":first_bus_id})).unwrap()["mismatches"], expected_label_mismatches);
+    assert_eq!(s.execute(bus::INSPECT, &json!({"sheet":parent.id(),"id":second_bus_id})).unwrap()["mismatches"], expected_label_mismatches);
+}
+
+/// Declaring a bus with no matching contact on either of its sheets does not rename an unrelated
+/// net that happens to carry both spellings. Adding real links later still leaves that net alone.
+#[test]
+fn bus_primary_preference_does_not_escape_its_resolved_net() {
+    let mut s = session();
+    let root = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"BusChild","x_nm":20*G,"y_nm":10*G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Independent","x_nm":-20*G,"y_nm":10*G}));
+    let independent = s.project().unwrap().sheets().map(|sheet| sheet.target).find(|target| *target != root && *target != child).unwrap();
+    let separate = resistor(&mut s, independent, 0);
+    label(&mut s, independent, separate, "DP", "local");
+    label(&mut s, independent, separate, "USB.DP", "local");
+    assert_eq!(sorted_net_names(&s), ["DP"]);
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"USB{DP}","direction":"input","x_nm":0,"y_nm":-10*G,"bus":true}));
+    assert_eq!(sorted_net_names(&s), ["DP"]);
+    let parent_dp = resistor(&mut s, root, 0);
+    let child_dp = resistor(&mut s, child, 0);
+    label(&mut s, root, parent_dp, "USB.DP", "local");
+    label(&mut s, child, child_dp, "DP", "local");
+    let graph = s.project().unwrap().electrical_connectivity();
+    assert_eq!(graph.net_for(parent_dp).unwrap(), graph.net_for(child_dp).unwrap());
+    assert_ne!(graph.net_for(separate).unwrap(), graph.net_for(child_dp).unwrap());
+    assert_eq!(sorted_net_names(&s), ["DP", "USB.DP"]);
+}
+
+/// A vector spelling accepted by P1 is still recognized when read from the saved sheet, even
+/// though its prefix contains braces rather than looking like an ordinary vector prefix.
+#[test]
+fn saved_p1_vector_with_brace_prefix_reopens() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    apply(&mut s, ADD, json!({"name":"D[0..1]","style":"bus","x_nm":0,"y_nm":0}));
+    let mut docs = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = format!("sheets/{}.json", sheet.id());
+    let text = std::str::from_utf8(&docs[&path]).unwrap().replace("D[0..1]", "A{B}[0..1]");
+    docs.insert(path, text.into_bytes());
+    let reopened = persistence::decode_documents(&docs).unwrap();
+    s.open_snapshot(reopened.clone());
+    let value = s.execute(bus::INSPECT, &json!({"id":reopened.net_labels()[0].object_id()})).unwrap();
+    assert_eq!(
+        value["members"],
+        json!([
+            {"name":"A{B}0","net":null}, {"name":"A{B}1","net":null}
+        ])
+    );
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), docs);
+}
+
+/// Cross-sheet bus members match by local member name, never by position: reversing the child's
+/// member order (`USB{DM DP}`) still joins `USB.DP` to `DP` and `USB.DM` to `DM` with no mismatch.
+#[test]
+fn group_bus_matches_by_member_name_not_position() {
+    let (mut s, parent, child, child_bus_id, _, [p_dp, p_dm, c_dp, c_dm]) = usb_sheet_fixture();
+    apply(
+        &mut s,
+        hierarchy::EDIT_LABEL,
+        json!({"sheet":child.id(),"id":child_bus_id,"name":"USB{DM DP}","direction":"bidirectional","x_nm":0,"y_nm":-10*G,"bus":true}),
+    );
+    assert_eq!(sorted_net_names(&s), ["USB.DM", "USB.DP"]);
+    let graph = s.project().unwrap().electrical_connectivity();
+    assert_eq!(graph.net_for(p_dp).unwrap(), graph.net_for(c_dp).unwrap());
+    assert_eq!(graph.net_for(p_dm).unwrap(), graph.net_for(c_dm).unwrap());
+    let pin = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":parent.id(),"id":child_bus_id})).unwrap();
+    assert!(pin.get("mismatches").is_none());
+}
+
+/// A group bus may include vector items (`DATA{D[0..3] CLK}`), expanding to `DATA.D0..DATA.D3` and
+/// `DATA.CLK` on the parent and joining `D0..D3` and `CLK` inside the child.
+#[test]
+fn nested_vector_in_group_bus_bridges_sheets() {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"DataPort","x_nm":20*G,"y_nm":10*G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+
+    let p_d0 = resistor(&mut s, parent, 0);
+    let p_clk = resistor(&mut s, parent, -20 * G);
+    label(&mut s, parent, p_d0, "DATA.D0", "local");
+    label(&mut s, parent, p_clk, "DATA.CLK", "local");
+
+    let c_d0 = resistor(&mut s, child, 0);
+    let c_clk = resistor(&mut s, child, 20 * G);
+    label(&mut s, child, c_d0, "D0", "local");
+    label(&mut s, child, c_clk, "CLK", "local");
+
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"DATA{D[0..3] CLK}","direction":"input","x_nm":0,"y_nm":-10*G,"bus":true}));
+    apply(&mut s, ADD, json!({"sheet":parent.id(),"name":"DATA{D[0..3] CLK}","style":"bus","x_nm":0,"y_nm":-10*G}));
+
+    assert_eq!(sorted_net_names(&s), ["DATA.CLK", "DATA.D0"]);
+    let graph = s.project().unwrap().electrical_connectivity();
+    assert_eq!(graph.net_for(p_d0).unwrap(), graph.net_for(c_d0).unwrap());
+    assert_eq!(graph.net_for(p_clk).unwrap(), graph.net_for(c_clk).unwrap());
+}
+
+/// Group bus grammar accepts valid groups, nested vectors and 64-member limits, and refuses every
+/// malformed spelling with a descriptive `"a bus ..."` message.
+#[test]
+fn group_bus_grammar_limits_and_refusals() {
+    assert_eq!(bus::members("USB{DP DM}").unwrap(), ["USB.DP", "USB.DM"]);
+    assert_eq!(bus::members("USB{DP}").unwrap(), ["USB.DP"]);
+    assert_eq!(bus::members("DATA{D[0..3] CLK}").unwrap(), ["DATA.D0", "DATA.D1", "DATA.D2", "DATA.D3", "DATA.CLK"]);
+    assert_eq!(bus::members("G{D[0..62] CLK}").unwrap().len(), bus::MAX_WIDTH);
+
+    for bad in [
+        "{DP}",
+        "USB{}",
+        "USB{DP",
+        "USB{DP}extra",
+        "USB{A{B}}",
+        "USB{ DP}",
+        "USB{DP }",
+        "USB{DP  DM}",
+        "USB{DP\tDM}",
+        "U.SB{DP}",
+        "USB{D.P}",
+        "DATA{A.B[0..1]}",
+        "DATA{.B[0..1]}",
+        "DATA{A.[0..1]}",
+        "USB{DP DP}",
+        "DATA{D[0..1] D1}",
+        "DATA{D[0..0]}",
+        "G{D[0..63] CLK}",
+    ] {
+        let error = bus::members(bad).unwrap_err();
+        assert!(error.starts_with("a bus "), "{bad:?}: {error}");
+    }
+}
+
+/// Literal braces on an ordinary local or hierarchical label keep their single-net meaning.
+#[test]
+fn literal_brace_name_stays_one_net() {
+    let mut s = session();
+    let main = s.project().unwrap().sheet_target();
+    let a = resistor(&mut s, main, 0);
+    let b = resistor(&mut s, main, 20 * G);
+    label(&mut s, main, a, "USB{DP DM}", "local");
+    label(&mut s, main, b, "USB.DP", "local");
+    assert_eq!(sorted_net_names(&s), ["USB.DP", "USB{DP DM}"]);
+    let graph = s.project().unwrap().electrical_connectivity();
+    assert_ne!(graph.net_for(a).unwrap(), graph.net_for(b).unwrap());
+}
+
+/// Bus hierarchical labels and bus sheet pins cannot end single-net wires, and an ordinary
+/// hierarchical label with an attached wire cannot be turned into a bus.
+#[test]
+fn bus_hierarchical_labels_cannot_end_wires() {
+    let (mut s, parent, child, child_bus_id, _, _) = usb_sheet_fixture();
+    let pin_a = resistor(&mut s, child, 40 * G);
+    let sym = s.project().unwrap().for_sheet(child).unwrap().symbols().last().unwrap().id();
+    let wire_to_label = json!({
+        "sheet": child.id(),
+        "from": {"symbol": sym, "terminal": pin_a.number()},
+        "to": {"label": child_bus_id},
+        "bends": [],
+        "expected_revision": s.revision(),
+    });
+    assert!(matches!(s.apply(DRAW_WIRE, &wire_to_label), Err(CommandError::NotFound(reason)) if reason == "wire endpoint does not exist"));
+
+    let p_res = resistor(&mut s, parent, -40 * G);
+    let p_sym = s.project().unwrap().for_sheet(parent).unwrap().symbols().last().unwrap().id();
+    let wire_to_pin = json!({
+        "sheet": parent.id(),
+        "from": {"symbol": p_sym, "terminal": p_res.number()},
+        "to": {"sheet_pin": child_bus_id},
+        "bends": [],
+        "expected_revision": s.revision(),
+    });
+    assert!(matches!(s.apply(DRAW_WIRE, &wire_to_pin), Err(CommandError::NotFound(reason)) if reason == "wire endpoint does not exist"));
+
+    // Use a valid right-angle route to an ordinary label so conversion, not wire geometry,
+    // is the operation under test.
+    let pin_at = s.project().unwrap().for_sheet(child).unwrap().terminal_position(pin_a).unwrap();
+    let at = Point { x_nm: pin_at.x_nm + 5 * G, y_nm: pin_at.y_nm + 10 * G };
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"SIG","direction":"input","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    let label_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels().last().unwrap().id;
+    let ord_id = format!("label-{label_id}");
+    apply(
+        &mut s,
+        DRAW_WIRE,
+        json!({"sheet":child.id(),"from":{"symbol":sym,"terminal":pin_a.number()},"to":{"label":ord_id},"bends":[{"x_nm":pin_at.x_nm,"y_nm":at.y_nm}]}),
+    );
+    let before = s.snapshot().unwrap();
+    let child_before = before.for_sheet(child).unwrap();
+    assert!(child_before.wires().iter().any(|w| w.endpoints().contains(&WireEndpoint::Label(label_id))));
+    let revision = s.revision();
+    let convert = json!({
+        "sheet": child.id(),
+        "id": ord_id,
+        "name": "SIG{A B}",
+        "direction": "input",
+        "x_nm": at.x_nm,
+        "y_nm": at.y_nm,
+        "bus": true,
+        "expected_revision": revision,
+    });
+    assert!(matches!(
+        s.apply(hierarchy::EDIT_LABEL, &convert),
+        Err(CommandError::InvalidParams(reason)) if reason == "a bus hierarchical label cannot end a wire; connect its members through ordinary labels"
+    ));
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Old anchors remain protected even if the edit tries to change their positions. Exercise
+/// net labels and power terminals at both ends of a scalar interface, without any wires.
+#[test]
+fn scalar_interface_with_named_contact_cannot_become_bus() {
+    for (on_parent, power) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = session();
+        let parent = s.project().unwrap().sheet_target();
+        apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"Child","x_nm":20*G,"y_nm":10*G}));
+        let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+        apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"SIG","direction":"input","x_nm":0,"y_nm":0}));
+        let root = s.project().unwrap().for_sheet(parent).unwrap();
+        let pin = root.sheet_pins(&root.sheet_symbols()[0]).next().unwrap();
+        let label_id = format!("label-{}", pin.label.id);
+        let (sheet, at) = if on_parent { (parent, pin.at) } else { (child, pin.label.at) };
+        if power {
+            let definition = s.libraries().latest_symbol("power", "vcc").unwrap();
+            let revision = definition.revision();
+            let digest = library::sources::symbol_digest(&definition).unwrap();
+            apply(
+                &mut s,
+                PLACE_SYMBOL,
+                json!({"sheet":sheet.id(),"library":"power","definition":"vcc","definition_revision":revision,"definition_digest":digest,"x_nm":at.x_nm,"y_nm":at.y_nm}),
+            );
+            assert!(s.project().unwrap().for_sheet(sheet).unwrap().power_terminals().any(|(_, _, p)| p == at));
+        } else {
+            apply(&mut s, ADD, json!({"sheet":sheet.id(),"name":"Contact","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        let convert = json!({"sheet":child.id(),"id":label_id,"name":"SIG{A B}","direction":"output","x_nm":5*G,"y_nm":0,"bus":true,"expected_revision":revision});
+        assert!(
+            matches!(
+                s.apply(hierarchy::EDIT_LABEL, &convert),
+                Err(CommandError::InvalidParams(reason)) if reason == "a hierarchical label touching an electrical contact cannot become a bus"
+            ),
+            "on_parent={on_parent}, power={power}"
+        );
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    }
+}
+
+/// A repeated scalar anchor from KiCad is a local label elsewhere on the child, not a bus
+/// member. Refuse conversion before a simultaneous rename can alter that local label.
+#[test]
+fn scalar_interface_with_imported_aliases_cannot_become_bus() {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"Child","x_nm":20*G,"y_nm":10*G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"SIG","direction":"input","x_nm":0,"y_nm":0}));
+    apply(&mut s, ADD, json!({"sheet":child.id(),"name":"SIG","style":"local","x_nm":10*G,"y_nm":0}));
+    let project = s.project().unwrap().for_sheet(child).unwrap();
+    let label_id = format!("label-{}", project.hierarchical_labels()[0].id);
+    let alias_id = project.net_labels()[0].id;
+    let path = format!("sheets/{}.json", child.id());
+    let mut documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut document: Value = serde_json::from_slice(&documents[&path]).unwrap();
+    document["labels"][0]["imported_aliases"] = json!([alias_id]);
+    documents.insert(path, serde_json::to_vec(&document).unwrap());
+    s.open_snapshot(persistence::decode_documents(&documents).unwrap());
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let convert =
+        json!({"sheet":child.id(),"id":label_id,"name":"SIG{A B}","direction":"input","x_nm":0,"y_nm":0,"bus":true,"expected_revision":revision});
+    assert!(matches!(
+        s.apply(hierarchy::EDIT_LABEL, &convert),
+        Err(CommandError::InvalidParams(reason)) if reason == "a hierarchical label with imported aliases cannot become a bus"
+    ));
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(before.for_sheet(child).unwrap().net_labels()[0].name, "SIG");
+}
+
+/// Both native formats that support bus ports accept imported aliases on scalar ports only.
+#[test]
+fn native_bus_hierarchical_labels_reject_imported_scalar_aliases() {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"Child","x_nm":20*G,"y_nm":10*G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"SIG{A B}","direction":"input","x_nm":0,"y_nm":0}));
+    apply(&mut s, ADD, json!({"sheet":child.id(),"name":"SIG{A B}","style":"local","x_nm":10*G,"y_nm":0}));
+    let alias_id = s.project().unwrap().for_sheet(child).unwrap().net_labels()[0].id;
+    let path = format!("sheets/{}.json", child.id());
+    let mut documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let base: Value = serde_json::from_slice(&documents[&path]).unwrap();
+    for format in [persistence::CURRENT_SHEET_FORMAT, "pcbcraft-sheet/11"] {
+        let mut scalar = base.clone();
+        scalar["format"] = json!(format);
+        scalar["labels"][0]["imported_aliases"] = json!([alias_id]);
+        if format == "pcbcraft-sheet/11" {
+            scalar["labels"][0]["parent_pin"] = json!({"edge":"top","offset_nm":4*G});
+        }
+        documents.insert(path.clone(), serde_json::to_vec(&scalar).unwrap());
+        let decoded = persistence::decode_documents(&documents).unwrap();
+        let sheet = decoded.for_sheet(child).unwrap();
+        let port = &sheet.hierarchical_labels()[0];
+        assert!(!port.bus);
+        assert_eq!(port.imported_aliases.as_slice(), &[alias_id]);
+        assert_eq!(sheet.net_labels()[0].name, "SIG{A B}");
+
+        let mut bus = scalar;
+        bus["labels"][0]["bus"] = json!(true);
+        documents.insert(path.clone(), serde_json::to_vec(&bus).unwrap());
+        assert_eq!(persistence::decode_documents(&documents).unwrap_err(), "a bus hierarchical label cannot have imported scalar aliases");
+    }
+}
+
+/// A bus rename must not touch ordinary local labels, even at the same spelling.
+#[test]
+fn renaming_bus_hierarchical_label_preserves_literal_scalar_net() {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"Child","x_nm":20*G,"y_nm":10*G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    let a = resistor(&mut s, child, 0);
+    let b = resistor(&mut s, child, 20 * G);
+    label(&mut s, child, a, "SIG{A B}", "local");
+    label(&mut s, child, b, "SIG{A B}", "local");
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"SIG{A B}","direction":"input","x_nm":0,"y_nm":-10*G,"bus":true}));
+    let project = s.project().unwrap();
+    let port_id = project.for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    let graph = project.electrical_connectivity();
+    assert_eq!(graph.net_for(a).unwrap(), graph.net_for(b).unwrap());
+    assert_eq!(sorted_net_names(&s), ["SIG{A B}"]);
+
+    // Omit `bus` to exercise an ordinary rename that retains the existing scope.
+    apply(
+        &mut s,
+        hierarchy::EDIT_LABEL,
+        json!({"sheet":child.id(),"id":format!("label-{port_id}"),"name":"NEXT{A B}","direction":"input","x_nm":0,"y_nm":-10*G}),
+    );
+    let project = s.project().unwrap();
+    let sheet = project.for_sheet(child).unwrap();
+    let port = &sheet.hierarchical_labels()[0];
+    assert_eq!(port.id, port_id);
+    assert!(port.bus);
+    assert_eq!(port.name, "NEXT{A B}");
+    assert_eq!(sheet.net_labels().len(), 2);
+    assert!(sheet.net_labels().iter().all(|label| label.style == Style::Local && label.name == "SIG{A B}"));
+    let graph = project.electrical_connectivity();
+    assert_eq!(graph.net_for(a).unwrap(), graph.net_for(b).unwrap());
+    assert_eq!(sorted_net_names(&s), ["SIG{A B}"]);
+}
+
+/// The current sheet writer round-trips bus hierarchical labels without selecting a new format.
+/// Format-9 documents carrying `bus: true` and unknown fields on hierarchical labels are refused.
+#[test]
+fn bus_hierarchical_label_storage_and_strict_serde() {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"BusChild","x_nm":20*G,"y_nm":10*G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"USB{DP DM}","direction":"bidirectional","x_nm":0,"y_nm":-10*G,"bus":true}));
+
+    let encoded = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let child_path = format!("sheets/{}.json", child.id());
+    let parent_path = format!("sheets/{}.json", parent.id());
+    let child_text = std::str::from_utf8(&encoded[&child_path]).unwrap();
+    let parent_text = std::str::from_utf8(&encoded[&parent_path]).unwrap();
+    let format = persistence::CURRENT_SHEET_FORMAT;
+    assert!(child_text.contains(format));
+    assert!(parent_text.contains(format));
+
+    let decoded = persistence::decode_documents(&encoded).unwrap();
+    let decoded_child = decoded.for_sheet(child).unwrap();
+    assert!(decoded_child.hierarchical_labels()[0].bus);
+    assert_eq!(decoded_child.hierarchical_labels()[0].name, "USB{DP DM}");
+
+    // Negative raw-JSON test 1: bus: true inside a format-9 sheet is refused.
+    let mut downgraded = encoded.clone();
+    downgraded.insert(child_path, child_text.replacen(format, "pcbcraft-sheet/9", 1).into_bytes());
+    assert!(persistence::decode_documents(&downgraded).unwrap_err().contains("bus hierarchical labels require"));
+
+    // Negative raw-JSON test 2: unknown field on a hierarchical label is refused.
+    let bad_label = json!({"id": 1, "name": "USB{DP DM}", "direction": "input", "at": {"x_nm": 0, "y_nm": 0}, "slot": 0, "bus": true, "extra": 1});
+    assert!(serde_json::from_value::<hierarchy::Label>(bad_label).unwrap_err().to_string().contains("unknown field `extra`"));
+}
+
+/// A bus entry with an explicit top-edge pin keeps sheet/11 and uses the label at that pin,
+/// not the same-prefix fallback at the old automatic position.
+#[test]
+fn explicit_parent_pin_position_pairs_bus_and_round_trips() {
+    let (mut s, parent, child, _, _, [usb_dp, _, child_dp, _]) = usb_sheet_fixture();
+    let host_dp = resistor(&mut s, parent, 40 * G);
+    label(&mut s, parent, host_dp, "HOST.DP", "local");
+    let child_path = format!("sheets/{}.json", child.id());
+    let mut documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut child_json: Value = serde_json::from_slice(&documents[&child_path]).unwrap();
+    child_json["format"] = json!("pcbcraft-sheet/11");
+    child_json["labels"][0]["parent_pin"] = json!({"edge":"top","offset_nm":4*G});
+    documents.insert(child_path.clone(), serde_json::to_vec(&child_json).unwrap());
+    s.open_snapshot(persistence::decode_documents(&documents).unwrap());
+
+    let root = s.project().unwrap().for_sheet(parent).unwrap();
+    let block = &root.sheet_symbols()[0];
+    let pin = root.sheet_pins(block).next().unwrap();
+    assert_eq!(pin.edge, hierarchy::PinEdge::Top);
+    let at = pin.at;
+    assert_eq!(at, Point { x_nm: block.at.x_nm + 4 * G, y_nm: block.at.y_nm });
+    apply(&mut s, ADD, json!({"sheet":parent.id(),"name":"HOST{DP}","style":"bus","x_nm":at.x_nm,"y_nm":at.y_nm}));
+
+    let written = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let saved: Value = serde_json::from_slice(&written[&child_path]).unwrap();
+    assert_eq!(saved["format"], "pcbcraft-sheet/11");
+    assert_eq!(saved["labels"][0]["parent_pin"], child_json["labels"][0]["parent_pin"]);
+    assert_eq!(saved["labels"][0]["bus"], true);
+    let decoded = persistence::decode_documents(&written).unwrap();
+    let graph = decoded.electrical_connectivity();
+    assert_eq!(graph.net_for(host_dp).unwrap(), graph.net_for(child_dp).unwrap());
+    assert_ne!(graph.net_for(usb_dp).unwrap(), graph.net_for(child_dp).unwrap());
+}
+
+/// Add, edit and delete hierarchical label support dry_run previews without advancing revision,
+/// and pasting a bus hierarchical label with a net_name_suffix is refused.
+#[test]
+fn bus_hierarchical_label_dry_run_and_clipboard_suffix_refusal() {
+    let (mut s, _, child, child_bus_id, _, _) = usb_sheet_fixture();
+    let rev = s.revision();
+    let preview = s
+        .execute(
+            hierarchy::EDIT_LABEL,
+            &json!({
+                "sheet": child.id(),
+                "id": child_bus_id,
+                "name": "USB{DP}",
+                "direction": "bidirectional",
+                "x_nm": 0,
+                "y_nm": -10 * G,
+                "bus": true,
+                "dry_run": true,
+                "expected_revision": rev,
+            }),
+        )
+        .unwrap();
+    assert_eq!(s.revision(), rev);
+    assert!(!preview["changes"].as_array().unwrap().is_empty());
+
+    let clip = s
+        .execute(clipboard::COPY, &json!({"sheet":child.id(),"items":{"symbols":[],"wires":[]},"objects":[child_bus_id],"expected_revision":rev}))
+        .unwrap();
+    let text = clip["clipboard"].as_str().unwrap();
+    let err = s
+        .apply(clipboard::PASTE, &json!({"sheet":child.id(),"text":text,"x_nm":20*G,"y_nm":20*G,"net_name_suffix":"_A","expected_revision":rev}))
+        .unwrap_err();
+    assert!(err.to_string().contains("net-name suffix cannot rename bus hierarchical label"));
+}
+
+/// `schematic.inspect_bus_entry` works in read-only sessions for both child bus labels and parent
+/// sheet pins, rejects scalar entries and missing sheet IDs, and keeps `apply` in sync.
+#[test]
+fn bus_entry_inspection_validates_scope_and_errors() {
+    let (mut s, parent, child, child_bus_id, parent_bus_id, _) = usb_sheet_fixture();
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"SCALAR","direction":"input","x_nm":0,"y_nm":10*G}));
+    let scalar_id = format!("label-{}", s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels().last().unwrap().id);
+    let snapshot = s.snapshot().unwrap();
+
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(snapshot.clone());
+    let mut control = Session::default();
+    control.open_snapshot(snapshot);
+
+    for sheet in [parent, child] {
+        let params = json!({"sheet": sheet.id(), "id": child_bus_id});
+        let expected = control.execute(bus::INSPECT_ENTRY, &params).unwrap();
+        let actual = reader.execute(bus::INSPECT_ENTRY, &params).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual["revision"], reader.apply(bus::INSPECT_ENTRY, &params).unwrap());
+    }
+    assert!(matches!(reader.execute(bus::INSPECT_ENTRY, &json!({"id": child_bus_id})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(reader.execute(bus::INSPECT_ENTRY, &json!({"sheet": parent.id(), "id": scalar_id})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(reader.execute(bus::INSPECT_ENTRY, &json!({"sheet": child.id(), "id": scalar_id})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(reader.execute(bus::INSPECT_ENTRY, &json!({"sheet": parent.id(), "id": parent_bus_id})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(reader.execute(bus::INSPECT_ENTRY, &json!({"sheet": parent.id(), "id": "label-999"})), Err(CommandError::NotFound(_))));
+}
