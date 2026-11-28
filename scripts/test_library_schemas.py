@@ -147,7 +147,7 @@ class LibrarySchemaTests(unittest.TestCase):
             source = Path(temporary)
             path = source / "symbols" / "resistor.pcrelease.json"
             path.parent.mkdir()
-            for escape in (r"\ud800", r"\udc00", r"\udc00\ud800"):
+            for escape in (r"\ud800", r"\udc00", r"\udc00\ud800", r"\ud800\u0041"):
                 with self.subTest(escape=escape):
                     bad_native = base_native.replace('"name": "Resistor"', f'"name": "Bad {escape}"')
                     self.assertNotEqual(bad_native, base_native)

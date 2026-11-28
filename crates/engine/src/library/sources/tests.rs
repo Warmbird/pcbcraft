@@ -248,13 +248,20 @@ fn catalog_refresh_visits_each_key_once_at_file_limit() {
 fn release_wrapper_rejects_unpaired_surrogates_inside_enclosed_native() {
     use super::super::revision_change::{Change, Reason};
     let change = Change { reason: Reason::Other, note: "Check enclosed surrogate escapes".into() };
-    for (escape, expected_err) in
-        [(r"\ud800", "lone leading surrogate"), (r"\udc00", "unexpected trailing surrogate"), (r"\udc00\ud800", "unexpected trailing surrogate")]
-    {
+    // serde_json reports a leading surrogate at the end of a string as an unexpected end of the
+    // escape pair, and a trailing surrogate (alone or first) or a leading one followed by a
+    // non-surrogate escape as a lone leading surrogate.
+    for (escape, expected_err) in [
+        (r"\ud800", "invalid symbol JSON: unexpected end of hex escape"),
+        (r"\udc00", "invalid symbol JSON: lone leading surrogate in hex escape"),
+        (r"\udc00\ud800", "invalid symbol JSON: lone leading surrogate in hex escape"),
+        (r"\ud800\u0041", "invalid symbol JSON: lone leading surrogate in hex escape"),
+    ] {
         let mut files = documents();
         files.remove("symbols/resistor.json");
         files.remove("footprints/resistor.json");
-        let native = SYMBOL.replace(r#""name":"Resistor""#, &format!(r#""name":"Bad {escape}""#));
+        let native = SYMBOL.replacen(r#""name": "Resistor""#, &format!(r#""name": "Bad {escape}""#), 1);
+        assert_ne!(native, SYMBOL, "fixture must contain the replaced name");
         files.insert("symbols/resistor.pcrelease.json".into(), change.encode_record(&native).unwrap());
         let source = NativeSource::load(&files).unwrap();
         assert!(source.items().is_empty(), "expected refusal for {escape}");
@@ -263,7 +270,8 @@ fn release_wrapper_rejects_unpaired_surrogates_inside_enclosed_native() {
     let mut files = documents();
     files.remove("symbols/resistor.json");
     files.remove("footprints/resistor.json");
-    let native = SYMBOL.replace(r#""name":"Resistor""#, r#""name":"Good \ud83d\ude00""#);
+    let native = SYMBOL.replacen(r#""name": "Resistor""#, r#""name": "Good \ud83d\ude00""#, 1);
+    assert_ne!(native, SYMBOL, "fixture must contain the replaced name");
     files.insert("symbols/resistor.pcrelease.json".into(), change.encode_record(&native).unwrap());
     let source = NativeSource::load(&files).unwrap();
     assert!(source.problems().is_empty(), "{:?}", source.problems());
