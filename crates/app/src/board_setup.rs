@@ -9,7 +9,7 @@ pub(crate) mod profile_io;
 mod profiles;
 use pcbcraft_chrome::{properties, units};
 use pcbcraft_engine::board::{
-    setup::{BoardSetup, CopperRole, LayerPurpose, Side, Stratum, groups::UserLayerGroup},
+    setup::{BaseMetal, BoardSetup, CopperRole, LayerPurpose, Side, Stratum, groups::UserLayerGroup},
     view::BoardTarget,
 };
 use serde_json::json;
@@ -68,6 +68,7 @@ struct Candidate {
     groups: Vec<UserLayerGroup>,
     tolerance: Vec<Length>,
     materials: Vec<Material>,
+    pinned_materials: Vec<Option<MaterialRef>>,
     plies: std::collections::BTreeMap<String, PlyFields>,
 }
 impl Candidate {
@@ -95,9 +96,28 @@ impl Candidate {
             .stackup()
             .strata
             .iter()
-            .map(|s| Length::new(if let Stratum::Dielectric { thickness_tolerance_nm, .. } = s { *thickness_tolerance_nm } else { None }, unit))
+            .map(|s| {
+                Length::new(
+                    match s {
+                        Stratum::Dielectric { thickness_tolerance_nm, .. }
+                        | Stratum::ThermalDielectric { thickness_tolerance_nm, .. }
+                        | Stratum::MetalBase { thickness_tolerance_nm, .. } => *thickness_tolerance_nm,
+                        Stratum::Copper { .. } => None,
+                    },
+                    unit,
+                )
+            })
             .collect();
         let materials = setup.materials().to_vec();
+        let pinned_materials = setup
+            .stackup()
+            .strata
+            .iter()
+            .map(|s| match s {
+                Stratum::ThermalDielectric { material, .. } | Stratum::MetalBase { material, .. } => Some(*material),
+                _ => None,
+            })
+            .collect();
         let plies = setup
             .stackup()
             .strata
@@ -108,7 +128,7 @@ impl Candidate {
             .collect();
         let roles = setup.stackup().strata.iter().map(|s| if let Stratum::Copper { role, .. } = s { *role } else { None }).collect();
         let groups = setup.stackup().layer_groups.clone();
-        Self { setup, names, thickness, material_labels, enabled, constructions, roles, groups, tolerance, materials, plies }
+        Self { setup, names, thickness, material_labels, enabled, constructions, roles, groups, tolerance, materials, pinned_materials, plies }
     }
     /// Build and validate the complete candidate, preserving layer identities, pinned materials,
     /// construction, tolerances and fields not edited by this first graphical form.
@@ -136,15 +156,15 @@ impl Candidate {
                     entry.remove("thickness_nm");
                 }
             }
-            if matches!(self.setup.stackup().strata[i], Stratum::Copper { .. }) {
-                if let Some(role) = self.roles[i] {
+            if matches!(self.setup.stackup().strata.get(i), Some(Stratum::Copper { .. })) {
+                if let Some(role) = self.roles.get(i).copied().flatten() {
                     entry.insert("role".into(), json!(role));
                 } else {
                     entry.remove("role");
                 }
             }
-            if matches!(self.setup.stackup().strata[i], Stratum::Dielectric { .. }) {
-                match &self.constructions[i] {
+            if matches!(self.setup.stackup().strata.get(i), Some(Stratum::Dielectric { .. })) {
+                match self.constructions.get(i).and_then(Option::as_ref) {
                     Some(c) => {
                         let mut c = c.clone();
                         if let Construction::Prepreg { plies } = &mut c {
@@ -164,7 +184,7 @@ impl Candidate {
                         entry.remove("construction");
                     }
                 }
-                match self.tolerance[i].value(unit)? {
+                match self.tolerance.get(i).map(|t| t.value(unit)).transpose()?.flatten() {
                     Some(n) => {
                         entry.insert("thickness_tolerance_nm".into(), json!(n));
                     }
@@ -172,11 +192,23 @@ impl Candidate {
                         entry.remove("thickness_tolerance_nm");
                     }
                 }
-                let material = &self.material_labels[i];
+                let material = self.material_labels.get(i).map(String::as_str).unwrap_or_default();
                 if material.is_empty() {
                     entry.remove("material");
                 } else {
                     entry.insert("material".into(), json!(material));
+                }
+            } else if matches!(self.setup.stackup().strata.get(i), Some(Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. })) {
+                match self.tolerance.get(i).map(|t| t.value(unit)).transpose()?.flatten() {
+                    Some(n) => {
+                        entry.insert("thickness_tolerance_nm".into(), json!(n));
+                    }
+                    None => {
+                        entry.remove("thickness_tolerance_nm");
+                    }
+                }
+                if let Some(reference) = self.pinned_materials.get(i).copied().flatten() {
+                    entry.insert("material".into(), json!(reference));
                 }
             }
         }
@@ -286,7 +318,7 @@ impl PcbApp {
             board: board.map(|board| board.target),
             unit: self.preferences.units,
             populated: board.is_some_and(|board| board.footprints().next().is_some()),
-            original_copper: setup.stackup().strata.len().div_ceil(2) as u64,
+            original_copper: setup.copper_layer_count(),
             rules: None,
             classes: None,
             candidate: Candidate::new(setup, self.preferences.units),
@@ -491,7 +523,7 @@ impl PcbApp {
                         params["board"] = json!(board.board);
                         params["resolve_existing_footprints"] = json!(edit.populated);
                         if edit.initializing {
-                            params["copper_layers"] = json!(edit.candidate.setup.stackup().strata.len().div_ceil(2));
+                            params["copper_layers"] = json!(edit.candidate.setup.copper_layer_count());
                         }
                     }
                     self.run(command, &params);
@@ -517,7 +549,7 @@ impl PcbApp {
                                 && let Some(setup) = board.setup()
                             {
                                 edit.candidate = Candidate::new(setup.clone(), edit.unit);
-                                edit.original_copper = setup.stackup().strata.len().div_ceil(2) as u64;
+                                edit.original_copper = setup.copper_layer_count();
                                 edit.silkscreen =
                                     [board.silkscreen().text_height_nm, board.silkscreen().stroke_width_nm, board.silkscreen().pad_clearance_nm]
                                         .map(|value| Length::new(Some(value), edit.unit));

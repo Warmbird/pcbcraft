@@ -1,0 +1,350 @@
+//! Synthetic metal-base construction exercised through the shared setup and board commands.
+use super::*;
+use crate::{SET_FOOTPRINT_TRANSFORM, board::drc::tests::outline, board::setup::profile::SetupProfile};
+use std::sync::Arc;
+
+/// Replace the candidate's back copper with a physical substrate. Report values are illustrative
+/// synthetic inputs, not standards limits or manufacturing specifications.
+fn aluminium(s: &Session) -> Value {
+    let mut candidate = setup(s);
+    let insulator = Uuid::from_u128(700);
+    let base = Uuid::from_u128(701);
+    candidate["materials"] = json!([
+        {"id":insulator,"revision":1,"name":"Synthetic insulation",
+         "thermal_conductivity":[{"conductivity_mw_per_m_k":1750,"axis":"z","basis":"measured","source":{"document":"Synthetic fixture"}}],
+         "dielectric_strength":[{"breakdown_v":8500,"specimen_thickness_nm":100000,"axis":"z","basis":"measured","source":{"document":"Synthetic fixture"}}]},
+        {"id":base,"revision":1,"name":"Synthetic substrate",
+         "thermal_conductivity":[{"conductivity_mw_per_m_k":125000,"basis":"measured","source":{"document":"Synthetic fixture"}}]}
+    ]);
+    candidate["layers"].as_array_mut().unwrap().retain(|layer| layer["purpose"] != "copper" || layer["side"] == "front");
+    let gap = candidate["stackup"]["strata"][1]["id"].clone();
+    candidate["stackup"]["strata"][0]["thickness_nm"] = json!(35000);
+    candidate["stackup"]["strata"][1] = json!({"kind":"thermal_dielectric","id":gap,"material":{"id":insulator,"revision":1},"thickness_nm":100000});
+    candidate["stackup"]["strata"][2] =
+        json!({"kind":"metal_base","id":Uuid::from_u128(702),"metal":"aluminium","material":{"id":base,"revision":1},"thickness_nm":1500000});
+    candidate
+}
+
+/// Apply is one edit; native and portable encoders preserve strata and pinned reports.
+#[test]
+fn aluminium_single_copper_saves_reopens_and_undoes() {
+    let mut s = session(2);
+    let before = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let candidate = aluminium(&s);
+    let revision = s.revision();
+    for (params, reason) in [
+        (json!({"expected_revision":revision}), "needs `setup`"),
+        (json!({"setup":candidate,"metal_base_setup":candidate,"expected_revision":revision}), "has no parameter `metal_base_setup`"),
+    ] {
+        for command in [crate::PREVIEW_BOARD_SETUP, SET_BOARD_SETUP] {
+            reject_because(&mut s, command, params.clone(), reason);
+        }
+    }
+    apply(&mut s, crate::PREVIEW_BOARD_SETUP, json!({"setup":candidate}));
+    let preview = s.board_setup_preview().unwrap();
+    assert!(preview.can_apply);
+    let token = preview.plan_token;
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate,"plan_token":token}));
+    assert_eq!(s.revision(), revision + 1);
+    let project = s.snapshot().unwrap();
+    let installed = project.board_setup().unwrap();
+    assert_eq!(installed.copper_layer_count(), 1);
+    assert_eq!(installed.copper_stack().count(), 1);
+    assert_eq!(installed.laminate_thickness_nm(), Some(1_635_000));
+    assert_eq!(installed.materials()[0].dielectric_strength[0].breakdown_v, 8500);
+    assert_eq!(installed.materials()[1].thermal_conductivity[0].conductivity_mw_per_m_k, 125_000);
+    let saved = persistence::encode_documents(project.clone()).unwrap();
+    let path = persistence::test_board_path(&saved);
+    let text = std::str::from_utf8(&saved[&path]).unwrap();
+    assert!(text.contains("\"format\": \"pcbcraft-board/60\""), "{text}");
+    assert!(text.contains("\"kind\":\"metal_base\""), "{text}");
+    let reopened = persistence::decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board_setup(), Some(installed));
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), saved);
+
+    let mut downgraded = saved.clone();
+    downgraded.insert(path, text.replace("pcbcraft-board/60", persistence::CURRENT_BOARD_FORMAT).into_bytes());
+    refused_because(&downgraded, "metal-base construction requires board format 60");
+    let mut upgraded = before.clone();
+    let old_path = persistence::test_board_path(&upgraded);
+    let old_text = std::str::from_utf8(&upgraded[&old_path]).unwrap();
+    assert!(old_text.contains(persistence::CURRENT_BOARD_FORMAT));
+    upgraded.insert(old_path, old_text.replace(persistence::CURRENT_BOARD_FORMAT, "pcbcraft-board/60").into_bytes());
+    refused_because(&upgraded, "format 60 requires a metal base");
+
+    let profile = SetupProfile::new("Synthetic aluminium".into(), installed.clone(), Default::default()).unwrap();
+    let profile_bytes = profile.encode().unwrap();
+    assert!(std::str::from_utf8(&profile_bytes).unwrap().contains("pcbcraft-setup-profile/7"));
+    for old in ["pcbcraft-setup-profile/3", "pcbcraft-setup-profile/6"] {
+        let old_profile = std::str::from_utf8(&profile_bytes).unwrap().replace("pcbcraft-setup-profile/7", old);
+        assert!(SetupProfile::decode(old_profile.as_bytes()).unwrap_err().contains("requires setup profile version 7"));
+    }
+    assert_eq!(SetupProfile::decode(&profile_bytes).unwrap(), profile);
+    assert_eq!(installed.with_profile(&profile).unwrap(), *installed);
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    let mut empty = Session::default();
+    empty.apply("project.new", &json!({"create_board":true})).unwrap();
+    reject_because(&mut empty, INITIALIZE_BOARD_SETUP, json!({"copper_layers":1,"expected_revision":1}), "even copper-layer count");
+    let mut new = Session::default();
+    new.apply("project.new", &json!({})).unwrap();
+    let new_revision = new.revision();
+    reject_because(
+        &mut new,
+        "pcb.create_board",
+        json!({"metal_base_setup":candidate,"expected_revision":new_revision}),
+        "has no parameter `metal_base_setup`",
+    );
+    apply(&mut new, "pcb.create_board", json!({"setup":candidate}));
+    assert_eq!(new.snapshot().unwrap().board_setup().unwrap(), installed);
+}
+
+/// Malformed constructions cannot mutate history or produce a partly adopted project.
+#[test]
+fn metal_base_shape_material_and_tolerance_are_checked() {
+    let mut s = session(2);
+    let good = aluminium(&s);
+    let mut redundant = good.clone();
+    redundant["stackup"]["construction"] = json!("metal_base");
+    let revision = s.revision();
+    reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":redundant,"expected_revision":revision}), "unknown field `construction`");
+    for (mut value, path, replacement, reason) in [
+        (good.clone(), "/stackup/strata/2", setup(&s)["stackup"]["strata"][2].clone(), "one final metal base"),
+        (good.clone(), "/stackup/strata/1", good["stackup"]["strata"][2].clone(), "one thermal dielectric"),
+        (good.clone(), "/stackup/strata/1/material/revision", json!(2), "existing pinned material revision"),
+        (good.clone(), "/stackup/strata/2/thickness_nm", json!(0), "positive whole number"),
+        (good.clone(), "/stackup/strata/2/id", good["stackup"]["strata"][1]["id"].clone(), "non-nil and unique"),
+    ] {
+        *value.pointer_mut(path).unwrap() = replacement;
+        let revision = s.revision();
+        reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":value,"expected_revision":revision}), reason);
+    }
+    let mut candidate = good.clone();
+    candidate["stackup"]["strata"][1]["thickness_tolerance_nm"] = json!(100000);
+    let revision = s.revision();
+    reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":candidate,"expected_revision":revision}), "tolerances must keep thickness positive");
+    candidate["stackup"]["strata"][1]["thickness_tolerance_nm"] = json!(99999);
+    candidate["stackup"]["strata"][2]["metal"] = json!("copper");
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    s.apply("edit.undo", &json!({})).unwrap();
+    let mut one = setup(&s);
+    one["stackup"]["strata"].as_array_mut().unwrap().truncate(1);
+    let revision = s.revision();
+    reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":one,"expected_revision":revision}), "starting and ending with copper");
+}
+
+/// Explicit rigid setup commands preserve valid odd layouts; the preset count stays even-only.
+#[test]
+fn explicit_odd_rigid_stacks_do_not_change_the_preset_contract() {
+    let mut s = session(2);
+    let mut three = setup(&session(4));
+    three["stackup"]["id"] = setup(&s)["stackup"]["id"].clone();
+    let removed = three["stackup"]["strata"][4]["layer"].clone();
+    three["stackup"]["strata"].as_array_mut().unwrap().drain(3..5);
+    three["layers"].as_array_mut().unwrap().retain(|layer| layer["id"] != removed);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":three}));
+    assert_eq!(s.snapshot().unwrap().board_setup().unwrap().copper_layer_count(), 3);
+    let mut empty = Session::default();
+    empty.apply("project.new", &json!({"create_board":true})).unwrap();
+    let revision = empty.revision();
+    reject_because(&mut empty, INITIALIZE_BOARD_SETUP, json!({"copper_layers":3,"expected_revision":revision}), "even copper-layer count");
+    reject_because(
+        &mut empty,
+        INITIALIZE_BOARD_SETUP,
+        json!({"copper_layers":2,"setup":three,"expected_revision":revision}),
+        "match the requested copper-layer count",
+    );
+    let mut new = Session::default();
+    new.apply("project.new", &json!({})).unwrap();
+    apply(&mut new, "pcb.create_board", json!({"setup":three}));
+    assert_eq!(new.snapshot().unwrap().board_setup().unwrap().copper_layer_count(), 3);
+}
+
+/// A legacy outline layer kept outside the setup still owns its UUID, on edit and reload.
+#[test]
+fn metal_base_strata_cannot_shadow_a_separate_outline_layer() {
+    let mut s = session(2);
+    let snapshot = s.snapshot().unwrap();
+    let mut project = snapshot.as_ref().clone();
+    let outline_id = Uuid::from_u128(703);
+    Arc::make_mut(&mut project.board).drawings = Some(crate::board::drawing::Drawings {
+        layers: vec![Layer { id: outline_id, name: "Legacy Outline".into(), purpose: LayerPurpose::Outline, side: None }],
+        items: Vec::new(),
+    });
+    s.open_snapshot(Arc::new(project));
+    let candidate = aluminium(&s);
+    let revision = s.revision();
+    for index in [1, 2] {
+        let mut conflict = candidate.clone();
+        conflict["stackup"]["strata"][index]["id"] = json!(outline_id);
+        reject_because(&mut s, SET_BOARD_SETUP, json!({"setup":conflict,"expected_revision":revision}), "conflicting Board Outline layer");
+    }
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    let saved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = persistence::test_board_path(&saved);
+    assert!(persistence::decode_documents(&saved).is_ok());
+    for index in [1, 2] {
+        let mut broken = saved.clone();
+        let mut board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+        board["setup"]["stackup"]["strata"][index]["id"] = json!(outline_id);
+        broken.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+        refused_because(&broken, "conflicting Board Outline layer");
+    }
+}
+
+/// A front SMD is valid, but the same placement cannot flip onto the substrate. Front Gerber
+/// output never presents the base as copper; PTH features refuse conventional drill export.
+#[test]
+fn metal_base_guarded_surfaces_and_outputs() {
+    let mut s = session(2);
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    outline(&mut s);
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = s.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+    apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0603","pin_1_pad":1,"x_nm":0,"y_nm":0}));
+    let project = s.snapshot().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let placed = view.footprints().next().unwrap();
+    let revision = s.revision();
+    reject_because(
+        &mut s,
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":placed.id,"x_nm":0,"y_nm":0,"rotation":0,"side":"back","expected_revision":revision}),
+        "require back copper",
+    );
+    let outputs = view.fabrication_outputs().unwrap();
+    let copper: Vec<_> = outputs.iter().filter(|file| file.contents.contains("%TF.FileFunction,Copper,")).collect();
+    assert_eq!(copper.len(), 1);
+    assert!(copper[0].contents.contains("Copper,L1,Top"));
+    assert!(!outputs.iter().any(|file| file.name.contains("Bottom") || file.name.ends_with(".drl")));
+    // Neither footprint locks nor circular copper select another metal-base envelope.
+    let mut locked = project.as_ref().clone();
+    let layer = project.board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let board = Arc::make_mut(&mut locked.board);
+    board.footprints[0].locked = true;
+    board.arcs.push(crate::board::arc::ArcTrack {
+        id: Uuid::from_u128(704),
+        layer,
+        width_nm: 250_000,
+        center: crate::schematic::Point { x_nm: 0, y_nm: 0 },
+        start: crate::schematic::Point { x_nm: 5_000_000, y_nm: 0 },
+        end: crate::schematic::Point { x_nm: 0, y_nm: 5_000_000 },
+        direction: crate::board::arc::Direction::Clockwise,
+    });
+    let locked = persistence::encode_documents(Arc::new(locked)).unwrap();
+    let path = persistence::test_board_path(&locked);
+    let board: Value = serde_json::from_slice(&locked[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/60");
+    assert_eq!(board["setup"]["stackup"]["strata"][2]["kind"], "metal_base");
+    let mut mismatched = locked.clone();
+    let mut alternate = board;
+    for header in [persistence::CURRENT_BOARD_FORMAT, "pcbcraft-board/35"] {
+        alternate["format"] = json!(header);
+        mismatched.insert(path.clone(), serde_json::to_vec(&alternate).unwrap());
+        refused_because(&mismatched, "metal-base construction requires board format 60");
+    }
+    alternate["format"] = json!("pcbcraft-board/34");
+    alternate.as_object_mut().unwrap().remove("arcs");
+    mismatched.insert(path, serde_json::to_vec(&alternate).unwrap());
+    refused_because(&mismatched, "metal-base construction requires board format 60");
+    let loaded = persistence::decode_documents(&locked).unwrap();
+    assert!(loaded.board.footprints()[0].locked);
+    assert_eq!(loaded.board.arcs.len(), 1);
+    assert_eq!(loaded.board.arcs[0].layer, layer);
+    assert_eq!(loaded.board_setup(), project.board_setup());
+    assert_eq!(persistence::encode_documents(loaded).unwrap(), locked);
+    let mut drilled = session(2);
+    let candidate = aluminium(&drilled);
+    apply(&mut drilled, SET_BOARD_SETUP, json!({"setup":candidate}));
+    apply(&mut drilled, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = drilled.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+    apply(&mut drilled, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    outline(&mut drilled);
+    let project = drilled.snapshot().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    assert!(view.fabrication_outputs().unwrap_err().contains("Metal-base drill tooling"));
+}
+
+/// Single-copper metal-base boards cannot host vias or straight-via teardrops.
+#[test]
+fn metal_base_refuses_vias_and_via_teardrops() {
+    use crate::board::{
+        teardrop::{Length, Parameters, Record},
+        track::{Track, Via},
+    };
+    use crate::schematic::Point;
+    let mut s = session(2);
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    outline(&mut s);
+    let project = s.snapshot().unwrap();
+    let layer = project.board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let center = Point { x_nm: 0, y_nm: 20_000_000 };
+    let mut drop = project.as_ref().clone();
+    let board = Arc::make_mut(&mut drop.board);
+    board.vias.push(Via {
+        id: Uuid::from_u128(710),
+        net_assignment: None,
+        locked: false,
+        at: center,
+        diameter_nm: 500_000,
+        drill_nm: 300_000,
+        test_points: Default::default(),
+    });
+    board.tracks.push(Track {
+        id: Uuid::from_u128(711),
+        locked: false,
+        layer,
+        width_nm: 100_000,
+        start: center,
+        end: Point { x_nm: 600_000, y_nm: 20_000_000 },
+    });
+    let record = Record {
+        id: Uuid::from_u128(712),
+        via: Uuid::from_u128(710),
+        track: Uuid::from_u128(711),
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    board.teardrops.push(record);
+    let saved = persistence::encode_documents(Arc::new(drop)).unwrap();
+    let path = persistence::test_board_path(&saved);
+    let mut board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/60");
+    assert_eq!(board["teardrops"], json!([record]));
+    refused_because(&saved, "via teardrops are not supported on a single-copper metal-base board");
+    let mut mismatched = saved.clone();
+    board["format"] = json!(persistence::CURRENT_BOARD_FORMAT);
+    mismatched.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+    refused_because(&mismatched, "metal-base construction requires board format 60");
+    board["format"] = json!("pcbcraft-board/60");
+    board.as_object_mut().unwrap().remove("teardrops");
+    mismatched.insert(path, serde_json::to_vec(&board).unwrap());
+    refused_because(&mismatched, "vias need at least two copper layers in the board setup");
+}
+
+/// Initializing an unconfigured board accepts a single-copper metal-base setup when supplied,
+/// while the builder helpers switch cleanly between rigid, aluminium and copper metal bases.
+#[test]
+fn initialize_board_setup_accepts_single_copper_metal_base_and_builders_switch() {
+    let mut empty = Session::default();
+    empty.apply("project.new", &json!({"create_board":true})).unwrap();
+    let base_draft = BoardSetup::new_board_draft(2).unwrap();
+    let al = base_draft.with_metal_base(BaseMetal::Aluminium).unwrap();
+    assert!(al.has_metal_base());
+    assert_eq!(al.copper_layer_count(), 1);
+    assert_eq!(al.with_metal_base(BaseMetal::Aluminium).unwrap(), al);
+    let cu = al.with_metal_base(BaseMetal::Copper).unwrap();
+    assert!(matches!(cu.stackup().strata.get(2), Some(Stratum::MetalBase { metal: BaseMetal::Copper, .. })));
+    let rigid = cu.with_rigid().unwrap();
+    assert!(!rigid.has_metal_base());
+    assert_eq!(rigid.copper_layer_count(), 2);
+
+    let revision = empty.revision();
+    apply(&mut empty, INITIALIZE_BOARD_SETUP, json!({"copper_layers":1,"setup":al}));
+    assert_eq!(empty.revision(), revision + 1);
+    assert_eq!(empty.snapshot().unwrap().board_setup(), Some(&al));
+    empty.apply("edit.undo", &json!({})).unwrap();
+    assert!(empty.snapshot().unwrap().board_setup().is_none());
+}

@@ -250,8 +250,11 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 /// - `items`, `additionalProperties`: a schema or `true`/`false`; loosened (from `false`, or to
 ///   accept anything) is compatible, tightened breaking, schemas compared in turn.
 /// - `anyOf`: alternatives appended is compatible, removed breaking; common ones are compared.
-/// - `oneOf`: any change is breaking, because a value that matched one alternative may then
-///   match two, and `oneOf` refuses it; common alternatives are still compared for the path.
+/// - `oneOf`: appending object alternatives that carry a required string `const` discriminator
+///   distinct from every old alternative's tag is compatible, since no formerly valid value can
+///   match an appended branch; any other change is breaking, because a value that matched one
+///   alternative may then match two, and `oneOf` refuses it. Common alternatives are still compared
+///   for the path.
 /// - `prefixItems`: compared item by item; a changed length is breaking.
 /// - `examples`: an annotation, so compatible.
 /// - `if`/`then`/`else`: adding `if` and `then` together with no `else` is compatible for an
@@ -596,10 +599,12 @@ fn required(walk: &mut Walk, path: &str, before: Option<&Value>, after: Option<&
 }
 
 /// Compare two lists of schemas under `anyOf`, `oneOf` or `prefixItems`. Common positions are
-/// compared as schemas. Under `anyOf` appended alternatives are compatible; under `oneOf` every
-/// difference is breaking, also a compatible one inside an alternative, since a value may then
-/// match two alternatives; under `prefixItems` a changed length is breaking. A list added or
-/// dropped is breaking.
+/// compared as schemas. Under `anyOf` appended alternatives are compatible; under `oneOf`
+/// appending alternatives is compatible only when every old and appended alternative is an object
+/// schema with a required string `const` tag on the same property and no appended tag collides
+/// with an old one, while every other difference is breaking (a value may then match two
+/// alternatives); under `prefixItems` a changed length is breaking. A list added or dropped is
+/// breaking.
 fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, after: Option<&Value>) {
     let (Some(old), Some(new)) = (before.and_then(Value::as_array), after.and_then(Value::as_array)) else {
         walk.push(true, path, format!("changed from {} to {}", shown(before), shown(after)));
@@ -610,11 +615,6 @@ fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, 
     for (index, (a, b)) in old.iter().zip(new).enumerate() {
         schema(&mut nested, &format!("{path}[{index}]"), a, b);
     }
-    if new.len() > old.len() {
-        nested.push(key != "anyOf", path, format!("{} alternative(s) appended", new.len() - old.len()));
-    } else if new.len() < old.len() {
-        nested.push(true, path, format!("{} alternative(s) removed", old.len() - new.len()));
-    }
     for mut change in inner {
         if key == "oneOf" && !change.breaking {
             change.breaking = true;
@@ -622,6 +622,39 @@ fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, 
         }
         walk.out.push(change);
     }
+    if new.len() > old.len() {
+        let compatible = key == "anyOf" || (key == "oneOf" && disjoint_one_of_append(old, new));
+        walk.push(!compatible, path, format!("{} alternative(s) appended", new.len() - old.len()));
+    } else if new.len() < old.len() {
+        walk.push(true, path, format!("{} alternative(s) removed", old.len() - new.len()));
+    }
+}
+
+/// Whether every alternative in `old` and `new` is an object schema carrying a required string
+/// `const` discriminator on the same property, with no appended tag matching any old tag.
+/// When true, appending alternatives to `oneOf` cannot match any value that `old` already accepted.
+fn disjoint_one_of_append(old: &[Value], new: &[Value]) -> bool {
+    let Some(required) = old.first().and_then(|first| first.get("required")).and_then(Value::as_array) else {
+        return false;
+    };
+    required.iter().filter_map(Value::as_str).any(|tag| {
+        let Some(old_tags) = old.iter().map(|branch| object_const_tag(branch, tag)).collect::<Option<BTreeSet<_>>>() else {
+            return false;
+        };
+        new[old.len()..].iter().all(|branch| object_const_tag(branch, tag).is_some_and(|value| !old_tags.contains(value)))
+    })
+}
+
+/// The string `const` value of a required property `tag` on an object schema, if present.
+fn object_const_tag<'a>(schema: &'a Value, tag: &str) -> Option<&'a str> {
+    let object = schema.as_object()?;
+    if object.get("type").and_then(Value::as_str) != Some("object") {
+        return None;
+    }
+    if !object.get("required")?.as_array()?.iter().any(|name| name.as_str() == Some(tag)) {
+        return None;
+    }
+    object.get("properties")?.as_object()?.get(tag)?.as_object()?.get("const")?.as_str()
 }
 
 /// Why described commands do not match the committed snapshot.

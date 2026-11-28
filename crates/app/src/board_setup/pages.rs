@@ -36,6 +36,21 @@ fn material_choice(ui: &mut Ui, id: impl egui::AsIdSalt, reference: &mut Option<
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Material specification"));
 }
 
+/// Pinned material selector for strata that require an existing embedded material revision.
+fn pinned_material_choice(ui: &mut Ui, id: impl egui::AsIdSalt, reference: &mut MaterialRef, materials: &[Material]) {
+    let text =
+        materials.iter().find(|m| m.reference() == *reference).map(|m| format!("{} · r{}", m.name, m.revision)).unwrap_or_else(|| "Unknown".into());
+    pcbcraft_chrome::controls::Choice::from_id_salt(id)
+        .selected_text(text)
+        .show_ui(ui, |ui| {
+            for material in materials {
+                ui.selectable_value(reference, material.reference(), format!("{} · r{}", material.name, material.revision));
+            }
+        })
+        .response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Pinned material"));
+}
+
 impl Edit {
     /// Board-wide print dimensions stay staged with layers and stackup until one atomic Apply.
     /// Invalid fields and preview failures are visible immediately beside the form controls.
@@ -77,10 +92,44 @@ impl Edit {
         });
     }
 
-    /// Stage copper-count changes before catalog/physical edits; failed resizing keeps every field.
+    /// Stage construction and copper-count changes before catalog/physical edits; failed switches
+    /// keep every field.
     fn count(&mut self, ui: &mut Ui) {
+        let mut metal_base = self.candidate.setup.has_metal_base();
+        let previous_construction = metal_base;
+        form::field(ui, "Board construction", |ui| {
+            pcbcraft_chrome::controls::Choice::from_id_salt("board_construction")
+                .selected_text(if metal_base { "Single-copper metal base" } else { "Rigid" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut metal_base, false, "Rigid");
+                    ui.selectable_value(&mut metal_base, true, "Single-copper metal base");
+                })
+                .response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Board construction"));
+        });
+        if metal_base != previous_construction {
+            let switched = self
+                .candidate
+                .value(self.unit)
+                .and_then(|s| if metal_base { s.with_metal_base(BaseMetal::Aluminium) } else { s.with_rigid() }.map_err(|e| e.to_string()));
+            match switched {
+                Ok(setup) => {
+                    self.candidate = Candidate::new(setup, self.unit);
+                    self.locked.clear();
+                    self.selected_stratum = self.selected_stratum.min(self.candidate.setup.stackup().strata.len().saturating_sub(1));
+                    self.error = None;
+                }
+                Err(error) => self.error = Some(error),
+            }
+        }
         let candidate = &self.candidate;
-        let mut count = candidate.setup.stackup().strata.len().div_ceil(2) as u64;
+        let mut count = candidate.setup.copper_layer_count();
+        if candidate.setup.has_metal_base() {
+            form::field(ui, "Copper layers", |ui| {
+                ui.label("1 · front only");
+            });
+            return;
+        }
         if copper_count(ui, &mut count) {
             match candidate.value(self.unit).and_then(|s| s.with_copper_count(count).map_err(|e| e.to_string())) {
                 Ok(setup) => {
@@ -90,7 +139,7 @@ impl Edit {
                 Err(error) => self.error = Some(error),
             }
         }
-        if self.populated && self.candidate.setup.stackup().strata.len().div_ceil(2) as u64 != self.original_copper {
+        if self.populated && self.candidate.setup.copper_layer_count() != self.original_copper {
             ui.label("Changing the copper count updates existing through-hole pad spans. Surface-mount pads retain front copper.");
         }
     }
@@ -227,7 +276,7 @@ impl Edit {
         form::heading(ui, "Physical stackup");
         let mut preset = None;
         form::field(ui, "Starting stackup", |ui| {
-            ui.add_enabled_ui(self.candidate.setup.stackup().strata.len() == 3, |ui| {
+            ui.add_enabled_ui(self.candidate.setup.copper_layer_count() == 2, |ui| {
                 pcbcraft_chrome::controls::Choice::from_id_salt("starting_stackup")
                     .selected_text("Choose preset…")
                     .show_ui(ui, |ui| {
@@ -273,23 +322,40 @@ impl Edit {
                     Stratum::Copper { layer, .. } => {
                         candidate.setup.layers().iter().position(|l| l.id == *layer).map(|n| candidate.names[n].clone()).unwrap_or_default()
                     }
-                    _ => format!("Dielectric {}", i.div_ceil(2)),
+                    Stratum::Dielectric { .. } => format!("Dielectric {}", i.div_ceil(2)),
+                    Stratum::ThermalDielectric { .. } => "Thermal dielectric".into(),
+                    Stratum::MetalBase { metal, .. } => match metal {
+                        BaseMetal::Aluminium => "Aluminium base".into(),
+                        BaseMetal::Copper => "Copper base".into(),
+                    },
                 };
                 (name, candidate.thickness[i].value(self.unit).ok().flatten(), matches!(s, Stratum::Copper { .. }))
             })
             .collect();
         Self::stack_table(ui, candidate, &bands, &mut self.locked, &mut self.selected_stratum, self.unit);
-        if let Some(error) = Self::stratum_details(ui, candidate, self.selected_stratum, self.unit) {
+        let mut metal_switch = None;
+        if let Some(error) = Self::stratum_details(ui, candidate, self.selected_stratum, self.unit, &mut metal_switch) {
             self.error = Some(error);
         }
         Self::layer_groups(ui, candidate);
-        properties::section(ui, "Adjust dielectric thickness");
-        form::card(ui, |ui| {
-            form::text(ui, "Target thickness", &mut self.target_thickness);
-            if pcbcraft_chrome::controls::button(ui, "Fit unlocked dielectrics").clicked() {
-                self.error = self.fit().err();
+        if let Some(metal) = metal_switch {
+            match self.candidate.value(self.unit).and_then(|s| s.with_metal_base(metal).map_err(|e| e.to_string())) {
+                Ok(setup) => {
+                    self.candidate = Candidate::new(setup, self.unit);
+                    self.error = None;
+                }
+                Err(error) => self.error = Some(error),
             }
-        });
+        }
+        if !self.candidate.setup.has_metal_base() {
+            properties::section(ui, "Adjust dielectric thickness");
+            form::card(ui, |ui| {
+                form::text(ui, "Target thickness", &mut self.target_thickness);
+                if pcbcraft_chrome::controls::button(ui, "Fit unlocked dielectrics").clicked() {
+                    self.error = self.fit().err();
+                }
+            });
+        }
     }
 
     /// Edit authored memberships in the same draft as the stack; Apply remains one shared command.
@@ -396,10 +462,14 @@ impl Edit {
                             _ => "Copper",
                         }
                     } else {
-                        match candidate.constructions[i] {
-                            Some(Construction::Core { .. }) => "Core",
-                            Some(Construction::Prepreg { .. }) => "Prepreg",
-                            None => "Unspecified",
+                        match candidate.setup.stackup().strata.get(i) {
+                            Some(Stratum::ThermalDielectric { .. }) => "Thermal dielectric",
+                            Some(Stratum::MetalBase { .. }) => "Metal base",
+                            _ => match candidate.constructions.get(i).and_then(Option::as_ref) {
+                                Some(Construction::Core { .. }) => "Core",
+                                Some(Construction::Prepreg { .. }) => "Prepreg",
+                                None => "Unspecified",
+                            },
                         }
                     },
                     widths[2],
@@ -427,7 +497,13 @@ impl Edit {
 
     /// The selected dielectric exposes construction, pinned materials and tolerance without
     /// burying the stack beneath a full form for every gap. Allocation failures remain visible.
-    fn stratum_details(ui: &mut Ui, candidate: &mut Candidate, selected: usize, unit: units::Unit) -> Option<String> {
+    fn stratum_details(
+        ui: &mut Ui,
+        candidate: &mut Candidate,
+        selected: usize,
+        unit: units::Unit,
+        metal_switch: &mut Option<BaseMetal>,
+    ) -> Option<String> {
         let mut error = None;
         {
             let i = selected.min(candidate.setup.stackup().strata.len().saturating_sub(1));
@@ -436,11 +512,51 @@ impl Edit {
                 Stratum::Copper { layer, .. } => {
                     candidate.setup.layers().iter().position(|l| l.id == *layer).map(|n| candidate.names[n].clone()).unwrap_or_default()
                 }
-                _ => format!("Dielectric {}", i.div_ceil(2)),
+                Stratum::Dielectric { .. } => format!("Dielectric {}", i.div_ceil(2)),
+                Stratum::ThermalDielectric { .. } => "Thermal dielectric".into(),
+                Stratum::MetalBase { metal, .. } => match metal {
+                    BaseMetal::Aluminium => "Aluminium base".into(),
+                    BaseMetal::Copper => "Copper base".into(),
+                },
             };
             ui.push_id(i, |ui| {
                 form::card(ui, |ui| {
-                    properties::identity(ui, &title, if matches!(stratum, Stratum::Copper { .. }) { "Copper" } else { "Dielectric" });
+                    let kind = match stratum {
+                        Stratum::Copper { .. } => "Copper",
+                        Stratum::Dielectric { .. } => "Dielectric",
+                        Stratum::ThermalDielectric { .. } => "Thermal dielectric",
+                        Stratum::MetalBase { .. } => "Metal base",
+                    };
+                    properties::identity(ui, &title, kind);
+                    if let Stratum::MetalBase { metal, .. } = stratum {
+                        let mut chosen = *metal;
+                        form::field(ui, "Base metal", |ui| {
+                            pcbcraft_chrome::controls::Choice::from_id_salt("base_metal")
+                                .selected_text(match chosen {
+                                    BaseMetal::Aluminium => "Aluminium",
+                                    BaseMetal::Copper => "Copper",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut chosen, BaseMetal::Aluminium, "Aluminium");
+                                    ui.selectable_value(&mut chosen, BaseMetal::Copper, "Copper");
+                                })
+                                .response
+                                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Base metal"));
+                        });
+                        if chosen != *metal {
+                            *metal_switch = Some(chosen);
+                        }
+                    }
+                    if matches!(stratum, Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. }) {
+                        if let Some(Some(reference)) = candidate.pinned_materials.get_mut(i) {
+                            form::field(ui, "Pinned material", |ui| {
+                                pinned_material_choice(ui, "pinned_material", reference, &candidate.materials);
+                            });
+                        }
+                        if let Some(tolerance) = candidate.tolerance.get_mut(i) {
+                            form::text(ui, "Thickness tolerance", &mut tolerance.text);
+                        }
+                    }
                     if matches!(stratum, Stratum::Copper { .. }) {
                         form::field(ui, "Copper role", |ui| {
                             pcbcraft_chrome::controls::Choice::from_id_salt("copper_role")

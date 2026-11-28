@@ -419,7 +419,7 @@ impl ParamKind {
             Self::NetTarget => {
                 json!({"oneOf":[Self::Terminal.schema(),hierarchy_endpoint_schema("net_label"),hierarchy_endpoint_schema("label"),hierarchy_endpoint_schema("sheet_pin"),nets::anchor_schema()]})
             }
-            Self::CopperLayers => json!({"type":"integer", "minimum":2,"maximum":64,"multipleOf":2}),
+            Self::CopperLayers => json!({"type":"integer", "minimum":1,"maximum":64}),
             Self::AutoHeal => json!({"type":"boolean","default":true}),
             Self::Disconnect | Self::KeepConnected => json!({"type":"boolean","default":false}),
             Self::Junctions => json!({"type":"array","maxItems":2,"uniqueItems":true,"items":Self::JunctionId.schema()}),
@@ -863,7 +863,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::BoardSetup | Self::SilkscreenSettings if value.is_object() => Ok(()),
-            Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
+            Self::CopperLayers if value.as_u64().is_some_and(|n| n == 1 || ((2..=64).contains(&n) && n.is_multiple_of(2))) => Ok(()),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected if value.is_boolean() => Ok(()),
             Self::Junctions
                 if value.as_array().is_some_and(|ends| {
@@ -929,7 +929,7 @@ impl ParamKind {
             Self::NetId => Err("must identify a persistent net by UUID"),
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
             Self::BoardSetup | Self::SilkscreenSettings => Err("must contain a settings object"),
-            Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
+            Self::CopperLayers => Err("must select 1 (with a metal-base setup) or an even copper-layer count from 2 through 64"),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected => Err("must be a boolean"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
             Self::FootprintDefinition => Err("must identify an available built-in footprint"),
@@ -2144,7 +2144,12 @@ const CATALOG: &[Command] = &[
         summary: "Create stable layers and a rigid stackup. Existing placements require explicit binding resolution; thickness and materials remain unspecified. Undoable.",
         params: &[
             BOARD,
-            Param { required: true, name: "copper_layers", summary: "Even copper-layer count from 2 through 64", kind: ParamKind::CopperLayers },
+            Param {
+                required: true,
+                name: "copper_layers",
+                summary: "1 (with a metal-base setup) or an even copper-layer count from 2 through 64",
+                kind: ParamKind::CopperLayers,
+            },
             Param {
                 required: false,
                 name: "resolve_existing_footprints",
@@ -5448,9 +5453,13 @@ impl Session {
         if !defer_net_reconciliation {
             reconcile(&mut project, previous.map(Arc::as_ref))?;
         }
+        let board_changed = previous.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board));
+        if board_changed {
+            project.board.validate_placement_surfaces().map_err(CommandError::InvalidParams)?;
+        }
         // Copper, package maps and test-point marks can exhaust the native board document even
         // before the record-count limits. Check the changed board before publishing snapshot or history.
-        if previous.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
+        if board_changed
             && (!project.board.tracks.is_empty()
                 || !project.board.vias.is_empty()
                 || !project.board.assignments.is_empty()

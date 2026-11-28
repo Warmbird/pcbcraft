@@ -644,6 +644,8 @@ impl BoardView<'_> {
     /// X2 attributes describe pad, track and via functions and intended copper membership.
     /// Ambiguous routed copper does not acquire an arbitrary net name.
     /// A placed slot is refused until the plated machining output can preserve its geometry.
+    /// Metal-base boards emit only front artwork and refuse drilled features until metal-base
+    /// drilling has a manufacturing profile; exporting them as conventional plated holes is unsafe.
     pub fn fabrication(self) -> Result<Fabrication, String> {
         self.require_linear_copper()?;
         if !self.zones().is_empty() {
@@ -654,6 +656,12 @@ impl BoardView<'_> {
             return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
         }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
+        let metal_base = setup.has_metal_base();
+        if metal_base && (!self.vias().is_empty() || self.footprints().flat_map(|footprint| footprint.pads).any(|pad| pad.drill_nm.is_some())) {
+            return Err(
+                "Metal-base drill tooling and clearance are not supported; remove drilled features before generating fabrication outputs.".into()
+            );
+        }
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         // Copper layers in physical stack order, top first.
         let order: Vec<uuid::Uuid> = setup
@@ -678,6 +686,11 @@ impl BoardView<'_> {
         let plated = self.plated_drill_hits()?;
         let frame_id = same_coordinates_id(origin);
         let non_plated = self.non_plated_drill_hits()?;
+        if metal_base && !non_plated.is_empty() {
+            return Err(
+                "Metal-base drill tooling and clearance are not supported; remove drilled features before generating fabrication outputs.".into()
+            );
+        }
         let base = file_part(&self.project().name);
         let routed_nets = RoutedNets::new(self);
         let nets = &routed_nets;
@@ -745,6 +758,9 @@ impl BoardView<'_> {
         let front = order.first().copied();
         let back = order.last().copied().filter(|_| order.len() > 1);
         for (side, label, layer) in [("Top", "Mask_Top", front), ("Bot", "Mask_Bottom", back)] {
+            if metal_base && side == "Bot" {
+                continue;
+            }
             let mut gerber = Gerber::new(frame);
             for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| layer.is_some_and(|layer| on(pad, layer))) {
                 gerber.pad(pad, *cardinal, ApertureFunction::Material)?;
@@ -753,6 +769,9 @@ impl BoardView<'_> {
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id) });
         }
         for (side, label, layer) in [("Top", "Paste_Top", front), ("Bot", "Paste_Bottom", back)] {
+            if metal_base && side == "Bot" {
+                continue;
+            }
             let mut gerber = Gerber::new(frame);
             for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| !pad.through_hole && layer.is_some_and(|layer| on(pad, layer))) {
                 gerber.pad(pad, *cardinal, ApertureFunction::Material)?;
@@ -762,6 +781,9 @@ impl BoardView<'_> {
         }
 
         for (side, position, label) in [(Side::Front, "Top", "Silkscreen_Top"), (Side::Back, "Bot", "Silkscreen_Bottom")] {
+            if metal_base && side == Side::Back {
+                continue;
+            }
             let mut silk = Gerber::new(frame);
             for footprint in self.footprints() {
                 for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side) {
@@ -785,12 +807,16 @@ impl BoardView<'_> {
         }
         files.push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive", &frame_id) });
 
-        let span = order.len();
         let drill_chart = DrillChart::new(&plated, &non_plated);
-        files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
-        if !non_plated.is_empty() {
-            files
-                .push(Output { name: format!("{base}-NPTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated) });
+        if !metal_base {
+            let span = order.len();
+            files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
+            if !non_plated.is_empty() {
+                files.push(Output {
+                    name: format!("{base}-NPTH.drl"),
+                    contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated),
+                });
+            }
         }
         unique_file_names(&mut files, copper_count);
         Ok(Fabrication { origin, files, drill_chart, outline: Some(outline_view) })

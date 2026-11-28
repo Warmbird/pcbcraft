@@ -469,6 +469,33 @@ fn every_rule_holds_in_the_listed_schema_positions() {
         ("additionalProperties tightened", open(json!({})), closed(json!({})), true),
         ("anyOf alternative removed", json!({"anyOf": [{"type": "string"}, {"type": "null"}]}), json!({"anyOf": [{"type": "string"}]}), true),
         ("oneOf alternative appended", json!({"oneOf": [{"type": "string"}]}), json!({"oneOf": [{"type": "string"}, {"type": "null"}]}), true),
+        (
+            "oneOf discriminated object alternative appended",
+            json!({"oneOf": [{"type": "object", "required": ["kind"], "properties": {"kind": {"const": "a"}}}]}),
+            json!({"oneOf": [
+                {"type": "object", "required": ["kind"], "properties": {"kind": {"const": "a"}}},
+                {"type": "object", "required": ["kind"], "properties": {"kind": {"const": "b"}}}
+            ]}),
+            false,
+        ),
+        (
+            "oneOf discriminated append with colliding tag",
+            json!({"oneOf": [{"type": "object", "required": ["kind"], "properties": {"kind": {"const": "a"}}}]}),
+            json!({"oneOf": [
+                {"type": "object", "required": ["kind"], "properties": {"kind": {"const": "a"}}},
+                {"type": "object", "required": ["kind"], "properties": {"kind": {"const": "a"}, "extra": {"type": "integer"}}}
+            ]}),
+            true,
+        ),
+        (
+            "oneOf discriminated append without object type",
+            json!({"oneOf": [{"required": ["kind"], "properties": {"kind": {"const": "a"}}}]}),
+            json!({"oneOf": [
+                {"required": ["kind"], "properties": {"kind": {"const": "a"}}},
+                {"required": ["kind"], "properties": {"kind": {"const": "b"}}}
+            ]}),
+            true,
+        ),
         ("oneOf alternative loosened", json!({"oneOf": [{"maxLength": 3}]}), json!({"oneOf": [{"maxLength": 4}]}), true),
         ("not changed", json!({"not": {"type": "null"}}), json!({"not": {"type": "string"}}), true),
         ("dependentRequired changed", json!({"dependentRequired": {"a": ["b"]}}), json!({"dependentRequired": {"a": ["b", "c"]}}), true),
