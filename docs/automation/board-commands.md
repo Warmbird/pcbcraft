@@ -139,7 +139,7 @@ parameters, changes no project data, revision or undo history, and works with
 `inspect:false`. The reply is `{"revision","status":"current","erc_report"}`.
 `erc_report` holds `project`, the `revision` it ran on, `total_findings` and a
 `rules` array; each entry has the rule's stable `rule` id, `title`,
-`total_findings`, `truncated` and a `result` keyed by the result kind. Three rules
+`total_findings`, `truncated` and a `result` keyed by the result kind. Four rules
 are registered in order:
 
 - `no_connect`: result is `{"no_connect_check": ...}`, matching the object
@@ -157,6 +157,15 @@ are registered in order:
   shared pin numbers connected to different nets across units
   (`shared_pin_net_conflict/<part_1>[,<part_2>,...]/<terminal>`), each listing
   the affected units, conflicting values/footprints/nets, and placed appearances.
+- `unit_placement`: result is `{"unit_placement": ...}`. Annotated multi-unit parts
+  are grouped by reference; unannotated parts are checked one at a time. A unit
+  placed twice is an error (`duplicate_unit/<part_1>[,<part_2>,...]/<unit>`), with
+  every drawing of that unit in `appearances`. A missing unit is a warning
+  (`unplaced_unit/<part_1>[,<part_2>,...]/<unit>`) if it has input or bidirectional
+  pins not drawn on a placed unit. The warning lists those `pins` and the group's
+  placed drawings. Groups with no placed unit are not checked. Both findings name
+  the `reference`, `parts`, and `unit`. Detail is capped at 256 findings;
+  `total_findings` counts them all and `truncated` signals omitted detail.
 
 Two runs on one revision return identical bytes.
 

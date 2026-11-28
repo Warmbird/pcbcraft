@@ -496,6 +496,48 @@ fn erc_multi_unit_consistency_rule_is_shared_with_mcp() {
     assert_eq!(ran["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), s.revision())).unwrap());
 }
 
+/// The shared report exposes the missing input unit to MCP, then clears it after placement.
+#[test]
+fn erc_unit_placement_rule_is_shared_with_mcp() {
+    use pcbcraft_engine::{PLACE_UNIT, erc};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"mcp-erc-unit-placement","documents":{
+            "library.json":include_str!("../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let found = s.execute("library.search", &json!({"query":"dual-amplifier","kind":"symbol"})).unwrap();
+    let digest = found[0]["digest"].as_str().unwrap().to_owned();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"unit":"a","x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let part = s.project().unwrap().components().next().unwrap().id();
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":{},"inspect":false})).unwrap()
+    };
+    let ran = call(&mut s, erc::RUN);
+    let rule = &ran["erc_report"]["rules"][3];
+    assert_eq!(rule["rule"], erc::UNIT_PLACEMENT.id);
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["unit_placement"]["findings"][0];
+    assert_eq!(finding["rule"], erc::unit_placement::UNPLACED_UNIT);
+    assert_eq!(finding["severity"], "warning");
+    assert_eq!(finding["unit"], "b");
+    assert_eq!(finding["pins"], json!(["5"]));
+    assert_eq!(finding["parts"], json!([&part]));
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+
+    s.apply(PLACE_UNIT, &json!({"component":part,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(call(&mut s, erc::REPORT)["status"], "stale");
+    assert_eq!(call(&mut s, erc::RUN)["erc_report"]["rules"][3]["total_findings"], 0);
+}
+
 /// The same public command accepts wire-end identity and returns termination findings even
 /// when callers omit the general inspection payload. No private GUI-only edit is involved.
 #[test]

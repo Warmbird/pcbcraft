@@ -968,7 +968,9 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Duplicate and unannotated references · Multi-unit consistency"));
+    h.get_by_label(&format!(
+        "Revision {revision} · No-connect and unconnected pins · Duplicate and unannotated references · Multi-unit consistency · Unit placement"
+    ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1070,11 +1072,12 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
     h.get_by_label(&format!(
-        "Revision {} · {} · {} · {}",
+        "Revision {} · {} · {} · {} · {}",
         read["revision"],
         erc::NO_CONNECT.title,
         erc::REFERENCE_DESIGNATORS.title,
-        erc::MULTI_UNIT_CONSISTENCY.title
+        erc::MULTI_UNIT_CONSISTENCY.title,
+        erc::UNIT_PLACEMENT.title
     ));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
@@ -1304,4 +1307,52 @@ fn erc_dialog_lists_and_navigates_multi_unit_consistency_findings() {
     click(&mut h, "Show U1 pin 3 (GND, VCC)");
     assert!(matches!(h.state().dialog, Dialog::None), "Show navigates and closes the dialog");
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_a_id.as_str()));
+}
+
+/// The ERC dialog lists an unplaced unit with its input pins, and Show navigates to the part's
+/// placed unit; placing the missing unit through the shared command clears the row.
+#[test]
+fn erc_dialog_lists_and_navigates_unplaced_unit_findings() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.session
+        .execute(
+            "library.load_source",
+            &json!({"source":"app-erc-units","documents":{
+                "library.json":include_str!("../../../../examples/native-parts/library.json"),
+                "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+            }}),
+        )
+        .unwrap();
+    let found = app.session.execute("library.search", &json!({"query":"dual-amplifier","kind":"symbol"})).unwrap();
+    let digest = found[0]["digest"].as_str().unwrap().to_owned();
+    let rev = app.session.revision();
+    app.run(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":rev}),
+    );
+    let (part_id, sym_a_id) = {
+        let project = app.session.project().unwrap();
+        (project.components().next().unwrap().id(), project.symbols()[0].id())
+    };
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    open_erc(&mut h);
+    h.get_by_label("U1 unit b (pins 5) · Unit with inputs not placed");
+    assert_eq!(h.query_all_by_label("Remove marker").count(), 0);
+    click(&mut h, "Show U1 unit b (pins 5)");
+    assert!(matches!(h.state().dialog, Dialog::None), "Show navigates and closes the dialog");
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_a_id.as_str()));
+
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_UNIT, &json!({"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":rev}));
+    h.run();
+    open_erc(&mut h);
+    assert_eq!(h.query_all_by_label("U1 unit b (pins 5) · Unit with inputs not placed").count(), 0);
 }

@@ -48,6 +48,12 @@ impl From<&erc::multi_unit::Appearance> for Navigation {
     }
 }
 
+impl From<&erc::unit_placement::Appearance> for Navigation {
+    fn from(at: &erc::unit_placement::Appearance) -> Self {
+        Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
+    }
+}
+
 /// One bounded display row uses an optional marker target for removal and sheet positions for navigation.
 struct Row {
     target: Option<Attachment>,
@@ -236,6 +242,8 @@ fn rule_label(rule: &str) -> &'static str {
         erc::multi_unit::UNIT_VALUE_MISMATCH => "Multi-unit value mismatch",
         erc::multi_unit::UNIT_FOOTPRINT_MISMATCH => "Multi-unit footprint mismatch",
         erc::multi_unit::SHARED_PIN_NET_CONFLICT => "Shared pin connected to different nets",
+        erc::unit_placement::DUPLICATE_UNIT => "Unit placed more than once",
+        erc::unit_placement::UNPLACED_UNIT => "Unit with inputs not placed",
         _ => "Unconnected pin",
     }
 }
@@ -315,6 +323,23 @@ impl PcbApp {
             .collect()
     }
 
+    /// Convert duplicate and unplaced unit findings into navigable report rows.
+    fn unit_placement_rows(report: &erc::unit_placement::Report) -> Vec<Row> {
+        report
+            .findings
+            .iter()
+            .map(|finding| {
+                let name = if finding.reference.is_empty() { "(empty)" } else { finding.reference.as_str() };
+                let label = if finding.pins.is_empty() {
+                    format!("{name} unit {} ({})", finding.unit, finding.parts.join(", "))
+                } else {
+                    format!("{name} unit {} (pins {})", finding.unit, finding.pins.join(", "))
+                };
+                Row { target: None, label, positions: finding.appearances.iter().map(Navigation::from).collect(), issue: Some(finding.rule) }
+            })
+            .collect()
+    }
+
     /// Arm repeated marking at current view authority, releasing prior selection and highlights.
     /// Escape/right-click cancels normally without changing authored state.
     pub(super) fn begin_no_connect(&mut self) {
@@ -371,12 +396,16 @@ impl PcbApp {
         let no_connect = current_report.and_then(|report| report.no_connect());
         let ref_report = current_report.and_then(|report| report.reference_designators());
         let multi_unit_report = current_report.and_then(|report| report.multi_unit_consistency());
+        let unit_placement_report = current_report.and_then(|report| report.unit_placement());
         let mut rows = no_connect.map(|report| self.no_connect_rows(report)).unwrap_or_default();
         if let Some(refs) = ref_report {
             rows.extend(Self::reference_designator_rows(refs));
         }
         if let Some(multi_unit) = multi_unit_report {
             rows.extend(Self::multi_unit_consistency_rows(multi_unit));
+        }
+        if let Some(placement) = unit_placement_report {
+            rows.extend(Self::unit_placement_rows(placement));
         }
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
@@ -407,7 +436,8 @@ impl PcbApp {
                 let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ref_report.map_or(0, |report| report.findings.len())
-                    + multi_unit_report.map_or(0, |report| report.findings.len());
+                    + multi_unit_report.map_or(0, |report| report.findings.len())
+                    + unit_placement_report.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             let count = rows.len();

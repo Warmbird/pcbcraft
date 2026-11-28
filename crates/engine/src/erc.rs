@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 pub mod multi_unit;
 pub mod references;
+pub mod unit_placement;
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
@@ -48,8 +49,11 @@ pub const REFERENCE_DESIGNATORS: Rule =
 pub const MULTI_UNIT_CONSISTENCY: Rule =
     Rule { id: "multi_unit_consistency", title: "Multi-unit consistency", evaluate: multi_unit_consistency_rule };
 
+/// The unit placement rule: a unit placed twice, or a unit with inputs left unplaced.
+pub const UNIT_PLACEMENT: Rule = Rule { id: "unit_placement", title: "Unit placement", evaluate: unit_placement_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, REFERENCE_DESIGNATORS, MULTI_UNIT_CONSISTENCY];
+static RULES: &[Rule] = &[NO_CONNECT, REFERENCE_DESIGNATORS, MULTI_UNIT_CONSISTENCY, UNIT_PLACEMENT];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -71,6 +75,11 @@ fn multi_unit_consistency_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::MultiUnitConsistency(multi_unit::check(project, revision))
 }
 
+/// Evaluate duplicate and unplaced units of multi-unit parts in board scope.
+fn unit_placement_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::UnitPlacement(unit_placement::check(project, revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +90,8 @@ pub enum RuleResult {
     ReferenceDesignators(references::Report),
     /// Multi-unit value, footprint and shared-pin consistency findings.
     MultiUnitConsistency(multi_unit::Report),
+    /// Duplicate and unplaced unit findings.
+    UnitPlacement(unit_placement::Report),
 }
 
 impl RuleResult {
@@ -90,6 +101,7 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::ReferenceDesignators(report) => report.total_findings,
             Self::MultiUnitConsistency(report) => report.total_findings,
+            Self::UnitPlacement(report) => report.total_findings,
         }
     }
 
@@ -99,6 +111,7 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.truncated,
             Self::ReferenceDesignators(report) => report.truncated,
             Self::MultiUnitConsistency(report) => report.truncated,
+            Self::UnitPlacement(report) => report.truncated,
         }
     }
 
@@ -106,7 +119,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::ReferenceDesignators(_) | Self::MultiUnitConsistency(_) => None,
+            Self::ReferenceDesignators(_) | Self::MultiUnitConsistency(_) | Self::UnitPlacement(_) => None,
         }
     }
 
@@ -114,7 +127,7 @@ impl RuleResult {
     pub fn reference_designators(&self) -> Option<&references::Report> {
         match self {
             Self::ReferenceDesignators(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::MultiUnitConsistency(_) => None,
+            Self::NoConnectCheck(_) | Self::MultiUnitConsistency(_) | Self::UnitPlacement(_) => None,
         }
     }
 
@@ -122,7 +135,15 @@ impl RuleResult {
     pub fn multi_unit_consistency(&self) -> Option<&multi_unit::Report> {
         match self {
             Self::MultiUnitConsistency(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::ReferenceDesignators(_) => None,
+            Self::NoConnectCheck(_) | Self::ReferenceDesignators(_) | Self::UnitPlacement(_) => None,
+        }
+    }
+
+    /// This result as the unit placement report, when it is that rule's result.
+    pub fn unit_placement(&self) -> Option<&unit_placement::Report> {
+        match self {
+            Self::UnitPlacement(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::ReferenceDesignators(_) | Self::MultiUnitConsistency(_) => None,
         }
     }
 }
@@ -177,6 +198,11 @@ impl Report {
     /// The multi-unit consistency rule's report, which the schematic findings list navigates.
     pub fn multi_unit_consistency(&self) -> Option<&multi_unit::Report> {
         self.rules.iter().find_map(|run| run.result.multi_unit_consistency())
+    }
+
+    /// The unit placement rule's report, which the schematic findings list navigates.
+    pub fn unit_placement(&self) -> Option<&unit_placement::Report> {
+        self.rules.iter().find_map(|run| run.result.unit_placement())
     }
 }
 
