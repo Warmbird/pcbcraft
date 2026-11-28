@@ -2018,6 +2018,86 @@ fn board_lifecycle_warning_details_open_from_the_keyboard() {
     assert_visible_lifecycle_details(&mut h, true);
 }
 
+/// At the native 4,096-component limit, the actual editor action yields partway through the
+/// advisory. Escape and an intervening revision each revoke that generation before publication.
+#[test]
+fn large_editor_lifecycle_check_yields_and_rejects_canceled_or_stale_results() {
+    use pcbcraft_engine::persistence::decode_documents;
+    use std::sync::Arc;
+
+    const COMPONENTS: usize = 4096;
+    let mut h = routable();
+    let mut docs = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs["project.json"]).unwrap();
+    let sheet_path = docs.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
+    let mut sheet: Value = serde_json::from_slice(&docs[&sheet_path]).unwrap();
+    let prototype = entry["components"][0].clone();
+    let placement = sheet["symbols"][0].clone();
+    for part in 2..COMPONENTS {
+        let mut instance = prototype.clone();
+        instance["id"] = json!(10_000 + part);
+        instance["reference_number"] = json!(part + 1);
+        instance["reference"] = json!(format!("R{}", part + 1));
+        entry["components"].as_array_mut().unwrap().push(instance);
+        let mut symbol = placement.clone();
+        symbol["id"] = json!(20_000 + part);
+        symbol["component"] = json!(10_000 + part);
+        sheet["symbols"].as_array_mut().unwrap().push(symbol);
+    }
+    if let Some(watermark) = entry.get_mut("numeric_id_high_water") {
+        *watermark = json!(20_000 + COMPONENTS);
+    }
+    docs.insert("project.json".into(), serde_json::to_vec(&entry).unwrap());
+    docs.insert(sheet_path, serde_json::to_vec(&sheet).unwrap());
+    let large = decode_documents(&docs).unwrap();
+    assert_eq!(large.components().count(), COMPONENTS);
+    {
+        let app = h.state_mut();
+        app.session.open_snapshot(large.clone());
+        app.views.bind_opened_project(&app.session);
+    }
+    h.run();
+    let begin_check = |h: &mut Harness<'_, PcbApp>| {
+        click(h, "Analyze");
+        queue_click(h, "Run design rules check");
+        h.step();
+        for _ in 0..100 {
+            let drc = &h.state().views.active.board.drc;
+            if drc.progress().is_some_and(|p| p.stage == "Checking library lifecycle" && p.completed > 0) {
+                assert!(drc.pending(), "a full scan must not complete during kickoff");
+                assert!(h.query_by_label_contains("Library lifecycle ·").is_none(), "a partial capture must not publish");
+                return;
+            }
+            h.step();
+        }
+        panic!("checker did not reach a partial lifecycle batch");
+    };
+    let revision = h.state().session.revision();
+    begin_check(&mut h);
+    h.key_press(Key::Escape);
+    h.step();
+    assert!(!h.state().views.active.board.drc.pending());
+    assert!(h.query_by_label_contains("Library lifecycle ·").is_none());
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&large, &h.state().session.snapshot().unwrap()));
+
+    begin_check(&mut h);
+    let target = large.board_target().unwrap();
+    let rules = pcbcraft_engine::board::rules::Values { min_track_width_nm: 200_000, ..Default::default() };
+    h.state_mut().session.apply(pcbcraft_engine::SET_RULES, &json!({"board":target.board,"rules":rules,"expected_revision":revision})).unwrap();
+    finish_drc(&mut h);
+    assert!(h.query_by_label_contains("Board changed; check discarded").is_some());
+    assert!(h.query_by_label_contains("Library lifecycle ·").is_none());
+    let edited = h.state().session.snapshot().unwrap();
+    let edited_revision = h.state().session.revision();
+
+    begin_check(&mut h);
+    finish_drc(&mut h);
+    assert!(h.query_by_label(&format!("Library lifecycle · {} warnings", COMPONENTS + 2)).is_some());
+    assert_eq!(h.state().session.revision(), edited_revision);
+    assert!(Arc::ptr_eq(&edited, &h.state().session.snapshot().unwrap()));
+}
+
 /// Outputs explains a missing outline, then captures the engine's complete ZIP without editing.
 /// Injected outcomes exercise the notices, not the native dialog or browser runtime.
 #[test]
@@ -2045,6 +2125,12 @@ fn outputs_export_one_archive_of_fabrication_files() {
     assert!(outputs.iter().any(|o| o.name.ends_with("-Top.gbr")) && outputs.iter().any(|o| o.name.ends_with("-PTH.drl")));
     assert_eq!(archive.bytes(), pcbcraft_engine::board::fabrication::zip(&outputs).unwrap(), "the saved archive is the engine's deterministic one");
     assert!(h.state().fabrication_exports.busy());
+    for _ in 0..5 {
+        if h.query_by_label("Output preflight · 4 warnings").is_some() {
+            break;
+        }
+        h.step();
+    }
     click(&mut h, "Output preflight · 4 warnings");
     assert_visible_lifecycle_details(&mut h, false);
     h.key_press(Key::Escape);

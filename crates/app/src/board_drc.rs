@@ -17,6 +17,7 @@ struct Ran {
     source: CheckSource,
     outdated: bool,
     report: Report,
+    lifecycle: crate::board_lifecycle::Capture,
 }
 
 /// Per-view DRC state: whether the card is open, the last result and the focused finding.
@@ -27,7 +28,7 @@ pub(super) struct Drc {
     pub(super) rect: Rect,
     result: Option<Ran>,
     focus: Option<usize>,
-    queue: jobs::Queue,
+    queue: jobs::Queue<jobs::GuiCheck>,
     generation: u64,
     waiting: bool,
     notice: Option<String>,
@@ -92,7 +93,7 @@ impl Drc {
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
         let job = session.design_check_job(&serde_json::json!({"board":target.board})).map_err(|e| e.to_string())?;
         self.generation = self.generation.wrapping_add(1);
-        self.queue.submit(jobs::Request { id: self.generation, job });
+        self.queue.submit(jobs::Request { id: self.generation, job: jobs::GuiCheck::new(job) });
         self.waiting = true;
         self.notice = None;
         self.focus = None;
@@ -130,8 +131,9 @@ impl Drc {
                 self.notice = Some("Board changed; check discarded".into());
             } else {
                 match completion.report {
-                    Ok(Some(report)) => {
-                        self.result = Some(Ran { source: completion.source, outdated: false, report });
+                    Ok(Some((report, lifecycle))) => {
+                        let lifecycle = crate::board_lifecycle::Capture::new(session, lifecycle);
+                        self.result = Some(Ran { source: completion.source, outdated: false, report, lifecycle });
                         self.notice = None;
                     }
                     Ok(None) => self.notice = Some("Check canceled".into()),
@@ -145,6 +147,12 @@ impl Drc {
     /// Whether Escape should cancel an outstanding check in the focused view.
     pub(super) fn pending(&self) -> bool {
         self.waiting
+    }
+
+    /// Expose the same queue progress shown by the card to the deterministic frame tests.
+    #[cfg(test)]
+    pub(super) fn progress(&self) -> Option<pcbcraft_engine::board::drc::CheckProgress> {
+        self.queue.progress()
     }
 
     /// A status-bar summary: not run, clean, the finding count, or out of date after an edit.
@@ -189,8 +197,8 @@ impl Drc {
 
     /// Float the results card inside `area`. Current findings can be focused; stale ones remain
     /// readable without navigating to obsolete objects. Run again requests a fresh check.
-    /// The host may put an independent summary above the electrical results.
-    pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit, summary: impl FnOnce(&mut Ui)) -> Action {
+    pub(super) fn show(&mut self, ui: &Ui, area: Rect, session: &pcbcraft_engine::Session, board: Option<BoardTarget>, unit: units::Unit) -> Action {
+        let revision = session.revision();
         if !self.open {
             self.rect = Rect::NOTHING;
             return Action::None;
@@ -220,13 +228,16 @@ impl Drc {
             } else if let Some(notice) = &self.notice {
                 ui.label(shell::dim(notice));
             }
-            summary(ui);
             let Some(ran) = &self.result else {
                 if !self.waiting && self.notice.is_none() {
                     ui.label(shell::dim("Not run"));
                 }
                 return;
             };
+            if ran.lifecycle.belongs_to(session, board) {
+                ui.collapsing(format!("Library lifecycle · {}", ran.lifecycle.summary(session)), |ui| ran.lifecycle.show(ui));
+                ui.separator();
+            }
             let current = ran.source.revision() == revision && !ran.outdated;
             if !current {
                 ui.label(shell::dim("The board changed since this check. Run again to refresh."));

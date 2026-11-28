@@ -2903,7 +2903,9 @@ impl PcbApp {
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
         for view in self.views.all_mut() {
-            if view.board.drc.poll(&self.session, view.board.target) {
+            let board = &mut view.board;
+            let changed = board.drc.poll(&self.session, board.target);
+            if board.output_preflight.poll(&self.session, board.target) || changed {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }
         }

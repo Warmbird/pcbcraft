@@ -1,14 +1,93 @@
-//! Presentation for snapshot lifecycle reports. These reports do not own checker or output work.
+//! View-local presentation and scheduling for advisory captures.
 
 use egui::Ui;
 use pcbcraft_engine::{
     Session,
     board::{
-        lifecycle::{DependencyPath, Finding, Report},
+        lifecycle::{DependencyPath, Finding, Job, Report},
         view::BoardTarget,
     },
     library::sources::{Key, lifecycle::Disposition},
 };
+
+use crate::board_drc::jobs::{Queue, Request};
+
+/// Output preflight runs independently of archive preparation and publication. An unavailable
+/// advisory is not an export failure and cannot report an empty, successful scan.
+#[derive(Debug, Default)]
+pub(super) struct Preflight {
+    queue: Queue<Job>,
+    generation: u64,
+    pending: bool,
+    capture: Option<Capture>,
+    notice: Option<String>,
+}
+
+impl Preflight {
+    pub(super) fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.pending {
+            self.queue.cancel();
+        }
+        self.pending = false;
+        self.capture = None;
+        self.notice = None;
+    }
+
+    pub(super) fn start(&mut self, job: Job) {
+        self.queue.submit(Request { id: self.generation, job });
+        self.pending = true;
+    }
+
+    pub(super) fn poll(&mut self, session: &Session, board: Option<BoardTarget>) -> bool {
+        if self.pending && !self.queue.current(session, board) {
+            self.clear();
+            self.notice = Some("Board changed; preflight discarded".into());
+        }
+        let completion = self.queue.poll();
+        let changed = completion.is_some();
+        if let Some(completion) = completion
+            && completion.id == self.generation
+        {
+            self.pending = false;
+            if Some(completion.source.target()) == board && completion.source.is_current(session) {
+                match completion.report {
+                    Ok(Some(report)) => self.capture = Some(Capture::new(session, report)),
+                    Ok(None) => self.notice = Some("Preflight canceled".into()),
+                    Err(error) => self.notice = Some(error),
+                }
+            } else {
+                self.notice = Some("Board changed; preflight discarded".into());
+            }
+        }
+        changed || self.queue.busy()
+    }
+
+    pub(super) fn show(&self, ui: &mut Ui, session: &Session, board: Option<BoardTarget>) {
+        use pcbcraft_chrome::{controls, workspace};
+
+        if let Some(preflight) = self.capture.as_ref().filter(|preflight| preflight.belongs_to(session, board)) {
+            workspace::ribbon_control(ui, "Output preflight", 220., |ui| {
+                let summary = format!("Output preflight · {}", preflight.summary(session));
+                let trigger = controls::bounded_button(ui, "output_preflight", &summary, 200., true);
+                egui::Popup::menu(&trigger).frame(pcbcraft_chrome::menu::frame()).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(
+                    |ui| {
+                        ui.set_width(320.);
+                        preflight.show(ui);
+                    },
+                );
+            });
+        } else if self.pending || self.notice.is_some() {
+            workspace::ribbon_control(ui, "Output preflight", 220., |ui| {
+                if let Some(reason) = &self.notice {
+                    ui.label("Output preflight unavailable").on_hover_text(reason);
+                } else {
+                    ui.label("Output preflight checking…");
+                }
+            });
+        }
+    }
+}
 
 /// A view-only report associated with the opening and revision that supplied its board.
 #[derive(Debug)]

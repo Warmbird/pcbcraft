@@ -1129,6 +1129,44 @@ mod tests {
         Ok(())
     }
 
+    /// Exercise the production answer envelope, peer-side fitting and inclusive wire reader.
+    /// A synthetic file body shapes the byte boundary independently of fabrication geometry.
+    #[test]
+    fn live_export_reply_preserves_files_and_complete_preflight_at_wire_limit() -> io::Result<()> {
+        use pcbcraft_mcp::live::MAX_REPLY_BYTES;
+
+        let endpoint = LiveControl::start_with_wait(&egui::Context::default(), Duration::from_secs(10))?;
+        let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{},"inspect":false}});
+        let warning = json!([{"kind":"placed_revision_state","state_source":"revision_state","reference":"R1"}]);
+        let base = json!({"revision":2,"fabrication":{"files":[{"name":"Top.gbr","contents":""}],"origin":{},"manifest":[]}});
+        let mut with_warning = base.clone();
+        with_warning["fabrication"]["preflight_warnings"] = warning.clone();
+        let wire_len = |result: &Value| serde_json::to_vec(&success_reply(&body, result.clone())).unwrap().len();
+        let exact_with_warning = MAX_REPLY_BYTES - wire_len(&with_warning);
+        let exact_without_warning = MAX_REPLY_BYTES - wire_len(&base);
+        for (padding, expected_marker) in [(exact_with_warning, None), (exact_with_warning + 1, Some(false)), (exact_without_warning, None)] {
+            let mut client = Connection::connect(endpoint.port, &endpoint.token, body.clone(), Duration::from_secs(10))?;
+            let request = endpoint.requests.recv_timeout(Duration::from_secs(10)).unwrap();
+            let mut result = with_warning.clone();
+            let contents = format!("{}\"", "x".repeat(padding - 2)); // The escaped quote uses two bytes.
+            result["fabrication"]["files"][0]["contents"] = contents.clone().into();
+            assert_eq!(wire_len(&result), MAX_REPLY_BYTES + padding - exact_with_warning);
+            request.answer(Ok(result));
+            let reply = client.receive(MAX_REPLY_BYTES)?.unwrap();
+            let fabrication = &reply["result"]["fabrication"];
+            assert_eq!(fabrication["files"], json!([{"name":"Top.gbr","contents":contents}]));
+            assert_eq!(fabrication["origin"], base["fabrication"]["origin"]);
+            assert_eq!(fabrication["manifest"], base["fabrication"]["manifest"]);
+            assert_eq!(reply["result"]["revision"], base["revision"]);
+            assert_eq!(fabrication.get("preflight_warnings"), (padding == exact_with_warning).then_some(&warning));
+            assert_eq!(fabrication.get("preflight_warnings_complete").map(|marker| marker.as_bool().unwrap()), expected_marker);
+            if expected_marker.is_none() {
+                assert_eq!(serde_json::to_vec(&reply).unwrap().len(), MAX_REPLY_BYTES);
+            }
+        }
+        Ok(())
+    }
+
     /// A valid wire pin enters the ordinary policy path; a missing one never reaches the queue.
     #[test]
     fn guarded_execution_is_normalized_before_editor_dispatch() -> io::Result<()> {

@@ -10,6 +10,10 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+thread_local! {
+    pub(super) static CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Use only the repository's original synthetic native-part example.
 fn source() -> sources::Documents {
     [
@@ -109,6 +113,30 @@ fn draft_footprint() -> (Session, Assertion, String) {
     }
     let component = place(&mut session, 0);
     (session, draft, component)
+}
+
+/// Two instances share three exact targets and a policy. Classification runs once per exact
+/// target, with no partial rows visible between the deterministic single-instance batches.
+#[test]
+fn lifecycle_batches_share_exact_target_classifications() {
+    let (mut session, draft, first) = draft_footprint();
+    let second = place(&mut session, 4_000_000);
+    let mut job = session.lifecycle_job(session.project().unwrap().board_target().unwrap()).unwrap();
+    CLASSIFICATIONS.set(0);
+    assert!(!job.step(0));
+    assert_eq!(CLASSIFICATIONS.get(), 0, "capture construction does not classify");
+    assert!(!job.step(1));
+    assert_eq!(CLASSIFICATIONS.get(), 3);
+    assert!(job.take_report().is_none());
+    assert!(!job.step(1));
+    assert!(job.take_report().is_none());
+    assert!(job.step(1));
+    let complete = job.take_report().unwrap();
+    assert_eq!(CLASSIFICATIONS.get(), 3, "second instance hits the cached released and draft targets");
+    assert_eq!(complete.warnings.iter().map(Finding::instance).collect::<Vec<_>>(), vec![first.as_str(), second.as_str()]);
+    assert!(complete.warnings.iter().all(|finding| finding.target() == &draft.target));
+    assert_eq!(complete, report(&session));
+    assert!(job.take_report().is_none());
 }
 
 /// The wire result identifies the exact instance, revision and draft state with common provenance.

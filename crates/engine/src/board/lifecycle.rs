@@ -1,6 +1,9 @@
 //! Board-scoped lifecycle warnings derived from exact project pins, not from a source check.
 
-use super::view::{BoardTarget, BoardView};
+use super::{
+    view::{BoardTarget, BoardView},
+    work::{Progress, Source, yield_unit},
+};
 use crate::library::{
     parts::Reference,
     sources::{
@@ -9,7 +12,12 @@ use crate::library::{
     },
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::{Pin, pin},
+    task::{Context, Poll, Waker},
+};
 
 /// A board check or output preflight can advise but cannot prohibit an edit or export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -136,14 +144,109 @@ fn key(kind: Kind, library: &str, id: &str, revision: u32) -> Key {
     Key { kind, library: library.into(), id: id.into(), revision }
 }
 
+impl crate::Session {
+    /// Capture the addressed board without scanning components or resolving library sources.
+    pub fn lifecycle_job(&self, target: BoardTarget) -> Option<Job> {
+        let snapshot = self.snapshot()?;
+        let effective = snapshot.board_view(target)?.effective_rules();
+        Some(Job::new(Source {
+            fill_authority: snapshot.fill_authority(),
+            snapshot,
+            session: self.clearance_identity.clone(),
+            opening: self.history_root_revision(),
+            revision: self.revision(),
+            target,
+            effective,
+        }))
+    }
+}
+
+type Scan = Pin<Box<dyn Future<Output = Option<Report>> + Send>>;
+
+/// A captured advisory scan. Desktop hosts step it on a worker; web hosts can step it in
+/// bounded frame slices. Discarding the job never publishes a partial report.
+pub struct Job {
+    source: Source,
+    scan: Option<Scan>,
+    completed: usize,
+    total: usize,
+    report: Option<Report>,
+}
+
+impl Job {
+    /// Use the same board snapshot and revision as the operation that requested preflight.
+    pub fn new(source: Source) -> Self {
+        let snapshot = source.snapshot.clone();
+        let target = source.target;
+        let total = snapshot.components.len() + snapshot.board.footprints().len();
+        let scan = Box::pin(async move { Some(scan(snapshot.board_view(target)?).await) });
+        Self { source, scan: Some(scan), completed: 0, total, report: None }
+    }
+
+    /// Source, revision and opening that must still own the publication slot.
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// Settled scan units; the upper bound includes both sides of the ordered merge.
+    pub fn progress(&self) -> Progress {
+        Progress { stage: "Checking library lifecycle", completed: self.completed, total: self.total }
+    }
+
+    /// Spend at most one unit per component/placement pair or retained-only placement.
+    pub fn step(&mut self, budget: usize) -> bool {
+        let Some(scan) = &mut self.scan else { return true };
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..budget {
+            if let Poll::Ready(report) = scan.as_mut().poll(&mut cx) {
+                self.report = report;
+                self.scan = None;
+                self.completed = self.total;
+                return true;
+            }
+            self.completed += 1;
+        }
+        false
+    }
+
+    /// Consume the complete result exactly once.
+    pub fn take_report(&mut self) -> Option<Report> {
+        self.report.take()
+    }
+}
+
 impl BoardView<'_> {
-    /// Project desired and physically retained symbol/part/footprint usage without resolving
-    /// geometry, reading a library source, or affecting DRC, the project revision or history.
+    /// Run the same scan to completion for synchronous engine callers.
     pub fn lifecycle_report(self) -> Report {
-        let project = self.project();
-        let mut uses = BTreeMap::<u64, Usage<'_>>::new();
-        for part in project.components().filter(|part| project.component_is_board_eligible(part.ordinal)) {
-            let usage = uses.entry(part.ordinal).or_default();
+        let mut scan = pin!(scan(self));
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(report) = scan.as_mut().poll(&mut cx) {
+                return report;
+            }
+        }
+    }
+}
+
+/// Merge the component and existing one-placement-per-instance index in stable ID order.
+/// This retains only one instance's path set at a time, with at most five paths per instance.
+async fn scan(view: BoardView<'_>) -> Report {
+    let project = view.project();
+    let board = &project.board;
+    let mut parts = project.components.iter().peekable();
+    let mut placed = board.by_component.iter().peekable();
+    let mut assessments = BTreeMap::<Key, Option<Assessment>>::new();
+    let mut warnings = Vec::new();
+    loop {
+        let instance = match (parts.peek(), placed.peek()) {
+            (Some((part, _)), Some((placed, _))) => **part.min(placed),
+            (Some((id, _)), None) | (None, Some((id, _))) => **id,
+            (None, None) => break,
+        };
+        let live = parts.next_if(|entry| *entry.0 == instance).map(|(_, part)| part);
+        let footprint = placed.next_if(|entry| *entry.0 == instance).and_then(|(_, &index)| board.footprints().get(index));
+        let mut usage = Usage::default();
+        if let Some(part) = live.filter(|part| !part.metadata.attributes.exclude_from_board) {
             usage.reference = part.reference();
             let symbol = &part.definition;
             let symbol_key = key(Kind::Symbol, &symbol.library, &symbol.id, symbol.revision());
@@ -169,10 +272,8 @@ impl BoardView<'_> {
                 usage.add(target, path.unwrap_or(DependencyPath::DesiredFootprint));
             }
         }
-        for footprint in project.board.footprints() {
-            let historical = project.board.baseline.as_ref().and_then(|baseline| baseline.components.get(&footprint.component));
-            let live = project.components.get(&footprint.component);
-            let usage = uses.entry(footprint.component).or_default();
+        if let Some(footprint) = footprint {
+            let historical = board.baseline.as_ref().and_then(|baseline| baseline.components.get(&instance));
             if usage.reference.is_empty() {
                 usage.reference = historical.map(|record| record.reference.as_str()).or_else(|| live.map(|part| part.reference())).unwrap_or("");
             }
@@ -186,48 +287,44 @@ impl BoardView<'_> {
                 );
             }
         }
-        // A snapshot has one adopted assertion per exact target and one policy per exact scheme;
-        // within it, (instance, target) therefore also partitions by assessment and policy.
-        let assessments = project.lifecycle();
-        let mut warnings = Vec::new();
-        for (instance, usage) in uses {
-            for (target, paths) in usage.targets {
-                let disposition = assessments.disposition(&target);
-                if disposition == Some(Disposition::Released) {
-                    continue;
-                }
-                let assessment = assessments.assertion(&target).map(|pin| Assessment {
+        for (target, paths) in usage.targets {
+            // Use the full kind/library/item/revision key, including misses and released targets.
+            let assessment = assessments.entry(target.clone()).or_insert_with(|| {
+                #[cfg(test)]
+                tests::CLASSIFICATIONS.with(|count| count.set(count.get() + 1));
+                let pins = project.lifecycle();
+                pins.assertion(&target).map(|pin| Assessment {
                     assertion: pin.address.clone(),
                     scheme: pin.scheme.clone(),
                     state: pin.state.clone(),
-                    disposition,
-                });
-                let instance = format!("component-{instance}");
-                let reference = usage.reference.into();
-                let details = match assessment {
-                    Some(assessment) if assessment.disposition.is_some() => {
-                        let finding = PlacedRevisionState::from_revision_state(
-                            instance,
-                            reference,
-                            target,
-                            assessment.state.clone(),
-                            assessment.assertion.clone(),
-                        );
-                        Details::PlacedRevisionState { finding, assessment }
-                    }
-                    assessment => Details::AssessmentDiagnostic {
-                        rule_id: if assessment.is_some() { "library.lifecycle.unavailable" } else { "library.lifecycle.unknown" },
-                        instance,
-                        reference,
-                        target,
-                        assessment,
-                    },
-                };
-                warnings.push(Finding { severity: Severity::Warning, paths: paths.into_iter().collect(), details });
+                    disposition: pins.disposition(&target),
+                })
+            });
+            if assessment.as_ref().is_some_and(|pin| pin.disposition == Some(Disposition::Released)) {
+                continue;
             }
+            let assessment = assessment.clone();
+            let instance = format!("component-{instance}");
+            let reference = usage.reference.into();
+            let details = match assessment {
+                Some(assessment) if assessment.disposition.is_some() => {
+                    let finding =
+                        PlacedRevisionState::from_revision_state(instance, reference, target, assessment.state.clone(), assessment.assertion.clone());
+                    Details::PlacedRevisionState { finding, assessment }
+                }
+                assessment => Details::AssessmentDiagnostic {
+                    rule_id: if assessment.is_some() { "library.lifecycle.unavailable" } else { "library.lifecycle.unknown" },
+                    instance,
+                    reference,
+                    target,
+                    assessment,
+                },
+            };
+            warnings.push(Finding { severity: Severity::Warning, paths: paths.into_iter().collect(), details });
         }
-        Report { board: self.target, warnings }
+        yield_unit().await;
     }
+    Report { board: view.target, warnings }
 }
 
 #[cfg(test)]

@@ -1448,13 +1448,7 @@ impl PcbApp {
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
             let session = &self.session;
             let board = &mut self.views.active.board;
-            let lifecycle = board.lifecycle_check.as_ref().filter(|check| check.belongs_to(session, board.target));
-            match board.drc.show(ui, drc_area, session.revision(), self.preferences.units, |ui| {
-                if let Some(check) = lifecycle {
-                    ui.collapsing(format!("Library lifecycle · {}", check.summary(session)), |ui| check.show(ui));
-                    ui.separator();
-                }
-            }) {
+            match board.drc.show(ui, drc_area, session, board.target, self.preferences.units) {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.views.probe_drc_finding(self.views.active.id(), board, index, &self.session);
                     self.views.active.camera.center_on(at);

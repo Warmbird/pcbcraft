@@ -101,6 +101,71 @@ impl Work for CheckJob {
         Ok(self.take_report())
     }
 }
+impl Work for pcbcraft_engine::board::lifecycle::Job {
+    type Output = pcbcraft_engine::board::lifecycle::Report;
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_report())
+    }
+}
+
+/// The GUI checks both the electrical rules and the independent lifecycle policy on one
+/// captured board, using one worker slot and one cancellation/publication generation.
+pub(super) struct GuiCheck {
+    electrical: CheckJob,
+    electrical_done: bool,
+    lifecycle: pcbcraft_engine::board::lifecycle::Job,
+}
+
+impl GuiCheck {
+    pub fn new(electrical: CheckJob) -> Self {
+        let lifecycle = pcbcraft_engine::board::lifecycle::Job::new(electrical.source().clone());
+        Self { electrical, electrical_done: false, lifecycle }
+    }
+}
+
+impl Work for GuiCheck {
+    type Output = (Report, pcbcraft_engine::board::lifecycle::Report);
+    fn source(&self) -> &CheckSource {
+        self.electrical.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        if self.electrical_done { self.lifecycle.progress() } else { self.electrical.progress() }
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        if self.electrical_done {
+            self.lifecycle.step(budget)
+        } else {
+            self.electrical_done = self.electrical.step(budget);
+            false
+        }
+    }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.electrical.take_report().zip(self.lifecycle.take_report()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_request(&mut self) -> Option<Result<String, String>> {
+        self.electrical.browser_zone_request()
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_prepares(&self) -> bool {
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
+        self.electrical.accept_browser_zones(response)?;
+        Ok(None)
+    }
+}
+
 impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     type Output = Result<pcbcraft_engine::board::track::preparation::PreparedCopperEdit, pcbcraft_engine::CommandError>;
     fn source(&self) -> &CheckSource {
