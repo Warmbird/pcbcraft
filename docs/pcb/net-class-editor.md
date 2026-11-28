@@ -114,10 +114,11 @@ with a changed member clears it when both members are then live, and so does
 explains when fewer than two active unpaired nets are available.
 
 **Save pair** and **Remove pair** each apply one edit and close the form. Removal
-leaves both nets intact. Cancel discards the draft, and Undo restores the exact
-previous relationship. The [MCP commands](../automation/board-commands.md#differential-pairs) use the same
-validation and history. This records intent only: no pair classes, suffix
-inference, split/merge repair or differential routing are applied.
+clears the pair's class memberships but keeps both nets and the classes. Cancel
+discards a pair draft, and Undo restores the deleted pair and its memberships.
+The [MCP commands](../automation/board-commands.md#differential-pairs) use the same
+validation and history. This records intent only: no split/merge repair or
+differential routing is applied.
 
 Choose **Review pair suggestions… → Build review list** to inspect current
 names without creating pairs or persistent net IDs. The defaults match `_P`/`_N`,
@@ -133,3 +134,14 @@ The review builds incrementally in the background, stays cancellable via **Back
 to pairs**, and is discarded when the project revision changes. To keep a
 suggestion, return to the pair form and create it explicitly; there is no bulk
 Apply action.
+
+Choose **Pair classes…** to group saved pair records. A pair may belong to
+several classes. Each class can reference an existing ordinary net class and
+record gap, width, neck dimensions, maximum uncoupled length or maximum skew
+in whole nanometres. An empty field leaves that dimension unspecified. The
+form preserves layer overrides authored through the command. Save or choose
+**Discard class changes** before switching classes, starting a new class,
+removing the selected class, or leaving the class form. Removing a class keeps
+all its pairs. A class is authored intent, not a routing change; the
+[resolver](../automation/board-commands.md#differential-pair-classes) reports
+each winning value, its source, and all competing values.

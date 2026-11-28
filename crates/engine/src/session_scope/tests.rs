@@ -212,6 +212,18 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             net_classes::RESOLVE => json!({"classes":[]}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
+            net_classes::RESOLVE_PAIR_CLASS => {
+                // A read: this fixture has no differential pair, so both hosts must give the same
+                // lookup failure, never a scope refusal. The successful read-only resolution is in
+                // nets::tests::pair_classes.
+                let params = json!({"pair":uuid::Uuid::from_u128(1),"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             sources::SEARCH => json!({"query":"resistor"}),
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
             sources::PARSE_QUANTITY => json!({"quantity":"resistance","value":"100 mΩ"}),

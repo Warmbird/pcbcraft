@@ -2554,6 +2554,219 @@
         "type": "object"
       }
     },
+    "pair_classes.remove": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "class": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "class"
+        ],
+        "type": "object"
+      }
+    },
+    "pair_classes.resolve": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from_endpoint_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "pair": {
+            "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+            "type": "string"
+          },
+          "pair_override": {
+            "additionalProperties": false,
+            "properties": {
+              "gap_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "neck_gap_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "neck_max_length_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "neck_width_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "width_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "result_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "pair"
+        ],
+        "type": "object"
+      }
+    },
+    "pair_classes.set": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "class": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gap_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layers": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "properties": {
+                "gap_nm": {
+                  "maximum": 987300000,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "neck_gap_nm": {
+                  "maximum": 987300000,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "neck_max_length_nm": {
+                  "maximum": 987300000,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "neck_width_nm": {
+                  "maximum": 987300000,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "width_nm": {
+                  "maximum": 987300000,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "maxProperties": 64,
+            "propertyNames": {
+              "format": "uuid"
+            },
+            "type": "object"
+          },
+          "max_skew_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_uncoupled_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "neck_gap_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "neck_max_length_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "neck_width_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "net_class": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "pairs": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 2048,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "priority": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "width_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "class",
+          "name",
+          "priority",
+          "pairs"
+        ],
+        "type": "object"
+      }
+    },
     "parameter.list": {
       "params": {
         "additionalProperties": false,

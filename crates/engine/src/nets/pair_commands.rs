@@ -14,7 +14,7 @@ use uuid::Uuid;
 pub const CREATE_PAIR: &str = "nets.create_pair";
 /// Replace a relationship's name and members without replacing its identity or review state.
 pub const UPDATE_PAIR: &str = "nets.update_pair";
-/// Remove just the relationship; neither member net is deleted.
+/// Remove the relationship and its class memberships; neither member net is deleted.
 pub const REMOVE_PAIR: &str = "nets.remove_pair";
 
 /// Identify commands that use the shared deferred pair preparation path.
@@ -84,19 +84,24 @@ impl PreparedPairEdit {
     }
 }
 
-/// Disposable draft and preview records shared by both clients.
+/// Disposable draft and preview records shared by both clients, including the classes whose
+/// memberships a removal drops.
 struct Edit {
     replacement: Option<Arc<Project>>,
     before: Option<Arc<Pair>>,
     after: Option<Arc<Pair>>,
+    affected_pair_classes: Vec<Uuid>,
 }
 
 impl Edit {
-    /// Describe the replacement in the existing dry-run response shape.
+    /// Describe the replacement in the existing dry-run response shape; a removal also
+    /// names the pair classes whose memberships it drops.
     fn preview(&self, revision: u64) -> Value {
-        json!({"revision":revision,"pair_change":{
-            "changed":self.before != self.after,"before":self.before,"after":self.after
-        }})
+        let mut change = json!({"changed":self.before != self.after,"before":self.before,"after":self.after});
+        if self.before.is_some() && self.after.is_none() {
+            change["affected_pair_classes"] = json!(self.affected_pair_classes);
+        }
+        json!({"revision":revision,"pair_change":change})
     }
 }
 
@@ -161,7 +166,12 @@ fn pair_edit(project: &Project, command: &str, params: &Value) -> Result<(Edit, 
         validation: PairValidation::default(),
         pairs: Vec::with_capacity(registry.pairs.len() + usize::from(before.is_none())),
     });
-    Ok((Edit { replacement: None, before, after }, draft))
+    let affected_pair_classes = if command == REMOVE_PAIR {
+        project.net_classes.pair_classes.iter().filter(|class| class.pairs.binary_search(&pair_id).is_ok()).map(|class| class.id).collect()
+    } else {
+        Vec::new()
+    };
+    Ok((Edit { replacement: None, before, after, affected_pair_classes }, draft))
 }
 
 /// Build and validate the candidate pair array one row at a time. The net rows remain
@@ -194,6 +204,13 @@ impl PairDraft {
         }
         let mut candidate = original.clone();
         candidate.net_registry = Arc::new(Registry { records: registry.records.clone(), pairs: Arc::new(std::mem::take(&mut self.pairs)) });
+        if let (Some(pair), None) = (&edit.before, &edit.after)
+            && !edit.affected_pair_classes.is_empty()
+        {
+            // Removal drops the pair's class memberships in the same measured candidate.
+            candidate.forget_pair_class_membership(pair.id, &edit.affected_pair_classes);
+            candidate.carry_net_proof_after_pair_membership_pruning(original);
+        }
         edit.replacement = Some(Arc::new(candidate));
         Ok(true)
     }

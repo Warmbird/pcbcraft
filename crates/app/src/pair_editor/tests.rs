@@ -647,6 +647,96 @@ fn pair_editor_live_cold_work_rejects_revoked_or_stale_requests() {
     }
 }
 
+/// Seed one pair through the command shared by both clients.
+fn seed_pair(app: &mut PcbApp, choices: &[(Uuid, String)]) -> Result<Uuid, String> {
+    let id = nets::new_pair_id().map_err(|error| error.to_string())?;
+    mcp(app, nets::CREATE_PAIR, json!({"pair":id,"name":"Data","positive":choices[0].0,"negative":choices[1].0}))?;
+    Ok(id)
+}
+
+/// Rules and version-pinned live MCP create the same class. Live pair removal preview
+/// exposes its membership effect without committing it.
+#[test]
+fn pair_class_form_matches_live_mcp_catalog_bytes() {
+    let (mut h, choices) = fixture().unwrap();
+    let pair = seed_pair(h.state_mut(), &choices).unwrap();
+    let mut live = PcbApp::default();
+    live.session.open_snapshot(h.state().session.snapshot().unwrap());
+    open(&mut h);
+    click(&mut h, "Pair classes…");
+    let field = h.get_by_role_and_label(egui::Role::TextInput, "Pair-class name");
+    field.click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Pair-class name").type_text("Differential signals");
+    h.run();
+    h.get_by_role_and_label(egui::Role::CheckBox, &choice_label("Data", pair)).click();
+    h.run();
+    click(&mut h, "Save pair class");
+    let id = h.state().session.project().unwrap().net_classes().pair_classes[0].id;
+    mcp(&mut live, pcbcraft_engine::net_classes::SET_PAIR_CLASS, json!({"class":id,"name":"Differential signals","priority":0,"pairs":[pair]}))
+        .unwrap();
+    let saved = bytes(h.state()).unwrap();
+    assert_eq!(saved, bytes(&live).unwrap());
+    let preview = mcp(&mut live, nets::REMOVE_PAIR, json!({"pair":pair,"dry_run":true})).unwrap();
+    assert_eq!(preview["pair_change"]["affected_pair_classes"], json!([id]));
+    assert_eq!(saved, bytes(&live).unwrap());
+}
+
+/// Unsaved membership or dimension edits lock destructive navigation, including close.
+/// Explicit discard restores the selected class; Save persists only the chosen class's draft.
+#[test]
+fn pair_class_draft_survives_attempts_to_switch_start_or_remove() {
+    use egui::{Role, accesskit::Toggled};
+    let (mut h, choices) = fixture().unwrap();
+    let pair = seed_pair(h.state_mut(), &choices).unwrap();
+    let [a, b] = [Uuid::from_u128(1), Uuid::from_u128(2)];
+    for (id, name) in [(a, "Alpha"), (b, "Beta")] {
+        mcp(h.state_mut(), pcbcraft_engine::net_classes::SET_PAIR_CLASS, json!({"class":id,"name":name,"priority":0,"pairs":[]})).unwrap();
+    }
+    let saved = bytes(h.state()).unwrap();
+    let revision = h.state().session.revision();
+    let member = choice_label("Data", pair);
+    let destructive = [(Role::ComboBox, "Existing pair class"), (Role::Button, "New pair class"), (Role::Button, "Remove pair class")];
+    open(&mut h);
+    click(&mut h, "Pair classes…");
+    select(&mut h, "Existing pair class", &choice_label("Alpha", a));
+    h.get_by_role_and_label(Role::CheckBox, &member).click();
+    h.run();
+    for (role, label) in destructive {
+        let control = h.get_by_role_and_label(role, label);
+        assert!(control.accesskit_node().is_disabled(), "{label}");
+        control.click();
+        h.run();
+    }
+    click(&mut h, "Cancel");
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, &member).accesskit_node().toggled(), Some(Toggled::True));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(bytes(h.state()).unwrap(), saved);
+
+    click(&mut h, "Discard class changes");
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, &member).accesskit_node().toggled(), Some(Toggled::False));
+    for (role, label) in destructive {
+        assert!(!h.get_by_role_and_label(role, label).accesskit_node().is_disabled(), "{label}");
+    }
+    select(&mut h, "Existing pair class", &choice_label("Beta", b));
+    let label = "Minimum gap (nm)";
+    h.get_by_role_and_label(Role::TextInput, label).click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, label).type_text("120000");
+    h.run();
+    for (role, label) in destructive {
+        assert!(h.get_by_role_and_label(role, label).accesskit_node().is_disabled(), "{label}");
+    }
+    click(&mut h, "Save pair class");
+    let classes = &h.state().session.project().unwrap().net_classes().pair_classes;
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(classes[0].id, a);
+    assert!(classes[0].pairs.is_empty());
+    assert_eq!(classes[0].gap_nm, None);
+    assert_eq!(classes[1].id, b);
+    assert_eq!(classes[1].gap_nm, Some(120000));
+}
+
 /// Live MCP respects modal ownership. If the session revision changes independently, the open
 /// draft retains its fields and cannot submit into the newer revision.
 #[test]

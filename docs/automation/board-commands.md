@@ -213,6 +213,22 @@ one Undo step, and none alters
 connectivity or copper. See the
 [native relationship contract](../formats/net-registry-storage.md#differential-pair-records).
 
+## Differential pair classes
+
+`pair_classes.set` creates or replaces an entire class at `expected_revision`.
+Provide its UUID, name, unsigned `priority` and complete `pairs` UUID list.
+Optional dimensions and `layers` are documented in the [storage contract](../formats/net-registry-storage.md#differential-pair-classes).
+An optional `net_class` supplies a preferred width when neither pair-class row
+provides one. `pair_classes.remove` keeps every pair intact. Both edits can be
+previewed with `dry_run` without changing the revision; the applied edit uses
+one Undo step. Removing a pair clears only that pair's memberships.
+
+`pair_classes.resolve` reads a pair at `expected_revision`, optionally on a
+copper `layer`, at `from_endpoint_nm` from the nearer endpoint, and with a
+sparse query-only `pair_override`. Results retain winning and losing values;
+`result_revision` compares a cached result with the current rule revision and
+sets `stale` when they differ. The query does not apply rules or alter routing.
+
 ## Explicit net-class rules
 
 `net_classes.create`, `net_classes.update` and `net_classes.remove` author the

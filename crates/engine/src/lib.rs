@@ -256,6 +256,10 @@ enum ParamKind {
     OutputRecipeContent,
     ClassRules,
     ClassSet,
+    PairMembers,
+    PairLayerRows,
+    PairDimensions,
+    ClassPriority,
     ClassId,
     PairId,
     PairName,
@@ -446,6 +450,10 @@ impl ParamKind {
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
             Self::ClassRules => net_classes::rules_schema(),
             Self::ClassSet => net_classes::set_schema(),
+            Self::PairMembers => net_classes::pair_classes::members_schema(),
+            Self::PairLayerRows => net_classes::pair_classes::layers_schema(),
+            Self::PairDimensions => net_classes::pair_classes::dimensions_schema(),
+            Self::ClassPriority => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::ClassTarget => nets::class_target_schema(),
             Self::IntentVersion => json!({"type":"integer","const":nets::intent::CONTRACT_VERSION}),
             Self::IntentTarget => nets::intent::target_schema(),
@@ -855,6 +863,13 @@ impl ParamKind {
             Self::IntentVersion => Err("requires authored electrical intent version 1"),
             Self::IntentTarget => nets::intent::validate_target(value),
             Self::AuthoredIntent => nets::intent::validate_intent(value),
+            Self::PairMembers => {
+                net_classes::pair_classes::parse_members(value).map(|_| ()).map_err(|_| "must contain a bounded set of unique non-nil pair UUIDs")
+            }
+            Self::PairLayerRows => net_classes::pair_classes::parse_layers(value).map(|_| ()).map_err(|_| "must contain bounded copper-layer rows"),
+            Self::PairDimensions => net_classes::pair_classes::parse_dimensions(value).map(|_| ()).map_err(|_| "must contain valid pair dimensions"),
+            Self::ClassPriority if value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()) => Ok(()),
+            Self::ClassPriority => Err("must be an unsigned 32-bit priority"),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
@@ -3205,6 +3220,71 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: net_classes::SET_PAIR_CLASS,
+        title: "Set Differential Pair Class",
+        summary: "Create or replace a class and its pair UUID membership, with optional dimensions and a net-class reference.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "New or existing pair-class UUID" },
+            Param { name: "name", kind: ParamKind::Text, required: true, summary: "Pair-class display name" },
+            Param { name: "priority", kind: ParamKind::ClassPriority, required: true, summary: "Higher priority wins at an equal rule level" },
+            Param { name: "pairs", kind: ParamKind::PairMembers, required: true, summary: "Complete set of pair UUIDs" },
+            Param { name: "net_class", kind: ParamKind::ClassId, required: false, summary: "Optional reference to an existing ordinary net class" },
+            Param { name: "gap_nm", kind: ParamKind::RuleLength, required: false, summary: "Minimum gap in nanometres" },
+            Param { name: "width_nm", kind: ParamKind::RuleLength, required: false, summary: "Default width in nanometres" },
+            Param { name: "neck_gap_nm", kind: ParamKind::RuleLength, required: false, summary: "Gap in the neck" },
+            Param { name: "neck_width_nm", kind: ParamKind::RuleLength, required: false, summary: "Width in the neck" },
+            Param {
+                name: "neck_max_length_nm",
+                kind: ParamKind::RuleLength,
+                required: false,
+                summary: "Maximum distance from an endpoint for the neck",
+            },
+            Param { name: "layers", kind: ParamKind::PairLayerRows, required: false, summary: "Overrides keyed by stable copper-layer UUID" },
+            Param { name: "max_uncoupled_nm", kind: ParamKind::RuleLength, required: false, summary: "Maximum uncoupled length in nanometres" },
+            Param { name: "max_skew_nm", kind: ParamKind::RuleLength, required: false, summary: "Maximum length difference in nanometres" },
+            PAIR_DRY_RUN,
+        ],
+    },
+    Command {
+        id: net_classes::REMOVE_PAIR_CLASS,
+        title: "Remove Differential Pair Class",
+        summary: "Remove a class without removing its pairs or member nets.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Existing pair-class UUID" },
+            PAIR_DRY_RUN,
+        ],
+    },
+    Command {
+        id: net_classes::RESOLVE_PAIR_CLASS,
+        title: "Resolve Differential Pair Classes",
+        summary: "Return contributing pair classes, winning dimensions and conflicts without applying rules.",
+        params: &[
+            EXPECTED_REVISION,
+            PAIR_ID,
+            Param { name: "layer", kind: ParamKind::DrawingId, required: false, summary: "Current copper-layer UUID" },
+            Param {
+                name: "from_endpoint_nm",
+                kind: ParamKind::RuleLength,
+                required: false,
+                summary: "Distance from the closer endpoint for a neck query",
+            },
+            Param {
+                name: "pair_override",
+                kind: ParamKind::PairDimensions,
+                required: false,
+                summary: "Pair-specific dimensions supplied for this query only",
+            },
+            Param {
+                name: "result_revision",
+                kind: ParamKind::Revision,
+                required: false,
+                summary: "Earlier resolution revision to check for staleness",
+            },
+        ],
+    },
+    Command {
         id: nets::CREATE_PAIR,
         title: "Create Differential Pair",
         summary: "Record two distinct persistent nets as an explicitly ordered pair in one undo step.",
@@ -3219,7 +3299,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::REMOVE_PAIR,
         title: "Remove Differential Pair",
-        summary: "Remove one relationship without changing either of its member nets.",
+        summary: "Remove one relationship and its class memberships without changing either member net.",
         params: &[PAIR_REVISION, PAIR_ID, PAIR_DRY_RUN],
     },
     Command {
@@ -4179,6 +4259,9 @@ impl Session {
             | net_classes::REMOVE
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | net_classes::SET_PAIR_CLASS
+            | net_classes::REMOVE_PAIR_CLASS
+            | net_classes::RESOLVE_PAIR_CLASS
             | nets::CREATE_PAIR
             | nets::UPDATE_PAIR
             | nets::REMOVE_PAIR
@@ -4346,7 +4429,7 @@ impl Session {
                 "footprint_assignments": p.footprint_assignments(),
                 "schematic": if p.sheets.len()==1 {p.inspect_schematic()} else {Value::Null},
             });
-            if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
+            if !p.net_classes.definitions.is_empty() || !p.net_classes.pair_classes.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.net_registry.records.is_empty() {
@@ -4565,6 +4648,14 @@ impl Session {
             self.validate_project_command(id, params)?;
             let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
             return self.zone_fill_status(target);
+        }
+        if id == net_classes::RESOLVE_PAIR_CLASS {
+            self.validate_project_command(id, params)?;
+            return self.resolve_pair_classes(params);
+        }
+        if matches!(id, net_classes::SET_PAIR_CLASS | net_classes::REMOVE_PAIR_CLASS) && params["dry_run"].as_bool() == Some(true) {
+            self.validate_project_command(id, params)?;
+            return self.prepare_pair_class(id, params).map(|(_, preview)| preview);
         }
         if matches!(id, net_classes::INSPECT | net_classes::RESOLVE) {
             self.validate_project_command(id, params)?;
@@ -4841,6 +4932,9 @@ impl Session {
                 | net_classes::REMOVE
                 | net_classes::INSPECT
                 | net_classes::RESOLVE
+                | net_classes::SET_PAIR_CLASS
+                | net_classes::REMOVE_PAIR_CLASS
+                | net_classes::RESOLVE_PAIR_CLASS
                 | nets::CREATE_PAIR
                 | nets::UPDATE_PAIR
                 | nets::REMOVE_PAIR
@@ -4987,6 +5081,17 @@ impl Session {
             net_classes::CREATE | net_classes::UPDATE | net_classes::REMOVE => self.edit_net_class(id, params)?,
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;
+            }
+            net_classes::SET_PAIR_CLASS | net_classes::REMOVE_PAIR_CLASS => {
+                let (candidate, _) = self.prepare_pair_class(id, params)?;
+                if params["dry_run"].as_bool() != Some(true)
+                    && let Some(candidate) = candidate
+                {
+                    self.change(candidate)?;
+                }
+            }
+            net_classes::RESOLVE_PAIR_CLASS => {
+                self.resolve_pair_classes(params)?;
             }
             nets::CREATE_PAIR | nets::UPDATE_PAIR | nets::REMOVE_PAIR => self.edit_pair(id, params)?,
             nets::PROPOSE_PAIRS => return Err(CommandError::Unavailable("Use execute to read the differential pair review list.".into())),

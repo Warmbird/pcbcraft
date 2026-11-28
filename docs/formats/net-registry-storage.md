@@ -85,7 +85,29 @@ author this same relationship without changing the format or the member records:
 name-only edits preserve stored review context (`NeedsReview`), while passing
 `reviewed: true` (which requires both resulting members to be active) or
 changing a member net when both resulting members are active clears
-`NeedsReview` back to `Active`. There is no pair class, inference or router.
+`NeedsReview` back to `Active`. Pair classes refer to these saved pair UUIDs;
+they do not change layer connectivity, pair identity or routing.
+
+## Differential pair classes
+
+A nonempty `net_classes.pair_classes` array uses `pcbcraft-net-classes/5` in
+`pcbcraft-project/70`. It may accompany an empty ordinary `definitions` array.
+Class and member UUID lists are sorted by UUID; both classes and memberships
+have fixed caps. `layers` maps copper-layer UUIDs to sparse rows. Default and
+layer rows carry integer nanometres for `gap_nm`, `width_nm`, `neck_gap_nm`,
+`neck_width_nm` and `neck_max_length_nm`. The ordinary dimensions bound the
+neck dimensions; a neck value only applies within its maximum distance from an
+endpoint. In the absence of pair classes the catalog and project use their
+existing formats and encodings.
+
+For a dimension the resolver checks the selected region, pair-specific query
+override, pair-class layer row, pair-class default row, referenced net-class
+preferred width (for width), then the board baseline. A class layer row beats
+class defaults for values it supplies; higher priority wins within the same
+level. Equal-priority disagreement is reported and gap uses the stricter larger
+minimum. A result includes its revision, the winner and all contributing
+values. Region selection is a separate caller responsibility; the public
+query does not infer a region.
 
 ## Transactions and reconciliation
 

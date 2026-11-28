@@ -521,7 +521,7 @@ impl Encoder {
         if project.components.values().any(|part| part.designator_locked) {
             return Err("Designator locks require split project format 51 or a packed archive.".into());
         }
-        if !project.net_classes.definitions.is_empty() {
+        if !project.net_classes.definitions.is_empty() || !project.net_classes.pair_classes.is_empty() {
             return Err("Net classes require split documents or a packed archive.".into());
         }
         if project.net_registry.has_authored_intent() {

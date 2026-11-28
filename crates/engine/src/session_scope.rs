@@ -91,6 +91,7 @@ pub fn is_read_command(id: &str) -> bool {
             | EXPORT_FABRICATION
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | net_classes::RESOLVE_PAIR_CLASS
             | nets::INSPECT_CLASSES
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW

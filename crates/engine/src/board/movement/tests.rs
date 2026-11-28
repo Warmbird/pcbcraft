@@ -82,6 +82,45 @@ fn translation_is_atomic_and_reopens_exactly() {
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
+/// Move and delete a board drawing while the project owns a populated pair class. The geometry
+/// probe may omit electrical metadata, but publication and Undo must keep it intact.
+#[test]
+fn board_geometry_edits_preserve_populated_pair_classes() {
+    let mut s = fixture();
+    let nets = s.project().unwrap().inspect_net_registry().unwrap();
+    let pair = crate::nets::new_pair_id().unwrap();
+    edit(
+        &mut s,
+        crate::nets::CREATE_PAIR,
+        json!({
+            "pair":pair,"name":"Signal","positive":nets["nets"][0]["id"],"negative":nets["nets"][1]["id"]
+        }),
+    )
+    .unwrap();
+    edit(&mut s, crate::net_classes::SET_PAIR_CLASS, json!({"class":Uuid::from_u128(1),"name":"Signals","priority":0,"pairs":[pair]})).unwrap();
+    let before = s.snapshot().unwrap();
+    let saved = encode_documents(before.clone()).unwrap();
+    let target = before.board_target().unwrap();
+    let drawing = &before.board_view(target).unwrap().drawings()[0];
+    let items = BoardSelection { drawings: [drawing.id].into(), ..Default::default() };
+    edit(&mut s, MOVE_ITEMS, json!({"items":items,"dx_nm":1_000_000,"dy_nm":0})).unwrap();
+    let moved = s.snapshot().unwrap();
+    let points = &moved.board_view(target).unwrap().drawings()[0].points;
+    assert_eq!(points[0].x_nm, drawing.points[0].x_nm + 1_000_000);
+    assert_eq!(moved.differential_pairs(), before.differential_pairs());
+    assert_eq!(moved.net_classes(), before.net_classes());
+    let moved_bytes = encode_documents(moved).unwrap();
+    edit(&mut s, super::super::clipboard::DELETE, json!({"items":items})).unwrap();
+    let deleted = s.snapshot().unwrap();
+    assert!(deleted.board_view(target).unwrap().drawings().is_empty());
+    assert_eq!(deleted.differential_pairs(), before.differential_pairs());
+    assert_eq!(deleted.net_classes(), before.net_classes());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), moved_bytes);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
 /// Unknown IDs, stale revisions, bounds and locked objects cannot move a subset or create history.
 #[test]
 fn refused_groups_leave_all_objects_and_history_unchanged() {

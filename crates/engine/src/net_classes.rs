@@ -1,7 +1,9 @@
 //! Project-owned dimensional classes. Explicit sets resolve without assigning nets or editing copper.
 
 mod commands;
+pub(crate) mod pair_classes;
 mod resolve;
+pub use pair_classes::{PairClass, PairDimensions, REMOVE_PAIR_CLASS, RESOLVE_PAIR_CLASS, SET_PAIR_CLASS};
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +17,7 @@ use uuid::Uuid;
 
 /// Bound authored catalog and request work independently of schematic or board size.
 pub const MAX_CLASSES: usize = 256;
+pub(crate) const FORMAT: &str = "pcbcraft-net-classes/1";
 /// Create a class with a fresh stable identity.
 pub const CREATE: &str = "net_classes.create";
 /// Replace a class's name and sparse dimensional rules, retaining its identity.
@@ -182,11 +185,13 @@ fn unique_rules<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rul
 pub struct Catalog {
     pub format: String,
     pub definitions: Vec<Definition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "pair_classes::nonempty_definitions")]
+    pub pair_classes: Vec<PairClass>,
 }
 
 impl Default for Catalog {
     fn default() -> Self {
-        Self { format: "pcbcraft-net-classes/1".into(), definitions: Vec::new() }
+        Self { format: FORMAT.into(), definitions: Vec::new(), pair_classes: Vec::new() }
     }
 }
 
@@ -236,8 +241,10 @@ impl Catalog {
 
     /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite records.
     pub fn validate(&self) -> Result<(), String> {
-        crate::named_catalog::validate(&self.format, "pcbcraft-net-classes/1", "net-class", "class", &self.definitions)?;
-        self.definitions.iter().try_for_each(|class| validate_rules(&class.rules))
+        let expected = if self.pair_classes.is_empty() { FORMAT } else { pair_classes::FORMAT };
+        crate::named_catalog::validate(&self.format, expected, "net-class", "class", &self.definitions)?;
+        self.definitions.iter().try_for_each(|class| validate_rules(&class.rules))?;
+        self.validate_pair_classes()
     }
 
     /// Resolve an exact class identity. Names and vector positions are never lookup authority.

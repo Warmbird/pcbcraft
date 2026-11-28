@@ -8,8 +8,8 @@ use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 mod choices;
+mod classes;
 mod review;
-
 /// Immutable chooser data and disposable form fields; member names are never command inputs.
 #[derive(Debug)]
 pub(super) struct Edit {
@@ -29,6 +29,7 @@ pub(super) struct Edit {
     error: Option<String>,
     preparation: jobs::Queue<nets::PairEditJob>,
     review: Option<review::Review>,
+    classes: Option<classes::ClassEdit>,
 }
 
 impl Edit {
@@ -58,6 +59,7 @@ impl Edit {
             error: None,
             preparation: jobs::Queue::default(),
             review: None,
+            classes: None,
         }
     }
 
@@ -192,6 +194,25 @@ impl PcbApp {
             self.dialog = Dialog::Pairs(edit);
             return;
         }
+        if !preparing && let Some(mut classes) = edit.classes.take() {
+            let class_scope = format!("{scope}:classes");
+            match classes.show(ctx, &edit.project, &mut self.session, edit.source.revision, current, &class_scope) {
+                classes::Outcome::Stay => edit.classes = Some(classes),
+                classes::Outcome::Back => ctx.request_repaint(),
+                classes::Outcome::Saved => {
+                    self.file_notice = None;
+                    self.message = None;
+                    self.views.sync(&self.session);
+                    self.repaint_editors(ctx);
+                    return;
+                }
+            }
+            if edit.choices.busy() {
+                ctx.request_repaint_after(Duration::from_millis(8));
+            }
+            self.dialog = Dialog::Pairs(edit);
+            return;
+        }
         let dirty = edit.changed();
         let mut selected = edit.selected;
         let mut remove = false;
@@ -200,6 +221,7 @@ impl PcbApp {
         let mut open_review = false;
         let current_pair = edit.current().cloned();
         let index = edit.index.clone();
+        let mut open_classes = false;
         let action = catalog::settings_form(ctx, "Differential pairs", "Save pair", current && !preparing && dirty && edit.complete(), |ui| {
             egui::ScrollArea::vertical().id_salt("differential_pair_form").auto_shrink([false, false]).show(ui, |ui| {
                 pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
@@ -219,6 +241,9 @@ impl PcbApp {
                     let review_button = controls::button(ui, "Review pair suggestions…");
                     automation::publish(ui, &review_button, format!("{scope}:review"));
                     open_review = review_button.clicked();
+                    let classes_button = ui.add_enabled_ui(!dirty, |ui| controls::button(ui, "Pair classes…")).inner;
+                    automation::publish(ui, &classes_button, format!("{scope}:classes"));
+                    open_classes = classes_button.clicked();
                     let filter = controls::search(
                         ui,
                         ui.scope_id().with("pair_filter"),
@@ -244,12 +269,15 @@ impl PcbApp {
                             if new_pair.clicked() {
                                 selected = None;
                             }
-                            let remove_pair =
-                                controls::button(ui, "Remove pair").on_hover_text("Remove the relationship, not its nets. Undo restores it.");
+                            let remove_pair = controls::button(ui, "Remove pair")
+                                .on_hover_text("Remove the relationship and its class memberships, not its nets. Undo restores both.");
                             automation::publish(ui, &remove_pair, format!("{scope}:remove"));
                             remove = remove_pair.clicked();
                         }
                     });
+                    if edit.selected.is_some() {
+                        ui.label("Removing a pair keeps both nets. Undo restores the pair and its class memberships.");
+                    }
                     if edit.selected.is_none() && index.as_ref().is_some_and(|index| index.active_unpaired < 2) {
                         ui.label("At least two active unpaired nets are needed to create a new pair.");
                     }
@@ -316,6 +344,9 @@ impl PcbApp {
             }
         } else if current && open_review {
             edit.review = Some(review::Review::default());
+            ctx.request_repaint();
+        } else if current && open_classes && !edit.changed() {
+            edit.classes = Some(classes::ClassEdit::new());
             ctx.request_repaint();
         } else if current && (discard || selected != edit.selected) {
             edit.select(selected);

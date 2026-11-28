@@ -50,6 +50,14 @@ symbols, wires, labels and no-connects carry over; the import refuses, with
 reasons, anything that would change which pins connect, such as KiCad 10 jumper
 pin groups, and lists what it left out. See [KiCad schematic import](docs/schematic/kicad-import.md) (#60).
 
+Differential pairs can be grouped into named pair classes in **Analyze → Rules →
+Differential pairs… → Pair classes…** and through `pair_classes.set`,
+`pair_classes.remove` and read-only `pair_classes.resolve`. Each class can
+reference an ordinary net class and record gap, width and neck dimensions without
+changing routes or copper. The resolver reports where each value came from and
+whether equal-priority values conflict. Pair classes save in `pcbcraft-project/70`
+with `pcbcraft-net-classes/5`; projects without pair classes still use project/68.
+
 Pane headers support explicit up/down and left/right splits, with previews and
 saved orientation. Dragging between panes moves the existing view and collapses
 its old slot. Splitting a pane itself opens another view. Separate Split window

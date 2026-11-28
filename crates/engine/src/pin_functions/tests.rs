@@ -678,6 +678,47 @@ fn pin_function_storage_with_output_recipes_keeps_the_current_header() {
     assert_eq!(encode_documents(decode_documents(&cleared).unwrap()).unwrap(), cleared);
 }
 
+/// Project/70 is a superset of project/68. A pair class beside a pin choice and a designator
+/// lock round-trips all three through the folder and packed codecs. /68 cannot carry pair classes.
+#[test]
+fn pair_classes_with_pin_functions_and_designator_lock_write_project_70() {
+    for board in [false, true] {
+        let mut session = fixture(board);
+        session.apply(SET, &params(&session, json!("ADC_IN"))).unwrap();
+        let class = json!({"class":uuid::Uuid::from_u128(1),"name":"Wide","priority":1,"gap_nm":250000,"pairs":[],
+            "expected_revision":session.revision()});
+        session.apply(crate::net_classes::SET_PAIR_CLASS, &class).unwrap();
+        let project = session.project().unwrap();
+        let placed = &project.symbols()[0];
+        let fields = json!({"symbol":placed.id(),"reference":project.reference(placed),"value":project.value(placed),
+            "designator_locked":true,"expected_revision":session.revision()});
+        session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+        let saved = session.snapshot().unwrap();
+        let docs = encode_documents(saved.clone()).unwrap();
+        let stored: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+        assert_eq!(stored["format"], "pcbcraft-project/70");
+        assert_eq!(stored["net_classes"]["pair_classes"][0]["name"], "Wide");
+        assert_eq!(stored["components"][0]["pin_functions"], json!([{"terminal":"1","function":"ADC_IN"}]));
+        assert_eq!(stored["components"][0]["designator_locked"], true);
+        let reopened = decode_documents(&docs).unwrap();
+        assert_eq!(reopened.net_classes.pair_classes.len(), 1);
+        assert!(ink(&reopened).contains(&"ADC_IN".to_owned()));
+        assert!(reopened.components().next().unwrap().designator_locked());
+        assert_eq!(encode_documents(reopened).unwrap(), docs);
+        assert_eq!(encode_documents(decode_packed(&encode_packed(saved).unwrap()).unwrap().project).unwrap(), docs);
+        for format in ["pcbcraft-project/68", "pcbcraft-project/58", "pcbcraft-project/50"] {
+            let mut entry = stored.clone();
+            entry["format"] = json!(format);
+            let mut malformed = docs.clone();
+            malformed.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+            let error = decode_documents(&malformed).unwrap_err();
+            if format == "pcbcraft-project/68" {
+                assert!(error.contains("pcbcraft-project/70 and a nonempty pair-class catalog require each other."), "{error}");
+            }
+        }
+    }
+}
+
 /// Edits stay on the new draft and symbol formats after removing alternates. Invalid
 /// edits do not advance history; Undo still restores the original snapshot.
 #[test]

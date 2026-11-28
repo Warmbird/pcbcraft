@@ -628,6 +628,16 @@ impl Project {
         graph.step_overview_index(&mut index.builder, budget)
     }
 
+    /// Pair membership pruning changes the catalog allocation, not the ordinary class definitions
+    /// used by net records. Carry a prior proof only when every other input still matches.
+    pub(super) fn carry_net_proof_after_pair_membership_pruning(&self, before: &Self) {
+        let mut proof = RecordsProof::new(&self.net_registry, self);
+        let classes = std::mem::replace(&mut proof.classes, Arc::downgrade(&before.net_classes));
+        if before.net_records_proof.contains(&proof) && self.net_classes.definitions == before.net_classes.definitions {
+            proof.classes = classes;
+            self.net_records_proof.remember(proof);
+        }
+    }
     /// Inspect persistent and revision-derived addresses without promotion, allocation or edits.
     /// Derived membership remains in the ordinary netlist; each row here supplies a typed key.
     /// Explicit differential relationships appear only when stored.

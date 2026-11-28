@@ -198,9 +198,14 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             if !params["version"].is_null() && pcbcraft_engine::command(id).is_some() {
                 command_api::check_version(id, &params["version"], api_version)?;
             }
-            let pair_preview =
-                matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
-                    && params["params"]["dry_run"].as_bool() == Some(true);
+            let pair_preview = matches!(
+                id,
+                pcbcraft_engine::nets::CREATE_PAIR
+                    | pcbcraft_engine::nets::UPDATE_PAIR
+                    | pcbcraft_engine::nets::REMOVE_PAIR
+                    | pcbcraft_engine::net_classes::SET_PAIR_CLASS
+                    | pcbcraft_engine::net_classes::REMOVE_PAIR_CLASS
+            ) && params["params"]["dry_run"].as_bool() == Some(true);
             if params["inspect"].as_bool() == Some(false)
                 && !pair_preview
                 && !pcbcraft_engine::is_document_preview(id, &params["params"])
@@ -216,6 +221,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::UNROUTE_CONNECTION
                         | pcbcraft_engine::net_classes::INSPECT
                         | pcbcraft_engine::net_classes::RESOLVE
+                        | pcbcraft_engine::net_classes::RESOLVE_PAIR_CLASS
                         | pcbcraft_engine::part_groups::INSPECT
                         | pcbcraft_engine::part_groups::INSPECT_GROUPS
                         | pcbcraft_engine::PREVIEW_UPDATE

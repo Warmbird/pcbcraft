@@ -10,6 +10,7 @@ use std::sync::Arc;
 mod appearance;
 mod codec;
 mod numbering;
+mod pair_classes;
 mod pair_commands;
 mod pair_proposal;
 mod pairs;

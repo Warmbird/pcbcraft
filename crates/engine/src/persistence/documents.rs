@@ -43,8 +43,10 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 /// Bound directory metadata as well as payload allocation.
 pub const MAX_DOCUMENTS: usize = 4096;
-/// The sole project entry-point version emitted by the native writer.
+/// The default entry-point version for projects without differential pair classes.
 pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/68";
+/// The current layout with a required differential pair class catalog.
+pub(super) const PAIR_CLASS_PROJECT_FORMAT: &str = "pcbcraft-project/70";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -229,7 +231,8 @@ impl ProjectDocument {
             | PRE_APPEARANCE_PROJECT_FORMAT
             | LEGACY_APPEARANCE_PROJECT_FORMAT
             | PRE_INTENT_PROJECT_FORMAT
-            | CURRENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | CURRENT_PROJECT_FORMAT
+            | PAIR_CLASS_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -492,19 +495,20 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
-    let current_format = project.format == CURRENT_PROJECT_FORMAT;
+    let pair_class_format = project.format == PAIR_CLASS_PROJECT_FORMAT;
+    let current_format = pair_class_format || project.format == CURRENT_PROJECT_FORMAT;
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
         Some(bytes) if current_format => {
             crate::library::sources::lifecycle::Assessments::decode(bytes).map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
         }
-        Some(_) => return Err(format!("{LIFECYCLE_PATH} requires {CURRENT_PROJECT_FORMAT}.")),
+        Some(_) => return Err(format!("{LIFECYCLE_PATH} requires {CURRENT_PROJECT_FORMAT} or {PAIR_CLASS_PROJECT_FORMAT}.")),
         None => Default::default(),
     };
     let legacy_appearance = project.format == LEGACY_APPEARANCE_PROJECT_FORMAT;
     let pre_intent = project.format == PRE_INTENT_PROJECT_FORMAT;
     let supports_appearance = current_format || pre_intent || legacy_appearance;
     let canonical_instances = match project.format.as_str() {
-        CURRENT_PROJECT_FORMAT => Some(CURRENT_INSTANCES_FORMAT),
+        CURRENT_PROJECT_FORMAT | PAIR_CLASS_PROJECT_FORMAT => Some(CURRENT_INSTANCES_FORMAT),
         PRE_INTENT_PROJECT_FORMAT => Some(PRE_INTENT_INSTANCES_FORMAT),
         PRE_RECIPE_PROJECT_FORMAT | PRE_APPEARANCE_PROJECT_FORMAT | LEGACY_APPEARANCE_PROJECT_FORMAT => Some(PRE_APPEARANCE_INSTANCES_FORMAT),
         _ => None,
@@ -518,7 +522,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || project.output_recipes.as_ref().is_some_and(Vec::is_empty)
     {
         return Err(
-            "project.json: output_recipes requires project format 47, 57, 60, 62, 63 or 68 and a nonempty array; formats 47, 57 and 60 require it."
+            "project.json: output_recipes requires project format 47, 57, 60, 62, 63, 68 or 70 and a nonempty array; formats 47, 57 and 60 require it."
                 .into(),
         );
     }
@@ -616,11 +620,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let mut net_classes = project.net_classes.take();
     if let Some(catalog) = &mut net_classes {
+        catalog.definitions.sort_by_key(|class| class.id);
         catalog.validate()?;
-        if catalog.definitions.is_empty() {
+        if catalog.definitions.is_empty() && catalog.pair_classes.is_empty() {
             return Err("Empty net-class catalogs must be omitted.".into());
         }
-        catalog.definitions.sort_by_key(|class| class.id);
+    }
+    if pair_class_format != net_classes.as_ref().is_some_and(|catalog| !catalog.pair_classes.is_empty()) {
+        return Err(format!("{ENTRY_POINT}: {PAIR_CLASS_PROJECT_FORMAT} and a nonempty pair-class catalog require each other."));
     }
     if !no_connect_format && project.components.iter().any(|part| part.no_connects.is_some()) {
         return Err(format!("{ENTRY_POINT}: no_connects are not allowed in {incoming_format}."));
@@ -852,7 +859,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let net_intent = stored_registry.is_some_and(crate::nets::Registry::has_authored_intent);
     let class_intent = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_authored_intent);
     if !current_format && (net_intent || class_intent) {
-        return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
+        return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT} or {PAIR_CLASS_PROJECT_FORMAT}."));
     }
     let has_numbers = stored_registry.is_some_and(crate::nets::Registry::has_generated_numbers);
     if !supports_part_groups {
@@ -1785,6 +1792,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if let Some(records) = instance_records {
         project_data.install_sheet_instances(records)?;
     }
+    project_data.validate_pair_memberships()?;
     if class_intent {
         for class in &project_data.net_classes.definitions {
             class
@@ -1918,7 +1926,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = CURRENT_PROJECT_FORMAT;
+    const NEWEST: &'static str = PAIR_CLASS_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2379,6 +2387,8 @@ impl DocumentsEncoder {
                         return Err("Schematic package choices require a project without a board.".into());
                     }
                     p.net_classes.validate()?;
+                    p.validate_pair_memberships()?;
+                    let has_pair_classes = !p.net_classes.pair_classes.is_empty();
                     let has_classes = !p.net_classes.definitions.is_empty();
                     if self.header.has_bindings && !has_classes {
                         return Err("Net class assignments require their class catalog.".into());
@@ -2411,18 +2421,27 @@ impl DocumentsEncoder {
                     if !p.lifecycle.is_empty() {
                         self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
                     }
-                    write!(self.bytes, "{{\n  \"format\": \"{CURRENT_PROJECT_FORMAT}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
+                    let format = if has_pair_classes { PAIR_CLASS_PROJECT_FORMAT } else { CURRENT_PROJECT_FORMAT };
+                    write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
                     writeln!(self.bytes, "  \"numeric_id_high_water\": {high_water},").map_err(|e| e.to_string())?;
                     writeln!(self.bytes, "  \"layout_root\": {},", json(&layout.root)?).map_err(|e| e.to_string())?;
                     writeln!(self.bytes, "  \"boards\": {},", json(&records)?).map_err(|e| e.to_string())?;
-                    if has_classes {
-                        // At most 256 bounded definitions, each on its own line for Git diffs.
-                        self.bytes.extend_from_slice(b"  \"net_classes\": {\n    \"format\": \"pcbcraft-net-classes/1\",\n    \"definitions\": [\n");
+                    if has_classes || has_pair_classes {
+                        // Put each bounded definition on its own line for Git diffs.
+                        writeln!(self.bytes, "  \"net_classes\": {{\n    \"format\": \"{}\",\n    \"definitions\": [", p.net_classes.format)
+                            .map_err(|e| e.to_string())?;
                         for (index, class) in p.net_classes.definitions.iter().enumerate() {
                             let comma = if index + 1 == p.net_classes.definitions.len() { "" } else { "," };
                             writeln!(self.bytes, "      {}{comma}", json(class)?).map_err(|e| e.to_string())?;
+                        }
+                        if has_pair_classes {
+                            self.bytes.extend_from_slice(b"    ],\n    \"pair_classes\": [\n");
+                            for (index, class) in p.net_classes.pair_classes.iter().enumerate() {
+                                let comma = if index + 1 == p.net_classes.pair_classes.len() { "" } else { "," };
+                                writeln!(self.bytes, "      {}{comma}", json(class)?).map_err(|e| e.to_string())?;
+                            }
                         }
                         self.bytes.extend_from_slice(b"    ]\n  },\n");
                     }

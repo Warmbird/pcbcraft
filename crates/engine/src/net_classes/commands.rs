@@ -50,7 +50,8 @@ impl Session {
             if catalog.get(id).is_none() {
                 return Err(CommandError::NotFound("Unknown net class.".into()));
             }
-            let referenced = registry.records.iter().any(|record| record.class_bindings.iter().any(|binding| binding.class == id));
+            let referenced = registry.records.iter().any(|record| record.class_bindings.iter().any(|binding| binding.class == id))
+                || catalog.pair_classes.iter().any(|class| class.net_class == Some(id));
             if let Some(value) = params.get("rebind") {
                 let replacement: Uuid = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
                 if replacement == id || catalog.get(replacement).is_none() {
@@ -65,9 +66,14 @@ impl Session {
                     record.class_bindings.sort();
                     record.class_bindings.dedup();
                 }
+                for class in &mut catalog.pair_classes {
+                    if class.net_class == Some(id) {
+                        class.net_class = Some(replacement);
+                    }
+                }
             } else if referenced {
                 return Err(CommandError::InvalidParams(
-                    "The class has current or retained net assignments; explicitly rebind it before removal.".into(),
+                    "The class has current or retained assignments or pair-class references; explicitly rebind it before removal.".into(),
                 ));
             }
             catalog.definitions.retain(|class| class.id != id);

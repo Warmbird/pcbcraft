@@ -174,7 +174,7 @@ impl Fragment {
 
     /// Keep only captured sheets, their live components and exact package intent. This shared
     /// boundary excludes board placements and unrelated project assets for flat/tree captures.
-    /// Persistent net IDs and project-owned part groups stay with the source; pasted named
+    /// Persistent net IDs, pair classes and project-owned part groups stay with the source; pasted named
     /// networks receive destination IDs and duplicated parts start without group membership.
     /// Internal sheet remapping retains intent already qualified by the enclosing capture.
     fn captured(
@@ -187,7 +187,7 @@ impl Fragment {
         let components: BTreeSet<_> = sheets.iter().flat_map(|s| s.symbols.iter().map(|s| s.component)).collect();
         let symbols: BTreeSet<_> = sheets.iter().flat_map(|s| s.symbols.iter().map(|s| s.ordinal)).collect();
         let mut fragment = project.clone();
-        fragment.net_registry = Arc::default();
+        omit_registry_for_clipboard_codec(&mut fragment);
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
@@ -682,6 +682,15 @@ impl Session {
     }
 }
 
+/// Strip registry-owned data only from a disposable codec input. Pair classes cannot
+/// travel without their pairs; ordinary net-class definitions keep their own format.
+fn omit_registry_for_clipboard_codec(project: &mut Project) {
+    project.net_registry = Arc::default();
+    if !project.net_classes.pair_classes.is_empty() {
+        project.net_classes = Arc::new(crate::net_classes::Catalog { definitions: project.net_classes.definitions.clone(), ..Default::default() });
+    }
+}
+
 /// Adopt required marker metadata and validate disposable geometry/assets before publication.
 /// Placement prepares metadata for copied locks. Return the adopted candidate so the codec
 /// and transaction inspect the same occurrence IDs.
@@ -692,7 +701,7 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     project.prepare_no_connect_metadata().map_err(invalid)?;
     crate::board::zones::validate(&project).map_err(invalid)?;
     let mut geometry = project.clone();
-    geometry.net_registry = Arc::default();
+    omit_registry_for_clipboard_codec(&mut geometry);
     Arc::make_mut(&mut geometry.board).zones.clear();
     let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
