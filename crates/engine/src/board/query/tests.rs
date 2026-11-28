@@ -446,10 +446,10 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
         texts.push(format!("net != {}", json!(name)));
     }
     let rows = |session: &Session| -> Vec<Result<BTreeSet<ObjectMatch>, Error>> {
-        texts.iter().map(|text| session.query_board_objects(board, text).map(|read| read.objects.into_iter().collect())).collect()
+        texts.iter().map(|text| session.query_board_objects(board, text).map(|read| read.objects().iter().copied().collect())).collect()
     };
     let on_net = |session: &Session| -> BTreeSet<ObjectMatch> {
-        session.query_board_objects(board, &format!("net = {}", json!(net))).unwrap().objects.into_iter().collect()
+        session.query_board_objects(board, &format!("net = {}", json!(net))).unwrap().objects().iter().copied().collect()
     };
     let via = |id| ObjectMatch { kind: ObjectKind::Via, id };
     let revision = session.revision();
