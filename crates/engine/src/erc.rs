@@ -8,13 +8,15 @@
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
 //! `schematic.check_no_connects` response stay as they were. The second rule reports net name
 //! conflicts ([`net_names`]) and leaves the name connectivity resolved untouched. The third
-//! reports label names that differ only in case or are both local and global ([`label_names`]).
+//! reports label names that differ only in case or are both local and global ([`label_names`]),
+//! and, when its severity is raised from the default `ignore`, a global label used only once.
+//! Severities a run uses are part of its report.
 
 pub mod label_names;
 pub mod net_names;
 
 use crate::{CommandError, Project, Session, no_connect};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -23,19 +25,56 @@ pub const RUN: &str = "schematic.run_erc";
 /// Read the session's latest report and whether it still matches the current revision.
 pub const REPORT: &str = "schematic.erc_report";
 
+/// How a configurable finding rule is reported. `Ignore` skips it entirely.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    #[default]
+    Ignore,
+    Warning,
+    Error,
+}
+
+impl Severity {
+    /// The finding's severity text, or `None` when the rule is ignored.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Ignore => None,
+            Self::Warning => Some("warning"),
+            Self::Error => Some("error"),
+        }
+    }
+}
+
+/// Severities for the configurable finding rules, given to `schematic.run_erc` as
+/// `severities`. Each omitted rule keeps its default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Severities {
+    /// A global label whose name no other global label or power symbol uses. Default: ignore.
+    #[serde(default)]
+    pub lone_global_label: Severity,
+}
+
 /// One registered rule: a stable machine identity, a display title and its evaluator.
 pub struct Rule {
     /// Stable rule identity; never reused for a different check.
     pub id: &'static str,
     /// Plain label for reports and the editor.
     pub title: &'static str,
-    evaluate: fn(&Project, u64) -> RuleResult,
+    evaluate: fn(&Project, u64, &Severities) -> RuleResult,
 }
 
 impl Rule {
-    /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
+    /// Evaluate only this rule on `project`, stamped with `revision`, at default severities.
+    /// Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        (self.evaluate)(project, revision)
+        self.evaluate_with(project, revision, &Severities::default())
+    }
+
+    /// Evaluate only this rule with the given severities. Read-only.
+    pub fn evaluate_with(&self, project: &Project, revision: u64, severities: &Severities) -> RuleResult {
+        (self.evaluate)(project, revision, severities)
     }
 }
 
@@ -57,18 +96,18 @@ pub fn rules() -> &'static [Rule] {
 }
 
 /// Reuse the existing focused evaluator; its report, keys and limits are unchanged.
-fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
+fn no_connect_rule(project: &Project, revision: u64, _severities: &Severities) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
 /// Report net name conflicts over the whole project; the revision is stamped on the run.
-fn net_names_rule(project: &Project, _revision: u64) -> RuleResult {
+fn net_names_rule(project: &Project, _revision: u64, _severities: &Severities) -> RuleResult {
     RuleResult::NetNames(project.check_net_names())
 }
 
 /// Report label name conflicts over the whole project; the revision is stamped on the run.
-fn label_names_rule(project: &Project, _revision: u64) -> RuleResult {
-    RuleResult::LabelNames(project.check_label_names())
+fn label_names_rule(project: &Project, _revision: u64, severities: &Severities) -> RuleResult {
+    RuleResult::LabelNames(project.check_label_names_with(severities))
 }
 
 /// The output of one rule, in that rule's existing result shape.
@@ -137,12 +176,14 @@ pub struct RuleRun {
     pub result: RuleResult,
 }
 
-/// One on-demand run over a single project snapshot. Two runs on the same revision serialize
-/// to identical bytes: rules follow registry order and each rule orders its own findings.
+/// One on-demand run over a single project snapshot. Runs on the same revision with equal
+/// severities serialize identically: rules follow registry order and each rule orders its findings.
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub project: uuid::Uuid,
     pub revision: u64,
+    /// The severities this run used, defaults included.
+    pub severities: Severities,
     pub rules: Vec<RuleRun>,
     pub total_findings: usize,
 }
@@ -180,17 +221,23 @@ impl Report {
     }
 }
 
-/// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
+/// Evaluate every registered rule on `project`, stamped with `revision`, at default
+/// severities. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
+    run_with(project, revision, Severities::default())
+}
+
+/// Evaluate every registered rule with the given severities. Read-only.
+pub fn run_with(project: &Project, revision: u64, severities: Severities) -> Report {
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = rule.evaluate(project, revision);
+            let result = rule.evaluate_with(project, revision, &severities);
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
-    Report { project: project.id(), revision, rules, total_findings }
+    Report { project: project.id(), revision, severities, rules, total_findings }
 }
 
 impl Session {
@@ -203,10 +250,16 @@ impl Session {
         Some((report, status))
     }
 
-    /// Run the registry on the current revision and keep the result. Changes no project state,
-    /// history or revision; the caller has already checked scope and parameters.
-    pub(crate) fn run_erc(&mut self) -> Result<(), CommandError> {
-        let report = run(self.open_project()?, self.revision());
+    /// Run the registry on the current revision with the optional `severities` parameter and
+    /// keep the result. Changes no project state, history or revision; the caller has already
+    /// checked scope, and the catalog has validated the parameter's shape.
+    pub(crate) fn run_erc(&mut self, params: &Value) -> Result<(), CommandError> {
+        let severities = match params.get("severities") {
+            Some(value) => Severities::deserialize(value)
+                .map_err(|_| CommandError::InvalidParams("`severities` must map configurable rules to ignore, warning or error".into()))?,
+            None => Severities::default(),
+        };
+        let report = run_with(self.open_project()?, self.revision(), severities);
         self.erc = Some(Arc::new(report));
         Ok(())
     }

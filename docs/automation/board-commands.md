@@ -151,12 +151,16 @@ preserved and remain reportable.
 
 `schematic.run_erc` runs every rule in the ERC registry in a fixed order and
 keeps the result as the session's ERC report. Both ERC commands require an
-open project, take no parameters, work with `inspect:false` and do not change
-project data, revision or undo history. A successful run returns `revision`,
-`status` (set to `"current"`) and `erc_report`.
+open project, work with `inspect:false` and do not change project data,
+revision or undo history. A run accepts an optional `severities` object, for
+example `{"severities":{"lone_global_label":"warning"}}`. The rule accepts
+`ignore` (default), `warning` or `error`. Leaving out the object or its rule
+uses the default; unknown rule names or values are rejected without replacing
+the previous report. `schematic.erc_report` takes no parameters. A successful
+run returns `revision`, `status` (set to `"current"`) and `erc_report`.
 
 The `erc_report` object contains `project`, the `revision` it ran on,
-`total_findings` and a `rules` array. Each entry has a stable `rule` id,
+`severities` (including defaults), `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
 The rules run in this order:
 
@@ -183,13 +187,16 @@ The rules run in this order:
   authored names (labels or power symbols) with the same Unicode-lowercased
   spelling, such as `CLK` and `clk`. `local_global_same_name` reports an exact
   spelling used by both local and global labels; it lists those labels, not
-  power symbols. Neither warning requires a wired connection. The `key` is the
-  rule ID followed by `/` and the escaped lowercase spelling (case-only) or
-  exact spelling (local/global), using the same escaping as `net_names`.
-  The names, placements, totals and detail limits use the same conventions as
-  `net_names`.
+  power symbols. When enabled, `lone_global_label` identifies one global label
+  by sheet and object ID if no other global label or power symbol uses its
+  exact spelling. Local labels don't count, and a differently cased spelling
+  is not a match. These rules don't require a wired connection. The `key` is
+  the rule ID followed by `/` and the escaped lowercase spelling (case-only)
+  or exact spelling (local/global and lone global), using the same escaping
+  as `net_names`. The names, placements, totals and detail limits use the
+  same conventions as `net_names`.
 
-Two runs on one revision return identical bytes.
+Two runs on one revision with equal severities return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or

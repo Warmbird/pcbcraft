@@ -13358,7 +13358,22 @@
     "schematic.run_erc": {
       "params": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "severities": {
+            "additionalProperties": false,
+            "properties": {
+              "lone_global_label": {
+                "enum": [
+                  "ignore",
+                  "warning",
+                  "error"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
         "required": [],
         "type": "object"
       }

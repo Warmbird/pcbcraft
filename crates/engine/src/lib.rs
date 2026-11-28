@@ -118,6 +118,8 @@ enum ParamKind {
     ClipboardText,
     ClipboardHierarchyObjects,
     ReferencePolicy,
+    /// Severities for configurable ERC finding rules.
+    ErcSeverities,
     CreateBoard,
     PartMetadata,
     /// Bulk component edit rows, one per `component-N`.
@@ -300,6 +302,11 @@ impl ParamKind {
             }
             Self::ClipboardText => json!({"type":"string","maxLength":clipboard::MAX_BYTES}),
             Self::ReferencePolicy => json!({"type":"string","enum":["renumber","preserve"]}),
+            Self::ErcSeverities => json!({
+                "type":"object",
+                "properties":{"lone_global_label":{"type":"string","enum":["ignore","warning","error"]}},
+                "additionalProperties":false
+            }),
             Self::CreateBoard => json!({"type":"boolean"}),
             Self::PartMetadata => schematic::fields::metadata_schema(),
             Self::PartFieldEdits => part_instances::fields::edits_schema(),
@@ -558,6 +565,8 @@ impl ParamKind {
             Self::ReferencePolicy if matches!(value.as_str(), Some("renumber" | "preserve")) => Ok(()),
             Self::ClipboardText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::ReferencePolicy => Err("must be renumber or preserve"),
+            Self::ErcSeverities if value.is_object() && serde_json::from_value::<erc::Severities>(value.clone()).is_ok() => Ok(()),
+            Self::ErcSeverities => Err("must map lone_global_label to ignore, warning or error"),
             Self::CreateBoard if value.is_boolean() => Ok(()),
             Self::CreateBoard => Err("must be a boolean"),
             Self::TextLayout => serde_json::from_value::<schematic::fields::Layout>(value.clone())
@@ -1206,7 +1215,12 @@ const CATALOG: &[Command] = &[
         id: erc::RUN,
         title: "Run ERC",
         summary: "Run every registered electrical rule on the current revision and keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
-        params: &[],
+        params: &[Param {
+            name: "severities",
+            required: false,
+            kind: ParamKind::ErcSeverities,
+            summary: "Severity per configurable rule: lone_global_label is ignore (default), warning or error",
+        }],
     },
     Command {
         id: erc::REPORT,
@@ -4630,7 +4644,7 @@ impl Session {
             no_connect::CHECK | erc::REPORT => {
                 self.open_project()?;
             }
-            erc::RUN => self.run_erc()?,
+            erc::RUN => self.run_erc(params)?,
             net_classes::CREATE | net_classes::UPDATE | net_classes::REMOVE => self.edit_net_class(id, params)?,
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;

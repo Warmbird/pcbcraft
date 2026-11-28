@@ -266,8 +266,11 @@ dialog hides its rows and says the schematic changed until you choose **Run agai
 MCP reads the same report. ERC runs three rules: the no-connect check, a net
 name check that warns when one net carries more than one label or power name, and
 a label name check for names that differ only in case or are used by both a local
-and a global label; it does not implement type-conflict or power-driver checks.
-See the [identity and storage contract](schematic/no-connect-markers.md).
+and a global label. To report a global label with no same-name global label or
+power symbol, set **Lone global label** to **Warning** or **Error** and choose
+**Run again**. The default is **Ignore**; the choice is not saved in the project.
+ERC does not yet implement type-conflict or power-driver checks. See the
+[identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
 

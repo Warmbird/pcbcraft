@@ -1296,3 +1296,37 @@ fn erc_dialog_lists_a_case_only_label_conflict() {
     assert_eq!(h.state().views.active.schematic.selection.single_net_label(), Some(ids[1]), "the CLK label is selected");
     assert_eq!(h.state().session.revision(), revision);
 }
+
+/// The dialog starts at Ignore, applies a new severity on Run again, and navigates to the
+/// finding without publishing an edit or replacing the shared report on selection alone.
+#[test]
+fn erc_dialog_reruns_with_the_selected_lone_label_severity() {
+    use pcbcraft_engine::{erc::Severity, net_labels};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let sheet = app.session.project().unwrap().sheet_target().id();
+    app.run(net_labels::ADD, &json!({"sheet":sheet,"name":"SPARE","style":"global","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let id = app.session.project().unwrap().net_labels().last().unwrap().id;
+    let revision = app.session.revision();
+    let snapshot = app.session.snapshot().unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let ignored = h.state().session.erc_report().unwrap().0;
+    assert_eq!(ignored.severities.lone_global_label, Severity::Ignore);
+    h.get_by_label("No problems found.");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Lone global label").click();
+    h.run();
+    click(&mut h, "Warning");
+    assert!(Arc::ptr_eq(&ignored, &h.state().session.erc_report().unwrap().0));
+    click(&mut h, "Run again");
+    let raised = h.state().session.erc_report().unwrap().0;
+    assert_eq!(raised.severities.lone_global_label, Severity::Warning);
+    h.get_by_label("name SPARE · Warning: Global label used only once");
+    click(&mut h, "Show name SPARE");
+    assert_eq!(h.state().views.active.schematic.selection.single_net_label(), Some(id));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}

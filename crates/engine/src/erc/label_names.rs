@@ -1,15 +1,21 @@
 //! Label name conflicts: authored names that look alike but do not connect as intended.
 //!
-//! Two project-wide rules, independent of wiring:
+//! Project-wide rules, independent of wiring:
 //! - `case_only_names`: two or more authored names (labels or power symbols) that are equal
 //!   after Unicode lowercasing (`str::to_lowercase`) but differ in their bytes, such as `CLK`
 //!   and `clk`. Names never connect by case, so these are usually a typing mistake.
 //! - `local_global_same_name`: one name used by at least one local label and at least one
 //!   global label. A local label only joins its own sheet, so the two may not be the same net.
+//! - `lone_global_label`: a global label whose exact name no other global label or power
+//!   symbol in the project uses. Ignored by default; a run's
+//!   [`Severities`] can report it as a warning or an error.
 //!
-//! Both only report; they never change connectivity or which name a net shows.
+//! All only report; they never change connectivity or which name a net shows.
 
-use super::net_names::{self, MAX_FINDINGS, MAX_NAMES, NameUse, Placement, Source};
+use super::{
+    Severities,
+    net_names::{self, MAX_FINDINGS, MAX_NAMES, NameUse, Placement, Source},
+};
 use crate::Project;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -18,6 +24,8 @@ use std::collections::BTreeMap;
 pub const CASE_ONLY: &str = "case_only_names";
 /// Finding rule for one name used by both a local and a global label.
 pub const LOCAL_GLOBAL: &str = "local_global_same_name";
+/// Finding rule for a global label whose name is used nowhere else at global scope.
+pub const LONE_GLOBAL: &str = "lone_global_label";
 
 /// One label name conflict. Keys come from the names involved, never report ordering.
 #[derive(Clone, Debug, Serialize)]
@@ -40,15 +48,21 @@ pub struct Report {
 }
 
 /// Build one bounded finding from names in byte order.
-fn finding<'a>(rule: &'static str, key: &str, names: impl ExactSizeIterator<Item = (&'a str, Vec<&'a Placement>)>, truncated: &mut bool) -> Finding {
+fn finding<'a>(
+    (rule, severity): (&'static str, &'static str),
+    key: &str,
+    names: impl ExactSizeIterator<Item = (&'a str, Vec<&'a Placement>)>,
+    truncated: &mut bool,
+) -> Finding {
     let total_names = names.len();
     let names = names.take(MAX_NAMES).map(|(name, placements)| net_names::name_use(name, placements, truncated)).collect::<Vec<_>>();
     *truncated |= total_names > names.len();
-    Finding { key: format!("{rule}/{}", crate::nets::display::token(key)), rule, severity: "warning", names, total_names }
+    Finding { key: format!("{rule}/{}", crate::nets::display::token(key)), rule, severity, names, total_names }
 }
 
-/// Report case-only and local/global name conflicts over every sheet, sorted by key.
-fn evaluate(project: &Project) -> Report {
+/// Report case-only, local/global and (unless ignored) lone global label findings over every
+/// sheet, sorted by key.
+fn evaluate(project: &Project, severities: &Severities) -> Report {
     let anchors = net_names::authored_names(project);
     let mut by_name = BTreeMap::<&str, Vec<&Placement>>::new();
     for (name, placement) in anchors.values() {
@@ -63,15 +77,26 @@ fn evaluate(project: &Project) -> Report {
     for (fold, names) in &folded {
         if names.len() > 1 {
             let uses = names.iter().map(|name| (*name, by_name[name].clone()));
-            findings.push(finding(CASE_ONLY, fold, uses, &mut truncated));
+            findings.push(finding((CASE_ONLY, "warning"), fold, uses, &mut truncated));
         }
     }
+    let lone_severity = severities.lone_global_label.label();
     for (name, placements) in &by_name {
-        let labels = placements.iter().copied().filter(|at| at.source != Source::Power).collect::<Vec<_>>();
-        let local = labels.iter().any(|at| at.source == Source::Local);
-        let global = labels.iter().any(|at| at.source == Source::Global);
+        let local = placements.iter().any(|at| at.source == Source::Local);
+        let global = placements.iter().any(|at| at.source == Source::Global);
         if local && global {
-            findings.push(finding(LOCAL_GLOBAL, name, std::iter::once((*name, labels)), &mut truncated));
+            let labels = placements.iter().copied().filter(|at| at.source != Source::Power).collect();
+            findings.push(finding((LOCAL_GLOBAL, "warning"), name, std::iter::once((*name, labels)), &mut truncated));
+        }
+        // A power symbol is also a global use. A second global use rules out a lone label.
+        if let Some(severity) = lone_severity {
+            let mut scoped = placements.iter().copied().filter(|at| at.source != Source::Local);
+            if let Some(only) = scoped.next()
+                && only.source == Source::Global
+                && scoped.next().is_none()
+            {
+                findings.push(finding((LONE_GLOBAL, severity), name, std::iter::once((*name, vec![only])), &mut truncated));
+            }
         }
     }
     findings.sort_by(|a, b| a.key.cmp(&b.key));
@@ -83,9 +108,15 @@ fn evaluate(project: &Project) -> Report {
 
 impl Project {
     /// Report names that differ only in case, and names used by both a local and a global
-    /// label, over the whole project. Read-only.
+    /// label, over the whole project, at default severities (lone global labels ignored).
+    /// Read-only.
     pub fn check_label_names(&self) -> Report {
-        evaluate(self)
+        self.check_label_names_with(&Severities::default())
+    }
+
+    /// The same check with the given severities for its configurable rules. Read-only.
+    pub fn check_label_names_with(&self, severities: &Severities) -> Report {
+        evaluate(self, severities)
     }
 }
 

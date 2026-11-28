@@ -12,16 +12,17 @@ use serde_json::json;
 use std::sync::Arc;
 
 /// Findings always come from the session's report, the same results MCP reads. The
-/// dialog keeps only its source view and a report-specific index into those findings.
+/// dialog keeps a source view, an index into those findings, and an optional severity for its next run.
 #[derive(Debug)]
 pub(super) struct Inspection {
     source: ViewInput,
     name_rows: Option<(Arc<erc::Report>, NetNameIndex)>,
+    next_lone_label: Option<erc::Severity>,
 }
 
 impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
-        Self { source, name_rows: None }
+        Self { source, name_rows: None, next_lone_label: None }
     }
 
     /// Build at most once for each current report; reruns can replace it at the same revision.
@@ -35,6 +36,23 @@ impl Inspection {
         }
         self.name_rows.as_ref().map(|(_, index)| index)
     }
+}
+
+/// Select the severity for the next run without changing the document or the kept report.
+fn lone_label_severity_choice(ui: &mut Ui, severity: &mut erc::Severity) {
+    use erc::Severity;
+    let text = match *severity {
+        Severity::Ignore => "Ignore",
+        Severity::Warning => "Warning",
+        Severity::Error => "Error",
+    };
+    controls::Choice::from_label("Lone global label").selected_text(text).show_ui(ui, |ui| {
+        for (value, label) in [(Severity::Ignore, "Ignore"), (Severity::Warning, "Warning"), (Severity::Error, "Error")] {
+            if pcbcraft_chrome::MenuItem::new(label).choice(*severity == value).show(ui) {
+                *severity = value;
+            }
+        }
+    });
 }
 
 /// Report navigation carries a sheet-local selection, independently of which marker kind owns it.
@@ -318,6 +336,7 @@ fn rule_label(rule: &str) -> &'static str {
         net_names::MULTIPLE_NAMES => "Net has more than one name",
         label_names::CASE_ONLY => "Names differ only in case",
         label_names::LOCAL_GLOBAL => "Same name used by local and global labels",
+        label_names::LONE_GLOBAL => "Global label used only once",
         _ => "Unconnected pin",
     }
 }
@@ -390,7 +409,12 @@ impl PcbApp {
     fn show_label_name_row(ui: &mut Ui, finding: &label_names::Finding, can_navigate: bool) -> Option<Navigation> {
         let names = finding.names.iter().map(|usage| usage.name.as_str()).collect::<Vec<_>>().join(", ");
         let label = format!("{} {names}", if finding.names.len() > 1 { "names" } else { "name" });
-        let description = format!("{label} · {}", rule_label(finding.rule));
+        let rule = rule_label(finding.rule);
+        let description = match (finding.rule, finding.severity) {
+            (label_names::LONE_GLOBAL, "error") => format!("{label} · Error: {rule}"),
+            (label_names::LONE_GLOBAL, _) => format!("{label} · Warning: {rule}"),
+            _ => format!("{label} · {rule}"),
+        };
         ui.add(egui::Label::new(&description).truncate()).on_hover_text(description);
         let at = finding.names.iter().find_map(|usage| usage.placements.first());
         let show = ui.add_enabled_ui(can_navigate && at.is_some(), |ui| controls::button(ui, format!("Show {label}"))).inner;
@@ -455,6 +479,8 @@ impl PcbApp {
         let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
         let current_run = ran.as_ref().filter(|_| current).map(|(report, _)| report);
         let names = current_run.and_then(|report| report.net_names());
+        let used_lone_label = ran.as_ref().map_or(erc::Severity::Ignore, |(report, _)| report.severities.lone_global_label);
+        let mut next_lone_label = inspection.next_lone_label.unwrap_or(used_lone_label);
         let name_index = inspection.name_index(current_run);
         let labels = current_run.and_then(|report| report.label_names());
         let rows = report.map(|report| self.no_connect_rows(report)).unwrap_or_default();
@@ -514,6 +540,12 @@ impl PcbApp {
                     labels.total_findings
                 ));
             }
+            ui.add_enabled_ui(input.is_some(), |ui| {
+                lone_label_severity_choice(ui, &mut next_lone_label);
+            });
+            if next_lone_label != used_lone_label {
+                ui.label(shell::dim("Run again to apply the selected severity."));
+            }
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 let start = range.start.min(rows.len());
@@ -563,8 +595,10 @@ impl PcbApp {
                 close = controls::button(ui, "Close").clicked();
             });
         });
+        inspection.next_lone_label = (next_lone_label != used_lone_label).then_some(next_lone_label);
         if rerun && input.is_some() {
-            self.run(erc::RUN, &json!({}));
+            self.run(erc::RUN, &json!({"severities":{"lone_global_label":next_lone_label}}));
+            inspection.next_lone_label = None;
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }

@@ -183,10 +183,10 @@ fn close_project_discards_erc_report_before_new_project() -> Result<(), CommandE
     Ok(())
 }
 
-/// Both commands need an open project and refuse parameters, like the focused check, and a
-/// refused run leaves the kept report exactly as it was.
+/// Both commands need an open project and refuse unrecognized parameters. A refused run
+/// leaves the kept report exactly as it was.
 #[test]
-fn erc_commands_need_a_project_and_take_no_parameters() {
+fn erc_commands_need_a_project_and_reject_unknown_parameters() {
     let mut s = Session::default();
     for id in [RUN, REPORT] {
         let err = s.execute(id, &json!({})).unwrap_err();
