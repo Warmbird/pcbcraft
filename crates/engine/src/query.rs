@@ -47,6 +47,21 @@ pub enum Predicate {
     Text { field: TextField, comparison: Comparison, value: String },
     StringProperty { property: String, comparison: Comparison, value: String },
     Number { property: String, comparison: Comparison, value: String },
+    Area { relation: AreaRelation, rect: Rectangle },
+}
+
+/// Full containment or any contact with a closed query area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AreaRelation {
+    Inside,
+    Touching,
+}
+
+/// A nonempty axis-aligned area in integer nanometers. The parser enforces ordered corners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rectangle {
+    pub min_nm: [i64; 2],
+    pub max_nm: [i64; 2],
 }
 
 /// Text-addressed query selectors. A reference names a placed part instance, not a definition.
@@ -85,6 +100,7 @@ pub enum ParseErrorKind {
     InvalidComparison,
     InvalidString,
     InvalidNumber,
+    InvalidArea,
     LimitExceeded,
 }
 
@@ -138,6 +154,7 @@ enum TokenKind<'a> {
     Not,
     Open,
     Close,
+    Comma,
     End,
 }
 
@@ -174,6 +191,7 @@ impl<'a> Parser<'a> {
         let kind = match byte {
             b'(' => TokenKind::Open,
             b')' => TokenKind::Close,
+            b',' => TokenKind::Comma,
             b'=' => TokenKind::Comparison(Comparison::Equal),
             b'!' | b'<' | b'>' => {
                 let equal = bytes.get(self.cursor) == Some(&b'=');
@@ -302,6 +320,10 @@ impl<'a> Parser<'a> {
             self.advance()?;
             return Ok(expression);
         }
+        if matches!(word, "inside" | "touching") {
+            let relation = if word == "inside" { AreaRelation::Inside } else { AreaRelation::Touching };
+            return self.area(start, relation);
+        }
         let field = match word {
             "kind" => Some(TextField::Kind),
             "layer" => Some(TextField::Layer),
@@ -360,6 +382,52 @@ impl<'a> Parser<'a> {
             (Predicate::Number { property, comparison, value }, end)
         };
         Ok(Expression { span: start..end, kind: ExpressionKind::Predicate(predicate) })
+    }
+
+    /// Parse a fixed-arity `inside(rect(...))` or `touching(rect(...))` term. Shape calls
+    /// do not recurse; the same byte and token limits apply as for other predicates.
+    fn area(&mut self, start: usize, relation: AreaRelation) -> Result<Expression, ParseError> {
+        self.advance()?;
+        self.consume(TokenKind::Open, "Expected '(' after the area relation.")?;
+        self.consume(TokenKind::Word("rect"), "Expected 'rect' as the area shape.")?;
+        let shape_offset = self.current.span.start;
+        self.consume(TokenKind::Open, "Expected '(' after 'rect'.")?;
+        let mut coords = [0; 4];
+        for (index, coord) in coords.iter_mut().enumerate() {
+            if index != 0 {
+                self.consume(TokenKind::Comma, "Expected ',' between rectangle coordinates.")?;
+            }
+            *coord = self.area_coordinate()?;
+        }
+        self.consume(TokenKind::Close, "Expected ')' after four rectangle coordinates.")?;
+        let [x_min, y_min, x_max, y_max] = coords;
+        if x_min >= x_max || y_min >= y_max {
+            return Err(error(ParseErrorKind::InvalidArea, shape_offset, "Rectangle minimum must be below maximum on both axes."));
+        }
+        let end = self.current.span.end;
+        self.consume(TokenKind::Close, "Expected ')' after the rectangle.")?;
+        let rect = Rectangle { min_nm: [x_min, y_min], max_nm: [x_max, y_max] };
+        Ok(Expression { span: start..end, kind: ExpressionKind::Predicate(Predicate::Area { relation, rect }) })
+    }
+
+    /// Consume exactly one signed whole nanometer coordinate in the shared board domain.
+    fn area_coordinate(&mut self) -> Result<i64, ParseError> {
+        let coord = match self.current.kind {
+            TokenKind::Number(text) => text.parse::<i64>().ok().filter(|n| (-crate::MAX_CENTER_NM..=crate::MAX_CENTER_NM).contains(n)),
+            _ => None,
+        };
+        let coord =
+            coord.ok_or_else(|| error(ParseErrorKind::InvalidArea, self.current.span.start, "Expected a bounded integer nanometer coordinate."))?;
+        self.advance()?;
+        Ok(coord)
+    }
+
+    /// Consume one fixed grammar token or report its missing position.
+    fn consume(&mut self, token: TokenKind<'_>, message: &str) -> Result<(), ParseError> {
+        if self.current.kind != token {
+            return Err(self.expected(message));
+        }
+        self.advance()
     }
 
     /// Consume quoted text, retaining the token's end before lexing the following token.

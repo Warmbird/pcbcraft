@@ -310,7 +310,8 @@ fn sub_ulp_atan2_arc_participates_in_connectivity_and_shorts() {
 }
 
 /// Teardrop boards (both teardrop-only and arcs+teardrops) keep returning `teardrop::UNSUPPORTED`
-/// across connectivity, ratsnest, short detection and via inspection.
+/// across connectivity, ratsnest, short detection and via inspection. A rectangle query
+/// refuses a stored teardrop instead of returning incomplete straight-copper results.
 #[test]
 fn teardrops_still_refused_in_connectivity_and_short_detection() {
     let mut s = routed_fixture();
@@ -335,6 +336,8 @@ fn teardrops_still_refused_in_connectivity_and_short_detection() {
     };
     s.apply(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]}})).unwrap();
     assert_eq!(view(&s).teardrops().len(), 1);
+    let query = "touching(rect(-1000000, 19000000, 1000000, 21000000))";
+    assert_eq!(s.query_board_objects(view(&s).target, query).unwrap_err(), crate::board::query::Error::UnsupportedTeardrops);
 
     let assert_refused = |v: BoardView<'_>| {
         assert_eq!(v.copper().unwrap_err(), TEARDROP_UNSUPPORTED);

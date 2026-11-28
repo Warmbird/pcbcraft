@@ -56,7 +56,7 @@ fn board_query_refuses_arcs_without_returning_partial_matches() {
     );
     let snapshot = session.snapshot().unwrap();
     let revision = session.revision();
-    for query in ["true", "kind = \"arc\"", "net = \"ACCEPTED\""] {
+    for query in ["true", "kind = \"arc\"", "net = \"ACCEPTED\"", "inside(rect(0, 0, 2000000, 2000000))"] {
         let error = session.query_board_objects(target, query).unwrap_err();
         assert_eq!(error, Error::UnsupportedGeometry);
         assert_eq!(error.to_string(), super::super::arc::UNSUPPORTED);
@@ -204,7 +204,7 @@ fn synthetic_arc_projection_matches_hand_filter() {
     let (nets, intent) = net_catalog(board);
     let accepted = nets.resolve(TextField::Net, "ACCEPTED", 0).unwrap();
     let other = nets.resolve(TextField::Net, "OTHER", 0).unwrap();
-    let mut context = Context { board, layers: Catalog::default(), nets: Some((nets, intent)) };
+    let mut context = Context { board, layers: Catalog::default(), nets: Some((nets, intent)), has_area: false };
     context.layers.insert(name, layers[0]);
     let filter = context.bind(&parsed.expression).unwrap();
     let samples = [
@@ -217,7 +217,7 @@ fn synthetic_arc_projection_matches_hand_filter() {
     ];
     let actual = matching(
         &filter,
-        samples.into_iter().map(|(kind, id, layers, net)| Row { object: ObjectMatch { kind, id: Uuid::from_u128(id) }, layers, net }),
+        samples.into_iter().map(|(kind, id, layers, net)| Row { object: ObjectMatch { kind, id: Uuid::from_u128(id) }, layers, net, contour: None }),
     );
     let expected: Vec<_> = samples
         .into_iter()
@@ -287,6 +287,96 @@ fn engine_entry_keeps_the_parser_bounds() {
     }
 }
 
+/// The shared-command via grid distinguishes containment, closed tangency and corner false
+/// positives from an overlapping broad-phase box. Compare exact stored UUIDs from grid points.
+#[test]
+fn rectangle_queries_match_literal_grid_sets() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    for x in 0..5 {
+        for y in 0..5 {
+            edit(
+                &mut session,
+                crate::ADD_VIA,
+                json!({"at":{"x_nm":x*1_000_000,"y_nm":y*1_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}),
+            );
+        }
+    }
+    let board = view(&session);
+    let grid: BTreeMap<_, _> = board.vias().iter().map(|via| ((via.at.x_nm / 1_000_000, via.at.y_nm / 1_000_000), via.id)).collect();
+    assert_eq!(grid.len(), 25);
+    let actual = |text: &str| {
+        let result = session.query_board_objects(board.target, text).unwrap();
+        assert!(result.objects().iter().all(|row| row.kind == ObjectKind::Via));
+        let ids = result.objects().iter().map(|row| row.id).collect::<BTreeSet<_>>();
+        assert_eq!(result.objects().len(), ids.len());
+        ids
+    };
+    let ids = |points: &[(i64, i64)]| points.iter().map(|at| grid[at]).collect::<BTreeSet<_>>();
+    let area = "rect(300000, 300000, 2300000, 2300000)";
+    assert_eq!(actual(&format!("inside({area})")), ids(&[(1, 1), (1, 2), (2, 1), (2, 2)]));
+    assert_eq!(actual(&format!("kind = \"via\" and touching({area})")), ids(&[(0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]));
+    assert_eq!(actual(&format!("touching({area}) and not inside({area})")), ids(&[(0, 1), (0, 2), (1, 0), (2, 0)]));
+    assert!(!actual(&format!("touching({area})")).contains(&grid[&(0, 0)]));
+}
+
+/// Use full track capsules: a crossing with both ends outside, an inside edge tangent,
+/// an outside edge tangent, and a track that misses by half a nanometer.
+#[test]
+fn rectangle_queries_use_track_width_and_closed_contact() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let layer = copper_layers(&session)[0];
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let paths = [
+        ([p(-1_000_000, 1_000_000), p(3_000_000, 1_000_000)], 250_000),
+        ([p(125_000, 1_750_000), p(1_250_000, 1_750_000)], 250_000),
+        ([p(2_125_000, 250_000), p(2_125_000, 650_000)], 250_000),
+        ([p(2_125_001, 1_400_000), p(2_125_001, 1_500_000)], 250_001),
+    ];
+    for (points, width_nm) in paths {
+        edit(&mut session, crate::ADD_TRACKS, json!({"layer":layer,"points":points,"width_nm":width_nm}));
+    }
+    let board = view(&session);
+    assert_eq!(board.tracks().len(), paths.len());
+    let [crossing, contained, tangent, _miss] = paths.map(|([start, end], width)| {
+        let track = board.tracks().iter().find(|track| track.start == start && track.end == end).unwrap();
+        assert_eq!(track.width_nm, width);
+        ObjectMatch { kind: ObjectKind::Track, id: track.id }
+    });
+    let rect = "rect(0, 0, 2000000, 2000000)";
+    for (text, mut expected) in [
+        (format!("inside({rect})"), vec![contained]),
+        (format!("touching({rect})"), vec![crossing, contained, tangent]),
+        (format!("kind = \"track\" and touching({rect}) and not inside({rect})"), vec![crossing, tangent]),
+    ] {
+        expected.sort_unstable();
+        assert_eq!(session.query_board_objects(board.target, &text).unwrap().objects(), expected, "{text}");
+    }
+}
+
+/// A diagonal track grazes the origin corner with a 3-4-5 radius. One-nanometer
+/// horizontal translations to either side distinguish the exact tangent from a miss or overlap.
+#[test]
+fn diagonal_track_corner_contact_is_exact() {
+    for (shift, touching) in [(-1, false), (0, true), (1, true)] {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        let layer = copper_layers(&session)[0];
+        let points = [Point { x_nm: -15_590_952 + shift, y_nm: 11_536_964 }, Point { x_nm: 15_321_228 + shift, y_nm: -11_647_171 }];
+        edit(&mut session, crate::ADD_TRACKS, json!({"layer":layer,"points":points,"width_nm":250_000}));
+        let board = view(&session);
+        assert_eq!(board.tracks().len(), 1);
+        let authored = ObjectMatch { kind: ObjectKind::Track, id: board.tracks()[0].id };
+        let expected: &[_] = if touching { std::slice::from_ref(&authored) } else { &[] };
+        let result = session.query_board_objects(board.target, "touching(rect(0,0,2000000,2000000))").unwrap();
+        assert_eq!(result.objects(), expected, "horizontal shift {shift} nm");
+    }
+}
+
 /// Real engine rows page in kind/UUID order and a board edit revokes continuation.
 #[test]
 fn board_matches_page_and_refuse_after_shared_edit() {
@@ -309,8 +399,8 @@ fn board_matches_page_and_refuse_after_shared_edit() {
     assert_eq!(result.page(&session, 2, first.next.as_ref()).unwrap_err(), query::paging::Error::StaleRevision);
 }
 
-/// Build the 6,144-row copper fixture through short routes with layer changes,
-/// then compare each page to the authored IDs and revoke continuation with a real edit.
+/// Build 6,144 copper rows through short routes with layer changes, compare each page
+/// to the authored IDs and revoke continuation with an edit. A rectangle selects only the first route.
 #[test]
 fn full_board_copper_pages_match_authored_rows_and_refuse_after_edit() {
     const TRACK_ROWS: usize = 4_096;
@@ -355,6 +445,20 @@ fn full_board_copper_pages_match_authored_rows_and_refuse_after_edit() {
     assert!(third.next.is_none());
     assert_eq!(result.objects(), expected);
     assert_eq!([first.rows, second.rows, third.rows].concat(), expected);
+    let mut first_route: Vec<_> = board
+        .tracks()
+        .iter()
+        .filter(|track| track.start.y_nm == 0)
+        .map(|track| ObjectMatch { kind: ObjectKind::Track, id: track.id })
+        .chain(board.vias().iter().filter(|via| via.at.y_nm == 0).map(|via| ObjectMatch { kind: ObjectKind::Via, id: via.id }))
+        .collect();
+    first_route.sort_unstable();
+    assert_eq!(first_route.len(), 192);
+    let rect = "rect(-500000, -500000, 128500000, 500000)";
+    for relation in ["inside", "touching"] {
+        let area = session.query_board_objects(board.target, &format!("{relation}({rect})")).unwrap();
+        assert_eq!(area.objects(), first_route, "{relation}");
+    }
     edit(&mut session, crate::DELETE_TRACKS, json!({"vias":[deleted_via]}));
     assert_eq!(result.page(&session, 2_500, first.next.as_ref()).unwrap_err(), query::paging::Error::StaleRevision);
 }
@@ -371,6 +475,13 @@ fn query_keeps_history_and_snapshot_read_only() {
     let revision = session.revision();
     let result = session.query_board_objects(target, "net != \"ACCEPTED\" and kind = \"via\"").unwrap();
     assert_eq!(result.objects().len(), 2, "different-net and unassigned vias match the complement");
+    let area = session.query_board_objects(target, "kind = \"via\" and inside(rect(-34000000, -31000000, -18000000, -29000000))").unwrap();
+    assert_eq!(area.objects().len(), 3);
+    let malformed = "true or touching(rect(0, 0, 0, 1))";
+    assert!(matches!(
+        session.query_board_objects(target, malformed),
+        Err(Error::Syntax(ParseError { kind: query::ParseErrorKind::InvalidArea, offset, .. })) if offset == malformed.find("(0").unwrap()
+    ));
     assert_eq!(
         session.query_board_objects(target, "net = \"missing\"").unwrap_err(),
         Error::UnknownValue { field: TextField::Net, value: "missing".into(), offset: 0 }

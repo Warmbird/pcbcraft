@@ -29,13 +29,14 @@
 ## Implementation notes
 
 The engine's [object-query API](../design/object-queries.md) provides bounded boolean
-syntax and read-only filtering of tracks and through vias by kind, layer, or net
-on an explicitly addressed board snapshot. A project or sheet query filters
+syntax and read-only filtering of tracks and through vias by kind, layer, net,
+and containment or contact with a rectangle on an explicitly addressed board
+snapshot. A project or sheet query filters
 schematic parts by kind, value, reference or footprint definition ID and groups
 their placed units under one part UUID. Both results are ordered and support
 in-process paging with revision checks. The parser accepts numeric property
 comparisons, but neither evaluator applies them. These Rust APIs do not expose
-object selection, area predicates or search UI.
+object selection, polygon predicates or search UI.
 
 Native live MCP also provides [named UI targets and queued input](../automation/ui-automation.md)
 for demonstrations and interaction automation. Common chrome adapters and project

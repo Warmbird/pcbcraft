@@ -18,6 +18,7 @@ fn canonical(expression: &Expression) -> String {
         ExpressionKind::Predicate(Predicate::Number { property, comparison, value }) => {
             format!("property({property:?}){comparison:?}{value}")
         }
+        ExpressionKind::Predicate(Predicate::Area { relation, rect }) => format!("{relation:?}{:?}{:?}", rect.min_nm, rect.max_nm),
     }
 }
 
@@ -131,6 +132,36 @@ fn typed_text_property_and_value_syntax() {
     ] {
         let error = parse(text).unwrap_err();
         assert_eq!((error.offset, error.kind), (offset, kind));
+    }
+}
+
+/// Rectangles are fixed-arity syntax with bounded signed integer coordinates and ordered corners.
+#[test]
+fn area_grammar_keeps_bounds_and_offsets() {
+    let text = "not inside(rect(-1, +2, 3, 4)) or touching(rect(0, 0, 1, 1))";
+    let root = parse(text).unwrap().expression;
+    assert_eq!(root.span, 0..text.len());
+    assert_eq!(canonical(&root), "or(not(Inside[-1, 2][3, 4]),Touching[0, 0][1, 1])");
+    let limit = crate::MAX_CENTER_NM;
+    assert!(parse(&format!("inside(rect(-{limit}, -{limit}, {limit}, {limit}))")).is_ok());
+    let outside = limit + 1;
+    for (prefix, suffix, kind) in [
+        ("inside(rect(0, 0, ", "1.5, 2))".to_owned(), ParseErrorKind::InvalidArea),
+        ("inside(rect(0, 0, ", "1e2, 2))".to_owned(), ParseErrorKind::InvalidArea),
+        ("inside(rect(0, 0, ", "1mm, 2))".to_owned(), ParseErrorKind::InvalidArea),
+        ("inside(rect(0, 0, ", format!("{outside}, 2))"), ParseErrorKind::InvalidArea),
+        ("inside(rect(", format!("-{outside}, 0, 1, 2))"), ParseErrorKind::InvalidArea),
+        ("inside(rect", "(1, 0, 1, 2))".to_owned(), ParseErrorKind::InvalidArea),
+        ("inside(rect", "(0, 2, 1, 1))".to_owned(), ParseErrorKind::InvalidArea),
+        ("touching(rect(0, 0, 1 ", "2))".to_owned(), ParseErrorKind::UnexpectedToken),
+        ("touching(rect(0, 0, 1, ", "))".to_owned(), ParseErrorKind::InvalidArea),
+        ("touching(rect(0, 0, 1, 2", ", 3))".to_owned(), ParseErrorKind::UnexpectedToken),
+        ("inside(", "polygon(0, 0, 1, 2))".to_owned(), ParseErrorKind::UnexpectedToken),
+        ("inside(rect(0, 0, 1, 2)", String::new(), ParseErrorKind::UnexpectedToken),
+    ] {
+        let text = format!("{prefix}{suffix}");
+        let error = parse(&text).unwrap_err();
+        assert_eq!((error.offset, error.kind), (prefix.len(), kind), "{text}");
     }
 }
 
@@ -262,12 +293,18 @@ fn selector_and_operator_rules_are_checked_row_by_row() {
         ("TRUE", ParseErrorKind::UnknownField, "Unknown selector"),
         (r#"Kind="track""#, ParseErrorKind::UnknownField, "Unknown selector"),
         (r#"component="R1""#, ParseErrorKind::UnknownField, "Unknown selector"),
-        ("inside(0,0,1,1)", ParseErrorKind::UnknownField, "Unknown selector"),
         (r#"property("n")=true"#, ParseErrorKind::UnexpectedToken, "decimal number"),
     ] {
         let failure = parse(input).unwrap_err();
         assert_eq!(failure.kind, kind, "{input}: {failure}");
         assert!(failure.message.contains(reason), "{input}: {failure}");
+    }
+    for relation in ["inside", "touching"] {
+        parse(&format!("{relation}(rect(0,0,1,1))")).unwrap();
+        let failure = parse(&format!("{relation}(0,0,1,1)")).unwrap_err();
+        assert_eq!(failure.kind, ParseErrorKind::UnexpectedToken);
+        assert_eq!(failure.offset, relation.len() + 1);
+        assert_eq!(failure.message, "Expected 'rect' as the area shape.");
     }
 }
 

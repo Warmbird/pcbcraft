@@ -16,6 +16,9 @@ query       = disjunction EOF
  predicate   = "true" | "false" | selector text_op string
              | "property" "(" string ")" text_op string
              | "property" "(" string ")" number_op number
+             | ("inside" | "touching") "(" rectangle ")"
+ rectangle   = "rect" "(" coordinate "," coordinate "," coordinate "," coordinate ")"
+ coordinate  = [sign] digits
  selector    = "kind" | "layer" | "net" | "net_class"
              | "part_reference" | "part_group" | "footprint" | "value"
  text_op     = "=" | "!="
@@ -44,6 +47,7 @@ kind = "track" and net != "GND"
 not (layer = "F.Cu" or layer = "B.Cu")
 part_reference = "R1" or part_group = "Analog"
 property("width_nm") >= 254000 and kind = "track"
+kind = "via" and touching(rect(0, 0, 2000000, 2000000))
 ```
 
 `kind` addresses an object kind, `layer` a layer name, `net` a net name,
@@ -78,12 +82,13 @@ zero-based UTF-8 byte range into the original text. A grouped expression include
 its parentheses in its outer span; its children keep their own spans. Repeated
 AND or OR operators at one level form a flat vector, not a deep binary chain.
 Predicates retain typed selectors/comparisons, decoded strings and canonical
-numeric text. These Rust types are not a serialized project or plugin format.
+numeric text or a rectangle relation and its integer corners. These Rust types
+are not a serialized project or plugin format.
 
 On failure, `ParseError` has a `kind`, `offset` and short `message`. Categories
 are `UnexpectedToken`, `UnknownField`, `InvalidComparison`, `InvalidString`,
-`InvalidNumber` and `LimitExceeded`. The offset is a zero-based **byte** position,
-not a Unicode character index. It names the offending token; missing input uses
+`InvalidNumber`, `InvalidArea` and `LimitExceeded`. The offset is a zero-based
+**byte** position, not a Unicode character index. It names the offending token; missing input uses
 the input length. A malformed quoted string points to its opening quote, and an
 invalid number to its first byte. An empty property identifier points to the
 `property` selector. For `net = "電源" and )`, the unexpected `)` is byte 19.
@@ -102,8 +107,8 @@ Scanning, string decoding and numeric normalization process bounded input. The
 lexer keeps only its current token. The tree is bounded by the token count;
 flat chains avoid input-length recursion during parsing, cloning and dropping.
 Nested boolean groups/negations use the depth bound; the nonrecursive parentheses
-around a property identifier do not add a nesting level. No cache, journal, project
-snapshot or undo copy is retained by the parser.
+around a property identifier or within a rectangle predicate do not add a
+nesting level. The parser retains no cache, journal, project snapshot or undo copy.
 
 ## Board copper evaluation
 
@@ -130,6 +135,18 @@ selectors to an accepted board, and aliases for accepted memberships come from
 the baseline. An unassigned, conflicting or unresolved island has no positive
 `net =` match; `net !=` is the boolean complement. Equal display names do not
 establish identity or connectivity.
+
+`inside(rect(x_min, y_min, x_max, y_max))` matches copper wholly inside the
+closed rectangle, including boundary tangency. `touching(rect(...))` matches
+any overlap or boundary contact, including objects completely inside. For
+contact without full containment, combine `touching` and `not inside`.
+Coordinates are signed whole nanometers in the board coordinate range;
+minimum must be below maximum on each axis. The predicates use the same
+round-ended track and circular via contours as DRC. After checking object
+bounds, partial overlap uses exact squared distance comparisons with
+half-nanometer radii, including corner tangency. Area alone does not prepare
+a clearance index or connectivity. Rectangle predicates are board-only;
+polygon predicates are not evaluated.
 
 Unknown or ambiguous values and unsupported predicates refuse the entire query,
 even in a branch that could not match. Semantic errors point to the expression's
@@ -181,8 +198,8 @@ the source revision in results. Use the [identity inventory](../formats/object-i
 for the matching object kind. Board copper and schematic part/unit results use
 native UUIDs, not display handles such as `symbol-3`. A footprint definition ID
 used in a filter is not the UUID of a placed object. A result position, name or
-path is never an object identity. Rule-scope resolution, area predicates, search
-UI and CLI/MCP or bulk command wiring remain separate work.
+path is never an object identity. Rule-scope resolution, polygon predicates,
+search UI and CLI/MCP or bulk command wiring remain separate work.
 The non-exhaustive expression/predicate/selector enums leave room for those
 predicates without adding a second parser or changing saved documents.
 

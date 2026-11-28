@@ -227,6 +227,7 @@ impl<'a> Filter<'a> {
             ExpressionKind::Predicate(Predicate::StringProperty { property, comparison, value }) => {
                 text(Self::property(property, offset)?, *comparison, value.as_str())
             }
+            ExpressionKind::Predicate(Predicate::Area { .. }) => return Err(Error::UnsupportedPredicate { offset }),
             ExpressionKind::Predicate(Predicate::Number { property, .. }) => {
                 Self::property(property, offset)?;
                 return Err(Error::WrongPropertyType { property: property.clone(), offset });

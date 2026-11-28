@@ -112,6 +112,7 @@ fn refuses_unknown_scope_and_unsupported_or_mistyped_predicates() {
         (r#"true or property("value") = 1"#, Error::WrongPropertyType { property: "value".into(), offset: 8 }),
         (r#"true or kind = "wire""#, Error::UnknownKind { value: "wire".into(), offset: 8 }),
         (r#"true or net = "GND""#, Error::UnsupportedPredicate { offset: 8 }),
+        ("true or inside(rect(0, 0, 1, 1))", Error::UnsupportedPredicate { offset: 8 }),
     ] {
         assert_eq!(s.query_schematic_parts(target, bad).unwrap_err(), error);
     }

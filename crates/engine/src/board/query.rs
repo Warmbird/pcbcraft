@@ -114,6 +114,7 @@ impl std::error::Error for Error {}
 
 impl Session {
     /// Filter the addressed board's routed copper without edits, selection changes or history.
+    /// Area predicates use closed rectangles and the same track and via contours as DRC.
     /// Accepts bounded query text rather than a caller-constructed tree. Unknown or ambiguous
     /// values and unsupported predicates refuse the whole request, even on an empty board.
     /// A board with circular copper or teardrops refuses the request instead of returning partial rows.
@@ -122,13 +123,14 @@ impl Session {
         let snapshot = self.snapshot().ok_or(Error::UnknownBoard)?;
         let board = snapshot.board_view(target).ok_or(Error::UnknownBoard)?;
         let layers = board.layers();
-        let mut context = Context { board, layers: Catalog::default(), nets: None };
+        let mut context = Context { board, layers: Catalog::default(), nets: None, has_area: false };
         for layer in &layers {
             context.layers.insert(layer.name.clone(), layer.id);
         }
         let predicate = context.bind(&syntax.expression)?;
         board.require_no_arcs().map_err(|_| Error::UnsupportedGeometry)?;
         board.require_no_teardrops().map_err(|_| Error::UnsupportedTeardrops)?;
+        let has_area = context.has_area;
         let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
         let membership = context.nets.map_or_else(BTreeMap::new, |(_, intent)| {
             if board.tracks().is_empty() && board.vias().is_empty() {
@@ -140,11 +142,13 @@ impl Session {
             object: ObjectMatch { kind: ObjectKind::Track, id: track.id },
             layers: std::slice::from_ref(&track.layer),
             net: membership.get(&track.id).copied(),
+            contour: has_area.then(|| super::geometry::Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.)),
         });
         let vias = board.vias().iter().map(|via| Row {
             object: ObjectMatch { kind: ObjectKind::Via, id: via.id },
             layers: &copper,
             net: membership.get(&via.id).copied(),
+            contour: has_area.then(|| super::geometry::Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)),
         });
         Ok(Matches {
             board: target,
@@ -203,6 +207,7 @@ struct Context<'a> {
     board: BoardView<'a>,
     layers: Catalog<Uuid>,
     nets: Option<(Catalog<usize>, Memberships)>,
+    has_area: bool,
 }
 
 impl Context<'_> {
@@ -235,6 +240,10 @@ impl Context<'_> {
                     Comparison::NotEqual => Filter::Not(Box::new(positive)),
                     _ => return Err(Error::UnsupportedPredicate { offset }),
                 }
+            }
+            ExpressionKind::Predicate(Predicate::Area { relation, rect }) => {
+                self.has_area = true;
+                Filter::Area(area::Rectangle::new(*relation, *rect))
             }
             ExpressionKind::Predicate(_) => return Err(Error::UnsupportedPredicate { offset }),
         })
@@ -281,11 +290,13 @@ fn net_catalog(board: BoardView<'_>) -> (Catalog<usize>, Memberships) {
     (catalog, intent)
 }
 
-/// A typed projection, separate from board geometry and independent of object names.
+/// Authored identity and bound filter inputs, without object display names. The copper contour
+/// is present for native copper only when the bound filter needs geometry.
 struct Row<'a> {
     object: ObjectMatch,
     layers: &'a [Uuid],
     net: Option<usize>,
+    contour: Option<super::geometry::Contour>,
 }
 
 enum Filter {
@@ -293,19 +304,22 @@ enum Filter {
     Kind(ObjectKind),
     Layer(Uuid),
     Net(usize),
+    Area(area::Rectangle),
     Not(Box<Filter>),
     All(Vec<Filter>),
     Any(Vec<Filter>),
 }
 
 impl Filter {
-    /// Evaluate bounded boolean syntax; a missing membership never matches positive net equality.
+    /// Evaluate bounded boolean syntax. Missing memberships and contours cannot match a
+    /// positive net or area predicate, respectively.
     fn matches(&self, row: &Row<'_>) -> bool {
         match self {
             Self::Constant(value) => *value,
             Self::Kind(kind) => row.object.kind == *kind,
             Self::Layer(layer) => row.layers.contains(layer),
             Self::Net(net) => row.net == Some(*net),
+            Self::Area(area) => row.contour.as_ref().is_some_and(|contour| area.matches(contour)),
             Self::Not(child) => !child.matches(row),
             Self::All(children) => children.iter().all(|child| child.matches(row)),
             Self::Any(children) => children.iter().any(|child| child.matches(row)),
@@ -318,5 +332,6 @@ fn matching<'a>(filter: &Filter, rows: impl Iterator<Item = Row<'a>>) -> Vec<Obj
     rows.filter_map(|row| filter.matches(&row).then_some(row.object)).collect()
 }
 
+mod area;
 #[cfg(test)]
 mod tests;
