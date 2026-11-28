@@ -142,8 +142,10 @@ or query cache. Net class, part and numeric property selectors remain syntax-onl
 `Session::query_schematic_parts` searches an explicitly addressed project or
 sheet document. `value = "10k" and footprint = "resistor-0402"` matches authored
 part text and the assigned footprint definition ID, without looking up a live
-library, formatting quantities, or using board pose. `kind = "part"` and
-`part_reference` are also supported. `property("value")`,
+library, formatting quantities, or using board pose. A project-owned choice
+wins; without one, a legacy physical placement supplies the definition ID only
+if it has both a library and a pad mapping. `kind = "part"` and `part_reference`
+are also supported. `property("value")`,
 `property("part_reference")`, and `property("footprint")` take quoted operands;
 unknown property keys, numeric operands on these keys and unsupported selectors
 refuse the entire request. String equality is case-sensitive. A missing footprint
