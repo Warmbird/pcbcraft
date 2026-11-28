@@ -109,7 +109,7 @@ fn verify(root: &Path, mode: &str, old: Documents, new: Documents) -> Result<(),
 
 /// The QEMU host driver invokes this ignored test in a disposable Linux guest. Build the
 /// storage test binary on a compatible system, install it in the guest, and follow the
-/// opt-in instructions in `docs/native-project-storage.md`. No real VM cut has been run.
+/// opt-in instructions in `docs/formats/native-project-storage.md`. No real VM cut has been run.
 #[test]
 #[ignore = "requires the disposable QEMU guest and host power-cut driver"]
 fn power_cut_fixture() -> Result<(), String> {
