@@ -1694,7 +1694,10 @@ impl PcbApp {
                 }
                 if let Some(message) = message {
                     ui.label(shell::error(message));
-                } else if let Some((_, notice)) = self.placement_notice.as_ref().filter(|(rev, _)| *rev == self.session.revision() && !self.home) {
+                } else if !self.home
+                    && self.views.active.workspace == Workspace::Schematic
+                    && let Some((_, notice)) = self.placement_notice.as_ref().filter(|(rev, _)| *rev == self.session.revision())
+                {
                     ui.add(egui::Label::new(notice.as_str()).truncate()).on_hover_text(notice);
                 } else if self.views.active.board.clipboard.active() {
                     ui.label(dim("Paste · Click to place · R rotate · Esc cancel"));

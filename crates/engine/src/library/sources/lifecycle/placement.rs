@@ -4,6 +4,7 @@ use super::{Assessments, Key, OnPlace, Reference};
 use crate::{CommandError, PartInstance, Project, Session, library::sources::Kind};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::{ops::Bound, sync::Arc};
 
 /// List placed parts whose adopted lifecycle state the project policy maps to `warn`.
 pub const FINDINGS: &str = "project.lifecycle_findings";
@@ -38,6 +39,13 @@ pub fn is_advised_placement(id: &str) -> bool {
 #[cfg(test)]
 std::thread_local! {
     pub(super) static ADVISORY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static COMPONENT_ITERATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count actual component iterator visits, including ordinal-only scans before finding extraction.
+#[cfg(test)]
+pub(crate) fn count_component_iteration() {
+    COMPONENT_ITERATIONS.with(|count| count.set(count.get() + 1));
 }
 
 /// Check only this instance's exact reusable part (if selected) and symbol, in that order.
@@ -75,12 +83,43 @@ impl Project {
         self.components.get(&ordinal).into_iter().flat_map(|part| revision_states(&self.lifecycle, part)).collect()
     }
 
-    /// The explicit warning list visits all components once, in component order, only on demand.
-    pub(crate) fn placed_revision_states(&self) -> Vec<PlacedRevisionState> {
-        if !self.lifecycle.warns_on_placement() {
-            return Vec::new();
+    /// Drain the same placement batches for synchronous command clients.
+    pub(crate) fn placed_revision_states(self: &Arc<Self>) -> Vec<PlacedRevisionState> {
+        let mut findings = Vec::new();
+        PlacementReport::new(self.clone()).step(usize::MAX, |finding| findings.push(finding));
+        findings
+    }
+}
+
+/// An on-demand report over an immutable project, independently discardable between batches.
+#[derive(Debug)]
+pub struct PlacementReport {
+    source: Arc<Project>,
+    after: Bound<u64>,
+    remaining: usize,
+}
+
+impl PlacementReport {
+    /// Capture the project by reference, skipping enumeration entirely for an all-allow policy.
+    pub fn new(source: Arc<Project>) -> Self {
+        let remaining = if source.lifecycle.warns_on_placement() { source.components.len() } else { 0 };
+        Self { source, after: Bound::Unbounded, remaining }
+    }
+
+    /// Visit at most `budget` component rows, emitting at most two findings per row, in component
+    /// order. Return the number actually visited and whether the immutable report is complete.
+    pub fn step(&mut self, budget: usize, mut emit: impl FnMut(PlacedRevisionState)) -> (usize, bool) {
+        let visited = budget.min(self.remaining);
+        if visited != 0 {
+            for (&id, part) in self.source.components.range((self.after, Bound::Unbounded)).take(visited) {
+                #[cfg(test)]
+                count_component_iteration();
+                revision_states(&self.source.lifecycle, part).for_each(&mut emit);
+                self.after = Bound::Excluded(id);
+            }
+            self.remaining -= visited;
         }
-        self.components().flat_map(|part| revision_states(&self.lifecycle, part)).collect()
+        (visited, self.remaining == 0)
     }
 }
 
@@ -88,7 +127,7 @@ impl Session {
     /// Report placed parts under the current policy without editing them or needing live sources.
     pub(crate) fn lifecycle_findings(&self, params: &Value) -> Result<Value, CommandError> {
         crate::check_params(&super::COMMANDS[3], params)?;
-        let project = self.open_project()?;
+        let project = self.project.clone().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         Ok(json!({"project":project.id(),"revision":self.revision(),"findings":project.placed_revision_states()}))
     }
 }

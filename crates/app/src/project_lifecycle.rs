@@ -3,10 +3,13 @@
 use crate::{Dialog, PcbApp};
 use pcbcraft_chrome::{controls, shell};
 use pcbcraft_engine::{
-    Session,
-    library::sources::lifecycle::{self, Assertion, OnPlace, PlacedRevisionState, Policy},
+    Project, Session,
+    library::sources::lifecycle::{self, AdoptionJob, Assertion, OnPlace, PlacedRevisionState, PlacementReport, Policy, PreparedAdoption},
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
+
+const REPORT_ROWS_PER_FRAME: usize = 64;
 
 pub(super) fn placement_notice(findings: &[PlacedRevisionState]) -> String {
     let details = findings
@@ -20,7 +23,14 @@ pub(super) fn placement_notice(findings: &[PlacedRevisionState]) -> String {
 #[derive(Debug)]
 pub(super) struct View {
     revision: u64,
-    policies: Vec<Policy>,
+    source: Arc<Project>,
+    policies: Vec<Arc<Policy>>,
+    selected_policy: usize,
+    pending: Option<Pending>,
+    #[cfg(test)]
+    report_visits: usize,
+    #[cfg(test)]
+    adoption_steps: usize,
     assessments: usize,
     warnings: Vec<String>,
     library: String,
@@ -31,6 +41,48 @@ pub(super) struct View {
 }
 
 #[derive(Debug)]
+enum Pending {
+    Report(PlacementReport, Vec<String>),
+    Adopt(Adoption),
+}
+
+/// Native validation runs entirely on a worker. Web and the deterministic editor harness
+/// advance the same engine job incrementally; all publication stays with the editor.
+#[derive(Debug)]
+enum Adoption {
+    #[cfg(any(target_arch = "wasm32", test))]
+    Incremental(Box<AdoptionJob>),
+    #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+    Native(native::Adoption),
+}
+
+impl Adoption {
+    /// Retain a single task, without running any storage work in the action handler.
+    fn start(job: AdoptionJob, ctx: &egui::Context) -> Result<Self, String> {
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            let _ = ctx;
+            Ok(Self::Incremental(Box::new(job)))
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+        Ok(Self::Native(native::Adoption::start(job, ctx.clone())?))
+    }
+
+    /// Advance one incremental batch or receive a completed worker result without blocking.
+    fn step(&mut self) -> Result<Option<PreparedAdoption>, String> {
+        match self {
+            #[cfg(any(target_arch = "wasm32", test))]
+            Self::Incremental(job) => job.step().map_err(|error| error.to_string()),
+            #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+            Self::Native(job) => job.poll(),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
+
+#[derive(Debug)]
 struct Draft {
     assertion: Assertion,
     digest: String,
@@ -38,35 +90,22 @@ struct Draft {
 }
 
 impl View {
-    fn read(session: &mut Session) -> Result<Self, String> {
-        fn text(value: &Value) -> &str {
-            value.as_str().unwrap_or_default()
-        }
-        let inspection = session.execute(lifecycle::INSPECT, &json!({})).map_err(|error| error.to_string())?;
-        let report = session.execute(lifecycle::FINDINGS, &json!({})).map_err(|error| error.to_string())?;
-        let warnings = report["findings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|row| {
-                let key = &row["revision"];
-                format!(
-                    "{}: {} / {} {} r{} — {}",
-                    text(&row["reference"]),
-                    text(&key["library"]),
-                    text(&key["kind"]),
-                    text(&key["id"]),
-                    key["revision"],
-                    text(&row["state"])
-                )
-            })
-            .collect();
-        let policies = serde_json::from_value(inspection["policies"].clone()).map_err(|error| error.to_string())?;
+    /// Capture immutable inputs without building findings or serializing a project report.
+    fn start_report(session: &Session) -> Result<Self, String> {
+        let source = session.snapshot().ok_or("No project is open.")?;
+        let lifecycle = source.lifecycle();
         Ok(Self {
             revision: session.revision(),
-            policies,
-            assessments: inspection["assessments"].as_array().map_or(0, Vec::len),
-            warnings,
+            policies: lifecycle.policies().cloned().collect(),
+            selected_policy: 0,
+            assessments: lifecycle.assessment_count(),
+            pending: Some(Pending::Report(PlacementReport::new(source.clone()), Vec::new())),
+            source,
+            warnings: Vec::new(),
+            #[cfg(test)]
+            report_visits: 0,
+            #[cfg(test)]
+            adoption_steps: 0,
             library: String::new(),
             assertion: String::new(),
             assertion_revision: "1".into(),
@@ -75,9 +114,15 @@ impl View {
         })
     }
 
+    /// Reject same-revision snapshot replacement as well as any authored edit.
+    fn current(&self, session: &Session) -> bool {
+        self.revision == session.revision() && session.snapshot().is_some_and(|source| Arc::ptr_eq(&self.source, &source))
+    }
+
+    /// Inspect one immutable publisher record only while this view's input is current.
     fn lookup(&mut self, session: &mut Session) -> Result<(), String> {
         self.draft = None;
-        if self.revision != session.revision() {
+        if !self.current(session) {
             return Err("The project changed. Refresh before inspecting an assertion.".into());
         }
         let revision: u32 = self.assertion_revision.trim().parse().map_err(|_| "Enter an exact assertion revision number.".to_owned())?;
@@ -90,12 +135,13 @@ impl View {
             .policies
             .iter()
             .find(|p| p.scheme == assertion.scheme)
-            .cloned()
+            .map(|p| (**p).clone())
             .or_else(|| (standard.scheme == assertion.scheme).then_some(standard));
         self.draft = Some(Draft { assertion, digest, policy });
         Ok(())
     }
 
+    /// Bind the proposed mapping to the inspected assertion digest and draft revision.
     fn adopt_params(&self) -> Option<Value> {
         let draft = self.draft.as_ref()?;
         let address = &draft.assertion.address;
@@ -106,22 +152,77 @@ impl View {
         }
         Some(params)
     }
+
+    /// Advance a bounded report or collect adoption validation. Only a current, complete result
+    /// is installed. Dropping the dialog, Refresh, or an obsolete snapshot discards the candidate.
+    fn advance(&mut self, session: &mut Session) -> Result<bool, String> {
+        let Some(pending) = self.pending.take() else { return Ok(false) };
+        if !self.current(session) {
+            return Err("The project changed; pending lifecycle work was discarded.".into());
+        }
+        match pending {
+            Pending::Report(mut report, mut warnings) => {
+                let (_visits, done) = report.step(REPORT_ROWS_PER_FRAME, |row| {
+                    let key = row.revision;
+                    warnings.push(format!("{}: {} / {:?} {} r{} — {}", row.reference, key.library, key.kind, key.id, key.revision, row.state));
+                });
+                #[cfg(test)]
+                {
+                    self.report_visits += _visits;
+                }
+                if done {
+                    self.warnings = warnings;
+                    Ok(true)
+                } else {
+                    self.pending = Some(Pending::Report(report, warnings));
+                    Ok(false)
+                }
+            }
+            Pending::Adopt(mut job) => {
+                #[cfg(test)]
+                {
+                    self.adoption_steps += 1;
+                }
+                if let Some(prepared) = job.step()? {
+                    session.commit_lifecycle_adoption(prepared).map_err(|error| error.to_string())?;
+                    *self = Self::start_report(session)?;
+                    Ok(true)
+                } else {
+                    self.pending = Some(Pending::Adopt(job));
+                    Ok(false)
+                }
+            }
+        }
+    }
 }
 
 impl PcbApp {
+    /// Open the lifecycle dialog with a pending report that can be cancelled by closing it.
     pub(super) fn open_project_lifecycle(&mut self) {
-        match View::read(&mut self.session) {
+        match View::start_report(&self.session) {
             Ok(view) => self.dialog = Dialog::ProjectLifecycle(Box::new(view)),
             Err(error) => self.message = Some(error),
         }
     }
 
+    /// Dispatch explicit dialog actions before advancing a job so Close and Refresh win over results.
     pub(super) fn project_lifecycle_dialog(&mut self, ctx: &egui::Context, mut view: View) {
-        let stale = view.revision != self.session.revision();
-        let can_adopt = !stale && self.session.available(lifecycle::ADOPT);
+        let stale = !view.current(&self.session);
+        let busy = view.pending.is_some();
+        let can_adopt = !stale && !busy && self.session.available(lifecycle::ADOPT);
         let (mut close, mut refresh, mut lookup, mut adopt) = (false, false, false, false);
         let dismissed = shell::dialog_width(ctx, "project_lifecycle", "Project lifecycle", 480.0, |ui| {
-            ui.label(format!("{} adopted assessment(s) · {} placement warning(s)", view.assessments, view.warnings.len()));
+            match &view.pending {
+                Some(Pending::Report(..)) => {
+                    ui.label("Building placement warnings…");
+                }
+                Some(Pending::Adopt(_)) => {
+                    ui.label("Validating lifecycle adoption…");
+                }
+                None => {
+                    ui.label(format!("{} adopted assessment(s) · {} placement warning(s)", view.assessments, view.warnings.len()));
+                }
+            }
             if stale {
                 ui.label("The project changed. Refresh this report before adopting.");
             }
@@ -140,27 +241,40 @@ impl PcbApp {
                 if view.policies.is_empty() {
                     ui.label("No project lifecycle policies.");
                 }
-                egui::ScrollArea::vertical().max_height(120.0).id_salt("lifecycle_policies").show(ui, |ui| {
-                    for policy in &view.policies {
-                        ui.collapsing(format!("{} / {} r{}", policy.scheme.library, policy.scheme.id, policy.scheme.revision), |ui| {
-                            for state in &policy.states {
-                                ui.label(format!("{} ({}) — {:?}; on place: {:?}", state.label, state.id, state.disposition, state.on_place));
+                if let Some(policy) = view.policies.get(view.selected_policy) {
+                    let title = |policy: &Policy| format!("{} / {} r{}", policy.scheme.library, policy.scheme.id, policy.scheme.revision);
+                    egui::ComboBox::from_id_salt("lifecycle_scheme").selected_text(title(policy)).show_ui(ui, |ui| {
+                        for (index, policy) in view.policies.iter().enumerate() {
+                            ui.selectable_value(&mut view.selected_policy, index, title(policy));
+                        }
+                    });
+                    egui::ScrollArea::vertical().max_height(120.0).id_salt("lifecycle_policies").show_rows(
+                        ui,
+                        row_height,
+                        policy.states.len(),
+                        |ui, rows| {
+                            for state in &policy.states[rows] {
+                                let label = format!("{} ({}) — {:?}; on place: {:?}", state.label, state.id, state.disposition, state.on_place);
+                                ui.add(egui::Label::new(label.as_str()).truncate()).on_hover_text(label);
                             }
-                        });
-                    }
-                });
+                        },
+                    );
+                }
             });
             ui.separator();
             ui.label("Inspect an exact assertion from a loaded library before adopting it or changing its placement policy.");
             ui.horizontal(|ui| {
-                let changed = ui.add(egui::TextEdit::singleline(&mut view.library).hint_text("Publishing library").desired_width(140.0)).changed()
-                    | ui.add(egui::TextEdit::singleline(&mut view.assertion).hint_text("Assertion ID").desired_width(140.0)).changed()
-                    | ui.add(egui::TextEdit::singleline(&mut view.assertion_revision).hint_text("Revision").desired_width(48.0)).changed();
+                let changed = ui
+                    .add_enabled(!busy, egui::TextEdit::singleline(&mut view.library).hint_text("Publishing library").desired_width(140.0))
+                    .changed()
+                    | ui.add_enabled(!busy, egui::TextEdit::singleline(&mut view.assertion).hint_text("Assertion ID").desired_width(140.0)).changed()
+                    | ui.add_enabled(!busy, egui::TextEdit::singleline(&mut view.assertion_revision).hint_text("Revision").desired_width(48.0))
+                        .changed();
                 if changed {
                     view.draft = None;
                     view.error = None;
                 }
-                lookup = ui.add_enabled(!stale, egui::Button::new("Inspect")).clicked();
+                lookup = ui.add_enabled(!stale && !busy, egui::Button::new("Inspect")).clicked();
             });
             if let Some(draft) = &mut view.draft {
                 let target = &draft.assertion.target;
@@ -169,15 +283,20 @@ impl PcbApp {
                 ui.add(egui::Label::new(draft.assertion.reason.as_str()).truncate()).on_hover_text(draft.assertion.reason.as_str());
                 if let Some(policy) = &mut draft.policy {
                     ui.label("Placement actions apply to all assessments of this exact scheme revision.");
-                    egui::ScrollArea::vertical().max_height(120.0).id_salt("lifecycle_draft_policy").show(ui, |ui| {
-                        for state in &mut policy.states {
-                            let label = format!("Warn when placing: {} ({})", state.label, state.id);
-                            let mut warn = state.on_place == OnPlace::Warn;
-                            if ui.add_enabled(can_adopt, egui::Checkbox::new(&mut warn, label.as_str())).on_hover_text(label).changed() {
-                                state.on_place = if warn { OnPlace::Warn } else { OnPlace::Allow };
+                    egui::ScrollArea::vertical().max_height(120.0).id_salt("lifecycle_draft_policy").show_rows(
+                        ui,
+                        row_height,
+                        policy.states.len(),
+                        |ui, rows| {
+                            for state in &mut policy.states[rows] {
+                                let label = format!("Warn when placing: {} ({})", state.label, state.id);
+                                let mut warn = state.on_place == OnPlace::Warn;
+                                if ui.add_enabled(can_adopt, egui::Checkbox::new(&mut warn, label.as_str())).on_hover_text(label).changed() {
+                                    state.on_place = if warn { OnPlace::Warn } else { OnPlace::Allow };
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
                 } else {
                     ui.label("No mapping for this scheme. Adoption records the assertion without a placement warning.");
                 }
@@ -197,16 +316,43 @@ impl PcbApp {
         if lookup {
             view.error = view.lookup(&mut self.session).err();
         }
-        if adopt && let Some(params) = view.adopt_params() {
-            self.run(lifecycle::ADOPT, &params);
-            view.error = self.message.take();
-            refresh = view.error.is_none();
-        }
         if refresh {
-            match View::read(&mut self.session) {
+            match View::start_report(&self.session) {
                 Ok(updated) => view = updated,
-                Err(error) => view.error = Some(error),
+                Err(error) => {
+                    view.pending = None;
+                    view.error = Some(error);
+                }
             }
+        } else if adopt && let Some(params) = view.adopt_params() {
+            view.error =
+                match self.session.prepare_lifecycle_adoption(params).map_err(|error| error.to_string()).and_then(|job| Adoption::start(job, ctx)) {
+                    Ok(job) => {
+                        view.pending = Some(Pending::Adopt(job));
+                        None
+                    }
+                    Err(error) => Some(error),
+                };
+            ctx.request_repaint();
+        } else if ctx.current_pass_index() == 0 {
+            let before = self.session.revision();
+            match view.advance(&mut self.session) {
+                Ok(true) => ctx.request_repaint(),
+                Ok(false) => {}
+                Err(error) => {
+                    view.error = Some(error);
+                    ctx.request_repaint();
+                }
+            }
+            if self.session.revision() != before {
+                self.views.sync(&self.session);
+            }
+        }
+        match &view.pending {
+            Some(Pending::Report(..)) => ctx.request_repaint(),
+            #[cfg(any(target_arch = "wasm32", test))]
+            Some(Pending::Adopt(Adoption::Incremental(_))) => ctx.request_repaint(),
+            _ => {}
         }
         self.dialog = Dialog::ProjectLifecycle(Box::new(view));
     }
@@ -227,19 +373,19 @@ mod tests {
         },
         library::{
             parts::{PartDefinition, Reference},
-            sources::{Key, Kind as NativeKind, LOAD, lifecycle::Provenance},
+            sources::{
+                Key, Kind as NativeKind, LOAD,
+                lifecycle::{Provenance, State},
+                part_digest,
+            },
         },
-        part_instances::Selection,
+        part_instances::{PLACE_PART, Selection},
+        persistence::{ENTRY_POINT, decode_documents, encode_documents},
+        schematic::SymbolDefinition,
     };
-    use std::sync::Arc;
 
-    /// Reach the editor policy and warning list from File, adopt through the shared command,
-    /// and place both a catalog symbol and generic part using the ordinary canvas tool.
-    #[test]
-    fn editor_lifecycle_policy_and_canvas_placement() {
-        let mut h = harness();
-        click(&mut h, "File");
-        click(&mut h, "New Project");
+    /// Load two exact authoring assertions and the generic part/symbol they assess.
+    pub(super) fn fixture(app: &mut PcbApp) -> (Arc<SymbolDefinition>, Selection, Assertion, Assertion) {
         let manifest = new_library("lifecycle-demo", "Lifecycle demo", "MIT OR Apache-2.0").unwrap();
         let native = prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
         let symbol = native.item().symbol().unwrap();
@@ -259,11 +405,16 @@ mod tests {
             reason: "Superseded drawing".into(),
             provenance: Provenance { publisher: "Lifecycle demo".into() },
         };
+        let mut on_part = assertion.clone();
+        on_part.address.id = "part-review".into();
+        on_part.target.kind = NativeKind::Part;
+        on_part.target.id = part.id.clone();
+        on_part.target.revision = part.revision;
         let mut docs = native.documents().clone();
         docs.insert("library.json".into(), manifest);
         docs.insert("parts/test-part.json".into(), part.encode().unwrap());
         docs.insert("lifecycle-assertions/drawing-review.r1.json".into(), assertion.encode().unwrap());
-        let app = h.state_mut();
+        docs.insert("lifecycle-assertions/part-review.r1.json".into(), on_part.encode().unwrap());
         app.session.execute(LOAD, &json!({"source":"lifecycle-demo","documents":docs})).unwrap();
         let definition = app.session.libraries().symbol(&symbol.library, &symbol.id, symbol.revision()).unwrap();
         let selection = Selection {
@@ -272,16 +423,56 @@ mod tests {
             manufacturer: None,
             requirements: Default::default(),
         };
-        let focus_assertion = |h: &mut egui_kittest::Harness<'_, PcbApp>| {
-            click(h, "File");
-            click(h, "Project Lifecycle…");
-            let Dialog::ProjectLifecycle(view) = &mut h.state_mut().dialog else { panic!("lifecycle action did not open") };
-            view.library = "lifecycle-demo".into();
-            view.assertion = "drawing-review".into();
+        (definition, selection, assertion, on_part)
+    }
+
+    fn view<'a>(h: &'a egui_kittest::Harness<'_, PcbApp>) -> &'a View {
+        let Dialog::ProjectLifecycle(view) = &h.state().dialog else { panic!("lifecycle action did not open") };
+        view
+    }
+
+    fn open(h: &mut egui_kittest::Harness<'_, PcbApp>) {
+        click(h, "File");
+        click(h, "Project Lifecycle…");
+    }
+
+    fn finish(h: &mut egui_kittest::Harness<'_, PcbApp>) {
+        for _ in 0..300 {
+            if view(h).pending.is_none() {
+                assert!(view(h).error.is_none(), "{:?}", view(h).error);
+                h.run();
+                return;
+            }
             h.run();
-            click(h, "Inspect");
+        }
+        panic!("bounded lifecycle job did not complete");
+    }
+
+    fn inspect(h: &mut egui_kittest::Harness<'_, PcbApp>) {
+        let Dialog::ProjectLifecycle(view) = &mut h.state_mut().dialog else { panic!("lifecycle action did not open") };
+        view.library = "lifecycle-demo".into();
+        view.assertion = "drawing-review".into();
+        h.run();
+        click(h, "Inspect");
+    }
+
+    /// Reach the editor policy and warning list from File, adopt through the shared command,
+    /// and place both a catalog symbol and generic part using the ordinary canvas tool.
+    #[test]
+    fn editor_lifecycle_policy_and_canvas_placement() {
+        let mut h = harness();
+        click(&mut h, "File");
+        click(&mut h, "New Project");
+        h.state_mut().session.apply("project.new", &json!({"create_board":true})).unwrap();
+        h.run();
+        let (definition, selection, _, _) = fixture(h.state_mut());
+        let focus_assertion = |h: &mut egui_kittest::Harness<'_, PcbApp>| {
+            open(h);
+            finish(h);
+            inspect(h);
             click(h, "Warn when placing: Obsolete (obsolete)");
             click(h, "Adopt assertion and placement policy");
+            finish(h);
         };
         focus_assertion(&mut h);
         h.get_by_label("1 adopted assessment(s) · 0 placement warning(s)");
@@ -305,10 +496,24 @@ mod tests {
             assert!(notice.contains("Lifecycle warning") && notice.contains("obsolete"));
             h.get_by_label(notice.as_str());
         }
+        // Workspace navigation and a PCB tool neither edit the project nor suppress PCB status.
+        let (revision, notice) = h.state().placement_notice.clone().unwrap();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
+        h.get_by_label("PCB canvas");
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        click(&mut h, "Measure distance");
+        h.get_by_label("Measure · Click a start point, then an end point · Esc clears");
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(h.state().placement_notice.as_ref(), Some(&(revision, notice)));
+        click(&mut h, "Choose workspace");
+        click(&mut h, "Schematic");
+
         // Changing the policy back to Allow empties the historical warning list and keeps new
         // placements silent; the list itself was populated from the same two canvas edits.
-        click(&mut h, "File");
-        click(&mut h, "Project Lifecycle…");
+        open(&mut h);
+        finish(&mut h);
         h.get_by_label("1 adopted assessment(s) · 2 placement warning(s)");
         click(&mut h, "Close");
         focus_assertion(&mut h);
@@ -321,5 +526,139 @@ mod tests {
         assert!(h.state().message.is_none());
         assert!(h.state().placement_notice.is_none());
         assert_eq!(h.state().session.project().unwrap().components().count(), 3);
+    }
+
+    /// Expand one command-generated generic placement to the one-sheet limit using its real
+    /// native records. Copying the templates preserves pinned definitions and selected part.
+    fn expand_fixture(session: &mut Session, count: u64) {
+        let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+        let sheet_path = entry["sheets"][0]["file"].as_str().unwrap().to_owned();
+        let mut sheet: Value = serde_json::from_slice(&docs[&sheet_path]).unwrap();
+        let component = entry["components"][0].clone();
+        let drawing = sheet["symbols"][0].clone();
+        let prefix = component["reference"].as_str().unwrap().trim_end_matches(|c: char| c.is_ascii_digit());
+        let mut components = Vec::new();
+        let mut drawings = Vec::new();
+        for index in 0..count {
+            let id = index + 10;
+            let mut part = component.clone();
+            part["id"] = json!(id);
+            part["reference_number"] = json!(index + 1);
+            part["reference"] = json!(format!("{prefix}{}", index + 1));
+            components.push(part);
+            let mut symbol = drawing.clone();
+            symbol["id"] = json!(id);
+            symbol["component"] = json!(id);
+            symbol["x_nm"] = json!((index % 64) * 10_160_000);
+            symbol["y_nm"] = json!((index / 64) * 10_160_000);
+            drawings.push(symbol);
+        }
+        entry["components"] = json!(components);
+        entry["numeric_id_high_water"] = json!(count + 9);
+        sheet["symbols"] = json!(drawings);
+        docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        docs.insert(sheet_path, serde_json::to_vec(&sheet).unwrap());
+        session.open_snapshot(decode_documents(&docs).unwrap());
+    }
+
+    /// Open, replace and cancel a full-size report; cancel or invalidate an adoption after work
+    /// starts, then complete one real adoption and inspect the single Undo step.
+    #[test]
+    fn editor_lifecycle_batches_report_and_adoption_at_scale() {
+        const PARTS: usize = 4096;
+        let mut h = harness();
+        click(&mut h, "File");
+        click(&mut h, "New Project");
+        let app = h.state_mut();
+        app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let (_, selection, drawing, generic) = fixture(app);
+        let mut policy = Policy::standard();
+        let obsolete = policy.states.pop().unwrap();
+        policy.states.extend((0..63 - policy.states.len()).map(|i| State { id: format!("state-{i}"), ..obsolete.clone() }));
+        policy.states.push(State { on_place: OnPlace::Warn, ..obsolete });
+        for pin in [drawing, generic] {
+            app.session
+                .execute(
+                    lifecycle::ADOPT,
+                    &json!({"library":pin.address.library,"assertion":pin.address.id,
+                "assertion_revision":pin.address.revision,"digest":pin.digest().unwrap(),"policy":policy,"expected_revision":app.session.revision()}),
+                )
+                .unwrap();
+        }
+        let part = &selection.resolved.definition;
+        app.session
+            .execute(
+                PLACE_PART,
+                &json!({"library":part.library,"definition":part.id,"definition_revision":part.revision,
+            "definition_digest":part_digest(&selection.resolved), "x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        expand_fixture(&mut app.session, PARTS as u64);
+        h.run();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
+
+        open(&mut h);
+        assert!(view(&h).warnings.is_empty());
+        assert!(view(&h).report_visits <= REPORT_ROWS_PER_FRAME);
+        let visits = view(&h).report_visits;
+        h.run();
+        assert_eq!(view(&h).report_visits, visits + REPORT_ROWS_PER_FRAME);
+        click(&mut h, "Refresh");
+        assert!(view(&h).report_visits <= REPORT_ROWS_PER_FRAME);
+        assert!(view(&h).warnings.is_empty());
+        let snapshot = h.state().session.snapshot().unwrap();
+        let revision = h.state().session.revision();
+        click(&mut h, "Close");
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+
+        open(&mut h);
+        finish(&mut h);
+        assert_eq!(view(&h).report_visits, PARTS);
+        assert_eq!(view(&h).warnings.len(), PARTS * 2);
+        assert!(view(&h).warnings[0].contains("test-part"));
+        let change_policy = |h: &mut egui_kittest::Harness<'_, PcbApp>| {
+            inspect(h);
+            // Set the off-screen 64th mapping, then click the real adoption action. The ordinary
+            // checkbox path is exercised separately in the four-state editor test.
+            let Dialog::ProjectLifecycle(open_view) = &mut h.state_mut().dialog else { panic!("expected lifecycle dialog") };
+            open_view.draft.as_mut().unwrap().policy.as_mut().unwrap().states[63].on_place = OnPlace::Allow;
+            click(h, "Adopt assertion and placement policy");
+            assert!(matches!(&view(h).pending, Some(Pending::Adopt(_))));
+            assert!(view(h).adoption_steps <= 1);
+        };
+        change_policy(&mut h);
+        assert_eq!(h.state().session.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+        h.run();
+        assert!(matches!(&view(&h).pending, Some(Pending::Adopt(_))));
+        click(&mut h, "Close");
+        h.run();
+        assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+        assert_eq!(h.state().session.revision(), revision);
+        assert!(!h.state().session.available("edit.undo"));
+
+        // Force a revision change outside the modal to ensure the publish guard stands alone.
+        open(&mut h);
+        finish(&mut h);
+        change_policy(&mut h);
+        h.state_mut().session.apply("project.rename", &json!({"name":"Newer revision"})).unwrap();
+        let renamed = h.state().session.snapshot().unwrap();
+        h.run();
+        assert!(view(&h).pending.is_none());
+        assert!(view(&h).error.as_deref().is_some_and(|e| e.contains("discarded")));
+        assert!(Arc::ptr_eq(&renamed, &h.state().session.snapshot().unwrap()));
+        click(&mut h, "Refresh");
+        finish(&mut h);
+        change_policy(&mut h);
+        finish(&mut h);
+        assert!(view(&h).warnings.is_empty());
+        assert_eq!(view(&h).report_visits, 0, "allow-only report must not visit components");
+        click(&mut h, "Close");
+        h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&renamed, &h.state().session.snapshot().unwrap()));
     }
 }

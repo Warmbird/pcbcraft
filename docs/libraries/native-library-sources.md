@@ -360,12 +360,16 @@ library, enter the library ID, assertion ID and exact revision, then select
 **Inspect**. Before adopting, choose which states should warn on placement for
 that exact scheme revision. The editor edits the placement action on an existing
 mapping or on the standard mapping; authoring a custom mapping for a new scheme
-uses the command above. Source changes are never automatically adopted.
+uses the command above. The dialog shows progress while it builds warnings or
+validates an adoption. **Refresh** replaces unfinished work; **Close** discards
+it. Adoption rechecks the inspected assertion and current project before adding
+an Undo step. Source changes are never automatically adopted.
 
-Ordinary canvas placement shows the same advisory in the status bar without
-stopping the placement tool. Hover over a truncated warning for the full text.
-The placement checks only the newly committed instance, while the warning list
-is queried on demand. A `warn` state never changes placement eligibility.
+Ordinary canvas placement shows the same advisory in the schematic status bar
+without stopping the placement tool or replacing PCB status. Hover over a
+truncated warning for the full text. The placement checks only the newly
+committed instance, while the warning list is queried on demand. A `warn` state
+never changes placement eligibility.
 
 These are shared engine commands accessible through MCP. A
 [read-only session](../mcp.md) runs the lookup and inspection; adoption returns

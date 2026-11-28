@@ -11,8 +11,10 @@ use std::collections::BTreeSet;
 mod adoption;
 mod placement;
 pub(crate) use adoption::COMMANDS;
-pub use adoption::{ADOPT, Assessments, INSPECT, LOOKUP};
-pub use placement::{FINDINGS, PLACED_REVISION_STATE, PlacedRevisionState, StateSource, is_advised_placement};
+pub use adoption::{ADOPT, AdoptionJob, Assessments, INSPECT, LOOKUP, PreparedAdoption};
+#[cfg(test)]
+pub(crate) use placement::count_component_iteration;
+pub use placement::{FINDINGS, PLACED_REVISION_STATE, PlacedRevisionState, PlacementReport, StateSource, is_advised_placement};
 
 /// Native source document format for an immutable publisher assertion revision.
 pub const FORMAT: &str = "pcbcraft-lifecycle-assertion/1";
