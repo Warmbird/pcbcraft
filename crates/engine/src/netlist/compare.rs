@@ -606,13 +606,15 @@ impl Detail {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// The input agrees with the reference here.
+    /// Both have the net with identical terminals, or the input agrees with the reference on
+    /// whether the terminal is listed on this net. The reference's own entry is `Same` only
+    /// where it has the net or lists the terminal, respectively.
     Same,
-    /// The input has this net with other terminals, or lists this terminal on the net while the
-    /// reference does not.
+    /// The input has this net and the reference lacks it or has different terminals. For a
+    /// terminal, the input lists it on this net and the reference does not.
     Differs,
-    /// The input has no counterpart of this net, or does not list this terminal on it while the
-    /// reference does.
+    /// The input lacks this net. For a terminal, the input does not list it on this net and
+    /// either the reference lists it or this is the reference's own entry.
     Missing,
 }
 

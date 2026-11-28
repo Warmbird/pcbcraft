@@ -4,27 +4,8 @@
 use std::{
     ffi::OsStr,
     fs,
-    path::PathBuf,
     process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
 };
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    /// Remove this test's private directory, including after an assertion failure.
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Create a private test directory without depending on platform-specific file APIs.
-fn scratch() -> std::io::Result<Scratch> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_err(std::io::Error::other)?.as_nanos();
-    let dir = std::env::temp_dir().join(format!("pcbcraft-compare-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir)?;
-    Ok(Scratch(dir))
-}
 
 /// A hand-written schematic netlist with U1.3 joined to R1.1, or to R1.2 when `moved`.
 fn netlist(moved: bool) -> String {
@@ -53,9 +34,9 @@ fn compare<P: AsRef<OsStr>>(args: &[P]) -> std::io::Result<Output> {
 fn cli_compare_enforces_netlist_byte_limit() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
 
-    let dir = scratch()?;
-    let reference = dir.0.join("reference.json");
-    let at_limit = dir.0.join("at-limit.json");
+    let dir = tempfile::tempdir()?;
+    let reference = dir.path().join("reference.json");
+    let at_limit = dir.path().join("at-limit.json");
     let text = netlist(false);
     fs::write(&reference, &text)?;
     let mut padded = text.into_bytes();
@@ -77,9 +58,10 @@ fn cli_compare_enforces_netlist_byte_limit() -> Result<(), Box<dyn std::error::E
 /// anywhere. A saved project compares with its own export.
 #[test]
 fn cli_compare_exit_codes() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = scratch()?;
-    let (reference, copy, moved, broken) = (dir.0.join("a.json"), dir.0.join("b.json"), dir.0.join("c.json"), dir.0.join("d.json"));
-    let renamed = dir.0.join("e.json");
+    let dir = tempfile::tempdir()?;
+    let (reference, copy, moved, broken) =
+        (dir.path().join("a.json"), dir.path().join("b.json"), dir.path().join("c.json"), dir.path().join("d.json"));
+    let renamed = dir.path().join("e.json");
     fs::write(&reference, netlist(false))?;
     let text = netlist(false);
     assert_eq!(text.matches(r#""name":"N1","names":["N1"]"#).count(), 1);
@@ -114,7 +96,7 @@ fn cli_compare_exit_codes() -> Result<(), Box<dyn std::error::Error>> {
     let report = String::from_utf8(full.stdout)?;
     assert!(report.contains(r#""status":["same","differs"]"#), "{report}");
 
-    for args in [&[&reference, &broken][..], &[&reference], &[&reference, &dir.0.join("absent.json")]] {
+    for args in [&[&reference, &broken][..], &[&reference], &[&reference, &dir.path().join("absent.json")]] {
         let refused = compare(args)?;
         assert_eq!(refused.status.code(), Some(2), "{args:?}");
         assert!(refused.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&refused.stdout));
@@ -128,11 +110,11 @@ fn cli_compare_exit_codes() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut editor = pcbcraft_engine::Session::default();
     editor.apply("project.new", &Default::default())?;
-    let saved = dir.0.join("saved.pc");
+    let saved = dir.path().join("saved.pc");
     fs::write(&saved, pcbcraft_engine::persistence::encode_packed(editor.snapshot().ok_or("missing synthetic project")?)?)?;
     let export = editor.execute(pcbcraft_engine::netlist::EXPORT_NETLIST, &Default::default())?;
     let text = export["netlist"]["files"][0]["contents"].as_str().ok_or("missing export text")?;
-    let exported = dir.0.join("saved-netlist.json");
+    let exported = dir.path().join("saved-netlist.json");
     fs::write(&exported, text)?;
     let own = compare(&[&saved, &exported])?;
     assert_eq!(own.status.code(), Some(0), "{}", String::from_utf8_lossy(&own.stderr));
