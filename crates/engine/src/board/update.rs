@@ -11,7 +11,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{MapAccess, Visitor},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -904,10 +904,20 @@ fn install_candidate(project: &Project, proposed: &Baseline, preserve_intent: bo
             project.components.contains_key(id) && !project.component_is_board_eligible(*id)
         }
     });
-    // A subset changes the accepted baseline, not the authored choices. Included
-    // packages already come from live assignments or existing placements; a skipped
-    // package in the subset may be historical and must not become live intent again.
-    if !preserve_intent {
+    // In a subset, a historical package must not become live intent unless the
+    // user accepted its relink. An unplaced recovery has no placement to supply
+    // that package, so materialize it only when there is no authored assignment.
+    if preserve_intent {
+        for &id in recovered.values() {
+            if !board.by_component.contains_key(&id)
+                && let Entry::Vacant(entry) = board.assignments.entry(id)
+                && let Some(assignment) =
+                    proposed.components.get(&id).and_then(|part| part.package.as_ref()).and_then(|package| package.assignment(id))
+            {
+                entry.insert(assignment);
+            }
+        }
+    } else {
         for (&id, part) in &proposed.components {
             if let Some(assignment) = part.package.as_ref().and_then(|package| package.assignment(id)) {
                 board.assignments.entry(id).or_insert(assignment);

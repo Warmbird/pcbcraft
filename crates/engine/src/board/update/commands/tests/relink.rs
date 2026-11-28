@@ -199,6 +199,54 @@ fn relink_review_stays_one_row_per_part_on_a_populated_board() {
     assert_eq!(report["removal_safety"]["unblocked_removals"], 0);
 }
 
+/// A partial Apply gives the accepted unplaced relink a usable assignment, not the deferred one.
+#[test]
+fn selective_relink_preserves_accepted_unplaced_assignment() {
+    let mut session = removal_fixture(4, false);
+    let [accepted_old, deferred_old] = ["R3", "R4"].map(|reference| {
+        let project = session.project().unwrap();
+        let (&id, _) = project.components.iter().find(|(_, part)| part.reference == reference).unwrap();
+        assert!(!project.board.by_component.contains_key(&id));
+        assert!(project.package_assignments().contains_key(&id));
+        id
+    });
+    let mut expected = session.project().unwrap().package_assignments()[&accepted_old].clone();
+    let accepted = replace_part(&mut session, accepted_old, "R3");
+    let deferred = replace_part(&mut session, deferred_old, "R4");
+    expected.component = accepted;
+    let report = recovery(&mut session);
+    assert_eq!(
+        report["changes"]["components"],
+        json!([
+            {"kind":"relinked","previous_part_instance":accepted_old,"component":accepted},
+            {"kind":"relinked","previous_part_instance":deferred_old,"component":deferred}
+        ])
+    );
+    let choices = &report["change_choices"];
+    assert_ne!(choices[0]["id"], choices[1]["id"]);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[choices[1]["id"]]}));
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    let project = session.project().unwrap();
+    assert_eq!(project.package_assignments().get(&accepted), Some(&expected));
+    assert!(!project.package_assignments().contains_key(&deferred));
+    let baseline = project.board.baseline.as_ref().unwrap();
+    assert!(baseline.components.contains_key(&accepted));
+    assert!(baseline.components.contains_key(&deferred_old));
+    assert!(!baseline.components.contains_key(&accepted_old));
+    assert!(!baseline.components.contains_key(&deferred));
+    let assignments = project.footprint_assignments();
+    let accepted_label = json!(format!("component-{accepted}"));
+    let assignment = assignments.iter().find(|row| row["component"] == accepted_label).unwrap();
+    assert_eq!(assignment["placed"], false);
+    assert_eq!(assignment["pending_update"], false);
+
+    let residual = plan(&mut session);
+    assert_eq!(residual["changes"]["components"], json!([{"kind":"added","component":deferred},{"kind":"removed","component":deferred_old}]));
+    assert_eq!(residual["changes"]["blockers"], json!([{"kind":"missing_package","component":deferred}]));
+}
+
 /// Turning off a relink leaves its prior ID, package and accepted connectivity intact.
 #[test]
 fn relink_choice_can_be_deferred_with_dependent_net_changes() {
