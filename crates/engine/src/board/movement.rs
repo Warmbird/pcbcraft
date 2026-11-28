@@ -207,7 +207,7 @@ impl Session {
             board.tracks = tracks;
             board.vias = vias;
         }
-        let next = crate::clipboard::validate_candidate(next)?;
+        let next = crate::clipboard::validate_candidate(next, &source)?;
         self.change(next)
     }
 }
