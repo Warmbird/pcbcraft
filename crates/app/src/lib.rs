@@ -597,7 +597,7 @@ impl PcbApp {
         let result = if let Some(state) = nudge {
             pcbcraft_engine::board::movement::NudgeBurst::step(state, &mut self.session, id, &params)
         } else {
-            self.session.apply(id, &params)
+            self.apply_editor_command(id, &params)
         };
         self.message = result.err().map(|e| e.to_string());
         #[cfg(not(target_arch = "wasm32"))]
@@ -608,6 +608,12 @@ impl PcbApp {
             self.restore_local_history();
         }
         self.views.sync(&self.session);
+    }
+
+    /// Serialize addresses constructed by the editor, never request parameters from live control.
+    fn apply_editor_command(&mut self, id: &str, params: &Value) -> Result<u64, pcbcraft_engine::CommandError> {
+        let params = self.session.project().map_or(std::borrow::Cow::Borrowed(params), |project| project.editor_command_params(id, params));
+        self.session.apply(id, params.as_ref())
     }
 
     /// Start a symbol preview at the current project revision.

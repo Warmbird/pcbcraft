@@ -141,9 +141,7 @@ fn live_uuid_edits_skip_unrelated_sheet_id_collections() {
     let uuid = before.object_uuid(Kind::Symbol, symbol).unwrap();
     let revision = session.revision();
     KEY_VISITS.set(0);
-    session
-        .apply(MOVE_SYMBOL, &json!({"sheet":sheet,"symbol":format!("symbol-{symbol}"),"x_nm":2_540_000,"y_nm":0,"expected_revision":revision}))
-        .unwrap();
+    session.apply(MOVE_SYMBOL, &json!({"sheet":sheet,"symbol":uuid,"x_nm":2_540_000,"y_nm":0,"expected_revision":revision})).unwrap();
     assert!(KEY_VISITS.get() <= 2, "geometry commit visited {} schematic identity keys", KEY_VISITS.get());
     let moved = session.snapshot().unwrap();
     assert_eq!(moved.symbols()[0].position.x_nm, 2_540_000);
@@ -171,9 +169,7 @@ fn live_uuid_edits_skip_unrelated_sheet_id_collections() {
     session.apply("edit.redo", &json!({})).unwrap();
     assert_eq!(session.project().unwrap().resolve_object_uuid(added_uuid), Some(added_key));
     KEY_VISITS.set(0);
-    session
-        .apply(crate::DELETE_SYMBOL, &json!({"sheet":sheet,"symbol":format!("symbol-{}", added_key.1),"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(crate::DELETE_SYMBOL, &json!({"sheet":sheet,"symbol":added_uuid,"expected_revision":session.revision()})).unwrap();
     assert!(KEY_VISITS.get() <= 12, "deletion visited {} schematic identity keys", KEY_VISITS.get());
     assert_eq!(session.project().unwrap().resolve_object_uuid(added_uuid), None);
     assert_eq!(session.project().unwrap().resolve_object_uuid(added_part_uuid), None);

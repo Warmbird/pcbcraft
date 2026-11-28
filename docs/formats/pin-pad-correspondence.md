@@ -38,15 +38,15 @@ Pass `expected_revision` from `inspect_project.revision`, the project UUID from
     "kind": "terminal",
     "project": "<project UUID>",
     "sheet": "<sheet UUID>",
-    "symbol": "symbol-2",
+    "symbol": "<symbol UUID>",
     "terminal": "V+"
   }
 }
 ```
 
 A pad source instead uses `kind: "pad"`, `project`, `board`, `footprint` and
-`pad`. UUIDs and symbol/pad IDs come from inspection. Unknown fields and malformed
-addresses are refused. The response has `format: "pcbcraft-counterparts/1"`,
+`pad`. Use the symbol's `uuid` from inspection, not its local `symbol-N` label.
+Pad addresses are unchanged. Unknown fields and malformed addresses are refused. The response has `format: "pcbcraft-counterparts/1"`,
 `source`, `status`, `component` (null if unavailable), `terminals` and `pads`, plus
 the current `revision` and runtime `opening`. Each endpoint in the arrays is
 itself a qualified source address. Resolved results include the complete
@@ -58,6 +58,7 @@ pending package does not supply pad targets.
 
 The existing `cross_probe` tool and `Project::pad_for_terminal` /
 `terminal_for_pad` retain their representative, singular compatibility behavior.
+MCP `cross_probe` accepts and returns a symbol UUID in its `terminal` object.
 No existing singular response becomes an array, and no native format changes.
 
 ## Unavailable results
