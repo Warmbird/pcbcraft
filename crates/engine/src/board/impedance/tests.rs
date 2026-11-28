@@ -13,6 +13,8 @@ use crate::{
 use serde_json::json;
 use std::{cell::RefCell, sync::Arc};
 
+mod surface_microstrip;
+
 struct StackFixture {
     session: Session,
     board: Uuid,
@@ -260,8 +262,7 @@ fn ambiguous_dk_reports_require_explicit_selector_and_explicit_match_populates_p
     assert_eq!(ambiguous["impedance"]["unresolved"][0]["kind"], "ambiguous_dielectric_report");
     assert!(ambiguous["impedance"].get("z0_ohm").is_none());
 
-    // Selecting 10 GHz uniquely resolves Dk 4.05 and populates full provenance; base interface
-    // returns unsupported (no closed-form model registered yet) with no guessed number.
+    // Selecting 10 GHz uniquely resolves Dk 4.05 and carries the exact report into the estimate.
     let resolved = fixture
         .session
         .execute(
@@ -278,10 +279,11 @@ fn ambiguous_dk_reports_require_explicit_selector_and_explicit_match_populates_p
         )
         .unwrap();
     let imp = &resolved["impedance"];
-    assert_eq!(imp["status"], "unsupported");
+    assert_eq!(imp["status"], "ok");
+    assert_eq!(imp["trust"], "estimated");
     assert_eq!(imp["unverified"], true);
     assert_eq!(imp["label"], UNVERIFIED_LABEL);
-    assert!(imp.get("z0_ohm").is_none());
+    assert!(imp["z0_ohm"].as_f64().is_some_and(|z| z > 0.0));
     assert_eq!(imp["inputs"]["dk_millionths"], 4_050_000);
     assert_eq!(imp["inputs"]["dielectric_gaps"][0]["frequency_hz"], 10_000_000_000u64);
     assert_eq!(imp["inputs"]["dielectric_gaps"][0]["material_refs"], json!([mat_ref]));
@@ -472,17 +474,19 @@ fn requested_model_is_separate_on_unresolved_and_unsupported_results() {
     let mut session = complete_stack(2);
     let layers = copper_layers(session.project().unwrap().board_setup().unwrap());
     let mut request = forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip);
-    request.model = Some("Hammerstad-Jensen 1980".to_owned());
+    request.model = Some("caller preference".to_owned());
+    request.width_nm = Some(1); // With Dk selected, this is below the surface solver's W/h limit.
     let mut params = serde_json::to_value(request).unwrap();
-    for (selector, status) in [(json!({"frequency_hz": 1}), "unresolved"), (json!({"report_index": 0}), "unsupported")] {
+    for (selector, status, range_checked) in [(json!({"frequency_hz": 1}), "unresolved", false), (json!({"report_index": 0}), "unsupported", true)] {
         params["selector"] = selector;
         let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
         let result = &reply["impedance"];
         assert_eq!(result["status"], status);
-        assert_eq!(result["model"], UnimplementedModelSolver.name());
-        assert_eq!(result["requested_model"], "Hammerstad-Jensen 1980");
-        assert_eq!(result["range"]["checked"], false);
-        for output in ["z0_ohm", "zdiff_ohm", "width_nm", "gap_nm", "accuracy_stated"] {
+        assert_eq!(result["model"], SurfaceMicrostrip.name());
+        assert_eq!(result["requested_model"], "caller preference");
+        assert_eq!(result["range"]["checked"], range_checked);
+        assert!(result["accuracy_stated"]["source"].as_str().is_some_and(|source| source.contains("doi:10.1109")));
+        for output in ["z0_ohm", "zdiff_ohm", "width_nm", "gap_nm"] {
             assert!(result.get(output).is_none(), "{status}: unexpected {output}");
         }
     }
@@ -803,5 +807,5 @@ fn selector_rejects_zero_frequency_and_explicit_null_members() {
     assert_eq!(reply["impedance"]["unresolved"][0]["kind"], "missing_dielectric_report");
     params["selector"]["frequency_hz"] = json!(1_000_000_000);
     let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
-    assert_eq!(reply["impedance"]["status"], "unsupported");
+    assert_eq!(reply["impedance"]["status"], "ok");
 }

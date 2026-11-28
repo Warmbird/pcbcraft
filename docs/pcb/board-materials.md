@@ -41,11 +41,40 @@ and creates a distinct revision; choosing that revision for a dielectric is expl
 Saving a material only stages it in the form. Apply commits the entire board draft
 and Cancel discards it.
 No electrical value, supplier property or manufacturing qualification is inferred.
-The [read-only impedance command](../capabilities/pcb.md) can resolve inputs from pinned
-reports but does not yet calculate a number. Manufacturing-profile/rule editors remain follow-up work.
+The read-only impedance command uses pinned reports to make [surface microstrip estimates](#surface-microstrip-estimates).
+Manufacturing-profile/rule editors remain follow-up work.
 Portable manufacturer/process profiles are a separate planned resource; see
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
 for their import, pinning and update contract.
+
+## Surface microstrip estimates
+
+`pcb.calculate_impedance` uses Hammerstad–Jensen for `surface_microstrip` and reports
+`"hammerstad-jensen"` as the result's `model`. An optional input `model` is echoed as
+`requested_model` and does not change the solver. Supply a positive `width_nm` in
+`forward` mode or a positive `target_z0_milliohm` in `inverse_width` mode (50 Ω is `50000`).
+For inverse width, `inputs.target_z0_milliohm` preserves the exact request target
+whether or not the solver returns an estimate. The inverse reports the whole-nanometer
+width with the least impedance error and the forward impedance at that width. A target
+outside the supported width bracket returns `unsupported` with `range.in_range: false`.
+If the target is inside that bracket but no whole-nanometer width reaches it within
+0.1%, the result is still `unsupported`, with `range.in_range: true`. Neither refusal
+returns a width or impedance. The 0.1% is a numerical target tolerance, not the
+accuracy of a fabricated board.
+
+The model assumes a bare rectangular trace, one homogeneous dielectric gap and a
+solid reference plane; it does not check actual plane coverage. It uses finished
+signal copper thickness, with `0.01 ≤ W/h ≤ 100`, thickness-corrected `W/h ≤ 100`,
+and `1 ≤ Dk < 128`. The implementation additionally limits `t/h` to 0.3. The selected
+report frequency identifies the source of Dk; the estimate is quasi-static and
+does not model dispersion, mask, etch compensation or roughness. The impedance
+scale uses the [2022 CODATA vacuum impedance](https://physics.nist.gov/cgi-bin/cuu/Value?z0)
+of 376.730 313 412 Ω; the formula uses this value divided by 2π, not 60 Ω. The
+[Hammerstad–Jensen paper](https://doi.org/10.1109/MWSYM.1980.1124303) fit errors refer
+to the homogeneous impedance and thin-strip effective-permittivity terms. They are
+not verification of this implementation, an end-to-end error bound or a fabrication
+tolerance. The result is an estimate,
+not field-solved or externally qualified, and never changes the project or undo history.
 
 ## Review a setup edit
 

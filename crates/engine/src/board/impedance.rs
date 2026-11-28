@@ -17,8 +17,11 @@ use super::{
 };
 use crate::{CommandError, Session, schematic::MAX_CENTER_NM};
 
+mod surface_microstrip;
 #[cfg(test)]
 mod tests;
+
+use surface_microstrip::SurfaceMicrostrip;
 
 /// Read-only command evaluating trace impedance inputs and invoking the registered solver.
 pub const CALCULATE_IMPEDANCE: &str = "pcb.calculate_impedance";
@@ -151,6 +154,7 @@ pub struct ImpedanceRequest {
 pub struct ValidityRange {
     pub description: String,
     pub checked: bool,
+    /// Model applicability, independent of whether a representable result meets the solver tolerance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_range: Option<bool>,
 }
@@ -199,7 +203,7 @@ pub struct ResolvedDielectricGap {
     pub source: Option<MaterialSource>,
 }
 
-/// Exact stackup and material inputs carried alongside every impedance result.
+/// Exact stackup, material and calculation inputs carried alongside each impedance result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvenanceInputs {
     pub signal_layer: Uuid,
@@ -213,6 +217,9 @@ pub struct ProvenanceInputs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dk_millionths: Option<u32>,
     pub selector: DielectricSelector,
+    /// Input target for inverse width; not the impedance evaluated at the returned width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_z0_milliohm: Option<u64>,
 }
 
 /// Classification of a missing, unspecified or ambiguous stack input.
@@ -779,6 +786,7 @@ pub fn calculate_impedance(
     solver: &dyn ImpedanceSolver,
 ) -> Result<ImpedanceResult, CommandError> {
     validate_request(request)?;
+    let target_z0_milliohm = if request.mode == CalculationMode::InverseWidth { request.target_z0_milliohm } else { None };
     let mut unresolved = Vec::new();
     let Some(setup) = setup else {
         let inputs = ProvenanceInputs {
@@ -790,6 +798,7 @@ pub fn calculate_impedance(
             dielectric_gaps: Vec::new(),
             dk_millionths: None,
             selector: request.selector.clone(),
+            target_z0_milliohm,
         };
         unresolved.push(UnresolvedInput {
             kind: UnresolvedReason::MissingBoardSetup,
@@ -866,6 +875,7 @@ pub fn calculate_impedance(
         dielectric_gaps,
         dk_millionths: effective_dk,
         selector: request.selector.clone(),
+        target_z0_milliohm,
     };
 
     if !unresolved.is_empty() {
@@ -954,7 +964,11 @@ impl Session {
             selector: parsed.selector,
             model: parsed.model,
         };
-        let result = calculate_impedance(project.board_setup(), &request, &UnimplementedModelSolver)?;
+        let solver: &dyn ImpedanceSolver = match request.topology {
+            Topology::SurfaceMicrostrip => &SurfaceMicrostrip,
+            _ => &UnimplementedModelSolver,
+        };
+        let result = calculate_impedance(project.board_setup(), &request, solver)?;
         Ok(json!({
             "revision": self.revision(),
             "board": target,
