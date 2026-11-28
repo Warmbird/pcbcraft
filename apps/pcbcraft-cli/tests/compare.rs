@@ -48,6 +48,30 @@ fn compare<P: AsRef<OsStr>>(args: &[P]) -> std::io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("compare").args(args).output()
 }
 
+/// The byte limit is inclusive; one extra byte is refused without printing a report.
+#[test]
+fn cli_compare_enforces_netlist_byte_limit() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let dir = scratch()?;
+    let reference = dir.0.join("reference.json");
+    let at_limit = dir.0.join("at-limit.json");
+    let text = netlist(false);
+    fs::write(&reference, &text)?;
+    let mut padded = text.into_bytes();
+    padded.resize(pcbcraft_engine::netlist::compare::MAX_TEXT_BYTES, b' ');
+    fs::write(&at_limit, padded)?;
+
+    let output = compare(&[&reference, &at_limit])?;
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    fs::OpenOptions::new().append(true).open(&at_limit)?.write_all(b" ")?;
+    let output = compare(&[&reference, &at_limit])?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)?.contains("larger than the 8 MiB netlist limit"));
+    Ok(())
+}
+
 /// Identical inputs exit 0, one moved pin exits 1 and names it, a renamed net that still matches
 /// exits 1, and malformed JSON exits 2 with the reason on stderr and no report. `--full` may come
 /// anywhere. A saved project compares with its own export.

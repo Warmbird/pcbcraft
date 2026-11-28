@@ -156,8 +156,8 @@ enum Loaded {
 }
 
 /// Read one comparison input. A folder, a `.pc` package or a file named `project.json` is a
-/// saved project, opened read-only into `projects`; any other file is a netlist export, refused
-/// above the netlist size limit before it is read.
+/// saved project, opened read-only into `projects`; any other file is a netlist export, read
+/// up to one byte past the size limit and refused before parsing if it exceeds that limit.
 fn load_input(path: &Path, projects: &mut Vec<(Arc<Project>, String)>) -> Result<Loaded, String> {
     let saved = path.is_dir()
         || path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc"))
@@ -167,17 +167,21 @@ fn load_input(path: &Path, projects: &mut Vec<(Arc<Project>, String)>) -> Result
         projects.push((project, path.display().to_string()));
         return Ok(Loaded::Project(projects.len() - 1));
     }
-    let size = std::fs::metadata(path).map_err(|error| format!("could not read {}: {error}", path.display()))?.len();
-    if size > MAX_TEXT_BYTES as u64 {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|source| source.take(MAX_TEXT_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    if bytes.len() > MAX_TEXT_BYTES {
         return Err(format!("{} is larger than the 8 MiB netlist limit", path.display()));
     }
-    let text = std::fs::read_to_string(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    Netlist::parse(&text).map(|netlist| Loaded::Netlist(Box::new(netlist))).map_err(|error| format!("{}: {error}", path.display()))
+    let text = std::str::from_utf8(&bytes).map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    Netlist::parse(text).map(|netlist| Loaded::Netlist(Box::new(netlist))).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Compare the netlist files or saved projects in `args`, after an optional `--full`, with the
-/// first, and print the report on stdout. Returns 0 when every input matches the first, 1 when
-/// one differs and 2, with the reason on stderr, when an input is refused.
+/// Compare the netlist files or saved projects in `args` with the first and print the report on
+/// stdout. `--full` may appear anywhere in `args`. Returns 0 when every input is identical to
+/// the first, 1 on any difference (even just a note), and 2 when an input is refused (reason on stderr).
 fn compare(args: &[OsString]) -> ExitCode {
     let detail = if args.iter().any(|arg| arg == "--full") { Detail::Full } else { Detail::Summary };
     let paths: Vec<&OsString> = args.iter().filter(|arg| *arg != "--full").collect();

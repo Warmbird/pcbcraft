@@ -850,6 +850,29 @@ fn full_report_lists_nets_only_some_inputs_have() {
     assert_eq!(statuses(terminal_row(&nets[5], "component-1", "7")), vec!["missing", "same", "differs"]);
 }
 
+/// Absence from the reference is not the same as a reference net with no terminals.
+#[test]
+fn full_report_distinguishes_missing_and_empty_nets() -> Result<(), Box<dyn std::error::Error>> {
+    let mut s = Session::default();
+    let reference = five_nets(false);
+    let mut added: Value = serde_json::from_str(&reference)?;
+    added["nets"].as_array_mut().ok_or("missing fixture nets")?.push(json!({
+        "id":"00000000-0000-4000-8000-000000000006","name":"N6","names":["N6"],"terminals":[]
+    }));
+    let added = added.to_string();
+    let result = run_inputs(&mut s, json!({"inputs":[{"netlist":reference},{"netlist":added}],"report":"full"}));
+    let empty_net = &result["nets"][5];
+    assert_eq!(empty_net["name"], "N6");
+    assert_eq!(empty_net["indices"], json!([null, 5]));
+    assert_eq!(empty_net["status"], json!(["missing", "differs"]));
+    assert_eq!(empty_net["terminals"], json!([]));
+
+    let result = run_inputs(&mut s, json!({"inputs":[{"netlist":added},{"netlist":added}],"report":"full"}));
+    assert_eq!(result["nets"][5]["indices"], json!([5, 5]));
+    assert_eq!(result["nets"][5]["status"], json!(["same", "same"]));
+    Ok(())
+}
+
 /// One budget covers every comparison and the net tree. Each moved copy adds one difference:
 /// one copy fits a single entry and two do not; each net row is one more entry, and its bytes
 /// count, so a full report overflows a budget its comparisons alone fit.

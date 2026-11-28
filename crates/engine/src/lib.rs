@@ -3899,7 +3899,6 @@ impl Session {
             | parameters::RESOLVE
             | "project.rename"
             | netlist::EXPORT_NETLIST
-            | netlist::COMPARE_NETLIST
             | library::sources::AVAILABLE_REVISIONS
             | library::sources::PREVIEW_ADOPTION
             | library::sources::APPLY_ADOPTION
@@ -4512,7 +4511,6 @@ impl Session {
                 | sheets::DELETE_SHEET
                 | "project.rename"
                 | netlist::EXPORT_NETLIST
-                | netlist::COMPARE_NETLIST
                 | pin_functions::SET
                 | no_connect::SET
                 | no_connect::CHECK

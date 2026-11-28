@@ -267,10 +267,10 @@ the first input that has it, `indices` (the net's index in each input's `nets`,
 or null), `status` and `terminals`. Each terminal row has `part`, `terminal` and
 `status`. Every `status` list has one entry per input, in input order:
 
-- A net is `same` when that input's net has exactly the reference net's
-  terminals, `differs` when it has others, and `missing` when the input has no
-  counterpart. The reference's own entry is `same`, or `missing` for a net only
-  another input has.
+- A net is `same` when both the reference and the input have it with identical
+  terminals, `differs` when the input has it but the reference lacks it or has
+  different terminals, and `missing` when the input lacks it. The reference's
+  own entry is `same` for its own nets and `missing` otherwise.
 - A terminal is `same` when the input agrees with the reference about it being
   on this net, `missing` when only the reference lists it there, and `differs`
   when only that input does. The reference's own entry is `same` when it lists

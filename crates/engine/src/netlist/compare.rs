@@ -15,7 +15,8 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Compare a netlist document with what the open project exports now; edits nothing.
+/// Compare a netlist document with an open project export, or compare several inputs with the
+/// first, without editing them.
 pub const COMPARE_NETLIST: &str = "project.compare_netlist";
 /// The largest netlist text the command reads, checked before parsing; it applies to each input.
 pub const MAX_TEXT_BYTES: usize = 8 << 20;
@@ -623,9 +624,9 @@ pub struct NetRow<'a> {
     /// For each input, the index of this net in that input's `nets`, or `None` where it has no
     /// counterpart.
     pub indices: Vec<Option<usize>>,
-    /// For each input: `same` when its net has exactly the reference net's terminals (always for
-    /// the reference itself), `differs` when it has other terminals, `missing` when it has no
-    /// counterpart.
+    /// For each input: `same` when both have this net with identical terminals, `differs` when
+    /// the input has it but the reference lacks it or has different terminals, and `missing`
+    /// when the input lacks it. The reference entry is `same` for its own nets, `missing` otherwise.
     pub status: Vec<Status>,
     /// Every terminal any input lists on this net: the reference's in its order, then the others'.
     pub terminals: Vec<TerminalRow<'a>>,
@@ -738,12 +739,13 @@ fn net_row<'a>(netlists: &'a [Netlist], name: &'a str, indices: Vec<Option<usize
     let sets: Vec<BTreeSet<Key<'_>>> = nets.iter().map(|net| net.map(members).unwrap_or_default()).collect();
     let empty = BTreeSet::new();
     let reference = sets.first().unwrap_or(&empty);
+    let has_reference = nets.first().is_some_and(Option::is_some);
     let status = nets
         .iter()
         .zip(&sets)
         .map(|(net, set)| match net {
             None => Status::Missing,
-            Some(_) if set == reference => Status::Same,
+            Some(_) if has_reference && set == reference => Status::Same,
             Some(_) => Status::Differs,
         })
         .collect();
