@@ -435,6 +435,7 @@ impl PcbApp {
                 self.dialog = Dialog::NetLabel(Box::new(edit));
             }
             Action::Move => {
+                self.placement_notice = None;
                 self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision: source.revision, drag: None, orient_to_pin: false });
             }
             Action::Rotate => {

@@ -661,4 +661,154 @@ mod tests {
         h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&renamed, &h.state().session.snapshot().unwrap()));
     }
+
+    /// Immediately after a warned schematic placement, the advisory remains visible (including
+    /// while Repeat placement stays armed), but yields/clears at the same revision on Escape,
+    /// starting another schematic tool, selecting schematic items, pasting, or running a file job.
+    #[test]
+    fn editor_placement_notice_yields_to_same_revision_schematic_tools_and_escape() {
+        let mut h = harness();
+        click(&mut h, "File");
+        click(&mut h, "New Project");
+        let (definition, _, drawing, _) = fixture(h.state_mut());
+        let mut policy = Policy::standard();
+        for state in &mut policy.states {
+            if state.id == "obsolete" {
+                state.on_place = OnPlace::Warn;
+            }
+        }
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .session
+            .execute(
+                lifecycle::ADOPT,
+                &json!({
+                    "library": drawing.address.library,
+                    "assertion": drawing.address.id,
+                    "assertion_revision": drawing.address.revision,
+                    "digest": drawing.digest().unwrap(),
+                    "policy": policy,
+                    "expected_revision": rev,
+                }),
+            )
+            .unwrap();
+        h.run();
+
+        let place_warned = |h: &mut egui_kittest::Harness<'_, PcbApp>, repeat: bool, offset_x: f32| -> (u64, String) {
+            let app = h.state_mut();
+            app.parts.set_repeat(repeat);
+            app.begin_template(Placement::new(definition.clone()));
+            h.run();
+            let point = h.get_by_label("Schematic canvas").rect().center() + egui::vec2(offset_x, 0.0);
+            click_canvas_at(h, point);
+            let app = h.state();
+            assert!(app.message.is_none());
+            assert_eq!(matches!(app.views.active.schematic.tool, Some(crate::Tool::PlaceSymbol { .. })), repeat);
+            let (revision, notice) = app.placement_notice.clone().expect("warned placement must set placement_notice");
+            assert_eq!(revision, app.session.revision());
+            h.get_by_label(notice.as_str());
+            (revision, notice)
+        };
+
+        // 1. Repeat placement shows the advisory while keeping Tool::PlaceSymbol armed, and
+        //    pressing W (Wire) at the same revision clears it and shows the Wire tool hint.
+        let (rev, notice) = place_warned(&mut h, true, -200.0);
+        h.key_press(egui::Key::W);
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::Wire { start: None, .. })));
+        assert!(h.state().placement_notice.is_none());
+        h.get_by_label("Wire · Click a start point");
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().views.active.schematic.tool.is_none());
+        assert!(h.query_by_label(notice.as_str()).is_none());
+
+        // 2. Escape dismisses the advisory both while Repeat PlaceSymbol is active and when idle.
+        let (rev, notice) = place_warned(&mut h, true, -120.0);
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().views.active.schematic.tool.is_none());
+        assert!(h.state().placement_notice.is_none());
+        assert!(h.query_by_label(notice.as_str()).is_none());
+
+        let (rev, notice) = place_warned(&mut h, false, -40.0);
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().placement_notice.is_none());
+        assert!(h.query_by_label(notice.as_str()).is_none());
+
+        // 3. Selecting a placed symbol at the same revision shows selection status instead of the notice.
+        let (rev, notice) = place_warned(&mut h, false, 40.0);
+        let (symbol_id, reference) = {
+            let project = h.state().session.project().unwrap();
+            let symbol = project.symbols().last().unwrap();
+            (symbol.id(), project.reference(symbol))
+        };
+        h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(symbol_id));
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().placement_notice.is_none());
+        h.get_by_label(format!("{reference} selected · R rotate · E edit fields · Del delete").as_str());
+        assert!(h.query_by_label(notice.as_str()).is_none());
+
+        // Capture portable clipboard text from the selected symbol, then verify same-revision Paste.
+        h.event(egui::Event::Copy);
+        h.step();
+        let copied = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("copying the selected symbol must emit clipboard text");
+        h.state_mut().select(pcbcraft_engine::selection::Selection::default());
+        h.run();
+
+        let (rev, notice) = place_warned(&mut h, false, 120.0);
+        h.event(egui::Event::Paste(copied));
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().views.active.schematic.clipboard.active());
+        assert!(h.state().placement_notice.is_none());
+        h.get_by_label("Paste · Click to place · R rotate · Esc cancel");
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().views.active.schematic.clipboard.active());
+
+        // 4. Starting another non-PlaceSymbol schematic tool (NoConnect) at the same revision
+        //    clears the notice and displays the active tool hint.
+        let (rev, notice) = place_warned(&mut h, false, 200.0);
+        h.state_mut().begin_no_connect();
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().placement_notice.is_none());
+        h.get_by_label("No connect · Esc cancel");
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        h.key_press(egui::Key::Escape);
+        h.run();
+
+        // 5. While a file operation is in progress at the same revision, status_bar prefers
+        //    "File operation in progress" over placement_notice even if placement_notice is set.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (rev, notice) = place_warned(&mut h, false, 280.0);
+            let finish_file = h.state_mut().files.stall("save", Some("/stalled/lifecycle"), rev);
+            h.run();
+            assert_eq!(h.state().session.revision(), rev);
+            assert!(h.state().files.busy());
+            h.get_by_label("File operation in progress");
+            assert!(h.query_by_label(notice.as_str()).is_none());
+            assert!(finish_file(None));
+            h.run();
+            assert!(!h.state().files.busy());
+        }
+    }
 }

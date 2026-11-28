@@ -584,6 +584,7 @@ impl PcbApp {
         if self.views.active.snapshot(&self.session).is_none() {
             return;
         }
+        self.placement_notice = None;
         self.views.active.schematic.tool = Some(Tool::Hierarchy { kind, id: None, offset: Vec2::ZERO, revision: self.session.revision() });
     }
 
@@ -625,6 +626,7 @@ impl PcbApp {
                 }
             }
             Action::Move => {
+                self.placement_notice = None;
                 self.views.active.schematic.tool = Some(Tool::Hierarchy { kind, id: Some(id), offset: Vec2::ZERO, revision: source.revision });
             }
             Action::Delete => {
