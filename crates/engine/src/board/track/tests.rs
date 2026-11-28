@@ -5,6 +5,121 @@ use crate::{
 };
 use serde_json::json;
 
+/// A 101-segment board, built through the same commands as a routed editor board.
+fn property_fixture() -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    let points: Vec<_> = (0..=101).map(|i| Point { x_nm: i * 1_000_000, y_nm: 0 }).collect();
+    let layer = copper_layers(&session)[0];
+    route(&mut session, layer, &points).unwrap();
+    session.open_snapshot(session.snapshot().unwrap());
+    session
+}
+
+/// Resizing 100 of 101 addressed segments publishes one undo entry and restores the native
+/// archive hash on Undo. Geometry, UUIDs and the one unselected segment stay untouched.
+#[test]
+fn set_property_changes_exactly_one_hundred_tracks_and_undo_restores_saved_hash() {
+    use crate::persistence::encode_packed;
+    use sha2::{Digest, Sha256};
+
+    let mut session = property_fixture();
+    let before = view(&session).tracks().to_vec();
+    let archive = encode_packed(session.snapshot().unwrap()).unwrap();
+    let hash = Sha256::digest(&archive);
+    let board = view(&session).target.board;
+    let ids: Vec<_> = before.iter().take(100).map(|track| track.id).collect();
+    assert_eq!(ids.len(), 100);
+    assert_eq!(before.len(), 101);
+    let revision = session.revision();
+    let value = DEFAULT_WIDTH_NM + 50_000;
+    let params = json!({"board":board,"ids":ids,"property":WIDTH_PROPERTY,"value":value,"expected_revision":revision});
+    assert_eq!(session.apply(SET_PROPERTY, &params).unwrap(), revision + 1);
+    let after = view(&session).tracks();
+    assert_eq!(before.len(), after.len());
+    for (index, (old, new)) in before.iter().zip(after).enumerate() {
+        let mut expected = old.clone();
+        if index < 100 {
+            expected.width_nm = value;
+        }
+        assert_eq!(&expected, new);
+    }
+    assert_eq!(session.undo.len(), 1);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let restored = encode_packed(session.snapshot().unwrap()).unwrap();
+    assert_eq!(Sha256::digest(&restored), hash);
+    assert_eq!(restored, archive);
+    assert!(!session.available("edit.undo"));
+}
+
+/// Catalog/type failures, incorrect target IDs and the shared lock check all reject
+/// the whole batch. The deferred copper job uses the same preparation as `apply`.
+#[test]
+fn set_property_refuses_bad_targets_values_and_locked_tracks_atomically() {
+    use crate::error_codes::ErrorCode;
+
+    let mut session = property_fixture();
+    let tracks = view(&session).tracks();
+    let [first, second] = [tracks[0].id, tracks[1].id];
+    session.apply(ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":5_000_000},"expected_revision":session.revision()})).unwrap();
+    let via = view(&session).vias()[0].id;
+    session.open_snapshot(session.snapshot().unwrap());
+    session
+        .apply(
+            SET_COPPER_LOCKED,
+            &json!({"board":view(&session).target.board,"tracks":[second],"locked":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let params = json!({"ids":[first,second],"property":WIDTH_PROPERTY,"value":DEFAULT_WIDTH_NM+50_000,"expected_revision":revision});
+    let mut job = session.prepare_copper_edit(SET_PROPERTY, &params).unwrap();
+    while !job.step(8) {}
+    let refusal = job.take_result().err().unwrap();
+    assert!(refusal.to_string().contains("locked"));
+    assert_eq!(refusal, session.apply(SET_PROPERTY, &params).unwrap_err());
+
+    for (key, value, code, reason) in [
+        ("ids", json!([first, first]), ErrorCode::InvalidParams, "unique non-nil track UUIDs"),
+        ("ids", json!([first, first.simple().to_string()]), ErrorCode::InvalidParams, "existing board items"),
+        ("ids", json!([first, Uuid::from_u128(1)]), ErrorCode::InvalidParams, "existing board items"),
+        ("ids", json!([first, via]), ErrorCode::InvalidParams, "existing board items"),
+        ("ids", json!([]), ErrorCode::InvalidParams, "unique non-nil track UUIDs"),
+        ("board", json!(Uuid::from_u128(1)), ErrorCode::NotFound, "unknown board ID"),
+        ("property", json!("length_nm"), ErrorCode::InvalidParams, "supported property"),
+        ("value", json!("300000"), ErrorCode::InvalidParams, "must be a track width"),
+        ("value", json!(MIN_WIDTH_NM - 1), ErrorCode::InvalidParams, "must be a track width"),
+        ("value", json!(MAX_WIDTH_NM + 1), ErrorCode::InvalidParams, "must be a track width"),
+        ("expected_revision", json!(revision - 1), ErrorCode::StaleRevision, "revision"),
+    ] {
+        let mut invalid = params.clone();
+        invalid[key] = value;
+        let refusal = session.apply(SET_PROPERTY, &invalid).unwrap_err();
+        assert_eq!(refusal.code(), code, "{invalid}: {refusal}");
+        assert!(refusal.to_string().contains(reason), "{invalid}: {refusal}");
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.undo.len(), 1);
+        assert!(session.redo.is_empty());
+    }
+}
+
+/// Catalog limits match the underlying track count and integer-width bounds, independent
+/// of the particular board's geometry and design rules.
+#[test]
+fn set_property_catalog_accepts_track_limits_and_refuses_the_next_id() {
+    let command = crate::command(SET_PROPERTY).unwrap();
+    let ids: Vec<_> = (1..=MAX_TRACKS as u128).map(Uuid::from_u128).collect();
+    let mut params = json!({"ids":ids,"property":WIDTH_PROPERTY,"value":MIN_WIDTH_NM,"expected_revision":0});
+    crate::check_params(command, &params).unwrap();
+    params["value"] = json!(MAX_WIDTH_NM);
+    crate::check_params(command, &params).unwrap();
+    params["ids"].as_array_mut().unwrap().push(json!(Uuid::from_u128(MAX_TRACKS as u128 + 1)));
+    let refusal = crate::check_params(command, &params).unwrap_err();
+    assert!(refusal.to_string().contains(&format!("at most {MAX_TRACKS} IDs")), "{refusal}");
+}
+
 /// Curved pads exclude their bounding corners and include copper within the track end's radius.
 #[test]
 fn pad_contours_test_contact_with_round_track_ends() {

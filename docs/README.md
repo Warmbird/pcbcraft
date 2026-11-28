@@ -85,7 +85,7 @@ supported versions and deferred work before extending a format or consumer.
 | Planar regions, solid bodies and STEP | [Geometry kernel and STEP library](design/geometry-kernel.md) · [3D model records, bindings and frames](design/3d-model-records.md) (proposed) · [Model record schema](schemas/model-v1.schema.json) |
 | Shared interface toolkit | [Craft UI migration and current pin](design/shared-ui-migration.md) |
 | Edit transactions | [Supported commands, revision and indexed errors](mcp.md#edit-transactions) |
-| Automation contracts | [MCP command API and errors](automation/command-api.md) · [Part commands](automation/part-commands.md) · [Board and connectivity commands](automation/board-commands.md) · [Craft control protocol](../crates/craft-control/README.md) |
+| Automation contracts | [MCP command API and errors](automation/command-api.md) · [Part commands](automation/part-commands.md) · [Board and connectivity commands](automation/board-commands.md) · [Set a property on board objects](mcp.md#set-a-property-on-board-objects) · [Craft control protocol](../crates/craft-control/README.md) |
 
 ## Architecture and plans
 

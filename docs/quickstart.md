@@ -815,6 +815,9 @@ Address each symbol by its inspected `id` (such as `symbol-2`) and keep its refe
 inspected revision on the transaction rather than each step. The whole edit is one Undo
 step; if a step fails, the reply identifies it and nothing is changed.
 
+To resize several tracks to the same width, pass their UUIDs from board
+inspection to [`pcb.set_property`](mcp.md#set-a-property-on-board-objects).
+
 To check existing part pins against native libraries already loaded in the session,
 call `execute` with:
 

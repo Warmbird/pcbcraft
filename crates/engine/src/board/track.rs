@@ -32,6 +32,10 @@ pub const MOVE_TRACKS: &str = "pcb.move_tracks";
 pub const RESHAPE_TRACKS: &str = "pcb.reshape_tracks";
 /// Change the width of addressed track segments.
 pub const SET_TRACK_WIDTH: &str = "pcb.set_track_width";
+/// Set one supported property on a list of stable board object UUIDs.
+pub const SET_PROPERTY: &str = "pcb.set_property";
+/// Straight track width, in integer nanometers.
+pub(crate) const WIDTH_PROPERTY: &str = "width_nm";
 /// Change the pad diameter and drill of addressed vias.
 pub const SET_VIA_SIZE: &str = "pcb.set_via_size";
 /// Remove addressed track segments and vias without changing footprints or other copper.
@@ -1612,16 +1616,8 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             (tracks[position].start, tracks[position].end) = (ends.start, ends.end);
         }
         added.extend(unique);
-    } else if command == SET_TRACK_WIDTH {
-        let changed = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
-        if changed.is_empty() {
-            return Err(CommandError::InvalidParams("name at least one track".into()));
-        }
-        let width_nm: i64 = param(params, "width_nm")?;
-        for track in tracks.iter_mut().filter(|track| changed.contains(&track.id)) {
-            track.width_nm = width_nm;
-        }
-        added.extend(changed);
+    } else if matches!(command, SET_TRACK_WIDTH | SET_PROPERTY) {
+        added = set_track_widths(&mut tracks, params, command == SET_PROPERTY)?;
     } else if command == SET_VIA_SIZE {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
         if changed.is_empty() {
@@ -1668,6 +1664,22 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     board.vias = vias;
     protect_locked(project, &next)?;
     Ok(CandidateEdit { candidate: Some(next), added, replacements })
+}
+
+/// Apply the width property to a private set of track records. Resolve every UUID up front
+/// against this board, so a missing or different-kind target cannot leave a partial candidate.
+/// The caller runs the ordinary geometry, lock and contact checks before publication.
+fn set_track_widths(tracks: &mut [Track], params: &Value, by_property: bool) -> Result<BTreeSet<Uuid>, CommandError> {
+    let (ids_key, value_key) = if by_property { ("ids", "value") } else { ("tracks", WIDTH_PROPERTY) };
+    let addressed = ids(params, ids_key, |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
+    if addressed.is_empty() {
+        return Err(CommandError::InvalidParams("name at least one track".into()));
+    }
+    let width_nm = param(params, value_key)?;
+    for track in tracks.iter_mut().filter(|track| addressed.contains(&track.id)) {
+        track.width_nm = width_nm;
+    }
+    Ok(addressed)
 }
 
 /// Describe a route's layer changes for command clients.

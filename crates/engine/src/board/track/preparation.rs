@@ -17,6 +17,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | SET_TRACK_WIDTH
+            | SET_PROPERTY
             | SET_VIA_SIZE
             | DELETE_TRACKS
             | MERGE_TRACKS

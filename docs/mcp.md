@@ -340,6 +340,23 @@ and each command with its arguments in order. **Allow** applies to this request
 only; **Deny** runs none of its steps. The Assistant does not remember grants
 for `edit.transaction`.
 
+## Set a property on board objects
+
+`pcb.set_property` applies an absolute `value` to a nonempty `ids` list of
+unique existing object UUIDs at one `expected_revision`. Use the board UUID
+from inspection; omission uses the current single-board default. The only
+supported `property` is `width_nm` on straight track segments. Supply an
+integer width in nanometers. The engine catalog allows up to 65,536 IDs, the
+current board track limit. Live MCP caps the entire authenticated JSON request
+at 64 KiB, including the token and request wrapper. A list within the catalog
+limit can therefore be rejected before the command runs.
+
+The command uses the same lock, geometry and connectivity checks as
+`pcb.set_track_width`. An invalid selection or width refuses the whole change.
+One successful change is one Undo step; splitting a list across requests does
+not group the edits into one Undo step. Live MCP uses deferred copper
+preparation, so this command is not an `edit.transaction` step.
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

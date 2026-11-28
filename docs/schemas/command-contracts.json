@@ -10296,6 +10296,49 @@
         "type": "object"
       }
     },
+    "pcb.set_property": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "property": {
+            "enum": [
+              "width_nm"
+            ],
+            "type": "string"
+          },
+          "value": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "ids",
+          "property",
+          "value"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.set_rules": {
       "params": {
         "additionalProperties": false,

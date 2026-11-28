@@ -56,7 +56,7 @@ pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
+    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_PROPERTY, SET_TRACK_WIDTH, SET_VIA_SIZE,
     UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
@@ -228,6 +228,7 @@ enum ParamKind {
     TrackPath,
     PreviousRoute,
     TrackWidth,
+    BoardProperty,
     TrackIds,
     LayerChanges,
     TrackEnds,
@@ -458,6 +459,7 @@ impl ParamKind {
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
+            Self::BoardProperty => json!({"type":"string","enum":[board::track::WIDTH_PROPERTY]}),
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
@@ -788,6 +790,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::TrackWidth if value.as_i64().is_some_and(|n| (board::track::MIN_WIDTH_NM..=board::track::MAX_WIDTH_NM).contains(&n)) => Ok(()),
+            Self::BoardProperty if value.as_str() == Some(board::track::WIDTH_PROPERTY) => Ok(()),
             Self::TrackIds
                 if value.as_array().is_some_and(|ids| {
                     (1..=board::track::MAX_TRACKS).contains(&ids.len())
@@ -930,6 +933,7 @@ impl ParamKind {
             Self::TrackPath => Err("must contain 2–256 bounded vertices"),
             Self::PreviousRoute => Err("must contain at most 256 bounded vertices"),
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
+            Self::BoardProperty => Err("must name a supported property (`width_nm`)"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 2–2048 bounded vertices"),
@@ -2685,6 +2689,23 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SET_PROPERTY,
+        title: "Set Board Object Property",
+        summary: "Set one property on the addressed board objects in one Undo step. Currently supports track width only.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "ids", required: true, summary: "Unique UUIDs of existing objects that support the property", kind: ParamKind::TrackIds },
+            Param { name: "property", required: true, summary: "Property to replace", kind: ParamKind::BoardProperty },
+            Param {
+                name: "value",
+                required: true,
+                summary: "New value for the property; track width uses integer nanometers",
+                kind: ParamKind::TrackWidth,
+            },
+        ],
+    },
+    Command {
         id: SET_TRACK_WIDTH,
         title: "Set Track Width",
         summary: "Give addressed track segments one width, in one undo step. Refused if wider copper would join two different nets.",
@@ -4208,6 +4229,7 @@ impl Session {
             | RESHAPE_TRACKS
             | MERGE_TRACKS
             | SET_TRACK_WIDTH
+            | SET_PROPERTY
             | SET_VIA_NET
             | SET_VIA_SIZE
             | DELETE_TRACKS
@@ -4731,6 +4753,7 @@ impl Session {
                 | RESHAPE_TRACKS
                 | MERGE_TRACKS
                 | SET_TRACK_WIDTH
+                | SET_PROPERTY
                 | SET_VIA_NET
                 | SET_VIA_SIZE
                 | DELETE_TRACKS
@@ -5132,7 +5155,7 @@ impl Session {
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
             }
-            ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
+            ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_PROPERTY | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?
             }
             APPLY_TRANSACTION => self.apply_transaction(params)?,
