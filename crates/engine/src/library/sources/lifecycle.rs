@@ -9,8 +9,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 mod adoption;
+mod finding;
 pub(crate) use adoption::COMMANDS;
 pub use adoption::{ADOPT, Assessments, INSPECT, LOOKUP};
+pub use finding::{PLACED_REVISION_STATE, PlacedRevisionState, StateSource};
 
 /// Native source document format for an immutable publisher assertion revision.
 pub const FORMAT: &str = "pcbcraft-lifecycle-assertion/1";

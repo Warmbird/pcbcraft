@@ -26,6 +26,7 @@ use self::object_attributes::{Object, RoutedNets};
 use super::{
     definition::{GraphicPurpose, PadShape},
     geometry::Contour,
+    lifecycle,
     origin::{Frame, Resolved},
     setup::{LayerPurpose, Side, Stratum},
     view::{BoardView, CopperLayers, PadView},
@@ -124,6 +125,14 @@ impl Archive {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+/// One output job's immutable ZIP and advisory preflight, captured from the same board.
+/// The report is shown by the caller, never added to the ZIP or its manifest.
+#[derive(Debug)]
+pub struct PreparedExport {
+    pub archive: Archive,
+    pub preflight: lifecycle::Report,
 }
 
 /// The suggested archive name, using the same portable project-name rules as its members.
@@ -922,24 +931,38 @@ impl Session {
         Archive::new(&fabrication.files).map_err(CommandError::Unavailable)
     }
 
-    /// Generate the addressed board's fabrication files and the origin they use, without editing.
-    fn fabrication(&self, params: &Value) -> Result<Fabrication, CommandError> {
-        let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        view.fabrication().map_err(CommandError::Unavailable)
+    /// Capture preflight and ZIP from one immutable board. Existing output errors still refuse;
+    /// lifecycle warnings never do and never affect the archive bytes.
+    pub fn prepare_fabrication_export(&self, params: &Value) -> Result<PreparedExport, CommandError> {
+        let board = self.fabrication_board(params)?;
+        let fabrication = board.fabrication().map_err(CommandError::Unavailable)?;
+        let archive = Archive::new(&fabrication.files).map_err(CommandError::Unavailable)?;
+        Ok(PreparedExport { archive, preflight: board.lifecycle_report() })
     }
 
-    /// Return file text, resolved origin, the drill chart and the same member records as the
-    /// ZIP manifest.
+    /// Generate the addressed board's fabrication files and the origin they use, without editing.
+    fn fabrication(&self, params: &Value) -> Result<Fabrication, CommandError> {
+        self.fabrication_board(params)?.fabrication().map_err(CommandError::Unavailable)
+    }
+
+    /// Resolve the addressed board once so preflight and generation cannot mix captures.
+    fn fabrication_board(&self, params: &Value) -> Result<BoardView<'_>, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))
+    }
+
+    /// Return file text, origin, drill chart, ZIP member records and separate advisory preflight warnings.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
-        let fabrication = self.fabrication(params)?;
+        let board = self.fabrication_board(params)?;
+        let fabrication = board.fabrication().map_err(CommandError::Unavailable)?;
         let manifest = Manifest::from_outputs(&fabrication.files);
         Ok(json!({
             "files": fabrication.files,
             "origin": fabrication.origin,
             "drill_chart": fabrication.drill_chart,
             "manifest": manifest,
+            "preflight_warnings": board.lifecycle_report().warnings,
         }))
     }
 }

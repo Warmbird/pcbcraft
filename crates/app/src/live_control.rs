@@ -23,7 +23,7 @@ use pcbcraft_engine::{
 };
 use pcbcraft_mcp::{
     Failure,
-    live::{Editor, TOKEN_ENV, call_editor_with_package_commit, check_deferred_version, normalize_request, success_reply},
+    live::{Editor, TOKEN_ENV, call_editor_with_package_commit, check_deferred_version, fit_fabrication_preflight, normalize_request, success_reply},
 };
 use serde_json::{Value, json};
 
@@ -1013,7 +1013,8 @@ fn serve_peer(
             break;
         };
         match response.recv_timeout(wait) {
-            Ok(response) => {
+            Ok(mut response) => {
+                fit_fabrication_preflight(&mut response);
                 let _ = peer.send(&response);
                 break;
             }

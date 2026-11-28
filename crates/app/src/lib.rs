@@ -19,6 +19,7 @@ mod board_clipboard;
 mod board_drawing;
 mod board_drc;
 mod board_fills;
+mod board_lifecycle;
 mod board_measure;
 mod board_move;
 mod board_nudge;

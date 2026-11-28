@@ -189,7 +189,8 @@ impl Drc {
 
     /// Float the results card inside `area`. Current findings can be focused; stale ones remain
     /// readable without navigating to obsolete objects. Run again requests a fresh check.
-    pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit) -> Action {
+    /// The host may put an independent summary above the electrical results.
+    pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit, summary: impl FnOnce(&mut Ui)) -> Action {
         if !self.open {
             self.rect = Rect::NOTHING;
             return Action::None;
@@ -219,6 +220,7 @@ impl Drc {
             } else if let Some(notice) = &self.notice {
                 ui.label(shell::dim(notice));
             }
+            summary(ui);
             let Some(ran) = &self.result else {
                 if !self.waiting && self.notice.is_none() {
                     ui.label(shell::dim("Not run"));

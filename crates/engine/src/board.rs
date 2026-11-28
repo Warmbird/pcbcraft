@@ -23,6 +23,7 @@ pub(crate) mod footprint_delta;
 pub mod geometry;
 pub mod identity;
 mod library_migration;
+pub mod lifecycle;
 #[cfg(test)]
 mod lock_storage_tests;
 

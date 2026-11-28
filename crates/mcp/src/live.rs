@@ -68,6 +68,16 @@ fn check_execute_reply_size(request: &Value, report: &Value, max_bytes: usize) -
 }
 
 fn check_reply_size_within(result: &Value, max_bytes: usize, extra_overhead: usize) -> Result<(), String> {
+    // Request::answer wraps the result; craft_control::read_frame excludes the framing newline.
+    let overhead = b"{\"result\":}".len().saturating_add(extra_overhead);
+    let Some(limit) = max_bytes.checked_sub(overhead) else {
+        return Err("Live editor reply exceeds the reply byte limit".to_owned());
+    };
+    check_json_size(result, limit).map_err(|error| format!("Live editor reply exceeds the reply byte limit: {error}"))
+}
+
+/// Check a compact JSON value against an inclusive byte budget without allocating a second copy.
+fn check_json_size(value: &Value, available: usize) -> serde_json::Result<()> {
     struct Budget(usize);
     impl std::io::Write for Budget {
         /// Count each encoded chunk, refusing before it crosses the remaining byte budget.
@@ -83,13 +93,72 @@ fn check_reply_size_within(result: &Value, max_bytes: usize, extra_overhead: usi
             Ok(())
         }
     }
-    // Request::answer wraps the result; craft_control::read_frame excludes the framing newline.
-    let overhead = b"{\"result\":}".len().saturating_add(extra_overhead);
-    let Some(limit) = max_bytes.checked_sub(overhead) else {
-        return Err("Live editor reply exceeds the reply byte limit".to_owned());
-    };
-    let mut budget = Budget(limit);
-    serde_json::to_writer(&mut budget, result).map_err(|error| format!("Live editor reply exceeds the reply byte limit: {error}"))
+    serde_json::to_writer(Budget(available), value)
+}
+
+/// Keep a live fabrication reply's original files ahead of its advisory data. A present warning
+/// array is complete; an absent array means it was not supplied, even when no status field fits.
+/// Other replies and existing oversize behavior for the file payload are unchanged.
+pub fn fit_fabrication_preflight(reply: &mut Value) {
+    let Some(fabrication) = reply.pointer_mut("/result/fabrication").and_then(Value::as_object_mut) else { return };
+    if !fabrication.contains_key("preflight_warnings") || fits_reply(reply) {
+        return;
+    }
+    if let Some(fabrication) = reply.pointer_mut("/result/fabrication").and_then(Value::as_object_mut) {
+        fabrication.remove("preflight_warnings");
+        fabrication.insert("preflight_warnings_complete".into(), false.into());
+    }
+    if !fits_reply(reply)
+        && let Some(fabrication) = reply.pointer_mut("/result/fabrication").and_then(Value::as_object_mut)
+    {
+        fabrication.remove("preflight_warnings_complete");
+    }
+}
+
+/// Count the complete success frame, including any top-level transport metadata.
+fn fits_reply(reply: &Value) -> bool {
+    check_json_size(reply, MAX_REPLY_BYTES).is_ok()
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+
+    /// The exact inclusive live cap accepts a complete array. One more byte omits the array;
+    /// when even the notice cannot fit, the original result is still delivered byte-for-byte.
+    #[test]
+    fn live_fabrication_preflight_preserves_files_at_the_reply_boundary() {
+        let base = json!({"warnings":["example transport warning"],"result":{"revision":2,"fabrication":{"files":[{"name":"Top.gbr","contents":""}],"origin":{},"manifest":[]}}});
+        let warning =
+            json!([{"kind":"placed_revision_state","state_source":"revision_state","reference":"R1","paths":[{"via":"desired_footprint"}]}]);
+        let mut full = base.clone();
+        full["result"]["fabrication"]["preflight_warnings"] = warning.clone();
+        let overhead = serde_json::to_vec(&full).unwrap().len();
+        let text = |length| format!("{}\"", "x".repeat(length - 2)); // A quote consumes two wire bytes.
+        let set_file = |reply: &mut Value, length| reply["result"]["fabrication"]["files"][0]["contents"] = text(length).into();
+        set_file(&mut full, MAX_REPLY_BYTES - overhead);
+        assert_eq!(serde_json::to_vec(&full).unwrap().len(), MAX_REPLY_BYTES);
+        fit_fabrication_preflight(&mut full);
+        assert_eq!(full["result"]["fabrication"]["preflight_warnings"], warning);
+
+        set_file(&mut full, MAX_REPLY_BYTES - overhead + 1);
+        let expected_file = full["result"]["fabrication"]["files"][0].clone();
+        fit_fabrication_preflight(&mut full);
+        assert!(fits_reply(&full));
+        let fabrication = &full["result"]["fabrication"];
+        assert_eq!(fabrication["files"][0], expected_file);
+        assert!(fabrication.get("preflight_warnings").is_none());
+        assert_eq!(fabrication["preflight_warnings_complete"], false);
+
+        let base_overhead = serde_json::to_vec(&base).unwrap().len();
+        let mut original = base;
+        set_file(&mut original, MAX_REPLY_BYTES - base_overhead);
+        assert!(fits_reply(&original));
+        let mut extended = original.clone();
+        extended["result"]["fabrication"]["preflight_warnings"] = warning;
+        fit_fabrication_preflight(&mut extended);
+        assert_eq!(extended, original);
+    }
 }
 
 /// MCP backend for an explicitly selected local desktop editor.

@@ -873,7 +873,10 @@ same engine checker in cooperative batches. Live MCP `pcb.check_design` waits fo
 its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. Both the
 card and headless report list at most 1,000 violations, while `counts` and `total`
-cover every finding.
+cover every finding. In the card, **Library lifecycle** separately lists advisory
+warnings from the captured board's [adopted assessments](libraries/native-library-sources.md#lifecycle-assertions).
+Activate a warning to read its exact revision and paths. The section does not add electrical violations, counts or markers and is not part of the
+`pcb.check_design` report.
 These rule values are fixed defaults until net classes and board rules arrive (#77);
 zones, hole spacing, silkscreen and solder mask are not checked, so a clean result is
 not a manufacturing sign-off.
@@ -898,8 +901,11 @@ cutout, gets its own loop in the profile file. Export omits open Board Outline p
 and leaves them in the design. Repeated generation from the same captured inputs and
 exporter build produces the same archive. Project names affect filenames, and exporter
 versions appear in the Gerber header. Saving can be cancelled, busy or fail at the
-destination; generation alone is not a successful save. Run DRC first: outputs do not
-check the design.
+destination; generation alone is not a successful save. The **Output preflight**
+button shows the lifecycle warnings from the captured output job, not a recheck of a
+later revision. Activate a warning to read its exact revision and paths. Warnings
+do not refuse output or change its bytes. Run DRC separately:
+outputs do not run electrical checks.
 
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
 Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft

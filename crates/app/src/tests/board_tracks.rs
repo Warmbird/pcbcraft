@@ -1853,7 +1853,8 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     assert!(h.query_by_label_contains("No outline · The board has no closed Board Outline").is_some());
     let unconnected = h.get_all_by_label_contains("Unconnected · Unrouted connection").count();
     assert_eq!(unconnected, airwires(&h).len());
-    assert!(h.query_by_label_contains("DRC 2 issues").is_some(), "the status bar counts the findings");
+    assert!(h.query_by_label_contains("DRC 2 issues").is_some(), "the status bar counts only electrical findings");
+    assert!(h.query_by_label_contains("Library lifecycle · 4 warnings").is_some(), "unassessed pins have a separate summary");
 
     let rect = h.get_by_label("PCB canvas").rect();
     let line = airwires(&h)[0].clone();
@@ -1865,7 +1866,9 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     assert_ne!(h.state().views.active.camera.screen(finding, rect), camera_before, "the view moved to the finding");
 
     add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
-    assert!(h.query_by_label_contains("out of date").is_some());
+    let drc_stale = "The board changed since this check. Run again to refresh.";
+    assert!(h.query_by_label(drc_stale).is_some());
+    assert!(h.query_by_label("Library lifecycle · 4 warnings (out of date)").is_some());
     let stale = h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap();
     assert!(stale.accesskit_node().is_disabled());
     let centered = h.state().views.active.camera.screen(finding, rect);
@@ -1874,7 +1877,8 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     assert_eq!(h.state().views.active.camera.screen(finding, rect), centered);
     click(&mut h, "Run again");
     finish_drc(&mut h);
-    assert!(h.query_by_label_contains("out of date").is_none());
+    assert!(h.query_by_label(drc_stale).is_none());
+    assert!(h.query_by_label("Library lifecycle · 4 warnings").is_some());
     let board = h.state().views.active.board.target;
     assert!(!h.state().views.active.board.drc.markers(board).is_empty(), "open findings mark the canvas");
     click(&mut h, "Close");
@@ -1984,6 +1988,36 @@ fn mixed_via_sizes_are_read_only_in_properties() {
     assert!(h.query_by_label("Selected via pad").is_some() && h.query_by_label("Mixed").is_none());
 }
 
+/// Activating an exactly named warning exposes its recorded paths without pointer hover.
+fn assert_visible_lifecycle_details(h: &mut Harness<'_, PcbApp>, keyboard: bool) {
+    let exact = "Footprint basic-components/resistor-0402 r4";
+    let project = h.state().session.project().unwrap();
+    let component = project.components().find(|part| part.reference() == "R1").unwrap().id();
+    let title = format!("R1 · {exact} · No adopted assessment");
+    assert!(h.query_by_label_contains("Accepted board · footprint-").is_none());
+    if keyboard {
+        h.get_by_role_and_label(egui::Role::Button, &title).focus();
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+    } else {
+        click(h, &title);
+    }
+    assert!(h.query_by_label_contains("Accepted board · footprint-").is_some());
+    assert!(h.query_by_label(&format!("{component} · {exact}")).is_some());
+}
+
+/// Open the actual board check section and use the keyboard to read a warning's revision and path.
+#[test]
+fn board_lifecycle_warning_details_open_from_the_keyboard() {
+    let mut h = routable();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Library lifecycle · 4 warnings");
+    assert_visible_lifecycle_details(&mut h, true);
+}
+
 /// Outputs explains a missing outline, then captures the engine's complete ZIP without editing.
 /// Injected outcomes exercise the notices, not the native dialog or browser runtime.
 #[test]
@@ -2011,6 +2045,10 @@ fn outputs_export_one_archive_of_fabrication_files() {
     assert!(outputs.iter().any(|o| o.name.ends_with("-Top.gbr")) && outputs.iter().any(|o| o.name.ends_with("-PTH.drl")));
     assert_eq!(archive.bytes(), pcbcraft_engine::board::fabrication::zip(&outputs).unwrap(), "the saved archive is the engine's deterministic one");
     assert!(h.state().fabrication_exports.busy());
+    click(&mut h, "Output preflight · 4 warnings");
+    assert_visible_lifecycle_details(&mut h, false);
+    h.key_press(Key::Escape);
+    h.run();
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
     h.run();
     assert!(!h.state().fabrication_exports.busy());

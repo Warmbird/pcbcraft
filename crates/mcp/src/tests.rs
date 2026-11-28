@@ -2368,8 +2368,7 @@ fn assembly_check_unknown_board_keeps_typed_error() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
-/// Fabrication files survive inspect:false through the shared dispatcher without changing the
-/// project, revision or history, alongside clipboard preparation and DRC report results.
+/// Fabrication files and advisory preflight survive inspect:false without changing the project.
 #[test]
 fn fabrication_files_survive_suppressed_project_inspection() {
     let mut setup = Session::default();
@@ -2386,6 +2385,7 @@ fn fabrication_files_survive_suppressed_project_inspection() {
         .unwrap()
         .id;
     setup.apply(pcbcraft_engine::ADD_DRAWING, &json!({"board":board.board,"layer":layer,"closed":true,"points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}],"expected_revision":setup.revision()})).unwrap();
+    setup.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
     let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
     let before = body(&call(&mut server, "inspect_project", json!({})));
     let response =
@@ -2395,6 +2395,8 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     let files = result["fabrication"]["files"].as_array().unwrap();
     assert!(files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-Outline.gbr")));
     assert!(files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-PTH.drl")));
+    let warnings = result["fabrication"]["preflight_warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|finding| finding["rule_id"] == "library.lifecycle.unknown" && finding["severity"] == "warning"));
     assert_eq!(result["revision"], before["revision"]);
     assert!(result.get("project").is_none());
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);

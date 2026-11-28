@@ -1169,6 +1169,7 @@ fn rounded_pad_macros_read_back_radius_and_orientation() {
                         "origin": fabrication.origin,
                         "drill_chart": fabrication.drill_chart,
                         "manifest": embedded_manifest(&capture),
+                        "preflight_warnings": view(&s).lifecycle_report().warnings,
                     })
                 );
                 assert_eq!(s.revision(), revision);
@@ -2206,6 +2207,7 @@ fn aperture_exports_preserve_revision_storage_and_history() {
             "origin": direct.origin,
             "drill_chart": direct.drill_chart,
             "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "files": records},
+            "preflight_warnings": view(&s).lifecycle_report().warnings,
         })
     );
     assert_eq!(s.revision(), revision);

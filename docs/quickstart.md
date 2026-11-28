@@ -695,7 +695,10 @@ unfinished work; **Run again** replaces it with a check of the current revision.
 Edits and project reopening invalidate unfinished reports. Click a current finding
 to center its marker; if it names pads or footprints, their parts are also
 highlighted in open PCB and schematic views. Run the check again before navigating
-from an out-of-date result.
+from an out-of-date result. Expand **Library lifecycle** in the results card to see
+separate advisory warnings from the board's
+[adopted library assessments](libraries/native-library-sources.md#lifecycle-assertions).
+These warnings are not electrical violations and do not prevent saving.
 
 Pad clearance is measured against the
 resolved circular, oval, rounded-rectangle or rectangular copper contour, including
@@ -980,7 +983,10 @@ circular non-plated holes, the ZIP includes `-NPTH.drl` separately from the plat
 `-PTH.drl` file.
 Desktop can replace the same ZIP on re-export; cancellation, a busy output worker or
 destination errors can prevent a successful save. In the browser, Outputs requests
-one download; check that your browser saved it.
+one download; check that your browser saved it. The **Output preflight** button
+shows lifecycle warnings from the capture used for that output. Activate a row
+to see its exact revision and paths. Warnings do not stop export or become
+members of the ZIP.
 
 For pads exported on a layer, round pads retain C flashes.
 R/O flashes require individually quarter-turn library and placement rotations and a

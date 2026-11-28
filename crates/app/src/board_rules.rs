@@ -382,7 +382,7 @@ mod tests {
             assert_eq!(result["project"]["boards"][0]["rules"]["effective"]["values"]["clearance_nm"], 400_000);
         }
         h.run();
-        assert!(h.query_by_label_contains("out of date").is_some());
+        assert!(h.query_by_label("The board changed since this check. Run again to refresh.").is_some());
         h.state_mut().begin_board_rules();
         h.run();
         assert!(matches!(h.state().dialog, Dialog::BoardRules(_)));

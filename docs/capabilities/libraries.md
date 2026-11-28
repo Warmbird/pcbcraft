@@ -151,8 +151,9 @@ read-only result and its limits.
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt
 and undo an exact assessment through shared commands; inspecting an adopted
-assessment works offline. There is no lifecycle-specific
-editor, finding or placement gate.
+assessment works offline. Board checks and fabrication preflight show separate
+[advisory warnings](../libraries/native-library-sources.md#board-and-fabrication-warnings)
+with exact dependency paths. They do not gate placement or export.
 
 Generic-part authoring supports independently optional symbols and footprints in
 `pcbcraft-part/2`, or `pcbcraft-part/5` when the definition carries a

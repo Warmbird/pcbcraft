@@ -1446,8 +1446,15 @@ impl PcbApp {
             drc_area.min.y = drc_area.min.y.max(panels[2].bottom().max(router.bottom()) + if compact { 0. } else { 8. });
             // In Compact it also follows a right-docked Selection filters card instead of overlapping it.
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
-            let revision = self.session.revision();
-            match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units) {
+            let session = &self.session;
+            let board = &mut self.views.active.board;
+            let lifecycle = board.lifecycle_check.as_ref().filter(|check| check.belongs_to(session, board.target));
+            match board.drc.show(ui, drc_area, session.revision(), self.preferences.units, |ui| {
+                if let Some(check) = lifecycle {
+                    ui.collapsing(format!("Library lifecycle · {}", check.summary(session)), |ui| check.show(ui));
+                    ui.separator();
+                }
+            }) {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.views.probe_drc_finding(self.views.active.id(), board, index, &self.session);
                     self.views.active.camera.center_on(at);

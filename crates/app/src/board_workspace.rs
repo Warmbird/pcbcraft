@@ -1,6 +1,6 @@
 //! PCB presentation actions share the existing session and editor host lifecycle.
 use crate::{
-    Dialog, PcbApp, ViewId,
+    Dialog, PcbApp, ViewId, board_lifecycle,
     editor_view::{DocumentTarget, Workspace},
 };
 use egui::Ui;
@@ -591,6 +591,19 @@ impl PcbApp {
             Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
             _ => {}
         }
+        let board = &self.views.active.board;
+        if let Some(preflight) = board.output_preflight.as_ref().filter(|capture| capture.belongs_to(&self.session, board.target)) {
+            workspace::ribbon_control(ui, "Output preflight", 220., |ui| {
+                let summary = format!("Output preflight · {}", preflight.summary(&self.session));
+                let trigger = pcbcraft_chrome::controls::bounded_button(ui, "output_preflight", &summary, 200., true);
+                egui::Popup::menu(&trigger).frame(pcbcraft_chrome::menu::frame()).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(
+                    |ui| {
+                        ui.set_width(320.);
+                        preflight.show(ui);
+                    },
+                );
+            });
+        }
     }
 
     /// The ribbon's active-layer chooser, sharing the Layers card's view-local handler. Hidden
@@ -644,24 +657,35 @@ impl PcbApp {
     pub(super) fn export_fabrication(&mut self, ctx: &egui::Context) {
         let Some(target) = self.views.active.board.target else { return };
         self.file_notice = None;
+        if !self.fabrication_exports.busy() {
+            self.views.active.board.output_preflight = None;
+        }
         let result = self
             .session
-            .export_fabrication_archive(&serde_json::json!({"board": target.board}))
+            .prepare_fabrication_export(&serde_json::json!({"board": target.board}))
             .map_err(|error| error.to_string())
-            .and_then(|archive| {
+            .and_then(|capture| {
                 let name = pcbcraft_engine::board::fabrication::archive_name(self.session.project().map_or("board", |project| project.name.as_str()));
                 let source = crate::board_outputs::Source { board: target, opening: self.session.history_root_revision() };
                 let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-                self.fabrication_exports.start(ctx, source, name, archive, directory)
+                self.fabrication_exports.start(ctx, source, name, capture.archive, directory)?;
+                self.views.active.board.output_preflight = Some(board_lifecycle::Capture::new(&self.session, capture.preflight));
+                Ok(())
             });
         self.message = result.err();
     }
 
-    /// Run the design rules check for the focused board view with the default rules, opening its
-    /// results card. The check reads the current board and never edits it.
+    /// Start electrical checking and capture a separate lifecycle summary for the same board.
+    /// Neither check can edit the document, and the summary is not part of the DRC job.
     pub(super) fn run_drc(&mut self) {
-        if let Some(target) = self.views.active.board.target {
-            self.message = self.views.active.board.drc.run(&self.session, target).err();
+        let board = &mut self.views.active.board;
+        if let Some(target) = board.target {
+            board.lifecycle_check = self
+                .session
+                .project()
+                .and_then(|project| project.board_view(target))
+                .map(|view| board_lifecycle::Capture::new(&self.session, view.lifecycle_report()));
+            self.message = board.drc.run(&self.session, target).err();
         }
     }
 

@@ -23,6 +23,18 @@ The rows are built from the same holes as the drill files, so their counts alway
 match the files' hits. Neither operation writes files
 or changes the project or revision; `execute` does not build or return a ZIP.
 
+`fabrication.preflight_warnings` holds the captured board's [library lifecycle
+warnings](../libraries/native-library-sources.md#board-and-fabrication-warnings).
+Each row names the instance and reference and carries severity, assessment and
+paths. Non-released revisions use `kind: placed_revision_state` with `revision`,
+`state` and `state_source: revision_state`; missing or unmapped assessments
+instead use a diagnostic `rule_id` and `target`. Warnings never stop export.
+A present array is complete, even when empty. The live editor omits it if needed
+to preserve files at the 16 MiB reply limit and includes
+`preflight_warnings_complete: false` when that flag fits. An absent array is not a
+zero count. Use **Output preflight** in the editor for the full capture; headless
+execution includes the array.
+
 The manifest matches the `manifest.json` embedded in the fabrication ZIP for the
 same capture: `generator_version` and ordered `files` records with `name`,
 `size_bytes` and lowercase hexadecimal `sha256` of the uncompressed UTF-8 bytes.
