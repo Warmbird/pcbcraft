@@ -39,7 +39,7 @@ reported.
 
 - **UUID**: a canonical lower-case UUID in the record's `id` field, allocated once
   and kept through edits, undo, save and reopen.
-- **Counter**: a positive project counter, saved as a number and shown in commands and inspection
+- **Counter**: a positive project counter, saved as a number and shown in inspection
   as `symbol-N`, `wire-N`, `footprint-N` and similar. New counters are allocated
   above the saved [numeric watermark](../design/multiboard-storage.md#numeric-id-allocation),
   so a deleted counter is not reused within the project's own history. Counters
@@ -106,9 +106,15 @@ labels, hierarchical labels and sheet symbols each have a UUID that does not
 change while the object exists and is not given to another object of the
 project, within the limits listed under [Gaps and limits](#gaps-and-limits).
 Native records still use counters for internal references such as wire endpoints,
-net anchors and no-connect intent. Inspection reports each object's `uuid` beside
-its display `id`, such as `symbol-3` or `wire-12`. Commands keep addressing
-objects by display `id`; the UUID is not yet a command address.
+net anchors and no-connect intent. For public commands, use the object's `uuid`
+from inspection, not its display `id` such as `symbol-3` or `wire-12`. This also
+applies inside endpoint objects and selection arrays. Command API 2 requires
+canonical lower-case, hyphenated UUIDs at these positions and refuses display
+IDs. Requests that state command API version 1, or no version, accept either
+form, with identical results for one object; see
+[stating a version](../automation/command-api.md#stating-a-version). A UUID in free text, such as a
+name or value, remains text. The live-window selection commands take either
+form, listed under [Gaps and limits](#gaps-and-limits).
 
 An object a command creates gets a random UUID (version 4) when the edit is
 committed. The project holds it, so undo, redo and saves keep it. Independent
@@ -133,6 +139,27 @@ without UUID support refuses a file that carries them, because the native
 documents deny unknown fields. See [native project storage](native-project-storage.md#object-uuid-records).
 
 ## Gaps and limits
+
+UUID parameter resolution follows the command schema before dispatch. On the
+first address it builds a temporary index of live schematic UUIDs, reusing it
+for the rest of the command. Resolution may copy the parameter object, but it
+does not index or copy it merely because free text looks like a UUID. MCP stdio limits a
+request line to 16 MiB; the live editor's first socket request is limited to 64 KiB.
+Both parse JSON with its container-nesting limit before dispatch. Direct Rust
+callers supply already-built `Value`s instead of framed JSON; the session adds no
+general byte or depth limit before this scan, so those callers must bound their
+inputs. Temporary parameter copies are separate from the shared identity tables
+retained in Undo.
+
+The live-window selection commands take a UUID or a display `id` at every API
+version: `view.select` for its `symbols`, `wires`, `net_labels` and `no_connects`
+targets (`{"part":…,"terminal":…}` or `{"junction":…}`), and
+`view.select_inspection` for its terminal `symbol`. Their published schemas
+still give the counter patterns; a UUID there is resolved to the same object
+before selection. Pad `footprint` targets keep footprint IDs. `cross_probe`
+likewise accepts a symbol's UUID or display ID. Project commands such as
+`schematic.delete_items` and `schematic.set_no_connect` require UUIDs under
+command API 2.
 
 The kinds without a persistent UUID are footprint instance and library item, plus
 pad, whose token rests on the footprint counter. Footprint counters will follow the

@@ -215,7 +215,7 @@ impl Edit {
         let mut owners = Vec::new();
         let mut references = Vec::new();
         for row in rows {
-            let anchor: Anchor = serde_json::from_value(row["anchor"].clone()).map_err(|error| error.to_string())?;
+            let anchor = Anchor::from_command_value(&project, &row["anchor"]).map_err(|error| error.to_string())?;
             let label = row["name"].as_str().unwrap_or("Unresolved net").to_owned();
             if let Some(id) = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
                 let address = json!({"project":project.id(),"scope":scope,"net":id});
@@ -309,7 +309,7 @@ impl Edit {
     fn load_net(&mut self, index: usize) -> Result<(), String> {
         let net = self.nets.get(index).ok_or("Net no longer available.")?;
         let inspected = self.project.inspect_net_classes(&net.target).map_err(|error| error.to_string())?;
-        let target = serde_json::from_value(inspected["target"].clone()).map_err(|error| error.to_string())?;
+        let target = ClassTarget::from_command_value(&self.project, &inspected["target"]).map_err(|error| error.to_string())?;
         let bindings: Vec<ClassBinding> = serde_json::from_value(inspected["bindings"].clone()).map_err(|error| error.to_string())?;
         self.classes = bindings.iter().map(|binding| binding.class).collect();
         self.original_classes = self.classes.clone();

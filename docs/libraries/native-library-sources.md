@@ -148,7 +148,8 @@ with a supported update; see
 
 The result contains `project` (UUID), runtime `revision`, `catalog_generation`,
 `board` (UUID or null), `instances` and `outdated_instances`. Each instance row
-has its stable `part_instance` ID, display `reference`, and `items`. Native part
+has the part instance's permanent `part_instance` UUID (the `uuid` that project
+inspection reports and commands accept), display `reference`, and `items`. Native part
 instances compare their owning generic part, not independently advancing its
 symbol, category or package dependencies. Plain symbol instances compare their
 symbol and any standalone footprint choice, including before a board exists.
@@ -163,7 +164,7 @@ A diagnostic explains a conflicting or unresolved candidate or conflicting pin;
 otherwise it is null. When both the pin and the candidate fail, the pin conflict
 is reported first, followed by the candidate error. Rows retain exact pins;
 instances and their IDs occur once, with items in address order.
-`outdated_instances` contains only instances with at least one `Update available` item.
+`outdated_instances` lists the UUIDs of instances with at least one `Update available` item.
 
 Statuses are `Matches source`, `Update available`, `Source unavailable`,
 `Project-only`, `Conflict` and `Unresolved`. An absent or unavailable source does
@@ -185,7 +186,9 @@ apply a revision.
 ## Preview footprint pad changes
 
 `library.preview_footprint_revision` takes the explicit `board` UUID and one
-`part_instance` ID from `library.available_revisions`. It works through the same
+`part_instance` UUID, as reported by `library.available_revisions` or project
+inspection. A counter handle such as `component-1` or the UUID of another kind
+of object is refused as invalid; an unknown UUID is not found. It works through the same
 engine command in live and headless MCP and returns the report with `inspect: false`.
 It compares the currently placed native footprint with its latest available
 update. A standalone footprint follows its exact library/item identity. A native
@@ -194,7 +197,7 @@ package is not silently replaced. A conflicting or unresolved latest revision
 is refused. Unplaced parts and placements whose current package choice differs
 from the placed footprint cannot be previewed.
 
-The result identifies the project, board, instance, placed footprint, project
+The result identifies the project, board, instance (by its UUID), placed footprint, project
 revision, catalog generation, exact pinned and candidate roots, candidate root
 digest and both footprint addresses. `delta.pads` lists changed pad numbers in
 lexical order, with `before` and `after` land geometry and board positions, their
@@ -449,7 +452,8 @@ controls retain free text.
 from `library.resolve_part`, coordinates and `expected_revision`. Optional
 `package`, typed `requirements`, `manufacturer` reference and
 `manufacturer_digest` select the initial combination. `part.set_selection`
-accepts the instance `component` ID, optional changed selection fields and
+accepts the instance's `uuid` from inspection as `component` (a counter ID
+such as `component-1` is refused), optional changed selection fields and
 `expected_revision`. Omitting a field preserves it; null clears a package or
 manufacturer. A placed footprint must be removed before its package is cleared.
 Manufacturer search uses `kind: "manufacturer_part"`; item inspection includes
