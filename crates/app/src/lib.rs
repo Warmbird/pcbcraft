@@ -672,6 +672,7 @@ impl PcbApp {
         }
         self.views.sync(&self.session);
         self.message = None;
+        self.placement_notice = None;
         self.views.active.schematic.tool = Some(Tool::PlaceSymbol {
             unit: definition.unit_id().to_owned(),
             component: None,
@@ -701,6 +702,7 @@ impl PcbApp {
         }
         self.views.sync(&self.session);
         self.message = None;
+        self.placement_notice = None;
         self.views.active.schematic.wire_draft = schematic_canvas::Draft::default();
         self.views.active.schematic.tool = Some(Tool::Wire { revision: self.session.revision(), start: None });
     }
@@ -763,6 +765,7 @@ impl PcbApp {
             self.dialog = Dialog::OpenLocation;
         }
         self.file_notice = None;
+        self.placement_notice = None;
     }
 
     /// Start the open the desktop command line asked for, once, on the frame that first runs
@@ -777,6 +780,7 @@ impl PcbApp {
         let Some(path) = self.startup_open.take() else { return };
         let path = Self::resolve_startup_path(path);
         self.file_notice = None;
+        self.placement_notice = None;
         if let Some(error) = self.files.open_startup_path(path, self.session.revision(), ctx).err() {
             self.print_startup_failure(&error);
             self.message = Some(error);
@@ -821,6 +825,7 @@ impl PcbApp {
     fn save_project_file(&mut self, encoding: Option<SaveFormat>, ctx: &egui::Context) {
         self.message = self.files.save(&self.session, encoding, ctx).err();
         self.file_notice = None;
+        self.placement_notice = None;
     }
 
     /// Draw an engine command's catalog title and use the session to decide whether it is available.
@@ -929,6 +934,7 @@ impl PcbApp {
                 if let Some(symbol) =
                     self.views.active.snapshot(&self.session).and_then(|project| project.symbols().iter().find(|symbol| symbol.id() == id).cloned())
                 {
+                    self.placement_notice = None;
                     self.views.active.schematic.tool = Some(Tool::Move {
                         symbol: symbol.clone(),
                         turns: 0,
@@ -1622,6 +1628,11 @@ impl PcbApp {
     /// PCB views report their active tool/layer and explicitly label a hidden active layer.
     /// A mirrored board keeps its orientation label alongside action hints and errors.
     fn status(&mut self, ui: &mut Ui) {
+        // Any other schematic tool retires a placement advisory, including tools that a canvas
+        // drag starts, so ending that tool without an edit does not bring the advisory back.
+        if self.views.active.schematic.tool.as_ref().is_some_and(|tool| !matches!(tool, Tool::PlaceSymbol { .. })) {
+            self.placement_notice = None;
+        }
         let name = self.session.project().map_or("No project open", |p| p.name.as_str()).to_owned();
         let message = self.message.clone();
         let cancelable = if matches!(self.dialog, Dialog::None) && !self.home && self.views.active.workspace == Workspace::Board {
@@ -1692,13 +1703,17 @@ impl PcbApp {
                 {
                     ui.label(dim("Bottom view"));
                 }
+                // A warned placement's advisory never replaces another schematic hint. It shows in
+                // place of the PlaceSymbol hint while Repeat keeps the tool armed, otherwise when no
+                // tool, paste or file job needs the bar, and beside the hint of a selection made
+                // before the placement (any later selection clears it through `select`).
+                let mut placement_notice = (!self.home && self.views.active.workspace == Workspace::Schematic)
+                    .then(|| self.placement_notice.as_ref().filter(|(rev, _)| *rev == self.session.revision()).map(|(_, notice)| notice.as_str()))
+                    .flatten();
                 if let Some(message) = message {
                     ui.label(shell::error(message));
-                } else if !self.home
-                    && self.views.active.workspace == Workspace::Schematic
-                    && let Some((_, notice)) = self.placement_notice.as_ref().filter(|(rev, _)| *rev == self.session.revision())
-                {
-                    ui.add(egui::Label::new(notice.as_str()).truncate()).on_hover_text(notice);
+                } else if placement_notice.is_some() && self.files.busy() {
+                    ui.label(dim("File operation in progress"));
                 } else if self.views.active.board.clipboard.active() {
                     ui.label(dim("Paste · Click to place · R rotate · Esc cancel"));
                 } else if self.views.active.workspace == Workspace::Board && self.views.active.board.placement.is_some() {
@@ -1743,28 +1758,35 @@ impl PcbApp {
                 } else if let (None, Some(reference)) = (&self.views.active.schematic.tool, self.selected_reference()) {
                     ui.label(dim(format!("{reference} selected · R rotate · E edit fields · Del delete")));
                 } else if let Some(tool) = &self.views.active.schematic.tool {
-                    ui.label(match tool {
-                        Tool::NoConnect { .. } => dim("No connect · Esc cancel"),
-                        Tool::Field { .. } => dim("Move symbol field · Esc to cancel"),
-                        Tool::SheetGesture { drag, .. } => {
-                            dim(if drag.corner.is_some() { "Resize sheet · Esc to cancel" } else { "Move sheet · Esc to cancel" })
-                        }
-                        Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
-                        Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
-                        Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
-                        Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
-                        Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
-                        Tool::Move { pickup: true, .. } => dim("Grab symbol · R rotate · Click to place · Esc cancel"),
-                        Tool::Move { .. } => dim("Move symbol · R rotate · Esc cancel"),
-                        Tool::MoveItems { pickup: true, disconnect: true, .. } => dim("Move selection · Click to place · Esc cancel"),
-                        Tool::MoveItems { pickup: true, .. } => dim("Grab selection · Click to place · Esc cancel"),
-                        Tool::MoveItems { .. } => dim("Grab selection · Esc to cancel"),
-                        Tool::Reshape { drag, .. } if drag.pickup => dim("Grab wire · Click to place · Esc cancel"),
-                        Tool::Reshape { .. } => dim("Reshape wire · Esc to cancel"),
-                        Tool::BoxSelect { .. } => dim("Select items · Esc to cancel"),
-                        Tool::Wire { start: None, .. } => dim("Wire · Click a start point"),
-                        Tool::Wire { start: Some(_), .. } => dim("Wire · Click corners · Enter finish · Space flip · Esc cancel"),
-                    });
+                    if matches!(tool, Tool::PlaceSymbol { .. })
+                        && !self.files.busy()
+                        && let Some(notice) = placement_notice.take()
+                    {
+                        ui.add(egui::Label::new(notice).truncate()).on_hover_text(notice);
+                    } else {
+                        ui.label(match tool {
+                            Tool::NoConnect { .. } => dim("No connect · Esc cancel"),
+                            Tool::Field { .. } => dim("Move symbol field · Esc to cancel"),
+                            Tool::SheetGesture { drag, .. } => {
+                                dim(if drag.corner.is_some() { "Resize sheet · Esc to cancel" } else { "Move sheet · Esc to cancel" })
+                            }
+                            Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
+                            Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
+                            Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
+                            Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
+                            Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
+                            Tool::Move { pickup: true, .. } => dim("Grab symbol · R rotate · Click to place · Esc cancel"),
+                            Tool::Move { .. } => dim("Move symbol · R rotate · Esc cancel"),
+                            Tool::MoveItems { pickup: true, disconnect: true, .. } => dim("Move selection · Click to place · Esc cancel"),
+                            Tool::MoveItems { pickup: true, .. } => dim("Grab selection · Click to place · Esc cancel"),
+                            Tool::MoveItems { .. } => dim("Grab selection · Esc to cancel"),
+                            Tool::Reshape { drag, .. } if drag.pickup => dim("Grab wire · Click to place · Esc cancel"),
+                            Tool::Reshape { .. } => dim("Reshape wire · Esc to cancel"),
+                            Tool::BoxSelect { .. } => dim("Select items · Esc to cancel"),
+                            Tool::Wire { start: None, .. } => dim("Wire · Click a start point"),
+                            Tool::Wire { start: Some(_), .. } => dim("Wire · Click corners · Enter finish · Space flip · Esc cancel"),
+                        });
+                    }
                 } else if self.views.active.schematic.selected_leg.is_some() {
                     ui.label(dim("Wire segment selected · Del delete"));
                 } else if self.views.active.schematic.selection.single_wire().is_some() {
@@ -1775,8 +1797,21 @@ impl PcbApp {
                     }));
                 } else if self.files.busy() {
                     ui.label(dim("File operation in progress"));
+                } else if let Some(notice) = placement_notice.take() {
+                    ui.add(egui::Label::new(notice).truncate()).on_hover_text(notice);
                 } else if let Some(notice) = &self.file_notice {
                     ui.label(dim(notice.as_str()));
+                }
+                // Only a selection hint can have answered above with no tool, paste, file job or
+                // error: keep the fresher advisory visible beside it.
+                if self.message.is_none()
+                    && self.views.active.schematic.tool.is_none()
+                    && !self.views.active.schematic.clipboard.active()
+                    && !self.views.active.board.clipboard.active()
+                    && !self.files.busy()
+                    && let Some(notice) = placement_notice
+                {
+                    ui.add(egui::Label::new(notice).truncate()).on_hover_text(notice);
                 }
             },
             |ui| {
@@ -2052,7 +2087,10 @@ impl PcbApp {
             }
             (None, Click::BeginNoConnect) => self.begin_no_connect(),
             (None | Some(Tool::NoConnect { .. }), Click::NoConnect(target, marked)) => self.set_no_connect(source, target, marked),
-            (Some(Tool::NoConnect { .. }), Click::CancelNoConnect) => self.views.active.schematic.tool = None,
+            (Some(Tool::NoConnect { .. }), Click::CancelNoConnect) => {
+                self.views.active.schematic.tool = None;
+                self.placement_notice = None;
+            }
             (Some(Tool::NoConnect { .. }), Click::InvalidNoConnect) => {
                 self.message = Some("No-connect marks attach to a pin lead or an open wire end.".into())
             }
@@ -2078,7 +2116,10 @@ impl PcbApp {
                 }
             }
             (Some(Tool::NetLabel { .. }), Click::NetLabelCommit(label)) => self.commit_net_label(source, label),
-            (Some(Tool::NetLabel { .. }), Click::NetLabelCancel) => self.views.active.schematic.tool = None,
+            (Some(Tool::NetLabel { .. }), Click::NetLabelCancel) => {
+                self.views.active.schematic.tool = None;
+                self.placement_notice = None;
+            }
             (Some(Tool::NetLabel { mut label, revision, drag, .. }), Click::NetLabelRotate(rotation)) => {
                 label.rotation = (rotation + 90) % 360;
                 self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision, drag, orient_to_pin: false });
@@ -2176,6 +2217,7 @@ impl PcbApp {
                     Some(Tool::Move { symbol, turns: 0, offset, revision: self.session.revision(), disconnect: false, pickup });
             }
             (None, Click::StartBox(drag)) => {
+                self.placement_notice = None;
                 self.views.active.schematic.tool = Some(Tool::BoxSelect { drag, revision: self.session.revision() });
             }
             (None | Some(Tool::BoxSelect { .. }), Click::SelectItems(items)) => {
@@ -2238,7 +2280,9 @@ impl PcbApp {
                     json!({"x_nm": point.x_nm, "y_nm": point.y_nm, "expected_revision": revision, "value":placement.value}),
                 );
                 if self.parts.repeats() && self.message.is_none() && self.session.revision() > revision {
+                    let notice = self.placement_notice.take();
                     self.begin_template(placement);
+                    self.placement_notice = notice;
                 }
             }
 
@@ -2263,6 +2307,7 @@ impl PcbApp {
             (Some(Tool::Wire { .. }), Click::CancelWire) => {
                 self.views.active.schematic.tool = None;
                 self.message = None;
+                self.placement_notice = None;
             }
             _ => {}
         }
@@ -2298,6 +2343,7 @@ impl PcbApp {
                 self.views.active.schematic.tool = None;
                 self.views.active.schematic.wire_draft = schematic_canvas::Draft::default();
                 self.message = None;
+                self.placement_notice = None;
             }
         }
     }
@@ -2577,8 +2623,14 @@ impl PcbApp {
                 // Cancel an anchored wire before leaving drawing mode; other tools exit at once.
                 match self.views.active.schematic.tool.take() {
                     Some(Tool::Wire { start: Some(_), .. }) => self.begin_wire(),
-                    Some(_) => self.message = None,
-                    None => self.select(Selection::default()),
+                    Some(_) => {
+                        self.message = None;
+                        self.placement_notice = None;
+                    }
+                    None => {
+                        self.placement_notice = None;
+                        self.select(Selection::default());
+                    }
                 }
             }
             if let Some(Tool::Wire { start, .. }) = &mut self.views.active.schematic.tool {
@@ -2786,6 +2838,7 @@ impl PcbApp {
                     });
                 });
                 if let Some(folder) = selected {
+                    self.placement_notice = None;
                     self.message = self.files.open(self.session.revision(), ctx, folder).err();
                 } else if !(closing || cancel) {
                     self.dialog = Dialog::OpenLocation;
@@ -3046,9 +3099,13 @@ impl PcbApp {
                         self.dialog = Dialog::None;
                     }
                     self.message = None;
+                    self.placement_notice = None;
                     self.file_notice = Some(self.files.open_notice());
                 }
-                project_files::Update::Message(text) => self.file_notice = Some(text),
+                project_files::Update::Message(text) => {
+                    self.placement_notice = None;
+                    self.file_notice = Some(text);
+                }
                 project_files::Update::Error(error) => self.message = Some(error),
             }
             self.repaint_editors(ctx);
