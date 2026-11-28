@@ -2770,6 +2770,15 @@ fn board_placements_header(project: &Project) -> &'static [u8] {
     if project.board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" }
 }
 
+/// The format written for this project's board, if it has a board document.
+pub fn board_write_format(project: &Project) -> &'static str {
+    if project.board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_metal_base) {
+        METAL_BASE_BOARD_FORMAT
+    } else {
+        CURRENT_BOARD_FORMAT
+    }
+}
+
 /// Emit the same current header for folder saves, packed saves and board size preflight.
 /// Optional authored records are omitted when absent.
 fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
@@ -2777,11 +2786,7 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
     crate::board::arc::validate(project, &project.board.arcs)?;
     crate::board::teardrop::validate(project)?;
     let board = &project.board;
-    let format = if board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_metal_base) {
-        METAL_BASE_BOARD_FORMAT
-    } else {
-        CURRENT_BOARD_FORMAT
-    };
+    let format = board_write_format(project);
     write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(|error| error.to_string())?;
     if let Some(setup) = &board.setup {
         bytes.write_all(b"  \"setup\": {\n").map_err(|error| error.to_string())?;
