@@ -346,12 +346,11 @@ pub(super) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     }
     #[cfg(windows)]
     {
-        let info = winapi_util::file::information(file)?;
-        let index = info.file_index();
+        let (volume, index) = windows_identity(file)?;
         if index == 0 {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "The selected filesystem did not provide a file ID"));
         }
-        Ok((info.volume_serial_number(), index))
+        Ok((volume, index))
     }
     #[cfg(not(any(unix, windows)))]
     {

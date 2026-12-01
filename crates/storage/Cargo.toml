@@ -23,6 +23,7 @@ dunce = "=1.0.5"
 [target.'cfg(unix)'.dependencies]
 # Already-qualified transitive dependency; safe descriptor-relative filesystem operations.
 rustix = { version = "=1.1.6", features = ["fs"] }
+
 [target.'cfg(windows)'.dependencies]
 # Already in the lockfile (via same-file). Safe wrapper for the volume serial number and file
 # index of an open handle, used to verify moved/replaced roots (#707) and deduplicate saved projects.
