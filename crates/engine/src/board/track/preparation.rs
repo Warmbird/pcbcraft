@@ -21,6 +21,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
+            | crate::STITCH_ZONES
     )
 }
 
@@ -123,6 +124,7 @@ pub struct CopperEditJob {
     lands: Option<Arc<Vec<Land>>>,
     builder: Option<IslandBuilder>,
     unroute: Option<unroute::Planner>,
+    stitch: Option<crate::board::stitch::region::Planner>,
     merge: Option<merge::Planner>,
     merge_report_budget: usize,
     report: Option<Value>,
@@ -255,6 +257,7 @@ impl Session {
             lands: None,
             builder: None,
             unroute: None,
+            stitch: None,
             merge: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
@@ -441,7 +444,7 @@ impl CopperEditJob {
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
         let mut prepared_highest = None;
-        if self.command == MERGE_TRACKS
+        if matches!(self.command, MERGE_TRACKS | crate::STITCH_ZONES)
             && let Some(project) = candidate.take()
         {
             let (prepared, highest) = Session::prepare_change_from_snapshot(
@@ -489,6 +492,19 @@ impl CopperEditJob {
     }
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
+        if self.command == crate::STITCH_ZONES {
+            let source = &self.context.source;
+            let planner = self
+                .stitch
+                .get_or_insert_with(|| crate::board::stitch::region::Planner::new(source.snapshot.clone(), source.target(), self.params.clone()));
+            let Some(result) = planner.step(budget) else { return Ok(false) };
+            let (candidate, report) = result?;
+            self.stitch = None;
+            self.candidate = candidate.map(Arc::new);
+            self.report = Some(report);
+            self.finish_prepared()?;
+            return Ok(true);
+        }
         if self.command == unroute::UNROUTE_CONNECTION {
             return self.advance_unroute(budget);
         }

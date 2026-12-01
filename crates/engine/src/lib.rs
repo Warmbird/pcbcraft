@@ -276,6 +276,7 @@ enum ParamKind {
     StitchGroupId,
     /// A stitching grid pitch in nanometers.
     StitchPitch,
+    StitchZones,
     BoardId,
     SheetId,
     CopperLayers,
@@ -456,6 +457,9 @@ impl ParamKind {
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => json!({"type":"string","format":"uuid"}),
+            Self::StitchZones => {
+                json!({"type":"array","minItems":2,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
+            }
             Self::StitchPitch => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_STITCH_PITCH_NM}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
@@ -754,6 +758,19 @@ impl ParamKind {
             Self::StitchGroupId => Err("must be a non-nil UUID"),
             Self::StitchPitch if value.as_i64().is_some_and(|n| (1..=board::stitch::MAX_STITCH_PITCH_NM).contains(&n)) => Ok(()),
             Self::StitchPitch => Err("must be a pitch from 1 to 100000000 nanometers"),
+            Self::StitchZones => {
+                let valid = value.as_array().is_some_and(|ids| {
+                    (2..=board::zones::MAX_ZONES).contains(&ids.len())
+                        && ids
+                            .iter()
+                            .filter_map(|v| uuid::Uuid::parse_str(v.as_str()?).ok())
+                            .filter(|id| !id.is_nil())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                            == ids.len()
+                });
+                valid.then_some(()).ok_or("must contain at least two distinct zones, up to 256 non-nil UUIDs")
+            }
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
@@ -3088,7 +3105,7 @@ const CATALOG: &[Command] = &[
                 name: "zones",
                 required: true,
                 summary: "Two or more zone UUIDs of one net on at least two copper layers",
-                kind: ParamKind::ZoneIds,
+                kind: ParamKind::StitchZones,
             },
             Param { name: "pitch_nm", required: true, summary: "Grid pitch, larger than the via diameter", kind: ParamKind::StitchPitch },
             Param {
@@ -4573,13 +4590,7 @@ impl Session {
             return self.unroute_connection(params);
         }
         if id == STITCH_ZONES {
-            self.validate_project_command(id, params)?;
-            let before = self.revision;
-            let result = self.stitch_zones(params)?;
-            if self.revision != before {
-                self.report_committed(id, params);
-            }
-            return Ok(result);
+            return self.stitch_zones(params);
         }
         self.apply(id, params)?;
         if id == no_connect::CHECK {

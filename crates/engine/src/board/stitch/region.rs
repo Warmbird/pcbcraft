@@ -6,8 +6,8 @@
 //! sites stay: a site whose via appears in any finding (clearance, short, board edge and the
 //! rest) is skipped and reported, so the placed vias never add a design-check finding.
 use crate::{
-    CommandError, Session,
-    board::{drc::Kind, track::Via, zones::Zone},
+    CommandError, Project, Session,
+    board::{drc::Kind, track::Via, view::BoardTarget, work::yield_unit, zones::Zone},
     nets::NetAddress,
     schematic::Point,
 };
@@ -57,7 +57,7 @@ fn edge_distance(x: f64, y: f64, polygon: &[Point]) -> f64 {
 
 /// Grid sites whose disk of `radius_nm` lies inside every zone outline, row by row from the
 /// lower left corner of the zones' common bounding box.
-pub(crate) fn overlap_sites(zones: &[&Zone], pitch_nm: i64, radius_nm: i64) -> Result<Vec<Point>, CommandError> {
+async fn overlap_sites(zones: &[&Zone], pitch_nm: i64, radius_nm: i64) -> Result<Vec<Point>, CommandError> {
     let bound = |pick: fn(&Point) -> i64, low: bool| {
         let extremes = zones.iter().map(|zone| {
             let values = zone.points.iter().map(pick);
@@ -77,6 +77,7 @@ pub(crate) fn overlap_sites(zones: &[&Zone], pitch_nm: i64, radius_nm: i64) -> R
     let mut sites = Vec::new();
     for row in 0..rows {
         for column in 0..columns {
+            yield_unit().await;
             let at = Point { x_nm: x0 + column * pitch_nm, y_nm: y0 + row * pitch_nm };
             let (x, y) = (at.x_nm as f64, at.y_nm as f64);
             if zones.iter().all(|zone| inside(x, y, &zone.points) && edge_distance(x, y, &zone.points) >= radius_nm as f64) {
@@ -101,128 +102,154 @@ impl Session {
     /// in any design-check finding are skipped with the finding's rule. A request that places
     /// nothing leaves the revision and history alone.
     pub(crate) fn stitch_zones(&mut self, params: &Value) -> Result<Value, CommandError> {
-        self.check_revision(params)?;
-        let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let ids: Vec<Uuid> =
-            serde_json::from_value(params["zones"].clone()).map_err(|error| CommandError::InvalidParams(format!("zones: {error}")))?;
-        let unique: BTreeSet<Uuid> = ids.iter().copied().collect();
-        if unique.len() < 2 || unique.len() != ids.len() {
-            return Err(CommandError::InvalidParams("choose at least two distinct zones".into()));
-        }
-        let by_id: BTreeMap<_, _> = project.board.zones.iter().map(|zone| (zone.id, zone)).collect();
-        let zones = unique
-            .iter()
-            .map(|id| by_id.get(id).copied().ok_or_else(|| CommandError::NotFound(format!("unknown zone {id}"))))
-            .collect::<Result<Vec<_>, _>>()?;
-        let net = zones[0].net;
-        if zones.iter().any(|zone| zone.net != net) {
-            return Err(CommandError::InvalidParams("stitched zones must share one net".into()));
-        }
-        if zones.iter().map(|zone| zone.layer).collect::<BTreeSet<_>>().len() < 2 {
-            return Err(CommandError::InvalidParams("stitched zones must lie on at least two copper layers".into()));
-        }
-        let address = NetAddress { project: project.id, scope: project.net_scope(), net };
-        if project.via_net_state(address) != "active" {
-            return Err(CommandError::InvalidParams("the zones' net is not active; resolve it before stitching".into()));
-        }
-        let group = params["group"]
-            .as_str()
-            .and_then(|text| Uuid::parse_str(text).ok())
-            .filter(|id| !id.is_nil())
-            .ok_or_else(|| CommandError::InvalidParams("group must be a non-nil UUID".into()))?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
-        let values = view.effective_rules().values;
-        let diameter_nm = optional(params, "via_diameter_nm")?.unwrap_or(values.preferred_via_diameter_nm);
-        let drill_nm = optional(params, "via_drill_nm")?.unwrap_or(values.preferred_via_drill_nm);
-        if drill_nm <= 0 || drill_nm >= diameter_nm {
-            return Err(CommandError::InvalidParams("the via drill must be positive and smaller than its diameter".into()));
-        }
-        let pitch_nm = optional(params, "pitch_nm")?.ok_or_else(|| CommandError::InvalidParams("pitch_nm is required".into()))?;
-        if pitch_nm <= diameter_nm || pitch_nm > MAX_STITCH_PITCH_NM {
-            return Err(CommandError::InvalidParams(format!(
-                "pitch_nm must exceed the via diameter so stitched vias stay apart, up to {MAX_STITCH_PITCH_NM}"
-            )));
-        }
-        let sites = overlap_sites(&zones, pitch_nm, diameter_nm / 2 + diameter_nm % 2)?;
-        let occupied: BTreeSet<_> = project.board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
-        let free: Vec<_> = sites.iter().copied().filter(|at| !occupied.contains(&(at.x_nm, at.y_nm))).collect();
-        if project.board.vias.len() + free.len() > super::super::track::MAX_VIAS {
-            return Err(CommandError::CapExceeded(format!("a board can hold at most {} vias", super::super::track::MAX_VIAS)));
-        }
-        let mut placed = BTreeMap::new();
-        for at in free {
-            let id = crate::fresh_id()?;
-            placed.insert(
-                id,
-                Via {
-                    id,
-                    net_assignment: Some(address),
-                    locked: false,
-                    stitch_group: Some(group),
-                    at,
-                    diameter_nm,
-                    drill_nm,
-                    test_points: Default::default(),
-                },
-            );
-        }
-        let mut skipped = Vec::new();
-        let mut next = project.clone();
-        loop {
-            let mut vias = project.board.vias.clone();
-            vias.extend(placed.values().cloned());
-            vias.sort_by_key(|via| via.id);
-            Arc::make_mut(&mut next.board).vias = vias;
-            if placed.is_empty() {
-                break;
-            }
-            let candidate = next.board_view(target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
-            let report = candidate.check_design(values);
-            let mut flagged: BTreeMap<Uuid, Kind> = BTreeMap::new();
-            for violation in &report.violations {
-                for item in &violation.items {
-                    if let Some(id) = Uuid::parse_str(item).ok().filter(|id| placed.contains_key(id)) {
-                        flagged.entry(id).or_insert(violation.kind);
-                    }
-                }
-            }
-            if flagged.is_empty() {
-                if report.violations.len() < report.total {
-                    return Err(CommandError::Unavailable("the board has too many design findings to verify stitching vias".into()));
-                }
-                break;
-            }
-            for (id, kind) in flagged {
-                if let Some(via) = placed.remove(&id) {
-                    skipped.push((via.at, kind));
-                }
-            }
-        }
-        let dry_run = params["dry_run"].as_bool().unwrap_or(false);
-        // Report in scan order, independent of the random IDs or the DRC pass that found each site.
-        skipped.sort_by_key(|(at, _)| (at.y_nm, at.x_nm));
-        let skipped: Vec<_> = skipped.into_iter().map(|(at, rule)| json!({"at": at, "rule": rule})).collect();
-        let mut vias: Vec<_> = placed.values().collect();
-        vias.sort_by_key(|via| (via.at.y_nm, via.at.x_nm));
-        let vias: Vec<_> = vias.into_iter().map(|via| json!({"id": via.id, "at": via.at})).collect();
-        let report = json!({
-            "board": target.board,
-            "dry_run": dry_run,
-            "group": group,
-            "net": net,
-            "zones": unique,
-            "sites": sites.len(),
-            "occupied": sites.len() - placed.len() - skipped.len(),
-            "placed": placed.len(),
-            "vias": vias,
-            "skipped": skipped,
-        });
-        if !dry_run && !placed.is_empty() {
-            self.change(next)?;
-        }
-        Ok(json!({"revision": self.revision(), "stitching": report}))
+        let mut job = self.prepare_copper_edit(STITCH_ZONES, params)?;
+        while !job.step(128) {}
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Stitch planning returned no candidate".into()))?;
+        self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Stitch planning returned no report".into()))
     }
+}
+
+type Prepared = Result<(Option<Project>, Value), CommandError>;
+
+/// An unfinished request owns only an immutable source; cancellation drops the private calculation.
+pub(crate) struct Planner(std::pin::Pin<Box<dyn std::future::Future<Output = Prepared> + Send>>);
+impl Planner {
+    pub(crate) fn new(project: Arc<Project>, target: BoardTarget, params: Arc<Value>) -> Self {
+        Self(Box::pin(async move { prepare(&project, target, &params).await }))
+    }
+    pub(crate) fn step(&mut self, budget: usize) -> Option<Prepared> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..budget {
+            if let std::task::Poll::Ready(value) = self.0.as_mut().poll(&mut cx) {
+                return Some(value);
+            }
+        }
+        None
+    }
+}
+
+/// Collect candidates against one captured board and validate each surviving batch with its own geometry.
+async fn prepare(project: &Project, target: BoardTarget, params: &Value) -> Prepared {
+    let ids: Vec<Uuid> = serde_json::from_value(params["zones"].clone()).map_err(|error| CommandError::InvalidParams(format!("zones: {error}")))?;
+    let unique: BTreeSet<Uuid> = ids.iter().copied().collect();
+    if unique.len() < 2 || unique.len() != ids.len() {
+        return Err(CommandError::InvalidParams("choose at least two distinct zones".into()));
+    }
+    let by_id: BTreeMap<_, _> = project.board.zones.iter().map(|zone| (zone.id, zone)).collect();
+    let zones = unique
+        .iter()
+        .map(|id| by_id.get(id).copied().ok_or_else(|| CommandError::NotFound(format!("unknown zone {id}"))))
+        .collect::<Result<Vec<_>, _>>()?;
+    let net = zones[0].net;
+    if zones.iter().any(|zone| zone.net != net) {
+        return Err(CommandError::InvalidParams("stitched zones must share one net".into()));
+    }
+    if zones.iter().map(|zone| zone.layer).collect::<BTreeSet<_>>().len() < 2 {
+        return Err(CommandError::InvalidParams("stitched zones must lie on at least two copper layers".into()));
+    }
+    let address = NetAddress { project: project.id, scope: project.net_scope(), net };
+    if project.via_net_state(address) != "active" {
+        return Err(CommandError::InvalidParams("the zones' net is not active; resolve it before stitching".into()));
+    }
+    let group = params["group"]
+        .as_str()
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| CommandError::InvalidParams("group must be a non-nil UUID".into()))?;
+    let view = project.board_view(target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
+    if !view.zone_fill_enabled() {
+        return Err(CommandError::Unavailable("Pour copper before stitching zones".into()));
+    }
+    let values = view.effective_rules().values;
+    let diameter_nm = optional(params, "via_diameter_nm")?.unwrap_or(values.preferred_via_diameter_nm);
+    let drill_nm = optional(params, "via_drill_nm")?.unwrap_or(values.preferred_via_drill_nm);
+    if drill_nm <= 0 || drill_nm >= diameter_nm {
+        return Err(CommandError::InvalidParams("the via drill must be positive and smaller than its diameter".into()));
+    }
+    let pitch_nm = optional(params, "pitch_nm")?.ok_or_else(|| CommandError::InvalidParams("pitch_nm is required".into()))?;
+    if pitch_nm <= diameter_nm || pitch_nm > MAX_STITCH_PITCH_NM {
+        return Err(CommandError::InvalidParams(format!(
+            "pitch_nm must exceed the via diameter so stitched vias stay apart, up to {MAX_STITCH_PITCH_NM}"
+        )));
+    }
+    let sites = overlap_sites(&zones, pitch_nm, diameter_nm / 2 + diameter_nm % 2).await?;
+    let occupied: BTreeSet<_> = project.board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
+    let free: Vec<_> = sites.iter().copied().filter(|at| !occupied.contains(&(at.x_nm, at.y_nm))).collect();
+    if project.board.vias.len() + free.len() > super::super::track::MAX_VIAS {
+        return Err(CommandError::CapExceeded(format!("a board can hold at most {} vias", super::super::track::MAX_VIAS)));
+    }
+    let mut placed = BTreeMap::new();
+    for at in free {
+        let id = crate::fresh_id()?;
+        placed.insert(
+            id,
+            Via {
+                id,
+                net_assignment: Some(address),
+                locked: false,
+                stitch_group: Some(group),
+                at,
+                diameter_nm,
+                drill_nm,
+                test_points: Default::default(),
+            },
+        );
+    }
+    let mut skipped = Vec::new();
+    let next = loop {
+        yield_unit().await;
+        let mut next = project.clone();
+        // A trial fill must not replace the live board's source-keyed cache during preview.
+        next.board_fill = Arc::default();
+        let mut vias = project.board.vias.clone();
+        vias.extend(placed.values().cloned());
+        vias.sort_by_key(|via| via.id);
+        Arc::make_mut(&mut next.board).vias = vias;
+        if placed.is_empty() {
+            break next;
+        }
+        let candidate = next.board_view(target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
+        let report = candidate.check_design(values);
+        let mut flagged: BTreeMap<Uuid, Kind> = BTreeMap::new();
+        for violation in &report.violations {
+            for item in &violation.items {
+                if let Some(id) = Uuid::parse_str(item).ok().filter(|id| placed.contains_key(id)) {
+                    flagged.entry(id).or_insert(violation.kind);
+                }
+            }
+        }
+        if flagged.is_empty() {
+            if report.violations.len() < report.total {
+                return Err(CommandError::Unavailable("the board has too many design findings to verify stitching vias".into()));
+            }
+            break next;
+        }
+        for (id, kind) in flagged {
+            if let Some(via) = placed.remove(&id) {
+                skipped.push((via.at, kind));
+            }
+        }
+    };
+    let dry_run = params["dry_run"].as_bool().unwrap_or(false);
+    // Report in scan order, independent of the random IDs or the DRC pass that found each site.
+    skipped.sort_by_key(|(at, _)| (at.y_nm, at.x_nm));
+    let skipped: Vec<_> = skipped.into_iter().map(|(at, rule)| json!({"at": at, "rule": rule})).collect();
+    let mut vias: Vec<_> = placed.values().collect();
+    vias.sort_by_key(|via| (via.at.y_nm, via.at.x_nm));
+    let vias: Vec<_> = vias.into_iter().map(|via| json!({"id": via.id, "at": via.at})).collect();
+    let report = json!({
+        "board": target.board,
+        "dry_run": dry_run,
+        "group": group,
+        "net": net,
+        "zones": unique,
+        "sites": sites.len(),
+        "occupied": sites.len() - placed.len() - skipped.len(),
+        "placed": placed.len(),
+        "vias": vias,
+        "skipped": skipped,
+    });
+    Ok(((!dry_run && !placed.is_empty()).then_some(next), json!({"stitching": report})))
 }
 
 #[cfg(test)]

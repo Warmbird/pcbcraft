@@ -14,4 +14,5 @@ is no editor control for stitch groups yet; use the commands.
 stitching vias in one group. Vias are placed on a grid at the requested pitch, only
 where the whole via lies inside every zone. A site whose via would add a design-check
 finding is skipped and reported, so the stitched vias keep the check clean. Remove
-them all with `pcb.remove_stitch_group`.
+them all with `pcb.remove_stitch_group`. Pour copper first if pours were removed. Both placed
+and skipped sites are reported row by row (increasing Y, then X); IDs on a preview are not reserved.

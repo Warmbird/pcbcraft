@@ -176,7 +176,8 @@ finding names one. The result's `stitching` object reports `sites`, `placed`,
 `skipped` (`at`, `rule`). One undo step; a request that places nothing does not
 change the revision. When the board already has more design findings than the check
 lists, the new vias cannot be verified, and the request is refused as `unavailable`
-even if every new via is clean; clear existing findings first. Leave room for the
+even if every new via is clean; clear existing findings first. When copper pours are
+removed, stitching returns `unavailable` until pours are refilled. Leave room for the
 clearance in the pitch: vias closer than that are all flagged and skipped.
 
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and

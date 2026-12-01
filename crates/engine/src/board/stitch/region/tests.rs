@@ -160,7 +160,7 @@ fn unsuitable_requests_are_refused() {
         (json!({"zones":[zones[0]]}), "invalid_params", "at least two distinct zones"),
         (json!({"zones":[zones[0], Uuid::from_u128(77)]}), "not_found", "unknown zone"),
         (json!({"pitch_nm": 500_000}), "invalid_params", "pitch_nm must exceed the via diameter"),
-        (json!({"group": Uuid::nil()}), "invalid_params", "group must be a non-nil UUID"),
+        (json!({"group": Uuid::nil()}), "invalid_params", "must be a non-nil UUID"),
         (json!({"via_diameter_nm":600_000,"via_drill_nm":600_000}), "invalid_params", "smaller than its diameter"),
         (json!({"via_diameter_nm":600_000,"via_drill_nm":700_000}), "invalid_params", "smaller than its diameter"),
     ] {
@@ -259,13 +259,61 @@ fn disjoint_zones_place_nothing() {
     assert_eq!(s.revision(), revision);
 }
 
+/// A partially planned request cannot change copper. Read-only sessions are refused on both
+/// direct execution and copper preparation, removing pours refuses stitching, and reopening
+/// the source revokes a completed candidate even if the same project is reopened unchanged.
+#[test]
+fn prepared_stitch_is_private_and_bound_to_its_opening() {
+    let (mut s, zones, _) = two_zone_fixture();
+    let source = s.snapshot().unwrap();
+    let params =
+        json!({"zones":zones,"board":view(&s).target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(7)});
+    let mut read_only = Session::with_scope(crate::SessionScope::ReadOnly);
+    read_only.open_snapshot(source.clone());
+    let ro_params = json!({"zones":zones,"board":view(&read_only).target.board,"expected_revision":read_only.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(7)});
+    assert!(matches!(read_only.execute(STITCH_ZONES, &ro_params), Err(CommandError::OutOfScope { .. })));
+    assert!(matches!(read_only.prepare_copper_edit(STITCH_ZONES, &ro_params), Err(CommandError::OutOfScope { .. })));
+
+    let mut job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap();
+    assert!(!job.step(1));
+    assert!(Arc::ptr_eq(&source, &s.snapshot().unwrap()));
+    while !job.step(16) {}
+    let candidate = job.take_result().unwrap().unwrap();
+    assert!(candidate.is_effectful());
+    s.open_snapshot(source.clone());
+    let rev = s.revision();
+    assert!(s.commit_copper_edit(candidate).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&source, &s.snapshot().unwrap()));
+
+    s.execute(crate::UNFILL_ZONES, &json!({"board":view(&s).target.board})).unwrap();
+    assert!(matches!(stitch(&mut s, zones, json!({})), Err(CommandError::Unavailable(_))));
+    assert_eq!(s.revision(), rev);
+}
+
 /// The overlap grid keeps the whole via disk inside both outlines.
 #[test]
 fn overlap_sites_keep_the_disk_inside_every_outline() {
     let zone = |points| Zone { id: Uuid::from_u128(1), layer: Uuid::from_u128(2), net: Uuid::from_u128(3), points, options: Options::default() };
     let (a, b) = (zone(rectangle(0, 0, 10, 10)), zone(rectangle(5, 0, 15, 10)));
-    let sites = overlap_sites(&[&a, &b], 1_000_000, 300_000).unwrap();
+    let collect = |zones: &[&Zone]| {
+        let mut work = std::pin::pin!(overlap_sites(zones, 1_000_000, 300_000));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(result) = std::future::Future::poll(work.as_mut(), &mut cx) {
+                break result.unwrap();
+            }
+        }
+    };
+    for side in [32, 64] {
+        let square = zone(rectangle(0, 0, side, side));
+        let start = std::time::Instant::now();
+        let grid = collect(&[&square, &square]);
+        assert_eq!(grid.len(), (side * side) as usize);
+        eprintln!("two square zones, {} grid sites: {:?}", grid.len(), start.elapsed());
+    }
+    let sites = collect(&[&a, &b]);
     assert_eq!(sites.len(), 5 * 10);
     assert!(sites.iter().all(|p| (5_300_000..=9_700_000).contains(&p.x_nm) && (300_000..=9_700_000).contains(&p.y_nm)));
-    assert!(overlap_sites(&[&a, &zone(rectangle(11, 0, 15, 10))], 1_000_000, 300_000).unwrap().is_empty());
+    assert!(collect(&[&a, &zone(rectangle(11, 0, 15, 10))]).is_empty());
 }
