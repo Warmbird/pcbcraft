@@ -266,3 +266,37 @@ fn saved_where_used_validates_all_paths_and_exact_key_before_reading() {
         assert!(matches!(Query::from_params(&params), Err(CommandError::InvalidParams(_))));
     }
 }
+
+/// Newer split project headers fail with the versioned refusal before reading any sheet files,
+/// even when the newer format introduces unknown fields.
+#[test]
+fn saved_where_used_refuses_newer_format_split_project_with_unknown_field() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("newer-split");
+    let docs = encode_documents(fixture("Newer Split", 1).snapshot().unwrap()).unwrap();
+    crate::save(&folder, None, &docs, &mut |_| Ok(())).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    entry["format"] = json!("pcbcraft-project/999");
+    entry["future_field"] = json!(true);
+    let bytes = serde_json::to_vec(&entry).unwrap();
+    fs::write(folder.join(ENTRY_POINT), &bytes).unwrap();
+    // Remove registered sheets so only an early header check can return the newer-format refusal.
+    for path in docs.keys().filter(|path| path.starts_with("sheets/")) {
+        fs::remove_file(folder.join(path)).unwrap();
+    }
+
+    let direct = pcbcraft_engine::persistence::project_sheet_paths(&bytes).unwrap_err();
+    assert!(direct.contains("saved by a newer PCBCraft") && direct.contains("pcbcraft-project/999"), "{direct}");
+
+    let path = folder.into_os_string().into_string().unwrap();
+    let report = search(Query::new(key(), vec![path]).unwrap(), || false).unwrap();
+    assert_eq!(report.instance_count, 0);
+    assert!(
+        matches!(
+            &report.inputs[0].outcome,
+            Outcome::Unreadable { reason } if reason.contains("saved by a newer PCBCraft") && reason.contains("pcbcraft-project/999")
+        ),
+        "{:?}",
+        report.inputs[0].outcome
+    );
+}

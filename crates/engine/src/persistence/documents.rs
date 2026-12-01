@@ -316,7 +316,7 @@ pub fn project_board_path(entry: &[u8]) -> Result<Option<String>, String> {
 /// Resolve only sheets named by a split project entry, rejecting duplicate and noncanonical
 /// paths before any file reader opens them. Full decoding validates the sheet contents.
 pub fn project_sheet_paths(entry: &[u8]) -> Result<Vec<String>, String> {
-    let project: ProjectDocument = serde_json::from_slice(entry).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    let project: ProjectDocument = read_versioned(ENTRY_POINT, entry)?;
     if project.sheets.is_empty() || project.sheets.len() > crate::sheets::MAX_SHEETS {
         return Err("Project has an invalid sheet count".into());
     }
