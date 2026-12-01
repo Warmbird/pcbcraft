@@ -105,9 +105,71 @@ revision. A marked pad must be a real land, not a legacy placeholder. Like other
 `pcb.*` edits, `pcb.set_test_point` is currently refused on boards with stored
 circular copper (`arcs`) or stored straight via teardrops (`teardrops`). Inspection
 includes `test_point` on marked pads and vias, and native save/reopen preserves
-it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
-or generate a fixture report. [Native storage](../formats/native-project-storage.md#test-point-records)
+it. To relocate a marked object, use Move, not Cut. The marks describe intent,
+not checked probe access. [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
+
+## Test-point CSV and JSON report
+
+Execute `pcb.export_test_points` with the board UUID and `purpose: "assembly"`
+or `purpose: "fabrication"`. The result includes `test_points.header`, `test_points.findings`,
+and `test_points.files` with three named UTF-8 outputs: the marked pads and vias CSV,
+the accepted nets with no marked point CSV, and a structured JSON file with the same
+header, rows, uncovered nets, and findings. `dry_run: true` returns the same header,
+file names, and findings without file text. Neither mode writes files or advances
+project history, so a read-only session can run both.
+
+The test-point columns are `net_index,net,kind,object,reference,pad,side,x_mm,y_mm,width_mm,height_mm,under_part,nearest_part_gap_mm,nearest_probe_gap_mm`.
+Pads are ordered by footprint identity and pad label (string order, e.g. `1`,
+`10`, `2`), then vias by UUID. Each
+object appears once, including points marked `both`. X is right and Y is up,
+viewed from the top and measured from the same [origin](#placement-origin) as a
+generic placement row. Distances are millimetres to six decimal places; size is
+the pad's nominal land width and height or the via diameter in both columns.
+Via rows leave `reference` and `pad` empty. CSV text fields are quoted when
+needed and rows end with CRLF. By default, an apostrophe prefixes authored
+text that resembles a spreadsheet formula. Use `raw_csv: true` only for
+interchange that needs exact text; both CSV file names then end in `-raw.csv`.
+Do not open raw CSVs from untrusted projects as spreadsheets with formula
+interpretation enabled. Import authored text columns as text if your spreadsheet
+does not honor the apostrophe prefix.
+
+Probe-access checks compare each probe against other footprints on the same board
+side (using each footprint's courtyard graphic when present, otherwise its body
+outline; `header.part_outline` records `courtyard`, `body`, `mixed`, or `none`)
+and against other probes sharing a board side. Open outline paths use a conservative
+bounding box. Optional parameters are
+`min_probe_spacing_mm` (default `1.27`), `min_part_gap_mm` (default `0.5`),
+`allow_under_part` (default `false`), `max_probes_per_cm2` (default off), and
+`density_cell_mm` (default `10`, rounded to the nearest nanometre with a 1 nm
+minimum; the effective size is reported in the header). Each probe-access finding (`probe_under_part`,
+`probe_too_close_to_part`, `probes_too_close`, `density_exceeded`) carries `x_mm`
+and `y_mm` coordinates for navigation. A probe on the bottom under a top part
+does not trigger a finding. With `allow_under_part: true`, `under_part` remains
+populated while `probe_under_part` findings are omitted.
+
+The report header records `board_revision` (current session revision) and a
+canonical `board_digest` (SHA-256 of board inputs) so staleness can be checked
+both in-session and across saves (`header.stale: true` once the board revision
+advances or board inputs change).
+
+The second CSV has `net_index,net` columns in accepted-net order. The one-based
+index distinguishes nets that happen to have identical names and is local to
+the accepted snapshot. A point without a resolved net still appears, with both
+net fields blank. A via's net comes from physical copper contact with accepted
+pads; an explicit via net assignment alone gives no coverage. A via connected
+to several accepted nets is reported as ambiguous and counts for none of them. Pending schematic connections are not
+counted. A board with placements and no accepted baseline, or with an unresolved
+placement origin, cannot produce the report. When a marked via needs net
+resolution, both export and dry run refuse boards with more than 256 total
+pads, tracks and vias (legacy placeholders and zero-pad footprints count as one per placement). This
+bounds the report's synchronous connectivity work; pad-only reports do not apply
+that copper limit. Stored circular copper arcs or straight via teardrops also
+prevent via net resolution in either mode. A purpose that does not need a via
+walk can still report from accepted pad membership.
+
+This covers authored test-point coverage and geometric probe access, not copper
+exposure or assembly variants. It does not generate a bare-board electrical netlist.
 
 ## Saved board defaults
 

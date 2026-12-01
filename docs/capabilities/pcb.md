@@ -155,17 +155,21 @@
 
 - Exact cross-view highlighting/Reveal #398.
 
-## Test-point marks
+## Test-point marks and reports
 
 ### Available
 
 - [Shared command](../automation/board-commands.md#test-point-marks) to mark placed pads and vias
   for assembly or bare-board testing, independently by board face, with undo/redo and native
   save/reopen.
+- [MCP CSV and JSON reports](../automation/board-commands.md#test-point-csv-and-json-report)
+  list marked points and accepted nets without a marked point for each test purpose. The JSON
+  includes same-side probe clearance and spacing findings, optional density findings, and
+  revision and digest metadata for checking staleness.
 
 ### Remaining scope
 
-- No fixture report, probe-access validation, variant filtering or editor controls yet.
+- No variant filtering, IPC-D-356A output or editor controls yet.
 
 ## Footprint locks
 

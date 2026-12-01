@@ -2586,6 +2586,22 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// The headless MCP tool returns the same CSVs as the engine dispatcher without changing history.
+#[test]
+fn test_point_report_uses_the_shared_dispatcher() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let mut server = Server::new(Box::new(Headless::with_project(session.snapshot().unwrap())));
+    for dry in [false, true] {
+        let params = json!({"board":board,"purpose":"assembly","dry_run":dry});
+        let expected = session.execute(pcbcraft_engine::EXPORT_TEST_POINTS, &params).unwrap();
+        let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::EXPORT_TEST_POINTS,"params":params,"inspect":false}));
+        assert_ne!(response["isError"], true, "{response}");
+        assert_eq!(body(&response)["test_points"], expected["test_points"]);
+    }
+}
+
 /// The placement origin is set through the shared dispatcher, and the fabrication result names
 /// the origin its coordinates are measured from.
 #[test]

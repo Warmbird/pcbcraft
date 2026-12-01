@@ -1,0 +1,1116 @@
+use super::*;
+use crate::{
+    ADD_TRACKS, ADD_VIA, ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_PLACEMENT_ORIGIN, SET_TEST_POINT,
+    board::{
+        arc::{ArcTrack, Direction, SET_ARCS, UNSUPPORTED},
+        definition::{Artwork, FootprintDefinition, SilkPath, basic_components},
+        drc::{
+            short_tests::{Bridge, bridged_split},
+            tests::outline_square,
+        },
+        teardrop::{self, EDIT_TEARDROPS},
+        track::tests::{copper_layers, route, view},
+        update::INITIALIZE_BASELINE,
+    },
+    library_graphics::{Fill, Geometry, Graphic},
+    persistence::{decode_documents, encode_documents},
+};
+use std::sync::Arc;
+
+/// Submit fixture edits through the same commands as editor and MCP clients.
+fn apply(session: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(session.revision());
+    session.apply(command, &params).unwrap();
+}
+
+const NET_NAMES: [&str; 5] = ["ONE", "TWO", "THREE", "FOUR", "FIVE"];
+
+/// Five named physical nets, one per resistor, with unmapped-to-net second terminals.
+fn five_nets(names: [&str; 5]) -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let definition = basic_components("resistor-0402").unwrap();
+    for (offset, name) in names.into_iter().enumerate() {
+        let x = offset as i64 * 10_000_000;
+        apply(&mut session, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+        let project = session.project().unwrap();
+        let symbol = project.symbols.last().unwrap();
+        let at = project.terminal_position(symbol.terminals()[0]).unwrap();
+        let component = format!("component-{}", symbol.component);
+        apply(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        apply(
+            &mut session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"2","2":"1"}}),
+        );
+        apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":x,"y_nm":2_000_000}));
+    }
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+    session
+}
+
+/// Author a named purpose without changing the other mark.
+fn mark(session: &mut Session, target: Value, purpose: &str, sides: &str) {
+    let board = view(session).target.board;
+    apply(session, SET_TEST_POINT, json!({"board":board,"target":target,"purpose":purpose,"sides":sides}));
+}
+
+/// Three assembly points cover three of five accepted nets, including a routed via and a
+/// two-sided pad counted once. Fabrication marks do not contribute to assembly coverage.
+#[test]
+fn test_point_report_covers_three_of_five_nets_and_is_read_only() {
+    let mut session = five_nets(NET_NAMES);
+    let board = view(&session).target.board;
+    let footprints: Vec<_> = view(&session).footprints().collect();
+    let ids: Vec<_> = footprints.iter().map(|placement| placement.id.clone()).collect();
+    let at = footprints[2].pads.iter().find(|pad| pad.number == "2").unwrap().center;
+    let end = Point { x_nm: at.x_nm, y_nm: at.y_nm + 3_000_000 };
+    let front = copper_layers(&session)[0];
+    route(&mut session, front, &[at, end]).unwrap();
+    apply(&mut session, ADD_VIA, json!({"at":end,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let via = view(&session).vias()[0].id;
+    let pad = |i: usize| json!({"kind":"pad","footprint":ids[i],"pad":"2"});
+    mark(&mut session, pad(0), "assembly", "both");
+    mark(&mut session, pad(0), "fabrication", "top");
+    mark(&mut session, pad(1), "assembly", "bottom");
+    mark(&mut session, pad(3), "fabrication", "top");
+    mark(&mut session, json!({"kind":"via","via":via}), "assembly", "bottom");
+    apply(&mut session, SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"point","x_nm":20_000_000,"y_nm":2_000_001}}));
+
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let request = json!({"board":board,"purpose":"assembly"});
+    let output = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+    assert_eq!(output, session.execute(EXPORT_TEST_POINTS, &request).unwrap());
+    let report = &output["test_points"];
+    let files = report["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3);
+    let rows: Vec<_> = files[0]["contents"].as_str().unwrap().split_terminator("\r\n").collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        rows[0],
+        "net_index,net,kind,object,reference,pad,side,x_mm,y_mm,width_mm,height_mm,under_part,nearest_part_gap_mm,nearest_probe_gap_mm"
+    );
+    let cols: Vec<_> = rows[1].split(',').collect();
+    assert_eq!(&cols[1..7], &["ONE", "pad", ids[0].as_str(), "R1", "2", "both"]);
+    assert_eq!(&cols[7..11], &["-19.475000", "0.000001", "0.600000", "0.600000"]);
+    assert_eq!(cols[11], "");
+    let cols: Vec<_> = rows[2].split(',').collect();
+    assert_eq!(&cols[1..7], &["TWO", "pad", ids[1].as_str(), "R2", "2", "bottom"]);
+    let cols: Vec<_> = rows[3].split(',').collect();
+    assert_eq!(&cols[1..11], &["THREE", "via", &via.to_string(), "", "", "bottom", "0.525000", "-2.999999", "0.600000", "0.600000"]);
+    assert_eq!(cols[11], "");
+    let gaps: Vec<_> = files[1]["contents"].as_str().unwrap().split_terminator("\r\n").collect();
+    assert_eq!(gaps.len(), 3);
+    assert_eq!(gaps[0], "net_index,net");
+    assert_eq!(gaps[1..].iter().map(|row| row.split_once(',').unwrap().1).collect::<BTreeSet<_>>(), BTreeSet::from(["FOUR", "FIVE"]));
+    let json_doc: Value = serde_json::from_str(files[2]["contents"].as_str().unwrap()).unwrap();
+    assert_eq!(json_doc["header"]["board_revision"], revision);
+    assert_eq!(json_doc["header"]["part_outline"], "courtyard");
+    assert_eq!(json_doc["header"]["stale"], false);
+    assert_eq!(json_doc["test_points"].as_array().unwrap().len(), 3);
+    assert_eq!(json_doc["nets_without_test_point"].as_array().unwrap().len(), 2);
+
+    let dry = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","dry_run":true})).unwrap();
+    assert_eq!(dry["test_points"]["findings"], report["findings"]);
+    assert_eq!(dry["test_points"]["header"], report["header"]);
+    assert_eq!(dry["test_points"]["files"], json!([{"name":files[0]["name"]},{"name":files[1]["name"]},{"name":files[2]["name"]}]));
+    let fabrication = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"fabrication"})).unwrap();
+    let points = fabrication["test_points"]["files"][0]["contents"].as_str().unwrap();
+    assert_eq!(points.lines().count(), 3);
+    assert!(points.contains(",ONE,") && points.contains(",FOUR,") && !points.contains(",THREE,"));
+    assert_eq!(session.apply(EXPORT_TEST_POINTS, &request).unwrap(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// A read-only session returns the same report as an editing session in both modes and
+/// leaves its revision and snapshot unchanged.
+#[test]
+fn test_point_report_runs_in_read_only_sessions() {
+    let mut session = five_nets(NET_NAMES);
+    let board = view(&session).target.board;
+    let footprint = view(&session).footprint_ids().next().unwrap();
+    mark(&mut session, json!({"kind":"pad","footprint":footprint,"pad":"2"}), "assembly", "top");
+    let project = session.snapshot().unwrap();
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let revision = reader.revision();
+    for dry_run in [false, true] {
+        let request = json!({"board":board,"purpose":"assembly","dry_run":dry_run});
+        let expected = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+        let actual = reader.execute(EXPORT_TEST_POINTS, &request).unwrap();
+        assert_eq!(actual["test_points"]["header"]["board_revision"], revision);
+        assert_eq!(expected["test_points"]["header"]["board_revision"], session.revision());
+        // Even the generated JSON file repeats the live revision; compare the other content.
+        let without_revision = |mut report: Value| {
+            report["header"].as_object_mut().unwrap().remove("board_revision");
+            if let Some(contents) = report["files"][2]["contents"].as_str() {
+                let mut document: Value = serde_json::from_str(contents).unwrap();
+                document["header"].as_object_mut().unwrap().remove("board_revision");
+                report["files"][2]["contents"] = json!(document);
+            }
+            report
+        };
+        assert_eq!(without_revision(actual["test_points"].clone()), without_revision(expected["test_points"].clone()), "dry_run: {dry_run}");
+        assert_eq!(reader.apply(EXPORT_TEST_POINTS, &request).unwrap(), revision);
+    }
+    assert_eq!(reader.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+}
+
+/// A loose via remains one row with no assigned net and does not give any net coverage,
+/// whether it is automatic or explicitly assigned: an assignment makes no copper contact.
+#[test]
+fn test_point_report_leaves_a_floating_via_unassigned() {
+    for explicit in [false, true] {
+        let mut session = five_nets(NET_NAMES);
+        let board = view(&session).target.board;
+        let mut params = json!({"at":{"x_nm":0,"y_nm":20_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000});
+        if explicit {
+            let registry = session.project().unwrap().inspect_net_registry().unwrap();
+            params["target"] = json!({"kind":"derived","anchor":registry["nets"][0]["anchor"]});
+        }
+        apply(&mut session, ADD_VIA, params);
+        let via = &view(&session).vias()[0];
+        assert_eq!(via.net_assignment.is_some(), explicit);
+        let via = via.id;
+        mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+        let report = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+        let report = &report["test_points"];
+        let csv = report["files"][0]["contents"].as_str().unwrap();
+        assert_eq!(csv.lines().nth(1).unwrap().split(',').take(3).collect::<Vec<_>>(), ["", "", "via"], "explicit: {explicit}");
+        assert_eq!(report["files"][1]["contents"].as_str().unwrap().lines().count(), 6, "explicit: {explicit}");
+    }
+}
+
+/// Spreadsheet-oriented CSV escapes the marked and uncovered names, while exact interchange preserves both.
+#[test]
+fn test_point_report_escapes_authored_text_in_both_csvs() {
+    let mut session = five_nets(["=ONE", "+TWO", "THREE", "FOUR", "FIVE"]);
+    let board = view(&session).target.board;
+    let footprint = view(&session).footprint_ids().next().unwrap();
+    mark(&mut session, json!({"kind":"pad","footprint":footprint,"pad":"2"}), "assembly", "top");
+    let safe = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+    let raw = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","raw_csv":true})).unwrap();
+    let dry = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","raw_csv":true,"dry_run":true})).unwrap();
+    let (safe, raw, dry) = (&safe["test_points"], &raw["test_points"], &dry["test_points"]);
+    for (index, name) in ["=ONE", "+TWO"].into_iter().enumerate() {
+        let safe_csv = safe["files"][index]["contents"].as_str().unwrap();
+        let raw_csv = raw["files"][index]["contents"].as_str().unwrap();
+        assert!(safe_csv.contains(&format!(",'{name}")) && !safe_csv.contains(&format!(",{name}")));
+        assert!(raw_csv.contains(&format!(",{name}")) && !raw_csv.contains(&format!(",'{name}")));
+        let file = &raw["files"][index]["name"];
+        assert!(file.as_str().unwrap().ends_with("-raw.csv"));
+        assert_eq!(dry["files"][index], json!({"name":file}));
+    }
+    assert_eq!(safe["findings"], raw["findings"]);
+    assert_eq!(raw["findings"], dry["findings"]);
+}
+
+/// A previously legal route survives an accepted schematic split. Its marked via must not
+/// claim either of the resulting accepted nets in full output or a dry run.
+#[test]
+fn test_point_report_does_not_credit_a_via_on_a_short() {
+    let mut session = bridged_split(Bridge::Vias);
+    let board = view(&session).target.board;
+    let via = view(&session).vias()[0].id;
+    mark(&mut session, json!({"kind":"via","via":via}), "assembly", "bottom");
+    let full = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+    let dry = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","dry_run":true})).unwrap();
+    let full = &full["test_points"];
+    let findings = full["findings"].as_array().unwrap();
+    assert_eq!(findings[0], json!({"kind":"ambiguous_via_net","object":via}));
+    assert_eq!(findings.len(), 3);
+    assert!(findings[1..].iter().all(|finding| finding["kind"] == "net_without_test_point"));
+    assert_eq!(dry["test_points"]["findings"], full["findings"]);
+    let points = full["files"][0]["contents"].as_str().unwrap();
+    assert_eq!(points.lines().nth(1).unwrap().split(',').take(3).collect::<Vec<_>>(), ["", "", "via"]);
+    assert_eq!(full["files"][1]["contents"].as_str().unwrap().lines().count(), 3);
+}
+
+/// The exact copper-walk budget is accepted; adding one track refuses both report modes only
+/// when the selected purpose would need to resolve a via.
+#[test]
+fn test_point_report_enforces_the_via_workload_limit() {
+    let mut session = five_nets(NET_NAMES);
+    let board = view(&session).target.board;
+    let front = copper_layers(&session)[0];
+    let points: Vec<_> = (0..=MAX_VIA_REPORT_OBJECTS - 11).map(|i| Point { x_nm: i as i64 * 200_000, y_nm: 20_000_000 }).collect();
+    route(&mut session, front, &points).unwrap();
+    let at = *points.last().unwrap();
+    apply(&mut session, ADD_VIA, json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let via = view(&session).vias()[0].id;
+    mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+    let request = json!({"board":board,"purpose":"assembly"});
+    session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+    let next = Point { x_nm: at.x_nm + 200_000, y_nm: at.y_nm };
+    route(&mut session, front, &[at, next]).unwrap();
+    for dry_run in [false, true] {
+        let error = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","dry_run":dry_run})).unwrap_err();
+        assert!(error.to_string().contains("at most 256 copper objects"));
+    }
+    session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"fabrication"})).unwrap();
+}
+
+/// Mark one real pad for fabrication and a via only for assembly before adding unsupported copper.
+fn marks_for_copper_guard() -> (Session, Uuid, Point) {
+    let mut session = five_nets(NET_NAMES);
+    let footprint = view(&session).footprint_ids().next().unwrap();
+    mark(&mut session, json!({"kind":"pad","footprint":footprint,"pad":"2"}), "fabrication", "top");
+    let at = Point { x_nm: 0, y_nm: 20_000_000 };
+    apply(&mut session, ADD_VIA, json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+    let via = view(&session).vias()[0].id;
+    mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+    (session, via, at)
+}
+
+/// Only a report that would walk unsupported copper is refused. Mark edits remain blocked.
+fn assert_report_copper_guard(session: &mut Session, via: Uuid, unsupported: &str) {
+    let board = view(session).target.board;
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    for dry_run in [false, true] {
+        let assembly = json!({"board":board,"purpose":"assembly","dry_run":dry_run});
+        for error in [session.execute(EXPORT_TEST_POINTS, &assembly).unwrap_err(), session.apply(EXPORT_TEST_POINTS, &assembly).unwrap_err()] {
+            assert!(matches!(&error, CommandError::Unavailable(reason) if reason == unsupported), "{error:?}");
+        }
+        let fabrication = json!({"board":board,"purpose":"fabrication","dry_run":dry_run});
+        let output = session.execute(EXPORT_TEST_POINTS, &fabrication).unwrap();
+        let report = &output["test_points"];
+        assert_eq!(report["findings"].as_array().unwrap().len(), 4);
+        let files = report["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        if dry_run {
+            assert!(files.iter().all(|file| file.get("contents").is_none()));
+        } else {
+            let points: Vec<_> = files[0]["contents"].as_str().unwrap().lines().collect();
+            assert_eq!(points.len(), 2);
+            assert_eq!(points[1].split(',').nth(2), Some("pad"));
+            assert_eq!(files[1]["contents"].as_str().unwrap().lines().count(), 5);
+        }
+        assert_eq!(session.apply(EXPORT_TEST_POINTS, &fabrication).unwrap(), revision);
+    }
+    let edit = json!({"board":board,"purpose":"fabrication","target":{"kind":"via","via":via},"sides":"top","expected_revision":revision});
+    assert!(matches!(session.apply(SET_TEST_POINT, &edit), Err(CommandError::Unavailable(reason)) if reason == unsupported));
+    assert_eq!(session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// Marked vias on a board with curved arcs are refused rather than misattributed.
+#[test]
+fn test_point_report_refuses_marked_vias_on_a_board_with_arcs() {
+    let (mut session, via, _) = marks_for_copper_guard();
+    let board = view(&session).target.board;
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa11c),
+        layer: copper_layers(&session)[0],
+        width_nm: 250_000,
+        center: Point { x_nm: 0, y_nm: 40_000_000 },
+        start: Point { x_nm: 5_000_000, y_nm: 40_000_000 },
+        end: Point { x_nm: 0, y_nm: 45_000_000 },
+        direction: Direction::Clockwise,
+    };
+    apply(&mut session, SET_ARCS, json!({"board":board,"arcs":[arc]}));
+    assert_report_copper_guard(&mut session, via, UNSUPPORTED);
+}
+
+/// Marked vias on a board with teardrops are refused rather than misattributed.
+#[test]
+fn test_point_report_refuses_marked_vias_on_a_board_with_teardrops() {
+    let (mut session, via, at) = marks_for_copper_guard();
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    let end = Point { x_nm: at.x_nm + 600_000, y_nm: at.y_nm };
+    outline_square(&mut session, -5, -5, 50);
+    apply(&mut session, ADD_TRACKS, json!({"board":board,"layer":layer,"width_nm":100_000,"points":[at,end]}));
+    let track = view(&session).tracks().iter().find(|track| track.start == at || track.end == at).unwrap().id;
+    let add = json!({"id":Uuid::from_u128(0x7ea),"via":via,"track":track,"parameters":{"length":{"percent":20},"width_pct":80}});
+    apply(&mut session, EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[add],"remove":[]}}));
+    assert_eq!(view(&session).teardrops().len(), 1);
+    assert_report_copper_guard(&mut session, via, teardrop::UNSUPPORTED);
+}
+
+/// Bad addresses, purposes and unavailable origins never return an apparently successful dry run.
+#[test]
+fn test_point_report_refuses_unknown_board_purpose_and_unresolved_origin() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = view(&session).target.board;
+    let valid = json!({"board":board,"purpose":"assembly","dry_run":true});
+    session.execute(EXPORT_TEST_POINTS, &valid).unwrap();
+    for (invalid, reason) in [
+        (json!({"purpose":"assembly"}), "needs `board`"),
+        (json!({"board":Uuid::from_u128(1),"purpose":"assembly"}), "unknown board ID"),
+        (json!({"board":board,"purpose":"unknown"}), "must be assembly or fabrication"),
+        (json!({"board":board,"purpose":"assembly","dry_run":"true"}), "must be a boolean"),
+    ] {
+        let error = session.execute(EXPORT_TEST_POINTS, &invalid).unwrap_err();
+        assert!(error.to_string().contains(reason), "{invalid}: {error}");
+    }
+    apply(&mut session, SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"outline_lower_left"}}));
+    assert!(session.execute(EXPORT_TEST_POINTS, &valid).unwrap_err().to_string().contains("Board Outline"));
+}
+
+/// A board with unreviewed legacy placements must not be reported as having zero accepted nets.
+#[test]
+fn test_point_report_refuses_an_unknown_legacy_baseline() {
+    let mut session = crate::board::ratsnest::tests::fixture();
+    let board = view(&session).target.board;
+    let request = json!({"board":board,"purpose":"assembly"});
+    assert!(session.execute(EXPORT_TEST_POINTS, &request).unwrap_err().to_string().contains("accepted baseline"));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+    session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+}
+
+/// CSV punctuation and signed sub-millimeter positions survive without rounding.
+#[test]
+fn test_point_report_encodes_quoted_fields_and_exact_mm() {
+    let mut row = String::new();
+    csv_row(&mut row, &["net,one", "net\"two", "net\nthree", ""]);
+    assert_eq!(row, "\"net,one\",\"net\"\"two\",\"net\nthree\",\r\n");
+    assert_eq!(mm(-1), "-0.000001");
+    assert_eq!(mm(0), "0.000000");
+}
+
+/// Place one named component U1 at the origin on the top side with a courtyard and accepted baseline.
+fn board_with_u1() -> (Session, Uuid) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let definition = basic_components("resistor-0402").unwrap();
+    apply(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let symbol = session.project().unwrap().symbols[0].id();
+    let component = format!("component-{}", session.project().unwrap().symbols[0].component);
+    apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"U1","value":"IC"}));
+    apply(
+        &mut session,
+        ASSIGN_FOOTPRINT,
+        json!({"component":component,"library":definition.library,"definition":definition.id,
+        "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+    );
+    apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+    let board = view(&session).target.board;
+    (session, board)
+}
+
+/// A test point inside U1's courtyard fills `under_part=U1` and emits one `probe_under_part`
+/// finding; `allow_under_part=true` keeps the column filled and removes the finding.
+#[test]
+fn report_probe_under_part() {
+    let (mut session, board) = board_with_u1();
+    apply(&mut session, ADD_VIA, json!({"at":{"x_nm":0,"y_nm":0},"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+    let via = view(&session).vias()[0].id;
+    mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+
+    let output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+    let report = &output["test_points"];
+    assert_eq!(report["header"]["part_outline"], "courtyard");
+    let under_findings: Vec<_> = report["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "probe_under_part").collect();
+    assert_eq!(under_findings.len(), 1);
+    assert_eq!(under_findings[0]["part"], "U1");
+    assert_eq!(under_findings[0]["x_mm"], "0.000000");
+    assert_eq!(under_findings[0]["y_mm"], "0.000000");
+
+    let csv_rows: Vec<_> = report["files"][0]["contents"].as_str().unwrap().split_terminator("\r\n").collect();
+    let cols: Vec<_> = csv_rows[1].split(',').collect();
+    assert_eq!(cols[11], "U1");
+    assert_eq!(cols[12], "0.000000");
+
+    let json_doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+    assert_eq!(json_doc["test_points"][0]["under_part"], "U1");
+    assert_eq!(json_doc["test_points"][0]["nearest_part_gap_mm"], "0.000000");
+
+    let allowed = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","allow_under_part":true})).unwrap();
+    let allowed_report = &allowed["test_points"];
+    assert!(!allowed_report["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "probe_under_part"));
+    let allowed_json: Value = serde_json::from_str(allowed_report["files"][2]["contents"].as_str().unwrap()).unwrap();
+    assert_eq!(allowed_json["test_points"][0]["under_part"], "U1");
+}
+
+/// Edit the pinned definition of the first fixture placement in an independent snapshot.
+fn first_definition_mut(board: &mut Board) -> &mut FootprintDefinition {
+    let key = board.footprints()[0].key().unwrap();
+    Arc::make_mut(board.definitions.get_mut(&key).unwrap())
+}
+
+/// Four separated fabrication or clipped silkscreen paths enclose the center of a courtyard-free part.
+#[test]
+fn report_open_paths_enclose_the_body() {
+    for purpose in [GraphicPurpose::Fabrication, GraphicPurpose::Silkscreen] {
+        let (original, board) = board_with_u1();
+        let mut snapshot = original.snapshot().unwrap();
+        let definition = first_definition_mut(Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board));
+        definition.graphics.clear();
+        definition.silkscreen.clear();
+        let from = Point { x_nm: -1_000_000, y_nm: -1_500_000 };
+        let to = Point { x_nm: 1_000_000, y_nm: -1_500_000 };
+        let corners = [from, to, Point { x_nm: to.x_nm, y_nm: -to.y_nm }, Point { x_nm: from.x_nm, y_nm: -from.y_nm }];
+        for (a, b) in corners.into_iter().zip(corners.into_iter().cycle().skip(1)) {
+            // Use separately authored open edges, not a path that could be interpreted as closed.
+            if purpose == GraphicPurpose::Silkscreen {
+                definition.silkscreen.push(SilkPath { points: vec![a, b], closed: false });
+            } else {
+                definition.artwork.push(Artwork {
+                    purpose,
+                    graphic: Graphic { geometry: Geometry::Line { from: a, to: b }, stroke_nm: 100_000, fill: Fill::None },
+                });
+            }
+        }
+        let mut session = Session::default();
+        session.open_snapshot(snapshot);
+        apply(&mut session, ADD_VIA, json!({"at":{"x_nm":0,"y_nm":0},"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+        let via = view(&session).vias()[0].id;
+        mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+        let output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+        let report = &output["test_points"];
+        let findings: Vec<_> = report["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "probe_under_part").collect();
+        assert_eq!(findings.len(), 1, "{purpose:?}");
+        assert_eq!(findings[0]["part"], "U1");
+        assert_eq!(findings[0]["part_outline"], "body");
+        assert_eq!(report["header"]["part_outline"], "body");
+        let json_doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+        assert_eq!(json_doc["test_points"][0]["under_part"], "U1");
+        assert_eq!(json_doc["test_points"][0]["nearest_part_gap_mm"], "0.000000");
+    }
+}
+
+/// A probe 0.25 mm outside the courtyard triggers a gap finding, not an under-part finding.
+#[test]
+fn report_probe_too_close_to_part() {
+    let (mut session, board) = board_with_u1();
+    let part = view(&session).footprints().next().unwrap();
+    let edge = part.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Courtyard).flat_map(|g| &g.points).map(|p| p.x_nm).max().unwrap();
+    let x = edge + 250_000;
+    apply(&mut session, ADD_VIA, json!({"at":{"x_nm":x,"y_nm":0},"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+    let via = view(&session).vias()[0].id;
+    mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+    let output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+    let report = &output["test_points"];
+    let findings: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| matches!(finding["kind"].as_str(), Some("probe_under_part" | "probe_too_close_to_part")))
+        .collect();
+    assert_eq!(
+        findings,
+        vec![&json!({"kind":"probe_too_close_to_part","object":via,"pad":"","part":"U1","part_outline":"courtyard",
+        "side":"top","x_mm":mm(x),"y_mm":"0.000000","gap_mm":"0.250000","min_part_gap_mm":"0.500000"})]
+    );
+    let json_doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+    assert!(json_doc["test_points"][0]["under_part"].is_null());
+    assert_eq!(json_doc["test_points"][0]["nearest_part_gap_mm"], "0.250000");
+    let csv = report["files"][0]["contents"].as_str().unwrap();
+    assert_eq!(csv.lines().nth(1).unwrap().split(',').nth(12), Some("0.250000"));
+}
+
+/// Two probes 0.8 mm apart with spacing 1.27 mm produce one `probes_too_close` finding carrying both positions.
+#[test]
+fn report_probes_too_close() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let board = view(&session).target.board;
+    for x in [0, 800_000] {
+        apply(&mut session, ADD_VIA, json!({"at":{"x_nm":x,"y_nm":0},"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+    }
+    let vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
+    for via in vias {
+        mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+    }
+
+    let output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","min_probe_spacing_mm":1.27})).unwrap();
+    let findings: Vec<_> = output["test_points"]["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "probes_too_close").collect();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["distance_mm"], "0.800000");
+    assert!(findings[0]["first"]["x_mm"].is_string() && findings[0]["second"]["x_mm"].is_string());
+    let xs: BTreeSet<&str> = [findings[0]["first"]["x_mm"].as_str().unwrap(), findings[0]["second"]["x_mm"].as_str().unwrap()].into_iter().collect();
+    assert_eq!(xs, BTreeSet::from(["0.000000", "0.800000"]));
+    let json_doc: Value = serde_json::from_str(output["test_points"]["files"][2]["contents"].as_str().unwrap()).unwrap();
+    assert_eq!(json_doc["test_points"][0]["nearest_probe_gap_mm"], "0.800000");
+    assert_eq!(json_doc["test_points"][1]["nearest_probe_gap_mm"], "0.800000");
+}
+
+/// Twelve probes inside one 10 mm x 10 mm (1 cm^2) cell with limit 10 per cm^2 (10 per cell) emit one finding with count 12.
+#[test]
+fn report_density_exceeded() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let board = view(&session).target.board;
+    for row in 0..3 {
+        for col in 0..4 {
+            let x = 1_000_000 + col * 2_000_000;
+            let y = 1_000_000 + row * 2_000_000;
+            apply(&mut session, ADD_VIA, json!({"at":{"x_nm":x,"y_nm":y},"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+        }
+    }
+    let vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
+    for via in vias {
+        mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+    }
+
+    let output =
+        session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","max_probes_per_cm2":10.0,"density_cell_mm":10.0})).unwrap();
+    let findings: Vec<_> = output["test_points"]["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "density_exceeded").collect();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["count"], 12);
+    assert_eq!(findings[0]["limit"], 10.0);
+    assert_eq!(findings[0]["cell_origin"]["x_mm"], "0.000000");
+    assert_eq!(findings[0]["cell_origin"]["y_mm"], "0.000000");
+}
+
+/// Both the exposed width and the density limit use the one-nanometre minimum bucket.
+#[test]
+fn report_density_limit_uses_the_effective_cell_size() {
+    let (mut session, board) = board_with_u1();
+    let footprint = view(&session).footprint_ids().next().unwrap();
+    mark(&mut session, json!({"kind":"pad","footprint":footprint,"pad":"1"}), "assembly", "top");
+    let output =
+        session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","density_cell_mm":1e-9,"max_probes_per_cm2":1e6})).unwrap();
+    let report = &output["test_points"];
+    let finding = report["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "density_exceeded").unwrap();
+    assert_eq!(finding["cell_mm"], "0.000001");
+    assert_eq!(report["header"]["parameters"]["density_cell_mm"], 1e-6);
+    assert_eq!(finding["count"], 1);
+    assert!((finding["limit"].as_f64().unwrap() - 1e-8).abs() < 1e-20);
+}
+
+/// Reject negative clearances and zero or negative density inputs in both report modes.
+#[test]
+fn report_rejects_invalid_probe_thresholds() {
+    let (mut session, board) = board_with_u1();
+    for dry_run in [false, true] {
+        for (field, number) in [
+            ("min_probe_spacing_mm", -0.1),
+            ("min_part_gap_mm", -0.1),
+            ("max_probes_per_cm2", 0.0),
+            ("max_probes_per_cm2", -0.1),
+            ("density_cell_mm", 0.0),
+            ("density_cell_mm", -0.1),
+        ] {
+            let mut request = json!({"board":board,"purpose":"assembly","dry_run":dry_run});
+            request[field] = json!(number);
+            assert!(
+                matches!(session.execute(EXPORT_TEST_POINTS, &request), Err(CommandError::InvalidParams(reason)) if reason.contains(field)),
+                "{field}={number}; dry_run={dry_run}"
+            );
+        }
+    }
+    session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","min_probe_spacing_mm":0,"min_part_gap_mm":0})).unwrap();
+}
+
+/// A probe on the bottom side under a top-side part produces no under-part or part-gap finding.
+#[test]
+fn report_side_separated() {
+    let (mut session, board) = board_with_u1();
+    apply(&mut session, ADD_VIA, json!({"at":{"x_nm":0,"y_nm":0},"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+    let via = view(&session).vias()[0].id;
+    mark(&mut session, json!({"kind":"via","via":via}), "assembly", "bottom");
+
+    let output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+    let findings = output["test_points"]["findings"].as_array().unwrap();
+    assert!(!findings.iter().any(|f| matches!(f["kind"].as_str(), Some("probe_under_part" | "probe_too_close_to_part"))));
+    let json_doc: Value = serde_json::from_str(output["test_points"]["files"][2]["contents"].as_str().unwrap()).unwrap();
+    assert!(json_doc["test_points"][0]["under_part"].is_null());
+    assert!(json_doc["test_points"][0]["nearest_part_gap_mm"].is_null());
+}
+
+/// A report whose recorded revision is lower than the board's current revision is marked `stale: true`.
+#[test]
+fn report_stale_after_edit() {
+    let (mut session, board) = board_with_u1();
+    apply(&mut session, ADD_VIA, json!({"at":{"x_nm":5_000_000,"y_nm":0},"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+    let via = view(&session).vias()[0].id;
+    mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+
+    let mut output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+    let mut inner = output["test_points"].clone();
+    let mut json_doc: Value = serde_json::from_str(inner["files"][2]["contents"].as_str().unwrap()).unwrap();
+    assert_eq!(json_doc["header"]["board_revision"], session.revision());
+    for report in [&mut json_doc, &mut inner, &mut output] {
+        assert!(!session.check_test_point_report_staleness(Some(&board.to_string()), report).unwrap());
+        assert_eq!(report_header(report).unwrap()["stale"], false);
+    }
+
+    apply(&mut session, ADD_VIA, json!({"at":{"x_nm":10_000_000,"y_nm":0},"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+    for report in [&mut json_doc, &mut inner, &mut output] {
+        assert!(session.check_test_point_report_staleness(Some(&board.to_string()), report).unwrap());
+        assert_eq!(report_header(report).unwrap()["stale"], true);
+    }
+}
+
+/// Malformed standalone and wrapped reports fail closed without modifying the payload.
+#[test]
+fn report_staleness_rejects_malformed_input() {
+    let (session, board) = board_with_u1();
+    for mut report in [
+        json!(null),
+        json!({}),
+        json!({"header":[]}),
+        json!({"test_points":{"header":false}}),
+        json!({"header":{"board_revision": "current"}}),
+        json!({"test_points":{"header":{"board_revision": 0, "board_digest": "bad"}}}),
+    ] {
+        let before = report.clone();
+        assert!(matches!(session.check_test_point_report_staleness(Some(&board.to_string()), &mut report), Err(CommandError::InvalidParams(_))));
+        assert_eq!(report, before);
+    }
+}
+
+/// Unchanged native round trips stay fresh; a changed courtyard or accepted membership is stale
+/// even when checking from a fresh session whose revision has not advanced past the export.
+#[test]
+fn report_staleness_covers_geometry_and_membership_after_reopen() {
+    let mut original = five_nets(NET_NAMES);
+    let board_id = view(&original).target.board;
+    let footprint = view(&original).footprint_ids().nth(1).unwrap();
+    mark(&mut original, json!({"kind":"pad","footprint":footprint,"pad":"1"}), "assembly", "top");
+    let mut request = json!({"board":board_id,"purpose":"assembly"});
+    // Change only origin metadata a few times so the export revision exceeds the next history root.
+    for x in 0..8 {
+        apply(&mut original, SET_PLACEMENT_ORIGIN, json!({"board":board_id,"origin":{"kind":"point","x_nm":x,"y_nm":0}}));
+    }
+    let exported = original.execute(EXPORT_TEST_POINTS, &request).unwrap();
+    request["dry_run"] = json!(true);
+    for change in ["none", "courtyard", "membership"] {
+        let mut snapshot = original.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+        match change {
+            "courtyard" => {
+                let rect = first_definition_mut(board).graphics.iter_mut().find(|g| g.purpose == GraphicPurpose::Courtyard).unwrap();
+                rect.width_nm += 100_000;
+            }
+            "membership" => {
+                let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+                assert_eq!(baseline.net_name(0).as_deref(), Some("ONE"));
+                let mut terminal = baseline.nets[1].terminals[0].clone();
+                assert_eq!(terminal.terminal, "1");
+                terminal.terminal = "2".into();
+                baseline.nets[0].terminals.push(terminal);
+                baseline.validate().unwrap();
+            }
+            _ => {}
+        }
+        let mut reopened = Session::default();
+        reopened.open_snapshot(decode_documents(&encode_documents(snapshot).unwrap()).unwrap());
+        let mut old = exported.clone();
+        assert!(old["test_points"]["header"]["board_revision"].as_u64().unwrap() >= reopened.revision());
+        assert_eq!(reopened.check_test_point_report_staleness(Some(&board_id.to_string()), &mut old).unwrap(), change != "none", "{change}");
+        assert_eq!(old["test_points"]["header"]["stale"], change != "none");
+        if change == "membership" {
+            let current = reopened.execute(EXPORT_TEST_POINTS, &request).unwrap();
+            let names_without_access = |report: &Value| -> Vec<String> {
+                report["test_points"]["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|f| f["kind"] == "net_without_test_point")
+                    .map(|f| f["net"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+            assert_eq!(names_without_access(&exported), NET_NAMES);
+            assert_eq!(names_without_access(&current), &NET_NAMES[1..]);
+        }
+    }
+}
+
+/// Two `both`-side probes closer than `min_probe_spacing_mm` emit one finding, not two,
+/// and exact threshold boundaries stay clean while 1 nm inside triggers findings.
+#[test]
+fn report_both_side_probes_and_boundary_thresholds() {
+    let (mut session, board) = board_with_u1();
+    let part = view(&session).footprints().next().unwrap();
+    let min_edge = part.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Courtyard).flat_map(|g| &g.points).map(|p| p.x_nm).min().unwrap();
+    let max_edge = part.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Courtyard).flat_map(|g| &g.points).map(|p| p.x_nm).max().unwrap();
+    // Via 0: exactly 0.500000 mm left of courtyard (no part-gap finding).
+    // Via 1: 0.499999 mm right of courtyard (triggers probe_too_close_to_part).
+    // Via 2: 1.269999 mm right of Via 1 (triggers probes_too_close once for two `both`-side probes).
+    // Via 3: exactly 1.270000 mm right of Via 2 (no probes_too_close with Via 2).
+    let x1 = max_edge + 499_999;
+    let x2 = x1 + 1_269_999;
+    let xs = [min_edge - 500_000, x1, x2, x2 + 1_270_000];
+    for x in xs {
+        apply(&mut session, ADD_VIA, json!({"at":{"x_nm":x,"y_nm":0},"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+    }
+    let vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
+    for via in vias {
+        mark(&mut session, json!({"kind":"via","via":via}), "assembly", "both");
+    }
+
+    let output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+    let findings = output["test_points"]["findings"].as_array().unwrap();
+    let part_close: Vec<_> = findings.iter().filter(|f| f["kind"] == "probe_too_close_to_part").collect();
+    assert_eq!(part_close.len(), 1);
+    assert_eq!(part_close[0]["gap_mm"], "0.499999");
+
+    let probe_close: Vec<_> = findings.iter().filter(|f| f["kind"] == "probes_too_close").collect();
+    assert_eq!(probe_close.len(), 1);
+    assert_eq!(probe_close[0]["distance_mm"], "1.269999");
+}
+
+/// Build synthetic rows and parts for oracle and scale verification.
+fn synthetic_probe_scene(count: usize) -> (Vec<Row>, Vec<PartOutline>) {
+    let mut rows = Vec::with_capacity(count);
+    let mut parts = Vec::with_capacity(count);
+    let cols = (count as f64).sqrt().ceil() as usize;
+    for i in 0..count {
+        let gx = (i % cols) as i64;
+        let gy = (i / cols) as i64;
+        let x = gx * 4_000_000;
+        let y = gy * 4_000_000;
+        let sides = match i % 3 {
+            0 => Sides::Top,
+            1 => Sides::Bottom,
+            _ => Sides::Both,
+        };
+        let pos = Point { x_nm: x + if i % 17 == 0 { 100_000 } else { 0 }, y_nm: y };
+        rows.push(Row {
+            object: format!("via-{i}"),
+            owner_footprint: (i % 5 == 0).then(|| format!("footprint-{i}")),
+            pad: String::new(),
+            reference: String::new(),
+            sides,
+            board_at: pos,
+            at: pos,
+            size: (500_000, 500_000),
+            net: None,
+            under_part: None,
+            nearest_part_gap_nm: None,
+            nearest_probe_gap_nm: None,
+        });
+        let px = x + 1_200_000;
+        let py = y;
+        let half = 400_000;
+        let bounds = [px - half, py - half, px + half, py + half];
+        let shape = if i % 2 == 0 {
+            Shape::Polygon {
+                points: vec![
+                    Point { x_nm: bounds[0], y_nm: bounds[1] },
+                    Point { x_nm: bounds[2], y_nm: bounds[1] },
+                    Point { x_nm: bounds[2], y_nm: bounds[3] },
+                    Point { x_nm: bounds[0], y_nm: bounds[3] },
+                ],
+                bounds,
+            }
+        } else {
+            Shape::Bounds(bounds)
+        };
+        parts.push(PartOutline {
+            id: format!("footprint-{i}"),
+            reference: format!("U{}", i + 1),
+            bottom: i % 2 == 1,
+            kind: if i % 2 == 0 { OutlineKind::Courtyard } else { OutlineKind::Body },
+            bounds,
+            shapes: vec![shape],
+        });
+    }
+    (rows, parts)
+}
+
+/// BVH-indexed part clearance and probe spacing match the naive linear scan bit-for-bit,
+/// including ties on distance 0, ties on positive distances, owner exclusion, and `both`-side probes.
+#[test]
+fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
+    let (mut indexed_rows, mut parts) = synthetic_probe_scene(96);
+    // Inject deliberate ties (two parts overlapping at the same point, two equidistant parts,
+    // and probes placed closer than min_probe_spacing_nm across top/bottom/both).
+    let tie_bounds = [0, 0, 1_000_000, 1_000_000];
+    parts.push(PartOutline {
+        id: "tie-a".into(),
+        reference: "TIE_A".into(),
+        bottom: false,
+        kind: OutlineKind::Courtyard,
+        bounds: tie_bounds,
+        shapes: vec![Shape::Bounds(tie_bounds)],
+    });
+    parts.push(PartOutline {
+        id: "tie-b".into(),
+        reference: "TIE_B".into(),
+        bottom: true,
+        kind: OutlineKind::Body,
+        bounds: tie_bounds,
+        shapes: vec![Shape::Bounds(tie_bounds)],
+    });
+    indexed_rows.push(Row {
+        object: "tie-probe-1".into(),
+        owner_footprint: None,
+        pad: String::new(),
+        reference: String::new(),
+        sides: Sides::Both,
+        board_at: Point { x_nm: 500_000, y_nm: 500_000 },
+        at: Point { x_nm: 500_000, y_nm: 500_000 },
+        size: (500_000, 500_000),
+        net: None,
+        under_part: None,
+        nearest_part_gap_nm: None,
+        nearest_probe_gap_nm: None,
+    });
+    indexed_rows.push(Row {
+        object: "tie-probe-2".into(),
+        owner_footprint: None,
+        pad: String::new(),
+        reference: String::new(),
+        sides: Sides::Both,
+        board_at: Point { x_nm: 1_000_000, y_nm: 500_000 },
+        at: Point { x_nm: 1_000_000, y_nm: 500_000 },
+        size: (500_000, 500_000),
+        net: None,
+        under_part: None,
+        nearest_part_gap_nm: None,
+        nearest_probe_gap_nm: None,
+    });
+
+    let options = ProbeOptions::parse(&json!({"min_probe_spacing_mm": 1.27, "min_part_gap_mm": 1.0})).unwrap();
+    let mut linear_rows: Vec<Row> = indexed_rows
+        .iter()
+        .map(|r| Row {
+            object: r.object.clone(),
+            owner_footprint: r.owner_footprint.clone(),
+            pad: r.pad.clone(),
+            reference: r.reference.clone(),
+            sides: r.sides,
+            board_at: r.board_at,
+            at: r.at,
+            size: r.size,
+            net: r.net,
+            under_part: None,
+            nearest_part_gap_nm: None,
+            nearest_probe_gap_nm: None,
+        })
+        .collect();
+
+    let mut indexed_findings = Vec::new();
+    evaluate_part_clearance(&mut indexed_rows, &parts, &options, &mut indexed_findings);
+    evaluate_probe_spacing(&mut indexed_rows, &options, &mut indexed_findings);
+
+    let mut linear_findings = Vec::new();
+    for row in &mut linear_rows {
+        let mut best: Option<(i64, usize)> = None;
+        for (idx, part) in parts.iter().enumerate() {
+            let side_match = (!part.bottom && probe_on_top(row.sides)) || (part.bottom && probe_on_bottom(row.sides));
+            if !side_match || row.owner_footprint.as_deref() == Some(part.id.as_str()) {
+                continue;
+            }
+            let dist = distance_to_part_nm(row.board_at, part);
+            if best.is_none_or(|(best_dist, best_idx)| (dist, idx) < (best_dist, best_idx)) {
+                best = Some((dist, idx));
+            }
+        }
+        if let Some((dist_nm, idx)) = best {
+            let part = &parts[idx];
+            let part_outline = match part.kind {
+                OutlineKind::Courtyard => "courtyard",
+                OutlineKind::Body => "body",
+            };
+            if dist_nm == 0 {
+                row.under_part = Some(part.reference.clone());
+                row.nearest_part_gap_nm = Some(0);
+                linear_findings.push(json!({
+                    "kind": "probe_under_part",
+                    "object": row.object,
+                    "pad": row.pad,
+                    "part": part.reference,
+                    "part_outline": part_outline,
+                    "side": side_name(row.sides),
+                    "x_mm": mm(row.at.x_nm),
+                    "y_mm": mm(row.at.y_nm),
+                }));
+            } else {
+                row.nearest_part_gap_nm = Some(dist_nm);
+                if dist_nm < options.min_part_gap_nm {
+                    linear_findings.push(json!({
+                        "kind": "probe_too_close_to_part",
+                        "object": row.object,
+                        "pad": row.pad,
+                        "part": part.reference,
+                        "part_outline": part_outline,
+                        "side": side_name(row.sides),
+                        "x_mm": mm(row.at.x_nm),
+                        "y_mm": mm(row.at.y_nm),
+                        "gap_mm": mm(dist_nm),
+                        "min_part_gap_mm": mm(options.min_part_gap_nm),
+                    }));
+                }
+            }
+        }
+    }
+    for i in 0..linear_rows.len() {
+        for j in (i + 1)..linear_rows.len() {
+            let overlap = (probe_on_top(linear_rows[i].sides) && probe_on_top(linear_rows[j].sides))
+                || (probe_on_bottom(linear_rows[i].sides) && probe_on_bottom(linear_rows[j].sides));
+            if !overlap {
+                continue;
+            }
+            let dist_nm = point_distance_nm(linear_rows[i].board_at, linear_rows[j].board_at);
+            linear_rows[i].nearest_probe_gap_nm = Some(linear_rows[i].nearest_probe_gap_nm.map_or(dist_nm, |best| best.min(dist_nm)));
+            linear_rows[j].nearest_probe_gap_nm = Some(linear_rows[j].nearest_probe_gap_nm.map_or(dist_nm, |best| best.min(dist_nm)));
+            if dist_nm < options.min_probe_spacing_nm {
+                let mid_x = ((i128::from(linear_rows[i].at.x_nm) + i128::from(linear_rows[j].at.x_nm)) / 2) as i64;
+                let mid_y = ((i128::from(linear_rows[i].at.y_nm) + i128::from(linear_rows[j].at.y_nm)) / 2) as i64;
+                linear_findings.push(json!({
+                    "kind": "probes_too_close",
+                    "first": {
+                        "object": linear_rows[i].object,
+                        "pad": linear_rows[i].pad,
+                        "side": side_name(linear_rows[i].sides),
+                        "x_mm": mm(linear_rows[i].at.x_nm),
+                        "y_mm": mm(linear_rows[i].at.y_nm),
+                    },
+                    "second": {
+                        "object": linear_rows[j].object,
+                        "pad": linear_rows[j].pad,
+                        "side": side_name(linear_rows[j].sides),
+                        "x_mm": mm(linear_rows[j].at.x_nm),
+                        "y_mm": mm(linear_rows[j].at.y_nm),
+                    },
+                    "x_mm": mm(mid_x),
+                    "y_mm": mm(mid_y),
+                    "distance_mm": mm(dist_nm),
+                    "min_probe_spacing_mm": mm(options.min_probe_spacing_nm),
+                }));
+            }
+        }
+    }
+
+    assert_eq!(indexed_findings, linear_findings);
+    for (idx, (a, b)) in indexed_rows.iter().zip(&linear_rows).enumerate() {
+        assert_eq!(a.under_part, b.under_part, "row {idx} under_part");
+        assert_eq!(a.nearest_part_gap_nm, b.nearest_part_gap_nm, "row {idx} nearest_part_gap_nm");
+        assert_eq!(a.nearest_probe_gap_nm, b.nearest_probe_gap_nm, "row {idx} nearest_probe_gap_nm");
+    }
+}
+
+/// Board-local pad overrides appear in exported CSV and JSON dimensions and invalidate saved digests.
+#[test]
+fn report_uses_placed_pad_overrides_in_csv_and_json() {
+    let mut session = five_nets(NET_NAMES);
+    let board = view(&session).target.board;
+    let footprint = view(&session).footprint_ids().next().unwrap();
+    mark(&mut session, json!({"kind":"pad","footprint":footprint,"pad":"2"}), "assembly", "top");
+
+    let mut before = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+    let before_json: Value = serde_json::from_str(before["test_points"]["files"][2]["contents"].as_str().unwrap()).unwrap();
+    assert_eq!(before_json["test_points"][0]["width_mm"], "0.600000");
+    assert_eq!(before_json["test_points"][0]["height_mm"], "0.600000");
+
+    let mut revised = view(&session).pad_properties(&footprint, "2").unwrap().default.clone();
+    revised.width_nm = 720_000;
+    revised.height_nm = 840_000;
+    apply(&mut session, crate::board::padstack::SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"2","properties":revised}));
+
+    let after = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+    let files = after["test_points"]["files"].as_array().unwrap();
+    let csv_rows: Vec<_> = files[0]["contents"].as_str().unwrap().split_terminator("\r\n").collect();
+    assert_eq!(csv_rows.len(), 2);
+    let cols: Vec<_> = csv_rows[1].split(',').collect();
+    assert_eq!(cols[9], "0.720000");
+    assert_eq!(cols[10], "0.840000");
+
+    let after_json: Value = serde_json::from_str(files[2]["contents"].as_str().unwrap()).unwrap();
+    assert_eq!(after_json["test_points"][0]["width_mm"], "0.720000");
+    assert_eq!(after_json["test_points"][0]["height_mm"], "0.840000");
+
+    // Verify digest staleness after reopen even when the fresh session starts at revision 0.
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap());
+    assert!(before["test_points"]["header"]["board_revision"].as_u64().unwrap() >= reopened.revision());
+    assert!(reopened.check_test_point_report_staleness(Some(&board.to_string()), &mut before).unwrap());
+    assert_eq!(before["test_points"]["header"]["stale"], true);
+}
+
+/// Board-only placements emit their `board_reference` in both CSV and JSON and enter the staleness digest.
+#[test]
+fn report_emits_board_reference_for_board_only_footprints() {
+    let original = five_nets(NET_NAMES);
+    let board_id = view(&original).target.board;
+    let definition = basic_components("resistor-0402").unwrap();
+    let mut snapshot = original.snapshot().unwrap();
+    let project = Arc::make_mut(&mut snapshot);
+    let next_id = project.numeric_id_high_water.unwrap_or(0).max(project.board.footprints().iter().map(|f| f.id).max().unwrap_or(0)) + 1;
+    project.numeric_id_high_water = Some(next_id);
+    let mut placed = crate::board::Footprint::new(next_id, 0, 0, Point { x_nm: 60_000_000, y_nm: 2_000_000 });
+    placed.board_reference = Some("TP1".into());
+    placed.library = Some(definition.library.clone());
+    placed.definition.clone_from(&definition.id);
+    placed.definition_revision = definition.revision;
+    placed.mapping = Some(BTreeMap::new());
+    placed.unconnected_pads = definition.pads.iter().map(|pad| pad.number.clone()).collect();
+    assert!(placed.valid());
+    Arc::make_mut(&mut project.board).footprints.push(placed);
+
+    let mut session = Session::default();
+    session.open_snapshot(decode_documents(&encode_documents(snapshot).unwrap()).unwrap());
+    let tp_id = format!("footprint-{next_id}");
+    mark(&mut session, json!({"kind":"pad","footprint":tp_id,"pad":"1"}), "assembly", "top");
+
+    let mut exported = session.execute(EXPORT_TEST_POINTS, &json!({"board":board_id,"purpose":"assembly"})).unwrap();
+    let files = exported["test_points"]["files"].as_array().unwrap();
+    let csv_rows: Vec<_> = files[0]["contents"].as_str().unwrap().split_terminator("\r\n").collect();
+    assert_eq!(csv_rows.len(), 2);
+    let cols: Vec<_> = csv_rows[1].split(',').collect();
+    assert_eq!(cols[3], tp_id);
+    assert_eq!(cols[4], "TP1");
+    assert_eq!(cols[5], "1");
+
+    let json_doc: Value = serde_json::from_str(files[2]["contents"].as_str().unwrap()).unwrap();
+    assert_eq!(json_doc["test_points"][0]["object"], tp_id);
+    assert_eq!(json_doc["test_points"][0]["reference"], "TP1");
+    assert!(json_doc["test_points"][0]["net"].is_null());
+
+    // Changing only `board_reference` must invalidate the cross-save digest.
+    let mut renamed = session.snapshot().unwrap();
+    let renamed_board = Arc::make_mut(&mut Arc::make_mut(&mut renamed).board);
+    renamed_board.footprints_mut().iter_mut().find(|f| f.id == next_id).unwrap().board_reference = Some("TP2".into());
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&encode_documents(renamed).unwrap()).unwrap());
+    assert!(exported["test_points"]["header"]["board_revision"].as_u64().unwrap() >= reopened.revision());
+    assert!(reopened.check_test_point_report_staleness(Some(&board_id.to_string()), &mut exported).unwrap());
+    assert_eq!(exported["test_points"]["header"]["stale"], true);
+}
+
+/// Probe-access checks stay strictly sub-quadratic up to 8,000 probes and 8,000 parts,
+/// verified deterministically via BVH node-visit and leaf-evaluation counters.
+#[test]
+fn report_probe_access_scales_near_linearly_to_8k_probes_and_parts() {
+    let options = ProbeOptions::parse(&json!({
+        "min_probe_spacing_mm": 1.27,
+        "min_part_gap_mm": 0.5,
+        "max_probes_per_cm2": 20.0,
+        "density_cell_mm": 10.0,
+    }))
+    .unwrap();
+    let mut stats = Vec::new();
+    for count in [1_000usize, 8_000usize] {
+        let (mut rows, parts) = synthetic_probe_scene(count);
+        let mut findings = Vec::new();
+        BVH_NODE_VISITS.with(|c| c.set(0));
+        BVH_ITEM_EVALS.with(|c| c.set(0));
+        let start = std::time::Instant::now();
+        evaluate_part_clearance(&mut rows, &parts, &options, &mut findings);
+        evaluate_probe_spacing(&mut rows, &options, &mut findings);
+        evaluate_probe_density(&rows, &options, &mut findings);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let node_visits = BVH_NODE_VISITS.with(|c| c.get());
+        let item_evals = BVH_ITEM_EVALS.with(|c| c.get());
+        eprintln!(
+            "SCALE_BENCH count={count} findings={} node_visits={node_visits} item_evals={item_evals} elapsed_ms={elapsed_ms:.2}",
+            findings.len()
+        );
+        assert!(node_visits > 0 && item_evals > 0);
+        assert!(rows.iter().all(|row| row.nearest_part_gap_nm.is_some()));
+        assert!(rows.iter().all(|row| row.nearest_probe_gap_nm.is_some()));
+        stats.push((count, node_visits, item_evals));
+    }
+    let [(c1, nodes_1k, evals_1k), (c8, nodes_8k, evals_8k)] = [stats[0], stats[1]];
+    assert_eq!((c1, c8), (1_000, 8_000));
+    // Naive quadratic scans on 8k probes/parts exceed 80M evaluations (~10,000+ per probe)
+    // and scale 64x from 1k to 8k; BVH pruning keeps per-probe work small and O(N log N).
+    assert!(evals_8k < c8 * 512, "8k BVH leaf evaluations too high: {evals_8k} ({} per probe)", evals_8k / c8);
+    assert!(nodes_8k < c8 * 1_024, "8k BVH node visits too high: {nodes_8k} ({} per probe)", nodes_8k / c8);
+    assert!(evals_8k <= evals_1k * 24, "BVH leaf evaluations grew super-linearly: 1k={evals_1k}, 8k={evals_8k}");
+    assert!(nodes_8k <= nodes_1k * 24, "BVH node visits grew super-linearly: 1k={nodes_1k}, 8k={nodes_8k}");
+}

@@ -1,0 +1,1241 @@
+//! Read-only fixture CSV and JSON reports for one board and one test purpose, including
+//! same-side probe-access checks and revision/digest staleness metadata.
+
+use super::{
+    Board, Pad,
+    definition::GraphicPurpose,
+    fabrication::{Output, file_part},
+    origin::Resolved,
+    test_points::{Flags, Purpose, Sides},
+    track,
+    update::Baseline,
+    view::{BoardView, FootprintView, GraphicView},
+};
+use crate::{
+    CommandError, Session,
+    schematic::{PinNumber, Point},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    io::Write,
+};
+use uuid::Uuid;
+
+/// Generate the marked test points, uncovered nets, probe-access findings, and JSON/CSV reports.
+pub const EXPORT_TEST_POINTS: &str = "pcb.export_test_points";
+
+// The copper walk runs on the command caller, including the live editor. Limit its
+// pair count to at most 256 * 255 / 2 before resolving any geometry.
+const MAX_VIA_REPORT_OBJECTS: usize = 256;
+
+/// Default minimum center-to-center spacing between same-side probes, in millimeters (50 mil).
+pub(crate) const DEFAULT_MIN_PROBE_SPACING_MM: f64 = 1.27;
+/// Default minimum clearance between a probe center and a same-side part outline, in millimeters.
+pub(crate) const DEFAULT_MIN_PART_GAP_MM: f64 = 0.5;
+/// Default square cell width for probe density checks, in millimeters.
+pub(crate) const DEFAULT_DENSITY_CELL_MM: f64 = 10.0;
+/// Upper bound accepted for millimeter and density request parameters.
+pub(crate) const MAX_PARAM_VALUE: f64 = 1_000_000.0;
+
+#[derive(Clone, Copy, Debug)]
+struct ProbeOptions {
+    min_probe_spacing_mm: f64,
+    min_probe_spacing_nm: i64,
+    min_part_gap_mm: f64,
+    min_part_gap_nm: i64,
+    allow_under_part: bool,
+    max_probes_per_cm2: Option<f64>,
+    density_cell_nm: i64,
+}
+
+impl ProbeOptions {
+    /// Parse optional probe-access parameters with default thresholds.
+    fn parse(params: &Value) -> Result<Self, CommandError> {
+        let min_probe_spacing_mm = parse_non_negative(params, "min_probe_spacing_mm", DEFAULT_MIN_PROBE_SPACING_MM)?;
+        let min_part_gap_mm = parse_non_negative(params, "min_part_gap_mm", DEFAULT_MIN_PART_GAP_MM)?;
+        let allow_under_part = params.get("allow_under_part").and_then(Value::as_bool).unwrap_or(false);
+        let max_probes_per_cm2 = match params.get("max_probes_per_cm2") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(parse_positive_value("max_probes_per_cm2", value)?),
+        };
+        let density_cell_mm = match params.get("density_cell_mm") {
+            None | Some(Value::Null) => DEFAULT_DENSITY_CELL_MM,
+            Some(value) => parse_positive_value("density_cell_mm", value)?,
+        };
+        Ok(Self {
+            min_probe_spacing_mm,
+            min_probe_spacing_nm: mm_to_nm(min_probe_spacing_mm),
+            min_part_gap_mm,
+            min_part_gap_nm: mm_to_nm(min_part_gap_mm),
+            allow_under_part,
+            max_probes_per_cm2,
+            density_cell_nm: mm_to_nm(density_cell_mm).max(1),
+        })
+    }
+
+    /// Serialize effective probe-access settings into the report header.
+    fn inspect(&self) -> Value {
+        json!({
+            "min_probe_spacing_mm": self.min_probe_spacing_mm,
+            "min_part_gap_mm": self.min_part_gap_mm,
+            "allow_under_part": self.allow_under_part,
+            "max_probes_per_cm2": self.max_probes_per_cm2,
+            "density_cell_mm": self.density_cell_nm as f64 / 1_000_000.0,
+        })
+    }
+}
+
+/// Convert a finite millimeter threshold into exact integer nanometers.
+fn mm_to_nm(value: f64) -> i64 {
+    (value * 1_000_000.0).round() as i64
+}
+
+/// Read an optional non-negative finite number, rejecting out-of-range inputs.
+fn parse_non_negative(params: &Value, name: &str, default: f64) -> Result<f64, CommandError> {
+    let Some(value) = params.get(name) else {
+        return Ok(default);
+    };
+    let Some(number) = value.as_f64().filter(|number| number.is_finite() && *number >= 0.0 && *number <= MAX_PARAM_VALUE) else {
+        return Err(CommandError::InvalidParams(format!("`{name}` must be a finite number between 0 and {MAX_PARAM_VALUE}")));
+    };
+    Ok(number)
+}
+
+/// Read a strictly positive finite number within the supported range.
+fn parse_positive_value(name: &str, value: &Value) -> Result<f64, CommandError> {
+    let Some(number) = value.as_f64().filter(|number| number.is_finite() && *number > 0.0 && *number <= MAX_PARAM_VALUE) else {
+        return Err(CommandError::InvalidParams(format!("`{name}` must be a finite positive number up to {MAX_PARAM_VALUE}")));
+    };
+    Ok(number)
+}
+
+#[derive(Clone, Debug)]
+enum Shape {
+    Polygon { points: Vec<Point>, bounds: [i64; 4] },
+    Bounds([i64; 4]),
+}
+
+impl Shape {
+    /// Axis-aligned bounding box `[min_x, min_y, max_x, max_y]` enclosing this shape.
+    fn bounds(&self) -> [i64; 4] {
+        match self {
+            Self::Polygon { bounds, .. } | Self::Bounds(bounds) => *bounds,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutlineKind {
+    Courtyard,
+    Body,
+}
+
+#[derive(Clone, Debug)]
+struct PartOutline {
+    id: String,
+    reference: String,
+    bottom: bool,
+    kind: OutlineKind,
+    bounds: [i64; 4],
+    shapes: Vec<Shape>,
+}
+
+struct Row {
+    object: String,
+    owner_footprint: Option<String>,
+    pad: String,
+    reference: String,
+    sides: Sides,
+    board_at: Point,
+    at: Point,
+    size: (i64, i64),
+    net: Option<usize>,
+    under_part: Option<String>,
+    nearest_part_gap_nm: Option<i64>,
+    nearest_probe_gap_nm: Option<i64>,
+}
+
+struct Report {
+    board: Uuid,
+    purpose: Purpose,
+    origin: Resolved,
+    board_revision: u64,
+    board_digest: String,
+    part_outline: &'static str,
+    options: ProbeOptions,
+    nets: Vec<String>,
+    rows: Vec<Row>,
+    uncovered: Vec<usize>,
+    findings: Vec<Value>,
+}
+
+/// The authored faces for this purpose only. `both` still produces one row.
+fn marked_sides(flags: Flags, purpose: Purpose) -> Option<Sides> {
+    match purpose {
+        Purpose::Assembly => flags.assembly,
+        Purpose::Fabrication => flags.fabrication,
+    }
+}
+
+/// Return the stable spelling for a probe's marked face selection.
+fn side_name(sides: Sides) -> &'static str {
+    match sides {
+        Sides::Top => "top",
+        Sides::Bottom => "bottom",
+        Sides::Both => "both",
+    }
+}
+
+/// Return the stable spelling for the report's test purpose.
+fn purpose_name(purpose: Purpose) -> &'static str {
+    match purpose {
+        Purpose::Assembly => "assembly",
+        Purpose::Fabrication => "fabrication",
+    }
+}
+
+/// True when a probe face selection includes the top board face.
+fn probe_on_top(sides: Sides) -> bool {
+    matches!(sides, Sides::Top | Sides::Both)
+}
+
+/// True when a probe face selection includes the bottom board face.
+fn probe_on_bottom(sides: Sides) -> bool {
+    matches!(sides, Sides::Bottom | Sides::Both)
+}
+
+#[derive(Clone, Copy)]
+enum ViaNet {
+    Assigned(usize),
+    Ambiguous,
+}
+
+/// Bound the synchronous copper walk before it allocates geometry. Count all physical
+/// pads (even on unconfigured layers) and at least one slot per placement for projection.
+fn check_via_workload(board: &Board) -> Result<(), String> {
+    let too_large =
+        || format!("Test-point reports with marked vias support at most {MAX_VIA_REPORT_OBJECTS} copper objects (pads, tracks and vias).");
+    let mut remaining = MAX_VIA_REPORT_OBJECTS.checked_sub(board.tracks.len() + board.vias.len()).ok_or_else(too_large)?;
+    for footprint in board.footprints() {
+        let count = board.definition_for(footprint).map_or(1, |definition| definition.pads.len().max(1));
+        remaining = remaining.checked_sub(count).ok_or_else(too_large)?;
+    }
+    Ok(())
+}
+
+/// Resolve copper islands only when needed for marked vias. Compare accepted net indices,
+/// not labels: a short must not resolve to whichever named pad happens to come first.
+fn via_nets(view: BoardView<'_>, pad_net: impl Fn(Pad) -> Option<usize>) -> BTreeMap<Uuid, ViaNet> {
+    let lands = track::lands(view);
+    let (copper, members) = track::islands(&lands, view.tracks(), view.vias());
+    let via_start = lands.len() + view.tracks().len();
+    let nets: Vec<_> = lands.iter().map(|land| Pad::parse(&land.key.0, &land.key.1).and_then(&pad_net)).collect();
+    let mut result = BTreeMap::new();
+    for island in track::with_pad_contacts(&lands, &copper, members) {
+        let mut assigned = island.iter().filter_map(|&node| nets.get(node).copied().flatten());
+        let Some(first) = assigned.next() else { continue };
+        let net = if assigned.any(|other| other != first) { ViaNet::Ambiguous } else { ViaNet::Assigned(first) };
+        for via in island.into_iter().filter_map(|node| view.vias().get(node.checked_sub(via_start)?)) {
+            result.insert(via.id, net);
+        }
+    }
+    result
+}
+
+/// Keep closed polygons exact. Open paths can be clipped pieces of one outline,
+/// so conservatively enclose all of them together rather than tracing only their edges.
+fn shapes_from_graphics<'a>(graphics: impl Iterator<Item = &'a GraphicView>) -> Vec<Shape> {
+    let mut shapes = Vec::new();
+    let mut open_bounds = None;
+    for graphic in graphics {
+        if graphic.closed {
+            let mut points = graphic.points.clone();
+            while points.len() > 1 && points.first() == points.last() {
+                points.pop();
+            }
+            if points.len() >= 3
+                && let Some(bounds) = points_bounds(&points)
+            {
+                shapes.push(Shape::Polygon { points, bounds });
+                continue;
+            }
+        }
+        if let Some(bounds) = points_bounds(&graphic.points) {
+            open_bounds = Some(open_bounds.map_or(bounds, |existing| union_bounds(existing, bounds)));
+        }
+    }
+    shapes.extend(open_bounds.map(Shape::Bounds));
+    shapes
+}
+
+/// Enclose both axis-aligned bounds in one rectangle.
+fn union_bounds(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// Compute `[min_x, min_y, max_x, max_y]` for a non-empty point slice.
+fn points_bounds(points: &[Point]) -> Option<[i64; 4]> {
+    let first = *points.first()?;
+    let mut bounds = [first.x_nm, first.y_nm, first.x_nm, first.y_nm];
+    for point in &points[1..] {
+        bounds[0] = bounds[0].min(point.x_nm);
+        bounds[1] = bounds[1].min(point.y_nm);
+        bounds[2] = bounds[2].max(point.x_nm);
+        bounds[3] = bounds[3].max(point.y_nm);
+    }
+    Some(bounds)
+}
+
+/// Capture each footprint's courtyard outline when present, otherwise fall back to its body
+/// (fabrication graphics, non-reference silkscreen, or pad envelope).
+fn capture_part_outlines(view: BoardView<'_>) -> (Vec<PartOutline>, &'static str) {
+    let mut outlines = Vec::new();
+    let mut used_courtyard = false;
+    let mut used_body = false;
+    for footprint in view.footprints() {
+        let courtyard = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Courtyard));
+        let (kind, shapes) = if !courtyard.is_empty() {
+            used_courtyard = true;
+            (OutlineKind::Courtyard, courtyard)
+        } else {
+            let body = body_shapes(&footprint);
+            if body.is_empty() {
+                continue;
+            }
+            used_body = true;
+            (OutlineKind::Body, body)
+        };
+        let Some(bounds) = shapes.iter().map(Shape::bounds).reduce(union_bounds) else {
+            continue;
+        };
+        outlines.push(PartOutline { id: footprint.id, reference: footprint.reference.into_owned(), bottom: footprint.bottom, kind, bounds, shapes });
+    }
+    let summary = match (used_courtyard, used_body) {
+        (true, false) => "courtyard",
+        (false, true) => "body",
+        (true, true) => "mixed",
+        (false, false) => "none",
+    };
+    (outlines, summary)
+}
+
+/// Fallback body shapes when a footprint has no courtyard graphic.
+fn body_shapes(footprint: &FootprintView<'_>) -> Vec<Shape> {
+    let fab = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Fabrication));
+    if !fab.is_empty() {
+        return fab;
+    }
+    let silk = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Silkscreen && !g.reference));
+    if !silk.is_empty() {
+        return silk;
+    }
+    let mut bounds: Option<[i64; 4]> = None;
+    for pad in &footprint.pads {
+        let pad_bounds = if let Some(corners) = pad.copper {
+            let min_x = corners.iter().map(|c| c.x_nm).min().unwrap_or(pad.center.x_nm);
+            let min_y = corners.iter().map(|c| c.y_nm).min().unwrap_or(pad.center.y_nm);
+            let max_x = corners.iter().map(|c| c.x_nm).max().unwrap_or(pad.center.x_nm);
+            let max_y = corners.iter().map(|c| c.y_nm).max().unwrap_or(pad.center.y_nm);
+            [min_x, min_y, max_x, max_y]
+        } else {
+            let half_w = pad.size_nm.0 / 2;
+            let half_h = pad.size_nm.1 / 2;
+            [
+                pad.center.x_nm.saturating_sub(half_w),
+                pad.center.y_nm.saturating_sub(half_h),
+                pad.center.x_nm.saturating_add(half_w),
+                pad.center.y_nm.saturating_add(half_h),
+            ]
+        };
+        bounds = Some(bounds.map_or(pad_bounds, |existing| union_bounds(existing, pad_bounds)));
+    }
+    bounds.into_iter().map(Shape::Bounds).collect()
+}
+
+/// True when `p` lies on the closed segment `a..=b`, decided with exact integer arithmetic.
+fn point_on_segment(p: Point, a: Point, b: Point) -> bool {
+    let abx = i128::from(b.x_nm) - i128::from(a.x_nm);
+    let aby = i128::from(b.y_nm) - i128::from(a.y_nm);
+    let apx = i128::from(p.x_nm) - i128::from(a.x_nm);
+    let apy = i128::from(p.y_nm) - i128::from(a.y_nm);
+    if abx * apy - aby * apx != 0 {
+        return false;
+    }
+    let min_x = a.x_nm.min(b.x_nm);
+    let max_x = a.x_nm.max(b.x_nm);
+    let min_y = a.y_nm.min(b.y_nm);
+    let max_y = a.y_nm.max(b.y_nm);
+    p.x_nm >= min_x && p.x_nm <= max_x && p.y_nm >= min_y && p.y_nm <= max_y
+}
+
+/// Exact point-in-polygon check (boundary inclusive) via integer edge test and ray casting.
+fn point_in_polygon(p: Point, poly: &[Point]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if point_on_segment(p, a, b) {
+            return true;
+        }
+        let cond = (a.y_nm > p.y_nm) != (b.y_nm > p.y_nm);
+        if cond {
+            let num = (i128::from(b.x_nm) - i128::from(a.x_nm)) * (i128::from(p.y_nm) - i128::from(a.y_nm));
+            let den = i128::from(b.y_nm) - i128::from(a.y_nm);
+            let px_minus_ax = i128::from(p.x_nm) - i128::from(a.x_nm);
+            let crosses = if den > 0 { px_minus_ax * den < num } else { px_minus_ax * den > num };
+            if crosses {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Euclidean distance in nanometers from point `p` to segment `a..=b`.
+fn point_to_segment_nm(p: Point, a: Point, b: Point) -> i64 {
+    let abx = (i128::from(b.x_nm) - i128::from(a.x_nm)) as f64;
+    let aby = (i128::from(b.y_nm) - i128::from(a.y_nm)) as f64;
+    let apx = (i128::from(p.x_nm) - i128::from(a.x_nm)) as f64;
+    let apy = (i128::from(p.y_nm) - i128::from(a.y_nm)) as f64;
+    let len_sq = abx * abx + aby * aby;
+    let t = if len_sq == 0.0 { 0.0 } else { ((apx * abx + apy * aby) / len_sq).clamp(0.0, 1.0) };
+    let dx = apx - t * abx;
+    let dy = apy - t * aby;
+    dx.hypot(dy).round() as i64
+}
+
+/// Exact squared Euclidean distance in nanometers^2 from `p` to an axis-aligned box (`0` inside/on edge).
+fn aabb_dist_sq(p: Point, [min_x, min_y, max_x, max_y]: [i64; 4]) -> i128 {
+    let dx = if p.x_nm < min_x {
+        i128::from(min_x) - i128::from(p.x_nm)
+    } else if p.x_nm > max_x {
+        i128::from(p.x_nm) - i128::from(max_x)
+    } else {
+        0
+    };
+    let dy = if p.y_nm < min_y {
+        i128::from(min_y) - i128::from(p.y_nm)
+    } else if p.y_nm > max_y {
+        i128::from(p.y_nm) - i128::from(max_y)
+    } else {
+        0
+    };
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+}
+
+/// Largest integer squared distance whose rounded square root can still be `<= max_nm`.
+/// Since `(k + 0.5)^2 = k^2 + k + 0.25`, any integer `s > k^2 + k` satisfies `round(sqrt(s)) >= k + 1`.
+fn max_dist_sq_for_rounded(max_nm: i64) -> i128 {
+    if max_nm < 0 {
+        return -1;
+    }
+    let k = i128::from(max_nm);
+    k.saturating_mul(k).saturating_add(k)
+}
+
+/// Distance in nanometers from `p` to a shape; returns `0` when `p` lies inside or on the boundary.
+fn distance_to_shape_nm(p: Point, shape: &Shape) -> i64 {
+    match shape {
+        Shape::Polygon { points, bounds } => {
+            if aabb_dist_sq(p, *bounds) == 0 && point_in_polygon(p, points) {
+                return 0;
+            }
+            let n = points.len();
+            (0..n).map(|i| point_to_segment_nm(p, points[i], points[(i + 1) % n])).min().unwrap_or(i64::MAX)
+        }
+        Shape::Bounds([min_x, min_y, max_x, max_y]) => {
+            let dx = if p.x_nm < *min_x {
+                (i128::from(*min_x) - i128::from(p.x_nm)) as f64
+            } else if p.x_nm > *max_x {
+                (i128::from(p.x_nm) - i128::from(*max_x)) as f64
+            } else {
+                0.0
+            };
+            let dy = if p.y_nm < *min_y {
+                (i128::from(*min_y) - i128::from(p.y_nm)) as f64
+            } else if p.y_nm > *max_y {
+                (i128::from(p.y_nm) - i128::from(*max_y)) as f64
+            } else {
+                0.0
+            };
+            dx.hypot(dy).round() as i64
+        }
+    }
+}
+
+/// Minimum distance in nanometers from `p` to any shape of `part` (`0` means under the part).
+fn distance_to_part_nm(p: Point, part: &PartOutline) -> i64 {
+    part.shapes.iter().map(|shape| distance_to_shape_nm(p, shape)).min().unwrap_or(i64::MAX)
+}
+
+/// Euclidean distance in nanometers between two board points.
+fn point_distance_nm(a: Point, b: Point) -> i64 {
+    let dx = (i128::from(a.x_nm) - i128::from(b.x_nm)) as f64;
+    let dy = (i128::from(a.y_nm) - i128::from(b.y_nm)) as f64;
+    dx.hypot(dy).round() as i64
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BVH_NODE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BVH_ITEM_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+const BVH_LEAF_SIZE: usize = 8;
+
+/// Axis-aligned bounding-volume hierarchy over 2D boxes or points for O(log N) nearest and range queries.
+struct Bvh {
+    nodes: Vec<BvhNode>,
+    order: Vec<usize>,
+}
+
+struct BvhNode {
+    bounds: [i64; 4],
+    min_item_index: usize,
+    kind: BvhNodeKind,
+}
+
+enum BvhNodeKind {
+    Leaf { start: usize, len: usize },
+    Branch { left: usize, right: usize },
+}
+
+impl Bvh {
+    /// Build a deterministic median-split BVH over `indices` using their axis-aligned bounds.
+    fn build(mut indices: Vec<usize>, bounds_of: impl Fn(usize) -> [i64; 4]) -> Self {
+        if indices.is_empty() {
+            return Self { nodes: Vec::new(), order: indices };
+        }
+        let mut nodes = Vec::with_capacity((indices.len() / BVH_LEAF_SIZE).saturating_mul(2).max(1));
+        Self::build_node(&mut nodes, &mut indices, 0, &bounds_of);
+        Self { nodes, order: indices }
+    }
+
+    /// Recursively partition `slice` along its longest axis into a balanced BVH subtree.
+    fn build_node(nodes: &mut Vec<BvhNode>, slice: &mut [usize], offset: usize, bounds_of: &impl Fn(usize) -> [i64; 4]) -> usize {
+        let mut bounds = bounds_of(slice[0]);
+        let mut min_item_index = slice[0];
+        for &item in &slice[1..] {
+            bounds = union_bounds(bounds, bounds_of(item));
+            min_item_index = min_item_index.min(item);
+        }
+        let node_idx = nodes.len();
+        if slice.len() <= BVH_LEAF_SIZE {
+            nodes.push(BvhNode { bounds, min_item_index, kind: BvhNodeKind::Leaf { start: offset, len: slice.len() } });
+            return node_idx;
+        }
+        let span_x = i128::from(bounds[2]) - i128::from(bounds[0]);
+        let span_y = i128::from(bounds[3]) - i128::from(bounds[1]);
+        let split_x = span_x >= span_y;
+        let mid = slice.len() / 2;
+        slice.select_nth_unstable_by_key(mid, |&item| {
+            let b = bounds_of(item);
+            let center = if split_x { i128::from(b[0]) + i128::from(b[2]) } else { i128::from(b[1]) + i128::from(b[3]) };
+            (center, item)
+        });
+        nodes.push(BvhNode { bounds, min_item_index, kind: BvhNodeKind::Branch { left: 0, right: 0 } });
+        let (left_slice, right_slice) = slice.split_at_mut(mid);
+        let left = Self::build_node(nodes, left_slice, offset, bounds_of);
+        let right = Self::build_node(nodes, right_slice, offset + mid, bounds_of);
+        nodes[node_idx].kind = BvhNodeKind::Branch { left, right };
+        node_idx
+    }
+
+    /// Find the minimum `(distance_nm, item_index)` across all items accepted by `eval`,
+    /// matching linear-scan tie breaking (smallest `item_index` on equal distance).
+    fn nearest(
+        &self,
+        p: Point,
+        best: &mut Option<(i64, usize)>,
+        stack: &mut Vec<usize>,
+        mut eval: impl FnMut(usize, Option<(i64, usize)>) -> Option<i64>,
+    ) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        stack.clear();
+        stack.push(0);
+        while let Some(node_idx) = stack.pop() {
+            #[cfg(test)]
+            BVH_NODE_VISITS.with(|count| count.set(count.get() + 1));
+            let node = &self.nodes[node_idx];
+            let node_dist_sq = aabb_dist_sq(p, node.bounds);
+            if let Some((best_dist, best_idx)) = *best {
+                if node_dist_sq > max_dist_sq_for_rounded(best_dist) {
+                    continue;
+                }
+                if best_dist == 0 && node.min_item_index >= best_idx {
+                    continue;
+                }
+            }
+            match node.kind {
+                BvhNodeKind::Leaf { start, len } => {
+                    for &item in &self.order[start..start + len] {
+                        #[cfg(test)]
+                        BVH_ITEM_EVALS.with(|count| count.set(count.get() + 1));
+                        if let Some((best_dist, best_idx)) = *best
+                            && best_dist == 0
+                            && item >= best_idx
+                        {
+                            continue;
+                        }
+                        if let Some(dist) = eval(item, *best)
+                            && best.is_none_or(|(best_dist, best_idx)| (dist, item) < (best_dist, best_idx))
+                        {
+                            *best = Some((dist, item));
+                        }
+                    }
+                }
+                BvhNodeKind::Branch { left, right } => {
+                    let left_d = aabb_dist_sq(p, self.nodes[left].bounds);
+                    let right_d = aabb_dist_sq(p, self.nodes[right].bounds);
+                    // Push farther child first so the closer child is popped and explored first.
+                    if (left_d, self.nodes[left].min_item_index) <= (right_d, self.nodes[right].min_item_index) {
+                        stack.push(right);
+                        stack.push(left);
+                    } else {
+                        stack.push(left);
+                        stack.push(right);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Find the minimum distance to any accepted item, returning early as soon as `0` is reached.
+    fn nearest_distance(&self, p: Point, best: &mut Option<i64>, stack: &mut Vec<usize>, mut eval: impl FnMut(usize) -> Option<i64>) {
+        if self.nodes.is_empty() || *best == Some(0) {
+            return;
+        }
+        stack.clear();
+        stack.push(0);
+        while let Some(node_idx) = stack.pop() {
+            if *best == Some(0) {
+                break;
+            }
+            #[cfg(test)]
+            BVH_NODE_VISITS.with(|count| count.set(count.get() + 1));
+            let node = &self.nodes[node_idx];
+            let node_dist_sq = aabb_dist_sq(p, node.bounds);
+            if let Some(best_dist) = *best
+                && node_dist_sq > max_dist_sq_for_rounded(best_dist)
+            {
+                continue;
+            }
+            match node.kind {
+                BvhNodeKind::Leaf { start, len } => {
+                    for &item in &self.order[start..start + len] {
+                        #[cfg(test)]
+                        BVH_ITEM_EVALS.with(|count| count.set(count.get() + 1));
+                        if let Some(dist) = eval(item) {
+                            *best = Some(best.map_or(dist, |current| current.min(dist)));
+                            if *best == Some(0) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                BvhNodeKind::Branch { left, right } => {
+                    let left_d = aabb_dist_sq(p, self.nodes[left].bounds);
+                    let right_d = aabb_dist_sq(p, self.nodes[right].bounds);
+                    if left_d <= right_d {
+                        stack.push(right);
+                        stack.push(left);
+                    } else {
+                        stack.push(left);
+                        stack.push(right);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Visit every item whose bounding box lies within `max_dist_sq` of `p`.
+    fn within_dist_sq(&self, p: Point, max_dist_sq: i128, stack: &mut Vec<usize>, mut visit: impl FnMut(usize)) {
+        if self.nodes.is_empty() || max_dist_sq < 0 {
+            return;
+        }
+        stack.clear();
+        stack.push(0);
+        while let Some(node_idx) = stack.pop() {
+            #[cfg(test)]
+            BVH_NODE_VISITS.with(|count| count.set(count.get() + 1));
+            let node = &self.nodes[node_idx];
+            if aabb_dist_sq(p, node.bounds) > max_dist_sq {
+                continue;
+            }
+            match node.kind {
+                BvhNodeKind::Leaf { start, len } => {
+                    for &item in &self.order[start..start + len] {
+                        #[cfg(test)]
+                        BVH_ITEM_EVALS.with(|count| count.set(count.get() + 1));
+                        visit(item);
+                    }
+                }
+                BvhNodeKind::Branch { left, right } => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+            }
+        }
+    }
+}
+
+/// Stream serialized board inputs into a hash without buffering another board-sized copy.
+struct DigestWriter(Sha256);
+
+impl Write for DigestWriter {
+    /// Consume all bytes; the in-memory hash cannot perform partial writes.
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    /// There are no buffered writes to flush.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl DigestWriter {
+    /// Frame each tagged record as a compact JSON array followed by a newline.
+    fn record(&mut self, tag: &str, value: impl Serialize) -> serde_json::Result<()> {
+        serde_json::to_writer(&mut *self, &(tag, value))?;
+        self.0.update(b"\n");
+        Ok(())
+    }
+}
+
+/// Hash stable board inputs, including exact pinned geometry and accepted terminal membership.
+/// No session revision or pending schematic connectivity enters the cross-save digest.
+fn board_content_digest(view: BoardView<'_>, origin: Option<Resolved>) -> serde_json::Result<String> {
+    let project = view.project();
+    let board = &project.board;
+    let mut hash = DigestWriter(Sha256::new());
+    hash.0.update(b"pcbcraft-test-point-board/2\n");
+    hash.record("board", (view.target.board, origin, view.setup(), view.silkscreen()))?;
+    let mut definitions = BTreeSet::new();
+    for footprint in board.footprints() {
+        let reference = footprint.reference_on(project);
+        // Native placement and via serializers omit marks, so record them explicitly.
+        hash.record("footprint", (footprint, &footprint.test_points, reference))?;
+        if let Some(definition) = board.definition_for(footprint)
+            && definitions.insert((&definition.library, &definition.id, definition.revision))
+        {
+            hash.record("definition", definition)?;
+        }
+    }
+    for via in view.vias() {
+        hash.record("via", (via, via.test_points))?;
+    }
+    hash.record("tracks", view.tracks())?;
+    hash.record("arcs", &board.arcs)?;
+    hash.record("teardrops", &board.teardrops)?;
+    hash.record("accepted", board.baseline.as_deref().map(|baseline| (&baseline.components, &baseline.nets)))?;
+    Ok(format!("{:x}", hash.0.finalize()))
+}
+
+/// Explain a failed digest instead of emitting a partial hash of the board inputs.
+fn digest_error(error: serde_json::Error) -> String {
+    format!("Cannot hash test-point board inputs: {error}")
+}
+
+impl Report {
+    /// Resolve positions, accepted membership, and probe-access checks without writing,
+    /// allocating design IDs, or treating pending schematic edits as fixture coverage.
+    fn collect(view: BoardView<'_>, purpose: Purpose, board_revision: u64, options: ProbeOptions) -> Result<Self, String> {
+        let project = view.project();
+        let board = &project.board;
+        let baseline = board.baseline.as_deref();
+        if baseline.is_none() && !board.footprints().is_empty() {
+            return Err("Initialize the board's accepted baseline before exporting test points; its accepted nets are unknown.".into());
+        }
+        let origin = view.placement_origin()?;
+        let frame = origin.frame();
+        let membership = baseline.map(Baseline::terminal_net_index).unwrap_or_default();
+        let pad_net = |pad| membership.get(&board.component_pin_for(pad)?).copied();
+        let mut rows = Vec::new();
+        let mut findings = Vec::new();
+        for footprint in board.footprints().iter().filter(|footprint| !footprint.test_points.is_empty()) {
+            let object = format!("footprint-{}", footprint.id);
+            let pad_map: HashMap<&str, _> = board
+                .definition_for(footprint)
+                .map(|def| {
+                    def.pads.iter().map(|land| (land.number.as_str(), footprint.pad_overrides.get(land.number.as_str()).unwrap_or(land))).collect()
+                })
+                .unwrap_or_default();
+            let reference = footprint.reference_on(project).unwrap_or_default();
+            for (pad, flags) in &footprint.test_points {
+                let Some(sides) = marked_sides(*flags, purpose) else { continue };
+                let number = PinNumber::new(pad).ok_or("Invalid marked pad number")?;
+                let land = pad_map.get(pad.as_str()).copied().ok_or("Cannot resolve the marked pad's land")?;
+                let board_at = footprint.point(land.center);
+                rows.push(Row {
+                    object: object.clone(),
+                    owner_footprint: Some(object.clone()),
+                    pad: pad.clone(),
+                    reference: reference.into(),
+                    sides,
+                    board_at,
+                    at: frame.to_output(board_at),
+                    size: (land.width_nm, land.height_nm),
+                    net: pad_net(Pad { board: Some(view.target.board), footprint: footprint.id, number }),
+                    under_part: None,
+                    nearest_part_gap_nm: None,
+                    nearest_probe_gap_nm: None,
+                });
+            }
+        }
+        let vias = view.vias().iter().filter_map(|via| Some((via, marked_sides(via.test_points, purpose)?)));
+        let via_nets = if baseline.is_some() && vias.clone().next().is_some() {
+            // Circular copper has no supported contour yet; a straight-only walk could miss its joins.
+            view.require_linear_copper()?;
+            check_via_workload(board)?;
+            via_nets(view, pad_net)
+        } else {
+            BTreeMap::new()
+        };
+        for (via, sides) in vias {
+            let object = via.id.to_string();
+            let net = match via_nets.get(&via.id) {
+                Some(ViaNet::Assigned(net)) => Some(*net),
+                Some(ViaNet::Ambiguous) => {
+                    findings.push(json!({"kind":"ambiguous_via_net","object":object}));
+                    None
+                }
+                None => None,
+            };
+            rows.push(Row {
+                object,
+                owner_footprint: None,
+                pad: String::new(),
+                reference: String::new(),
+                sides,
+                board_at: via.at,
+                at: frame.to_output(via.at),
+                size: (via.diameter_nm, via.diameter_nm),
+                net,
+                under_part: None,
+                nearest_part_gap_nm: None,
+                nearest_probe_gap_nm: None,
+            });
+        }
+        let nets: Vec<_> = baseline
+            .into_iter()
+            .flat_map(|baseline| (0..baseline.nets.len()).map(move |index| baseline.net_name(index).ok_or("Cannot resolve an accepted net")))
+            .collect::<Result<_, _>>()?;
+        if rows.iter().filter_map(|row| row.net).any(|index| nets.get(index).is_none()) {
+            return Err("Cannot resolve an accepted net".into());
+        }
+        let covered: BTreeSet<_> = rows.iter().filter_map(|row| row.net).collect();
+        let uncovered: Vec<_> = (0..nets.len()).filter(|index| !covered.contains(index)).collect();
+        for (index, net) in nets.iter().enumerate().filter(|(index, _)| !covered.contains(index)) {
+            findings.push(json!({"kind":"net_without_test_point","net_index":index + 1,"net":net}));
+        }
+
+        let (parts, part_outline) = capture_part_outlines(view);
+        evaluate_part_clearance(&mut rows, &parts, &options, &mut findings);
+        evaluate_probe_spacing(&mut rows, &options, &mut findings);
+        evaluate_probe_density(&rows, &options, &mut findings);
+
+        let board_digest = board_content_digest(view, Some(origin)).map_err(digest_error)?;
+        Ok(Self { board: view.target.board, purpose, origin, board_revision, board_digest, part_outline, options, nets, rows, uncovered, findings })
+    }
+
+    /// Build the structured report header carried in both the JSON output and command reply.
+    fn header(&self, stale: bool) -> Value {
+        json!({
+            "board": self.board,
+            "purpose": purpose_name(self.purpose),
+            "units": "mm",
+            "origin": self.origin,
+            "board_revision": self.board_revision,
+            "board_digest": self.board_digest,
+            "part_outline": self.part_outline,
+            "stale": stale,
+            "parameters": self.options.inspect(),
+        })
+    }
+
+    /// Serialize each point once into CSV, the uncovered nets CSV, and a structured JSON report.
+    fn files(&self, points: String, gaps: String, json_name: String, raw_csv: bool) -> [Output; 3] {
+        let mut contents = String::from(
+            "net_index,net,kind,object,reference,pad,side,x_mm,y_mm,width_mm,height_mm,under_part,nearest_part_gap_mm,nearest_probe_gap_mm\r\n",
+        );
+        let mut json_rows = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let (index, name) =
+                row.net.and_then(|index| Some(((index + 1).to_string(), self.nets.get(index)?.as_str()))).unwrap_or_else(|| (String::new(), ""));
+            let kind = if row.pad.is_empty() { "via" } else { "pad" };
+            let side = side_name(row.sides);
+            let under_part = row.under_part.as_deref().unwrap_or("");
+            let part_gap = row.nearest_part_gap_nm.map(mm).unwrap_or_default();
+            let probe_gap = row.nearest_probe_gap_nm.map(mm).unwrap_or_default();
+            csv_row(
+                &mut contents,
+                &[
+                    &index,
+                    &csv_text(name, raw_csv),
+                    kind,
+                    &row.object,
+                    &csv_text(&row.reference, raw_csv),
+                    &csv_text(&row.pad, raw_csv),
+                    side,
+                    &mm(row.at.x_nm),
+                    &mm(row.at.y_nm),
+                    &mm(row.size.0),
+                    &mm(row.size.1),
+                    &csv_text(under_part, raw_csv),
+                    &part_gap,
+                    &probe_gap,
+                ],
+            );
+            json_rows.push(json!({
+                "net_index": row.net.map(|i| i + 1),
+                "net": row.net.and_then(|index| self.nets.get(index).map(String::as_str)),
+                "kind": kind,
+                "object": row.object,
+                "reference": row.reference,
+                "pad": row.pad,
+                "side": side,
+                "x_mm": mm(row.at.x_nm),
+                "y_mm": mm(row.at.y_nm),
+                "width_mm": mm(row.size.0),
+                "height_mm": mm(row.size.1),
+                "under_part": row.under_part,
+                "nearest_part_gap_mm": row.nearest_part_gap_nm.map(mm),
+                "nearest_probe_gap_mm": row.nearest_probe_gap_nm.map(mm),
+            }));
+        }
+        let mut missing = String::from("net_index,net\r\n");
+        let mut json_uncovered = Vec::with_capacity(self.uncovered.len());
+        for (index, net) in self.uncovered.iter().filter_map(|&index| Some((index, self.nets.get(index)?))) {
+            csv_row(&mut missing, &[&(index + 1).to_string(), &csv_text(net, raw_csv)]);
+            json_uncovered.push(json!({"net_index": index + 1, "net": net}));
+        }
+        let json_doc = json!({
+            "header": self.header(false),
+            "test_points": json_rows,
+            "nets_without_test_point": json_uncovered,
+            "findings": self.findings,
+        });
+        let json_text = serde_json::to_string_pretty(&json_doc).unwrap_or_else(|_| "{}".into());
+        [Output { name: points, contents }, Output { name: gaps, contents: missing }, Output { name: json_name, contents: json_text }]
+    }
+}
+
+/// Compare each probe against other footprints on the same board side using per-side 2D BVHs,
+/// recording `under_part`, `nearest_part_gap_nm`, and `probe_under_part` / `probe_too_close_to_part` findings.
+fn evaluate_part_clearance(rows: &mut [Row], parts: &[PartOutline], options: &ProbeOptions, findings: &mut Vec<Value>) {
+    if rows.is_empty() || parts.is_empty() {
+        return;
+    }
+    let top_indices: Vec<usize> = (0..parts.len()).filter(|&i| !parts[i].bottom).collect();
+    let bottom_indices: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].bottom).collect();
+    let top_bvh = Bvh::build(top_indices, |i| parts[i].bounds);
+    let bottom_bvh = Bvh::build(bottom_indices, |i| parts[i].bounds);
+    let mut stack = Vec::new();
+    for row in rows {
+        let mut best: Option<(i64, usize)> = None;
+        let owner = row.owner_footprint.as_deref();
+        let point = row.board_at;
+        let eval_part = |part_idx: usize, current_best: Option<(i64, usize)>| -> Option<i64> {
+            let part = &parts[part_idx];
+            if owner == Some(part.id.as_str()) {
+                return None;
+            }
+            if let Some((best_dist, _)) = current_best
+                && aabb_dist_sq(point, part.bounds) > max_dist_sq_for_rounded(best_dist)
+            {
+                return None;
+            }
+            Some(distance_to_part_nm(point, part))
+        };
+        if probe_on_top(row.sides) {
+            top_bvh.nearest(point, &mut best, &mut stack, eval_part);
+        }
+        if probe_on_bottom(row.sides) {
+            bottom_bvh.nearest(point, &mut best, &mut stack, eval_part);
+        }
+        let Some((dist_nm, part_idx)) = best else {
+            continue;
+        };
+        let part = &parts[part_idx];
+        let part_outline = match part.kind {
+            OutlineKind::Courtyard => "courtyard",
+            OutlineKind::Body => "body",
+        };
+        if dist_nm == 0 {
+            row.under_part = Some(part.reference.clone());
+            row.nearest_part_gap_nm = Some(0);
+            if !options.allow_under_part {
+                findings.push(json!({
+                    "kind": "probe_under_part",
+                    "object": row.object,
+                    "pad": row.pad,
+                    "part": part.reference,
+                    "part_outline": part_outline,
+                    "side": side_name(row.sides),
+                    "x_mm": mm(row.at.x_nm),
+                    "y_mm": mm(row.at.y_nm),
+                }));
+            }
+        } else {
+            row.nearest_part_gap_nm = Some(dist_nm);
+            if dist_nm < options.min_part_gap_nm {
+                findings.push(json!({
+                    "kind": "probe_too_close_to_part",
+                    "object": row.object,
+                    "pad": row.pad,
+                    "part": part.reference,
+                    "part_outline": part_outline,
+                    "side": side_name(row.sides),
+                    "x_mm": mm(row.at.x_nm),
+                    "y_mm": mm(row.at.y_nm),
+                    "gap_mm": mm(dist_nm),
+                    "min_part_gap_mm": mm(options.min_part_gap_nm),
+                }));
+            }
+        }
+    }
+}
+
+/// Compare every pair of probes sharing a board side using per-side 2D BVHs, updating
+/// `nearest_probe_gap_nm` and emitting one `probes_too_close` finding per violating pair.
+fn evaluate_probe_spacing(rows: &mut [Row], options: &ProbeOptions, findings: &mut Vec<Value>) {
+    if rows.len() < 2 {
+        return;
+    }
+    let point_bounds = |i: usize| {
+        let p = rows[i].board_at;
+        [p.x_nm, p.y_nm, p.x_nm, p.y_nm]
+    };
+    let top_indices: Vec<usize> = (0..rows.len()).filter(|&i| probe_on_top(rows[i].sides)).collect();
+    let bottom_indices: Vec<usize> = (0..rows.len()).filter(|&i| probe_on_bottom(rows[i].sides)).collect();
+    let top_bvh = Bvh::build(top_indices, point_bounds);
+    let bottom_bvh = Bvh::build(bottom_indices, point_bounds);
+
+    let mut stack = Vec::new();
+    let mut nearest_gaps: Vec<Option<i64>> = vec![None; rows.len()];
+    let close_limit_sq = if options.min_probe_spacing_nm > 0 { max_dist_sq_for_rounded(options.min_probe_spacing_nm - 1) } else { -1 };
+    let mut close_neighbors = Vec::new();
+
+    for i in 0..rows.len() {
+        let p = rows[i].board_at;
+        let on_top = probe_on_top(rows[i].sides);
+        let on_bottom = probe_on_bottom(rows[i].sides);
+
+        let mut best = None;
+        if on_top {
+            top_bvh.nearest_distance(p, &mut best, &mut stack, |j| (j != i).then(|| point_distance_nm(p, rows[j].board_at)));
+        }
+        if on_bottom {
+            bottom_bvh.nearest_distance(p, &mut best, &mut stack, |j| (j != i).then(|| point_distance_nm(p, rows[j].board_at)));
+        }
+        nearest_gaps[i] = best;
+
+        if close_limit_sq >= 0 {
+            close_neighbors.clear();
+            if on_top {
+                top_bvh.within_dist_sq(p, close_limit_sq, &mut stack, |j| {
+                    if j > i {
+                        close_neighbors.push(j);
+                    }
+                });
+            }
+            if on_bottom {
+                bottom_bvh.within_dist_sq(p, close_limit_sq, &mut stack, |j| {
+                    if j > i {
+                        close_neighbors.push(j);
+                    }
+                });
+            }
+            close_neighbors.sort_unstable();
+            close_neighbors.dedup();
+            for &j in &close_neighbors {
+                let dist_nm = point_distance_nm(p, rows[j].board_at);
+                if dist_nm < options.min_probe_spacing_nm {
+                    let mid_x = ((i128::from(rows[i].at.x_nm) + i128::from(rows[j].at.x_nm)) / 2) as i64;
+                    let mid_y = ((i128::from(rows[i].at.y_nm) + i128::from(rows[j].at.y_nm)) / 2) as i64;
+                    findings.push(json!({
+                        "kind": "probes_too_close",
+                        "first": {
+                            "object": rows[i].object,
+                            "pad": rows[i].pad,
+                            "side": side_name(rows[i].sides),
+                            "x_mm": mm(rows[i].at.x_nm),
+                            "y_mm": mm(rows[i].at.y_nm),
+                        },
+                        "second": {
+                            "object": rows[j].object,
+                            "pad": rows[j].pad,
+                            "side": side_name(rows[j].sides),
+                            "x_mm": mm(rows[j].at.x_nm),
+                            "y_mm": mm(rows[j].at.y_nm),
+                        },
+                        "x_mm": mm(mid_x),
+                        "y_mm": mm(mid_y),
+                        "distance_mm": mm(dist_nm),
+                        "min_probe_spacing_mm": mm(options.min_probe_spacing_nm),
+                    }));
+                }
+            }
+        }
+    }
+
+    for (row, gap) in rows.iter_mut().zip(nearest_gaps) {
+        row.nearest_probe_gap_nm = gap;
+    }
+}
+
+/// Bucket probes per board face into square cells of `density_cell_mm` and emit one
+/// `density_exceeded` finding per cell exceeding `max_probes_per_cm2 * cell_area_cm2`.
+fn evaluate_probe_density(rows: &[Row], options: &ProbeOptions, findings: &mut Vec<Value>) {
+    let Some(max_per_cm2) = options.max_probes_per_cm2 else {
+        return;
+    };
+    let cell_nm = options.density_cell_nm;
+    let cell_area_cm2 = (cell_nm as f64 / 10_000_000.0).powi(2);
+    let cell_limit = max_per_cm2 * cell_area_cm2;
+    let mut buckets: BTreeMap<(&'static str, i64, i64), usize> = BTreeMap::new();
+    for row in rows {
+        let cx = row.at.x_nm.div_euclid(cell_nm);
+        let cy = row.at.y_nm.div_euclid(cell_nm);
+        match row.sides {
+            Sides::Top => *buckets.entry(("top", cx, cy)).or_insert(0) += 1,
+            Sides::Bottom => *buckets.entry(("bottom", cx, cy)).or_insert(0) += 1,
+            Sides::Both => {
+                *buckets.entry(("top", cx, cy)).or_insert(0) += 1;
+                *buckets.entry(("bottom", cx, cy)).or_insert(0) += 1;
+            }
+        }
+    }
+    for ((face, cx, cy), count) in buckets {
+        if (count as f64) > cell_limit + 1e-12 {
+            let origin_x_nm = cx.saturating_mul(cell_nm);
+            let origin_y_nm = cy.saturating_mul(cell_nm);
+            findings.push(json!({
+                "kind": "density_exceeded",
+                "side": face,
+                "x_mm": mm(origin_x_nm),
+                "y_mm": mm(origin_y_nm),
+                "cell_origin": {"x_mm": mm(origin_x_nm), "y_mm": mm(origin_y_nm)},
+                "cell_mm": mm(cell_nm),
+                "count": count,
+                "limit": cell_limit,
+                "max_probes_per_cm2": max_per_cm2,
+            }));
+        }
+    }
+}
+
+/// Find the header of a standalone report, the inner reply, or a full command result.
+fn report_header(report: &mut Value) -> Result<&mut serde_json::Map<String, Value>, CommandError> {
+    let header = if report.get("header").is_some() {
+        report.get_mut("header")
+    } else {
+        report.get_mut("test_points").and_then(|reply| reply.get_mut("header"))
+    };
+    header.and_then(Value::as_object_mut).ok_or_else(|| CommandError::InvalidParams("expected a test-point report header object".into()))
+}
+
+/// Convert exact integer nanometers to fixed six-place millimeters without floating-point rounding or negative zero.
+fn mm(nm: i64) -> String {
+    let magnitude = nm.unsigned_abs();
+    let sign = if nm < 0 { "-" } else { "" };
+    format!("{sign}{}.{:06}", magnitude / 1_000_000, magnitude % 1_000_000)
+}
+
+/// Prefix formula-like authored text before CSV quoting, unless exact interchange was requested.
+/// Leave generated numeric fields, including negative coordinates, outside this text transform.
+fn csv_text(value: &str, raw_csv: bool) -> Cow<'_, str> {
+    let prefix = value.trim_start_matches(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '\u{feff}');
+    if !raw_csv && (value.starts_with(['\t', '\r', '\n']) || prefix.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠'])) {
+        Cow::Owned(format!("'{value}"))
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+/// Preserve field spelling with CSV quoting and doubled quotes. Use CRLF record separators.
+fn csv_row(output: &mut String, fields: &[&str]) {
+    for (index, field) in fields.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        if field.contains([',', '"', '\r', '\n']) {
+            output.push('"');
+            output.push_str(&field.replace('"', "\"\""));
+            output.push('"');
+        } else {
+            output.push_str(field);
+        }
+    }
+    output.push_str("\r\n");
+}
+
+impl Session {
+    /// Produce the board-scoped command result; a dry run computes the same findings, header
+    /// and file names without encoding file contents. Neither mode writes to disk.
+    pub(crate) fn test_point_report(&self, params: &Value, include_contents: bool) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let purpose: Purpose = serde_json::from_value(params.get("purpose").cloned().unwrap_or_default())
+            .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+        let options = ProbeOptions::parse(params)?;
+        let report = Report::collect(view, purpose, self.revision, options).map_err(CommandError::Unavailable)?;
+        let label = purpose_name(purpose);
+        let prefix = format!("{}-{}-{label}", file_part(&project.name), file_part(view.name()));
+        let raw_csv = params.get("raw_csv").and_then(Value::as_bool) == Some(true);
+        let suffix = if raw_csv { "-raw.csv" } else { ".csv" };
+        let points = format!("{prefix}-test-points{suffix}");
+        let gaps = format!("{prefix}-nets-without-test-points{suffix}");
+        let json_name = format!("{prefix}-test-points.json");
+        let files = if include_contents && params.get("dry_run").and_then(Value::as_bool) != Some(true) {
+            json!(report.files(points, gaps, json_name, raw_csv))
+        } else {
+            json!([{"name":points},{"name":gaps},{"name":json_name}])
+        };
+        Ok(json!({
+            "board": target.board,
+            "origin": report.origin,
+            "units": "mm",
+            "header": report.header(false),
+            "files": files,
+            "findings": report.findings,
+        }))
+    }
+
+    /// Check a saved JSON report or command reply against the current revision and board digest.
+    /// Update its `header.stale` flag; reject reports without valid staleness metadata.
+    pub fn check_test_point_report_staleness(&self, board: Option<&str>, report: &mut Value) -> Result<bool, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(board)?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let header = report_header(report)?;
+        let revision = header
+            .get("board_revision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| CommandError::InvalidParams("expected a test-point report board_revision".into()))?;
+        let recorded = header
+            .get("board_digest")
+            .and_then(Value::as_str)
+            .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| CommandError::InvalidParams("expected a test-point report SHA-256 board_digest".into()))?;
+        // If the origin is no longer resolvable, None cannot match a previously exported report.
+        let stale = revision < self.revision
+            || recorded
+                != board_content_digest(view, view.placement_origin().ok()).map_err(|error| CommandError::Unavailable(digest_error(error)))?;
+        header.insert("stale".into(), json!(stale));
+        Ok(stale)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -53,6 +53,7 @@ pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
+pub use board::test_point_report::EXPORT_TEST_POINTS;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
@@ -244,6 +245,10 @@ enum ParamKind {
     PhysicalPadId,
     TestPointPurpose,
     TestPointSides,
+    /// Non-negative finite millimeter threshold for probe-access checks.
+    NonNegativeMillimeters,
+    /// Strictly positive finite number for probe-access density and cell sizing.
+    PositiveNumber,
     /// An assembly profile UUID from inspection.
     AssemblyProfileId,
     /// Immutable assembly profile content, or null to retire the addressed profile.
@@ -435,6 +440,8 @@ impl ParamKind {
             Self::PhysicalPadId => json!({"type":"string","pattern":"^[A-Za-z0-9_+\\-]{1,8}$"}),
             Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
             Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
+            Self::NonNegativeMillimeters => json!({"type":"number","minimum":0,"maximum":1_000_000}),
+            Self::PositiveNumber => json!({"type":"number","exclusiveMinimum":0,"maximum":1_000_000}),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
             Self::OutputRecipeId => non_nil_uuid_schema(),
             Self::OutputRecipeContent => board::output_recipe::schema(),
@@ -871,6 +878,16 @@ impl ParamKind {
             Self::TestPointPurpose => Err("must be assembly or fabrication"),
             Self::TestPointSides if serde_json::from_value::<Option<board::test_points::Sides>>(value.clone()).is_ok() => Ok(()),
             Self::TestPointSides => Err("must be top, bottom, both or null"),
+            Self::NonNegativeMillimeters
+                if value.as_f64().is_some_and(|n| n.is_finite() && (0.0..=board::test_point_report::MAX_PARAM_VALUE).contains(&n)) =>
+            {
+                Ok(())
+            }
+            Self::NonNegativeMillimeters => Err("must be a finite non-negative number up to 1000000"),
+            Self::PositiveNumber if value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0 && n <= board::test_point_report::MAX_PARAM_VALUE) => {
+                Ok(())
+            }
+            Self::PositiveNumber => Err("must be a finite positive number up to 1000000"),
             Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::OutputRecipeId => Err("must identify an output recipe by non-nil UUID"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
@@ -3011,6 +3028,57 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: EXPORT_TEST_POINTS,
+        title: "Export Test-Point Report",
+        summary: "Return CSV and JSON reports for the addressed board's marked test points, uncovered nets, and probe-access checks. Edits and writes nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { name: "purpose", required: true, summary: "Assembly or fabrication test", kind: ParamKind::TestPointPurpose },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "True returns file names, header and findings without file text",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "raw_csv",
+                required: false,
+                summary: "True preserves exact text for interchange; default escapes spreadsheet formulas",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "min_probe_spacing_mm",
+                required: false,
+                summary: "Minimum spacing in mm between probes on the same side (default 1.27)",
+                kind: ParamKind::NonNegativeMillimeters,
+            },
+            Param {
+                name: "min_part_gap_mm",
+                required: false,
+                summary: "Minimum gap in mm from a probe to another same-side part outline (default 0.5)",
+                kind: ParamKind::NonNegativeMillimeters,
+            },
+            Param {
+                name: "allow_under_part",
+                required: false,
+                summary: "True suppresses probe_under_part findings while keeping the under_part column populated (default false)",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "max_probes_per_cm2",
+                required: false,
+                summary: "Optional maximum probe density per square centimeter (default off)",
+                kind: ParamKind::PositiveNumber,
+            },
+            Param {
+                name: "density_cell_mm",
+                required: false,
+                summary: "Square grid cell size in mm used for probe density checks (default 10)",
+                kind: ParamKind::PositiveNumber,
+            },
+        ],
+    },
+    Command {
         id: SET_TEST_POINT,
         title: "Set Test Point",
         summary: "Mark a placed pad or via on the top, bottom, or both board faces for one test purpose, or clear that purpose, in one undo step.",
@@ -4164,6 +4232,7 @@ impl Session {
             | board::class_rules::ROUTE_RULES
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
+            | EXPORT_TEST_POINTS
             | netlist::EXPORT_BOARD_NETLIST
             | ADD_TRACKS
             | ADD_VIA
@@ -4412,6 +4481,10 @@ impl Session {
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
         }
+        if id == EXPORT_TEST_POINTS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"test_points":self.test_point_report(params, true)?}));
+        }
         if id == netlist::EXPORT_NETLIST {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"netlist":self.netlist_report(params)?}));
@@ -4623,14 +4696,16 @@ impl Session {
     /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
     /// settings, and placements with their references and positions). Fabrication checks its
-    /// copper support in the writer because a configured run can leave copper out. Design
-    /// checking understands native arcs and still refuses active teardrops.
-    /// Zone refill, removal and status also support circular tracks.
+    /// copper support in the writer because a configured run can leave copper out, and the
+    /// test-point report checks copper only when it needs to resolve a marked via. Design
+    /// checking understands native arcs and still refuses active teardrops. Zone refill, removal
+    /// and status also support circular tracks. State-specific setup diagnostics remain with
+    /// handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | EXPORT_TEST_POINTS);
         if check_copper_geometry
             && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
@@ -4687,6 +4762,7 @@ impl Session {
                 | board::class_rules::ROUTE_RULES
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
+                | EXPORT_TEST_POINTS
                 | netlist::EXPORT_BOARD_NETLIST
                 | ADD_TRACKS
                 | ADD_VIA
@@ -5078,6 +5154,9 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            EXPORT_TEST_POINTS => {
+                self.test_point_report(params, false)?;
             }
             netlist::EXPORT_BOARD_NETLIST => {
                 if params["dry_run"].as_bool() == Some(true) {

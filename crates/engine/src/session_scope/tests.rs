@@ -206,6 +206,20 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
+            EXPORT_TEST_POINTS => {
+                // A read: both hosts give the same report or the same refusal, never a scope
+                // refusal. The read-only report of marked points is in board::test_point_report::tests.
+                let params = json!({"board":board,"purpose":"assembly"});
+                let outcome = |result: Result<Value, CommandError>| result.map_err(|error| (error.code(), error.to_string()));
+                let expected = outcome(control.execute(id, &params));
+                assert_eq!(outcome(reader.execute(id, &params)), expected, "{id}");
+                let applied = reader.apply(id, &params).map_err(|error| (error.code(), error.to_string()));
+                match &expected {
+                    Ok(_) => assert_eq!(applied, Ok(revision), "{id}"),
+                    Err(error) => assert_eq!(applied.err().as_ref(), Some(error), "{id}"),
+                }
+                continue;
+            }
             PREVIEW_ASSEMBLY_PROFILE => json!({"board":board,"profile":profile,"revision":1,"expected_revision":revision}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),

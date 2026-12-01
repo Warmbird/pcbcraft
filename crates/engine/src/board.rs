@@ -51,6 +51,7 @@ mod side_tests;
 pub mod silkscreen;
 pub mod slot;
 pub mod teardrop;
+pub(crate) mod test_point_report;
 pub mod test_points;
 pub mod track;
 pub(crate) mod transform;

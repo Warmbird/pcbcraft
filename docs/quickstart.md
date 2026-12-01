@@ -539,6 +539,12 @@ separate from its geometry, saved engineering files and document undo.
 counterpart highlight into view without changing zoom. Switching back restores
 the schematic camera. These actions do not modify project data or undo history.
 
+For fixture planning, use the [test-point CSV and JSON command](automation/board-commands.md#test-point-csv-and-json-report)
+from MCP on a board with marked pads or vias and an accepted board update. The
+CSVs list the marked points and accepted nets still missing a point for the selected
+purpose. The JSON also includes same-side probe clearance and spacing findings,
+plus density findings when enabled. An editor export button is not yet available.
+
 The **Selection filters** card below Properties limits which supported object
 types can be selected. **All items** toggles them together and **Reset** enables
 them all. Filters are independent for each view, are retained in local saved
