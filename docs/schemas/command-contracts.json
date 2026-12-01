@@ -5342,6 +5342,9 @@
                   }
                 ],
                 "properties": {
+                  "assembly_layers": {
+                    "type": "boolean"
+                  },
                   "assembly_profile": {
                     "additionalProperties": false,
                     "properties": {
@@ -9893,6 +9896,9 @@
                   }
                 ],
                 "properties": {
+                  "assembly_layers": {
+                    "type": "boolean"
+                  },
                   "assembly_profile": {
                     "additionalProperties": false,
                     "properties": {
@@ -18014,6 +18020,22 @@
         "required": [
           "view",
           "zoom_percent"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.zoom_to_selection": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
         ],
         "type": "object"
       },

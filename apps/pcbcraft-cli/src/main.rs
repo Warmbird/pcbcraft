@@ -28,7 +28,7 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Import a KiCad schematic (.kicad_sch) and its referenced sheets as a new project
                         at DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
-                        Also import embedded footprints from the matching .kicad_pcb file.
+                        Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
        pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]
                         Compare 2 to 8 netlist files or saved projects with the first and print
                         the report as JSON. A folder, a .pc file or a project.json file is a
