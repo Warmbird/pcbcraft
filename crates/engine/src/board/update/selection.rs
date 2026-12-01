@@ -1,0 +1,154 @@
+//! Token-local choices for the changes already reported by the board update planner.
+
+use super::{Baseline, NetState, Preview};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// One entry per component change, removed net and added net, in that order.
+/// Entries with the same ID are one indivisible change: selecting just one could
+/// leave duplicate connections, missing terminals or an invalid pin mapping.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ChangeChoice {
+    /// Positive, preview-local ID. Meaningful only with the matching plan token.
+    pub id: u32,
+    /// The component named in the report blocker for this group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<u64>,
+}
+
+/// A dependency partition over the ordered rows of a single immutable preview.
+#[derive(Debug)]
+pub(super) struct Selection {
+    pub choices: Vec<ChangeChoice>,
+}
+
+impl Selection {
+    /// Group operations only where accepting either end alone could leave an
+    /// invalid baseline. Unchanged nets and untouched parts are not operations.
+    pub(super) fn new(before: &Baseline, after: &Baseline, changes: &Preview) -> Result<Self, String> {
+        let removed_start = changes.components.len();
+        let added_start = removed_start + changes.removed_nets.len();
+        let count = added_start + changes.added_nets.len();
+        let mut groups = Groups((0..count).collect());
+        let mut parts = BTreeMap::new();
+        for (row, change) in changes.components.iter().enumerate() {
+            let component = change.component();
+            if let Some(other) = parts.insert(component, row) {
+                groups.join(row, other);
+            }
+        }
+        let mut terminals = BTreeMap::new();
+        for (row, net) in changes.removed_nets.iter().chain(&changes.added_nets).enumerate() {
+            let row = row + removed_start;
+            for key in &net.terminals {
+                if let Some(other) = terminals.insert(key, row) {
+                    groups.join(row, other);
+                }
+                if let Some(&part_row) = parts.get(&key.component) {
+                    let has_terminal = |baseline: &Baseline| {
+                        baseline.components.get(&key.component).is_some_and(|part| part.terminals.binary_search(&key.terminal).is_ok())
+                    };
+                    // An unnamed singleton exists only for a multi-land pin, so
+                    // its validity can also depend on the package mapping row.
+                    if has_terminal(before) != has_terminal(after) || (net.terminals.len() == 1 && net.names.is_empty()) {
+                        groups.join(row, part_row);
+                    }
+                }
+            }
+        }
+        let blockers: BTreeMap<_, _> = changes
+            .blockers
+            .iter()
+            .filter_map(|blocker| {
+                let component = blocker.component();
+                Some((groups.root(*parts.get(&component)?), component))
+            })
+            .collect();
+        let choices = (0..count)
+            .map(|row| -> Result<ChangeChoice, String> {
+                let root = groups.root(row);
+                // Total rows are bounded by twice the maximum baseline net count
+                // plus twice the maximum part count, well within u32; refuse otherwise.
+                let id = u32::try_from(root)
+                    .ok()
+                    .and_then(|root| root.checked_add(1))
+                    .ok_or_else(|| "board update preview has too many changes to choose between".to_string())?;
+                Ok(ChangeChoice { id, blocked_by: blockers.get(&root).copied() })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self { choices })
+    }
+
+    /// Build the accepted subset from the frozen predecessor and proposal. The
+    /// physical transaction still has to validate this candidate before commit.
+    pub(super) fn baseline(
+        &self,
+        before: &Baseline,
+        after: &Baseline,
+        changes: &Preview,
+        excluded: &BTreeSet<u32>,
+    ) -> Result<Option<Baseline>, String> {
+        let ids: BTreeSet<_> = self.choices.iter().map(|choice| choice.id).collect();
+        if !excluded.is_subset(&ids) {
+            return Err("excluded change IDs must belong to the current board update preview".into());
+        }
+        let included = |row: usize| self.choices.get(row).is_some_and(|choice| choice.blocked_by.is_none() && !excluded.contains(&choice.id));
+        if !(0..self.choices.len()).any(included) {
+            return Ok(None);
+        }
+        if (0..self.choices.len()).all(included) {
+            return Ok(Some(after.clone()));
+        }
+        let mut next = before.clone();
+        next.source = after.source.clone();
+        for (_, change) in changes.components.iter().enumerate().filter(|(row, _)| included(*row)) {
+            let id = change.component();
+            if let Some(part) = after.components.get(&id) {
+                next.components.insert(id, part.clone());
+            } else {
+                next.components.remove(&id);
+            }
+        }
+        let removed_start = changes.components.len();
+        let added_start = removed_start + changes.removed_nets.len();
+        let removed: BTreeSet<&NetState> =
+            changes.removed_nets.iter().enumerate().filter(|(row, _)| included(removed_start + row)).map(|(_, net)| net).collect();
+        next.nets.retain(|net| !removed.contains(net));
+        next.nets.extend(changes.added_nets.iter().enumerate().filter(|(row, _)| included(added_start + row)).map(|(_, net)| net.clone()));
+        next.nets.sort_by(|left, right| left.terminals.cmp(&right.terminals));
+        if next.nets.iter().any(|net| net.display_name.is_some()) && next.nets.iter().any(|net| net.display_name.is_none()) {
+            return Err("Resolve blocked changes and apply the whole update once to record net names, then select changes".into());
+        }
+        let format = super::baseline_format(&next.components, &next.nets);
+        if format == super::NET_ORIGIN_FORMAT && next.nets.iter().any(|net| net.needs_origin() && net.origin.is_none()) {
+            return Err("Check all changes, resolve any blockers, and apply the whole update once to record net origins, then select changes".into());
+        }
+        next.format = format.into();
+        Ok(Some(next))
+    }
+}
+
+struct Groups(Vec<usize>);
+
+impl Groups {
+    /// Find a representative and shorten its chain for later lookups.
+    fn root(&mut self, mut row: usize) -> usize {
+        while let Some(&parent) = self.0.get(row).filter(|&&parent| parent != row) {
+            let grandparent = self.0.get(parent).copied().unwrap_or(parent);
+            if let Some(slot) = self.0.get_mut(row) {
+                *slot = grandparent;
+            }
+            row = grandparent;
+        }
+        row
+    }
+
+    /// Use the first related row as the deterministic preview-local group ID.
+    fn join(&mut self, left: usize, right: usize) {
+        let left = self.root(left);
+        let right = self.root(right);
+        if let Some(slot) = self.0.get_mut(left.max(right)) {
+            *slot = left.min(right);
+        }
+    }
+}

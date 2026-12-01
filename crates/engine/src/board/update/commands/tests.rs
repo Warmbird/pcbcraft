@@ -108,6 +108,494 @@ fn an_imported_pinless_component_can_complete_the_first_board_update() {
     assert_eq!(reopened["changes"]["components"], json!([]));
 }
 
+/// Stage new board members as ordinary schematic placements and package choices.
+fn stage_parts(session: &mut Session, count: u64, assign: bool) -> Vec<u64> {
+    let package = crate::board::definition::basic_components("resistor-0402").unwrap();
+    (0..count)
+        .map(|index| {
+            edit(session, PLACE_RESISTOR, json!({"x_nm":20_000_000 + index * 10_000_000,"y_nm":0}));
+            let id = *session.project().unwrap().components.last_key_value().unwrap().0;
+            if assign {
+                edit(
+                    session,
+                    ASSIGN_FOOTPRINT,
+                    json!({"component":format!("component-{id}"),"library":package.library,
+                    "definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+                );
+            }
+            id
+        })
+        .collect()
+}
+
+/// Leave one of five independent changes pending across save/reopen, with exactly one undo step.
+#[test]
+fn selective_apply_leaves_one_of_five_pending() {
+    let mut session = initialized();
+    let ids = stage_parts(&mut session, 5, true);
+    let report = plan(&mut session);
+    let choices = report["change_choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 5);
+    let skipped = &choices[2]["id"];
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision = session.revision();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[skipped]}));
+    assert_eq!(session.revision(), revision + 1);
+    let accepted = session.project().unwrap().board.baseline.as_ref().unwrap();
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(accepted.components.contains_key(id), index != 2);
+    }
+    let partial = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), partial);
+    session.open_snapshot(decode_documents(&partial).unwrap());
+    let residual = plan(&mut session);
+    assert_eq!(residual["changes"]["components"], json!([{"kind":"added","component":ids[2]}]));
+    assert_eq!(residual["change_choices"].as_array().unwrap().len(), 1);
+    assert_eq!(residual["can_apply"], true);
+}
+
+/// Reject invalid and replaced selections without touching history; excluding all is a no-op.
+#[test]
+fn selective_apply_validates_ids_and_preserves_noop_bytes() {
+    let mut session = initialized();
+    stage_parts(&mut session, 1, true);
+    let old = plan(&mut session);
+    let report = plan(&mut session);
+    let id = &report["change_choices"][0]["id"];
+    let revision = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    for (token, excluded, reason) in [
+        (&old["plan_token"], json!([id]), "unknown or replaced board update preview"),
+        (&report["plan_token"], json!([id, id]), "unique positive board update change IDs"),
+        (&report["plan_token"], json!([2]), "must belong to the current board update preview"),
+    ] {
+        let error = session.apply(APPLY_UPDATE, &json!({"plan_token":token,"exclude_changes":excluded,"expected_revision":revision})).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(session.board_update_report().unwrap(), report);
+        assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
+    }
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[id]}));
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
+    assert_eq!(session.revision(), revision);
+    assert!(session.cached_board_update().is_none());
+}
+
+/// Reject duplicate excluded change IDs at parameter validation before checking cached previews.
+#[test]
+fn selective_apply_rejects_duplicate_exclude_changes_without_cached_plan() {
+    let mut session = initialized();
+    let revision = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    assert!(session.cached_board_update().is_none());
+    let token = Uuid::new_v4().to_string();
+    let error = session.apply(APPLY_UPDATE, &json!({"plan_token":token,"exclude_changes":[1, 1],"expected_revision":revision})).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
+    assert!(error.to_string().contains("unique positive board update change IDs"), "{error}");
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
+}
+
+/// Skip a missing-package group and its connected change, but accept independent work.
+#[test]
+fn selective_apply_skips_blocked_connection_group_and_keeps_pending_intent() {
+    let mut session = initialized();
+    let blocked = stage_parts(&mut session, 1, false)[0];
+    let independent = stage_parts(&mut session, 1, true)[0];
+    let symbols = &session.project().unwrap().symbols;
+    let (first, third) = (symbols[0].id(), symbols[2].id());
+    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":third,"terminal":"2"}}));
+    let report = plan(&mut session);
+    let choices = &report["change_choices"];
+    assert_eq!(choices[0]["id"], choices[2]["id"]);
+    assert_eq!(choices[2]["blocked_by"], blocked);
+    assert_eq!(report["can_apply"], false);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[]}));
+    let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert!(baseline.components.contains_key(&independent));
+    assert!(!baseline.components.contains_key(&blocked));
+    assert!(baseline.nets.is_empty());
+    let residual = plan(&mut session);
+    assert_eq!(residual["changes"]["components"], json!([{"kind":"added","component":blocked}]));
+    assert_eq!(residual["changes"]["added_nets"].as_array().unwrap().len(), 1);
+}
+
+/// Build a large, valid board input without incurring thousands of fixture-only edit heals.
+fn large_board(component_count: usize) -> Session {
+    let mut session = super::super::tests::fixture();
+    let mut project = session.project().unwrap().clone();
+    let prototype = project.symbols[0].clone();
+    let part = project.components[&prototype.component].clone();
+    let package = project.board.assignments[&prototype.component].clone();
+    for index in 2..component_count {
+        let id = 10_000 + index as u64;
+        let mut instance = part.clone();
+        instance.ordinal = id;
+        instance.reference_number = index + 1;
+        instance.reference = format!("R{}", index + 1);
+        Arc::make_mut(&mut project.components).insert(id, instance);
+        Arc::make_mut(&mut project.units).insert((id, prototype.unit.clone()), id);
+        let mut symbol = prototype.clone();
+        symbol.ordinal = id;
+        symbol.component = id;
+        symbol.position = crate::Point { x_nm: (index % 32) as i64 * 10_000_000, y_nm: (4 + index / 32) as i64 * 10_000_000 };
+        Arc::make_mut(&mut project.sheet_mut().symbols).push(symbol);
+        let mut assignment = package.clone();
+        assignment.component = id;
+        Arc::make_mut(&mut project.board).assignments.insert(id, assignment);
+    }
+    project.sheet_mut().connectivity = Arc::default();
+    session.open_snapshot(Arc::new(project));
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    session
+}
+
+/// Selective Apply does one full baseline encode, independent of the number of accepted parts.
+#[test]
+fn selective_apply_encodes_large_baseline_once() {
+    use super::super::BASELINE_ENCODE_CALLS;
+
+    const PARTS: usize = 1024;
+    let mut session = large_board(PARTS);
+    let symbols = &session.project().unwrap().symbols;
+    let pairs = [(symbols[0].id(), symbols[1].id()), (symbols[2].id(), symbols[3].id())];
+    for (from, to) in pairs {
+        edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":from,"terminal":"1"},"to":{"symbol":to,"terminal":"1"}}));
+    }
+    let report = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    assert!(preview.changes.components.is_empty() && preview.changes.removed_nets.is_empty() && preview.changes.blockers.is_empty());
+    assert_eq!(preview.changes.added_nets.len(), 2);
+    assert_ne!(preview.change_choices[0].id, preview.change_choices[1].id);
+    let excluded = preview.change_choices[1].id;
+    let accepted = preview.changes.added_nets[0].clone();
+    let pending = preview.changes.added_nets[1].clone();
+    BASELINE_ENCODE_CALLS.set(0);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[excluded]}));
+    assert_eq!(BASELINE_ENCODE_CALLS.get(), 1);
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(baseline.components.len(), PARTS);
+    assert_eq!(baseline.nets, [accepted]);
+    plan(&mut session);
+    assert_eq!(session.cached_board_update().unwrap().changes.added_nets, [pending]);
+}
+
+/// A checked locked removal refuses the whole selective Apply by name; excluding it lets
+/// unrelated unblocked changes apply and leaves the locked placement pending removal.
+#[test]
+fn selective_apply_protects_locked_footprint_and_accepts_independent_change() {
+    let mut session = initialized();
+    let mut snapshot = session.project().unwrap().clone();
+    let footprint = &mut Arc::make_mut(&mut snapshot.board).footprints[0];
+    footprint.locked = true;
+    let (part, id) = (footprint.component, footprint.id);
+    let symbol = snapshot.symbols[0].id();
+    let bytes = encode_documents(Arc::new(snapshot)).unwrap();
+    session.open_snapshot(decode_documents(&bytes).unwrap());
+    edit(&mut session, DELETE_SYMBOL, json!({"symbol":symbol}));
+    let independent = stage_parts(&mut session, 1, true)[0];
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":30_000_000,"y_nm":0}));
+    let missing = *session.project().unwrap().components.last_key_value().unwrap().0;
+    let report = plan(&mut session);
+    assert_eq!(report["changes"]["blockers"], json!([{"kind":"missing_package","component":missing}]));
+    let revision = session.revision();
+    let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
+    assert!(refusal.to_string().contains("board update blockers"));
+    assert_eq!(session.revision(), revision);
+    let before = session.snapshot().unwrap();
+    let params = json!({"plan_token":report["plan_token"],"expected_revision":revision,"exclude_changes":[]});
+    let refusal = session.apply(APPLY_UPDATE, &params).unwrap_err();
+    assert!(matches!(&refusal, CommandError::InvalidParams(message) if message.contains(&format!("footprint-{id}"))), "{refusal}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    let components = report["changes"]["components"].as_array().unwrap();
+    let removal = components.iter().position(|change| change == &json!({"kind":"removed","component":part})).unwrap();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[report["change_choices"][removal]["id"]]}));
+    let project = session.project().unwrap();
+    assert!(project.board.footprints().iter().any(|footprint| footprint.id == id && footprint.locked));
+    assert!(project.board.baseline.as_ref().unwrap().components.contains_key(&independent));
+    assert_eq!(plan(&mut session)["changes"]["components"], json!([{"kind":"added","component":missing},{"kind":"removed","component":part}]));
+}
+
+/// A checked package replacement applies to a locked placement and keeps its lock.
+#[test]
+fn selective_apply_replaces_a_locked_package_and_keeps_the_lock() {
+    let mut session = initialized();
+    let mut snapshot = session.project().unwrap().clone();
+    let footprint = &mut Arc::make_mut(&mut snapshot.board).footprints[0];
+    footprint.locked = true;
+    let original = footprint.clone();
+    session.open_snapshot(Arc::new(snapshot));
+    let package = crate::board::definition::basic_components("resistor-0603").unwrap();
+    edit(
+        &mut session,
+        ASSIGN_FOOTPRINT,
+        json!({"component":format!("component-{}",original.component),"library":package.library,
+            "definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+    );
+    let report = plan(&mut session);
+    assert!(report["changes"]["blockers"].as_array().unwrap().is_empty());
+    assert!(report["change_choices"][0]["blocked_by"].is_null());
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[]}));
+    let replaced = session.project().unwrap().board.footprints().iter().find(|footprint| footprint.id == original.id).unwrap().clone();
+    assert!(replaced.locked);
+    assert_eq!(replaced.definition, package.id);
+    assert_eq!((replaced.x_nm, replaced.y_nm), (original.x_nm, original.y_nm));
+}
+
+/// Selective Apply ignores board-only footprints during predecessor validation and lock checks.
+#[test]
+fn selective_apply_preserves_locked_board_only_footprint() {
+    let mut session = initialized();
+    let mut snapshot = session.project().unwrap().clone();
+    let package = crate::board::definition::basic_components("resistor-0402").unwrap();
+    let board_only_id = snapshot.board.footprints().iter().map(|footprint| footprint.id).max().unwrap_or(0) + 1;
+    let mut board_only = crate::board::Footprint::default_for(board_only_id, 0, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 }, 1);
+    board_only.board_reference = Some("H1".into());
+    board_only.library = Some(package.library.clone());
+    board_only.definition = package.id.clone();
+    board_only.definition_revision = package.revision;
+    board_only.mapping = Some(BTreeMap::new());
+    board_only.unconnected_pads = package.pads.iter().map(|pad| pad.number.clone()).collect();
+    board_only.pin_1_pad = 0;
+    board_only.locked = true;
+    {
+        let board = Arc::make_mut(&mut snapshot.board);
+        board.definitions.insert(package.key(), package);
+        board.append_saved(board_only).unwrap();
+    }
+    let bytes = encode_documents(Arc::new(snapshot)).unwrap();
+    session.open_snapshot(decode_documents(&bytes).unwrap());
+
+    let added = stage_parts(&mut session, 2, true);
+    let report = plan(&mut session);
+    let components = report["changes"]["components"].as_array().unwrap();
+    let skipped = components.iter().position(|change| change == &json!({"kind":"added","component":added[1]})).unwrap();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[report["change_choices"][skipped]["id"]]}));
+
+    let project = session.snapshot().unwrap();
+    let kept = project.board.footprints().iter().find(|footprint| footprint.id == board_only_id).unwrap();
+    assert_eq!(kept.board_reference.as_deref(), Some("H1"));
+    assert!(kept.locked);
+    assert!(project.board.baseline.as_ref().unwrap().components.contains_key(&added[0]));
+    assert!(!project.board.baseline.as_ref().unwrap().components.contains_key(&added[1]));
+    let roundtrip = decode_documents(&encode_documents(project).unwrap()).unwrap();
+    assert!(roundtrip.board.footprints().iter().any(|footprint| footprint.id == board_only_id && footprint.board_reference.as_deref() == Some("H1")));
+}
+
+/// Selective Apply refuses a checked package replacement with pad overrides, but accepts independent changes when excluded.
+#[test]
+fn selective_apply_respects_pad_overrides_on_package_replacement() {
+    let mut session = initialized();
+    let mut snapshot = session.project().unwrap().clone();
+    let (target_component, target_id) = {
+        let board = Arc::make_mut(&mut snapshot.board);
+        let footprint = &mut board.footprints[0];
+        let def = board.definitions[&footprint.key().unwrap()].clone();
+        let mut pad = def.pads[0].clone();
+        pad.width_nm += 100_000;
+        footprint.pad_overrides.insert(pad.number.clone(), pad);
+        board.pad_override_format = true;
+        (footprint.component, footprint.id)
+    };
+    let bytes = encode_documents(Arc::new(snapshot)).unwrap();
+    session.open_snapshot(decode_documents(&bytes).unwrap());
+
+    let package = crate::board::definition::basic_components("resistor-0603").unwrap();
+    edit(
+        &mut session,
+        ASSIGN_FOOTPRINT,
+        json!({"component":format!("component-{target_component}"),"library":package.library,
+            "definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+    );
+    let added = stage_parts(&mut session, 1, true)[0];
+    let report = plan(&mut session);
+    let revision = session.revision();
+    let before = session.snapshot().unwrap();
+    let refusal =
+        session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision,"exclude_changes":[]})).unwrap_err();
+    assert!(matches!(&refusal, CommandError::InvalidParams(message) if message.contains("Reset board-local pad overrides")), "{refusal}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+
+    let components = report["changes"]["components"].as_array().unwrap();
+    let replacement = components.iter().position(|change| change == &json!({"kind":"package","component":target_component})).unwrap();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[report["change_choices"][replacement]["id"]]}));
+
+    let project = session.project().unwrap();
+    let kept = project.board.footprints().iter().find(|footprint| footprint.id == target_id).unwrap();
+    assert!(!kept.pad_overrides.is_empty());
+    assert!(project.board.baseline.as_ref().unwrap().components.contains_key(&added));
+    assert_eq!(plan(&mut session)["changes"]["components"], json!([{"kind":"package","component":target_component}]));
+}
+
+/// Adding a net by partial Apply on a pre-display-name baseline is refused cleanly until a full Apply upgrades it.
+#[test]
+fn selective_apply_refuses_adding_net_to_legacy_baseline_until_full_apply() {
+    let mut session = initialized();
+    let symbols = &session.project().unwrap().symbols;
+    let (first, second) = (symbols[0].id(), symbols[1].id());
+    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    let report = plan(&mut session);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    let mut legacy = session.project().unwrap().clone();
+    let baseline = Arc::make_mut(Arc::make_mut(&mut legacy.board).baseline.as_mut().unwrap());
+    baseline.format = super::super::FORMAT.into();
+    baseline.nets[0].display_name = None;
+    let bytes = encode_documents(Arc::new(legacy)).unwrap();
+    session.open_snapshot(decode_documents(&bytes).unwrap());
+
+    stage_parts(&mut session, 2, true);
+    let symbols = &session.project().unwrap().symbols;
+    let (third, fourth) = (symbols[2].id(), symbols[3].id());
+    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":third,"terminal":"1"},"to":{"symbol":fourth,"terminal":"1"}}));
+
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let report = plan(&mut session);
+    let legacy_net_index = report["changes"]["components"].as_array().unwrap().len();
+    let excluded = &report["change_choices"][legacy_net_index]["id"];
+    let error = session
+        .apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[excluded],"expected_revision":revision}))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Resolve blocked changes and apply the whole update once to record net names, then select changes"),
+        "{error}"
+    );
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.board_update_report().unwrap(), report);
+
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    assert_eq!(session.revision(), revision + 1);
+    let upgraded = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(upgraded.nets.len(), 2);
+    assert!(upgraded.nets.iter().all(|net| net.display_name.is_some()));
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A blocked choice with an added net on a legacy baseline gives the actionable resolve-first refusal.
+#[test]
+fn selective_apply_refuses_adding_net_to_legacy_baseline_with_blocker() {
+    let mut session = initialized();
+    let symbols = &session.project().unwrap().symbols;
+    let (first, second) = (symbols[0].id(), symbols[1].id());
+    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    let report = plan(&mut session);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    let mut legacy = session.project().unwrap().clone();
+    let baseline = Arc::make_mut(Arc::make_mut(&mut legacy.board).baseline.as_mut().unwrap());
+    baseline.format = super::super::FORMAT.into();
+    baseline.nets[0].display_name = None;
+    let bytes = encode_documents(Arc::new(legacy)).unwrap();
+    session.open_snapshot(decode_documents(&bytes).unwrap());
+
+    // An added part without a package joins the legacy net, so that net stays blocked and unnamed.
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":-40_000_000,"y_nm":-40_000_000}));
+    let blocked = session.project().unwrap().symbols.last().unwrap().id();
+    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":blocked,"terminal":"1"},"to":{"symbol":first,"terminal":"1"}}));
+    stage_parts(&mut session, 2, true);
+    let symbols = &session.project().unwrap().symbols;
+    let (third, fourth) = (symbols[symbols.len() - 2].id(), symbols[symbols.len() - 1].id());
+    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":third,"terminal":"1"},"to":{"symbol":fourth,"terminal":"1"}}));
+
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let report = plan(&mut session);
+    assert_eq!(report["changes"]["blockers"].as_array().unwrap().len(), 1);
+    let error =
+        session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[],"expected_revision":revision})).unwrap_err();
+    assert!(
+        error.to_string().contains("Resolve blocked changes and apply the whole update once to record net names, then select changes"),
+        "{error}"
+    );
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.board_update_report().unwrap(), report);
+}
+
+/// A format-4 singleton cannot remain originless alongside a newly accepted format-5 singleton.
+#[test]
+fn selective_apply_explains_mixed_legacy_singleton_origins() {
+    use super::super::{DISPLAY_FORMAT, NET_ORIGIN_FORMAT};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let package = crate::board::definition::basic_components("header-1x03-254").unwrap();
+    let assign_multiland = |session: &mut Session, component: u64| {
+        edit(
+            session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"library":package.library,"definition":package.id,
+                "definition_revision":package.revision,"mapping":{"1":["1","2"],"2":"3"}}),
+        );
+    };
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let old = *session.project().unwrap().components.first_key_value().unwrap().0;
+    assign_multiland(&mut session, old);
+    let report = plan(&mut session);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+
+    let mut legacy = session.project().unwrap().clone();
+    let baseline = Arc::make_mut(Arc::make_mut(&mut legacy.board).baseline.as_mut().unwrap());
+    assert_eq!(baseline.format, NET_ORIGIN_FORMAT);
+    assert_eq!(baseline.nets.len(), 1);
+    assert!(baseline.nets[0].display_name.is_some() && baseline.nets[0].needs_origin());
+    baseline.format = DISPLAY_FORMAT.into();
+    baseline.nets[0].origin = None;
+    let saved = encode_documents(Arc::new(legacy)).unwrap();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+
+    let new = stage_parts(&mut session, 1, false)[0];
+    assign_multiland(&mut session, new);
+    let report = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    assert_eq!(preview.changes.components.len(), 1);
+    assert_eq!(preview.changes.removed_nets.len(), 1);
+    assert_eq!(preview.changes.added_nets.len(), 2);
+    assert!(preview.changes.blockers.is_empty());
+    let retained = &preview.changes.removed_nets[0];
+    assert_eq!(retained.terminals[0].component, old);
+    assert!(retained.display_name.is_some() && retained.origin.is_none());
+    assert!(preview.changes.added_nets.iter().all(|net| net.needs_origin() && net.origin.is_some() && net.display_name.is_some()));
+    let removal_row = preview.changes.components.len();
+    let addition_start = removal_row + preview.changes.removed_nets.len();
+    let new_row = preview.changes.added_nets.iter().position(|net| net.terminals[0].component == new).unwrap() + addition_start;
+    let excluded = preview.change_choices[removal_row].id;
+    assert_ne!(excluded, preview.change_choices[new_row].id);
+
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let refusal = session
+        .apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[excluded],"expected_revision":revision}))
+        .unwrap_err();
+    assert!(refusal.to_string().contains("apply the whole update once to record net origins"), "{refusal}");
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.board_update_report().unwrap(), report);
+
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[]}));
+    assert_eq!(session.revision(), revision + 1);
+    let upgraded = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(upgraded.format, NET_ORIGIN_FORMAT);
+    assert_eq!(upgraded.nets.len(), 2);
+    assert!(upgraded.nets.iter().all(|net| net.origin.is_some()));
+    assert!(upgraded.components.contains_key(&new));
+    assert!(plan(&mut session)["change_choices"].as_array().unwrap().is_empty());
+}
+
 /// Capability authority is distinct from source incarnation and numeric revision.
 #[test]
 fn preview_tokens_are_ephemeral_replaced_cancelled_and_not_history() {

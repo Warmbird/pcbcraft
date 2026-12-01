@@ -197,6 +197,7 @@ enum ParamKind {
     FootprintId,
     FootprintIds,
     PartIds,
+    BoardUpdateChangeIds,
     ResolveExistingFootprints,
     BoardRotation,
     PadNumber,
@@ -532,6 +533,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::BoardUpdateChangeIds => json!({"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":u32::MAX}}),
             Self::ResolveExistingFootprints => json!({"type":"boolean"}),
             Self::SymbolId => json!({"type": "string", "pattern": "^symbol-[1-9][0-9]*$"}),
             Self::FootprintDefinition => {
@@ -1015,6 +1017,17 @@ impl ParamKind {
                 Ok(())
             }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
+            Self::BoardUpdateChangeIds
+                if value.as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .filter_map(|id| id.as_u64().filter(|&n| n > 0).and_then(|n| u32::try_from(n).ok()))
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == ids.len()
+                }) =>
+            {
+                Ok(())
+            }
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
@@ -1064,6 +1077,7 @@ impl ParamKind {
             Self::BoardRotation => Err("must be a whole-degree orientation from 0 through 359"),
             Self::FootprintId => Err("must identify a placed footprint"),
             Self::PartIds => Err("must contain unique component IDs within the symbol limit"),
+            Self::BoardUpdateChangeIds => Err("must be an array of unique positive board update change IDs"),
             Self::FootprintIds => Err("must contain unique placed footprint IDs within the symbol limit"),
             Self::ResolveExistingFootprints => Err("must be a boolean"),
             Self::PadNumber => Err("must be physical pad 1 or 2"),
@@ -2204,8 +2218,18 @@ const CATALOG: &[Command] = &[
     Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
-        summary: "Accept one current preview atomically, preserving unchanged footprint placement. Stale, replaced or foreign-session tokens are refused.",
-        params: &[BOARD, EXPECTED_REVISION, UPDATE_PLAN_TOKEN],
+        summary: "Accept one current preview atomically, optionally excluding named changes. Stale, replaced or foreign-session tokens are refused.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            UPDATE_PLAN_TOKEN,
+            Param {
+                required: false,
+                name: "exclude_changes",
+                summary: "Preview-local change IDs to omit; when supplied, blocked changes are skipped",
+                kind: ParamKind::BoardUpdateChangeIds,
+            },
+        ],
     },
     library::sources::FOOTPRINT_REVISION_COMMAND,
     Command {
@@ -5659,6 +5683,12 @@ impl Session {
         self.prepare_change_with_nets(project, Project::reconcile_nets)
     }
 
+    /// Share full edit preparation while allowing callers that run `encode_documents`
+    /// themselves to avoid encoding the board document twice.
+    pub(crate) fn prepare_change_with_board_check(&self, project: Project, check_board_size: bool) -> Result<(Project, u64), CommandError> {
+        Self::prepare_checked_change(self.project.as_ref(), self.defer_net_reconciliation, project, Project::reconcile_nets, check_board_size)
+    }
+
     /// Run the shared preparation with the command's electrical continuation rule. Scoped edits
     /// defer reconciliation until they rejoin the canonical project; whole-project edits do not.
     fn prepare_change_with_nets(
@@ -5683,8 +5713,20 @@ impl Session {
     pub(crate) fn prepare_change_from_snapshot(
         previous: Option<&Arc<Project>>,
         defer_net_reconciliation: bool,
+        project: Project,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<(Project, u64), CommandError> {
+        Self::prepare_checked_change(previous, defer_net_reconciliation, project, reconcile, true)
+    }
+
+    /// Shared preparation; `check_board_size` is false only for callers that encode the
+    /// complete candidate themselves before publishing it.
+    fn prepare_checked_change(
+        previous: Option<&Arc<Project>>,
+        defer_net_reconciliation: bool,
         mut project: Project,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+        check_board_size: bool,
     ) -> Result<(Project, u64), CommandError> {
         #[cfg(test)]
         annotation::tests::count_work(|work| work.preparations += 1);
@@ -5780,7 +5822,8 @@ impl Session {
         }
         // Copper, package maps and test-point marks can exhaust the native board document even
         // before the record-count limits. Check the changed board before publishing snapshot or history.
-        if previous.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
+        if check_board_size
+            && previous.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
             && (!project.board.tracks.is_empty()
                 || !project.board.vias.is_empty()
                 || !project.board.assignments.is_empty()
@@ -5801,6 +5844,11 @@ impl Session {
         let (project, highest) = self.prepare_change(project)?;
         self.publish_prepared_change(project, highest);
         Ok(())
+    }
+
+    /// Publish a prepared board update after its complete document encoding succeeds.
+    pub(crate) fn commit_change(&mut self, project: Project, highest: u64) {
+        self.publish_prepared_change(project, highest);
     }
 
     /// Publish an already validated candidate. Metadata-only handlers use the same history

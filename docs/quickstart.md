@@ -610,11 +610,14 @@ layout use **Layout → Board → Update PCB**. **Create board** explicitly adds
 the first PCB when needed. Existing footprints without recorded accepted state
 first require **Use current state**, which adopts today's schematic, packages and
 connections as the starting point rather than reconstructing earlier history.
-Resolve missing footprint choices in **Changes to Be Applied**, review the report, then
-choose **Update PCB**. The PCB opens with new footprints together on the cursor;
+Review **Changes to Be Applied** and uncheck anything that should wait. Related
+rows are checked together. Missing packages skip only the related choices;
+uncheck the removal of a locked footprint, or Update PCB refuses and names it. Choose **Update PCB** to accept the remaining checked changes; reopen
+the review to see what is still pending. The PCB opens with accepted new footprints on the cursor;
 click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose
-**Place footprints** to resume. Package assignment returns directly to the review.
+**Place footprints** to resume. Package assignment returns to the review; if
+changes were unchecked, choose **Review again** and reselect them before applying.
 Compatible pad mappings are preselected, including named terminals. The starter
 LED defaults to terminal 1 (Anode) → pad 2 and terminal 2 (Cathode) → pad 1 from
 revision-qualified library data. Saved package mappings take precedence, and

@@ -153,7 +153,7 @@ impl PcbApp {
             ui.add_space(space);
             if let Some(review) = &edit.review {
                 let messages: Vec<_> = review.report.iter().collect();
-                if form::report(ui, &messages, &mut edit.filters, false, true, "annotation_review:report").copy {
+                if form::report(ui, &messages, &mut edit.filters, false, true, None, "annotation_review:report").copy {
                     ui.ctx().copy_text(review.report.iter().map(|message| message.text.as_str()).collect::<Vec<_>>().join("\n"));
                 }
             }
@@ -228,7 +228,7 @@ fn review(project: &Project, reply: &Value) -> Option<Review> {
     };
     let listed = |sheets: Vec<&str>| if sheets.is_empty() { String::new() } else { format!(" · {}", sheets.join(", ")) };
     let sheet = |row: &Value| listed(sheet_names(row));
-    let message = |kind, text| form::Message { kind, text, probe: false, action: None };
+    let message = |kind, text| form::Message { kind, text, probe: false, action: None, choice: None };
     let mut report = Vec::new();
     let errors = preview["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
     for error in errors {

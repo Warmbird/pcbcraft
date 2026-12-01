@@ -1,6 +1,9 @@
 //! Session-owned authority for bounded, nonpersistent board-update previews.
 
-use super::{Baseline, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, preview};
+use super::{
+    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_selected_candidate, preview,
+    selection::Selection,
+};
 use crate::{CommandError, Project, Session};
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
@@ -30,6 +33,7 @@ pub(crate) struct CachedPlan {
     accepted: Arc<Baseline>,
     proposed: Baseline,
     changes: Preview,
+    selection: Selection,
 }
 
 /// Complete bounded review information without duplicating the whole project inspection.
@@ -47,6 +51,8 @@ pub struct BoardUpdatePreview<'a> {
     pub source: &'a SourceCapture,
     /// Complete validated changes; a view may group these without creating another plan.
     pub changes: &'a Preview,
+    /// Choices aligned with component changes, removed nets and added nets, in that order.
+    pub change_choices: &'a [ChangeChoice],
     /// True when blockers are empty, including a no-op. Views use `changes.is_noop()`
     /// separately when displaying whether there is anything to accept.
     pub can_apply: bool,
@@ -91,17 +97,7 @@ impl Serialize for ComponentDetails<'_> {
             accepted: Option<&'a PartInstanceState>,
             proposed: Option<&'a PartInstanceState>,
         }
-        let ids: BTreeSet<_> = self
-            .changes
-            .iter()
-            .map(|change| match change {
-                ComponentChange::Added { component }
-                | ComponentChange::Removed { component }
-                | ComponentChange::Definition { component }
-                | ComponentChange::Package { component }
-                | ComponentChange::Mapping { component } => *component,
-            })
-            .collect();
+        let ids: BTreeSet<_> = self.changes.iter().map(ComponentChange::component).collect();
         let mut map = serializer.serialize_map(Some(ids.len()))?;
         for id in ids {
             map.serialize_entry(&format!("component-{id}"), &Detail { accepted: self.accepted.get(&id), proposed: self.proposed.get(&id) })?;
@@ -127,6 +123,7 @@ impl CachedPlan {
             board: self.proposed.board,
             source: &self.proposed.source,
             changes: &self.changes,
+            change_choices: &self.selection.choices,
             can_apply: self.changes.blockers.is_empty(),
             details: ComponentDetails { proposed: &self.proposed.components, accepted: &self.accepted.components, changes: &self.changes.components },
         }
@@ -173,6 +170,7 @@ impl Session {
         };
         let proposed = Baseline::proposed(&snapshot, &Baseline::current_choices(&snapshot), source).map_err(CommandError::InvalidParams)?;
         let changes = preview(&accepted, &proposed).map_err(CommandError::InvalidParams)?;
+        let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
         let plan = CachedPlan {
             token: crate::fresh_id()?,
             revision: self.revision,
@@ -181,6 +179,7 @@ impl Session {
             accepted,
             proposed,
             changes,
+            selection,
         };
         serde_json::to_writer(ReportSize { bytes: 0 }, &plan.report())
             .map_err(|error| CommandError::Unavailable(format!("board update preview is too large to review: {error}")))?;
@@ -188,8 +187,8 @@ impl Session {
         Ok(())
     }
 
-    /// Validate a session-local capability, rederive the complete physical candidate
-    /// and check native persistence bounds before publishing exactly one history step.
+    /// Validate a session-local capability and an optional exclusion list. Build and
+    /// check one complete physical candidate before publishing any history.
     pub(crate) fn apply_board_update(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let token = plan_token(params)?;
@@ -202,16 +201,35 @@ impl Session {
             self.update_plan = None;
             return Err(CommandError::Unavailable("board update preview is stale; preview again".into()));
         }
-        if !plan.changes.blockers.is_empty() {
-            return Err(CommandError::Unavailable("resolve the preview's package blockers and preview again".into()));
+        let next = if let Some(ids) = params.get("exclude_changes") {
+            let ids = ids.as_array().ok_or_else(|| CommandError::InvalidParams("expected a board update exclusion list".into()))?;
+            let excluded = ids.iter().filter_map(|id| u32::try_from(id.as_u64()?).ok()).collect::<BTreeSet<_>>();
+            if excluded.len() != ids.len() {
+                return Err(CommandError::InvalidParams("excluded change IDs must be unique positive integers".into()));
+            }
+            let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, &excluded).map_err(CommandError::InvalidParams)?;
+            match selected {
+                Some(selected) if selected == plan.proposed => apply_candidate(&plan.snapshot, &plan.accepted, &selected).map(|(next, _)| next),
+                Some(selected) => apply_selected_candidate(&plan.snapshot, &plan.accepted, &selected),
+                None => {
+                    self.update_plan = None;
+                    return Ok(());
+                }
+            }
+        } else {
+            if !plan.changes.blockers.is_empty() {
+                return Err(CommandError::Unavailable("resolve the preview's board update blockers and preview again".into()));
+            }
+            if plan.changes.is_noop() {
+                self.update_plan = None;
+                return Ok(());
+            }
+            apply_candidate(&plan.snapshot, &plan.accepted, &plan.proposed).map(|(next, _)| next)
         }
-        if plan.changes.is_noop() {
-            self.update_plan = None;
-            return Ok(());
-        }
-        let (next, _) = apply_candidate(&plan.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?;
+        .map_err(CommandError::InvalidParams)?;
+        let (next, highest) = self.prepare_change_with_board_check(next, false)?;
         crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
-        self.change(next)?;
+        self.commit_change(next, highest);
         Ok(())
     }
 
