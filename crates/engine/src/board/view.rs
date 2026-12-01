@@ -807,8 +807,8 @@ pub(super) fn resolve_pad_stack(
 pub(super) fn opposite_land(footprint: &super::Footprint, pad: &super::definition::RectPad, layers: &CopperLayers) -> Option<(Uuid, PadLand)> {
     let land = pad.opposite_copper?;
     let CopperLayers::Resolved { layers, .. } = layers else { return None };
-    let layer = if footprint.bottom { layers.first() } else { layers.last() }?;
-    Some((*layer, land.place(pad.center, &|point| footprint.point(point))))
+    let layer = super::padstack::CopperSelector::Opposite.resolve(layers, footprint.bottom)?;
+    Some((layer, land.place(pad.center, &|point| footprint.point(point))))
 }
 
 /// Resolve rectangle corners from immutable local geometry, preserving exact odd dimensions
