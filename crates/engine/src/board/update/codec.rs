@@ -241,6 +241,8 @@ impl BaselineEncoding {
         let mut bytes = BaselineStream { dest, raw_bytes: &mut self.raw_bytes, embedded };
         let result = match self.phase {
             1 => {
+                #[cfg(test)]
+                super::BASELINE_ENCODE_CALLS.set(super::BASELINE_ENCODE_CALLS.get() + 1);
                 write!(
                     bytes,
                     "{{\n  \"format\": \"{}\",\n  \"project\": \"{}\",\n  \"board\": \"{}\",\n  \"source\": ",

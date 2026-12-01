@@ -28,30 +28,39 @@ earlier accepted state. Cancelling a later preview does not undo either action.
 
 The dialog has an Options section above one scrollable **Changes to Be Applied**
 report. Errors, warnings, actions and infos have independent Show filters;
-unfiltered totals remain visible even when errors are hidden. Missing-package
-errors provide **Assign footprint** actions and block Update PCB. **Copy report**
-copies the complete report, including hidden categories. Closing the dialog
-cancels the preview without authoring changes.
+unfiltered totals remain visible even when errors are hidden. Uncheck a change
+to leave it for the next review. Rows that would leave invalid connections or
+mappings if separated share a checkbox choice. Missing packages skip the
+affected changes without blocking independent checked changes. A checked removal
+of a locked footprint refuses the whole update and names the footprint; uncheck
+it to apply the rest. A package replacement keeps the footprint's lock.
+Missing-package errors provide **Assign footprint**. To highlight affected parts
+without changing the plan, use **Reveal affected parts** on a selectable row or
+activate the message on other rows. **Copy report** copies the complete report,
+including hidden categories. Closing the dialog cancels the preview without
+authoring changes.
 
-Assigning a package returns directly to a refreshed report. Compatible terminal
-and pad numbers are preselected, including named terminals; revision-qualified
-library data handles known alternative numbering. Existing mappings for the
+Assigning a package returns to the review. If you had unchecked any changes,
+choose **Review again** and reselect them before applying the refreshed plan.
+Compatible terminal and pad numbers are preselected, including named terminals;
+revision-qualified library data handles known alternative numbering. Existing mappings for the
 selected package take precedence, and every default remains editable. Terminal
 functions stay visible beside the controls.
 The current placement option controls whether acceptance starts the cursor tool;
 turning it off leaves the updated report open so placement can resume later.
 Reference/value fields remain shared project data. Reference-based relinking,
-group transfer, locks and selective field synchronization are separate engine
-features, not operational options in this dialog.
+group transfer and selective field synchronization are not options in this dialog.
+It does not remove locked footprints.
 
 **Update PCB** accepts the captured plan and opens PCB layout in the originating
 pane. New accepted footprints follow the cursor together in an initial spaced
 grid. Click to place, **R**/**Shift+R** to rotate, or **Esc**/right-click to cancel.
 The canvas click makes one atomic group-placement edit; cancelling retains the
 accepted assignments without placing them. Reopen Update PCB and choose
-**Place footprints** to resume unplaced work, including after save/reopen.
-Existing placements remain fixed. The initial arrangement is not a clearance or
-manufacturing check.
+**Place footprints** to resume unplaced work, including after save/reopen. If
+unchecked changes are still pending, this action places only accepted footprints
+and does not apply any remaining changes. Existing placements remain fixed.
+The initial arrangement is not a clearance or manufacturing check.
 
 External edits or a replaced preview still require **Review again**. Re-review
 stays within the same opening and original document; reopening or replacing the
@@ -76,8 +85,11 @@ current authored input and returns `board_update_preview` with an opaque
 and package blockers. It changes no project bytes, revision, dirty state or undo
 history. This query returns its requested data even when MCP uses `inspect:false`.
 Ordinary project inspection includes a smaller cached-preview summary.
-`can_apply` means the blocker list is empty, including for a no-op; native views
-use `changes.is_noop()` separately when showing whether anything needs acceptance.
+`can_apply` means the entire preview is unblocked, including for a no-op.
+`change_choices` parallels `changes.components`, then `changes.removed_nets`, then
+`changes.added_nets`. Each entry has a positive `id` valid only within this plan;
+rows with the same ID are one choice. A `blocked_by` component ID links to a
+blocker in the report, such as a missing package.
 Nets compare by membership, authored names, origin and the name the board shows.
 A baseline saved before `/4` shows each net under its smallest authored name, so a
 named net whose membership is unchanged is not proposed again after reopening.
@@ -87,9 +99,23 @@ preview's `plan_token`. It revalidates the immutable input, constructs the compl
 physical candidate, checks native document budgets and publishes the candidate
 with its matching baseline in one undo step. Unchanged footprint IDs, positions,
 rotations, setup and board graphics survive. Added parts remain unplaced with
-accepted assignments. Missing choices and unsupported mappings prevent Apply
-without partial changes. A no-op consumes the token without changing bytes,
-history, accepted capture identity or revision.
+accepted assignments. With no `exclude_changes`, Apply accepts the entire plan
+or refuses it if there are blockers. Pass `exclude_changes`
+with unique choice IDs to omit those choices and skip blocked groups;
+`[]` explicitly accepts all unblocked choices. Unknown IDs are
+refused. Any accepted removal of a locked footprint refuses the whole Apply
+with the footprint named, without partial changes. Skipped package choices remain pending and skipped connectivity remains
+unchanged. A fresh preview shows what is still pending. A partial acceptance
+records the source of the proposal, not an assertion that the entire proposal
+was accepted. A no-op consumes the token without changing bytes, history,
+accepted capture identity or revision.
+
+A partial Apply can be refused on an older board if it would mix net records
+with and without saved display names, or keep an unnamed one-pin net with no
+recorded origin while adding another with an origin. The board is unchanged.
+Resolve blockers, check all changes and apply the whole update once to record
+net names or origins before selecting individual changes again. For MCP, omit
+`exclude_changes` to apply the whole update.
 
 `pcb.cancel_update` takes `plan_token` and revokes only that runtime preview.
 There is one cached plan per session. A new preview replaces its predecessor;

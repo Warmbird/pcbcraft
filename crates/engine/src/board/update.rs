@@ -28,6 +28,8 @@ mod commands;
 pub(crate) use codec::BaselineEncoding;
 pub(crate) use commands::CachedPlan;
 pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE};
+mod selection;
+pub use selection::ChangeChoice;
 
 /// Persisted accepted-input vocabulary; future shapes require an explicit migration.
 pub const FORMAT: &str = "pcbcraft-board-baseline/1";
@@ -302,6 +304,12 @@ pub struct Baseline {
     pub nets: Vec<NetState>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Counts full baseline encodes on the calling test thread.
+    static BASELINE_ENCODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Baseline {
     /// Create an empty accepted input for a newly created board with no prior forward update.
     pub fn empty(project: Uuid, board: Uuid, source: SourceCapture) -> Result<Self, String> {
@@ -392,17 +400,7 @@ impl Baseline {
             }
         }
         nets.sort_by(|left, right| left.terminals.cmp(&right.terminals));
-        let format = if nets.iter().any(|net| net.origin.is_some()) {
-            NET_ORIGIN_FORMAT
-        } else if nets.iter().any(|net| net.display_name.is_some()) {
-            DISPLAY_FORMAT
-        } else if components.values().any(|part| part.primary_quantity.is_some()) {
-            QUANTITY_FORMAT
-        } else if components.values().any(|component| component.package.as_ref().is_some_and(Package::extended)) {
-            MULTIPAD_FORMAT
-        } else {
-            FORMAT
-        };
+        let format = baseline_format(&components, &nets);
         let baseline = Self { format: format.into(), project: target.project, board: target.board, source, components, nets };
         baseline.validate()?;
         baseline.validate_assets(project)?;
@@ -597,6 +595,21 @@ impl Baseline {
     }
 }
 
+/// Use the same native encoding rules for complete and selective captures.
+fn baseline_format(components: &BTreeMap<u64, PartInstanceState>, nets: &[NetState]) -> &'static str {
+    if nets.iter().any(|net| net.origin.is_some()) {
+        NET_ORIGIN_FORMAT
+    } else if nets.iter().any(|net| net.display_name.is_some()) {
+        DISPLAY_FORMAT
+    } else if components.values().any(|part| part.primary_quantity.is_some()) {
+        QUANTITY_FORMAT
+    } else if components.values().any(|component| component.package.as_ref().is_some_and(Package::extended)) {
+        MULTIPAD_FORMAT
+    } else {
+        FORMAT
+    }
+}
+
 impl crate::Session {
     /// Adopt one complete supported source snapshot as an engine-only opt-in
     /// baseline. Subsequent deletions retain physical state; repeated calls are
@@ -656,11 +669,33 @@ pub enum ComponentChange {
     Mapping { component: u64 },
 }
 
+impl ComponentChange {
+    /// Return the stable part ID, independent of its reference or choice ID.
+    pub fn component(&self) -> u64 {
+        match *self {
+            Self::Added { component }
+            | Self::Removed { component }
+            | Self::Definition { component }
+            | Self::Package { component }
+            | Self::Mapping { component } => component,
+        }
+    }
+}
+
 /// A reviewed update cannot accept incomplete physical package intent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Blocker {
     MissingPackage { component: u64 },
+}
+
+impl Blocker {
+    /// The stable part whose change is unavailable.
+    pub fn component(&self) -> u64 {
+        match *self {
+            Self::MissingPackage { component } => component,
+        }
+    }
 }
 
 /// Deterministic differences between accepted and proposed logical inputs.
@@ -705,7 +740,7 @@ pub fn preview(accepted: &Baseline, proposed: &Baseline) -> Result<Preview, Stri
                 let identity = |package: &Option<Package>| package.as_ref().map(|p| (p.library.clone(), p.definition.clone(), p.revision));
                 if identity(&previous.package) != identity(&component.package) {
                     changes.push(ComponentChange::Package { component: id });
-                } else if previous.package.as_ref().map(|p| &p.mapping) != component.package.as_ref().map(|p| &p.mapping) {
+                } else if previous.package != component.package {
                     changes.push(ComponentChange::Mapping { component: id });
                 }
             }
@@ -754,13 +789,7 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
     if Baseline::proposed(project, &choices, proposed.source.clone())? != *proposed {
         return Err("board update no longer matches the current schematic".into());
     }
-    if project.board.footprints().iter().any(|footprint| {
-        footprint.schematic_owner().is_some_and(|owner| {
-            accepted.components.get(&owner).and_then(|component| component.package.as_ref()) != Some(&Package::from_footprint(footprint))
-        })
-    }) {
-        return Err("existing footprint differs from its accepted source package".into());
-    }
+    validate_predecessor(project, accepted)?;
     if plan.is_noop() {
         return Ok((project.clone(), accepted.clone()));
     }
@@ -771,6 +800,35 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
         project.board.footprints().get(*project.board.by_component.get(component)?)
     });
     super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())?;
+    Ok((install_candidate(project, proposed, false)?, proposed.clone()))
+}
+
+/// Build a detached subset of a current, session-owned plan and check its pinned assets.
+/// The Apply command checks the bounded native encoding before publishing the candidate.
+fn apply_selected_candidate(project: &Project, accepted: &Baseline, selected: &Baseline) -> Result<Project, String> {
+    validate_predecessor(project, accepted)?;
+    selected.validate_assets(project)?;
+    // Selected removals follow the same Apply-time lock rule as a complete update.
+    let removed_placements = project
+        .board
+        .footprints()
+        .iter()
+        .filter(|footprint| footprint.schematic_owner().is_some_and(|owner| !selected.components.contains_key(&owner)));
+    super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())?;
+    install_candidate(project, selected, true)
+}
+
+/// An update must not overwrite geometry whose package contradicts its predecessor.
+fn validate_predecessor(project: &Project, accepted: &Baseline) -> Result<(), String> {
+    if project.board.footprints().iter().any(|footprint| footprint.schematic_owner().is_some() && accepted.validate_footprint(footprint).is_err()) {
+        return Err("existing footprint differs from its accepted source package".into());
+    }
+    Ok(())
+}
+
+/// Publish physical changes into a detached project. A selective acceptance
+/// leaves any unaccepted live package intent in place for the next review.
+fn install_candidate(project: &Project, proposed: &Baseline, preserve_intent: bool) -> Result<Project, String> {
     let mut next = project.clone();
     let board = Arc::make_mut(&mut next.board);
     board.footprints.retain(|footprint| footprint.schematic_owner().is_none_or(|owner| proposed.components.contains_key(&owner)));
@@ -805,18 +863,33 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
     }
     // Excluded components keep their authored choices for a later unexclude.
     // They do not become accepted physical members or force a pending update.
-    board.assignments.retain(|id, _| project.components.contains_key(id) && !project.component_is_board_eligible(*id));
-    board.assignments.extend(
-        proposed
-            .components
-            .iter()
-            .filter_map(|(&id, component)| component.package.as_ref().and_then(|package| package.assignment(id)).map(|assignment| (id, assignment))),
-    );
-    let used: BTreeSet<_> =
-        board.assignments.values().map(super::assignment::Assignment::key).chain(board.footprints.iter().filter_map(Footprint::key)).collect();
+    board.assignments.retain(|id, _| {
+        if preserve_intent {
+            project.components.contains_key(id) || proposed.components.contains_key(id)
+        } else {
+            project.components.contains_key(id) && !project.component_is_board_eligible(*id)
+        }
+    });
+    // A subset changes the accepted baseline, not the authored choices. Included
+    // packages already come from live assignments or existing placements; a skipped
+    // package in the subset may be historical and must not become live intent again.
+    if !preserve_intent {
+        for (&id, part) in &proposed.components {
+            if let Some(assignment) = part.package.as_ref().and_then(|package| package.assignment(id)) {
+                board.assignments.entry(id).or_insert(assignment);
+            }
+        }
+    }
+    let used: BTreeSet<_> = board
+        .assignments
+        .values()
+        .map(super::assignment::Assignment::key)
+        .chain(board.footprints.iter().filter_map(Footprint::key))
+        .chain(proposed.package_keys())
+        .collect();
     board.definitions.retain(|key, _| used.contains(key));
     board.baseline = Some(Arc::new(proposed.clone()));
-    Ok((next, proposed.clone()))
+    Ok(next)
 }
 
 /// Check canonical identity order while rejecting duplicates without allocating a set.
