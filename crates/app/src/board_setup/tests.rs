@@ -1040,3 +1040,51 @@ fn shots_metal_base_stackup_open() {
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Base metal");
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pinned material");
 }
+
+/// On a metal-base board, the Materials page marks pinned thermal-dielectric and metal-base
+/// materials "In use" and omits the badge for unused embedded materials before and after Apply.
+#[test]
+fn metal_base_materials_page_marks_pinned_materials_in_use() {
+    let marked_in_use = |h: &Harness<'_, PcbApp>, name: &str| {
+        let heading = h.get_by_label(name).rect();
+        h.query_all_by_label("In use").any(|badge| heading.y_range().contains(badge.rect().center().y) && badge.rect().left() >= heading.right())
+    };
+    let mut h = harness(1200.0);
+    click(&mut h, "Board setup");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Board construction").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Single-copper metal base").click();
+    h.run();
+    page(&mut h, "Materials");
+    click(&mut h, "Add Polyimide laminate");
+    assert_eq!(h.query_all_by_label("In use").count(), 2);
+    assert!(marked_in_use(&h, "Thermal dielectric"));
+    assert!(marked_in_use(&h, "Aluminium base"));
+    assert!(!marked_in_use(&h, "Polyimide laminate"));
+
+    page(&mut h, "Physical stackup");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Aluminium base").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Base metal").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Base metal").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Copper").click();
+    h.run();
+    page(&mut h, "Materials");
+    assert_eq!(h.query_all_by_label("In use").count(), 2);
+    assert!(marked_in_use(&h, "Thermal dielectric"));
+    assert!(marked_in_use(&h, "Copper base"));
+    assert!(!marked_in_use(&h, "Aluminium base"));
+    assert!(!marked_in_use(&h, "Polyimide laminate"));
+
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    click(&mut h, "Board setup");
+    page(&mut h, "Materials");
+    assert_eq!(h.query_all_by_label("In use").count(), 2);
+    assert!(marked_in_use(&h, "Thermal dielectric"));
+    assert!(marked_in_use(&h, "Copper base"));
+    assert!(!marked_in_use(&h, "Aluminium base"));
+    assert!(!marked_in_use(&h, "Polyimide laminate"));
+}
