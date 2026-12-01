@@ -197,6 +197,7 @@ enum ParamKind {
     FootprintId,
     FootprintIds,
     PartIds,
+    AdoptionIds,
     ResolveExistingFootprints,
     BoardRotation,
     PadNumber,
@@ -507,6 +508,7 @@ impl ParamKind {
             Self::PartIds => {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
+            Self::AdoptionIds => library::sources::adoption_ids_schema(),
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
             Self::ResolveExistingFootprints => json!({"type":"boolean"}),
             Self::SymbolId => json!({"type": "string", "pattern": "^symbol-[1-9][0-9]*$"}),
@@ -980,7 +982,7 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
+            Self::PartIds | Self::AdoptionIds if board::assignment::component_ids(value).is_some() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
@@ -1029,7 +1031,7 @@ impl ParamKind {
             Self::FootprintMapping => Err("must map terminal IDs to pad IDs of 1 to 8 letters, digits, +, - or _"),
             Self::BoardRotation => Err("must be a whole-degree orientation from 0 through 359"),
             Self::FootprintId => Err("must identify a placed footprint"),
-            Self::PartIds => Err("must contain unique component IDs within the symbol limit"),
+            Self::PartIds | Self::AdoptionIds => Err("must contain unique component IDs within the symbol limit"),
             Self::FootprintIds => Err("must contain unique placed footprint IDs within the symbol limit"),
             Self::ResolveExistingFootprints => Err("must be a boolean"),
             Self::PadNumber => Err("must be physical pad 1 or 2"),
@@ -3825,6 +3827,8 @@ pub struct Session {
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
     annotation_preview: Option<annotation::ReviewedPreview>,
+    /// The latest library adoption review, never part of the project or its history.
+    adoption_preview: Option<Arc<library::sources::AdoptionPreview>>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.
@@ -3848,6 +3852,7 @@ impl Default for Session {
             update_plan: None,
             setup_preview: None,
             annotation_preview: None,
+            adoption_preview: None,
             defer_net_reconciliation: false,
             observer: None,
         }
@@ -5822,8 +5827,18 @@ fn assert_same_content(expected: &Arc<Project>, actual: &Arc<Project>) {
 /// The native item envelope is decoded separately after this outer check.
 fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
     let empty = Map::new();
+    let given = check_param_object(command, params, &empty)?;
+    for param in command.params {
+        if let Some(value) = declared_value(command, param, given)? {
+            check_param_value(command, param, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_param_object<'a>(command: &Command, params: &'a Value, empty: &'a Map<String, Value>) -> Result<&'a Map<String, Value>, CommandError> {
     let given = match params {
-        Value::Null => &empty,
+        Value::Null => empty,
         Value::Object(o) => o,
         _ => return Err(CommandError::InvalidParams(format!("`{}` takes an object of parameters", command.id))),
     };
@@ -5835,32 +5850,37 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
     if let Some(sheet) = given.get("sheet") {
         sheets::SHEET.kind.validate(sheet).map_err(|message| CommandError::InvalidParams(message.to_owned()))?;
     }
-    for param in command.params {
-        if !param.required && !given.contains_key(param.name) {
-            continue;
-        }
-        let value = given.get(param.name).ok_or_else(|| CommandError::InvalidParams(format!("`{}` needs `{}`", command.id, param.name)))?;
-        if let Some(message) = param.kind.footprint_size_error(value) {
-            return Err(CommandError::InvalidParams(format!("`{}` {message}", param.name)));
-        }
-        let checked = if command.id == library::sources::PREVIEW_PIN_REMAP && param.name == "item" {
-            value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
-        } else if matches!(param.kind, ParamKind::PinRemaps) {
-            authoring::remap::decode(value).map(|_| ())
-        } else if matches!(param.kind, ParamKind::PartMetadata) {
-            // Name the broken field rule rather than only saying the metadata is invalid.
-            param.kind.validate(value).map_err(|shape| {
-                serde_json::from_value::<schematic::fields::Metadata>(value.clone())
-                    .ok()
-                    .and_then(|metadata| metadata.validate().err())
-                    .unwrap_or_else(|| shape.to_owned())
-            })
-        } else {
-            param.kind.validate(value).map_err(str::to_owned)
-        };
-        checked.map_err(|message| CommandError::InvalidParams(format!("`{}` {message}", param.name)))?;
+    Ok(given)
+}
+
+fn declared_value<'a>(command: &Command, param: &Param, given: &'a Map<String, Value>) -> Result<Option<&'a Value>, CommandError> {
+    let value = given.get(param.name);
+    if param.required && value.is_none() {
+        return Err(CommandError::InvalidParams(format!("`{}` needs `{}`", command.id, param.name)));
     }
-    Ok(())
+    Ok(value)
+}
+
+fn check_param_value(command: &Command, param: &Param, value: &Value) -> Result<(), CommandError> {
+    if let Some(message) = param.kind.footprint_size_error(value) {
+        return Err(CommandError::InvalidParams(format!("`{}` {message}", param.name)));
+    }
+    let checked = if command.id == library::sources::PREVIEW_PIN_REMAP && param.name == "item" {
+        value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
+    } else if matches!(param.kind, ParamKind::PinRemaps) {
+        authoring::remap::decode(value).map(|_| ())
+    } else if matches!(param.kind, ParamKind::PartMetadata) {
+        // Name the broken field rule rather than only saying the metadata is invalid.
+        param.kind.validate(value).map_err(|shape| {
+            serde_json::from_value::<schematic::fields::Metadata>(value.clone())
+                .ok()
+                .and_then(|metadata| metadata.validate().err())
+                .unwrap_or_else(|| shape.to_owned())
+        })
+    } else {
+        param.kind.validate(value).map_err(str::to_owned)
+    };
+    checked.map_err(|message| CommandError::InvalidParams(format!("`{}` {message}", param.name)))
 }
 
 fn name_param(params: &Value) -> Result<String, CommandError> {

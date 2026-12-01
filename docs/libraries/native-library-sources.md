@@ -285,16 +285,32 @@ such as a color change, undo that edit first. A project or source change clears 
 open the review again to see the current state. A pending library folder
 operation temporarily prevents review and adoption in the desktop and live
 MCP editor; the pane then shows that refusal in place of the review button.
-Previews are read-only and also run in read-only headless sessions.
+On desktop, revision discovery, reload, Preview and Apply prepare against a
+captured project and catalog on a worker. In the browser, the same work-metered
+preparation resumes in bounded batches on later frames; headless sessions drain
+it synchronously. **Cancel preparation**, going to Home, collapsing or hiding
+the review pane, or leaving the review discards its pending action without
+editing the project or replacing the last completed list or preview. Returning
+from Home or restoring a collapsed pane does not restart or publish a canceled
+Apply. Preview and Apply both verify native save document-count and byte limits
+before publishing; Preview does not edit the project and also runs in read-only
+headless sessions.
 
 `library.preview_adoption` reviews the latest loaded symbol or generic-part root
-for the chosen `instances` (a nonempty list of distinct `component-N` IDs).
+for the chosen `instances` (a nonempty list of distinct `component-N` IDs;
+`N` is a canonical positive decimal integer no greater than 18446744073709551615).
 Use the `expected_revision` from project inspection. The result lists the exact
 old and new pins, candidate digest and changed text per instance without making
-an edit. Pass the returned `preview` fingerprint with the same parameters to
-`library.apply_adoption`. It refuses a different change set and otherwise makes
-one revision-checked edit with one Undo step. Both return the change record to
-live and headless MCP even with `inspect: false`.
+an edit. Pass the returned `preview` token with the same parameters to
+`library.apply_adoption` in the same session. Another successful preview, an
+intervening project edit (including Undo), adoption of new saved project
+metadata, or a source change requires a new preview. A different selection also
+requires its own preview. If apply refuses a stale preview, get a new preview
+rather than updating the revision of the old request. A successful apply consumes
+the token and makes one edit with one Undo step. Both commands return the change
+record to live and headless MCP even with `inspect: false`. Live requests must
+still be authorized when their prepared result is ready. A canceled, refused or
+oversized live response neither replaces the last preview nor makes an edit.
 
 For plain symbols, this slice allows a new name or default value while preserving
 all placed values, geometry and electrical behavior. Generic-part updates allow

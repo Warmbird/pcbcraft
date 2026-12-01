@@ -41,10 +41,12 @@ pub(crate) fn insert(documents: &mut Documents, path: String, bytes: Vec<u8>) ->
     Ok(())
 }
 /// Write a canonical JSON dependency without a specialized native definition codec.
-fn write<T: serde::Serialize>(documents: &mut Documents, kind: &str, reference: &Reference, value: &T) -> Result<(), String> {
+fn write<T: serde::Serialize>(documents: &mut Documents, kind: &str, reference: &Reference, value: &T) -> Result<usize, String> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
-    insert(documents, path(kind, reference)?, bytes)
+    let len = bytes.len();
+    insert(documents, path(kind, reference)?, bytes)?;
+    Ok(len)
 }
 
 /// An already validated selection contributes one pinned dependency per step. Preserve
@@ -56,15 +58,15 @@ pub(crate) struct DependencyEncoding {
 }
 
 impl DependencyEncoding {
-    /// Retain the exact bytes of at most one dependency; return true after the complete closure.
-    pub(crate) fn step(&mut self, selection: &Selection, documents: &mut Documents) -> Result<bool, String> {
-        match self.phase {
+    /// Retain the exact bytes of at most one dependency; return whether the closure finished
+    /// and the serialized byte length processed in this step.
+    pub(crate) fn step(&mut self, selection: &Selection, documents: &mut Documents) -> Result<(bool, usize), String> {
+        let bytes = match self.phase {
             0 => write(documents, "parts", &selection.resolved.definition.reference(), selection.resolved.definition.as_ref())?,
-            1 => {
-                if let Some(category) = &selection.resolved.category {
-                    write(documents, "categories", &category.reference(), category.as_ref())?;
-                }
-            }
+            1 => match &selection.resolved.category {
+                Some(category) => write(documents, "categories", &category.reference(), category.as_ref())?,
+                None => 0,
+            },
             2 => {
                 let choices = &selection.resolved.footprints;
                 let next = self.footprint.as_ref().map_or_else(
@@ -73,22 +75,26 @@ impl DependencyEncoding {
                 );
                 if let Some((key, footprint)) = next {
                     let reference = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision };
-                    insert(documents, path("footprints", &reference)?, crate::board::definition::write_saved(footprint)?)?;
+                    let bytes = crate::board::definition::write_saved(footprint)?;
+                    let len = bytes.len();
+                    insert(documents, path("footprints", &reference)?, bytes)?;
                     self.footprint = Some(key.clone());
-                    return Ok(false);
+                    return Ok((false, len));
                 }
+                0
             }
             3 => {
-                if let Some(manufacturer) = &selection.manufacturer {
-                    write(documents, "manufacturer-parts", &manufacturer.reference(), manufacturer.as_ref())?;
-                }
+                let bytes = match &selection.manufacturer {
+                    Some(manufacturer) => write(documents, "manufacturer-parts", &manufacturer.reference(), manufacturer.as_ref())?,
+                    None => 0,
+                };
                 *self = Self::default();
-                return Ok(true);
+                return Ok((true, bytes));
             }
             _ => return Err("invalid pinned dependency encoding phase".into()),
-        }
+        };
         self.phase += 1;
-        Ok(false)
+        Ok((false, bytes))
     }
 }
 /// Read one declared dependency, marking it used only after its path and encoding pass validation.

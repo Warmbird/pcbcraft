@@ -8,6 +8,7 @@ use pcbcraft_engine::{
     CommandError, Session,
     command_api::{self, COMMAND_API_VERSION, DEPRECATIONS},
     error_codes::ErrorCode,
+    library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION},
 };
 use serde_json::{Value, json};
 
@@ -53,6 +54,16 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
             "Package completion preview exceeds the 16 MiB live reply limit; no edit was applied. Run with sheet scope or in a headless session."
         };
         Failure::new(ErrorCode::CapExceeded, message)
+    })
+}
+
+/// Measure the prepared library report before installing a review or changing the project.
+pub fn check_library_adoption_reply_size(request: &Value, report: &Value, max_bytes: usize) -> Result<(), Failure> {
+    check_execute_reply_size(request, report, max_bytes).map_err(|_| {
+        Failure::new(
+            ErrorCode::CapExceeded,
+            "Library adoption report exceeds the 16 MiB live reply limit; use fewer instances or a headless session.",
+        )
     })
 }
 
@@ -299,9 +310,9 @@ pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Fa
     call_editor_with_package_commit(editor, request, || Ok(()))
 }
 
-/// Dispatch through the same live policy, letting the host authorize effectful package completion
-/// and bulk component edits after preparation and reply-size validation. Previews and no-ops
-/// do not invoke the supplied authorization.
+/// Dispatch through the same live policy, letting the host authorize package completion, bulk
+/// edits, and adoption after preparation and reply-size validation. Adoption previews also ask
+/// for authorization because they supersede the pending review.
 pub fn call_editor_with_package_commit(
     editor: &mut dyn Editor,
     request: &Value,
@@ -378,6 +389,16 @@ fn call_editor_with_commit_limit(
                     }
                     Ok(())
                 });
+            }
+            if matches!(id, AVAILABLE_REVISIONS | PREVIEW_ADOPTION | APPLY_ADOPTION) {
+                check_deferred_version(id, params)?;
+                let prepared =
+                    editor.session().prepare_library_adoption(id, params["params"].clone())?.run(&std::sync::atomic::AtomicBool::new(false))?;
+                check_library_adoption_reply_size(request, prepared.report(), reply_limit)?;
+                if id == AVAILABLE_REVISIONS {
+                    return editor.session().commit_library_adoption(prepared, || Ok(()));
+                }
+                return editor.session().commit_library_adoption(prepared, authorize);
             }
             if !is_window_command(id) {
                 let result = call_session(editor.session(), method, params)?;
@@ -706,5 +727,107 @@ mod reply_size_tests {
         assert_eq!(ok["changes"].as_array().unwrap().len(), 1);
         assert_eq!(ok["revision"], redo_revision + 1);
         assert_eq!(editor.0.revision(), redo_revision + 1);
+    }
+
+    /// Live `library.available_revisions` enforces the reply byte limit without requesting commit
+    /// authority, leaving project state, Undo history and any pending adoption review intact.
+    #[test]
+    fn library_available_revisions_reply_limit_refuses_without_authorization() {
+        use pcbcraft_engine::{PLACE_SYMBOL, library::sources};
+
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({})).unwrap();
+        let manifest = include_str!("../../../examples/native-parts/library.json");
+        let symbol_r1 = include_str!("../../../examples/native-parts/symbols/dual-amplifier.json");
+        editor
+            .0
+            .execute(sources::LOAD, &json!({"source":"adoption-limit-test","documents":{"library.json":manifest,"symbols/dual-r1.json":symbol_r1}}))
+            .unwrap();
+        let definition = editor.0.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+        let digest = sources::symbol_digest(&definition).unwrap();
+        editor
+            .0
+            .apply(
+                PLACE_SYMBOL,
+                &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+                    "definition_digest":digest,"unit":"a","x_nm":0,"y_nm":0,"expected_revision":editor.0.revision()}),
+            )
+            .unwrap();
+        let mut symbol_r2: Value = serde_json::from_str(symbol_r1).unwrap();
+        symbol_r2["revision"] = json!(2);
+        symbol_r2["name"] = json!("Illustrative dual amplifier updated");
+        editor
+            .0
+            .execute(
+                sources::LOAD,
+                &json!({"source":"adoption-limit-test","documents":{
+                    "library.json":manifest,
+                    "symbols/dual-r1.json":symbol_r1,
+                    "symbols/dual-r2.json":symbol_r2.to_string(),
+                }}),
+            )
+            .unwrap();
+        let instance = editor.0.project().unwrap().components().next().unwrap().id();
+        let before_rename = editor.0.snapshot().unwrap();
+        editor.0.apply("project.rename", &json!({"name":"Prior edit"})).unwrap();
+        let before = editor.0.snapshot().unwrap();
+        let revision = editor.0.revision();
+
+        let preview = call_editor(
+            &mut editor,
+            &json!({"method":"engine.execute","params":{"command":PREVIEW_ADOPTION,"params":{
+                "instances":[instance],"expected_revision":revision}}}),
+        )
+        .unwrap();
+        assert_eq!(preview["changes"][0]["to"]["revision"], 2);
+
+        let request = json!({"method":"engine.execute","params":{"command":AVAILABLE_REVISIONS,"params":{}}});
+        let report = call_editor(&mut editor, &request).unwrap();
+        assert_eq!(report["outdated_instances"], json!([instance]));
+        let exact_size = serde_json::to_vec(&success_reply(&request, report.clone())).unwrap().len();
+
+        let mut authorized = false;
+        let err = call_editor_with_commit_limit(&mut editor, &request, exact_size - 1, || {
+            authorized = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::CapExceeded.as_str());
+        assert!(err.message().contains("16 MiB"), "{err}");
+        assert!(!authorized);
+        assert_eq!(editor.0.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+
+        let ok = call_editor_with_commit_limit(&mut editor, &request, exact_size, || {
+            authorized = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!authorized);
+        assert_eq!(ok, report);
+        assert_eq!(editor.0.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+
+        // Pending adoption preview survives both refused and accepted discovery queries.
+        let applied = call_editor_with_commit_limit(
+            &mut editor,
+            &json!({"method":"engine.execute","params":{"command":APPLY_ADOPTION,"params":{
+                "instances":[instance],"expected_revision":revision,"preview":preview["preview"]}}}),
+            MAX_REPLY_BYTES,
+            || {
+                authorized = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(authorized);
+        assert_eq!(applied["applied"], true);
+        assert_eq!(editor.0.revision(), revision + 1);
+
+        // Undo reverts the adoption and then the prior rename, with no phantom discovery step.
+        editor.0.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+        editor.0.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before_rename, &editor.0.snapshot().unwrap()));
     }
 }

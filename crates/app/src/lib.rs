@@ -7,6 +7,7 @@
 use pcbcraft_chrome::menu::CheckKind;
 use std::sync::Arc;
 
+mod adoption_work;
 mod annotation_review;
 mod app_workspace;
 mod arrangements;
@@ -373,6 +374,8 @@ pub struct PcbApp {
     remote_copper: live_control::RemoteCopper,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_adoption: Option<live_control::RemoteAdoption>,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
     preferences: Preferences,
@@ -2973,6 +2976,10 @@ impl PcbApp {
             self.start_remote_package_completion(ctx, request, false);
             return;
         }
+        if live_control::is_adoption(request.body()) {
+            self.start_remote_adoption(ctx, request, false);
+            return;
+        }
         let revision = self.session.revision();
         let result = request.dispatch(self, ctx);
         if let Some(live) = &self.live_control {
@@ -3077,6 +3084,7 @@ impl PcbApp {
             self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
+            self.poll_remote_adoption(&ctx);
             self.poll_remote_package_completion(&ctx);
             self.poll_live_control(&ctx);
         }

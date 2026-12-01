@@ -2070,6 +2070,7 @@ pub struct DocumentsEncoder {
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
+    metered_bytes: usize,
 }
 
 /// Identical shared pins are reusable, but one immutable address cannot discard a different body.
@@ -2121,7 +2122,19 @@ impl DocumentsEncoder {
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
+            metered_bytes: 0,
         }
+    }
+
+    /// Advance one encoder record and report the bytes serialized in that step so cooperative
+    /// callers can meter work by actual encoded size without altering the save format.
+    pub(crate) fn step_metered(&mut self) -> Result<(bool, usize), String> {
+        let before_buf = self.bytes.len();
+        let before_metered = self.metered_bytes;
+        let finished = self.step(1)?.is_some();
+        let buf_delta = self.bytes.len().saturating_sub(before_buf);
+        let doc_delta = self.metered_bytes.saturating_sub(before_metered);
+        Ok((finished, buf_delta.saturating_add(doc_delta)))
     }
 
     /// Advance at most `records` row, nested-row or phase-transition units. The board header
@@ -2312,7 +2325,9 @@ impl DocumentsEncoder {
                         })
                         .collect::<Result<Vec<_>, String>>()?;
                     if !p.lifecycle.is_empty() {
-                        self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
+                        let bytes = p.lifecycle.encode()?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
+                        self.documents.insert(LIFECYCLE_PATH.into(), bytes);
                     }
                     write!(self.bytes, "{{\n  \"format\": \"{CURRENT_PROJECT_FORMAT}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
@@ -2457,7 +2472,9 @@ impl DocumentsEncoder {
                 35 => {
                     let part =
                         self.project.components.get(&self.cursor).and_then(|component| component.part.as_ref()).ok_or("missing part during save")?;
-                    if self.dependency_encoding.step(part, &mut self.documents)? {
+                    let (done, bytes) = self.dependency_encoding.step(part, &mut self.documents)?;
+                    self.metered_bytes = self.metered_bytes.saturating_add(bytes);
+                    if done {
                         self.phase = 1;
                     }
                 }
@@ -2777,6 +2794,7 @@ impl DocumentsEncoder {
                     if let Some(((library, id, revision), definition)) = self.definitions.pop_first() {
                         let mut bytes = Vec::new();
                         saved_document(&mut bytes, &definition)?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
                         self.documents.insert(format!("library/symbols/{library}/{id}.r{revision}.json"), bytes);
                     } else {
                         self.next();
@@ -2784,10 +2802,12 @@ impl DocumentsEncoder {
                 }
                 11 => {
                     if let Some(((library, id, revision), definition)) = self.footprint_definitions.pop_first() {
+                        let bytes = crate::board::definition::write_saved(&definition)?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
                         crate::part_instances::storage::insert(
                             &mut self.documents,
                             format!("library/footprints/{library}/{id}.r{revision}.json"),
-                            crate::board::definition::write_saved(&definition)?,
+                            bytes,
                         )?;
                     } else {
                         self.phase = 32;

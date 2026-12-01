@@ -311,6 +311,7 @@ fn encode_record(edit: &CommittedEdit, before: &Documents, before_sha256: &str, 
     let spent_token = match edit.command.as_str() {
         pcbcraft_engine::SET_BOARD_SETUP => Some("plan_token"),
         pcbcraft_engine::annotation::APPLY => Some("token"),
+        pcbcraft_engine::library::sources::APPLY_ADOPTION => Some("preview"),
         _ => None,
     };
     if let (Some(field), Some(params)) = (spent_token, params.as_object_mut()) {
