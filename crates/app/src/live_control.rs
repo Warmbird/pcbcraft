@@ -2720,8 +2720,7 @@ mod netlist_comparison_tests {
 
         // File-only `inputs` runs off the editor thread even when no project is open.
         let ctx = egui::Context::default();
-        let mut empty_app = PcbApp::default();
-        empty_app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        let mut empty_app = PcbApp { live_control: Some(LiveControl::start(&ctx).unwrap()), ..Default::default() };
         let file_only = json!({"method":"engine.execute","params":{"command":COMPARE_NETLIST,"inspect":false,"params":{
             "inputs":[{"netlist":exported},{"netlist":exported}],"report":"full"}}});
         let (req, reply, _) = request(&empty_app, file_only);
