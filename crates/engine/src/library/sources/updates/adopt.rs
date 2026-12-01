@@ -407,7 +407,7 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], mete
             (Replacement::Symbol(next), fields)
         };
         let change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
-            "digest":discovery.value["latest_digest"],"fields":fields});
+            "digest":discovery.value["latest_digest"],"fields":fields,"change":loaded.change()});
         if !changes.is_empty() {
             digest.update(b",");
         }

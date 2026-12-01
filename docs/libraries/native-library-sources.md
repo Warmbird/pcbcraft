@@ -321,6 +321,19 @@ and changed package maps are not adopted by these commands. A conflict, unresolv
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 
+A source can supply an immutable note for a revision with both the `.pcrelease.json` suffix
+and the [`pcbcraft-library-release/1` format](../schemas/library-release-v1.schema.json).
+An ordinary native record remains valid with that filename suffix. The wrapper in the item's
+normal directory contains the native record's UTF-8 text and `{reason, note}`. The native reader
+still validates the enclosed item. Notes are one line of 1–1,024 Unicode scalars: no controls,
+line or paragraph separators, or leading or trailing whitespace or U+FEFF. Changing the reason
+or note at the same source address conflicts just like changing native content.
+Preview surfaces this metadata as `change` (or null if absent). The desktop preview and adoption
+result show up to eight changes per page, with the full note visible in its row.
+It is user-authored metadata, not evidence that the checker was run. The
+checker-gated authoring path and reporting are not part of this source slice.
+**Save Library Copy** still saves the draft without running publication checks.
+
 ## Lifecycle assertions
 
 A publisher may supply separate `lifecycle-assertions/*.json` documents in a

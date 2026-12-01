@@ -26,6 +26,7 @@ pub(crate) mod compatibility;
 pub mod file_names;
 pub mod filter;
 pub mod parts;
+pub mod revision_change;
 pub mod sources;
 #[cfg(test)]
 use crate::schematic::PIN_OFFSET_NM;

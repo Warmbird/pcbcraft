@@ -720,6 +720,7 @@ pub struct Item {
     canonical: OnceLock<Value>,
     digest: OnceLock<sha2::digest::Output<Sha256>>,
     digest_hex: OnceLock<String>,
+    release: Option<(super::revision_change::Change, sha2::digest::Output<Sha256>)>,
 }
 impl Item {
     /// Cache the canonical fingerprint as the item is parsed so catalog refreshes can compare
@@ -735,11 +736,22 @@ impl Item {
             canonical: OnceLock::from(canonical),
             digest: OnceLock::from(digest),
             digest_hex: OnceLock::new(),
+            release: None,
         }
     }
     /// Construct a project-inventory item whose canonical JSON and digest are computed on demand.
     pub(super) fn lazy(key: Key, name: String, license: String, definition: Definition) -> Self {
-        Self { key, name, license, file: String::new(), definition, canonical: OnceLock::new(), digest: OnceLock::new(), digest_hex: OnceLock::new() }
+        Self {
+            key,
+            name,
+            license,
+            file: String::new(),
+            definition,
+            canonical: OnceLock::new(),
+            digest: OnceLock::new(),
+            digest_hex: OnceLock::new(),
+            release: None,
+        }
     }
     /// Canonical JSON representation, computed once on demand for inspection and source conflict checks.
     pub(super) fn canonical(&self) -> &Value {
@@ -767,11 +779,22 @@ impl Item {
             Definition::Model(_) => 1,
         }
     }
+    /// Author-supplied metadata, not checker evidence.
+    pub fn change(&self) -> Option<&super::revision_change::Change> {
+        self.release.as_ref().map(|(change, _)| change)
+    }
+    /// Compare immutable source records without changing the native digest used for placement.
+    fn source_digest(&self) -> &sha2::digest::Output<Sha256> {
+        self.release.as_ref().map_or_else(|| self.digest_bytes(), |(_, digest)| digest)
+    }
     /// Inspect explicit identities and provenance without embedding large geometry in search results.
     pub fn inspect(&self) -> Value {
         let mut value = json!({"key":self.key,"name":self.name,"license":self.license,"file":self.file,
             "digest":self.digest(),
             "format":self.canonical()["format"]});
+        if let Some(change) = self.change() {
+            value["change"] = json!(change);
+        }
         if let Definition::Symbol(symbol) = &self.definition {
             value["units"] = json!(symbol.units.iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
         }
@@ -930,6 +953,8 @@ impl NativeSource {
 
     /// Parse an individual native item and bind its identity to the manifest, never its filename.
     fn parse_item(&self, file: &str, text: &str) -> Result<Item, String> {
+        let decoded = super::revision_change::decode_source_record(file, text)?;
+        let text = decoded.as_ref().map_or(text, |(_, native)| native.as_str());
         let (definition, key, name, license, canonical) = if file.starts_with("symbols/") {
             let mut symbol = parse_symbol(text)?;
             symbol.library = self.library.clone();
@@ -979,7 +1004,15 @@ impl NativeSource {
             let canonical = serde_json::to_value(category.as_ref()).map_err(|e| e.to_string())?;
             (Definition::Category(category.clone()), key, category.name.clone(), category.license.clone(), canonical)
         };
-        Ok(Item::new(key, name, license, file.into(), definition, canonical))
+        let mut item = Item::new(key, name, license, file.into(), definition, canonical);
+        if let Some((change, _)) = decoded {
+            let mut hash = Sha256::new();
+            hash.update(b"library-release\0");
+            hash.update(item.digest_bytes());
+            hash.update(serde_json::to_vec(&change).map_err(|e| e.to_string())?);
+            item.release = Some((change, hash.finalize()));
+        }
+        Ok(item)
     }
 }
 
@@ -1068,6 +1101,9 @@ pub fn check_documents(documents: &Documents) -> Result<(), String> {
 }
 
 /// The canonical fingerprint first seen at an address, or `None` once it has conflicted.
+#[cfg(test)]
+thread_local! { static REFRESH_KEY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 type RevisionHistory = BTreeMap<Key, Option<sha2::digest::Output<Sha256>>>;
 
 /// A session-local index. Refresh/removal cannot edit a project or its undo/redo snapshots.
@@ -1384,7 +1420,9 @@ impl Catalog {
         }
         let mut observed = self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default();
         for item in &source.items {
-            let item_digest = *item.digest_bytes();
+            let item_digest = *item.source_digest();
+            #[cfg(test)]
+            REFRESH_KEY_VISITS.with(|visits| visits.set(visits.get() + 1));
             observed
                 .entry(item.key.clone())
                 .and_modify(|digest| {
@@ -1453,12 +1491,12 @@ impl Catalog {
     /// source change. Drop all cached dependency outcomes so missing/conflicting peers can recover.
     fn rebuild_conflicts(&mut self) {
         self.rebuild_assertions();
-        let mut known: BTreeMap<&Key, &Value> = BTreeMap::new();
+        let mut known = BTreeMap::new();
         let mut conflicts: BTreeSet<_> =
             self.observed.values().flat_map(|history| history.iter()).filter(|(_, digest)| digest.is_none()).map(|(key, _)| key.clone()).collect();
         for item in self.sources.iter().filter(|(id, _)| !self.disabled_builtin.contains(*id)).flat_map(|(_, source)| &source.items) {
-            if let Some(previous) = known.insert(&item.key, item.canonical())
-                && previous != item.canonical()
+            if let Some(previous) = known.insert(&item.key, item.source_digest())
+                && previous != item.source_digest()
             {
                 conflicts.insert(item.key.clone());
             }
@@ -1616,11 +1654,9 @@ impl Catalog {
             && source.assertions.iter().all(|(_, assertion)| self.lifecycle_assertion(&assertion.address).is_ok_and(|existing| existing == assertion))
             && source.items.iter().all(|item| {
                 !self.conflicts.contains(&item.key)
-                    && self
-                        .sources
-                        .iter()
-                        .filter(|(id, _)| self.source_available(id))
-                        .any(|(_, existing)| existing.items.iter().any(|other| other.key == item.key && other.canonical() == item.canonical()))
+                    && self.sources.iter().filter(|(id, _)| self.source_available(id)).any(|(_, existing)| {
+                        existing.items.iter().any(|other| other.key == item.key && other.source_digest() == item.source_digest())
+                    })
             })
     }
 

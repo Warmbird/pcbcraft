@@ -412,6 +412,106 @@ fn adoption_keeps_electrical_identity_and_unchanged_board_inputs() {
     assert!(Arc::ptr_eq(&after, &session.snapshot().unwrap()));
 }
 
+/// A change reason is read from the exact loaded revision and included in its adoption review.
+#[test]
+fn adoption_preview_reports_change_reason_from_the_exact_revision() {
+    use crate::library::revision_change::{Change, Reason};
+    let (mut session, mut documents, key) = fixture(2);
+    place(&mut session, &key);
+    let native = documents.remove("symbols/later-r2.json").unwrap();
+    let change = Change { reason: Reason::ErrorFix, note: "Correct the symbol title".into() };
+    documents.insert("symbols/later-r2.pcrelease.json".into(), change.encode_record(&native).unwrap());
+    session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let preview = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap();
+    assert_eq!(preview["changes"][0]["change"], json!(change));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    let mut other = documents;
+    let change = Change { reason: Reason::Customer, note: "A conflicting reason at the same pin".into() };
+    other.insert("symbols/later-r2.pcrelease.json".into(), change.encode_record(&native).unwrap());
+    session.execute(LOAD, &json!({"source":"other","documents":other})).unwrap();
+    let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(report["instances"][0]["items"][0]["status"], "Conflict");
+}
+
+/// Replacing only a note, only a reason, or removing the wrapper under the same registration
+/// quarantines the exact candidate and refuses both a new review and a previously reviewed apply.
+/// Compare across valid omissions, an unchanged reappearance, and a per-file parse failure too.
+#[test]
+fn same_registration_metadata_refresh_refuses_adoption_without_editing() {
+    use crate::library::revision_change::{Change, Reason};
+    let original = Change { reason: Reason::ErrorFix, note: "Correct the symbol title".into() };
+    let changed_note = Change { reason: original.reason, note: "Retitle the symbol".into() };
+    let changed_reason = Change { reason: Reason::Customer, note: original.note.clone() };
+    let cases = [(Some(false), Some(changed_note.clone())), (Some(true), Some(changed_note)), (None, Some(changed_reason)), (None, None)];
+    for (malformed_gap, replaced) in cases {
+        let (mut documents, key) = symbols(2);
+        let native = documents.remove("symbols/later-r2.json").unwrap();
+        let wrapped = "symbols/later-r2.pcrelease.json";
+        documents.insert(wrapped.into(), original.encode_record(&native).unwrap());
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        place(&mut session, &key);
+        session.apply("project.rename", &json!({"name":"Pending redo"})).unwrap();
+        let redo = session.snapshot().unwrap();
+        session.apply("edit.undo", &Value::Null).unwrap();
+        let before = session.snapshot().unwrap();
+        let inspection = session.inspect();
+        let revision = session.revision();
+        let instance = before.components().next().unwrap().id();
+        let params = json!({"instances":[instance],"expected_revision":revision});
+        let review = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+        assert_eq!(review["changes"][0]["change"], json!(original));
+
+        if let Some(malformed) = malformed_gap {
+            let unchanged = documents.remove(wrapped).unwrap();
+            if malformed {
+                documents.insert(wrapped.into(), "not a native item".into());
+            }
+            session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+            assert!(
+                matches!(session.execute(PREVIEW_ADOPTION, &params), Err(CommandError::InvalidParams(message)) if message.contains("Matches source"))
+            );
+            if !malformed {
+                // Reappearance alone is allowed. Omit it again before sending divergent text.
+                documents.insert(wrapped.into(), unchanged);
+                session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+                assert_eq!(session.execute(PREVIEW_ADOPTION, &params).unwrap()["changes"][0]["change"], json!(original));
+                documents.remove(wrapped);
+                session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+            }
+        }
+        documents.remove(wrapped);
+        if let Some(change) = replaced {
+            documents.insert(wrapped.into(), change.encode_record(&native).unwrap());
+        } else {
+            documents.insert("symbols/later-r2.json".into(), native);
+        }
+        session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+        let item = &report["instances"][0]["items"][0];
+        assert_eq!(item["status"], "Conflict");
+        assert_eq!(item["latest"]["revision"], 2);
+        assert!(item["latest_digest"].is_null());
+        let mut apply = params.clone();
+        apply["preview"] = review["preview"].clone();
+        let stale = session.execute(APPLY_ADOPTION, &apply).unwrap_err();
+        assert!(stale.to_string().contains("Stale library adoption preview"), "{stale}");
+        let conflict = session.execute(PREVIEW_ADOPTION, &params).unwrap_err();
+        assert!(conflict.to_string().contains("Conflicting Symbol"), "{conflict}");
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.inspect(), inspection);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        session.apply("edit.redo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&redo, &session.snapshot().unwrap()));
+        session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+}
+
 /// Missing, unavailable and older-only sources are unknown, not evidence of being current;
 /// removing a source and reopening offline cannot manufacture an update.
 #[test]

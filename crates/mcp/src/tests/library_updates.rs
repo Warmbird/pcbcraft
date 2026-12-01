@@ -397,7 +397,11 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
     next.name = "Renamed symbol".into();
     let second = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
     let mut documents = first.documents().clone();
-    documents.extend(second.documents().clone());
+    use pcbcraft_engine::library::revision_change::{Change, Reason};
+    let (path, native) = second.documents().iter().next().unwrap();
+    let note = "Correct the shared symbol title";
+    let change = Change { reason: Reason::ErrorFix, note: note.into() };
+    documents.insert(format!("{}.pcrelease.json", path.strip_suffix(".json").unwrap()), change.encode_record(native).unwrap());
     documents.insert("library.json".into(), manifest);
     let mut setup = Session::default();
     setup.apply("project.new", &json!({})).unwrap();
@@ -441,6 +445,7 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
     assert_ne!(token, live_token);
     assert_eq!(preview, live_preview);
     assert_eq!(preview["applied"], false);
+    assert_eq!(preview["changes"][0]["change"], json!({"reason":"error_fix","note":note}));
     let mut params = params;
     params["preview"] = token;
     let request = json!({"command":APPLY_ADOPTION,"params":params,"inspect":false});

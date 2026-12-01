@@ -80,9 +80,12 @@ fn check_library_ribbon_displays_duplicate_pad_without_edits() {
 /// revision; returns the placed instance's checkbox label and its original name.
 #[allow(clippy::unwrap_used)]
 pub(crate) fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
-    use pcbcraft_engine::authoring::{
-        Item as Draft, Kind as DraftKind,
-        publishing::{new_library, prepare},
+    use pcbcraft_engine::{
+        authoring::{
+            Item as Draft, Kind as DraftKind,
+            publishing::{new_library, prepare},
+        },
+        library::revision_change::{Change, Reason},
     };
     let manifest = new_library("review-demo", "Review demo", "MIT OR Apache-2.0").unwrap();
     let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
@@ -91,7 +94,9 @@ pub(crate) fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (Strin
         let mut next = first.item().as_ref().clone();
         next.name = "GUI renamed symbol".into();
         let later = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
-        documents.extend(later.documents().clone());
+        let (path, native) = later.documents().iter().next().unwrap();
+        let change = Change { reason: Reason::ErrorFix, note: "Correct the shared symbol title".into() };
+        documents.insert(format!("{}.pcrelease.json", path.strip_suffix(".json").unwrap()), change.encode_record(native).unwrap());
     }
     documents.insert("library.json".into(), manifest);
     app.session.install_library_source("review-demo", Arc::new(sources::NativeSource::load(&documents).unwrap())).unwrap();
@@ -138,6 +143,8 @@ fn adoption_fixture() -> Harness<'static, PcbApp> {
     click(&mut h, &label);
     click(&mut h, "Preview selected updates");
     wait_for_adoption_ui(&mut h, "Review selected updates");
+    h.get_by_label("Change reason: Error fix");
+    h.get_by_label("Correct the shared symbol title");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     h
 }

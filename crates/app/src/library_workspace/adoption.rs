@@ -21,7 +21,7 @@ struct CandidateRow {
 struct ChangeView {
     revision: u64,
     token: String,
-    lines: Vec<String>,
+    report: Arc<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +50,7 @@ pub(super) struct Review {
     list_revision: Option<u64>,
     candidates: Vec<CandidateRow>,
     selected: BTreeSet<String>,
+    change_page: usize,
     preview: Option<ChangeView>,
     result: Option<ChangeView>,
     pending: Option<(PendingKind, PanePreparation)>,
@@ -67,6 +68,7 @@ impl Clone for Review {
             selected: self.selected.clone(),
             preview: self.preview.clone(),
             result: self.result.clone(),
+            change_page: self.change_page,
             pending: None,
         }
     }
@@ -90,6 +92,7 @@ pub(super) fn start_discover(app: &mut PcbApp, ctx: &egui::Context) -> Result<Re
         selected: BTreeSet::new(),
         preview: None,
         result: None,
+        change_page: 0,
         pending: Some((PendingKind::Discover, pending)),
     })
 }
@@ -238,14 +241,16 @@ impl Review {
                 }
                 self.revision = app.session.revision();
                 self.preview = None;
-                self.result = Some(change_view(&report));
+                self.change_page = 0;
+                self.result = Some(change_view(report));
                 app.file_notice = None;
                 app.message = None;
                 app.views.sync(&app.session);
                 app.repaint_editors(ctx);
             }
             (PendingKind::Preview, Ok(report)) => {
-                self.preview = Some(change_view(&report));
+                self.change_page = 0;
+                self.preview = Some(change_view(report));
                 app.message = None;
             }
             (PendingKind::Discover, Err(error)) => {
@@ -272,7 +277,7 @@ impl Review {
         }
         if let Some(result) = &self.result {
             ui.heading("Library revisions adopted");
-            show_changes(ui, "library-adoption-result-rows", &result.lines);
+            show_changes(ui, &result.report, &mut self.change_page);
             // The pane closes when the revision changes, but a later local edit such as a color
             // change keeps it. Offer Undo only while the adoption is the next entry Undo restores.
             if !app.session.next_undo_is_authored() {
@@ -318,7 +323,7 @@ impl Review {
         let Some(preview) = self.preview.clone() else { return };
         ui.separator();
         ui.heading("Review selected updates");
-        show_changes(ui, "library-adoption-preview-rows", &preview.lines);
+        show_changes(ui, &preview.report, &mut self.change_page);
         if controls::button(ui, "Apply reviewed updates").clicked() {
             let params = json!({"instances":self.selected,"expected_revision":preview.revision,"preview":preview.token});
             self.start(app, ui.ctx(), PendingKind::Apply, params);
@@ -348,13 +353,40 @@ fn candidate_rows(list: &Value) -> Vec<CandidateRow> {
         .collect()
 }
 
-/// Precompute formatted change lines once when preview or apply finishes.
-fn change_view(report: &Value) -> ChangeView {
-    let mut lines = Vec::new();
-    for row in report["changes"].as_array().into_iter().flatten() {
+/// Keep the immutable review report shared between panes without copying all the notes on repaint.
+fn change_view(report: Value) -> ChangeView {
+    ChangeView {
+        revision: report["revision"].as_u64().unwrap_or(0),
+        token: report["preview"].as_str().unwrap_or_default().to_owned(),
+        report: Arc::new(report),
+    }
+}
+
+// Rows have variable height because notes and field values wrap. Directly index a fixed-size
+// page instead of laying out every change (including full notes) on each repaint.
+const CHANGES_PER_PAGE: usize = 8;
+
+/// Render one page of exact changes without truncating the source notes or field values.
+fn show_changes(ui: &mut egui::Ui, report: &Value, page: &mut usize) {
+    let Some(rows) = report["changes"].as_array().filter(|rows| !rows.is_empty()) else { return };
+    let page_count = rows.len().div_ceil(CHANGES_PER_PAGE);
+    *page = (*page).min(page_count - 1);
+    if page_count > 1 {
+        ui.horizontal(|ui| {
+            if controls::enabled_button(ui, *page > 0, "Previous change page").clicked() {
+                *page -= 1;
+            }
+            if controls::enabled_button(ui, *page + 1 < page_count, "Next change page").clicked() {
+                *page += 1;
+            }
+            ui.label(format!("Change page {} of {page_count}", *page + 1));
+        });
+    }
+    let start = *page * CHANGES_PER_PAGE;
+    for row in &rows[start..(start + CHANGES_PER_PAGE).min(rows.len())] {
         let text = |key: &str| row[key].as_str().unwrap_or_default();
         let pin = &row["to"];
-        lines.push(format!(
+        ui.label(format!(
             "{}: {}/{} r{} → r{}",
             text("reference"),
             pin["library"].as_str().unwrap_or_default(),
@@ -362,24 +394,68 @@ fn change_view(report: &Value) -> ChangeView {
             row["from"]["revision"],
             pin["revision"]
         ));
+        let change = &row["change"];
+        if let (Some(reason), Some(note)) = (change["reason"].as_str(), change["note"].as_str()) {
+            let label = match reason {
+                "specification" => "Specification",
+                "customer" => "Customer",
+                "obsolescence_sourcing" => "Obsolescence / sourcing",
+                "error_fix" => "Error fix",
+                "other" => "Other",
+                _ => reason,
+            };
+            ui.label(format!("Change reason: {label}"));
+            ui.label(note);
+        }
         for field in row["fields"].as_array().into_iter().flatten() {
             let text = |key: &str| field[key].as_str().unwrap_or_default();
-            lines.push(format!("{}: {} → {}", text("field"), text("before"), text("after")));
+            ui.label(format!("{}: {} → {}", text("field"), text("before"), text("after")));
         }
     }
-    ChangeView { revision: report["revision"].as_u64().unwrap_or(0), token: report["preview"].as_str().unwrap_or_default().to_owned(), lines }
 }
 
-/// Render only visible change lines inside a bounded viewport.
-fn show_changes(ui: &mut egui::Ui, id_salt: &str, lines: &[String]) {
-    if lines.is_empty() {
-        return;
-    }
-    let height = ui.text_style_height(&egui::TextStyle::Body);
-    let max_height = (ui.available_height() * 0.45).clamp(120., 280.);
-    egui::ScrollArea::vertical().id_salt(id_salt).max_height(max_height).show_rows(ui, height, lines.len(), |ui, range| {
-        for line in &lines[range] {
-            ui.label(line.as_str());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+
+    /// Exercise the shared preview/result renderer at the 4,096-instance limit with full notes.
+    #[test]
+    fn large_adoption_review_submits_only_the_current_page_of_notes() {
+        let note = |i: usize| format!("{i:04} {}", "x".repeat(1019));
+        let rows: Vec<_> = (0..4096)
+            .map(|i| {
+                json!({"reference":format!("R{i}"),"from":{"revision":1},"to":{"library":"demo","id":"resistor","revision":2},
+                       "change":{"reason":"other","note":note(i)}})
+            })
+            .collect();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1600., 1800.))
+            .build_ui_state(|ui, (report, page): &mut (Value, usize)| show_changes(ui, report, page), (json!({"changes":rows}), 0_usize));
+        harness.run();
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            harness.run();
         }
-    });
+        eprintln!("render 8 harness updates for 4,096 rows, 1,024 scalars per note: {:?}", started.elapsed());
+        harness.get_by_label("Change page 1 of 512");
+        for i in 0..8 {
+            harness.get_by_label(&note(i));
+        }
+        assert!(harness.query_by_label(&note(8)).is_none());
+        assert!(harness.query_by_label(&note(4095)).is_none());
+        harness.get_by_label("Next change page").click();
+        harness.run();
+        harness.get_by_label("Change page 2 of 512");
+        harness.get_by_label(&note(8));
+        assert!(harness.query_by_label(&note(0)).is_none());
+        harness.state_mut().1 = usize::MAX;
+        harness.run();
+        harness.get_by_label("Change page 512 of 512");
+        harness.get_by_label(&note(4095));
+        assert!(harness.get_by_label("Next change page").accesskit_node().is_disabled());
+    }
 }
