@@ -269,12 +269,15 @@ such as a color change, undo that edit first. A project or source change clears 
 open the review again to see the current state. A pending library folder
 operation temporarily prevents review and adoption in the desktop and live
 MCP editor; the pane then shows that refusal in place of the review button.
-On desktop, Preview and Apply prepare against a captured project and catalog
-on a worker. In the browser, the same preparation resumes in batches on later
-frames; headless sessions drain it synchronously. **Cancel preparation**, going
-to Home, or leaving the review discards its pending action without editing the
-project or replacing the last completed preview. Returning from Home does not
-restart an Apply. Preview does not edit the project and also runs in read-only
+On desktop, revision discovery, reload, Preview and Apply prepare against a
+captured project and catalog on a worker. In the browser, the same work-metered
+preparation resumes in bounded batches on later frames; headless sessions drain
+it synchronously. **Cancel preparation**, going to Home, collapsing or hiding
+the review pane, or leaving the review discards its pending action without
+editing the project or replacing the last completed list or preview. Returning
+from Home or restoring a collapsed pane does not restart or publish a canceled
+Apply. Preview and Apply both verify native save document-count and byte limits
+before publishing; Preview does not edit the project and also runs in read-only
 headless sessions.
 
 `library.preview_adoption` reviews the latest loaded symbol or generic-part root

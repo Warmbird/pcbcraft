@@ -1,9 +1,5 @@
 //! The Parts Library review uses the same transactions and results as MCP.
-use crate::PcbApp;
-#[cfg(target_arch = "wasm32")]
-use crate::adoption_work::BrowserPreparation as Preparation;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::adoption_work::Preparation;
+use crate::{PcbApp, adoption_work::PanePreparation};
 use pcbcraft_chrome::controls;
 use pcbcraft_engine::{
     Project,
@@ -15,17 +11,48 @@ use std::{
     sync::{Arc, Weak},
 };
 
+#[derive(Clone, Debug)]
+struct CandidateRow {
+    id: String,
+    label: String,
+}
+
+#[derive(Clone, Debug)]
+struct ChangeView {
+    revision: u64,
+    token: String,
+    lines: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingKind {
+    Discover,
+    Preview,
+    Apply,
+}
+
+impl PendingKind {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Discover => AVAILABLE_REVISIONS,
+            Self::Preview => PREVIEW_ADOPTION,
+            Self::Apply => APPLY_ADOPTION,
+        }
+    }
+}
+
 /// A pane-local list and its current review. A new list never retains an old confirmation.
 #[derive(Debug)]
 pub(super) struct Review {
     baseline: Weak<Project>,
     revision: u64,
     generation: u64,
-    list: Value,
+    list_revision: Option<u64>,
+    candidates: Vec<CandidateRow>,
     selected: BTreeSet<String>,
-    preview: Option<Value>,
-    result: Option<Value>,
-    pending: Option<(bool, Preparation)>,
+    preview: Option<ChangeView>,
+    result: Option<ChangeView>,
+    pending: Option<(PendingKind, PanePreparation)>,
 }
 
 impl Clone for Review {
@@ -35,7 +62,8 @@ impl Clone for Review {
             baseline: self.baseline.clone(),
             revision: self.revision,
             generation: self.generation,
-            list: self.list.clone(),
+            list_revision: self.list_revision,
+            candidates: self.candidates.clone(),
             selected: self.selected.clone(),
             preview: self.preview.clone(),
             result: self.result.clone(),
@@ -44,19 +72,25 @@ impl Clone for Review {
     }
 }
 
-/// Open a fresh list from the live project. This is a query, not an authored edit.
-pub(super) fn discover(app: &mut PcbApp) -> Result<Review, String> {
+/// Start asynchronous revision discovery from the live project. This is a query, not an edit.
+pub(super) fn start_discover(app: &mut PcbApp, ctx: &egui::Context) -> Result<Review, String> {
+    if let Some(reason) = refusal(app, ctx, AVAILABLE_REVISIONS) {
+        return Err(reason);
+    }
     let project = app.session.snapshot().ok_or("No project is open.")?;
-    let list = app.session.execute(AVAILABLE_REVISIONS, &Value::Null).map_err(|error| error.to_string())?;
+    let job = app.session.prepare_library_adoption(AVAILABLE_REVISIONS, Value::Null).map_err(|error| error.to_string())?;
+    let pending = PanePreparation::start(ctx, job)?;
+    ctx.request_repaint();
     Ok(Review {
         baseline: Arc::downgrade(&project),
         revision: app.session.revision(),
         generation: app.session.libraries().generation(),
-        list,
+        list_revision: None,
+        candidates: Vec::new(),
         selected: BTreeSet::new(),
         preview: None,
         result: None,
-        pending: None,
+        pending: Some((PendingKind::Discover, pending)),
     })
 }
 
@@ -79,33 +113,39 @@ pub(super) fn panel(ui: &mut egui::Ui, app: &mut PcbApp, state: &mut Option<Revi
         {
             app.message = Some(reason.into());
         }
+        if state.as_ref().is_some_and(Review::is_empty) {
+            *state = None;
+        }
         return state.is_some();
+    }
+    if state.as_ref().is_some_and(Review::is_empty) {
+        *state = None;
     }
     if state.is_none() {
         return false;
     }
+    let busy = state.as_ref().is_some_and(|review| review.pending.is_some());
     let mut close = false;
     let mut refresh = false;
     ui.horizontal(|ui| {
         close = controls::button(ui, "Back to Parts Library").clicked();
-        refresh = controls::button(ui, "Reload available revisions").clicked();
+        refresh = controls::enabled_button(ui, !busy, "Reload available revisions").clicked();
     });
     if close {
         *state = None;
         app.message = None;
         return false;
     }
-    if refresh {
-        match discover(app) {
-            Ok(review) => {
-                *state = Some(review);
-                app.message = None;
-            }
-            Err(error) => app.message = Some(error),
-        }
+    if refresh && let Some(review) = state.as_mut() {
+        review.start(app, ui.ctx(), PendingKind::Discover, Value::Null);
     }
-    let Some(review) = state else { return false };
-    egui::ScrollArea::vertical().id_salt("library-adoption-review").show(ui, |ui| review.show(ui, app));
+    if let Some(review) = state.as_mut() {
+        review.show(ui, app);
+    }
+    if state.as_ref().is_some_and(Review::is_empty) {
+        *state = None;
+        ui.ctx().request_repaint();
+    }
     true
 }
 
@@ -127,48 +167,48 @@ impl Review {
         self.pending.take().is_some()
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.list_revision.is_none() && self.result.is_none() && self.pending.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn select_all_for_test(&mut self) {
+        self.selected = self.candidates.iter().map(|row| row.id.clone()).collect();
+    }
+
     /// Take a ready result only while the pane and its command are still eligible.
     fn poll(&mut self, app: &mut PcbApp, ctx: &egui::Context) {
-        let Some((apply, pending)) = &mut self.pending else { return };
-        let apply = *apply;
-        let command = if apply { APPLY_ADOPTION } else { PREVIEW_ADOPTION };
+        let Some((kind, pending)) = &mut self.pending else { return };
+        let kind = *kind;
+        let command = kind.command();
         if let Some(reason) = refusal(app, ctx, command) {
             self.pending = None;
             app.message = Some(reason);
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let result = pending.poll();
-        #[cfg(target_arch = "wasm32")]
-        let result = pending.poll(ctx.cumulative_frame_nr());
-        let Some(result) = result else {
-            #[cfg(target_arch = "wasm32")]
-            ctx.request_repaint();
+        let Some(result) = pending.poll(ctx) else {
             return;
         };
         self.pending = None;
-        let report = result.map_err(|error| error.to_string()).and_then(|prepared| {
+        let report = result.and_then(|prepared| {
             app.session.commit_library_adoption::<pcbcraft_engine::CommandError>(prepared, || Ok(())).map_err(|error| error.to_string())
         });
-        self.finish(app, ctx, apply, report);
+        self.finish(app, ctx, kind, report);
         ctx.request_repaint();
     }
 
-    /// Capture this pane's selection; preparation starts on a desktop worker or later web frames.
-    fn start(&mut self, app: &mut PcbApp, ctx: &egui::Context, apply: bool, params: Value) {
-        let command = if apply { APPLY_ADOPTION } else { PREVIEW_ADOPTION };
+    /// Capture this pane's request; preparation starts on a desktop worker or later web frames.
+    fn start(&mut self, app: &mut PcbApp, ctx: &egui::Context, kind: PendingKind, params: Value) {
+        let command = kind.command();
         if let Some(reason) = refusal(app, ctx, command) {
             app.message = Some(reason);
             return;
         }
-        let pending = app.session.prepare_library_adoption(command, params).map_err(|error| error.to_string());
-        #[cfg(not(target_arch = "wasm32"))]
-        let pending = pending.and_then(|job| Preparation::start(ctx, job, |_| Ok(())).map_err(|error| error.to_string()));
-        #[cfg(target_arch = "wasm32")]
-        let pending = pending.map(|job| Preparation::start(ctx.cumulative_frame_nr(), job));
+        let pending =
+            app.session.prepare_library_adoption(command, params).map_err(|error| error.to_string()).and_then(|job| PanePreparation::start(ctx, job));
         match pending {
             Ok(pending) => {
-                self.pending = Some((apply, pending));
+                self.pending = Some((kind, pending));
                 app.message = None;
                 ctx.request_repaint();
             }
@@ -177,25 +217,41 @@ impl Review {
     }
 
     /// Keep the report tied to the revision it describes, and sync views only after an edit.
-    fn finish(&mut self, app: &mut PcbApp, ctx: &egui::Context, apply: bool, report: Result<Value, String>) {
-        match report {
-            Ok(report) if apply => {
+    fn finish(&mut self, app: &mut PcbApp, ctx: &egui::Context, kind: PendingKind, report: Result<Value, String>) {
+        match (kind, report) {
+            (PendingKind::Discover, Ok(report)) => {
+                if let Some(project) = app.session.snapshot() {
+                    self.baseline = Arc::downgrade(&project);
+                }
+                self.revision = app.session.revision();
+                self.generation = app.session.libraries().generation();
+                self.list_revision = report["revision"].as_u64();
+                self.candidates = candidate_rows(&report);
+                self.selected.clear();
+                self.preview = None;
+                self.result = None;
+                app.message = None;
+            }
+            (PendingKind::Apply, Ok(report)) => {
                 if let Some(project) = app.session.snapshot() {
                     self.baseline = Arc::downgrade(&project);
                 }
                 self.revision = app.session.revision();
                 self.preview = None;
-                self.result = Some(report);
+                self.result = Some(change_view(&report));
                 app.file_notice = None;
                 app.message = None;
                 app.views.sync(&app.session);
                 app.repaint_editors(ctx);
             }
-            Ok(report) => {
-                self.preview = Some(report);
+            (PendingKind::Preview, Ok(report)) => {
+                self.preview = Some(change_view(&report));
                 app.message = None;
             }
-            Err(error) => {
+            (PendingKind::Discover, Err(error)) => {
+                app.message = Some(error);
+            }
+            (PendingKind::Preview | PendingKind::Apply, Err(error)) => {
                 self.preview = None;
                 app.message = Some(error);
             }
@@ -204,8 +260,8 @@ impl Review {
 
     /// Accumulate the chosen instance IDs, then require explicit review before Apply.
     fn show(&mut self, ui: &mut egui::Ui, app: &mut PcbApp) {
-        if self.pending.is_some() {
-            ui.label("Preparing library adoption…");
+        if let Some((kind, _)) = &self.pending {
+            ui.label(if *kind == PendingKind::Discover { "Loading available revisions…" } else { "Preparing library adoption…" });
             if controls::button(ui, "Cancel preparation").clicked() {
                 self.pending = None;
                 ui.ctx().request_repaint();
@@ -216,7 +272,7 @@ impl Review {
         }
         if let Some(result) = &self.result {
             ui.heading("Library revisions adopted");
-            show_changes(ui, result);
+            show_changes(ui, "library-adoption-result-rows", &result.lines);
             // The pane closes when the revision changes, but a later local edit such as a color
             // change keeps it. Offer Undo only while the adoption is the next entry Undo restores.
             if !app.session.next_undo_is_authored() {
@@ -227,56 +283,78 @@ impl Review {
             }
             return;
         }
+        let Some(list_revision) = self.list_revision else { return };
         ui.heading("Available library revisions");
         ui.label("Choose instances to review their non-geometric updates.");
-        let mut count = 0;
-        for entry in self.list["instances"].as_array().into_iter().flatten() {
+        if self.candidates.is_empty() {
+            ui.label("No supported updates from loaded sources.");
+        } else {
+            let row_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
+            let max_height = (ui.available_height() * 0.4).clamp(120., 280.);
+            egui::ScrollArea::vertical().id_salt("library-adoption-candidates").max_height(max_height).show_rows(
+                ui,
+                row_height,
+                self.candidates.len(),
+                |ui, range| {
+                    for row in &self.candidates[range] {
+                        let mut checked = self.selected.contains(&row.id);
+                        if controls::checkbox(ui, &mut checked, row.label.as_str()).changed() {
+                            if checked {
+                                self.selected.insert(row.id.clone());
+                            } else {
+                                self.selected.remove(&row.id);
+                            }
+                            self.preview = None;
+                        }
+                    }
+                },
+            );
+        }
+        if controls::enabled_button(ui, !self.selected.is_empty(), "Preview selected updates").clicked() {
+            let params = json!({"instances":self.selected,"expected_revision":list_revision});
+            self.start(app, ui.ctx(), PendingKind::Preview, params);
+            return;
+        }
+        let Some(preview) = self.preview.clone() else { return };
+        ui.separator();
+        ui.heading("Review selected updates");
+        show_changes(ui, "library-adoption-preview-rows", &preview.lines);
+        if controls::button(ui, "Apply reviewed updates").clicked() {
+            let params = json!({"instances":self.selected,"expected_revision":preview.revision,"preview":preview.token});
+            self.start(app, ui.ctx(), PendingKind::Apply, params);
+        }
+    }
+}
+
+/// Extract supported candidate rows once on discovery completion so repaints stay O(visible rows).
+fn candidate_rows(list: &Value) -> Vec<CandidateRow> {
+    list["instances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
             let supported = entry["items"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .any(|item| item["status"] == "Update available" && matches!(item["pinned"]["kind"].as_str(), Some("symbol" | "part")));
             if !supported {
-                continue;
+                return None;
             }
-            let Some(id) = entry["part_instance"].as_str() else { continue };
-            count += 1;
-            let mut checked = self.selected.contains(id);
+            let id = entry["part_instance"].as_str()?;
             let reference = entry["reference"].as_str().unwrap_or(id);
-            if controls::checkbox(ui, &mut checked, format!("{reference} ({id})")).changed() {
-                if checked {
-                    self.selected.insert(id.to_owned());
-                } else {
-                    self.selected.remove(id);
-                }
-                self.preview = None;
-            }
-        }
-        if count == 0 {
-            ui.label("No supported updates from loaded sources.");
-        }
-        if controls::enabled_button(ui, !self.selected.is_empty(), "Preview selected updates").clicked() {
-            let params = json!({"instances":self.selected,"expected_revision":self.list["revision"]});
-            self.start(app, ui.ctx(), false, params);
-            return;
-        }
-        let Some(preview) = &self.preview else { return };
-        ui.separator();
-        ui.heading("Review selected updates");
-        show_changes(ui, preview);
-        if controls::button(ui, "Apply reviewed updates").clicked() {
-            let params = json!({"instances":self.selected,"expected_revision":preview["revision"],"preview":preview["preview"]});
-            self.start(app, ui.ctx(), true, params);
-        }
-    }
+            Some(CandidateRow { id: id.to_owned(), label: format!("{reference} ({id})") })
+        })
+        .collect()
 }
 
-/// Render exact pin changes and readable before/after fields from the command result.
-fn show_changes(ui: &mut egui::Ui, report: &Value) {
+/// Precompute formatted change lines once when preview or apply finishes.
+fn change_view(report: &Value) -> ChangeView {
+    let mut lines = Vec::new();
     for row in report["changes"].as_array().into_iter().flatten() {
         let text = |key: &str| row[key].as_str().unwrap_or_default();
         let pin = &row["to"];
-        ui.label(format!(
+        lines.push(format!(
             "{}: {}/{} r{} → r{}",
             text("reference"),
             pin["library"].as_str().unwrap_or_default(),
@@ -286,7 +364,22 @@ fn show_changes(ui: &mut egui::Ui, report: &Value) {
         ));
         for field in row["fields"].as_array().into_iter().flatten() {
             let text = |key: &str| field[key].as_str().unwrap_or_default();
-            ui.label(format!("{}: {} → {}", text("field"), text("before"), text("after")));
+            lines.push(format!("{}: {} → {}", text("field"), text("before"), text("after")));
         }
     }
+    ChangeView { revision: report["revision"].as_u64().unwrap_or(0), token: report["preview"].as_str().unwrap_or_default().to_owned(), lines }
+}
+
+/// Render only visible change lines inside a bounded viewport.
+fn show_changes(ui: &mut egui::Ui, id_salt: &str, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    let height = ui.text_style_height(&egui::TextStyle::Body);
+    let max_height = (ui.available_height() * 0.45).clamp(120., 280.);
+    egui::ScrollArea::vertical().id_salt(id_salt).max_height(max_height).show_rows(ui, height, lines.len(), |ui, range| {
+        for line in &lines[range] {
+            ui.label(line.as_str());
+        }
+    });
 }

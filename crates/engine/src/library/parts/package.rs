@@ -52,16 +52,115 @@ impl Package {
     }
     /// Require the exact footprint, every logical terminal and every physical pad, without inference.
     pub fn validate_definitions(&self, symbol: &SymbolDefinition, footprint: &crate::board::definition::FootprintDefinition) -> Result<(), String> {
-        self.validate()?;
+        let terminals: BTreeSet<&str> = symbol.pins.iter().map(|pin| pin.number.as_str()).collect();
+        self.validate_with_terminals(&terminals, footprint)
+    }
+
+    /// Validate against a caller-shared terminal set so multi-package parts do not rebuild it per package.
+    pub(crate) fn validate_with_terminals(
+        &self,
+        terminals: &BTreeSet<&str>,
+        footprint: &crate::board::definition::FootprintDefinition,
+    ) -> Result<(), String> {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+        let meter = crate::library::sources::WorkMeter::unlimited();
+        let mut future = std::pin::pin!(self.validate_definitions_cooperative(terminals, footprint, &meter));
+        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err("Synchronous package validation did not complete.".into()),
+        }
+    }
+
+    /// Work-metered package validation: checks the exact same invariants as [`Self::validate_definitions`]
+    /// while yielding between bounded chunks of terminals and pads.
+    pub(crate) async fn validate_definitions_cooperative(
+        &self,
+        terminals: &BTreeSet<&str>,
+        footprint: &crate::board::definition::FootprintDefinition,
+        meter: &crate::library::sources::WorkMeter,
+    ) -> Result<(), String> {
+        crate::library::check_text("package name", &self.name, 64)?;
+        self.footprint.validate()?;
+        if self.mapping.len() > MAX_TERMINALS {
+            return Err(format!("A package's `mapping` holds at most {MAX_TERMINALS} terminal entries, not {}.", self.mapping.len()));
+        }
+        if self.unconnected_pads.len() > MAX_PADS {
+            return Err(format!("A package's `unconnected_pads` holds at most {MAX_PADS} pads, not {}.", self.unconnected_pads.len()));
+        }
+        let mut pads = BTreeSet::new();
+        let mut pending = 0usize;
+        for (terminal, numbers) in &self.mapping {
+            crate::library::check_pin_number(terminal)?;
+            if numbers.is_empty() || numbers.len() > MAX_PADS {
+                return Err(format!("A package's `mapping` for terminal {terminal} requires 1–{MAX_PADS} pads, not {}.", numbers.len()));
+            }
+            pending += 1;
+            for pad in numbers {
+                crate::library::check_pin_number(pad)?;
+                if !pads.insert(pad.as_str()) {
+                    return Err(format!("Pad {pad} is mapped more than once."));
+                }
+                pending += 1;
+                if pending >= 32 {
+                    meter.charge(pending).await;
+                    pending = 0;
+                }
+            }
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+        for pad in &self.unconnected_pads {
+            crate::library::check_pin_number(pad)?;
+            if !pads.insert(pad.as_str()) {
+                return Err(format!("Pad {pad} cannot be both mapped and unconnected, or repeated."));
+            }
+            pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+        if pending > 0 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+        if pads.len() > MAX_PADS {
+            return Err(format!("A package has at most {MAX_PADS} pads, not {}.", pads.len()));
+        }
         if self.footprint != (Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision }) {
             return Err("Package footprint identity/revision does not match.".into());
         }
-        let terminals: BTreeSet<_> = symbol.pins.iter().map(|pin| &pin.number).collect();
-        if terminals != self.mapping.keys().collect() {
+        if self.mapping.len() != terminals.len() {
             return Err("Package must map every symbol terminal exactly once.".into());
         }
-        let assigned: BTreeSet<_> = self.mapping.values().flatten().chain(&self.unconnected_pads).collect();
-        if assigned != footprint.pads.iter().map(|pad| &pad.number).collect() {
+        for terminal in self.mapping.keys() {
+            if !terminals.contains(terminal.as_str()) {
+                return Err("Package must map every symbol terminal exactly once.".into());
+            }
+            pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+        let mut footprint_pads = BTreeSet::new();
+        for pad in &footprint.pads {
+            footprint_pads.insert(pad.number.as_str());
+            pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+        if pending > 0 {
+            meter.charge(pending).await;
+        }
+        if pads != footprint_pads {
             return Err("Package must account for every footprint pad, mapped or explicitly unconnected.".into());
         }
         Ok(())

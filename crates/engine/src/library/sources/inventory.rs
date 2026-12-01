@@ -1,9 +1,12 @@
 //! Read-only inventory of the exact native dependencies carried by one project.
-use super::{Catalog, Definition, Item, Key, Kind, ResolvedPart, matches_pinned};
+use super::{
+    Catalog, Definition, Item, Key, Kind, ResolvedPart, WorkMeter, matches_pinned, same_definition_cooperative, same_part_cooperative,
+    same_saved_symbol_cooperative,
+};
 use crate::{Project, board::definition::FootprintDefinition, library::parts::Reference};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 #[cfg(test)]
 mod tests;
@@ -31,33 +34,35 @@ impl Inventory {
             future::Future,
             task::{Context, Poll, Waker},
         };
-        let mut collect = std::pin::pin!(Self::collect(project, async || {}));
+        let meter = WorkMeter::unlimited();
+        let mut collect = std::pin::pin!(Self::collect_cooperative(project, &meter));
         match collect.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(result) => result,
             Poll::Pending => Err("Synchronous library inventory did not complete".into()),
         }
     }
 
-    /// The same pin validation can be drained synchronously or yield between individual records.
-    pub(super) async fn collect(project: &Project, mut checkpoint: impl AsyncFnMut()) -> Result<Self, String> {
+    /// The same pin validation can be drained synchronously or yield in work-metered chunks
+    /// without eagerly canonicalizing large definitions into JSON trees.
+    pub(super) async fn collect_cooperative(project: &Project, meter: &WorkMeter) -> Result<Self, String> {
         let mut inventory = Self::default();
         for component in project.components() {
-            checkpoint().await;
+            meter.charge(1).await;
             let used_by = component.reference();
-            inventory.insert(Definition::Symbol(component.definition.clone()), used_by)?;
+            inventory.insert_cooperative(Definition::Symbol(component.definition.clone()), used_by, meter).await?;
             if let Some(selection) = &component.part {
                 let resolved = &selection.resolved;
                 inventory.parts.insert(resolved.definition.reference(), resolved.clone());
-                inventory.insert(Definition::Part(resolved.definition.clone()), used_by)?;
+                inventory.insert_cooperative(Definition::Part(resolved.definition.clone()), used_by, meter).await?;
                 if let Some(category) = &resolved.category {
-                    inventory.insert(Definition::Category(category.clone()), used_by)?;
+                    inventory.insert_cooperative(Definition::Category(category.clone()), used_by, meter).await?;
                 }
                 for footprint in resolved.footprints.values() {
-                    checkpoint().await;
-                    inventory.insert(Definition::Footprint(footprint.clone()), used_by)?;
+                    meter.charge(1).await;
+                    inventory.insert_cooperative(Definition::Footprint(footprint.clone()), used_by, meter).await?;
                 }
                 if let Some(manufacturer) = &selection.manufacturer {
-                    inventory.insert(Definition::ManufacturerPart(manufacturer.clone()), used_by)?;
+                    inventory.insert_cooperative(Definition::ManufacturerPart(manufacturer.clone()), used_by, meter).await?;
                 }
             }
         }
@@ -66,25 +71,25 @@ impl Inventory {
             (&project.board.assignments, &project.board.definitions),
         ] {
             for assignment in assignments.values() {
-                checkpoint().await;
+                meter.charge(1).await;
                 let definition = definitions.get(&assignment.key()).ok_or("Missing pinned package definition")?;
                 let reference = project.components.get(&assignment.component).map(|component| component.reference()).unwrap_or("Board");
-                inventory.insert(Definition::Footprint(definition.clone()), reference)?;
+                inventory.insert_cooperative(Definition::Footprint(definition.clone()), reference, meter).await?;
             }
         }
         for footprint in project.board.footprints() {
-            checkpoint().await;
+            meter.charge(1).await;
             if let Some(key) = footprint.key() {
                 let definition = project.board.definitions.get(&key).ok_or("Missing pinned board footprint")?;
                 let reference = project.components.get(&footprint.component).map(|component| component.reference()).unwrap_or("Retained on board");
-                inventory.insert(Definition::Footprint(definition.clone()), reference)?;
+                inventory.insert_cooperative(Definition::Footprint(definition.clone()), reference, meter).await?;
             }
         }
         if let Some(baseline) = &project.board.baseline {
             for key in baseline.package_keys() {
-                checkpoint().await;
+                meter.charge(1).await;
                 let definition = project.board.definitions.get(&key).ok_or("Missing accepted board package")?;
-                inventory.insert(Definition::Footprint(definition.clone()), "Accepted board history")?;
+                inventory.insert_cooperative(Definition::Footprint(definition.clone()), "Accepted board history", meter).await?;
             }
         }
         Ok(inventory)
@@ -138,7 +143,7 @@ impl Inventory {
                 (Definition::Part(pinned), Definition::Part(source)) => {
                     pinned == source || catalog.resolve_part(&source.reference()).is_ok_and(|resolved| &resolved.definition == pinned)
                 }
-                _ => item.canonical == candidate.canonical,
+                _ => item.definition == candidate.definition,
             };
             if !matches {
                 return "Conflict";
@@ -153,8 +158,67 @@ impl Inventory {
         }
     }
 
-    /// Canonicalize each unique address once; reject ambiguous pins instead of picking a winner.
+    /// Cooperative equivalent of [`Self::status`]: compares large definitions and resolves parts
+    /// in work-metered chunks so browser frames and cancellation stay responsive.
+    pub(super) async fn status_cooperative(&self, item: &Item, catalog: &Catalog, meter: &WorkMeter) -> &'static str {
+        meter.charge(1).await;
+        if item.key.library.starts_with("project-") {
+            return "Project-only";
+        }
+        if catalog.conflicting(&item.key) {
+            return "Conflict";
+        }
+        let mut first = item.key.clone();
+        first.revision = 0;
+        let mut last = item.key.clone();
+        last.revision = u32::MAX;
+        let highest = catalog.index.range(first..=last).next_back().map_or(0, |(key, _)| key.revision);
+        let exact = catalog.index.get(&item.key).and_then(|(source, index)| catalog.sources.get(source)?.items.get(*index));
+        if let Some(candidate) = exact {
+            let matches = match (&item.definition, &candidate.definition) {
+                (Definition::Symbol(pinned), Definition::Symbol(source)) => {
+                    same_saved_symbol_cooperative(pinned, source, pinned.provenance.is_some(), meter).await
+                }
+                (Definition::Part(pinned), Definition::Part(source)) => {
+                    if same_part_cooperative(pinned, source, false, meter).await {
+                        true
+                    } else if let Ok(resolved) = catalog.resolve_part_cooperative(&source.reference(), meter).await {
+                        same_part_cooperative(&resolved.definition, pinned, false, meter).await
+                    } else {
+                        false
+                    }
+                }
+                _ => same_definition_cooperative(&item.definition, &candidate.definition, false, meter).await,
+            };
+            if !matches {
+                return "Conflict";
+            }
+        }
+        if highest > item.key.revision {
+            "Update available"
+        } else if exact.is_some() {
+            "Matches source"
+        } else {
+            "Source unavailable"
+        }
+    }
+
+    /// Record each unique address once; reject ambiguous pins without eager JSON canonicalization.
+    #[cfg(test)]
     fn insert(&mut self, definition: Definition, used_by: &str) -> Result<(), String> {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+        let meter = WorkMeter::unlimited();
+        let mut future = std::pin::pin!(self.insert_cooperative(definition, used_by, &meter));
+        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err("Synchronous inventory insert did not complete".into()),
+        }
+    }
+
+    async fn insert_cooperative(&mut self, definition: Definition, used_by: &str, meter: &WorkMeter) -> Result<(), String> {
         let key = match &definition {
             Definition::Symbol(value) => Key { library: value.library.clone(), kind: Kind::Symbol, id: value.id.clone(), revision: value.revision() },
             Definition::Footprint(value) => {
@@ -169,30 +233,33 @@ impl Inventory {
             }
         };
         if let Some(entry) = self.entries.get_mut(&key) {
-            if entry.item.definition != definition {
+            if !same_definition_cooperative(&entry.item.definition, &definition, false, meter).await {
                 return Err("Conflicting definitions in project inventory".into());
             }
             entry.used_by.insert(used_by.into());
             return Ok(());
         }
-        let (name, license, canonical) = match &definition {
+        let (name, license) = match &definition {
             Definition::Symbol(value) => {
                 if let Some(provenance) = &value.provenance {
                     self.names.entry(value.library.clone()).or_insert_with(|| provenance.library_name.clone());
                 }
-                (
-                    &value.name,
-                    value.provenance.as_ref().map(|p| p.license.clone()).unwrap_or_default(),
-                    serde_json::to_value(super::saved_copy(value)),
-                )
+                (&value.name, value.provenance.as_ref().map(|p| p.license.clone()).unwrap_or_default())
             }
-            Definition::Footprint(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
-            Definition::Part(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
-            Definition::Category(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
-            Definition::ManufacturerPart(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
+            Definition::Footprint(value) => (&value.name, value.license.clone()),
+            Definition::Part(value) => (&value.name, value.license.clone()),
+            Definition::Category(value) => (&value.name, value.license.clone()),
+            Definition::ManufacturerPart(value) => (&value.name, value.license.clone()),
         };
-        let canonical = canonical.map_err(|error| error.to_string())?;
-        let item = Item { key: key.clone(), name: name.clone(), license, file: String::new(), definition, canonical };
+        let item = Item {
+            key: key.clone(),
+            name: name.clone(),
+            license,
+            file: String::new(),
+            definition,
+            canonical: OnceLock::new(),
+            digest: OnceLock::new(),
+        };
         self.entries.insert(key, Entry { item, used_by: BTreeSet::from([used_by.into()]) });
         Ok(())
     }

@@ -33,7 +33,7 @@ enum Action {
 impl PcbApp {
     /// Hide the main editors and cancel work whose owner and Cancel control will be hidden.
     pub(super) fn show_home(&mut self) {
-        self.views.cancel_home_adoption();
+        self.views.cancel_hidden_adoption(true);
         self.home = true;
         self.views.suspend();
     }

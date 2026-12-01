@@ -1,12 +1,15 @@
-//! Prepare one all-or-nothing edit for a selection of non-geometric library updates.
-use super::{Catalog, Inventory, Key, Kind, inspect_revision, latest_key};
-use crate::library::sources::{APPLY_ADOPTION, PREVIEW_ADOPTION};
+//! Prepare revision discovery and one all-or-nothing edit for selected non-geometric library updates.
+use super::{
+    super::{WorkMeter, same_definition_cooperative, same_footprint_cooperative, same_part_cooperative, same_saved_symbol_cooperative},
+    Catalog, Inventory, Key, Kind, RootReport, inspect_cooperative, inspect_revision_cooperative,
+};
+use crate::library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION};
 use crate::{CommandError, ParamKind, Project, Session, board::assignment::component_id, part_instances::Selection, schematic::SymbolDefinition};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    future::{Future, poll_fn},
+    future::Future,
     pin::Pin,
     sync::{
         Arc, Weak,
@@ -15,10 +18,22 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+/// Default work-unit budget per cooperative step (browser frame or worker cancellation check).
+/// Units reflect actual work (pins, pads, packages, components, or 64-byte save chunks) rather
+/// than bare checkpoint counts.
+pub const WORK_BUDGET: usize = 2_048;
+
 /// A generic part keeps its exact dependency closure; a plain symbol replaces its drawing pin.
 enum Replacement {
     Part(Selection),
     Symbol(Arc<SymbolDefinition>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobKind {
+    Discover,
+    Preview,
+    Apply,
 }
 
 /// Bounded confirmation state for the latest review in this session, not part of an authored snapshot.
@@ -57,7 +72,7 @@ fn stale(reason: &str) -> CommandError {
     CommandError::InvalidParams(format!("Stale library adoption preview: {reason}; preview again."))
 }
 
-/// A captured session and proposal. Creating it does not visit any project records.
+/// A captured session and proposal. Creating it does not visit any project or catalog records.
 pub struct AdoptionJob {
     project: Option<Arc<Project>>,
     catalog: Arc<Catalog>,
@@ -66,7 +81,7 @@ pub struct AdoptionJob {
     revision: u64,
     previous_review: Option<Arc<Preview>>,
     params: Value,
-    apply: bool,
+    kind: JobKind,
 }
 
 /// Opaque output: only the session that captured it can publish it.
@@ -77,52 +92,58 @@ pub struct PreparedAdoption {
 }
 
 enum Update {
+    Discover,
     Review(Arc<Preview>),
     Edit(Arc<Project>),
 }
 
 type PreparationFuture = Pin<Box<dyn Future<Output = Result<PreparedAdoption, CommandError>> + Send>>;
 
-/// A resumable adoption consumed by either a native worker or the browser frame loop.
-/// Every suspension is a work boundary, not a wait on I/O or an executor.
+/// A resumable discovery or adoption consumed by either a native worker or the browser frame loop.
+/// Every suspension is a work-weighted boundary, not a wait on I/O or an executor.
 pub struct AdoptionPreparation {
+    meter: WorkMeter,
     future: Option<PreparationFuture>,
 }
 
 impl AdoptionPreparation {
     /// Run at most `budget` work units. The owner never gets a publishable result after cancel.
     pub fn step(&mut self, budget: usize, cancel: &AtomicBool) -> Poll<Result<PreparedAdoption, CommandError>> {
-        let mut cx = Context::from_waker(Waker::noop());
         let canceled = || CommandError::Unavailable("Library adoption preparation canceled.".into());
-        for _ in 0..budget {
-            if cancel.load(Ordering::Relaxed) {
-                self.future = None;
-                return Poll::Ready(Err(canceled()));
-            }
-            let Some(future) = &mut self.future else {
-                return Poll::Ready(Err(CommandError::Unavailable("Library adoption preparation already ended.".into())));
-            };
-            if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
-                self.future = None;
-                return Poll::Ready(if cancel.load(Ordering::Relaxed) { Err(canceled()) } else { result });
-            }
+        if cancel.load(Ordering::Relaxed) {
+            self.future = None;
+            return Poll::Ready(Err(canceled()));
+        }
+        if budget == 0 {
+            return Poll::Pending;
+        }
+        let Some(future) = &mut self.future else {
+            return Poll::Ready(Err(CommandError::Unavailable("Library adoption preparation already ended.".into())));
+        };
+        self.meter.set_budget(budget);
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+            self.future = None;
+            return Poll::Ready(if cancel.load(Ordering::Relaxed) { Err(canceled()) } else { result });
+        }
+        if cancel.load(Ordering::Relaxed) {
+            self.future = None;
+            return Poll::Ready(Err(canceled()));
         }
         Poll::Pending
     }
 }
 
-async fn checkpoint() {
-    let mut yielded = false;
-    poll_fn(|_| if std::mem::replace(&mut yielded, true) { Poll::Ready(()) } else { Poll::Pending }).await;
-}
-
 impl Session {
     /// Capture the input without scanning project or catalog records. The worker validates
-    /// the command parameters and prepares the report and replacement project.
+    /// the command parameters and prepares the discovery report, review or replacement project.
     pub fn prepare_library_adoption(&self, id: &str, params: Value) -> Result<AdoptionJob, CommandError> {
-        if !matches!(id, PREVIEW_ADOPTION | APPLY_ADOPTION) {
-            return Err(CommandError::Unknown(id.into()));
-        }
+        let kind = match id {
+            AVAILABLE_REVISIONS => JobKind::Discover,
+            PREVIEW_ADOPTION => JobKind::Preview,
+            APPLY_ADOPTION => JobKind::Apply,
+            _ => return Err(CommandError::Unknown(id.into())),
+        };
         self.authorize_command(id)?;
         self.refuse_stale(id, &params)?;
         Ok(AdoptionJob {
@@ -133,7 +154,7 @@ impl Session {
             revision: self.revision(),
             previous_review: self.adoption_preview.clone(),
             params,
-            apply: id == APPLY_ADOPTION,
+            kind,
         })
     }
 
@@ -166,16 +187,19 @@ impl Session {
         if !Arc::ptr_eq(&job.catalog, &self.libraries) {
             return Err(stale("library sources changed during preparation").into());
         }
-        let same_review = match (&job.previous_review, &self.adoption_preview) {
-            (None, None) => true,
-            (Some(before), Some(now)) => Arc::ptr_eq(before, now),
-            _ => false,
-        };
-        if !same_review {
-            return Err(stale("review changed during preparation").into());
+        if !matches!(prepared.update, Update::Discover) {
+            let same_review = match (&job.previous_review, &self.adoption_preview) {
+                (None, None) => true,
+                (Some(before), Some(now)) => Arc::ptr_eq(before, now),
+                _ => false,
+            };
+            if !same_review {
+                return Err(stale("review changed during preparation").into());
+            }
         }
         authorize()?;
         match prepared.update {
+            Update::Discover => {}
             Update::Review(review) => self.adoption_preview = Some(review),
             Update::Edit(project) => {
                 // No numeric identity was introduced; the source revision already covers them.
@@ -205,28 +229,40 @@ impl PreparedAdoption {
 
 impl AdoptionJob {
     fn command(&self) -> &'static str {
-        if self.apply { APPLY_ADOPTION } else { PREVIEW_ADOPTION }
+        match self.kind {
+            JobKind::Discover => AVAILABLE_REVISIONS,
+            JobKind::Preview => PREVIEW_ADOPTION,
+            JobKind::Apply => APPLY_ADOPTION,
+        }
     }
 
     /// Set up a continuation without visiting any input records.
     pub fn into_preparation(self) -> AdoptionPreparation {
-        AdoptionPreparation { future: Some(Box::pin(self.prepare())) }
+        let meter = WorkMeter::default();
+        let future = Box::pin(self.prepare(meter.clone()));
+        AdoptionPreparation { meter, future: Some(future) }
     }
 
-    /// Native and headless callers drain the same bounded preparation as browser frames.
+    /// Native and headless callers drain the same work-weighted preparation as browser frames.
     pub fn run(self, cancel: &AtomicBool) -> Result<PreparedAdoption, CommandError> {
         let mut preparation = self.into_preparation();
         loop {
-            if let Poll::Ready(result) = preparation.step(64, cancel) {
+            if let Poll::Ready(result) = preparation.step(WORK_BUDGET, cancel) {
                 return result;
             }
         }
     }
 
-    async fn prepare(self) -> Result<PreparedAdoption, CommandError> {
-        checkpoint().await;
+    async fn prepare(self, meter: WorkMeter) -> Result<PreparedAdoption, CommandError> {
+        meter.charge(1).await;
         let id = self.command();
         let command = crate::command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
+        if self.kind == JobKind::Discover {
+            crate::check_params(command, &self.params)?;
+            let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+            let report = inspect_cooperative(project, &self.catalog, self.revision, &meter).await.map_err(CommandError::InvalidParams)?;
+            return Ok(PreparedAdoption { job: self, update: Update::Discover, report });
+        }
         let empty = serde_json::Map::new();
         let given = crate::check_param_object(command, &self.params, &empty)?;
         let mut unique = BTreeSet::new();
@@ -236,7 +272,7 @@ impl AdoptionJob {
                 let invalid = || CommandError::InvalidParams("`instances` must contain unique component IDs within the symbol limit".into());
                 let rows = value.as_array().filter(|rows| (1..=crate::MAX_SYMBOLS).contains(&rows.len())).ok_or_else(invalid)?;
                 for row in rows {
-                    checkpoint().await;
+                    meter.charge(1).await;
                     if !unique.insert(component_id(row).ok_or_else(invalid)?) {
                         return Err(invalid());
                     }
@@ -248,48 +284,55 @@ impl AdoptionJob {
         let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let mut ids = Vec::with_capacity(unique.len());
         for id in unique {
-            checkpoint().await;
+            meter.charge(1).await;
             ids.push(id);
         }
         let generation = self.catalog.generation();
-        let reviewed = if self.apply {
+        let reviewed = if self.kind == JobKind::Apply {
             let preview = self.previous_review.as_ref().ok_or_else(|| stale("no review is pending in this session"))?;
             preview.check(&self.params["preview"], project, self.revision, generation, &ids)?;
             Some(preview)
         } else {
             None
         };
-        let (candidate, changes, content) = prepare_project(project, &self.catalog, &ids).await.map_err(CommandError::InvalidParams)?;
-        checkpoint().await;
+        let (candidate, changes, content) = prepare_project(project, &self.catalog, &ids, &meter).await.map_err(CommandError::InvalidParams)?;
+        meter.charge(1).await;
         let (token, update, revision) = if let Some(preview) = reviewed {
             if preview.content != content {
                 return Err(stale("candidate content changed after review"));
             }
-            (preview.token.clone(), Update::Edit(Arc::new(candidate)), self.revision + 1)
+            (preview.token.clone(), Update::Edit(candidate), self.revision + 1)
         } else {
             let token = format!("{:x}", Sha256::digest(crate::fresh_id()?.as_bytes()));
             let preview =
                 Preview { token: token.clone(), project: Arc::downgrade(project), revision: self.revision, generation, instances: ids, content };
             (token, Update::Review(Arc::new(preview)), self.revision)
         };
-        let mut report = json!({"project":project.id(),"revision":revision,"catalog_generation":generation,"preview":token,"applied":self.apply});
+        let mut report = json!({
+            "project": project.id(),
+            "revision": revision,
+            "catalog_generation": generation,
+            "preview": token,
+            "applied": self.kind == JobKind::Apply
+        });
         report["changes"] = Value::Array(changes);
         Ok(PreparedAdoption { job: self, update, report })
     }
 }
 
 /// Derive an immutable replacement plan before touching even a candidate snapshot. Reject the
-/// entire batch if a selection cannot be adopted or if its final project pins disagree.
-async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64]) -> Result<(Project, Vec<Value>, String), String> {
-    let inventory = Inventory::collect(project, async || checkpoint().await).await?;
+/// entire batch if a selection cannot be adopted, if its final project pins disagree, or if the
+/// post-edit project would exceed native save document-count or byte limits.
+async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], meter: &WorkMeter) -> Result<(Arc<Project>, Vec<Value>, String), String> {
+    let inventory = Inventory::collect_cooperative(project, meter).await?;
     let mut replacements = BTreeMap::new();
     let mut changes = Vec::with_capacity(ids.len());
     let mut digest = Sha256::new();
     digest.update(b"[");
-    // Many instances usually share a few pinned roots; discover each root once, as `inspect` does.
-    let mut discoveries: BTreeMap<Key, Value> = BTreeMap::new();
+    // Many instances usually share a few pinned roots; discover and resolve each exact root once.
+    let mut discoveries: BTreeMap<Key, RootReport<'_>> = BTreeMap::new();
     for &id in ids {
-        checkpoint().await;
+        meter.charge(1).await;
         let instance = project.components.get(&id).ok_or_else(|| format!("No part instance component-{id}."))?;
         let key = if let Some(selection) = &instance.part {
             let part = &selection.resolved.definition;
@@ -298,36 +341,51 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64]) -> R
             let symbol = &instance.definition;
             Key { library: symbol.library.clone(), kind: Kind::Symbol, id: symbol.id.clone(), revision: symbol.revision() }
         };
-        let discovery: &Value = match discoveries.entry(key.clone()) {
+        let discovery: &RootReport<'_> = match discoveries.entry(key.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let pinned = inventory.item(entry.key()).ok_or("Missing pinned update root.")?;
-                entry.insert(inspect_revision(&inventory, pinned, catalog))
+                let inspected = inspect_revision_cooperative(&inventory, pinned, catalog, meter).await;
+                entry.insert(inspected)
             }
         };
         let invalid = |reason: &str| format!("{} ({}): {reason}", instance.reference(), instance.id());
-        if discovery["status"] != "Update available" {
-            return Err(invalid(discovery["diagnostic"].as_str().or_else(|| discovery["status"].as_str()).unwrap_or("No update available.")));
+        if discovery.status != "Update available" {
+            return Err(invalid(
+                discovery.value["diagnostic"].as_str().or_else(|| discovery.value["status"].as_str()).unwrap_or("No update available."),
+            ));
         }
-        let target = latest_key(&key, catalog).ok_or("No loaded revision to adopt.")?;
+        let target = discovery.latest.ok_or("No loaded revision to adopt.")?;
         let loaded = catalog.item(target)?;
         if let Some(existing) = inventory.item(target)
-            && existing.canonical != loaded.canonical
+            && !same_definition_cooperative(&existing.definition, &loaded.definition, false, meter).await
         {
             return Err(invalid("Candidate content conflicts with another project pin at that address."));
         }
         let (replacement, fields) = if let Some(selection) = &instance.part {
             let part = loaded.part().ok_or("The candidate is not a generic part.")?;
-            let resolved = catalog.resolve_part(&part.reference())?;
+            let resolved = match discovery.resolved {
+                Some(resolved) => resolved,
+                None => catalog.resolve_part_cooperative(&part.reference(), meter).await?,
+            };
             let old = &selection.resolved;
-            let mut comparable = (*part).clone();
-            comparable.name.clone_from(&old.definition.name);
-            comparable.revision = old.definition.revision;
-            if comparable != *old.definition
-                || resolved.symbol != old.symbol
-                || resolved.category != old.category
-                || resolved.footprints != old.footprints
-            {
+            let same_part = same_part_cooperative(&part, &old.definition, true, meter).await;
+            let same_symbol = match (&resolved.symbol, &old.symbol) {
+                (None, None) => true,
+                (Some(a), Some(b)) => same_saved_symbol_cooperative(a, b, true, meter).await,
+                _ => false,
+            };
+            let same_category = resolved.category == old.category;
+            let mut same_footprints = resolved.footprints.len() == old.footprints.len();
+            if same_footprints {
+                for ((ka, fa), (kb, fb)) in resolved.footprints.iter().zip(&old.footprints) {
+                    if ka != kb || !same_footprint_cooperative(fa, fb, meter).await {
+                        same_footprints = false;
+                        break;
+                    }
+                }
+            }
+            if !same_part || !same_symbol || !same_category || !same_footprints {
                 return Err(invalid("The update changes part semantics or exact dependencies; only a name change is supported."));
             }
             if selection.manufacturer.is_some() {
@@ -340,14 +398,14 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64]) -> R
         } else {
             let next = loaded.symbol().ok_or("The candidate is not a symbol.")?;
             let old = &instance.definition;
-            if !same_symbol_structure(old, &next) {
+            if !same_symbol_structure_cooperative(old, &next, meter).await {
                 return Err(invalid("The update changes symbol structure or electrical semantics; only name and default value are supported."));
             }
             let fields = changed_text([("name", &old.name, &next.name), ("default_value", &old.value, &next.value)]);
             (Replacement::Symbol(next), fields)
         };
         let change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
-            "digest":discovery["latest_digest"],"fields":fields});
+            "digest":discovery.value["latest_digest"],"fields":fields});
         if !changes.is_empty() {
             digest.update(b",");
         }
@@ -361,12 +419,12 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64]) -> R
     // An adoption can only change definitions whose placements, terminal bindings and exact
     // electrical dependencies were proven equal above. No board, zone, teardrop, group, marker,
     // layout, ID or registry input changes; do not rebuild or revalidate their graphs. Validate
-    // the complete new pin closure instead, before handing a candidate to the common publisher.
+    // the complete new pin closure and native save bounds before handing a candidate to the publisher.
     let mut candidate = project.clone();
     let mut components = BTreeMap::new();
     let mut drawings = BTreeMap::new();
     for (&id, original) in project.components.iter() {
-        checkpoint().await;
+        meter.charge(1).await;
         let mut component = original.clone();
         match replacements.remove(&id) {
             Some(Replacement::Part(selection)) => component.part = Some(selection),
@@ -383,12 +441,12 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64]) -> R
         candidate.named_graph = Arc::default();
         let mut sheets = Vec::with_capacity(project.sheets.len());
         for original in project.sheets.iter() {
-            checkpoint().await;
+            meter.charge(1).await;
             let mut sheet = original.clone();
             let mut symbols = Vec::with_capacity(sheet.symbols.len());
             let mut changed = false;
             for placement in original.symbols.iter() {
-                checkpoint().await;
+                meter.charge(1).await;
                 let mut placement = placement.clone();
                 if let Some(symbol) = drawings.get(&placement.component) {
                     placement.definition = symbol.clone();
@@ -405,21 +463,76 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64]) -> R
         candidate.sheets = Arc::new(sheets);
     }
     drop(inventory);
-    Inventory::collect(&candidate, async || checkpoint().await).await?;
+    let candidate = Arc::new(candidate);
+    Inventory::collect_cooperative(&candidate, meter).await?;
+    // Verify exact native save document count (4,096) and byte limits (16 MiB/doc, 48 MiB total)
+    // incrementally so Preview and Apply agree and never publish an unsavable project.
+    let mut encoder = crate::persistence::DocumentsEncoder::new(candidate.clone());
+    loop {
+        let (finished, delta_bytes) = encoder.step_metered()?;
+        meter.charge(1 + delta_bytes / 64).await;
+        if finished {
+            break;
+        }
+    }
     Ok((candidate, changes, content))
 }
 
 /// Require structural and semantic equality aside from the revision, name and default value.
 /// Even a default change leaves the instance's already-authored value alone.
-fn same_symbol_structure(old: &SymbolDefinition, next: &SymbolDefinition) -> bool {
-    old.format_version == next.format_version
-        && old.provenance == next.provenance
-        && old.behavior == next.behavior
-        && old.defaults == next.defaults
-        && old.category == next.category
-        && old.reference_prefix == next.reference_prefix
-        && old.pins == next.pins
-        && old.units == next.units
+async fn same_symbol_structure_cooperative(old: &SymbolDefinition, next: &SymbolDefinition, meter: &WorkMeter) -> bool {
+    meter.charge(1).await;
+    if old.format_version != next.format_version
+        || old.provenance != next.provenance
+        || old.behavior != next.behavior
+        || old.defaults != next.defaults
+        || old.category != next.category
+        || old.reference_prefix != next.reference_prefix
+        || old.pins.len() != next.pins.len()
+        || old.units.len() != next.units.len()
+    {
+        return false;
+    }
+    let mut pending = 0usize;
+    for (a, b) in old.pins.iter().zip(&next.pins) {
+        if a != b {
+            return false;
+        }
+        pending += 1;
+        if pending >= 32 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+    }
+    for (a, b) in old.units.iter().zip(&next.units) {
+        if a.unit != b.unit || a.pins.len() != b.pins.len() || a.drawing.len() != b.drawing.len() {
+            return false;
+        }
+        for (p1, p2) in a.pins.iter().zip(&b.pins) {
+            if p1 != p2 {
+                return false;
+            }
+            pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+        for (s1, s2) in a.drawing.iter().zip(&b.drawing) {
+            if s1 != s2 {
+                return false;
+            }
+            pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+    }
+    if pending > 0 {
+        meter.charge(pending).await;
+    }
+    true
 }
 
 /// Include only text that actually changes; exact from/to pins describe a revision-only update.

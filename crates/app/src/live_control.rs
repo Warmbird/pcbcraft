@@ -276,8 +276,8 @@ pub(super) struct RemoteCheck {
 }
 
 pub(super) fn is_adoption(body: &Value) -> bool {
-    use pcbcraft_engine::library::sources::{APPLY_ADOPTION, PREVIEW_ADOPTION};
-    body["method"] == "engine.execute" && matches!(body["params"]["command"].as_str(), Some(APPLY_ADOPTION | PREVIEW_ADOPTION))
+    use pcbcraft_engine::library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION};
+    body["method"] == "engine.execute" && matches!(body["params"]["command"].as_str(), Some(AVAILABLE_REVISIONS | APPLY_ADOPTION | PREVIEW_ADOPTION))
 }
 
 pub(super) struct RemoteAdoption {

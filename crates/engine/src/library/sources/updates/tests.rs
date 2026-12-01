@@ -1021,3 +1021,417 @@ fn read_only_sessions_preview_adoption_but_cannot_apply() {
     assert_eq!(error.code(), crate::error_codes::ErrorCode::OutOfScope, "{error}");
     assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
 }
+
+/// Pad a boardless project with `count` distinct pinned symbol definitions using valid native
+/// components and placements, resetting derived caches so it encodes and reopens identically.
+fn append_filler_symbols(project: &mut Project, template: &crate::SymbolDefinition, count: usize) {
+    let base_component = project.components.values().next().unwrap().clone();
+    let base_placement = project.sheets[0].symbols[0].clone();
+    let mut components = (*project.components).clone();
+    let mut sheets = (*project.sheets).clone();
+    let mut placements = (*sheets[0].symbols).clone();
+    let mut units = (*project.units).clone();
+    let mut next_id = project
+        .numeric_id_high_water
+        .unwrap_or(0)
+        .max(components.keys().next_back().copied().unwrap_or(0))
+        .max(placements.iter().map(|p| p.ordinal).max().unwrap_or(0))
+        + 1;
+    let mut next_ref = components.values().map(|c| c.reference_number).max().unwrap_or(0) + 1;
+    for index in 0..count {
+        let mut definition = template.clone();
+        definition.library = "filler-lib".into();
+        definition.id = format!("filler-{index}");
+        let definition = Arc::new(definition);
+        let comp_id = next_id;
+        let sym_id = next_id + 1;
+        next_id += 2;
+        let ref_num = next_ref;
+        next_ref += 1;
+        let mut component = base_component.clone();
+        component.definition = definition.clone();
+        component.ordinal = comp_id;
+        component.reference_number = ref_num;
+        component.reference = format!("{}{ref_num}", definition.reference_prefix);
+        components.insert(comp_id, component);
+        let mut placement = base_placement.clone();
+        placement.definition = definition;
+        placement.ordinal = sym_id;
+        placement.component = comp_id;
+        placement.position = crate::schematic::Point { x_nm: ((index % 64) as i64) * 10_000_000, y_nm: ((index / 64 + 1) as i64) * 10_000_000 };
+        units.insert((comp_id, placement.unit.clone()), sym_id);
+        placements.push(placement);
+    }
+    sheets[0].symbols = Arc::new(placements);
+    sheets[0].connectivity = Arc::default();
+    project.components = Arc::new(components);
+    project.sheets = Arc::new(sheets);
+    project.units = Arc::new(units);
+    project.numeric_id_high_water = Some(next_id);
+    project.named_graph = Arc::default();
+}
+
+/// Preview and Apply both enforce the 4,096-document native save cap, while full adoption
+/// (replacing the old pin) and partial adoption onto an already-pinned target succeed.
+#[test]
+fn adoption_enforces_native_document_count_limit_in_preview_and_apply() {
+    use crate::persistence::MAX_DOCUMENTS;
+
+    let (mut session, documents, key) = fixture(2);
+    place(&mut session, &key);
+    place(&mut session, &key);
+    let mut project = (*session.snapshot().unwrap()).clone();
+    let template = (*project.components.values().next().unwrap().definition).clone();
+    let base_docs = encode_documents(Arc::new(project.clone())).unwrap().len();
+    append_filler_symbols(&mut project, &template, MAX_DOCUMENTS - base_docs);
+    let padded = Arc::new(project);
+    let encoded_before = encode_documents(padded.clone()).unwrap();
+    assert_eq!(encoded_before.len(), MAX_DOCUMENTS);
+    session.open_snapshot(decode_documents(&encoded_before).unwrap());
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+
+    let ids: Vec<_> = session
+        .snapshot()
+        .unwrap()
+        .components()
+        .filter(|component| component.definition.library == key.library)
+        .map(|component| component.id())
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    // Partial adoption keeps r1 pinned while adding r2 -> 4,097 documents -> refused in Preview.
+    let state = AdoptionState::capture(&session);
+    let partial = json!({"instances":[ids[0]],"expected_revision":session.revision()});
+    let error = session.execute(PREVIEW_ADOPTION, &partial).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+    assert!(error.to_string().contains("document count or total size limit"), "{error}");
+    state.assert_unchanged(&session);
+
+    // Full adoption replaces r1 with r2 -> stays at 4,096 documents -> Preview, Apply, Save, reopen succeed.
+    let mut full = json!({"instances":[ids[0], ids[1]],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &full).unwrap();
+    full["preview"] = preview["preview"].clone();
+    session.execute(APPLY_ADOPTION, &full).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(saved.len(), MAX_DOCUMENTS);
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.components().filter(|c| c.definition.library == key.library).all(|c| c.definition.revision() == 2));
+
+    // Partial adoption onto an already-pinned r2 stays at 4,096 documents and succeeds.
+    let (mut shared_session, shared_docs, key) = fixture(2);
+    let key_r2 = Key { revision: 2, ..key.clone() };
+    place(&mut shared_session, &key);
+    place(&mut shared_session, &key);
+    place(&mut shared_session, &key_r2);
+    let mut shared_project = (*shared_session.snapshot().unwrap()).clone();
+    let base_docs = encode_documents(Arc::new(shared_project.clone())).unwrap().len();
+    append_filler_symbols(&mut shared_project, &template, MAX_DOCUMENTS - base_docs);
+    let encoded_shared = encode_documents(Arc::new(shared_project)).unwrap();
+    assert_eq!(encoded_shared.len(), MAX_DOCUMENTS);
+    shared_session.open_snapshot(decode_documents(&encoded_shared).unwrap());
+    shared_session.execute(LOAD, &json!({"source":"demo","documents":shared_docs})).unwrap();
+    let r1_ids: Vec<_> = shared_session
+        .snapshot()
+        .unwrap()
+        .components()
+        .filter(|c| c.definition.library == key.library && c.definition.revision() == 1)
+        .map(|c| c.id())
+        .collect();
+    assert_eq!(r1_ids.len(), 2);
+    let mut reuse = json!({"instances":[r1_ids[0]],"expected_revision":shared_session.revision()});
+    let preview = shared_session.execute(PREVIEW_ADOPTION, &reuse).unwrap();
+    reuse["preview"] = preview["preview"].clone();
+    shared_session.execute(APPLY_ADOPTION, &reuse).unwrap();
+    let saved_shared = encode_documents(shared_session.snapshot().unwrap()).unwrap();
+    assert_eq!(saved_shared.len(), MAX_DOCUMENTS);
+    let reopened_shared = decode_documents(&saved_shared).unwrap();
+    assert_eq!(reopened_shared.components().filter(|c| c.definition.library == key.library && c.definition.revision() == 2).count(), 2);
+}
+
+/// Build a valid native symbol document with `polylines` 64-point polylines, staying below the
+/// 1 MiB source file cap while occupying hundreds of KiB in pretty-printed native storage.
+fn large_polyline_symbol_json(id: &str, revision: u32, name: &str, polylines: usize) -> Value {
+    let points: Vec<Value> = (0..64).map(|i| json!([(i as i64) * 100_000, ((i % 7) as i64) * 100_000])).collect();
+    let drawing: Vec<Value> = (0..polylines).map(|_| json!({"type":"polyline","points_nm":points})).collect();
+    json!({
+        "format": crate::library::SYMBOL_FORMAT_V6,
+        "id": id,
+        "revision": revision,
+        "name": name,
+        "reference_prefix": "U",
+        "default_value": "BIG",
+        "terminals": [{"id": "1", "name": "A", "electrical_type": "passive"}],
+        "units": [{"id": "A", "drawing": drawing, "pins": [{"terminal": "1", "at_nm": [0, 0]}]}]
+    })
+}
+
+/// Preview and Apply both enforce the 48 MiB total native save byte cap even when the document
+/// count is far below 4,096.
+#[test]
+fn adoption_enforces_native_total_byte_limit_in_preview_and_apply() {
+    use crate::persistence::{MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES};
+
+    let manifest = new_library("bytes-demo", "Bytes demo", "MIT OR Apache-2.0").unwrap();
+    let r1 = large_polyline_symbol_json("big-sym", 1, "Large symbol revision one", 192);
+    let mut r2 = r1.clone();
+    r2["revision"] = json!(2);
+    r2["name"] = json!("Large symbol revision two");
+    let documents = Documents::from([
+        ("library.json".into(), manifest),
+        ("symbols/big-sym-r1.json".into(), r1.to_string()),
+        ("symbols/big-sym-r2.json".into(), r2.to_string()),
+    ]);
+    let key = Key { library: "bytes-demo".into(), kind: Kind::Symbol, id: "big-sym".into(), revision: 1 };
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"bytes","documents":documents})).unwrap();
+    place(&mut session, &key);
+    place(&mut session, &key);
+
+    let mut project = (*session.snapshot().unwrap()).clone();
+    let template = (*project.components.values().next().unwrap().definition).clone();
+    let base_saved = encode_documents(Arc::new(project.clone())).unwrap();
+    let base_bytes: usize = base_saved.values().map(Vec::len).sum();
+    let sym_bytes = base_saved.iter().find(|(path, _)| path.starts_with("library/symbols/")).map(|(_, bytes)| bytes.len()).unwrap();
+    let mut probe = project.clone();
+    append_filler_symbols(&mut probe, &template, 1);
+    let probe_bytes: usize = encode_documents(Arc::new(probe)).unwrap().values().map(Vec::len).sum();
+    let per_filler = probe_bytes.saturating_sub(base_bytes).max(sym_bytes);
+    let mut filler = (MAX_DOCUMENTS_BYTES - base_bytes) / per_filler;
+    let encoded_before = loop {
+        let mut candidate = project.clone();
+        append_filler_symbols(&mut candidate, &template, filler);
+        let encoded = encode_documents(Arc::new(candidate)).unwrap();
+        let total: usize = encoded.values().map(Vec::len).sum();
+        if total <= MAX_DOCUMENTS_BYTES {
+            break encoded;
+        }
+        filler -= 1;
+    };
+    let total_before: usize = encoded_before.values().map(Vec::len).sum();
+    assert!(encoded_before.len() < MAX_DOCUMENTS / 4, "doc count {} must stay well below MAX_DOCUMENTS", encoded_before.len());
+    assert!(total_before <= MAX_DOCUMENTS_BYTES, "baseline {total_before} must fit in 48 MiB");
+    assert!(total_before + sym_bytes > MAX_DOCUMENTS_BYTES, "one extra symbol must exceed 48 MiB");
+
+    session.open_snapshot(decode_documents(&encoded_before).unwrap());
+    session.execute(LOAD, &json!({"source":"bytes","documents":documents})).unwrap();
+    let ids: Vec<_> = session.snapshot().unwrap().components().filter(|c| c.definition.library == "bytes-demo").map(|c| c.id()).collect();
+    assert_eq!(ids.len(), 2);
+
+    // Partial adoption adds r2 alongside r1 -> crosses 48 MiB -> refused without mutating state.
+    let state = AdoptionState::capture(&session);
+    let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[ids[0]],"expected_revision":session.revision()})).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+    assert!(error.to_string().contains("document count or total size limit"), "{error}");
+    state.assert_unchanged(&session);
+
+    // Full adoption replaces r1 with equal-sized r2 -> stays within 48 MiB -> Preview, Apply, Save, reopen succeed.
+    let mut full = json!({"instances":[ids[0], ids[1]],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &full).unwrap();
+    full["preview"] = preview["preview"].clone();
+    session.execute(APPLY_ADOPTION, &full).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(saved.values().map(Vec::len).sum::<usize>() <= MAX_DOCUMENTS_BYTES);
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.components().filter(|c| c.definition.library == "bytes-demo").all(|c| c.definition.revision() == 2));
+}
+
+/// Cooperative preparation bounds and cancels cold multi-package part validation and large
+/// symbol work across Discovery, Preview and Apply without publishing partial cache or state.
+#[test]
+fn adoption_and_discovery_bound_and_cancel_cold_multipackage_part_and_large_symbols() {
+    use crate::{library::sources::part_digest, part_instances::PLACE_PART};
+    use std::task::Poll;
+
+    let manifest = new_library("coop-demo", "Coop demo", "MIT OR Apache-2.0").unwrap();
+    let terminals: Vec<Value> = (1..=64).map(|i| json!({"id": i.to_string(), "name": format!("P{i}"), "electrical_type": "passive"})).collect();
+    let pins: Vec<Value> =
+        (1..=64).map(|i| json!({"terminal": i.to_string(), "at_nm": [((i as i64) % 16) * 2_540_000, ((i as i64) / 16) * 2_540_000]})).collect();
+    let points: Vec<Value> = (0..64).map(|i| json!([(i as i64) * 100_000, ((i % 7) as i64) * 100_000])).collect();
+    let drawing: Vec<Value> = (0..64).map(|_| json!({"type":"polyline","points_nm":points})).collect();
+    let symbol = json!({
+        "format": crate::library::SYMBOL_FORMAT_V6,
+        "id": "wide-sym",
+        "revision": 1,
+        "name": "Wide symbol",
+        "reference_prefix": "U",
+        "default_value": "IC",
+        "terminals": terminals,
+        "units": [{"id": "A", "drawing": drawing, "pins": pins}]
+    });
+    let pads: Vec<Value> = (1..=64)
+        .map(|i| {
+            json!({
+                "number": i.to_string(),
+                "center": {"x_nm": (i as i64) * 1_000_000, "y_nm": 0},
+                "width_nm": 400_000,
+                "height_nm": 800_000,
+                "rotation": 0,
+                "shape": "circle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    let footprint = json!({
+        "format": "pcbcraft-footprint/1",
+        "library": "coop-demo",
+        "id": "wide-fp",
+        "revision": 1,
+        "name": "Wide footprint",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Cooperative test", "locator": "synthetic"},
+        "pads": pads,
+        "graphics": [{"purpose": "courtyard", "center": {"x_nm": 32_000_000, "y_nm": 0}, "width_nm": 66_000_000, "height_nm": 2_000_000, "rotation": 0}]
+    });
+    let mapping: serde_json::Map<String, Value> = (1..=64).map(|i| (i.to_string(), json!([i.to_string()]))).collect();
+    let packages: serde_json::Map<String, Value> = (0..64)
+        .map(|pkg| {
+            (
+                format!("pkg-{pkg:03}"),
+                json!({
+                    "name": format!("Package {pkg}"),
+                    "footprint": {"library": "coop-demo", "id": "wide-fp", "revision": 1},
+                    "mapping": mapping
+                }),
+            )
+        })
+        .collect();
+    let part_r1 = json!({
+        "format": "pcbcraft-part/1",
+        "library": "coop-demo",
+        "id": "wide-part",
+        "revision": 1,
+        "name": "Wide generic part",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Cooperative test", "locator": "synthetic"},
+        "symbol": {"library": "coop-demo", "id": "wide-sym", "revision": 1},
+        "packages": packages
+    });
+    let mut part_r2 = part_r1.clone();
+    part_r2["revision"] = json!(2);
+    part_r2["name"] = json!("Wide generic part renamed");
+
+    let mut docs_r1 = Documents::from([
+        ("library.json".into(), manifest),
+        ("symbols/wide-sym.json".into(), symbol.to_string()),
+        ("footprints/wide-fp.json".into(), footprint.to_string()),
+        ("parts/wide-part-r1.json".into(), part_r1.to_string()),
+    ]);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"coop","documents":docs_r1})).unwrap();
+    let r1_ref = Reference { library: "coop-demo".into(), id: "wide-part".into(), revision: 1 };
+    let r2_ref = Reference { library: "coop-demo".into(), id: "wide-part".into(), revision: 2 };
+    let digest = part_digest(session.libraries().resolve_part(&r1_ref).unwrap());
+    session
+        .apply(
+            PLACE_PART,
+            &json!({"library":"coop-demo","definition":"wide-part","definition_revision":1,"definition_digest":digest,
+                "x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let instance = session.snapshot().unwrap().components().next().unwrap().id();
+
+    docs_r1.insert("parts/wide-part-r2.json".into(), part_r2.to_string());
+    let docs_r2 = docs_r1;
+    session.execute(LOAD, &json!({"source":"coop","documents":docs_r2})).unwrap();
+    // Warm r1 so cooperative work immediately enters cold multi-package validation of r2.
+    session.libraries().resolve_part(&r1_ref).unwrap();
+    assert!(!session.libraries().part_is_cached(&r2_ref));
+
+    // 1. Discovery yields mid-part and cancellation leaves the cold cache untouched.
+    let state = AdoptionState::capture(&session);
+    let mut job = session.prepare_library_adoption(AVAILABLE_REVISIONS, json!({})).unwrap().into_preparation();
+    let cancel = AtomicBool::new(false);
+    assert!(matches!(job.step(128, &cancel), Poll::Pending));
+    assert!(matches!(job.step(128, &cancel), Poll::Pending));
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = match job.step(128, &cancel) {
+        Poll::Ready(Err(err)) => err,
+        Poll::Ready(Ok(_)) => panic!("expected cancellation, got Ok"),
+        Poll::Pending => panic!("expected cancellation, got Pending"),
+    };
+    assert!(matches!(err, CommandError::Unavailable(_)) && err.to_string().contains("canceled"), "{err}");
+    assert!(!session.libraries().part_is_cached(&r2_ref));
+    state.assert_unchanged(&session);
+
+    // Completing discovery yields across multiple steps and reports the outdated part instance.
+    let mut job = session.prepare_library_adoption(AVAILABLE_REVISIONS, json!({})).unwrap().into_preparation();
+    let cancel = AtomicBool::new(false);
+    let mut steps = 0usize;
+    let prepared = loop {
+        steps += 1;
+        match job.step(128, &cancel) {
+            Poll::Pending => continue,
+            Poll::Ready(result) => break result.unwrap(),
+        }
+    };
+    assert!(steps > 3, "expected multi-step cooperative discovery, got {steps}");
+    let report = session.commit_library_adoption::<CommandError>(prepared, || Ok(())).unwrap();
+    assert_eq!(report["outdated_instances"], json!([instance]));
+
+    // 2. Reload source so r2 is cold again; Preview yields mid-part and cancel leaves cache cold.
+    session.execute(LOAD, &json!({"source":"coop","documents":docs_r2})).unwrap();
+    session.libraries().resolve_part(&r1_ref).unwrap();
+    assert!(!session.libraries().part_is_cached(&r2_ref));
+    let state = AdoptionState::capture(&session);
+    let preview_params = json!({"instances":[instance],"expected_revision":session.revision()});
+    let mut job = session.prepare_library_adoption(PREVIEW_ADOPTION, preview_params.clone()).unwrap().into_preparation();
+    let cancel = AtomicBool::new(false);
+    assert!(matches!(job.step(128, &cancel), Poll::Pending));
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = match job.step(128, &cancel) {
+        Poll::Ready(Err(err)) => err,
+        Poll::Ready(Ok(_)) => panic!("expected cancellation, got Ok"),
+        Poll::Pending => panic!("expected cancellation, got Pending"),
+    };
+    assert!(matches!(err, CommandError::Unavailable(_)) && err.to_string().contains("canceled"), "{err}");
+    assert!(!session.libraries().part_is_cached(&r2_ref));
+    state.assert_unchanged(&session);
+
+    let mut job = session.prepare_library_adoption(PREVIEW_ADOPTION, preview_params).unwrap().into_preparation();
+    let cancel = AtomicBool::new(false);
+    let mut preview_steps = 0usize;
+    let prepared = loop {
+        preview_steps += 1;
+        match job.step(128, &cancel) {
+            Poll::Pending => continue,
+            Poll::Ready(result) => break result.unwrap(),
+        }
+    };
+    assert!(preview_steps > 3, "expected multi-step cooperative preview, got {preview_steps}");
+    let preview = session.commit_library_adoption::<CommandError>(prepared, || Ok(())).unwrap();
+    assert_eq!(preview["changes"][0]["to"]["revision"], 2);
+
+    // 3. Apply also yields across steps, cancels cleanly without mutation, and completes cleanly.
+    let state = AdoptionState::capture(&session);
+    let apply_params = json!({"instances":[instance],"expected_revision":session.revision(),"preview":preview["preview"]});
+    let mut job = session.prepare_library_adoption(APPLY_ADOPTION, apply_params.clone()).unwrap().into_preparation();
+    let cancel = AtomicBool::new(false);
+    assert!(matches!(job.step(128, &cancel), Poll::Pending));
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = match job.step(128, &cancel) {
+        Poll::Ready(Err(err)) => err,
+        Poll::Ready(Ok(_)) => panic!("expected cancellation, got Ok"),
+        Poll::Pending => panic!("expected cancellation, got Pending"),
+    };
+    assert!(matches!(err, CommandError::Unavailable(_)) && err.to_string().contains("canceled"), "{err}");
+    state.assert_unchanged(&session);
+
+    let mut job = session.prepare_library_adoption(APPLY_ADOPTION, apply_params).unwrap().into_preparation();
+    let cancel = AtomicBool::new(false);
+    let mut apply_steps = 0usize;
+    let prepared = loop {
+        apply_steps += 1;
+        match job.step(128, &cancel) {
+            Poll::Pending => continue,
+            Poll::Ready(result) => break result.unwrap(),
+        }
+    };
+    assert!(apply_steps > 1, "expected multi-step cooperative apply, got {apply_steps}");
+    session.commit_library_adoption::<CommandError>(prepared, || Ok(())).unwrap();
+    let adopted = session.snapshot().unwrap();
+    let part_sel = adopted.components().next().unwrap().part.as_ref().unwrap();
+    assert_eq!(part_sel.resolved.definition.revision, 2);
+}

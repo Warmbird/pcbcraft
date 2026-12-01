@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 pub(crate) use updates::adopt::Preview as AdoptionPreview;
-pub use updates::adopt::{AdoptionJob, AdoptionPreparation, PreparedAdoption};
+pub use updates::adopt::{AdoptionJob, AdoptionPreparation, PreparedAdoption, WORK_BUDGET};
 pub(crate) use updates::adoption::COMMAND as FOOTPRINT_REVISION_COMMAND;
 pub use updates::adoption::{APPLY_FOOTPRINT_REVISION, FootprintRevisionJob, PreparedFootprintRevision};
 
@@ -80,21 +80,321 @@ pub const PREVIEW_PIN_TABLE: &str = "library.preview_pin_table";
 /// Accept missing legacy attribution only when every definition field otherwise matches.
 /// Complete source definitions still compare their full content, including provenance.
 pub(crate) fn matches_pinned(pinned: &SymbolDefinition, selected: &SymbolDefinition) -> bool {
-    if pinned == selected {
+    same_saved_symbol(pinned, selected, pinned.provenance.is_some())
+}
+
+/// Compare the exact saved-copy content of two symbols without serializing JSON.
+pub(super) fn same_saved_symbol(a: &SymbolDefinition, b: &SymbolDefinition, compare_provenance: bool) -> bool {
+    if std::ptr::eq(a, b) {
         return true;
     }
-    if pinned.provenance.is_some() {
+    if !same_symbol_header(a, b, compare_provenance) || a.pins.len() != b.pins.len() || a.units.len() != b.units.len() {
         return false;
     }
-    let body = |symbol: &SymbolDefinition| {
-        serde_json::to_value(saved_copy(symbol)).map(|mut value| {
-            if let Some(object) = value.as_object_mut() {
-                object.remove("provenance");
-            }
-            value
+    a.pins.iter().zip(&b.pins).all(|(x, y)| same_saved_terminal(x, y))
+        && a.units.iter().zip(&b.units).all(|(x, y)| {
+            x.unit == y.unit
+                && x.drawing == y.drawing
+                && x.pins.len() == y.pins.len()
+                && x.pins.iter().zip(&y.pins).all(|(p, q)| same_saved_unit_pin(p, q))
         })
-    };
-    body(pinned).ok().zip(body(selected).ok()).is_some_and(|(a, b)| a == b)
+}
+
+fn same_symbol_header(a: &SymbolDefinition, b: &SymbolDefinition, compare_provenance: bool) -> bool {
+    (!compare_provenance || a.provenance == b.provenance)
+        && a.library == b.library
+        && a.format() == b.format()
+        && a.id == b.id
+        && a.revision == b.revision
+        && a.name == b.name
+        && a.reference_prefix == b.reference_prefix
+        && a.value == b.value
+        && a.behavior == b.behavior
+        && a.defaults == b.defaults
+        && a.category == b.category
+}
+
+fn same_saved_terminal(a: &crate::schematic::PinDefinition, b: &crate::schematic::PinDefinition) -> bool {
+    a.number == b.number && a.name == b.name && a.electrical_type == b.electrical_type && a.alternates == b.alternates
+}
+
+fn same_saved_unit_pin(a: &crate::schematic::PinDefinition, b: &crate::schematic::PinDefinition) -> bool {
+    a.number == b.number && a.offset == b.offset && a.appearance == b.appearance
+}
+
+/// Work-unit budget shared across cooperative library discovery and adoption steps.
+/// Concrete `Send + Sync` type so all cooperative futures remain `Send` without generic bounds.
+#[derive(Clone, Default)]
+pub(crate) struct WorkMeter {
+    remaining: Arc<std::sync::atomic::AtomicUsize>,
+    unlimited: bool,
+}
+
+impl WorkMeter {
+    pub(crate) fn unlimited() -> Self {
+        Self { remaining: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)), unlimited: true }
+    }
+
+    pub(crate) fn set_budget(&self, budget: usize) {
+        self.remaining.store(budget.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) async fn charge(&self, units: usize) {
+        if self.unlimited {
+            return;
+        }
+        let units = units.max(1);
+        let rem = self.remaining.load(std::sync::atomic::Ordering::Relaxed);
+        if rem >= units {
+            self.remaining.store(rem - units, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        self.remaining.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut yielded = false;
+        std::future::poll_fn(|_| if std::mem::replace(&mut yielded, true) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }).await;
+        let refilled = self.remaining.load(std::sync::atomic::Ordering::Relaxed);
+        self.remaining.store(refilled.saturating_sub(units), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Cooperative saved-symbol comparison that charges work per chunk of terminals, drawing shapes and pins.
+pub(super) async fn same_saved_symbol_cooperative(a: &SymbolDefinition, b: &SymbolDefinition, compare_provenance: bool, meter: &WorkMeter) -> bool {
+    if std::ptr::eq(a, b) {
+        meter.charge(1).await;
+        return true;
+    }
+    meter.charge(1).await;
+    if !same_symbol_header(a, b, compare_provenance) || a.pins.len() != b.pins.len() || a.units.len() != b.units.len() {
+        return false;
+    }
+    let mut pending = 0usize;
+    for (x, y) in a.pins.iter().zip(&b.pins) {
+        if !same_saved_terminal(x, y) {
+            return false;
+        }
+        pending += 1;
+        if pending >= 32 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+    }
+    for (x, y) in a.units.iter().zip(&b.units) {
+        if x.unit != y.unit || x.drawing.len() != y.drawing.len() || x.pins.len() != y.pins.len() {
+            return false;
+        }
+        for (s1, s2) in x.drawing.iter().zip(&y.drawing) {
+            if s1 != s2 {
+                return false;
+            }
+            pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+        for (p1, p2) in x.pins.iter().zip(&y.pins) {
+            if !same_saved_unit_pin(p1, p2) {
+                return false;
+            }
+            pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+    }
+    if pending > 0 {
+        meter.charge(pending).await;
+    }
+    true
+}
+
+/// Cooperative footprint comparison across pads, holes, graphics, artwork and silkscreen.
+pub(super) async fn same_footprint_cooperative(a: &FootprintDefinition, b: &FootprintDefinition, meter: &WorkMeter) -> bool {
+    if std::ptr::eq(a, b) {
+        meter.charge(1).await;
+        return true;
+    }
+    meter.charge(1).await;
+    if a.format != b.format
+        || a.library != b.library
+        || a.id != b.id
+        || a.revision != b.revision
+        || a.name != b.name
+        || a.license != b.license
+        || a.source != b.source
+        || a.reference != b.reference
+        || a.reference_offset != b.reference_offset
+        || a.orientation != b.orientation
+        || a.pads.len() != b.pads.len()
+        || a.non_plated_holes.len() != b.non_plated_holes.len()
+        || a.graphics.len() != b.graphics.len()
+        || a.artwork.len() != b.artwork.len()
+        || a.silkscreen.len() != b.silkscreen.len()
+    {
+        return false;
+    }
+    let mut pending = 0usize;
+    for (x, y) in a.pads.iter().zip(&b.pads) {
+        if x != y {
+            return false;
+        }
+        pending += 1;
+        if pending >= 32 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+    }
+    for (x, y) in a.non_plated_holes.iter().zip(&b.non_plated_holes) {
+        if x != y {
+            return false;
+        }
+        pending += 1;
+        if pending >= 32 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+    }
+    for (x, y) in a.graphics.iter().zip(&b.graphics) {
+        if x != y {
+            return false;
+        }
+        pending += 1;
+        if pending >= 32 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+    }
+    for (x, y) in a.artwork.iter().zip(&b.artwork) {
+        if x != y {
+            return false;
+        }
+        pending += 1;
+        if pending >= 32 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+    }
+    for (x, y) in a.silkscreen.iter().zip(&b.silkscreen) {
+        if x != y {
+            return false;
+        }
+        pending += 1;
+        if pending >= 32 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+    }
+    if pending > 0 {
+        meter.charge(pending).await;
+    }
+    true
+}
+
+/// Cooperative part comparison without cloning; optionally ignores `name` and `revision` for adoption checks.
+pub(super) async fn same_part_cooperative(a: &PartDefinition, b: &PartDefinition, ignore_name_and_revision: bool, meter: &WorkMeter) -> bool {
+    if !ignore_name_and_revision && std::ptr::eq(a, b) {
+        meter.charge(1).await;
+        return true;
+    }
+    meter.charge(1).await;
+    if a.format != b.format
+        || a.library != b.library
+        || a.id != b.id
+        || (!ignore_name_and_revision && (a.revision != b.revision || a.name != b.name))
+        || a.license != b.license
+        || a.source != b.source
+        || a.symbol != b.symbol
+        || a.category != b.category
+        || a.description != b.description
+        || a.keywords != b.keywords
+        || a.links != b.links
+        || a.fixed_parameters != b.fixed_parameters
+        || a.terminal_ratings.len() != b.terminal_ratings.len()
+        || a.packages.len() != b.packages.len()
+    {
+        return false;
+    }
+    let mut pending = 0usize;
+    for (x, y) in a.terminal_ratings.iter().zip(&b.terminal_ratings) {
+        if x != y {
+            return false;
+        }
+        pending += 1;
+        if pending >= 32 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+    }
+    for ((ka, pa), (kb, pb)) in a.packages.iter().zip(&b.packages) {
+        if ka != kb
+            || pa.name != pb.name
+            || pa.footprint != pb.footprint
+            || pa.mapping.len() != pb.mapping.len()
+            || pa.unconnected_pads.len() != pb.unconnected_pads.len()
+        {
+            return false;
+        }
+        for ((ta, pads_a), (tb, pads_b)) in pa.mapping.iter().zip(&pb.mapping) {
+            if ta != tb || pads_a != pads_b {
+                return false;
+            }
+            pending += 1 + pads_a.len();
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+        for (ua, ub) in pa.unconnected_pads.iter().zip(&pb.unconnected_pads) {
+            if ua != ub {
+                return false;
+            }
+            pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+    }
+    if pending > 0 {
+        meter.charge(pending).await;
+    }
+    true
+}
+
+/// Cooperative exact-content comparison across all native item kinds without allocating JSON trees.
+pub(super) async fn same_definition_cooperative(a: &Definition, b: &Definition, legacy_symbol_provenance: bool, meter: &WorkMeter) -> bool {
+    match (a, b) {
+        (Definition::Symbol(x), Definition::Symbol(y)) => {
+            let compare_provenance = !legacy_symbol_provenance || x.provenance.is_some();
+            same_saved_symbol_cooperative(x, y, compare_provenance, meter).await
+        }
+        (Definition::Footprint(x), Definition::Footprint(y)) => same_footprint_cooperative(x, y, meter).await,
+        (Definition::Part(x), Definition::Part(y)) => same_part_cooperative(x, y, false, meter).await,
+        (Definition::Category(x), Definition::Category(y)) => {
+            meter.charge(1 + x.fields.len()).await;
+            Arc::ptr_eq(x, y) || x == y
+        }
+        (Definition::ManufacturerPart(x), Definition::ManufacturerPart(y)) => {
+            meter.charge(1 + x.specifications.len()).await;
+            Arc::ptr_eq(x, y) || x == y
+        }
+        _ => {
+            meter.charge(1).await;
+            false
+        }
+    }
+}
+
+fn definition_canonical(definition: &Definition) -> Value {
+    match definition {
+        Definition::Symbol(value) => serde_json::to_value(saved_copy(value)),
+        Definition::Footprint(value) => serde_json::to_value(value.as_ref()),
+        Definition::Part(value) => serde_json::to_value(value.as_ref()),
+        Definition::Category(value) => serde_json::to_value(value.as_ref()),
+        Definition::ManufacturerPart(value) => serde_json::to_value(value.as_ref()),
+    }
+    .unwrap_or(Value::Null)
 }
 
 /// Hash all definition data and portable attribution, regardless of its delivery adapter.
@@ -386,14 +686,36 @@ pub struct Item {
     pub license: String,
     pub file: String,
     definition: Definition,
-    canonical: Value,
+    canonical: OnceLock<Value>,
+    digest: OnceLock<String>,
 }
 impl Item {
+    /// Canonical JSON representation, computed once on demand for inspection and source conflict checks.
+    pub(super) fn canonical(&self) -> &Value {
+        self.canonical.get_or_init(|| definition_canonical(&self.definition))
+    }
+    /// Immutable SHA-256 content digest, computed once per loaded item and reused across queries.
+    pub(super) fn digest(&self) -> &str {
+        self.digest.get_or_init(|| format!("{:x}", Sha256::digest(self.canonical().to_string().as_bytes())))
+    }
+    /// Estimated work units to obtain [`Self::digest`]; cached digests cost one unit.
+    pub(super) fn digest_work_units(&self) -> usize {
+        if self.digest.get().is_some() {
+            return 1;
+        }
+        match &self.definition {
+            Definition::Symbol(s) => 1 + s.pins.len() + s.units.iter().map(|u| u.drawing.len() + u.pins.len()).sum::<usize>(),
+            Definition::Footprint(f) => 1 + f.pads.len() + f.non_plated_holes.len() + f.graphics.len() + f.artwork.len() + f.silkscreen.len(),
+            Definition::Part(p) => 1 + p.packages.values().map(|pkg| 1 + pkg.mapping.len() + pkg.unconnected_pads.len()).sum::<usize>(),
+            Definition::Category(c) => 1 + c.fields.len(),
+            Definition::ManufacturerPart(m) => 1 + m.specifications.len(),
+        }
+    }
     /// Inspect explicit identities and provenance without embedding large geometry in search results.
     pub fn inspect(&self) -> Value {
         let mut value = json!({"key":self.key,"name":self.name,"license":self.license,"file":self.file,
-            "digest":format!("{:x}",Sha256::digest(self.canonical.to_string().as_bytes())),
-            "format":self.canonical["format"]});
+            "digest":self.digest(),
+            "format":self.canonical()["format"]});
         if let Definition::Symbol(symbol) = &self.definition {
             value["units"] = json!(symbol.units.iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
         }
@@ -576,7 +898,7 @@ impl NativeSource {
             let canonical = serde_json::to_value(category.as_ref()).map_err(|e| e.to_string())?;
             (Definition::Category(category.clone()), key, category.name.clone(), category.license.clone(), canonical)
         };
-        Ok(Item { key, name, license, file: file.into(), definition, canonical })
+        Ok(Item { key, name, license, file: file.into(), definition, canonical: OnceLock::from(canonical), digest: OnceLock::new() })
     }
 }
 
@@ -769,10 +1091,38 @@ impl Catalog {
         cache.get_or_init(|| self.resolve_part_uncached(reference)).as_ref().map_err(Clone::clone)
     }
 
+    /// Cooperative equivalent of [`Self::resolve_part`]: hits the shared cache in O(1), otherwise
+    /// validates dependencies and packages in bounded chunks and writes the cache only on completion.
+    pub(crate) async fn resolve_part_cooperative(&self, reference: &Reference, meter: &WorkMeter) -> Result<&ResolvedPart, String> {
+        reference.validate()?;
+        let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
+        let cache = self
+            .resolved_parts
+            .get(&key)
+            .ok_or_else(|| format!("Unavailable Part {}/{} r{}.", reference.library, reference.id, reference.revision))?;
+        if let Some(cached) = cache.get() {
+            meter.charge(1).await;
+            return cached.as_ref().map_err(Clone::clone);
+        }
+        let result = self.resolve_part_uncached_cooperative(reference, meter).await;
+        cache.get_or_init(|| result).as_ref().map_err(Clone::clone)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn part_is_cached(&self, reference: &Reference) -> bool {
+        let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
+        self.resolved_parts.get(&key).is_some_and(|cell| cell.get().is_some())
+    }
+
     /// Resolve only direct symbol/category/footprint dependencies, so cache initialization cannot recurse.
     fn resolve_part_uncached(&self, reference: &Reference) -> Result<ResolvedPart, String> {
         let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
         self.validate_part(part)
+    }
+
+    async fn resolve_part_uncached_cooperative(&self, reference: &Reference, meter: &WorkMeter) -> Result<ResolvedPart, String> {
+        let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
+        self.validate_part_cooperative(part, meter).await
     }
 
     /// Validate an unpublished native part against loaded exact dependencies without
@@ -786,14 +1136,58 @@ impl Catalog {
         let category = part.category.as_ref().map(|binding| self.category(&binding.definition)).transpose()?;
         part.validate_category(category.as_deref())?;
         part.validate_rating_terminals(symbol.as_deref())?;
+        let terminals: Option<BTreeSet<&str>> = symbol.as_ref().map(|symbol| symbol.pins.iter().map(|pin| pin.number.as_str()).collect());
         let mut footprints = BTreeMap::new();
         for (id, package) in &part.packages {
             let footprint = self.exact(&package.footprint, Kind::Footprint)?.footprint().ok_or("Expected a footprint record.")?;
-            if let Some(symbol) = &symbol {
-                package.validate_definitions(symbol, &footprint).map_err(|error| format!("Package {id}: {error}"))?;
+            if let Some(terminals) = &terminals {
+                package.validate_with_terminals(terminals, &footprint).map_err(|error| format!("Package {id}: {error}"))?;
             }
             footprints.insert(id.clone(), footprint);
         }
+        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints }, self)
+    }
+
+    /// Work-metered part validation: builds the symbol terminal set once and validates each package
+    /// in bounded chunks so cancellation aborts before finishing remaining packages.
+    async fn validate_part_cooperative(&self, part: Arc<PartDefinition>, meter: &WorkMeter) -> Result<ResolvedPart, String> {
+        meter.charge(1).await;
+        let symbol = part
+            .symbol
+            .as_ref()
+            .map(|reference| self.exact(reference, Kind::Symbol)?.symbol().ok_or_else(|| "Expected a symbol record.".to_owned()))
+            .transpose()?;
+        let category = part.category.as_ref().map(|binding| self.category(&binding.definition)).transpose()?;
+        part.validate_category(category.as_deref())?;
+        part.validate_rating_terminals(symbol.as_deref())?;
+        let terminals = if let Some(symbol) = &symbol {
+            let mut set = BTreeSet::new();
+            let mut pending = 0usize;
+            for pin in &symbol.pins {
+                set.insert(pin.number.as_str());
+                pending += 1;
+                if pending >= 32 {
+                    meter.charge(pending).await;
+                    pending = 0;
+                }
+            }
+            if pending > 0 {
+                meter.charge(pending).await;
+            }
+            Some(set)
+        } else {
+            None
+        };
+        let mut footprints = BTreeMap::new();
+        for (id, package) in &part.packages {
+            meter.charge(1).await;
+            let footprint = self.exact(&package.footprint, Kind::Footprint)?.footprint().ok_or("Expected a footprint record.")?;
+            if let Some(terminals) = &terminals {
+                package.validate_definitions_cooperative(terminals, &footprint, meter).await.map_err(|error| format!("Package {id}: {error}"))?;
+            }
+            footprints.insert(id.clone(), footprint);
+        }
+        drop(terminals);
         super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints }, self)
     }
     /// Install read-only embedded registrations through the ordinary validator and conflict index.
@@ -892,7 +1286,7 @@ impl Catalog {
         let mut changed = self.changed.get(id).cloned().unwrap_or_default();
         if let Some(previous) = self.sources.get(id) {
             for item in &source.items {
-                if previous.items.iter().any(|old| old.key == item.key && old.canonical != item.canonical) {
+                if previous.items.iter().any(|old| old.key == item.key && old.canonical() != item.canonical()) {
                     changed.insert(item.key.clone());
                 }
             }
@@ -933,8 +1327,8 @@ impl Catalog {
         let mut known: BTreeMap<&Key, &Value> = BTreeMap::new();
         let mut conflicts: BTreeSet<_> = self.changed.values().flatten().cloned().collect();
         for item in self.sources.iter().filter(|(id, _)| !self.disabled_builtin.contains(*id)).flat_map(|(_, source)| &source.items) {
-            if let Some(previous) = known.insert(&item.key, &item.canonical)
-                && previous != &item.canonical
+            if let Some(previous) = known.insert(&item.key, item.canonical())
+                && previous != item.canonical()
             {
                 conflicts.insert(item.key.clone());
             }
@@ -1055,7 +1449,7 @@ impl Catalog {
                         .sources
                         .iter()
                         .filter(|(id, _)| self.source_available(id))
-                        .any(|(_, existing)| existing.items.iter().any(|other| other.key == item.key && other.canonical == item.canonical))
+                        .any(|(_, existing)| existing.items.iter().any(|other| other.key == item.key && other.canonical() == item.canonical()))
             })
     }
 
@@ -1121,7 +1515,7 @@ impl Session {
     /// Revision discovery treats the saved dependency closure as input, so inconsistent pins
     /// are InvalidParams even when the command has no parameter fields.
     pub(crate) fn library_command(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
-        if matches!(id, PREVIEW_ADOPTION | APPLY_ADOPTION) {
+        if matches!(id, AVAILABLE_REVISIONS | PREVIEW_ADOPTION | APPLY_ADOPTION) {
             return updates::adopt::run(self, id, params);
         }
         let command = crate::command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
@@ -1216,10 +1610,6 @@ impl Session {
                 Ok(self.libraries.inspect())
             }
             LIST => Ok(self.libraries.inspect()),
-            AVAILABLE_REVISIONS => {
-                let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-                updates::inspect(project, &self.libraries, self.revision()).map_err(CommandError::InvalidParams)
-            }
             WHERE_USED => {
                 let kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
                 let key = Key {

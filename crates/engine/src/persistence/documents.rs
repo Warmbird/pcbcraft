@@ -1965,6 +1965,7 @@ pub struct DocumentsEncoder {
     size_limit_exceeded: bool,
     generated_legs: Vec<GeneratedLegRecord<'static>>,
     test_point_pad: Option<String>,
+    metered_bytes: usize,
 }
 
 /// Identical shared pins are reusable, but one immutable address cannot discard a different body.
@@ -2001,7 +2002,19 @@ impl DocumentsEncoder {
             size_limit_exceeded: false,
             generated_legs: Vec::new(),
             test_point_pad: None,
+            metered_bytes: 0,
         }
+    }
+
+    /// Advance one encoder record and report the bytes serialized in that step so cooperative
+    /// callers can meter work by actual encoded size without altering the save format.
+    pub(crate) fn step_metered(&mut self) -> Result<(bool, usize), String> {
+        let before_buf = self.bytes.len();
+        let before_metered = self.metered_bytes;
+        let finished = self.step(1)?.is_some();
+        let buf_delta = self.bytes.len().saturating_sub(before_buf);
+        let doc_delta = self.metered_bytes.saturating_sub(before_metered);
+        Ok((finished, buf_delta.saturating_add(doc_delta)))
     }
 
     /// Write at most `records` records or phase transitions. The board-header transition also
@@ -2153,6 +2166,7 @@ impl DocumentsEncoder {
                         )?;
                         if let Some(part) = &c.part {
                             crate::part_instances::storage::collect(part, &mut self.documents)?;
+                            self.metered_bytes = self.metered_bytes.saturating_add((1 + part.resolved.footprints.len()) * 1024);
                         }
                         collect_definition(
                             &mut self.definitions,
@@ -2436,6 +2450,7 @@ impl DocumentsEncoder {
                     if let Some(((library, id, revision), definition)) = self.definitions.pop_first() {
                         let mut bytes = Vec::new();
                         saved_document(&mut bytes, &definition)?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
                         self.documents.insert(format!("library/symbols/{library}/{id}.r{revision}.json"), bytes);
                     } else {
                         self.next();
@@ -2443,10 +2458,12 @@ impl DocumentsEncoder {
                 }
                 11 => {
                     if let Some(((library, id, revision), definition)) = self.footprint_definitions.pop_first() {
+                        let bytes = crate::board::definition::write_saved(&definition)?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
                         crate::part_instances::storage::insert(
                             &mut self.documents,
                             format!("library/footprints/{library}/{id}.r{revision}.json"),
-                            crate::board::definition::write_saved(&definition)?,
+                            bytes,
                         )?;
                     } else {
                         self.size_limit_exceeded = self.documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES;

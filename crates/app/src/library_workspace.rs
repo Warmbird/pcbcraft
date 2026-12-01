@@ -49,6 +49,9 @@ impl State {
     pub(super) fn cancel_adoption(&mut self) {
         if let Some(review) = &mut self.adoption {
             review.cancel_pending();
+            if review.is_empty() {
+                self.adoption = None;
+            }
         }
     }
 
@@ -109,11 +112,16 @@ impl PcbApp {
             // The pane already states this refusal in place of its review button.
             return;
         }
-        match adoption::discover(self) {
+        self.start_library_updates(ctx);
+    }
+
+    fn start_library_updates(&mut self, ctx: &egui::Context) {
+        match adoption::start_discover(self, ctx) {
             Ok(review) => {
                 if let Some(state) = self.views.active.library.as_mut() {
                     state.adoption = Some(review);
                 }
+                self.message = None;
             }
             Err(error) => self.message = Some(error),
         }
@@ -439,15 +447,7 @@ impl PcbApp {
                         self.message = self.begin_library_item_delete(ui.ctx(), &source, &key).err();
                     }
                 }
-                12 => match adoption::discover(self) {
-                    Ok(review) => {
-                        if let Some(state) = self.views.active.library.as_mut() {
-                            state.adoption = Some(review);
-                        }
-                        self.message = None;
-                    }
-                    Err(error) => self.message = Some(error),
-                },
+                12 => self.start_library_updates(ui.ctx()),
                 _ => {}
             }
         }
