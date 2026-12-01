@@ -172,7 +172,7 @@ impl Inventory {
     /// in work-metered chunks so browser frames and cancellation stay responsive.
     pub(super) async fn status_cooperative(&self, item: &Item, catalog: &Catalog, meter: &WorkMeter) -> &'static str {
         meter.charge(1).await;
-        if item.key.library.starts_with("project-") {
+        if item.key.library.starts_with("project-") || self.imported_collections.contains_key(&item.key.library) {
             return "Project-only";
         }
         if catalog.conflicting(&item.key) {

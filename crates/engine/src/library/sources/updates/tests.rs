@@ -1435,3 +1435,80 @@ fn adoption_and_discovery_bound_and_cancel_cold_multipackage_part_and_large_symb
     let part_sel = adopted.components().next().unwrap().part.as_ref().unwrap();
     assert_eq!(part_sel.resolved.definition.revision, 2);
 }
+
+/// KiCad-imported schematic symbols and board footprints remain Project-only in cooperative
+/// discovery and adoption preview, both when no matching source is loaded and when a loaded
+/// `kicad-*` source collides with a higher revision.
+#[test]
+fn kicad_imported_items_stay_project_only_in_available_revisions_and_preview_adoption() {
+    let sym_manifest = new_library("kicad-sym-demo", "Imported from KiCad", "MIT OR Apache-2.0").unwrap();
+    let sym_first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &sym_manifest, 0, None, false).unwrap();
+    let mut sym_later_draft = sym_first.item().as_ref().clone();
+    sym_later_draft.name = "Later imported symbol".into();
+    let sym_second = prepare(Arc::new(sym_later_draft), &sym_manifest, 1, Some(1), false).unwrap();
+    let mut sym_docs_r1 = sym_first.documents().clone();
+    sym_docs_r1.insert("library.json".into(), sym_manifest);
+    let mut sym_docs_colliding = sym_docs_r1.clone();
+    sym_docs_colliding.extend(sym_second.documents().clone());
+
+    let fp_manifest = new_library("kicad-board-demo", "Imported board footprints", "MIT OR Apache-2.0").unwrap();
+    let fp_first = prepare(Arc::new(Draft::new(DraftKind::Footprint).unwrap()), &fp_manifest, 0, None, false).unwrap();
+    let (fp_r1_path, fp_r1_text) = fp_first.documents().iter().next().unwrap();
+    let mut fp_r1_json: Value = serde_json::from_str(fp_r1_text).unwrap();
+    fp_r1_json["source"]["kind"] = json!("kicad-board");
+    let mut fp_later_draft = fp_first.item().as_ref().clone();
+    fp_later_draft.name = "Later imported footprint".into();
+    let fp_second = prepare(Arc::new(fp_later_draft), &fp_manifest, 1, Some(1), false).unwrap();
+    let fp_docs_r1 = Documents::from([("library.json".into(), fp_manifest), (fp_r1_path.clone(), fp_r1_json.to_string())]);
+    let mut fp_docs_colliding = fp_docs_r1.clone();
+    fp_docs_colliding.extend(fp_second.documents().clone());
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"kicad-sym-seed","documents":sym_docs_r1})).unwrap();
+    session.execute(LOAD, &json!({"source":"kicad-fp-seed","documents":fp_docs_r1})).unwrap();
+
+    let sym = sym_first.item().symbol().unwrap();
+    let sym_key = Key { library: sym.library.clone(), kind: Kind::Symbol, id: sym.id.clone(), revision: 1 };
+    place(&mut session, &sym_key);
+    let instance = session.project().unwrap().components().next().unwrap().id();
+    let fp = fp_first.item().footprint().unwrap();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":instance,"library":fp.library,"definition":fp.id,
+                "definition_revision":1,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+
+    // 1. With no source loaded, both KiCad-imported roots are Project-only, not Source unavailable.
+    session.execute(REMOVE, &json!({"source":"kicad-sym-seed"})).unwrap();
+    session.execute(REMOVE, &json!({"source":"kicad-fp-seed"})).unwrap();
+    let unloaded = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(unloaded["outdated_instances"], json!([]));
+    let unloaded_items = unloaded["instances"][0]["items"].as_array().unwrap();
+    assert_eq!(unloaded_items.len(), 2);
+    for item in unloaded_items {
+        assert_eq!(item["status"], "Project-only", "{item}");
+        assert!(item["latest"].is_null(), "{item}");
+    }
+
+    // 2. Even with colliding loaded `kicad-*` sources at a higher revision, discovery stays
+    // Project-only and preview_adoption refuses without mutating snapshot, history or review.
+    session.execute(LOAD, &json!({"source":"kicad-sym-colliding","documents":sym_docs_colliding})).unwrap();
+    session.execute(LOAD, &json!({"source":"kicad-fp-colliding","documents":fp_docs_colliding})).unwrap();
+    let colliding = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(colliding["outdated_instances"], json!([]));
+    let colliding_items = colliding["instances"][0]["items"].as_array().unwrap();
+    assert_eq!(colliding_items.len(), 2);
+    for item in colliding_items {
+        assert_eq!(item["status"], "Project-only", "{item}");
+        assert!(item["latest"].is_null(), "{item}");
+    }
+
+    let state = AdoptionState::capture(&session);
+    let err = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(_)), "{err}");
+    assert!(err.to_string().contains("Project-only"), "{err}");
+    state.assert_unchanged(&session);
+}
