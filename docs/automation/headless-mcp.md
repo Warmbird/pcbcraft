@@ -164,6 +164,21 @@ group change and a removal that would delete them. `project.boards[].vias[]` rep
 `stitch_group` when a via has one. Copies and pastes leave the group behind. Both
 commands return `unavailable` while the board stores arcs or teardrops.
 
+`pcb.stitch_zones` takes `board`, `expected_revision`, `zones` (two or more zone
+UUIDs of one active net on at least two copper layers), `pitch_nm` (larger than the
+via diameter) and `group`, plus optional `via_diameter_nm` and `via_drill_nm`
+(default: the board's preferred via) and `dry_run`. It scans a grid at that pitch over
+the zones' common area and keeps the sites whose whole via disk lies inside every
+zone outline. Each via is assigned the zones' net and the group. The board's design
+check is run with the new vias, and any via named in a finding is dropped until no
+finding names one. The result's `stitching` object reports `sites`, `placed`,
+`occupied` (sites that already hold a via), the placed `vias` (`id`, `at`) and
+`skipped` (`at`, `rule`). One undo step; a request that places nothing does not
+change the revision. When the board already has more design findings than the check
+lists, the new vias cannot be verified, and the request is refused as `unavailable`
+even if every new via is clean; clear existing findings first. Leave room for the
+clearance in the pitch: vias closer than that are all flagged and skipped.
+
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position or a pad
 that would join two nets. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and

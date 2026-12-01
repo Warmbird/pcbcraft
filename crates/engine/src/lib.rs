@@ -53,7 +53,7 @@ pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
-pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
+pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
@@ -274,6 +274,8 @@ enum ParamKind {
     Locked,
     /// A non-nil stitch group UUID.
     StitchGroupId,
+    /// A stitching grid pitch in nanometers.
+    StitchPitch,
     BoardId,
     SheetId,
     CopperLayers,
@@ -454,6 +456,7 @@ impl ParamKind {
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => json!({"type":"string","format":"uuid"}),
+            Self::StitchPitch => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_STITCH_PITCH_NM}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
@@ -749,6 +752,8 @@ impl ParamKind {
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
             Self::StitchGroupId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
             Self::StitchGroupId => Err("must be a non-nil UUID"),
+            Self::StitchPitch if value.as_i64().is_some_and(|n| (1..=board::stitch::MAX_STITCH_PITCH_NM).contains(&n)) => Ok(()),
+            Self::StitchPitch => Err("must be a pitch from 1 to 100000000 nanometers"),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
@@ -3073,6 +3078,41 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: STITCH_ZONES,
+        title: "Stitch Zone Overlap",
+        summary: "Place a grid of vias on the zones' net, in one stitch group, only where every addressed same-net zone overlaps, in one undo step. Sites whose via would add a design-check finding are skipped and reported with the rule; the placed count is returned. dry_run reports without editing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "zones",
+                required: true,
+                summary: "Two or more zone UUIDs of one net on at least two copper layers",
+                kind: ParamKind::ZoneIds,
+            },
+            Param { name: "pitch_nm", required: true, summary: "Grid pitch, larger than the via diameter", kind: ParamKind::StitchPitch },
+            Param {
+                name: "group",
+                required: true,
+                summary: "Stitch group UUID chosen by the caller for the placed vias",
+                kind: ParamKind::StitchGroupId,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via diameter; defaults to the board's preferred via diameter",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: false,
+                summary: "Via drill; defaults to the board's preferred via drill",
+                kind: ParamKind::ViaDrill,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the sites without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: DELETE_TRACKS,
         title: "Delete Tracks",
         summary: "Remove addressed track segments and vias, leaving footprints and other copper unchanged. One undo step.",
@@ -4217,6 +4257,7 @@ impl Session {
             | SET_TEST_POINT
             | SET_VIA_STITCH_GROUP
             | REMOVE_STITCH_GROUP
+            | STITCH_ZONES
             | DRAW_WIRE
             | DELETE_WIRE
             | SLICE_WIRE
@@ -4531,6 +4572,15 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
+        if id == STITCH_ZONES {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let result = self.stitch_zones(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(result);
+        }
         self.apply(id, params)?;
         if id == no_connect::CHECK {
             return self.no_connect_report();
@@ -4742,6 +4792,7 @@ impl Session {
                 | SET_TEST_POINT
                 | SET_VIA_STITCH_GROUP
                 | REMOVE_STITCH_GROUP
+                | STITCH_ZONES
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
@@ -5135,6 +5186,9 @@ impl Session {
             }
             SET_VIA_STITCH_GROUP => self.set_via_stitch_group(params)?,
             REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
+            STITCH_ZONES => {
+                self.stitch_zones(params)?;
+            }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
             }

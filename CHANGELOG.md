@@ -97,6 +97,13 @@ The whole merge is one undo step, and a dry run returns the same diff without
 changing the project. In the PCB editor, **Layout → Modify → Merge Tracks** runs
 it on the selected tracks.
 
+`pcb.stitch_zones` places a grid of vias where two or more zones of one net
+overlap on different copper layers. Each via gets the zones' net and a stitch group,
+so the whole set can be removed with `pcb.remove_stitch_group`. A site whose via would
+add a design-check finding, such as a clearance or board-edge problem, is skipped and
+reported with the rule. The placed count is returned, and `dry_run` reports the sites
+without editing.
+
 Agents can plan a route before adding it: `pcb.plan_route` returns H/V/45° points
 on one copper layer that go round existing pads, tracks and vias, locked or not,
 keeping the effective track width, net-class clearances and board-edge clearance.
