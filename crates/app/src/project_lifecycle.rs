@@ -825,7 +825,8 @@ mod tests {
         //    "File operation in progress" over placement_notice even if placement_notice is set.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (rev, notice) = place_warned(&mut h, false, 280.0);
+            // Repeat is still armed, but neither its hint nor its advisory may mask the file job.
+            let (rev, notice) = place_warned(&mut h, true, 280.0);
             let finish_file = h.state_mut().files.stall("save", Some("/stalled/lifecycle"), rev);
             h.run();
             assert_eq!(h.state().session.revision(), rev);
