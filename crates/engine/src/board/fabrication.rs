@@ -739,18 +739,22 @@ impl BoardView<'_> {
             self.require_linear_copper()?;
         }
         let board = &self.project().board;
-        if selection.drill()
-            && board.footprints().iter().filter_map(|footprint| board.definition_for(footprint)).any(|definition| definition.has_plated_slots())
+        let has_plated_slots =
+            board.footprints().iter().filter_map(|footprint| board.definition_for(footprint)).any(|definition| definition.has_plated_slots());
+        let metal_base = self.setup().is_some_and(super::setup::BoardSetup::has_metal_base);
+        if metal_base
+            && (has_plated_slots
+                || !self.vias().is_empty()
+                || self.footprints().flat_map(|footprint| footprint.pads).any(|pad| pad.drill_nm.is_some() || pad.plated_slot.is_some()))
         {
-            return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
-        }
-        let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
-        let metal_base = setup.has_metal_base();
-        if metal_base && (!self.vias().is_empty() || self.footprints().flat_map(|footprint| footprint.pads).any(|pad| pad.drill_nm.is_some())) {
             return Err(
                 "Metal-base drill tooling and clearance are not supported; remove drilled features before generating fabrication outputs.".into()
             );
         }
+        if selection.drill() && has_plated_slots {
+            return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
+        }
+        let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         // Copper layers in physical stack order, top first.
         let order: Vec<uuid::Uuid> = setup

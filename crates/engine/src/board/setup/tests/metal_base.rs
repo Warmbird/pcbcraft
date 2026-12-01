@@ -348,3 +348,197 @@ fn initialize_board_setup_accepts_single_copper_metal_base_and_builders_switch()
     empty.apply("edit.undo", &json!({})).unwrap();
     assert!(empty.snapshot().unwrap().board_setup().is_none());
 }
+
+/// Metal-base format 75 preserves board-local pad overrides and front board-only footprints,
+/// refuses back-side board-only placements, and keeps rigid format selection after switching back.
+#[test]
+fn metal_base_round_trips_pad_overrides_and_board_only_footprints_in_format_75() {
+    use crate::board::padstack::SET_PAD_PROPERTIES;
+
+    let mut s = session(2);
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = s.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+    apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0603","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    let footprint_id = s.inspect()["project"]["board"]["footprints"][0]["id"].as_str().unwrap().to_owned();
+    let project = s.snapshot().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let mut revised = view.pad_properties(&footprint_id, "1").unwrap().default.clone();
+    revised.width_nm += 100_000;
+    apply(&mut s, SET_PAD_PROPERTIES, json!({"footprint":footprint_id,"pad":"1","properties":revised}));
+
+    let mut combined = s.snapshot().unwrap().as_ref().clone();
+    let next = combined.highest_id() + 1;
+    let mut board_only = combined.board.footprints()[0].clone();
+    board_only.id = next;
+    board_only.component = 0;
+    board_only.board_reference = Some("FID1".into());
+    board_only.mapping = Some(Default::default());
+    board_only.unconnected_pads = vec!["1".into(), "2".into()];
+    board_only.pad_overrides.clear();
+    Arc::make_mut(&mut combined.board).footprints.push(board_only);
+    combined.numeric_id_high_water = Some(next);
+    let combined = Arc::new(combined);
+    let saved = persistence::encode_documents(combined.clone()).unwrap();
+    let path = persistence::test_board_path(&saved);
+    let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/75");
+    assert_eq!(persistence::board_write_format(&combined), "pcbcraft-board/75");
+    let reopened = persistence::decode_documents(&saved).unwrap();
+    assert!(reopened.board.footprints()[0].pad_overrides.contains_key("1"));
+    assert_eq!(reopened.board.footprints()[1].board_reference.as_deref(), Some("FID1"));
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), saved);
+
+    let mut back_board_only = combined.as_ref().clone();
+    Arc::make_mut(&mut back_board_only.board).footprints[1].bottom = true;
+    let invalid = persistence::encode_documents(Arc::new(back_board_only)).unwrap();
+    refused_because(&invalid, "back-side footprints require back copper");
+
+    let rigid = combined.board_setup().unwrap().with_rigid().unwrap();
+    let mut rigid_project = combined.as_ref().clone();
+    Arc::make_mut(&mut rigid_project.board).setup = Some(rigid);
+    assert_eq!(persistence::board_write_format(&rigid_project), "pcbcraft-board/61");
+    Arc::make_mut(&mut rigid_project.board).footprints.pop();
+    assert_eq!(persistence::board_write_format(&rigid_project), "pcbcraft-board/60");
+}
+
+/// Configured fabrication recipes on a metal-base board emit only front artwork, omit drill
+/// files even when requested, and refuse drilled features even when drill output is unchecked.
+#[test]
+fn metal_base_configured_fabrication_omits_bottom_and_drill_and_refuses_drilled_features() {
+    use crate::board::setup::{LayerPurpose, Side};
+
+    let mut s = session(2);
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = s.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+    apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0603","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    outline(&mut s);
+    let project = s.snapshot().unwrap();
+    let board = project.board_target().unwrap().board;
+    let layers = project.board_view(project.board_target().unwrap()).unwrap().layers();
+    let top = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let front_mask = layers.iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(Side::Front)).unwrap().id;
+    let back_mask = layers.iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(Side::Back)).unwrap().id;
+    let back_silk = layers.iter().find(|l| l.purpose == LayerPurpose::Silkscreen && l.side == Some(Side::Back)).unwrap().id;
+    let params = json!({
+        "board": board,
+        "configuration": {
+            "board": board,
+            "name": "Metal Base",
+            "file_stem": "mb",
+            "units": "mm",
+            "gerber_layers": [top, front_mask, back_mask, back_silk],
+            "drill": true
+        }
+    });
+    let report = s.execute(crate::EXPORT_FABRICATION, &params).unwrap();
+    let names: Vec<&str> = report["fabrication"]["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["mb-Top.gbr", "mb-Mask_Top.gbr"]);
+
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0}));
+    let tht_symbol = s.inspect()["project"]["schematic"]["symbols"][1]["id"].clone();
+    apply(
+        &mut s,
+        PLACE_FOOTPRINT,
+        json!({"symbol":tht_symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":10_000_000,"y_nm":0}),
+    );
+    let mut gerber_only = params;
+    gerber_only["configuration"]["drill"] = json!(false);
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let err = s.execute(crate::EXPORT_FABRICATION, &gerber_only).unwrap_err();
+    assert!(err.to_string().contains("Metal-base drill tooling"), "{err}");
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+}
+
+/// Plated-slot pads have no circular drill diameter, yet they are machined through-holes and
+/// must be refused on a metal-base board even when a configured recipe omits drill files.
+#[test]
+fn metal_base_refuses_plated_slot_fabrication_even_with_drill_disabled() {
+    use crate::{
+        ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT,
+        authoring::{Action, Item, Kind, Primitive},
+        board::{
+            definition::{CopperBinding, PadShape},
+            setup::{LayerPurpose, Side},
+            slot::PlatedSlot,
+        },
+        schematic::Point,
+    };
+
+    let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    editor.execute(editor.revision(), Action::Delete { objects: vec![1, 3] }).unwrap();
+    let Primitive::Pad { mut pad } = editor.snapshot().objects[&2].clone() else { panic!("expected a pad") };
+    pad.center = Point { x_nm: -4_000_000, y_nm: 0 };
+    pad.number = "SH1".into();
+    pad.shape = PadShape::Oval;
+    pad.width_nm = 1_700_000;
+    pad.height_nm = 800_000;
+    pad.rotation = 0;
+    pad.corner_radius_nm = 0;
+    pad.copper = CopperBinding::AllCopper;
+    pad.plated_slot = Some(PlatedSlot::new(560_000, 1_560_000, 0).unwrap());
+    editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+    let item = editor.snapshot();
+    let footprint = item.export_native().unwrap();
+    let manifest = json!({"format":crate::library::LIBRARY_FORMAT,"id":item.library,"name":"Synthetic slotted","license":item.license});
+
+    let mut s = session(2);
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    outline(&mut s);
+    s.execute(
+        "library.load_source",
+        &json!({"source":"metal-base-slot","documents":{"library.json":manifest.to_string(),"footprints/slotted.json":footprint.to_string()}}),
+    )
+    .unwrap();
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let component = s.project().unwrap().components().next().unwrap().id();
+    apply(
+        &mut s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":component,"library":item.library,"definition":item.id,"definition_revision":item.revision,"mapping":{"1":"SH1","2":"2"}}),
+    );
+    apply(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":10_000_000,"y_nm":10_000_000}));
+
+    let before = s.snapshot().unwrap();
+    let view = before.board_view(before.board_target().unwrap()).unwrap();
+    let placed = view.footprints().next().unwrap();
+    let slot_pad = placed.pads.iter().find(|pad| pad.number == "SH1").unwrap();
+    assert!(slot_pad.drill_nm.is_none());
+    assert!(slot_pad.plated_slot.is_some());
+
+    let board = before.board_target().unwrap().board;
+    let layers = view.layers();
+    let top = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let front_mask = layers.iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(Side::Front)).unwrap().id;
+    let revision = s.revision();
+    let can_undo = s.inspect()["can_undo"].clone();
+    for drill in [false, true] {
+        let params = json!({
+            "board": board,
+            "configuration": {
+                "board": board,
+                "name": "Metal Base Slot",
+                "file_stem": "mb-slot",
+                "units": "mm",
+                "gerber_layers": [top, front_mask],
+                "drill": drill
+            }
+        });
+        let err = s.execute(crate::EXPORT_FABRICATION, &params).unwrap_err();
+        assert!(err.to_string().contains("Metal-base drill tooling"), "drill={drill}: {err}");
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+        assert_eq!(s.inspect()["can_undo"], can_undo);
+    }
+    let err = s.execute(crate::EXPORT_FABRICATION, &json!({"board": board})).unwrap_err();
+    assert!(err.to_string().contains("Metal-base drill tooling"), "{err}");
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    assert_eq!(s.inspect()["can_undo"], can_undo);
+}
