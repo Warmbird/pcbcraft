@@ -69,6 +69,14 @@ obstacles for routing and design checks. They have no copper or net, and
 fabrication exports a [separate non-plated drill file](../manufacturing/drill-files.md#fabrication-drill-files)
 when a board contains them.
 
+[Wire jumpers](../libraries/footprint-library.md#wire-jumpers) let a footprint join two or
+more of its pads inside the part. The Footprint Editor authors and lists the
+groups. The ratsnest treats resolved, accepted endpoints in the same placement,
+net and jumper group as joined, which also clears DRC unconnected-pad findings
+between those pads because DRC consumes the ratsnest lines. Router, copper
+topology, and clearance/short checks are unchanged; design checks do not yet
+report groups that span nets.
+
 [Plated footprint slots](../libraries/footprint-library.md#definition-and-placement-contract)
 are authored and inspected independently from the copper land. The board shows
 the finished opening on rotated and back-side placements and checks its full

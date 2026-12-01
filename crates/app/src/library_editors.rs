@@ -534,6 +534,52 @@ impl Document {
         self.remap_selected_vertex_after(&old, transforming);
         Ok(())
     }
+    /// Inspect persisted membership and apply a selection as one ordinary authoring action.
+    /// Mixed selections or dirty property forms cannot publish a group edit.
+    fn jumper_properties(&mut self, ui: &mut Ui, item: &Item) {
+        use pcbcraft_engine::board::definition::MAX_JUMPER_GROUP;
+        let mut action = None;
+        ui.collapsing("Wire jumpers", |ui| {
+            let pads_selected = self.selection.len() >= 2
+                && self.selection.iter().all(|id| matches!(item.objects.get(id), Some(Primitive::Pad { .. })))
+                && !self.pending();
+            let used: std::collections::BTreeSet<_> = item.jumper_groups.iter().map(|group| group.group).collect();
+            let next = (1..=MAX_JUMPER_GROUP).find(|number| !used.contains(number));
+            if pcbcraft_chrome::controls::enabled_button(ui, pads_selected && next.is_some(), "Group selected pads").clicked()
+                && let Some(group) = next
+            {
+                action = Some(Action::SetJumperGroup { group, objects: self.selection.iter().copied().collect() });
+            }
+            ui.label("Select at least two pads to create or replace a jumper group.");
+            for group in &item.jumper_groups {
+                let members = group
+                    .objects
+                    .iter()
+                    .filter_map(|id| match item.objects.get(id) {
+                        Some(Primitive::Pad { pad }) => Some(pad.number.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let title = format!("Group {}: {members}", group.group);
+                ui.push_id(group.group, |ui| {
+                    ui.add(egui::Label::new(title.as_str()).truncate()).on_hover_text(title.as_str());
+                    ui.horizontal_wrapped(|ui| {
+                        if pcbcraft_chrome::controls::enabled_button(ui, pads_selected, "Replace with selection").clicked() {
+                            action = Some(Action::SetJumperGroup { group: group.group, objects: self.selection.iter().copied().collect() });
+                        }
+                        if pcbcraft_chrome::controls::enabled_button(ui, !self.pending(), "Remove group").clicked() {
+                            action = Some(Action::SetJumperGroup { group: group.group, objects: Vec::new() });
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(action) = action {
+            self.error = self.execute(self.session.revision(), action).err();
+        }
+    }
+
     /// A form retains invalid input and its original revision until Apply or Reset.
     fn properties(&mut self, ui: &mut Ui, expanded: bool) {
         use pcbcraft_chrome::{automation, controls};
@@ -579,8 +625,14 @@ impl Document {
                 }
             }
         }
+        if item.kind == Kind::Footprint {
+            self.jumper_properties(ui, &item);
+        }
         if self.selection.len() > 1 {
             properties::identity(ui, &format!("{} objects", self.selection.len()), &self.session.snapshot().name);
+            if let Some(error) = &self.error {
+                ui.label(shell::error(error));
+            }
             return;
         }
         if let Some(id) = self.selected

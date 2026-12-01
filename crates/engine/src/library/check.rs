@@ -569,8 +569,8 @@ fn copy_terminals<'a>(terminals: impl IntoIterator<Item = &'a String>, work: &mu
     Ok(copy.into())
 }
 
-/// Read the format first, then check identity and pad-number spelling without requiring
-/// unique pad numbers or publication readiness.
+/// Read the format first, then check identity, pad-number spelling and wire-jumper groups
+/// without requiring unique pad numbers or publication readiness.
 fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, CheckError> {
     let malformed = |error: serde_json::Error| CheckError::Malformed { file: path.into(), reason: error.to_string() };
     let header: Header = serde_json::from_str(text).map_err(malformed)?;
@@ -585,10 +585,14 @@ fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, Check
         return Err(CheckError::Malformed { file: path.into(), reason: "invalid footprint identity".into() });
     }
     // Leave oversized footprints to the existing capture limit instead of scanning their pads.
-    if definition.pads.len() <= MAX_PADS
-        && let Some(index) = definition.pads.iter().position(|pad| crate::schematic::PinNumber::new(&pad.number).is_none())
-    {
-        return Err(CheckError::Malformed { file: path.into(), reason: format!("invalid footprint pad number at pads[{index}].number") });
+    if definition.pads.len() <= MAX_PADS {
+        if let Some(index) = definition.pads.iter().position(|pad| crate::schematic::PinNumber::new(&pad.number).is_none()) {
+            return Err(CheckError::Malformed { file: path.into(), reason: format!("invalid footprint pad number at pads[{index}].number") });
+        }
+        if !definition.jumpers.is_empty() {
+            let pads: BTreeSet<&str> = definition.pads.iter().map(|pad| pad.number.as_str()).collect();
+            definition.validate_jumpers(&pads).map_err(|reason| CheckError::Malformed { file: path.into(), reason })?;
+        }
     }
     Ok(definition)
 }

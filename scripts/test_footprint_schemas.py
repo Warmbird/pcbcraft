@@ -39,6 +39,65 @@ class FootprintSchemaTests(unittest.TestCase):
         for invalid in ([], None, [dict(hole, number="1")], [dict(hole, diameter_nm=0)], [hole] * 129):
             self.assertFalse(validator.is_valid(dict(value, non_plated_holes=invalid)))
 
+    def test_jumpers_require_current_format_and_groups_of_two_distinct_pads(self):
+        """Read legacy formats without jumpers and preserve orientation, pad stacks and jumpers in format 18."""
+        schemas = {n: json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text())
+                   for n in (4, 5, 6, 7, 8, 9, 18)}
+        registry = Registry().with_resources(
+            (schema["$id"], Resource.from_contents(schema)) for schema in (self.schema, *schemas.values())
+        )
+        validator = Draft202012Validator(schemas[18], registry=registry)
+        plain = dict(self.definition, format="pcbcraft-footprint/18")
+        groups = [{"group": 1, "pads": ["1", "2"]}]
+        value = dict(plain, jumpers=groups, orientation={"polarized": True, "pin_1": "1"})
+        validator.validate(plain)
+        validator.validate(value)
+        validator.validate(dict(plain, pads=[]))
+        for whole in (1, 1.0, 1024, 1024.0):
+            validator.validate(dict(value, jumpers=[{"group": whole, "pads": ["1", "2"]}]))
+        for bad in (0, 1.5, 1025, "1"):
+            self.assertFalse(validator.is_valid(dict(value, jumpers=[{"group": bad, "pads": ["1", "2"]}])))
+        for version, schema in ((1, self.schema), *[(n, schemas[n]) for n in (6, 7)]):
+            historical = Draft202012Validator(schema, registry=registry)
+            baseline = dict(self.definition, format=f"pcbcraft-footprint/{version}")
+            historical.validate(baseline)
+            self.assertFalse(historical.is_valid(dict(baseline, jumpers=groups)))
+        opp_pad = dict(plain["pads"][0], copper="all_copper", drill_nm=300000,
+                       opposite_copper={"width_nm": 600000, "height_nm": 600000, "rotation": 0, "shape": "circle"})
+        stack_pad = dict(plain["pads"][1], pad_stack={"mounting_mask": {"kind": "omitted"}})
+        v8 = Draft202012Validator(schemas[8], registry=registry)
+        v8_doc = dict(plain, format="pcbcraft-footprint/8", pads=[opp_pad, plain["pads"][1]])
+        v8.validate(v8_doc)
+        self.assertFalse(v8.is_valid(dict(v8_doc, jumpers=groups)))
+        v9 = Draft202012Validator(schemas[9], registry=registry)
+        v9_doc = dict(plain, format="pcbcraft-footprint/9", pads=[plain["pads"][0], stack_pad])
+        v9.validate(v9_doc)
+        self.assertFalse(v9.is_valid(dict(v9_doc, jumpers=groups)))
+        validator.validate(dict(value, pads=[opp_pad, plain["pads"][1]]))
+        validator.validate(dict(value, pads=[plain["pads"][0], stack_pad]))
+        self.assertFalse(validator.is_valid(dict(value, pads=[opp_pad, stack_pad])))
+        self.assertFalse(validator.is_valid(dict(value, pads=[], non_plated_holes=[
+            {"center": {"x_nm": 2_000_000, "y_nm": 0}, "diameter_nm": 500_000}
+        ])))
+        for invalid in ([], None, [[1, ["1", "2"]]], [{"group": 1, "pads": ["1"]}], [{"group": 1, "pads": ["1", "1"]}],
+                        [{"group": 0, "pads": ["1", "2"]}], [{"group": 1025, "pads": ["1", "2"]}],
+                        [{"pads": ["1", "2"]}], [{"group": 1, "pads": ["1", "2"], "net": "GND"}]):
+            self.assertFalse(validator.is_valid(dict(value, jumpers=invalid)))
+
+    def test_editor_jumper_action_uses_group_bounds_and_exact_pad_ids(self):
+        """The published window contract supports create/replace and explicit removal."""
+        snapshot = json.loads((ROOT / "docs/schemas/command-contracts.json").read_text())
+        action = snapshot["window_commands"]["app.library_edit"]["params"]["properties"]["action"]
+        validator = Draft202012Validator(action)
+        valid = {"operation": "set_jumper_group", "group": 1.0, "objects": ["1", "2"]}
+        for value in (valid, dict(valid, group=1024), dict(valid, objects=[])):
+            validator.validate(value)
+        for value in (dict(valid, group=0), dict(valid, group=1.5), dict(valid, group=1025),
+                      dict(valid, objects=["1"]), dict(valid, objects=["1", "1"]),
+                      dict(valid, objects=[1, 2]), dict(valid, objects=["01", "2"]),
+                      dict(valid, objects=["18446744073709551616", "2"]), dict(valid, pad="1")):
+            self.assertFalse(validator.is_valid(value))
+
     def test_format_6_schema_accepts_any_supported_mix(self):
         """Historical format 6 reads any supported pad and hole mix while format 5 keeps its slot rule."""
         npth, slots, current = [

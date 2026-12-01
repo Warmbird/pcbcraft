@@ -401,6 +401,9 @@ impl Footprint {
             value["reference_text"] = json!(text);
         }
         if let Some(definition) = definition {
+            if !definition.jumpers.is_empty() {
+                value["jumpers"] = json!(definition.jumpers);
+            }
             if !definition.non_plated_holes.is_empty() {
                 value["non_plated_holes"] =
                     json!(self.non_plated_holes(definition).map(|hole| json!({

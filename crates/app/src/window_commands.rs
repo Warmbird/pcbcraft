@@ -292,6 +292,7 @@ mod live {
                                     "paste",
                                     "array",
                                     "metadata",
+                                    "set_jumper_group",
                                     "generate_courtyard",
                                     "undo",
                                     "redo"
@@ -315,7 +316,21 @@ mod live {
                             },
                             "required": ["clearance_nm"]
                         },
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "allOf": [{
+                            "if": {"properties": {"operation": {"const": "set_jumper_group"}}, "required": ["operation"]},
+                            "then": {
+                                "additionalProperties": false,
+                                "properties": {
+                                    "operation": {"const": "set_jumper_group"},
+                                    "group": {"type": "integer", "minimum": 1, "maximum": pcbcraft_engine::board::definition::MAX_JUMPER_GROUP},
+                                    "objects": {"type": "array", "maxItems": 1024, "uniqueItems": true,
+                                        "items": pcbcraft_engine::authoring::remap::Scalar::Object.schema(),
+                                        "not": {"minItems": 1, "maxItems": 1}}
+                                },
+                                "required": ["group", "objects"]
+                            }
+                        }],
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; set_jumper_group group/objects (decimal-string pad IDs, empty to remove); generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {

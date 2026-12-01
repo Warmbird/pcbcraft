@@ -194,8 +194,11 @@ symbol drafts start at `pcbcraft-library-item/1` and `pcbcraft-library-item/2`,
 respectively. Adding an alternate pin function or opening a version-5 native
 symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
 keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
-`pcbcraft-library-item/3` with non-plated holes, and `pcbcraft-library-item/4` with
-plated slots. The envelope records definition identity,
+`pcbcraft-library-item/3` with non-plated holes, `pcbcraft-library-item/4` with
+plated slots, `pcbcraft-library-item/9` with pad stacks, or
+`pcbcraft-library-item/12` when they contain wire-jumper groups.
+Version 12 retains hole primitives and pad stacks and stores `jumper_groups` with stable pad
+object IDs; other footprint drafts retain their existing format. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record)
 and stable primitive IDs separately from project storage.
 Its object order is deterministic, with a 1 MiB encoded size limit, up to 512
@@ -216,9 +219,14 @@ leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
 
 Export Native Definition writes a new standalone file. Exports and new
-published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
-[`pcbcraft-footprint/7`](footprint-schema.md) for footprints, including after
-optional records are removed. Older published and project-pinned revisions
+published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols,
+[`pcbcraft-footprint/18`](footprint-schema.md) for ordinary footprints and any
+footprint with wire-jumper groups (with or without pad stacks),
+`pcbcraft-footprint/8` for legacy opposite-face copper overrides without
+jumpers, and `pcbcraft-footprint/9` for per-layer pad stacks without jumpers
+(removing jumper groups from a pad-stack footprint returns its next export to
+format 8 or 9, while removing slots or non-plated holes from an ordinary
+footprint stays at format 18). Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through
@@ -241,6 +249,12 @@ navigation. `app.set_workspace` accepts source pane and placement; ordinary
 `view.split`, `view.open_beside`, `view.detach`, `view.dock`, `view.open_window` and
 `view.close` use the same layout path for definition and project views. Edits require
 that library revision and use the same engine authoring transactions as the GUI.
+For footprint jumpers, `app.library_edit` accepts `set_jumper_group` with a
+whole-valued `group` from 1 through 1,024 and `objects` containing canonical
+positive decimal-string pad IDs (e.g. `["1", "2"]`). The action replaces that
+group, or removes it when `objects` is empty. Other groups cannot hold the same
+pads. Pad renumbering retains membership; change the group before deleting a
+member. `dry_run` uses the same validation without advancing history.
 Headless project sessions do not yet host these editor documents. Bulk tables, arbitrary pad shapes, mask/paste, 3D, browser/remote publishing
 and reviewed updates to placed components remain follow-up scope under #78/#79.
 

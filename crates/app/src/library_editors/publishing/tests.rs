@@ -34,6 +34,55 @@ fn fixture() -> (PcbApp, tempfile::TempDir) {
     (app, temp)
 }
 
+/// Both catalog actions preserve a plain jumper group and refuse the still-unsupported
+/// combined orientation without opening a document or changing project/history authority.
+#[test]
+fn catalog_jumper_edit_and_fork_preserve_groups_or_refuse_orientation_losslessly() {
+    use pcbcraft_engine::board::definition::FootprintDefinition;
+    let (mut app, temp) = fixture();
+    let root = temp.path().join("workshop");
+    let mut definition: Value =
+        serde_json::from_slice(include_bytes!("../../../../../libraries/basic-components/footprints/header-1x02-254.json")).unwrap();
+    definition["format"] = json!("pcbcraft-footprint/18");
+    definition["library"] = json!("workshop");
+    definition["jumpers"] = json!([{"group":1,"pads":["1","2"]}]);
+    for id in ["jumper", "oriented-jumper"] {
+        let mut value = definition.clone();
+        value["id"] = json!(id);
+        if id == "oriented-jumper" {
+            value["orientation"] = json!({"polarized":true,"pin_1":"1","zero":"ipc-7351"});
+        }
+        serde_json::from_value::<FootprintDefinition>(value.clone()).unwrap().validate().unwrap();
+        std::fs::write(root.join(format!("footprints/{id}.json")), value.to_string()).unwrap();
+    }
+    app.session.install_library_source("workshop-source", Arc::new(pcbcraft_storage::library::load(&root).unwrap())).unwrap();
+    let ctx = Context::default();
+    for copy in [false, true] {
+        let view = app.views.active.id();
+        app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop-source","type":2,"item":"oriented-jumper"}))
+            .unwrap();
+        let snapshot = app.session.snapshot().unwrap();
+        let state = app.library_editors.inspect();
+        let history = (app.session.revision(), app.session.history_root_revision(), app.session.next_undo_is_authored());
+        assert!(app.edit_catalog_selection(&ctx, copy).unwrap_err().contains("assembly orientation"));
+        assert_eq!(app.library_editors.inspect(), state);
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!((app.session.revision(), app.session.history_root_revision(), app.session.next_undo_is_authored()), history);
+    }
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop-source","type":2,"item":"jumper"})).unwrap();
+    app.edit_catalog_selection(&ctx, false).unwrap();
+    let edited = app.library_editors.documents[&app.library_editors.active.unwrap()].session.snapshot();
+    assert_eq!(edited.native().unwrap()["jumpers"], definition["jumpers"]);
+    app.place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop-source","type":2,"item":"jumper"})).unwrap();
+    app.edit_catalog_selection(&ctx, true).unwrap();
+    let copy = app.library_editors.documents[&app.library_editors.active.unwrap()].session.snapshot();
+    assert_ne!(copy.id, edited.id);
+    assert_eq!(copy.native().unwrap()["jumpers"], definition["jumpers"]);
+}
+
 /// A writable external registration of bundled content remains copy-only by library identity.
 #[test]
 fn reserved_external_libraries_are_not_publication_destinations() {

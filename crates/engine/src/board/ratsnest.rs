@@ -23,6 +23,8 @@ use std::{
 #[cfg(test)]
 std::thread_local! {
     pub(in crate::board) static TERMINALS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INDEX_MEMBER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INDEX_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A logical terminal qualified by its project and physical board, including retained removals.
@@ -134,6 +136,7 @@ impl BoardView<'_> {
             net_count: baseline.nets.len(),
             terminal_count: 0,
         };
+        let mut pad_indexes = BTreeMap::new();
         let selected = nets.map_or(baseline.nets.len(), <[usize]>::len);
         for position in 0..selected {
             if COOPERATIVE {
@@ -151,29 +154,55 @@ impl BoardView<'_> {
                 #[cfg(test)]
                 TERMINALS_BUILT.with(|built| built.set(built.get() + 1));
                 let terminal = TerminalAddress { board: self.target, component: key.component, terminal: key.terminal.clone() };
-                let resolution = (|| {
+                let resolution = async {
                     let footprint =
                         board.by_component.get(&key.component).and_then(|index| board.footprints.get(*index)).ok_or(MissingReason::Unplaced)?;
                     let numbers = footprint.pads_for(&key.terminal);
                     if numbers.is_empty() {
                         return Err(MissingReason::MissingMapping);
                     }
-                    numbers
-                        .into_iter()
-                        .map(|number| {
-                            let position = footprint.pad_position(number, board).ok_or(MissingReason::MissingPad)?;
-                            let pad = Pad { board: Some(self.target.board), footprint: footprint.id, number };
-                            Ok(Endpoint { terminal: terminal.clone(), pad, footprint: format!("footprint-{}", footprint.id), position })
+                    let index = if let Some(definition_key) = footprint.key() {
+                        use std::collections::btree_map::Entry;
+                        Some(match pad_indexes.entry(definition_key) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                let definition = board.definitions.get(entry.key()).ok_or(MissingReason::MissingPad)?;
+                                entry.insert(index_pads::<COOPERATIVE>(definition).await)
+                            }
                         })
-                        .collect::<Result<Vec<_>, _>>()
-                })();
+                    } else {
+                        None
+                    };
+                    let mut resolved = Vec::with_capacity(numbers.len());
+                    for number in numbers {
+                        if COOPERATIVE {
+                            yield_unit().await;
+                        }
+                        let (position, group) = if let Some(index) = index.as_ref() {
+                            #[cfg(test)]
+                            INDEX_PROBES.with(|probes| probes.set(probes.get() + 1));
+                            let (local, group) = index.get(number.as_str()).ok_or(MissingReason::MissingPad)?;
+                            (footprint.point(*local), *group)
+                        } else {
+                            (footprint.pad_position(number, board).ok_or(MissingReason::MissingPad)?, None)
+                        };
+                        let pad = Pad { board: Some(self.target.board), footprint: footprint.id, number };
+                        let endpoint = Endpoint { terminal: terminal.clone(), pad, footprint: format!("footprint-{}", footprint.id), position };
+                        resolved.push((endpoint, group));
+                    }
+                    Ok::<_, MissingReason>(resolved)
+                }
+                .await;
                 match resolution {
                     Ok(resolved) if COOPERATIVE => {
-                        for endpoint in resolved {
+                        for (endpoint, group) in resolved {
                             yield_unit().await;
                             let Point { x_nm, y_nm } = endpoint.position;
                             // The ordinal preserves the synchronous stable sort's tie order.
-                            ordered.insert((x_nm, y_nm, endpoint.terminal.component, endpoint.terminal.terminal.clone(), ordered.len()), endpoint);
+                            ordered.insert(
+                                (x_nm, y_nm, endpoint.terminal.component, endpoint.terminal.terminal.clone(), ordered.len()),
+                                (endpoint, group),
+                            );
                         }
                     }
                     Ok(resolved) => endpoints.extend(resolved),
@@ -186,7 +215,7 @@ impl BoardView<'_> {
                     endpoints.push(endpoint);
                 }
             } else {
-                endpoints.sort_by(|a, b| {
+                endpoints.sort_by(|(a, _), (b, _)| {
                     (a.position.x_nm, a.position.y_nm, a.terminal.component, &a.terminal.terminal).cmp(&(
                         b.position.x_nm,
                         b.position.y_nm,
@@ -200,7 +229,8 @@ impl BoardView<'_> {
             let mut parent = Vec::new();
             let mut rank = Vec::new();
             let mut nodes = Vec::with_capacity(endpoints.len());
-            for (index, endpoint) in endpoints.iter().enumerate() {
+            let mut jumpers = BTreeMap::new();
+            for (index, (endpoint, group)) in endpoints.iter().enumerate() {
                 if COOPERATIVE {
                     yield_unit().await;
                 }
@@ -213,38 +243,76 @@ impl BoardView<'_> {
                     next
                 });
                 nodes.push(node);
+                // Only resolved endpoints on this net and this placement share a jumper.
+                if let Some(group) = group {
+                    let first = *jumpers.entry((endpoint.pad.footprint, *group)).or_insert(node);
+                    join_islands(&mut parent, &mut rank, first, node);
+                }
             }
             for (index, pair) in endpoints.windows(2).enumerate() {
                 if COOPERATIVE {
                     yield_unit().await;
                 }
-                let (Some(from), Some(to), Some(&left), Some(&right)) = (pair.first(), pair.get(1), nodes.get(index), nodes.get(index + 1)) else {
+                let (Some((from, _)), Some((to, _)), Some(&left), Some(&right)) = (pair.first(), pair.get(1), nodes.get(index), nodes.get(index + 1))
+                else {
                     continue;
                 };
-                let a = find_root(&mut parent, left);
-                let b = find_root(&mut parent, right);
-                if a != b {
+                if join_islands(&mut parent, &mut rank, left, right) {
                     result.lines.push(Airwire { net, from: from.clone(), to: to.clone() });
-                    let (ra, rb) = (rank.get(a).copied().unwrap_or(0), rank.get(b).copied().unwrap_or(0));
-                    if ra < rb {
-                        if let Some(slot) = parent.get_mut(a) {
-                            *slot = b;
-                        }
-                    } else {
-                        if let Some(slot) = parent.get_mut(b) {
-                            *slot = a;
-                        }
-                        if ra == rb
-                            && let Some(slot) = rank.get_mut(a)
-                        {
-                            *slot = ra.saturating_add(1);
-                        }
-                    }
                 }
             }
         }
         Ok(result)
     }
+}
+
+/// Index geometry and jumper membership once per pinned definition and ratsnest build.
+/// Cooperative calls yield before each pad or member visit.
+async fn index_pads<const COOPERATIVE: bool>(definition: &super::definition::FootprintDefinition) -> BTreeMap<&str, (Point, Option<u16>)> {
+    let mut index = BTreeMap::new();
+    for pad in &definition.pads {
+        if COOPERATIVE {
+            yield_unit().await;
+        }
+        index.insert(pad.number.as_str(), (pad.center, None));
+    }
+    for group in &definition.jumpers {
+        for pad in &group.pads {
+            if COOPERATIVE {
+                yield_unit().await;
+            }
+            #[cfg(test)]
+            INDEX_MEMBER_VISITS.with(|visits| visits.set(visits.get() + 1));
+            if let Some((_, member)) = index.get_mut(pad.as_str()) {
+                *member = Some(group.group);
+            }
+        }
+    }
+    index
+}
+
+/// Join two distinct islands by rank. Returns whether a new connection was added.
+fn join_islands(parent: &mut [usize], rank: &mut [u8], left: usize, right: usize) -> bool {
+    let (mut a, mut b) = (find_root(parent, left), find_root(parent, right));
+    if a == b {
+        return false;
+    }
+    let (Some(&ra), Some(&rb)) = (rank.get(a), rank.get(b)) else {
+        return false;
+    };
+    if ra < rb {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let Some(slot) = parent.get_mut(b) else {
+        return false;
+    };
+    *slot = a;
+    if ra == rb
+        && let Some(slot) = rank.get_mut(a)
+    {
+        *slot = ra.saturating_add(1);
+    }
+    true
 }
 
 /// Resolve a disjoint-set root with path halving and checked indexing.
@@ -265,5 +333,7 @@ fn find_root(parent: &mut [usize], mut node: usize) -> usize {
     node
 }
 
+#[cfg(test)]
+mod jumper_tests;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:footprint:18",
+  "title": "PCBcraft canonical published footprint definition, format 18",
+  "description": "Current footprint format: optional assembly orientation, opposite-face or per-layer pad stacks (not mixed in one footprint), artwork-only definitions and optional wire-jumper groups. The engine checks that group numbers are distinct, that each jumper pad belongs to the footprint, and that no pad is in two groups.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "library", "id", "revision", "name", "license", "source", "pads", "graphics"],
+  "dependentRequired": { "reference_offset": ["reference"] },
+  "dependentSchemas": {
+    "jumpers": {
+      "properties": { "pads": { "minItems": 2 } }
+    }
+  },
+  "not": {
+    "allOf": [
+      { "properties": { "pads": { "contains": { "required": ["opposite_copper"] } } } },
+      { "properties": { "pads": { "contains": { "required": ["pad_stack"] } } } }
+    ]
+  },
+  "anyOf": [
+    { "required": ["non_plated_holes"] },
+    { "required": ["artwork"], "properties": { "artwork": { "minItems": 1 } } },
+    { "required": ["silkscreen"], "properties": { "silkscreen": { "minItems": 1 } } },
+    { "properties": { "pads": { "minItems": 1 } } }
+  ],
+  "properties": {
+    "format": { "const": "pcbcraft-footprint/18" },
+    "library": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/library" },
+    "id": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/id" },
+    "revision": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/revision" },
+    "name": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/name" },
+    "license": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/license" },
+    "source": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/source" },
+    "graphics": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/graphics" },
+    "artwork": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/artwork" },
+    "silkscreen": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/silkscreen" },
+    "reference": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/reference" },
+    "reference_offset": { "$ref": "urn:pcbcraft:schema:footprint:1#/properties/reference_offset" },
+    "pads": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {
+        "anyOf": [
+          { "$ref": "urn:pcbcraft:schema:footprint:6#/properties/pads/items" },
+          { "$ref": "urn:pcbcraft:schema:footprint:8#/$defs/asymmetric_pad" },
+          { "$ref": "urn:pcbcraft:schema:footprint:9#/$defs/pad_with_stack" }
+        ]
+      }
+    },
+    "non_plated_holes": { "$ref": "urn:pcbcraft:schema:footprint:4#/properties/non_plated_holes" },
+    "orientation": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/orientation" },
+    "jumpers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1024,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["group", "pads"],
+        "properties": {
+          "group": { "type": "integer", "minimum": 1, "maximum": 1024 },
+          "pads": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 1024,
+            "uniqueItems": true,
+            "items": { "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id" }
+          }
+        }
+      }
+    }
+  }
+}

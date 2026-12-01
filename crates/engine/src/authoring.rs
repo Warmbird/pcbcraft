@@ -36,6 +36,7 @@ const EXACT_SYMBOL_FORMAT: &str = "pcbcraft-library-item/6";
 const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
 const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
 const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
+const JUMPER_FORMAT: &str = "pcbcraft-library-item/12";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -260,11 +261,42 @@ pub struct Item {
     pub reference_font: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
+    /// Jumper groups use stable pad object IDs, so renumbering does not detach a member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jumper_groups: Vec<EditorJumperGroup>,
     /// Read-only provenance from a forked footprint, independent of its editable source summary.
     pub original_source: Option<footprint::Source>,
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
+}
+
+/// One authored wire-jumper group and its member pad object IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditorJumperGroup {
+    #[serde(deserialize_with = "footprint::jumper_number")]
+    pub group: u16,
+    #[serde(with = "jumper_objects")]
+    pub objects: Vec<u64>,
+}
+
+/// Use the same exact decimal-string IDs as pin remap, without JSON-number precision loss.
+mod jumper_objects {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(ids: &[u64], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(ids.iter().map(u64::to_string))
+    }
+
+    /// Resolve canonical IDs only; the transaction checks actual pads and collisions.
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u64>, D::Error> {
+        let ids = Vec::<Value>::deserialize(deserializer)?;
+        if ids.len() > footprint::MAX_PADS {
+            return Err(serde::de::Error::custom("A jumper group supports at most 1024 pads."));
+        }
+        ids.iter().map(|id| remap::Scalar::Object.parse(id).map_err(serde::de::Error::custom)).collect()
+    }
 }
 
 /// Persist allocation watermarks outside undo so save/reopen cannot reuse deleted object IDs
@@ -425,6 +457,13 @@ pub enum Action {
         #[serde(default)]
         footprint_reference: Option<FootprintReferenceSettings>,
     },
+    /// Replace a footprint jumper group's membership, or remove it when `objects` is empty.
+    SetJumperGroup {
+        #[serde(deserialize_with = "footprint::jumper_number")]
+        group: u16,
+        #[serde(with = "jumper_objects")]
+        objects: Vec<u64>,
+    },
     /// Generate a closed courtyard polygon enclosing pads and optional body graphics.
     GenerateCourtyard {
         clearance_nm: i64,
@@ -481,6 +520,7 @@ impl Item {
             other_units: BTreeMap::new(),
             reference_font: None,
             reference_offset: None,
+            jumper_groups: Vec::new(),
             original_source: None,
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
@@ -656,9 +696,8 @@ impl Item {
 
     /// Reconstruct geometry before choosing fork or published metadata. Intermediate copy labels
     /// cannot invalidate an otherwise editable published definition at its source-text limit.
-    /// Refuses a definition with an orientation statement, which the editor cannot keep yet.
+    /// Refuses orientation statements, which the editor still cannot keep.
     fn read_footprint(definition: &footprint::FootprintDefinition) -> Result<Self, String> {
-        // The editor cannot carry an orientation statement yet; refuse rather than drop it.
         if definition.orientation.is_some() {
             return Err("This footprint states an assembly orientation, which the editor cannot keep yet.".into());
         }
@@ -681,6 +720,21 @@ impl Item {
             item.objects.insert(item.objects.len() as u64 + 1, primitive);
         }
         item.allocation.object = item.objects.keys().next_back().copied().unwrap_or(0);
+        if !definition.jumpers.is_empty() {
+            let ids: BTreeMap<_, _> = item
+                .objects
+                .iter()
+                .filter_map(|(&id, p)| match p {
+                    Primitive::Pad { pad } => Some((pad.number.as_str(), id)),
+                    _ => None,
+                })
+                .collect();
+            for group in &definition.jumpers {
+                let objects =
+                    group.pads.iter().map(|number| ids.get(number.as_str()).copied().ok_or("Unknown jumper pad.")).collect::<Result<_, _>>()?;
+                item.jumper_groups.push(EditorJumperGroup { group: group.group, objects });
+            }
+        }
         item.format = item.footprint_format().into();
         Ok(item)
     }
@@ -693,8 +747,11 @@ impl Item {
         }
     }
 
-    /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
+    /// Select the lowest editor format preserving jumper membership, pad stacks and hole primitives.
     fn footprint_format(&self) -> &'static str {
+        if !self.jumper_groups.is_empty() {
+            return JUMPER_FORMAT;
+        }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.pad_stack.is_some() || pad.opposite_copper.is_some())) {
             return PADSTACK_ITEM_FORMAT;
         }
@@ -829,10 +886,30 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let format = if pads.iter().any(|pad| pad.pad_stack.is_some()) {
+            let jumpers = self
+                .jumper_groups
+                .iter()
+                .map(|group| {
+                    let pads = group
+                        .objects
+                        .iter()
+                        .map(|id| match self.objects.get(id) {
+                            Some(Primitive::Pad { pad }) => Ok(pad.number.clone()),
+                            _ => Err("Change the wire-jumper group before removing one of its pads."),
+                        })
+                        .collect::<Result<_, _>>()?;
+                    Ok::<_, &str>(footprint::JumperGroup { group: group.group, pads })
+                })
+                .collect::<Result<_, _>>()?;
+            let has_pad_stack = pads.iter().any(|pad| pad.pad_stack.is_some());
+            if has_pad_stack {
                 for pad in &mut pads {
                     pad.adopt_legacy_stack();
                 }
+            }
+            let format = if !jumpers.is_empty() {
+                footprint::CURRENT_FORMAT
+            } else if has_pad_stack {
                 footprint::LAYER_PADSTACK_FORMAT
             } else if pads.iter().any(|pad| pad.opposite_copper.is_some()) {
                 footprint::PADSTACK_FORMAT
@@ -855,6 +932,7 @@ impl Item {
                 reference: self.reference_font.clone(),
                 reference_offset: self.reference_offset,
                 orientation: None,
+                jumpers,
             };
             if draft {
                 definition.validate_draft()?;
@@ -891,8 +969,11 @@ impl Item {
                 | SHARED_CONTACT_FORMAT
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
+                | JUMPER_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT))
+            || (self.kind == Kind::Symbol
+                && (matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | JUMPER_FORMAT)
+                    || !self.jumper_groups.is_empty()))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                 && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
@@ -1239,6 +1320,21 @@ impl Session {
                             }
                         }
                     }
+                    Action::SetJumperGroup { group, objects } => {
+                        if next.kind != Kind::Footprint || !(1..=footprint::MAX_JUMPER_GROUP).contains(&group) || objects.len() > footprint::MAX_PADS
+                        {
+                            return Err("Wire-jumper groups require a footprint, a group number from 1 through 1024, and at most 1024 pads.".into());
+                        }
+                        let existing = next.jumper_groups.iter().position(|entry| entry.group == group);
+                        match (existing, objects.is_empty()) {
+                            (Some(index), true) => {
+                                next.jumper_groups.remove(index);
+                            }
+                            (Some(index), false) => next.jumper_groups[index].objects = objects,
+                            (None, false) => next.jumper_groups.push(EditorJumperGroup { group, objects }),
+                            (None, true) => {}
+                        }
+                    }
                     Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } => {
                         if next.kind != Kind::Footprint {
                             return Err("Courtyard generation is only available for footprint definitions.".into());
@@ -1360,6 +1456,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Paste { .. } => "paste",
         Action::Array { .. } => "array",
         Action::Metadata { .. } => "metadata",
+        Action::SetJumperGroup { .. } => "set_jumper_group",
         Action::GenerateCourtyard { .. } => "generate_courtyard",
         Action::Undo => "undo",
         Action::Redo => "redo",

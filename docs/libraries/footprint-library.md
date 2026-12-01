@@ -155,16 +155,47 @@ actual gap between rounded opposite lands can differ from the reported
 `Gmin` equation value. Tools following the later B or C revisions of IPC-7351
 may give different values.
 
+## Wire jumpers
+
+A wire jumper is a wire or link inside a part that joins two or more of its
+pads, such as a zero-ohm link footprint or a connector with bridged pins. The
+definition lists each jumper as a group of pads:
+
+```json
+"jumpers": [{ "group": 1, "pads": ["1", "2"] }]
+```
+
+Jumper groups need footprint format `pcbcraft-footprint/18`. Each group has a
+distinct number from 1 to 1,024 and two or more pad numbers of the same
+footprint, and a pad belongs to at most one group. The part and the placement
+carry no extra field.
+
+In the Footprint Editor, select at least two pads and open **Wire jumpers** in
+Properties. **Group selected pads** creates a group; the same panel lists the
+members and lets you replace or remove a group. Change the group before deleting
+one of its pads. The editor supports opening and forking these definitions unless
+an unsupported assembly orientation statement is also present.
+
+The ratsnest treats resolved, accepted endpoints in the same net, placement and
+jumper group as already joined, so no airwire is drawn between them and DRC
+unconnected-pad findings (which consume ratsnest lines) clear once any member is
+connected. This does not change router, copper topology, or clearance/short
+checks. Board inspection lists `jumpers` only for placements whose pinned
+definitions have groups. Groups do not connect different nets, and design checks
+do not yet report a group whose pads are on different nets.
+
 ## Definition and placement contract
 
 The [footprint format specification](footprint-schema.md) defines field ownership,
 reference defaults and overrides, coordinate transforms and compatibility, with
 machine-readable schemas for canonical definitions and physical placements.
 
-New editor exports use `pcbcraft-footprint/7` for ordinary footprints,
-`pcbcraft-footprint/8` for legacy opposite-face lands, and
-`pcbcraft-footprint/9` for per-layer copper or process openings. Use the
-document's `format` field to select its schema. A native footprint document has `library`, `id`, positive `revision`, `name`,
+New exports and published revisions use `pcbcraft-footprint/18` for ordinary
+footprints and any footprint with wire-jumper groups (with or without pad
+stacks), `pcbcraft-footprint/8` for legacy opposite-face lands without jumpers,
+and `pcbcraft-footprint/9` for per-layer copper or process openings without
+jumpers. Use the document's `format` field to select its schema. A native
+footprint document has `library`, `id`, positive `revision`, `name`,
 `license`, `source`, `pads` and `graphics`. `source` records `kind: "original"`,
 `reference` and `locator`; it describes provenance and is never fetched on load.
 Identity is the library/item/revision tuple, independently of the file's location.
@@ -188,7 +219,8 @@ copper on individual layers and define separate mask and paste openings.
 The connector's barrel still spans the board when an inner land is omitted.
 Non-plated slots and custom pad contours remain unsupported. Fabrication export refuses a board with a plated slot rather than
 omitting the machining operation. Footprints allow up to 1,024 distinct pads,
-and formats 4, 6 and 7 also support footprints made only of mechanical holes.
+formats 4, 6, 7 and 18 also support footprints made only of mechanical holes,
+and formats 7 and 18 also support artwork- or silkscreen-only footprints.
 Each format allows up to 64 graphics. Graphics use the
 same rectangular geometry and a `purpose` of
 `fabrication`, `silkscreen` or `courtyard`. Coordinates and dimensions are bounded
@@ -198,7 +230,7 @@ In the Footprint Editor, choose **Draw → Non-plated hole**, place the center,
 then edit its center and finished diameter in Properties. The shared editor
 accepts the same `non_plated_hole` primitive through `app.library_edit`. These
 holes belong to the footprint and carry no schematic terminal mapping. An assembly
-orientation statement is carried only by `pcbcraft-footprint/7`, with any supported mix of holes. When
+orientation statement is supported in formats 7 through 9 and 18, with any supported mix of holes. When
 placed, holes follow rotation, side changes and movement. Board inspection lists their
 transformed centers and diameters, separately from pads. Routing and design
 checks treat the circle as a mechanical obstacle without adding a net.
@@ -212,9 +244,11 @@ lines, rectangles, circles, arcs, polylines and stroke text as described in the
 [symbol format](symbol-library.md). Silkscreen paths are clipped against pad
 clearance by the board renderer. Absent artwork is omitted on save, preserving
 legacy definitions. These fields were introduced in `pcbcraft-footprint/1`. Old readers
-will reject unknown fields/shapes rather than silently dropping them. Later
-authored fields take a new format instead: `pcbcraft-footprint/7` adds the optional
-[assembly orientation](footprint-schema.md#assembly-orientation) statement, and the earlier formats refuse it.
+will reject unknown fields/shapes rather than silently dropping them. Later authored fields take a new format instead: `pcbcraft-footprint/7` adds the
+optional [assembly orientation](footprint-schema.md#assembly-orientation)
+statement, `pcbcraft-footprint/8` and `pcbcraft-footprint/9` add opposite-face
+and per-layer pad stacks, and `pcbcraft-footprint/18` supports wire-jumper
+groups alongside them.
 
 Placement supplies the built-in definition ID and an explicit `mapping` object
 from symbol terminal ID to one pad-number string or a nonempty list of pad-number

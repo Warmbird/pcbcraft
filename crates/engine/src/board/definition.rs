@@ -25,15 +25,19 @@ pub(crate) const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
 const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 /// Historical format for any supported mix of holes, without an orientation statement.
 pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
-/// Native format for all newly authored footprints: format 6 plus an optional orientation statement.
-pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
+/// Historical format with optional assembly orientation, but no wire jumpers.
+pub(crate) const ORIENTATION_FORMAT: &str = "pcbcraft-footprint/7";
 /// Format for definitions with at least one distinct opposite-side copper land.
 pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
 /// General per-layer copper lands and independent process apertures.
 pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
+/// Native format for ordinary and wire-jumper footprints: optional orientation, pad stacks and wire jumpers.
+pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/18";
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 7] =
-    [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, CURRENT_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT];
+pub(crate) const FORMATS: [&str; 8] =
+    [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, ORIENTATION_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, CURRENT_FORMAT];
+/// Jumper group numbers run from 1 through this limit.
+pub const MAX_JUMPER_GROUP: u16 = 1024;
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -230,10 +234,12 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly orientation statement. Only format 7 can carry it; historical formats
-    /// read without one keep their format and bytes.
+    /// Optional assembly orientation statement, supported by formats 7 through 9 and the current format.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,
+    /// Wire jumpers: pads of one group are joined by the part itself, with no copper between them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty_jumpers")]
+    pub jumpers: Vec<JumperGroup>,
 }
 
 /// How a package is meant to sit on the board for assembly. `polarized` says that turning the
@@ -282,6 +288,122 @@ fn zero_orientation<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
         "ipc-7351" => Ok(Some(ZeroOrientation::Ipc7351)),
         _ => Err(serde::de::Error::unknown_variant(&name, &["ipc-7351"])),
     }
+}
+
+/// Pads that a wire jumper inside the part joins. They count as one connection, so routing
+/// need not join them with copper.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JumperGroup {
+    /// The group number, 1 through [`MAX_JUMPER_GROUP`], distinct within the footprint.
+    #[serde(deserialize_with = "jumper_number")]
+    pub group: u16,
+    /// Two or more pad numbers of this footprint; a pad belongs to at most one group.
+    #[serde(deserialize_with = "jumper_pads")]
+    pub pads: Vec<String>,
+}
+
+/// Draft 2020-12 treats a whole-valued JSON decimal as an integer. Normalize it
+/// to the same native representation as the integer spelling without rounding fractions.
+pub(crate) fn jumper_number<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    let number = match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Number(number) => number,
+        _ => return Err(serde::de::Error::custom("jumper group must be a whole number from 1 through 1024")),
+    };
+    if let Some(value) = number.as_u64().and_then(|value| u16::try_from(value).ok()) {
+        return Ok(value);
+    }
+    if let Some(value) =
+        number.as_f64().filter(|value| value.is_sign_positive() && value.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(value))
+    {
+        // Range and integrality are checked above, including for whole-valued exponent spellings.
+        return format!("{value:.0}").parse().map_err(|_| serde::de::Error::custom("jumper group must be a whole number from 1 through 1024"));
+    }
+    Err(serde::de::Error::custom("jumper group must be a whole number from 1 through 1024"))
+}
+
+/// A jumper field lists between one and [`MAX_JUMPER_GROUP`] named-field objects; omit it for ordinary footprints.
+fn nonempty_jumpers<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<JumperGroup>, D::Error> {
+    #[derive(Deserialize)]
+    struct Record(#[serde(deserialize_with = "jumper_object")] JumperGroup);
+
+    struct Groups;
+    impl<'de> serde::de::Visitor<'de> for Groups {
+        type Value = Vec<JumperGroup>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a nonempty list of jumper group objects")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let limit = usize::from(MAX_JUMPER_GROUP);
+            let mut groups = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(limit));
+            loop {
+                if groups.len() == limit {
+                    if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom(format!("a footprint has at most {MAX_JUMPER_GROUP} jumper groups")));
+                    }
+                    break;
+                }
+                let Some(Record(group)) = seq.next_element()? else {
+                    break;
+                };
+                groups.push(group);
+            }
+            if groups.is_empty() {
+                return Err(serde::de::Error::custom("a jumpers field lists at least one group"));
+            }
+            Ok(groups)
+        }
+    }
+    deserializer.deserialize_seq(Groups)
+}
+
+/// Cap jumper pad lists during deserialization so malformed arrays fail before unbounded allocation.
+fn jumper_pads<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    struct Pads;
+    impl<'de> serde::de::Visitor<'de> for Pads {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a list of jumper pad numbers")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut pads = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PADS));
+            loop {
+                if pads.len() == MAX_PADS {
+                    if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom(format!("a jumper group lists at most {MAX_PADS} pads")));
+                    }
+                    break;
+                }
+                let Some(pad) = seq.next_element()? else {
+                    break;
+                };
+                pads.push(pad);
+            }
+            Ok(pads)
+        }
+    }
+    deserializer.deserialize_seq(Pads)
+}
+
+/// Match the published schema: a jumper record is an object, not a positional array.
+fn jumper_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<JumperGroup, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = JumperGroup;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a jumper group object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            JumperGroup::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Object)
 }
 
 /// Validate portable identity segments before using them in a native relative filename.
@@ -487,7 +609,7 @@ impl FootprintDefinition {
         self.pads.iter().any(|pad| pad.plated_slot.is_some())
     }
 
-    /// Whether any physical pad has a distinct opposite-face land.
+    /// Whether any physical pad has a distinct opposite-face land or per-layer pad stack.
     pub fn has_padstacks(&self) -> bool {
         self.pads.iter().any(|pad| {
             #[cfg(test)]
@@ -496,22 +618,36 @@ impl FootprintDefinition {
         })
     }
 
-    /// Keep the historical feature requirements while allowing any supported mix in formats 6
-    /// and later. Versions 7, 8 and 9 allow orientation. Version 8 is used only when a pad
-    /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack.
-    /// Pad and hole dimensions are validated separately.
+    /// Keep historical readers compatible without accepting fields their formats cannot carry.
+    /// Versions 7 through 9 and 18 allow orientation; version 8 requires legacy opposite-face
+    /// copper, version 9 requires per-layer pad stacks, and version 18 allows either style (not
+    /// mixed in one footprint) alongside optional wire jumpers. Pad and hole dimensions are
+    /// validated separately.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
         let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
         let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
-        if (self.format == PADSTACK_FORMAT) != has_legacy_stack || (self.format == LAYER_PADSTACK_FORMAT) != has_layer_stack {
+        let padstack_ok = match self.format.as_str() {
+            PADSTACK_FORMAT => has_legacy_stack && !has_layer_stack,
+            LAYER_PADSTACK_FORMAT => has_layer_stack && !has_legacy_stack,
+            CURRENT_FORMAT => !(has_legacy_stack && has_layer_stack),
+            _ => !has_legacy_stack && !has_layer_stack,
+        };
+        if !padstack_ok {
             return Err("footprint format does not match its authored pad stack".into());
         }
         let matches_content = match self.format.as_str() {
-            CURRENT_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT => true,
-            LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
-                return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
+            CURRENT_FORMAT => true,
+            LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT | ORIENTATION_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT
+                if !self.jumpers.is_empty() =>
+            {
+                return Err(format!("jumper groups require footprint format {CURRENT_FORMAT}"));
             }
-            MIXED_HOLES_FORMAT => true,
+            LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
+                return Err(format!(
+                    "footprint format must be {ORIENTATION_FORMAT}, {PADSTACK_FORMAT}, {LAYER_PADSTACK_FORMAT} or {CURRENT_FORMAT} for a definition with an orientation statement"
+                ));
+            }
+            MIXED_HOLES_FORMAT | ORIENTATION_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT => true,
             LEGACY_FORMAT => self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             NPTH_FORMAT => !self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             SLOT_FORMAT => self.has_plated_slots(),
@@ -548,6 +684,7 @@ impl FootprintDefinition {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
         }
         let numbers: BTreeSet<_> = self.pads.iter().map(|pad| pad.number.as_str()).collect();
+        self.validate_jumpers(&numbers)?;
         if self.orientation.as_ref().and_then(|o| o.pin_1.as_deref()).is_some_and(|pin| !numbers.contains(pin)) {
             return Err("orientation pin_1 names no pad of this footprint".into());
         }
@@ -560,7 +697,7 @@ impl FootprintDefinition {
             || (!draft
                 && self.pads.is_empty()
                 && self.non_plated_holes.is_empty()
-                && (self.format != CURRENT_FORMAT || (self.artwork.is_empty() && self.silkscreen.is_empty())))
+                && (!matches!(self.format.as_str(), ORIENTATION_FORMAT | CURRENT_FORMAT) || (self.artwork.is_empty() && self.silkscreen.is_empty())))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())
             || self.artwork.iter().any(|a| a.graphic.fill != crate::library_graphics::Fill::None || a.graphic.validate(MAX_OFFSET_NM).is_err())
@@ -579,6 +716,40 @@ impl FootprintDefinition {
             || self.graphics.iter().any(|g| !rectangle(g.center, g.width_nm, g.height_nm, g.rotation))
         {
             return Err("invalid footprint identity, metadata, pad identities or rectangle geometry".into());
+        }
+        Ok(())
+    }
+}
+
+impl FootprintDefinition {
+    /// Each group has a distinct number in range and two or more pads of this footprint, and
+    /// no pad belongs to more than one group.
+    pub(crate) fn validate_jumpers(&self, footprint_pads: &BTreeSet<&str>) -> Result<(), String> {
+        if self.jumpers.len() > usize::from(MAX_JUMPER_GROUP) {
+            return Err(format!("a footprint has at most {MAX_JUMPER_GROUP} jumper groups"));
+        }
+        let (mut groups, mut pads) = (BTreeSet::new(), BTreeSet::new());
+        for jumper in &self.jumpers {
+            if !(1..=MAX_JUMPER_GROUP).contains(&jumper.group) {
+                return Err(format!("jumper group numbers run from 1 through {MAX_JUMPER_GROUP}, not {}", jumper.group));
+            }
+            if !groups.insert(jumper.group) {
+                return Err(format!("jumper group {} is listed more than once", jumper.group));
+            }
+            if jumper.pads.len() < 2 {
+                return Err(format!("jumper group {} joins at least two pads", jumper.group));
+            }
+            if jumper.pads.len() > MAX_PADS {
+                return Err(format!("a jumper group lists at most {MAX_PADS} pads"));
+            }
+            for number in &jumper.pads {
+                if !footprint_pads.contains(number.as_str()) {
+                    return Err(format!("jumper pad {number} is not a pad of this footprint"));
+                }
+                if !pads.insert(number.as_str()) {
+                    return Err(format!("jumper pad {number} is listed more than once"));
+                }
+            }
         }
         Ok(())
     }
