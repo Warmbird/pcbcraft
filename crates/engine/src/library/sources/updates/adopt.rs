@@ -4,7 +4,7 @@ use super::{
     Catalog, Inventory, Key, Kind, RootReport, inspect_cooperative, inspect_revision_cooperative,
 };
 use crate::library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION};
-use crate::{CommandError, ParamKind, Project, Session, board::assignment::component_id, part_instances::Selection, schematic::SymbolDefinition};
+use crate::{CommandError, ParamKind, Project, Session, board::assignment::parse_component_id, part_instances::Selection, schematic::SymbolDefinition};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -273,7 +273,7 @@ impl AdoptionJob {
                 let rows = value.as_array().filter(|rows| (1..=crate::MAX_SYMBOLS).contains(&rows.len())).ok_or_else(invalid)?;
                 for row in rows {
                     meter.charge(1).await;
-                    if !unique.insert(component_id(row).ok_or_else(invalid)?) {
+                    if !unique.insert(parse_component_id(row).ok_or_else(invalid)?) {
                         return Err(invalid());
                     }
                 }

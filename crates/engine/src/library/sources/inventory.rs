@@ -6,7 +6,7 @@ use super::{
 use crate::{Project, board::definition::FootprintDefinition, library::parts::Reference};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 #[cfg(test)]
 mod tests;
@@ -24,6 +24,7 @@ pub struct Inventory {
     entries: BTreeMap<Key, Entry>,
     parts: BTreeMap<Reference, Arc<ResolvedPart>>,
     names: BTreeMap<String, String>,
+    imported_collections: BTreeMap<String, &'static str>,
 }
 
 impl Inventory {
@@ -81,7 +82,7 @@ impl Inventory {
             meter.charge(1).await;
             if let Some(key) = footprint.key() {
                 let definition = project.board.definitions.get(&key).ok_or("Missing pinned board footprint")?;
-                let reference = project.components.get(&footprint.component).map(|component| component.reference()).unwrap_or("Retained on board");
+                let reference = footprint.reference_on(project).unwrap_or("Retained on board");
                 inventory.insert_cooperative(Definition::Footprint(definition.clone()), reference, meter).await?;
             }
         }
@@ -110,6 +111,15 @@ impl Inventory {
         self.names.get(library).map(String::as_str).unwrap_or(library)
     }
 
+    /// Group imported dependencies for project browsing, preserving their exact native addresses.
+    pub fn project_collection<'a>(&self, library: &'a str) -> &'a str {
+        match self.imported_collections.get(library) {
+            Some(name) => name,
+            None if library.starts_with("project-") => "project-only",
+            None => library,
+        }
+    }
+
     /// Use the exact dependency graph captured with the placed generic part.
     pub fn resolve_part(&self, reference: &Reference) -> Result<&ResolvedPart, String> {
         self.parts.get(reference).map(Arc::as_ref).ok_or_else(|| "Generic part is not pinned in this project".into())
@@ -125,7 +135,7 @@ impl Inventory {
     /// Newer source revisions are information only; this method never adopts an update.
     /// Exact and latest-revision lookups use the catalog index without scanning unrelated records.
     pub fn status(&self, item: &Item, catalog: &Catalog) -> &'static str {
-        if item.key.library.starts_with("project-") {
+        if item.key.library.starts_with("project-") || self.imported_collections.contains_key(&item.key.library) {
             return "Project-only";
         }
         if catalog.conflicting(&item.key) {
@@ -231,6 +241,7 @@ impl Inventory {
             Definition::ManufacturerPart(value) => {
                 Key { library: value.library.clone(), kind: Kind::ManufacturerPart, id: value.id.clone(), revision: value.revision }
             }
+            Definition::Model(value) => Key { library: value.library.clone(), kind: Kind::Model, id: value.id.clone(), revision: value.revision },
         };
         if let Some(entry) = self.entries.get_mut(&key) {
             if !same_definition_cooperative(&entry.item.definition, &definition, false, meter).await {
@@ -243,23 +254,24 @@ impl Inventory {
             Definition::Symbol(value) => {
                 if let Some(provenance) = &value.provenance {
                     self.names.entry(value.library.clone()).or_insert_with(|| provenance.library_name.clone());
+                    if value.library.starts_with("kicad-") && provenance.library_name == "Imported from KiCad" {
+                        self.imported_collections.insert(value.library.clone(), "Schematic symbols");
+                    }
                 }
                 (&value.name, value.provenance.as_ref().map(|p| p.license.clone()).unwrap_or_default())
             }
-            Definition::Footprint(value) => (&value.name, value.license.clone()),
+            Definition::Footprint(value) => {
+                if value.library.starts_with("kicad-") && value.source.kind == "kicad-board" {
+                    self.imported_collections.insert(value.library.clone(), "Board footprints");
+                }
+                (&value.name, value.license.clone())
+            }
             Definition::Part(value) => (&value.name, value.license.clone()),
             Definition::Category(value) => (&value.name, value.license.clone()),
             Definition::ManufacturerPart(value) => (&value.name, value.license.clone()),
+            Definition::Model(value) => (&value.name, value.license.clone()),
         };
-        let item = Item {
-            key: key.clone(),
-            name: name.clone(),
-            license,
-            file: String::new(),
-            definition,
-            canonical: OnceLock::new(),
-            digest: OnceLock::new(),
-        };
+        let item = Item::lazy(key.clone(), name.clone(), license, definition);
         self.entries.insert(key, Entry { item, used_by: BTreeSet::from([used_by.into()]) });
         Ok(())
     }
