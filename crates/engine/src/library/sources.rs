@@ -379,6 +379,10 @@ pub(super) async fn same_definition_cooperative(a: &Definition, b: &Definition, 
             meter.charge(1 + x.specifications.len()).await;
             Arc::ptr_eq(x, y) || x == y
         }
+        (Definition::Model(x), Definition::Model(y)) => {
+            meter.charge(1).await;
+            Arc::ptr_eq(x, y) || x == y
+        }
         _ => {
             meter.charge(1).await;
             false
@@ -711,16 +715,7 @@ impl Item {
     }
     /// Construct a project-inventory item whose canonical JSON and digest are computed on demand.
     pub(super) fn lazy(key: Key, name: String, license: String, definition: Definition) -> Self {
-        Self {
-            key,
-            name,
-            license,
-            file: String::new(),
-            definition,
-            canonical: OnceLock::new(),
-            digest: OnceLock::new(),
-            digest_hex: OnceLock::new(),
-        }
+        Self { key, name, license, file: String::new(), definition, canonical: OnceLock::new(), digest: OnceLock::new(), digest_hex: OnceLock::new() }
     }
     /// Canonical JSON representation, computed once on demand for inspection and source conflict checks.
     pub(super) fn canonical(&self) -> &Value {

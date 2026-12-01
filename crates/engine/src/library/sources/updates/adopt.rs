@@ -4,7 +4,9 @@ use super::{
     Catalog, Inventory, Key, Kind, RootReport, inspect_cooperative, inspect_revision_cooperative,
 };
 use crate::library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION};
-use crate::{CommandError, ParamKind, Project, Session, board::assignment::parse_component_id, part_instances::Selection, schematic::SymbolDefinition};
+use crate::{
+    CommandError, ParamKind, Project, Session, board::assignment::parse_component_id, part_instances::Selection, schematic::SymbolDefinition,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
