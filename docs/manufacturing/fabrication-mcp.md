@@ -24,14 +24,18 @@ Its `rows` list every tool of each returned drill file, plated file first, in
 declaration order: `plating` (`plated` or `non_plated`), the file's `tool` number,
 `diameter_nm`, `size_mm` as the tool declaration writes it and the hole `count`.
 The rows are built from the same holes as the drill files, so their counts always
-match the files' hits. `fabrication.outline` describes the board edge the outline
-file draws, in the same output frame: `contours` lists every closed Board Outline
-drawing (cut-outs included; open outline lines are not the edge and are left out)
-as its vertices, `min` and `max` are the lower-left and upper-right corners of
-the box enclosing them, `width_nm` and `height_nm` are the overall dimensions,
-and `width_mm` and `height_mm` give them in millimeters rounded to 0.01 mm.
-Neither operation writes files
-or changes the project or revision; `execute` does not build or return a ZIP.
+match the hits the writer is given. `fabrication.drill_census` independently
+compares the board's plated and non-plated counts by finished diameter against
+the written drill files, reporting `matched`, totals, ordered `entries`,
+`mismatches`, and `parse_errors` when a drill file cannot be read.
+`fabrication.outline` describes the board edge the outline file draws, in the
+same output frame: `contours` lists every closed Board Outline drawing (cut-outs
+included; open outline lines are not the edge and are left out) as its vertices,
+`min` and `max` are the lower-left and upper-right corners of the box enclosing
+them, `width_nm` and `height_nm` are the overall dimensions, and `width_mm` and
+`height_mm` give them in millimeters rounded to 0.01 mm. Neither operation writes
+files or changes the project or revision; `execute` does not build or return a
+ZIP.
 
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a
@@ -43,7 +47,7 @@ fabrication. An optional `origin` overrides the board's placement origin for
 this run. The command refuses unknown or unsupported layer IDs. Selecting
 Board Outline requires a closed loop, and selecting copper uses the board's
 current zone fill. Only requested files are returned, with an empty drill chart
-or a null outline when those outputs were left out.
+and null drill census or a null outline when those outputs were left out.
 
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and

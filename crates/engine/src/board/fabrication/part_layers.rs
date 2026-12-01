@@ -123,9 +123,9 @@ impl BoardView<'_> {
                 contents: writer.finish_in_frame(&format!("Component,L{layer},{side}"), "Positive", same_coordinates),
             })
             .collect();
-        // Assembly layers carry no drill files and no board edge, so they have no drill tools
-        // and no outline view.
-        Ok(Fabrication { origin, files, drill_chart: DrillChart::default(), outline: None })
+        // Assembly layers carry no drill files and no board edge, so they have no drill tools,
+        // no drill census and no outline view.
+        Ok(Fabrication { origin, files, drill_chart: DrillChart::default(), outline: None, drill_census: None })
     }
 
     /// The Gerber export does not select a vendor profile. Use an explicit centroid from

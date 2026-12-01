@@ -22,11 +22,13 @@
 //! zone fill is a dark region on its copper layer, with its zone's net; see [`pours`] for the
 //! contour form and its error bound. Export refuses a board whose pours were removed, are
 //! still being poured or failed, rather than writing stale or missing copper.
+mod drill_census;
 mod drill_chart;
 mod object_attributes;
 mod outline_view;
 mod pours;
 
+pub use self::drill_census::{DrillCensus, DrillCensusEntry};
 pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
 pub use self::outline_view::OutlineView;
@@ -73,7 +75,8 @@ pub struct Output {
     pub contents: String,
 }
 
-/// Every fabrication file of one board and the origin their coordinates are measured from.
+/// Every fabrication file of one board, the origin their coordinates are measured from,
+/// and the drill census when drill files were generated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Fabrication {
     /// The origin every coordinate in these files is measured from.
@@ -85,6 +88,10 @@ pub struct Fabrication {
     /// The closed outline contours of the profile file and the board's overall dimensions;
     /// `None` for outputs that do not draw the board edge, such as assembly layers.
     pub outline: Option<OutlineView>,
+    /// Hole census comparing the board's drills against the written drill files; `None` for
+    /// drill-free outputs such as Gerber X3 assembly layers or configurations that omit drills.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drill_census: Option<DrillCensus>,
 }
 
 const OUTLINE_REQUIRED: &str = "Draw a closed Board Outline before generating fabrication outputs.";
@@ -721,6 +728,23 @@ impl BoardView<'_> {
     /// cannot be generated the whole set is refused and no file is returned. Reading the package
     /// back, once it is a ZIP, is [`Session::fabrication`]'s step.
     fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
+        self.fabrication_selection_with_drill_hook(selection, |_, _| {})
+    }
+
+    /// Build every fabrication file for this board, allowing tests to perturb the generated
+    /// drill files before the census check runs.
+    #[cfg(test)]
+    fn fabrication_with_drill_hook(self, drill_hook: impl FnOnce(&mut String, &mut Option<String>)) -> Result<Fabrication, String> {
+        self.fabrication_selection_with_drill_hook(Selection::default(), drill_hook)
+    }
+
+    /// Produce exactly the selected output kinds, allowing tests to perturb the generated
+    /// drill files before the census check runs.
+    fn fabrication_selection_with_drill_hook(
+        self,
+        selection: Selection<'_>,
+        drill_hook: impl FnOnce(&mut String, &mut Option<String>),
+    ) -> Result<Fabrication, String> {
         let layers = self.layers();
         if let Some(content) = selection.0 {
             if content.units != Units::Mm {
@@ -917,22 +941,27 @@ impl BoardView<'_> {
         }
         let span = order.len();
         let drill_chart = DrillChart::new(&plated, &non_plated);
-        if selection.drill() {
-            files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
-            if !non_plated.is_empty() {
-                files.push(Output {
-                    name: format!("{base}-NPTH.drl"),
-                    contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated),
-                });
+        let drill_census = if selection.drill() {
+            let mut pth = drill_file(frame, &frame_id, DrillPlating::Plated, span, plated);
+            let mut npth = (!non_plated.is_empty()).then(|| drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated));
+            drill_hook(&mut pth, &mut npth);
+            let (board_plated, board_non_plated) = drill_census::board_drill_counts(self);
+            let census = DrillCensus::verify(&board_plated, &board_non_plated, &pth, npth.as_deref());
+            files.push(Output { name: format!("{base}-PTH.drl"), contents: pth });
+            if let Some(contents) = npth {
+                files.push(Output { name: format!("{base}-NPTH.drl"), contents });
             }
-        }
+            Some(census)
+        } else {
+            None
+        };
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
             files.extend(self.part_layers_in(origin, base, Some(&frame_id), true)?.files);
         }
         unique_file_names(&mut files, copper_count);
-        Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
+        Ok(Fabrication { origin, files, drill_chart, outline: outline_view, drill_census })
     }
 
     /// Group via and plated pad drill hits by diameter.
@@ -1126,8 +1155,8 @@ impl Session {
         Ok(Captured { fabrication, archive })
     }
 
-    /// Return file text, resolved origin, the drill chart, the outline view and the same member
-    /// records as the ZIP manifest.
+    /// Return file text, resolved origin, the drill chart, the drill census, the outline view and
+    /// the same member records as the ZIP manifest.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
         let fabrication = self.fabrication(params)?.fabrication;
         let manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
@@ -1135,6 +1164,7 @@ impl Session {
             "files": fabrication.files,
             "origin": fabrication.origin,
             "drill_chart": fabrication.drill_chart,
+            "drill_census": fabrication.drill_census,
             "outline": fabrication.outline,
             "manifest": manifest,
         }))

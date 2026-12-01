@@ -20,3 +20,12 @@ plus `GenerationSoftware` and a deterministic `SameCoordinates` GUID derived
 from the resolved export frame (origin, axis convention and unit), matching the
 Gerber layers of that export. Readers that ignore attributes see ordinary
 comments. Tool and hole attributes, slots and rout paths are not written yet.
+
+The export record also carries a `drill_census` check that reads back the
+written `-PTH.drl` and, when present, `-NPTH.drl` files and compares their hit
+counts per plating kind and finished diameter (at the 0.001 mm drill unit)
+against the board snapshot. It reports `matched`, plated and non-plated totals,
+ordered per-diameter `entries`, any `mismatches`, and `parse_errors` if a drill
+file could not be read. Read-back rejects coordinates in exponent notation
+and tool numbers outside 1–99, even if the hole counts would otherwise match.
+A census error is reported without changing the exported files.
