@@ -1,9 +1,10 @@
 //! Cooperative net-name conflict evaluation for [`super::ErcJob`].
 //!
 //! Runs only when the project has at least two distinct authored names (local labels, global
-//! labels or power symbol terminals). Every loop over project-sized collections yields through
-//! `meter.visit().await`, and all working indexes live on [`NetNamesWork`] so an interrupted
-//! or completed job retires them incrementally without blocking interactive frames.
+//! labels or power symbol terminals). Every loop over project- and net-sized collections yields
+//! through `meter.visit().await`, and all working indexes and in-progress buffers live on
+//! [`NetNamesWork`] so an interrupted or completed job retires them one entry at a time without
+//! blocking interactive frames.
 
 use super::{Contacts, Meter, observe, pin_position};
 use crate::{
@@ -13,8 +14,112 @@ use crate::{
     schematic::{Point, Terminal, WireEndpoint, wiring::PinNumber},
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+};
 use uuid::Uuid;
+
+type RailMarkers = BTreeMap<i64, Vec<(i64, WireEndpoint, i32)>>;
+type DetailUses = BTreeMap<String, (usize, Vec<net_names::Placement>)>;
+
+fn pop_vec_map<K: Ord, V>(map: &mut BTreeMap<K, Vec<V>>) -> bool {
+    let Some(mut entry) = map.first_entry() else {
+        return false;
+    };
+    if entry.get_mut().pop().is_some() {
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+        return true;
+    }
+    entry.remove();
+    true
+}
+
+fn pop_nested_vec<V>(vecs: &mut Vec<Vec<V>>) -> bool {
+    let Some(last) = vecs.last_mut() else {
+        return false;
+    };
+    if last.pop().is_some() {
+        if last.is_empty() {
+            vecs.pop();
+        }
+        return true;
+    }
+    vecs.pop();
+    true
+}
+
+fn pop_btree_map_vec<K: Ord, V>(vecs: &mut Vec<BTreeMap<K, V>>) -> bool {
+    let Some(last) = vecs.last_mut() else {
+        return false;
+    };
+    if last.pop_first().is_some() {
+        if last.is_empty() {
+            vecs.pop();
+        }
+        return true;
+    }
+    vecs.pop();
+    true
+}
+
+fn pop_network_entry(networks: &mut Vec<Network>) -> bool {
+    let Some(last) = networks.last_mut() else {
+        return false;
+    };
+    if last.anchors.pop_first().is_some() || last.names.pop_first().is_some() {
+        if last.anchors.is_empty() && last.names.is_empty() {
+            networks.pop();
+        }
+        return true;
+    }
+    networks.pop();
+    true
+}
+
+fn pop_detail_use(map: &mut DetailUses) -> bool {
+    let Some(mut entry) = map.first_entry() else {
+        return false;
+    };
+    if entry.get_mut().1.pop().is_some() {
+        if entry.get().1.is_empty() {
+            entry.remove();
+        }
+        return true;
+    }
+    entry.remove();
+    true
+}
+
+fn pop_name_use(names: &mut Vec<net_names::NameUse>) -> bool {
+    let Some(last) = names.last_mut() else {
+        return false;
+    };
+    if last.placements.pop().is_some() {
+        if last.placements.is_empty() {
+            names.pop();
+        }
+        return true;
+    }
+    names.pop();
+    true
+}
+
+fn pop_finding(findings: &mut Vec<net_names::Finding>) -> bool {
+    let Some(last) = findings.last_mut() else {
+        return false;
+    };
+    if pop_name_use(&mut last.names) {
+        if last.names.is_empty() {
+            findings.pop();
+        }
+        return true;
+    }
+    findings.pop();
+    true
+}
 
 #[derive(Default)]
 pub(super) struct NetNamesWork {
@@ -22,19 +127,27 @@ pub(super) struct NetNamesWork {
     sheet_parents: BTreeMap<Uuid, Uuid>,
     endpoint_positions: BTreeMap<WireEndpoint, Point>,
     contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>>,
-    point_wires: BTreeMap<(i64, i64), Vec<WireEndpoint>>,
-    vert_wires: BTreeMap<i64, Vec<(i64, i64, WireEndpoint)>>,
-    horiz_wires: BTreeMap<i64, Vec<(i64, i64, WireEndpoint)>>,
+    point_rep: BTreeMap<(i64, i64), WireEndpoint>,
+    point_rep_yx: BTreeMap<(i64, i64), WireEndpoint>,
+    vert_markers: RailMarkers,
+    horiz_markers: RailMarkers,
+    wire_path_buf: Vec<Point>,
     local_names: BTreeMap<String, WireEndpoint>,
     globals: BTreeMap<String, WireEndpoint>,
     endpoint_names: BTreeMap<WireEndpoint, (u8, String)>,
     adjacency: BTreeMap<WireEndpoint, Vec<WireEndpoint>>,
     by_point: BTreeMap<(i64, i64), WireEndpoint>,
     logical: BTreeMap<(u64, PinNumber), Vec<Terminal>>,
+    current_logical: Vec<Terminal>,
     dfs_pending: Vec<WireEndpoint>,
     dfs_group: BTreeSet<Terminal>,
     dfs_points: BTreeSet<u64>,
     dfs_ports: BTreeSet<WireEndpoint>,
+    dfs_group_out: Vec<Terminal>,
+    dfs_points_out: Vec<u64>,
+    dfs_ports_out: Vec<WireEndpoint>,
+    net_name_scratch: BTreeSet<String>,
+    net_names_out: Vec<String>,
     nets: Vec<Vec<Terminal>>,
     interfaces: Vec<Vec<WireEndpoint>>,
     junctions: Vec<Vec<u64>>,
@@ -42,12 +155,16 @@ pub(super) struct NetNamesWork {
     net_names: Vec<Vec<String>>,
     display_endpoints: BTreeMap<WireEndpoint, (Anchor, String)>,
     display_named: BTreeMap<WireEndpoint, String>,
+    current_group: BTreeMap<Anchor, String>,
+    current_network_anchors: BTreeSet<Anchor>,
+    current_network_names: BTreeSet<String>,
     groups: Vec<BTreeMap<Anchor, String>>,
     networks: Vec<Network>,
     used_numbers: BTreeSet<u32>,
     active_numbers: BTreeMap<Anchor, u32>,
-    number_order: Vec<(Option<Anchor>, usize)>,
-    numbered: Option<Vec<Option<u32>>>,
+    number_order: BTreeSet<(Option<Anchor>, usize)>,
+    numbered: Vec<Option<u32>>,
+    numbered_valid: bool,
     primaries: Vec<String>,
     paths: Vec<String>,
     digests: Vec<String>,
@@ -55,12 +172,22 @@ pub(super) struct NetNamesWork {
     primary_counts: BTreeMap<String, usize>,
     qualified_names: Vec<String>,
     qualify_groups: BTreeMap<String, Vec<usize>>,
+    qualify_sort: BTreeSet<(String, usize)>,
+    qualify_ordered: Vec<usize>,
     used_qualified: BTreeSet<String>,
     display_names: Vec<Option<String>>,
     kept: BTreeSet<(String, usize)>,
+    detail_counts: BTreeMap<String, usize>,
+    detail_uses: DetailUses,
+    detail_names: Vec<net_names::NameUse>,
+    findings: Vec<net_names::Finding>,
 }
 
 impl NetNamesWork {
+    fn ensure_node(&mut self, node: WireEndpoint) {
+        self.adjacency.entry(node).or_default();
+    }
+
     fn link(&mut self, from: WireEndpoint, to: WireEndpoint) {
         self.adjacency.entry(from).or_default().push(to);
         self.adjacency.entry(to).or_default().push(from);
@@ -70,47 +197,64 @@ impl NetNamesWork {
         self.anchors.pop_first().is_some()
             || self.sheet_parents.pop_first().is_some()
             || self.endpoint_positions.pop_first().is_some()
-            || self.contacts.pop_first().is_some()
-            || self.point_wires.pop_first().is_some()
-            || self.vert_wires.pop_first().is_some()
-            || self.horiz_wires.pop_first().is_some()
+            || pop_vec_map(&mut self.contacts)
+            || self.point_rep.pop_first().is_some()
+            || self.point_rep_yx.pop_first().is_some()
+            || pop_vec_map(&mut self.vert_markers)
+            || pop_vec_map(&mut self.horiz_markers)
+            || self.wire_path_buf.pop().is_some()
             || self.local_names.pop_first().is_some()
             || self.globals.pop_first().is_some()
             || self.endpoint_names.pop_first().is_some()
-            || self.adjacency.pop_first().is_some()
+            || pop_vec_map(&mut self.adjacency)
             || self.by_point.pop_first().is_some()
-            || self.logical.pop_first().is_some()
+            || pop_vec_map(&mut self.logical)
+            || self.current_logical.pop().is_some()
             || self.dfs_pending.pop().is_some()
             || self.dfs_group.pop_first().is_some()
             || self.dfs_points.pop_first().is_some()
             || self.dfs_ports.pop_first().is_some()
-            || self.nets.pop().is_some()
-            || self.interfaces.pop().is_some()
-            || self.junctions.pop().is_some()
+            || self.dfs_group_out.pop().is_some()
+            || self.dfs_points_out.pop().is_some()
+            || self.dfs_ports_out.pop().is_some()
+            || self.net_name_scratch.pop_first().is_some()
+            || self.net_names_out.pop().is_some()
+            || pop_nested_vec(&mut self.nets)
+            || pop_nested_vec(&mut self.interfaces)
+            || pop_nested_vec(&mut self.junctions)
             || self.by_terminal.pop_first().is_some()
-            || self.net_names.pop().is_some()
+            || pop_nested_vec(&mut self.net_names)
             || self.display_endpoints.pop_first().is_some()
             || self.display_named.pop_first().is_some()
-            || self.groups.pop().is_some()
-            || self.networks.pop().is_some()
+            || self.current_group.pop_first().is_some()
+            || self.current_network_anchors.pop_first().is_some()
+            || self.current_network_names.pop_first().is_some()
+            || pop_btree_map_vec(&mut self.groups)
+            || pop_network_entry(&mut self.networks)
             || self.used_numbers.pop_first().is_some()
             || self.active_numbers.pop_first().is_some()
-            || self.number_order.pop().is_some()
-            || self.numbered.as_mut().is_some_and(|v| v.pop().is_some())
+            || self.number_order.pop_first().is_some()
+            || self.numbered.pop().is_some()
             || self.primaries.pop().is_some()
             || self.paths.pop().is_some()
             || self.digests.pop().is_some()
             || self.fallback.pop().is_some()
             || self.primary_counts.pop_first().is_some()
             || self.qualified_names.pop().is_some()
-            || self.qualify_groups.pop_first().is_some()
+            || pop_vec_map(&mut self.qualify_groups)
+            || self.qualify_sort.pop_first().is_some()
+            || self.qualify_ordered.pop().is_some()
             || self.used_qualified.pop_first().is_some()
             || self.display_names.pop().is_some()
             || self.kept.pop_first().is_some()
+            || self.detail_counts.pop_first().is_some()
+            || pop_detail_use(&mut self.detail_uses)
+            || pop_name_use(&mut self.detail_names)
+            || pop_finding(&mut self.findings)
     }
 
     async fn link_marker(&mut self, end: WireEndpoint, name: &str, at: Point, global: bool, meter: &Meter) {
-        self.link(end, end);
+        self.ensure_node(end);
         self.endpoint_names.insert(end, (u8::from(!global), name.to_owned()));
         if let Some(previous) = self.local_names.insert(name.to_owned(), end) {
             self.link(previous, end);
@@ -119,36 +263,40 @@ impl NetNamesWork {
             self.link(previous, end);
         }
         let key = (at.x_nm, at.y_nm);
+        if let Some(prev) = self.point_rep.get_mut(&key) {
+            let previous = *prev;
+            if previous != end {
+                *prev = end;
+                self.link(end, previous);
+            }
+            return;
+        }
+        self.point_rep.insert(key, end);
+        self.point_rep_yx.insert((at.y_nm, at.x_nm), end);
         let contact_len = self.contacts.get(&key).map_or(0, Vec::len);
+        let mut prev = end;
         for i in 0..contact_len {
             meter.visit().await;
             let other = observe(self.contacts[&key][i]);
             if other != end {
-                self.link(end, other);
+                self.link(prev, other);
+                prev = other;
             }
         }
-        let point_len = self.point_wires.get(&key).map_or(0, Vec::len);
-        for i in 0..point_len {
-            meter.visit().await;
-            let target = observe(self.point_wires[&key][i]);
-            self.link(end, target);
+    }
+
+    fn link_rail_leg(rail_map: &mut RailMarkers, rail: i64, lo: i64, hi: i64) -> Option<WireEndpoint> {
+        let markers = rail_map.get_mut(&rail)?;
+        let a = markers.partition_point(|&(coord, _, _)| coord < lo);
+        let b = markers.partition_point(|&(coord, _, _)| coord <= hi);
+        if a >= b {
+            return None;
         }
-        let vert_len = self.vert_wires.get(&at.x_nm).map_or(0, Vec::len);
-        for i in 0..vert_len {
-            meter.visit().await;
-            let (lo, hi, target) = observe(self.vert_wires[&at.x_nm][i]);
-            if (lo..=hi).contains(&at.y_nm) {
-                self.link(end, target);
-            }
+        if a + 1 < b {
+            markers[b - 1].2 += 1;
+            markers[a].2 -= 1;
         }
-        let horiz_len = self.horiz_wires.get(&at.y_nm).map_or(0, Vec::len);
-        for i in 0..horiz_len {
-            meter.visit().await;
-            let (lo, hi, target) = observe(self.horiz_wires[&at.y_nm][i]);
-            if (lo..=hi).contains(&at.x_nm) {
-                self.link(end, target);
-            }
-        }
+        Some(markers[a].1)
     }
 
     fn sheet_path(&self, project: &Project, contacts: &Contacts<'_>, mut sheet: Uuid) -> String {
@@ -208,7 +356,7 @@ impl NetNamesWork {
                 let end = WireEndpoint::Label(label.id);
                 self.endpoint_positions.insert(end, label.at);
                 self.contacts.entry((label.at.x_nm, label.at.y_nm)).or_default().push(end);
-                self.link(end, end);
+                self.ensure_node(end);
                 self.endpoint_names.insert(end, (1, label.name.clone()));
                 self.local_names.insert(label.name.clone(), end);
             }
@@ -237,28 +385,6 @@ impl NetNamesWork {
                 meter.visit().await;
                 self.endpoint_positions.insert(WireEndpoint::Junction(observe(id)), at);
             }
-            for wire in sheet.wires.iter() {
-                meter.visit().await;
-                let wire = observe(wire);
-                let [Some(from), Some(to)] = wire.endpoints().map(|end| self.endpoint_positions.get(&end).copied()) else {
-                    continue;
-                };
-                let path = crate::wire::wire_path(wire, from, to);
-                let target = wire.endpoints()[0];
-                if let Some(&first) = path.first() {
-                    self.point_wires.entry((first.x_nm, first.y_nm)).or_default().push(target);
-                }
-                for pair in path.windows(2) {
-                    meter.visit().await;
-                    let [a, b] = [pair[0], pair[1]];
-                    if a.x_nm == b.x_nm {
-                        self.vert_wires.entry(a.x_nm).or_default().push((a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm), target));
-                    }
-                    if a.y_nm == b.y_nm {
-                        self.horiz_wires.entry(a.y_nm).or_default().push((a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm), target));
-                    }
-                }
-            }
             for label in sheet.net_labels.iter() {
                 meter.visit().await;
                 let label = observe(label);
@@ -284,13 +410,88 @@ impl NetNamesWork {
                 );
                 self.link_marker(end, value, at, true, meter).await;
             }
-            while self.endpoint_positions.pop_first().is_some()
-                || self.contacts.pop_first().is_some()
-                || self.point_wires.pop_first().is_some()
-                || self.vert_wires.pop_first().is_some()
-                || self.horiz_wires.pop_first().is_some()
-                || self.local_names.pop_first().is_some()
-            {
+            while let Some(((x, y), rep)) = self.point_rep.pop_first() {
+                meter.visit().await;
+                self.vert_markers.entry(x).or_default().push((y, observe(rep), 0));
+            }
+            while let Some(((y, x), rep)) = self.point_rep_yx.pop_first() {
+                meter.visit().await;
+                self.horiz_markers.entry(y).or_default().push((x, observe(rep), 0));
+            }
+            if !self.vert_markers.is_empty() {
+                for wire in sheet.wires.iter() {
+                    meter.visit().await;
+                    let wire = observe(wire);
+                    let [Some(from), Some(to)] = wire.endpoints().map(|end| self.endpoint_positions.get(&end).copied()) else {
+                        continue;
+                    };
+                    self.wire_path_buf = crate::wire::wire_path(wire, from, to);
+                    let target = wire.endpoints()[0];
+                    if let Some(&first) = self.wire_path_buf.first()
+                        && let Some(markers) = self.vert_markers.get(&first.x_nm)
+                        && let Ok(idx) = markers.binary_search_by_key(&first.y_nm, |&(y, _, _)| y)
+                    {
+                        self.link(target, markers[idx].1);
+                    }
+                    let leg_count = self.wire_path_buf.len().saturating_sub(1);
+                    for i in 0..leg_count {
+                        meter.visit().await;
+                        let a = observe(self.wire_path_buf[i]);
+                        let b = self.wire_path_buf[i + 1];
+                        if a.x_nm == b.x_nm
+                            && let Some(rep) = Self::link_rail_leg(&mut self.vert_markers, a.x_nm, a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm))
+                        {
+                            self.link(target, rep);
+                        }
+                        if a.y_nm == b.y_nm
+                            && let Some(rep) = Self::link_rail_leg(&mut self.horiz_markers, a.y_nm, a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm))
+                        {
+                            self.link(target, rep);
+                        }
+                    }
+                    while self.wire_path_buf.pop().is_some() {
+                        meter.visit().await;
+                        observe(());
+                    }
+                }
+                while let Some(&x) = self.vert_markers.keys().next() {
+                    let mut cover = 0i32;
+                    loop {
+                        let popped = self.vert_markers.get_mut(&x).and_then(Vec::pop);
+                        let Some((_, rep, delta)) = popped else {
+                            self.vert_markers.remove(&x);
+                            break;
+                        };
+                        meter.visit().await;
+                        observe(rep);
+                        cover += delta;
+                        if cover > 0
+                            && let Some(&(_, prev_rep, _)) = self.vert_markers.get(&x).and_then(|v| v.last())
+                        {
+                            self.link(rep, prev_rep);
+                        }
+                    }
+                }
+                while let Some(&y) = self.horiz_markers.keys().next() {
+                    let mut cover = 0i32;
+                    loop {
+                        let popped = self.horiz_markers.get_mut(&y).and_then(Vec::pop);
+                        let Some((_, rep, delta)) = popped else {
+                            self.horiz_markers.remove(&y);
+                            break;
+                        };
+                        meter.visit().await;
+                        observe(rep);
+                        cover += delta;
+                        if cover > 0
+                            && let Some(&(_, prev_rep, _)) = self.horiz_markers.get(&y).and_then(|v| v.last())
+                        {
+                            self.link(rep, prev_rep);
+                        }
+                    }
+                }
+            }
+            while self.endpoint_positions.pop_first().is_some() || pop_vec_map(&mut self.contacts) || self.local_names.pop_first().is_some() {
                 meter.visit().await;
                 observe(());
             }
@@ -326,8 +527,9 @@ impl NetNamesWork {
         }
         while let Some((_, terminals)) = self.logical.pop_first() {
             meter.visit().await;
+            self.current_logical = terminals;
             let mut wired = false;
-            for &pin in &terminals {
+            for &pin in &self.current_logical {
                 meter.visit().await;
                 if self.adjacency.contains_key(&WireEndpoint::Terminal(observe(pin))) {
                     wired = true;
@@ -335,11 +537,17 @@ impl NetNamesWork {
                 }
             }
             if wired {
-                for pair in terminals.windows(2) {
+                let len = self.current_logical.len();
+                for i in 1..len {
                     meter.visit().await;
-                    let [a, b] = [observe(pair[0]), pair[1]];
+                    let a = observe(self.current_logical[i - 1]);
+                    let b = self.current_logical[i];
                     self.link(WireEndpoint::Terminal(a), WireEndpoint::Terminal(b));
                 }
+            }
+            while self.current_logical.pop().is_some() {
+                meter.visit().await;
+                observe(());
             }
         }
         while let Some((&first, _)) = self.adjacency.first_key_value() {
@@ -347,51 +555,59 @@ impl NetNamesWork {
             self.dfs_pending.push(first);
             while let Some(endpoint) = self.dfs_pending.pop() {
                 meter.visit().await;
-                if let Some(neighbors) = self.adjacency.remove(&observe(endpoint)) {
-                    match endpoint {
-                        WireEndpoint::Terminal(terminal) => {
-                            self.dfs_group.insert(terminal);
-                        }
-                        WireEndpoint::NetLabel(_) | WireEndpoint::Label(_) | WireEndpoint::SheetPin(_) => {
-                            self.dfs_ports.insert(endpoint);
-                        }
-                        WireEndpoint::Junction(id) => {
-                            self.dfs_points.insert(id);
-                        }
-                    }
-                    self.dfs_pending.extend(neighbors);
+                let endpoint = observe(endpoint);
+                if !self.adjacency.contains_key(&endpoint) {
+                    continue;
                 }
+                match endpoint {
+                    WireEndpoint::Terminal(terminal) => {
+                        self.dfs_group.insert(terminal);
+                    }
+                    WireEndpoint::NetLabel(_) | WireEndpoint::Label(_) | WireEndpoint::SheetPin(_) => {
+                        self.dfs_ports.insert(endpoint);
+                    }
+                    WireEndpoint::Junction(id) => {
+                        self.dfs_points.insert(id);
+                    }
+                }
+                while let Some(neighbor) = self.adjacency.get_mut(&endpoint).and_then(Vec::pop) {
+                    meter.visit().await;
+                    let neighbor = observe(neighbor);
+                    if neighbor != endpoint && self.adjacency.contains_key(&neighbor) {
+                        self.dfs_pending.push(neighbor);
+                    }
+                }
+                self.adjacency.remove(&endpoint);
             }
             let net_index = self.nets.len();
-            let mut group = Vec::with_capacity(self.dfs_group.len());
             while let Some(terminal) = self.dfs_group.pop_first() {
                 meter.visit().await;
                 self.by_terminal.insert(observe(terminal), net_index);
-                group.push(terminal);
+                self.dfs_group_out.push(terminal);
             }
-            let mut points = Vec::with_capacity(self.dfs_points.len());
             while let Some(id) = self.dfs_points.pop_first() {
                 meter.visit().await;
-                points.push(observe(id));
+                self.dfs_points_out.push(observe(id));
             }
-            let mut ports = Vec::with_capacity(self.dfs_ports.len());
             while let Some(port) = self.dfs_ports.pop_first() {
                 meter.visit().await;
-                ports.push(observe(port));
+                self.dfs_ports_out.push(observe(port));
             }
+            let group = std::mem::take(&mut self.dfs_group_out);
+            let points = std::mem::take(&mut self.dfs_points_out);
+            let ports = std::mem::take(&mut self.dfs_ports_out);
             self.nets.push(group);
             self.junctions.push(points);
             self.interfaces.push(ports);
         }
         for index in 0..self.nets.len() {
             meter.visit().await;
-            let mut sorted = BTreeSet::new();
             let port_len = self.interfaces[index].len();
             for i in 0..port_len {
                 meter.visit().await;
                 let end = observe(self.interfaces[index][i]);
                 if let Some((_, name)) = self.endpoint_names.get(&end) {
-                    sorted.insert(name.clone());
+                    self.net_name_scratch.insert(name.clone());
                 }
             }
             let term_len = self.nets[index].len();
@@ -399,14 +615,20 @@ impl NetNamesWork {
                 meter.visit().await;
                 let end = WireEndpoint::Terminal(observe(self.nets[index][i]));
                 if let Some((_, name)) = self.endpoint_names.get(&end) {
-                    sorted.insert(name.clone());
+                    self.net_name_scratch.insert(name.clone());
                 }
             }
-            self.net_names.push(sorted.into_iter().collect());
+            while let Some(name) = self.net_name_scratch.pop_first() {
+                meter.visit().await;
+                self.net_names_out.push(observe(name));
+            }
+            let names = std::mem::take(&mut self.net_names_out);
+            self.net_names.push(names);
         }
     }
 
     async fn plan_numbers(&mut self, project: &Project, meter: &Meter) {
+        self.numbered_valid = false;
         let mut ok = true;
         for record in &project.net_registry.records {
             meter.visit().await;
@@ -418,7 +640,6 @@ impl NetNamesWork {
             }
         }
         if !ok {
-            self.numbered = None;
             return;
         }
         let mut last = self.used_numbers.last().copied().unwrap_or(0);
@@ -429,10 +650,7 @@ impl NetNamesWork {
                 Some(number) => number,
                 None => match numbering::allocate(&mut last) {
                     Ok(number) => number,
-                    Err(_) => {
-                        self.numbered = None;
-                        return;
-                    }
+                    Err(_) => return,
                 },
             };
             if matches!(record.state, State::Active {}) {
@@ -442,29 +660,32 @@ impl NetNamesWork {
         for index in 0..self.networks.len() {
             meter.visit().await;
             observe(index);
+            self.numbered.push(None);
             if self.networks[index].meaningful() {
-                self.number_order.push((self.networks[index].anchors.first().cloned(), index));
+                self.number_order.insert((self.networks[index].anchors.first().cloned(), index));
             }
         }
-        self.number_order.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut numbered = vec![None; self.networks.len()];
-        for &(_, index) in &self.number_order {
+        while let Some((_, index)) = self.number_order.pop_first() {
             meter.visit().await;
             let index = observe(index);
-            let existing = self.networks[index].anchors.iter().find_map(|anchor| self.active_numbers.get(anchor).copied());
+            let mut existing = None;
+            for anchor in &self.networks[index].anchors {
+                meter.visit().await;
+                if let Some(&number) = self.active_numbers.get(observe(anchor)) {
+                    existing = Some(number);
+                    break;
+                }
+            }
             let number = match existing {
                 Some(number) => number,
                 None => match numbering::allocate(&mut last) {
                     Ok(number) => number,
-                    Err(_) => {
-                        self.numbered = None;
-                        return;
-                    }
+                    Err(_) => return,
                 },
             };
-            numbered[index] = Some(number);
+            self.numbered[index] = Some(number);
         }
-        self.numbered = Some(numbered);
+        self.numbered_valid = true;
     }
 
     async fn assign_display_names(&mut self, project: &Project, contacts: &Contacts<'_>, meter: &Meter) {
@@ -559,13 +780,12 @@ impl NetNamesWork {
         }
         for index in 0..self.nets.len() {
             meter.visit().await;
-            let mut anchors = BTreeMap::<Anchor, String>::new();
             let term_len = self.nets[index].len();
             for i in 0..term_len {
                 meter.visit().await;
                 let end = WireEndpoint::Terminal(observe(self.nets[index][i]));
                 if let Some((anchor, path)) = self.display_endpoints.get(&end) {
-                    anchors
+                    self.current_group
                         .entry(anchor.clone())
                         .and_modify(|current| {
                             if path < current {
@@ -580,7 +800,7 @@ impl NetNamesWork {
                 meter.visit().await;
                 let end = observe(self.interfaces[index][i]);
                 if let Some((anchor, path)) = self.display_endpoints.get(&end) {
-                    anchors
+                    self.current_group
                         .entry(anchor.clone())
                         .and_modify(|current| {
                             if path < current {
@@ -595,7 +815,7 @@ impl NetNamesWork {
                 meter.visit().await;
                 let end = WireEndpoint::Junction(observe(self.junctions[index][i]));
                 if let Some((anchor, path)) = self.display_endpoints.get(&end) {
-                    anchors
+                    self.current_group
                         .entry(anchor.clone())
                         .and_modify(|current| {
                             if path < current {
@@ -605,18 +825,28 @@ impl NetNamesWork {
                         .or_insert_with(|| path.clone());
                 }
             }
-            let network = Network {
-                anchors: anchors.keys().filter(|anchor| anchor.kind != AnchorKind::Junction).cloned().collect(),
-                names: self.net_names[index].iter().cloned().collect(),
-            };
-            self.groups.push(anchors);
+            let group = std::mem::take(&mut self.current_group);
+            self.groups.push(group);
+            for anchor in self.groups[index].keys() {
+                meter.visit().await;
+                let anchor = observe(anchor);
+                if anchor.kind != AnchorKind::Junction {
+                    self.current_network_anchors.insert(anchor.clone());
+                }
+            }
+            for name in &self.net_names[index] {
+                meter.visit().await;
+                self.current_network_names.insert(observe(name).clone());
+            }
+            let network =
+                Network { anchors: std::mem::take(&mut self.current_network_anchors), names: std::mem::take(&mut self.current_network_names) };
             self.networks.push(network);
         }
         self.plan_numbers(project, meter).await;
         for index in 0..self.groups.len() {
             meter.visit().await;
             observe(index);
-            let number = self.numbered.as_ref().and_then(|plan| plan[index]);
+            let number = if self.numbered_valid { self.numbered[index] } else { None };
             let is_fallback = self.net_names[index].is_empty() && number.is_none();
             self.fallback.push(is_fallback);
             let name = self.net_names[index].first().cloned().or_else(|| number.map(numbering::name)).unwrap_or_else(|| "Unconnected".into());
@@ -649,9 +879,19 @@ impl NetNamesWork {
                     }
                 }
             }
+            let mut terminal: Option<Anchor> = None;
+            if named_anchor.is_none() {
+                for anchor in self.groups[index].keys() {
+                    meter.visit().await;
+                    let anchor = observe(anchor);
+                    if anchor.kind == AnchorKind::Terminal && project.components.contains_key(&anchor.object) {
+                        terminal = Some(anchor.clone());
+                        break;
+                    }
+                }
+            }
             let anchors = &self.groups[index];
-            let terminal = anchors.keys().find(|anchor| anchor.kind == AnchorKind::Terminal && project.components.contains_key(&anchor.object));
-            let selected = named_anchor.as_ref().or(terminal).or_else(|| anchors.keys().next());
+            let selected = named_anchor.as_ref().or(terminal.as_ref()).or_else(|| anchors.keys().next());
             let generated = self.net_names[index].is_empty() && number.is_some();
             self.paths.push(if generated { "Generated".into() } else { selected.and_then(|key| anchors.get(key)).cloned().unwrap_or_default() });
             let address = if generated {
@@ -680,20 +920,37 @@ impl NetNamesWork {
             }
             self.qualified_names.push(qualified);
         }
-        let keys: Vec<String> = self.qualify_groups.keys().cloned().collect();
-        for name in keys {
+        let mut cursor: Option<String> = None;
+        loop {
+            let next_name = match cursor.as_deref() {
+                None => self.qualify_groups.keys().next().cloned(),
+                Some(prev) => self.qualify_groups.range::<str, _>((Bound::Excluded(prev), Bound::Unbounded)).next().map(|(k, _)| k.clone()),
+            };
+            let Some(name) = next_name else {
+                break;
+            };
+            cursor = Some(name.clone());
             meter.visit().await;
-            let indices = self.qualify_groups[&name].clone();
-            if indices.len() < 2 {
+            observe(name.as_str());
+            let group_len = self.qualify_groups[&name].len();
+            if group_len < 2 {
                 continue;
             }
-            let mut ordered = indices;
-            ordered.sort_by(|a, b| self.digests[*a].cmp(&self.digests[*b]));
-            for (position, &index) in ordered.iter().enumerate() {
+            for i in 0..group_len {
                 meter.visit().await;
-                observe(index);
-                let prev = position.checked_sub(1).and_then(|i| ordered.get(i)).copied();
-                let next = ordered.get(position + 1).copied();
+                let idx = observe(self.qualify_groups[&name][i]);
+                self.qualify_sort.insert((self.digests[idx].clone(), idx));
+            }
+            while let Some((_, idx)) = self.qualify_sort.pop_first() {
+                meter.visit().await;
+                self.qualify_ordered.push(observe(idx));
+            }
+            let ordered_len = self.qualify_ordered.len();
+            for position in 0..ordered_len {
+                meter.visit().await;
+                let index = observe(self.qualify_ordered[position]);
+                let prev = position.checked_sub(1).and_then(|i| self.qualify_ordered.get(i)).copied();
+                let next = self.qualify_ordered.get(position + 1).copied();
                 let mut length = 8;
                 let candidate = loop {
                     let candidate = format!("{name}~{}", &self.digests[index][..length]);
@@ -706,6 +963,10 @@ impl NetNamesWork {
                 };
                 self.used_qualified.insert(candidate.clone());
                 self.qualified_names[index] = candidate;
+            }
+            while self.qualify_ordered.pop().is_some() {
+                meter.visit().await;
+                observe(());
             }
         }
         for index in 0..self.qualified_names.len() {
@@ -770,17 +1031,16 @@ impl NetNamesWork {
                 }
             }
         }
-        let mut findings = Vec::with_capacity(self.kept.len());
         let mut truncated = total_findings > self.kept.len();
         while let Some((key, index)) = self.kept.pop_first() {
             meter.visit().await;
-            let mut counts = BTreeMap::<String, usize>::new();
+            observe(index);
             let term_len = self.nets[index].len();
             for i in 0..term_len {
                 meter.visit().await;
                 let end = WireEndpoint::Terminal(observe(self.nets[index][i]));
                 if let Some((name, _)) = self.anchors.get(&end) {
-                    *counts.entry(name.clone()).or_default() += 1;
+                    *self.detail_counts.entry(name.clone()).or_default() += 1;
                 }
             }
             let port_len = self.interfaces[index].len();
@@ -788,18 +1048,23 @@ impl NetNamesWork {
                 meter.visit().await;
                 let end = observe(self.interfaces[index][i]);
                 if let Some((name, _)) = self.anchors.get(&end) {
-                    *counts.entry(name.clone()).or_default() += 1;
+                    *self.detail_counts.entry(name.clone()).or_default() += 1;
                 }
             }
-            let total_names = counts.len();
+            let total_names = self.detail_counts.len();
             truncated |= total_names > net_names::MAX_NAMES;
-            let mut uses: BTreeMap<String, (usize, Vec<net_names::Placement>)> =
-                counts.into_iter().take(net_names::MAX_NAMES).map(|(name, count)| (name, (count, Vec::new()))).collect();
+            while let Some((name, count)) = self.detail_counts.pop_first() {
+                meter.visit().await;
+                observe(count);
+                if self.detail_uses.len() < net_names::MAX_NAMES {
+                    self.detail_uses.insert(name, (count, Vec::new()));
+                }
+            }
             for i in 0..term_len {
                 meter.visit().await;
                 let end = WireEndpoint::Terminal(observe(self.nets[index][i]));
                 let Some((name, placement)) = self.anchors.get(&end) else { continue };
-                let Some((_, placements)) = uses.get_mut(name.as_str()) else { continue };
+                let Some((_, placements)) = self.detail_uses.get_mut(name.as_str()) else { continue };
                 let pos = placements.partition_point(|other| net_names::placement_key(other) <= net_names::placement_key(placement));
                 if pos < net_names::MAX_PLACEMENTS {
                     if placements.len() == net_names::MAX_PLACEMENTS {
@@ -812,7 +1077,7 @@ impl NetNamesWork {
                 meter.visit().await;
                 let end = observe(self.interfaces[index][i]);
                 let Some((name, placement)) = self.anchors.get(&end) else { continue };
-                let Some((_, placements)) = uses.get_mut(name.as_str()) else { continue };
+                let Some((_, placements)) = self.detail_uses.get_mut(name.as_str()) else { continue };
                 let pos = placements.partition_point(|other| net_names::placement_key(other) <= net_names::placement_key(placement));
                 if pos < net_names::MAX_PLACEMENTS {
                     if placements.len() == net_names::MAX_PLACEMENTS {
@@ -821,16 +1086,16 @@ impl NetNamesWork {
                     placements.insert(pos, placement.clone());
                 }
             }
-            let names = uses
-                .into_iter()
-                .map(|(name, (total_placements, placements))| {
-                    truncated |= total_placements > placements.len();
-                    net_names::NameUse { name, placements, total_placements }
-                })
-                .collect();
+            while let Some((name, (total_placements, placements))) = self.detail_uses.pop_first() {
+                meter.visit().await;
+                observe(total_placements);
+                truncated |= total_placements > placements.len();
+                self.detail_names.push(net_names::NameUse { name, placements, total_placements });
+            }
+            let names = std::mem::take(&mut self.detail_names);
             meter.note_name_detail();
             let (resolved_name, net) = self.names_for(index);
-            findings.push(net_names::Finding {
+            self.findings.push(net_names::Finding {
                 key,
                 rule: net_names::MULTIPLE_NAMES,
                 severity: "warning",
@@ -841,6 +1106,55 @@ impl NetNamesWork {
                 total_names,
             });
         }
-        net_names::Report { findings, total_findings, truncated }
+        net_names::Report { findings: std::mem::take(&mut self.findings), total_findings, truncated }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nets::{Scope, ScopeKind};
+
+    fn test_anchor(id: u64) -> Anchor {
+        Anchor {
+            kind: AnchorKind::Label,
+            project: Uuid::nil(),
+            scope: Scope { kind: ScopeKind::Schematic, id: Uuid::nil() },
+            occurrence: Uuid::nil(),
+            object: id,
+            terminal: String::new(),
+        }
+    }
+
+    #[test]
+    fn retire_one_drains_nested_wide_net_containers_one_entry_at_a_time() {
+        const ENTRIES: usize = 64;
+        let mut work = NetNamesWork::default();
+        let mut group = BTreeMap::new();
+        let mut network = Network { anchors: BTreeSet::new(), names: BTreeSet::new() };
+        let mut names = Vec::with_capacity(ENTRIES);
+        let mut qualify = Vec::with_capacity(ENTRIES);
+        for i in 0..ENTRIES {
+            let anchor = test_anchor(i as u64 + 1);
+            group.insert(anchor.clone(), format!("Root/{i}"));
+            network.anchors.insert(anchor);
+            network.names.insert(format!("N{i:03}"));
+            names.push(format!("N{i:03}"));
+            qualify.push(i);
+        }
+        work.groups.push(group);
+        work.networks.push(network);
+        work.net_names.push(names);
+        work.qualify_groups.insert("Root::GND".into(), qualify);
+
+        let mut steps = 0usize;
+        while work.retire_one() {
+            steps += 1;
+        }
+        assert_eq!(steps, ENTRIES * 5, "retire_one must pop each entry from groups, network anchors/names, net_names and qualify_groups");
+        assert!(work.groups.is_empty());
+        assert!(work.networks.is_empty());
+        assert!(work.net_names.is_empty());
+        assert!(work.qualify_groups.is_empty());
     }
 }

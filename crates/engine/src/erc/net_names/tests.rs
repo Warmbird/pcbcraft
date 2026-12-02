@@ -361,3 +361,162 @@ fn batched_net_names_honors_one_record_steps_cold_snapshot_and_mid_run_discard()
     assert!(retired > 0, "discarded net_names job retired partial indexes incrementally");
     assert!(partial.take_report().is_none());
 }
+
+/// Cooperative `ErcJob` stays bounded to one observed record per step and linear on shared rails
+/// and coincident markers across many named nets, a wide multi-pin rail with net-registry active
+/// numbers, digest-disambiguated qualified names, and disjoint segments on the same row/column;
+/// mid-phase discard during `plan_numbers`/`assign_display_names` retires wide net collections
+/// one entry at a time.
+#[test]
+fn batched_net_names_bounds_wide_rail_active_numbers_and_mid_display_discard() {
+    let mut s = session();
+    let root = s.project().unwrap().sheet_target();
+    apply(&mut s, crate::sheets::RENAME_SHEET, json!({"sheet": root.id(), "name": "Root"}));
+    apply(&mut s, CREATE_SHEET, json!({"name": "Generated"}));
+    let generated = s.project().unwrap().sheets().nth(1).unwrap().target;
+
+    // 1) Wide horizontal rail along y = rail_y with 20 rotated resistors (pin 1 on the rail,
+    // pin 2 off the rail), 5 power symbols, 5 coincident labels at first_at, a mid-wire label
+    // DGND, and an active registry entry.
+    let mut rail_ends = Vec::new();
+    for i in 0..20i64 {
+        apply(&mut s, PLACE_SYMBOL, json!({"sheet": root.id(), "definition": "resistor", "x_nm": i * 10 * G, "y_nm": 0, "rotation": 90}));
+        let pin = s.project().unwrap().for_sheet(root).unwrap().symbols().last().unwrap().terminals()[0];
+        let end = pin.inspect();
+        if let Some(prev) = rail_ends.last() {
+            wire(&mut s, root, prev, &end);
+        }
+        rail_ends.push(end);
+    }
+    let first_at = {
+        let p = s.project().unwrap();
+        let sym = &p.for_sheet(root).unwrap().symbols()[0];
+        p.for_sheet(root).unwrap().terminal_position(sym.terminals()[0]).unwrap()
+    };
+    let rail_y = first_at.y_nm;
+    let gnd_def = s.libraries().latest_symbol("power", "gnd").unwrap();
+    let gnd_digest = crate::library::sources::symbol_digest(&gnd_def).unwrap();
+    for i in 0..5i64 {
+        apply(
+            &mut s,
+            PLACE_SYMBOL,
+            json!({
+                "sheet": root.id(),
+                "library": "power",
+                "definition": "gnd",
+                "definition_revision": gnd_def.revision(),
+                "definition_digest": gnd_digest,
+                "x_nm": first_at.x_nm + i * 20 * G,
+                "y_nm": rail_y
+            }),
+        );
+    }
+    for k in 0..5 {
+        label(&mut s, root, if k == 0 { "AGND" } else { "GND" }, "local", first_at);
+    }
+    // Mid-wire label strictly inside the segment [100*G, 110*G] on y = rail_y.
+    label(&mut s, root, "DGND", "local", point(first_at.x_nm + 105 * G, rail_y));
+    // Promote the wide rail net so plan_numbers exercises active_numbers lookup over many anchors.
+    apply(&mut s, nets::PROMOTE, json!({"sheet": root.id(), "anchor": rail_ends[0]}));
+
+    // Disjoint horizontal segment on the exact same rail_y row must stay a separate net.
+    let (disj_h1, _) = label(&mut s, root, "H_ISO_A", "local", point(first_at.x_nm + 240 * G, rail_y));
+    let (disj_h2, _) = label(&mut s, root, "H_ISO_B", "local", point(first_at.x_nm + 260 * G, rail_y));
+    wire(&mut s, root, &disj_h1, &disj_h2);
+
+    // Vertical rail along x = -20*G with a mid-leg marker and a disjoint vertical segment on the same column.
+    let vx = -20 * G;
+    let (v1, _) = label(&mut s, root, "V_A", "local", point(vx, 10 * G));
+    let (v2, _) = label(&mut s, root, "V_B", "local", point(vx, 30 * G));
+    wire(&mut s, root, &v1, &v2);
+    label(&mut s, root, "V_MID", "local", point(vx, 20 * G));
+    let (v3, _) = label(&mut s, root, "V_ISO_1", "local", point(vx, 50 * G));
+    let (v4, _) = label(&mut s, root, "V_ISO_2", "local", point(vx, 70 * G));
+    wire(&mut s, root, &v3, &v4);
+
+    // 2) Many separate named nets across Root and Generated, plus unnamed promoted nets colliding
+    // with a local label "Net-0002" on sheet "Generated" to exercise digest disambiguation.
+    for i in 0..24i64 {
+        let name = format!("SIG_{i:02}");
+        let y = (i + 2) * 10 * G;
+        label(&mut s, root, &name, "local", point(40 * G, y));
+        label(&mut s, generated, &name, "local", point(40 * G, y));
+    }
+    for i in 0..4i64 {
+        let y = (i + 2) * 10 * G;
+        apply(&mut s, PLACE_RESISTOR, json!({"sheet": generated.id(), "x_nm": 120 * G, "y_nm": y}));
+        apply(&mut s, PLACE_RESISTOR, json!({"sheet": generated.id(), "x_nm": 140 * G, "y_nm": y}));
+        let p = s.project().unwrap();
+        let syms = p.for_sheet(generated).unwrap().symbols();
+        let left = syms[syms.len() - 2].terminals()[1].inspect();
+        let right = syms[syms.len() - 1].terminals()[0].inspect();
+        wire(&mut s, generated, &left, &right);
+        apply(&mut s, nets::PROMOTE, json!({"sheet": generated.id(), "anchor": left}));
+    }
+    label(&mut s, generated, "Net-0002", "local", point(180 * G, 20 * G));
+
+    let mut source = s.prepare_erc(&json!({})).unwrap().source().clone();
+    Arc::make_mut(&mut source.snapshot).named_graph = Arc::default();
+    let mut job = ErcJob::new(source.clone());
+    let mut enter_net_names = None;
+    let mut leave_net_names = None;
+    let mut total_steps = 0usize;
+    loop {
+        if enter_net_names.is_none() && job.progress().stage == erc::NET_NAMES.title {
+            enter_net_names = Some(total_steps);
+        }
+        batch::OBSERVED.set(0);
+        let done = job.step(1);
+        let observed = batch::OBSERVED.get();
+        assert!(observed <= 1, "step {total_steps} consumed {observed} records (> 1)");
+        assert!(source.snapshot.named_graph.get().is_none(), "cooperative ErcJob must not populate snapshot.named_graph");
+        total_steps += 1;
+        if enter_net_names.is_some() && leave_net_names.is_none() && job.progress().stage != erc::NET_NAMES.title {
+            leave_net_names = Some(total_steps);
+        }
+        if done {
+            break;
+        }
+    }
+    let batched = job.take_report().unwrap();
+    let sync = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&sync).unwrap());
+    let nn = batched.net_names().unwrap();
+    assert_eq!(nn.total_findings, 4, "wide rail, disjoint horizontal rail, vertical rail, and disjoint vertical rail");
+    assert!(nn.findings.iter().any(|f| f.resolved_name == "AGND" && f.total_names == 3), "wide rail has AGND/DGND/GND");
+    assert!(nn.findings.iter().any(|f| f.resolved_name == "H_ISO_A" && f.total_names == 2), "disjoint horizontal segment stayed separate");
+    assert!(nn.findings.iter().any(|f| f.resolved_name == "V_A" && f.total_names == 3), "vertical rail includes V_MID");
+    assert!(nn.findings.iter().any(|f| f.resolved_name == "V_ISO_1" && f.total_names == 2), "disjoint vertical segment stayed separate");
+
+    // Mid-run discard during assign_display_names / plan_numbers / qualify_groups retires every
+    // populated entry incrementally (well above the number of nets, proving per-entry teardown).
+    let net_names_steps = leave_net_names.unwrap() - enter_net_names.unwrap();
+    assert!(net_names_steps > 200, "expected substantial metered work in net_names, got {net_names_steps}");
+    let mut max_retired = 0usize;
+    for pct in [55usize, 70, 85] {
+        let mut partial = ErcJob::new(source.clone());
+        while partial.progress().stage != erc::NET_NAMES.title {
+            assert!(!partial.step(1));
+        }
+        let advance = (net_names_steps * pct) / 100;
+        for _ in 0..advance {
+            batch::OBSERVED.set(0);
+            assert!(!partial.step(1));
+            assert!(batch::OBSERVED.get() <= 1);
+        }
+        partial.discard();
+        let mut retired = 0usize;
+        loop {
+            batch::OBSERVED.set(0);
+            let done = partial.step(1);
+            assert!(batch::OBSERVED.get() <= 1, "retirement exceeded 1 record at pct={pct}");
+            retired += batch::OBSERVED.get();
+            if done {
+                break;
+            }
+        }
+        max_retired = max_retired.max(retired);
+        assert!(partial.take_report().is_none());
+    }
+    assert!(max_retired > 250, "entry-level teardown of wide rail and named nets should retire >250 entries, got {max_retired}");
+}
