@@ -17,6 +17,7 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/6` | [Version 6](../schemas/symbol-v6.schema.json) | Exact pin coordinates and units that may have no terminals |
 | `pcbcraft-symbol/7` | [Version 7](../schemas/symbol-v7.schema.json) | Distinct terminals can share an electrical contact within a unit |
 | `pcbcraft-symbol/8` | [Version 8](../schemas/symbol-v8.schema.json) | Pin positions, pin lead ends and drawings up to 500 mm from the origin |
+| `pcbcraft-symbol/10` | [Version 10](../schemas/symbol-v10.schema.json) | Optional explicit differential polarity on logical terminals; retains version-8 reach |
 
 [The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
@@ -37,8 +38,9 @@ library revision do not determine the pinned identity.
 
 `format` versions the readable contract. `revision` versions immutable content.
 The symbol editor's native export and publication write `pcbcraft-symbol/5`
-for new definitions, with either one or several units. Editing or copying a
-version-6, version-7 or version-8 definition retains its format. The schema supports optional category,
+for new unmarked definitions, with either one or several units. Editing or copying
+an unmarked version-6, version-7 or version-8 definition retains its format. Export uses
+version 10 if any terminal declares differential polarity. The schema supports optional category,
 electrical behavior, instance defaults and alternate pin functions. Published
 files stay byte-for-byte intact, and project pins retain the original schema and
 revision address.
@@ -49,7 +51,7 @@ Version 1 refuses electrical behavior/default fields, and versions 1–2 refuse
 The [symbol guide](symbol-library.md) defines the existing geometry, pin
 appearance, defaults and power behavior. A unit can contain at most 441 pins on
 the 1.27 mm grid. Formats 1–3 have one unit and therefore accept at most 441
-terminals. Formats 4–8 allow up to 1,024 logical terminals across multiple units.
+terminals. Formats 4–8 and 10 allow up to 1,024 logical terminals across multiple units.
 
 In version 6, the wire end of each pin is an exact integer nanometer coordinate
 within ±100 mm of the symbol origin on each axis. A unit may have no pins,
@@ -97,6 +99,20 @@ A placed part can select one alternate per terminal. Selection does not renumber
 swap or move terminals or change connectivity. See [placed-part storage](../formats/native-project-storage.md#alternate-pin-function-records).
 The current project format stores alternate choices and designator locks
 independently. Project/56 remains readable for older projects that combine them.
+
+## Differential polarity
+
+A version-10 terminal can declare `"differential_polarity": "positive"` or
+`"differential_polarity": "negative"`. Omit the field for an unmarked terminal;
+`null` is not valid, and versions 1–8 refuse the field. All appearances of a
+logical terminal share the same declaration, including in inactive units.
+
+Polarity is preserved in pinned project copies and in editable
+`pcbcraft-library-item/11` drafts. Marked editor exports use symbol version 10.
+Projects and symbols that do not use the field are not migrated. ERC uses the
+declaration only for explicitly recorded differential pairs; pin names alone do
+not specify polarity. See the [symbol library guide](symbol-library.md) and the
+[ERC command documentation](../automation/board-commands.md).
 
 ## Explicit category defaults
 
@@ -175,9 +191,9 @@ a hierarchy subtree, allocates that part only once.
 
 The symbol editor can add and select units through the shared authoring actions.
 It retains source unit order, inactive drawings and globally unique primitive IDs in
-the editable library item. Shared terminal name, type and alternate-list edits
-propagate to other appearances, and native export uses format 5 for any unit
-count. Explicit [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering)
+the editable library item. Shared terminal name, type, differential polarity and alternate-list edits
+propagate to other appearances. Native export for a new unmarked definition
+uses format 5 for any unit count. Explicit [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering)
 changes only the authored definition, including its shared terminal appearances;
 it adds no saved fields. It does not swap terminals/gates in placed instances or
 update their native package mappings. Alternative symbol definitions for a part,
@@ -195,8 +211,8 @@ stable part order. It never moves a part that already holds several units.
 
 The pinned symbol, Value, reusable part/manufacturer selection, package
 assignment, authored fields and part groups must match. A spare slot needs
-the same drawing and an unambiguous match for each pin's role, position and
-alternate functions. Shared pins keep their terminal numbers. Completion refuses the whole edit if
+the same drawing and an unambiguous match for each pin's role, position,
+differential polarity and alternate functions. Shared pins keep their terminal numbers. Completion refuses the whole edit if
 reassignment changes which pins are connected or joins or splits a net.
 If a transfer would change net anchors, every meaningful net in the project
 must already have an active identity record with a saved net number. This

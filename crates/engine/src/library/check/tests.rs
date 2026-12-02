@@ -55,11 +55,14 @@ fn fixture() -> Fixture {
     let mut symbol_editor = crate::authoring::Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
     let drawn = symbol_editor.snapshot();
     for (object, number) in [(1, "3"), (3, "4")] {
-        let Primitive::Pin { electrical_type, at, appearance, alternates, .. } = drawn.objects[&object].clone() else { panic!("pin expected") };
+        let Primitive::Pin { electrical_type, differential_polarity, at, appearance, alternates, .. } = drawn.objects[&object].clone() else {
+            panic!("pin expected")
+        };
         let primitive = Primitive::Pin {
             number: number.into(),
             name: Some(format!("P{number}")),
             electrical_type,
+            differential_polarity,
             at: Point { y_nm: 2_540_000, ..at },
             appearance,
             alternates,

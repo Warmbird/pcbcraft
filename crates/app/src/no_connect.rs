@@ -47,7 +47,7 @@ struct Row {
 /// One row in the shared ERC dialog, covering no-connect and differential-pair findings.
 enum ErcRow<'a> {
     NoConnect(Row),
-    DifferentialPair { pair_name: &'a str, message: &'a str },
+    DifferentialPair { pair_name: &'a str, message: &'a str, navigation: Option<(String, Navigation)> },
 }
 
 /// Non-blocking, cancellable ERC runner for the live editor.
@@ -443,12 +443,21 @@ impl PcbApp {
         let mut rows =
             no_connect.map(|report| self.no_connect_rows(report).into_iter().map(ErcRow::NoConnect).collect::<Vec<_>>()).unwrap_or_default();
         if let Some(pairs) = diff_pair {
-            rows.extend(
-                pairs
-                    .findings
-                    .iter()
-                    .map(|finding| ErcRow::DifferentialPair { pair_name: finding.target.pair_name.as_str(), message: finding.message.as_str() }),
-            );
+            rows.extend(pairs.findings.iter().map(|finding| ErcRow::DifferentialPair {
+                pair_name: finding.target.pair_name.as_str(),
+                message: finding.message.as_str(),
+                navigation: None,
+            }));
+            rows.extend(pairs.polarity_findings.iter().map(|finding| {
+                ErcRow::DifferentialPair {
+                    pair_name: finding.target.pair_name.as_str(),
+                    message: finding.message.as_str(),
+                    navigation: finding
+                        .appearances
+                        .first()
+                        .map(|at| (format!("{} pin {}", finding.target.part_reference, finding.target.terminal), Navigation::from(at))),
+                }
+            }));
         }
         let (mut navigate, mut remove, mut close, mut rerun, mut cancel) = (None::<Navigation>, None::<Attachment>, false, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
@@ -493,7 +502,7 @@ impl PcbApp {
             if no_connect.is_some_and(|report| report.truncated) || diff_pair.is_some_and(|report| report.truncated) {
                 let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
-                    + diff_pair.map_or(0, |report| report.findings.len());
+                    + diff_pair.map_or(0, |report| report.findings.len() + report.polarity_findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             if !pending {
@@ -531,10 +540,23 @@ impl PcbApp {
                                     }
                                 });
                             }
-                            Some(ErcRow::DifferentialPair { pair_name, message }) => {
+                            Some(ErcRow::DifferentialPair { pair_name, message, navigation }) => {
                                 let heading = format!("Differential pair {pair_name} · Error");
                                 ui.add(egui::Label::new(&heading).truncate()).on_hover_text(heading);
-                                ui.add(egui::Label::new(*message).truncate()).on_hover_text(*message);
+                                ui.horizontal(|ui| {
+                                    if let Some((label, at)) = navigation
+                                        && controls::named_button(
+                                            ui,
+                                            input.is_some(),
+                                            format!("Show {label}"),
+                                            format!("erc_report:report:{revision}:row:{index}:show"),
+                                        )
+                                        .clicked()
+                                    {
+                                        navigate = Some(at.clone());
+                                    }
+                                    ui.add(egui::Label::new(*message).truncate()).on_hover_text(*message);
+                                });
                             }
                             None => {}
                         }

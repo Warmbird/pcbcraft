@@ -302,9 +302,10 @@ responsive; the dialog shows its stage and progress, and **Cancel check** (or cl
 dialog) stops it. A check whose schematic changed, was closed or reopened, or that a newer
 **Run again** replaced, is discarded instead of shown.
 MCP can read the same report while the dialog is open. Registered rules cover
-intentional no-connects and missing-member checks on explicit differential pairs
-from the net registry. The check does not yet cover differential-pair pin
-polarity, type conflicts or power drivers.
+intentional no-connects, missing members of explicit differential pairs, and
+mismatches against explicit symbol-pin polarity. You can navigate from a polarity
+finding to the pin. The check does not yet cover shared-net pairs, type conflicts
+or power drivers.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires

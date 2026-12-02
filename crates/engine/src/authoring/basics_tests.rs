@@ -15,9 +15,12 @@ fn apply(s: &mut Session, action: Action) {
 fn symbol_arrays_keep_unique_terminals_and_integrated_leads() {
     let mut s = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
     apply(&mut s, Action::Delete { objects: vec![3] });
-    let Primitive::Pin { mut appearance, number, name, electrical_type, alternates, at } = s.snapshot().objects[&1].clone() else { panic!() };
+    let mut pin = s.snapshot().objects[&1].clone();
+    let Primitive::Pin { appearance, differential_polarity, .. } = &mut pin else { panic!() };
+    let polarity = crate::schematic::DifferentialPolarity::Negative;
     appearance.as_mut().unwrap().style = PinStyle::InvertedClock;
-    apply(&mut s, Action::Replace { object: 1, primitive: Primitive::Pin { appearance, number, name, electrical_type, alternates, at } });
+    *differential_polarity = Some(polarity);
+    apply(&mut s, Action::Replace { object: 1, primitive: pin });
     apply(&mut s, Action::Array { objects: vec![1], columns: 1, rows: 4, column_step: p(0, 0), row_step: p(0, 2_540_000), numbering: None });
     let ids: Vec<_> = s.snapshot().objects.iter().filter(|(_, v)| matches!(v, Primitive::Pin { .. })).map(|(id, _)| *id).collect();
     apply(&mut s, Action::Duplicate { objects: ids.clone(), offset: p(10_160_000, 0) });
@@ -35,6 +38,7 @@ fn symbol_arrays_keep_unique_terminals_and_integrated_leads() {
     let numbers: std::collections::BTreeSet<_> = definition.pins().iter().map(|p| p.number.as_str()).collect();
     assert_eq!(numbers.len(), 8);
     for pin in definition.pins() {
+        assert_eq!(pin.differential_polarity, Some(polarity));
         let a = pin.appearance.as_ref().unwrap();
         assert_eq!(a.style, PinStyle::InvertedClock);
         assert_eq!(a.orientation, if pin.offset.x_nm < 0 { PinOrientation::Right } else { PinOrientation::Left });

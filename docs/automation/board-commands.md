@@ -160,10 +160,13 @@ The `erc_report` object contains `project`, the `revision` it ran on,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
 The `no_connect` rule's `result.no_connect_check` matches what
 `schematic.check_no_connects` returns under that key. The `differential_pair`
-rule returns `result.differential_pair_check` with `missing_positive_net` or
-`missing_negative_net` errors when a member of an explicit net-registry pair
-does not resolve to an active net. This rule does not infer pairs from net-name
-suffixes. Two runs on one revision return identical bytes.
+rule's `result.differential_pair_check` reports `missing_positive_net` and
+`missing_negative_net` in `findings` when a declared pair member is no longer
+active. It reports `polarity_swapped` in `polarity_findings` when an active
+member reaches a terminal with the opposite [explicit polarity](../libraries/symbol-schema.md#differential-polarity).
+The two arrays share one detail limit; totals include findings beyond that
+limit. The rule never infers pairs or polarity from names. Two runs on one
+revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
