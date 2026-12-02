@@ -67,6 +67,11 @@ enum RowAction {
     Remove(Attachment),
 }
 
+impl From<&erc::multi_unit::Appearance> for Navigation {
+    fn from(at: &erc::multi_unit::Appearance) -> Self {
+        Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
+    }
+}
 /// Borrow the capped marker and finding records in their original display order. Only
 /// visible rows resolve a part name, and their navigation/attachment is built on click.
 enum PinRow<'a> {
@@ -187,9 +192,107 @@ impl<'a> ReferenceRows<'a> {
     }
 }
 
+/// A virtual row for a multi-unit consistency finding. Every placed unit or shared pin
+/// appearance gets its own navigable Show action; multi-part findings also keep part IDs visible.
+enum MultiUnitRow<'a> {
+    Finding(&'a erc::multi_unit::Finding),
+    Appearance(&'a erc::multi_unit::Appearance),
+    Part(&'a str),
+}
+
+/// Offsets for each multi-unit finding's header, appearances and (for grouped findings) part IDs.
+struct MultiUnitRows<'a> {
+    findings: &'a [erc::multi_unit::Finding],
+    ends: Vec<usize>,
+}
+
+impl<'a> MultiUnitRows<'a> {
+    /// Compute exclusive ends in display order for the current multi-unit report, if any.
+    fn new(report: Option<&'a erc::multi_unit::Report>) -> Self {
+        let findings = report.map_or(&[][..], |report| report.findings.as_slice());
+        let ends = findings
+            .iter()
+            .scan(0, |end, finding| {
+                let part_rows = if finding.parts.len() > 1 { finding.parts.len() } else { 0 };
+                *end += 1 + finding.appearances.len() + part_rows;
+                Some(*end)
+            })
+            .collect();
+        Self { findings, ends }
+    }
+
+    fn len(&self) -> usize {
+        self.ends.last().copied().unwrap_or_default()
+    }
+
+    /// Address a visible row without walking earlier appearances or formatting hidden text.
+    fn get(&self, index: usize) -> Option<MultiUnitRow<'a>> {
+        let group = self.ends.partition_point(|&end| end <= index);
+        let start = if group == 0 { 0 } else { self.ends[group - 1] };
+        let finding = self.findings.get(group)?;
+        match index - start {
+            0 => Some(MultiUnitRow::Finding(finding)),
+            offset if offset <= finding.appearances.len() => Some(MultiUnitRow::Appearance(&finding.appearances[offset - 1])),
+            offset => finding.parts.get(offset - 1 - finding.appearances.len()).map(|part| MultiUnitRow::Part(part)),
+        }
+    }
+}
+
 /// Display a single-line report caption without hiding the full text at narrow widths.
 fn report_label(ui: &mut Ui, label: String) {
     ui.add(egui::Label::new(&label).truncate().show_tooltip_when_elided(false)).on_hover_text(label);
+}
+
+/// Render one visible multi-unit consistency row. Multi-unit findings never remove markers.
+fn show_multi_unit_row(
+    ui: &mut Ui,
+    row: MultiUnitRow<'_>,
+    sheet_name: impl FnOnce(SheetTarget) -> Option<String>,
+    can_show: bool,
+) -> Option<Navigation> {
+    match row {
+        MultiUnitRow::Finding(finding) => {
+            let name = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
+            let detail = match finding.rule {
+                erc::multi_unit::UNIT_VALUE_MISMATCH => {
+                    let values =
+                        finding.values.iter().map(|value| if value.is_empty() { "(empty)" } else { value.as_str() }).collect::<Vec<_>>().join(" vs ");
+                    if finding.units.is_empty() {
+                        format!("{name} ({values})")
+                    } else {
+                        format!("{name} units {} ({values})", finding.units.join("/"))
+                    }
+                }
+                erc::multi_unit::UNIT_FOOTPRINT_MISMATCH => {
+                    if finding.units.is_empty() {
+                        format!("{name} ({})", finding.footprints.join(" vs "))
+                    } else {
+                        format!("{name} units {} ({})", finding.units.join("/"), finding.footprints.join(" vs "))
+                    }
+                }
+                erc::multi_unit::SHARED_PIN_NET_CONFLICT => {
+                    let pin = finding.terminal.as_deref().unwrap_or("?");
+                    format!("{name} pin {pin} ({})", finding.nets.join(", "))
+                }
+                _ => name.to_owned(),
+            };
+            report_label(ui, format!("{detail} · {}", rule_label(finding.rule)));
+            if finding.appearances.is_empty() {
+                ui.label(shell::dim("No placed appearances"));
+            }
+        }
+        MultiUnitRow::Appearance(at) => {
+            let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
+            let location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
+            report_label(ui, location.clone());
+            let show = ui.add_enabled_ui(can_show, |ui| controls::button(ui, format!("Show {}", at.symbol)));
+            if show.inner.on_hover_text(location).clicked() {
+                return Some(Navigation::from(at));
+            }
+        }
+        MultiUnitRow::Part(part) => report_label(ui, format!("Part: {part}")),
+    }
+    None
 }
 
 /// Render one visible row. Reference appearances never supply an attachment for marker removal.
@@ -402,6 +505,9 @@ fn rule_label(rule: &str) -> &'static str {
         "no_connect_not_dangling" => "Marked wire end is connected",
         erc::references::DUPLICATE_REFERENCE => "Duplicate reference designator",
         erc::references::UNANNOTATED_REFERENCE => "Unannotated reference designator",
+        erc::multi_unit::UNIT_VALUE_MISMATCH => "Unit value mismatch",
+        erc::multi_unit::UNIT_FOOTPRINT_MISMATCH => "Unit footprint mismatch",
+        erc::multi_unit::SHARED_PIN_NET_CONFLICT => "Shared pin wired to conflicting nets",
         _ => "Unconnected pin",
     }
 }
@@ -520,8 +626,10 @@ impl PcbApp {
         let current = current_report.is_some();
         let no_connect = current_report.and_then(|report| report.no_connect());
         let ref_report = current_report.and_then(|report| report.reference_designators());
+        let multi_unit_report = current_report.and_then(|report| report.multi_unit_consistency());
         let rows = no_connect.map(PinRow::for_report).unwrap_or_default();
         let references = ReferenceRows::new(ref_report);
+        let multi_unit = MultiUnitRows::new(multi_unit_report);
         match current_arc {
             Some(arc) => {
                 let reuse = inspection.cached.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.report, arc));
@@ -571,10 +679,11 @@ impl PcbApp {
             {
                 let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
-                    + ref_report.map_or(0, |report| report.findings.len());
+                    + ref_report.map_or(0, |report| report.findings.len())
+                    + multi_unit_report.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
-            let count = references.len() + rows.len();
+            let count = references.len() + multi_unit.len() + rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 let revision = report_revision.unwrap_or_default();
@@ -591,8 +700,20 @@ impl PcbApp {
                         }
                         continue;
                     }
-                    let row_index = index - references.len();
-                    if let Some(row) = rows.get(row_index) {
+                    let offset = index - references.len();
+                    if offset < multi_unit.len() {
+                        if let Some(row) = multi_unit.get(offset) {
+                            let action = ui.push_id(index, |ui| {
+                                ui.set_min_height(row_height);
+                                show_multi_unit_row(ui, row, sheet_name, input.is_some())
+                            });
+                            if let Some(target) = action.inner {
+                                navigate = Some(target);
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(row) = rows.get(offset - multi_unit.len()) {
                         let action = ui.push_id(index, |ui| {
                             ui.set_min_height(row_height);
                             row.show(ui, project, cached_labels, input.is_some(), revision, index)

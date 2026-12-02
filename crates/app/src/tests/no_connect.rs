@@ -1182,7 +1182,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Duplicate and unannotated references"));
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Duplicate and unannotated references · Multi-unit consistency"));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1296,7 +1296,13 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {} · {}", read["revision"], erc::NO_CONNECT.title, erc::REFERENCE_DESIGNATORS.title));
+    h.get_by_label(&format!(
+        "Revision {} · {} · {} · {}",
+        read["revision"],
+        erc::NO_CONNECT.title,
+        erc::REFERENCE_DESIGNATORS.title,
+        erc::MULTI_UNIT_CONSISTENCY.title
+    ));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);
@@ -1808,4 +1814,90 @@ fn erc_dialog_run_and_rerun_schedule_repaints_while_running() {
         );
         assert!(matches!(app.dialog, Dialog::NoConnects(_)));
     }
+}
+
+/// The ERC dialog lists multi-unit consistency findings with every appearance navigable across
+/// sheets, offers no marker removal for them, and leaves the project strictly unchanged.
+#[test]
+fn erc_dialog_lists_and_navigates_multi_unit_consistency_findings() {
+    use crate::editor_view::DocumentTarget;
+    use pcbcraft_engine::{PLACE_UNIT, erc, net_labels};
+
+    let mut h = editor(1400., true);
+    h.state_mut().run("project.new", &json!({}));
+    h.state_mut().run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"mu-dialog","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let main = h.state().session.project().unwrap().sheet_target();
+    let revision = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"sheet":main.id(),"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let sym_a = h.state().session.project().unwrap().symbols()[0].clone();
+    let part_id = sym_a.component_id();
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+    let second = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_UNIT, &json!({"sheet":second.id(),"component":part_id,"unit":"b","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let sym_b = h.state().session.project().unwrap().for_sheet(second).unwrap().symbols()[0].clone();
+
+    let pin_a = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .for_sheet(main)
+        .unwrap()
+        .terminal_position(sym_a.terminals().into_iter().find(|t| t.number() == "3").unwrap())
+        .unwrap();
+    let pin_b = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .for_sheet(second)
+        .unwrap()
+        .terminal_position(sym_b.terminals().into_iter().find(|t| t.number() == "3").unwrap())
+        .unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        net_labels::ADD,
+        &json!({"sheet":main.id(),"name":"VCC","style":"global","x_nm":pin_a.x_nm,"y_nm":pin_a.y_nm,"expected_revision":revision}),
+    );
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        net_labels::ADD,
+        &json!({"sheet":second.id(),"name":"GND","style":"global","x_nm":pin_b.x_nm,"y_nm":pin_b.y_nm,"expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    let snapshot = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let before = h.state().session.inspect();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    let mu = report.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 1);
+    assert_eq!(mu.findings[0].rule, erc::multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert_eq!(mu.findings[0].appearances.len(), 2);
+
+    h.get_by_label("U1 pin 3 (GND, VCC) · Shared pin wired to conflicting nets");
+    h.get_by_label(&format!("Main · unit a · {part_id} / {}", sym_a.id()));
+    h.get_by_label(&format!("Second · unit b · {part_id} / {}", sym_b.id()));
+    h.get_by_label(&format!("Show {}", sym_a.id()));
+    h.get_by_label(&format!("Show {}", sym_b.id()));
+    assert!(h.query_by_label("Remove marker").is_none());
+
+    click(&mut h, &format!("Show {}", sym_b.id()));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_b.id().as_str()));
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), before);
 }

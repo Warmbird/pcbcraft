@@ -527,6 +527,59 @@ fn erc_reference_designators_rule_is_shared_with_mcp() {
     assert_eq!(rerun["erc_report"]["rules"][1]["total_findings"], 0);
 }
 
+/// MCP receives multi-unit consistency findings through the shared ERC run/report commands,
+/// matches `erc::run` identically, and leaves session revision and project state unchanged.
+#[test]
+fn erc_multi_unit_consistency_rule_is_shared_with_mcp() {
+    use pcbcraft_engine::{PLACE_UNIT, erc, net_labels};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"mcp-erc-mu","documents":{
+            "library.json":include_str!("../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let found = s.execute("library.search", &json!({"query":"dual-amplifier","kind":"symbol"})).unwrap();
+    let digest = found[0]["digest"].as_str().unwrap().to_owned();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let part_id = s.project().unwrap().components().next().unwrap().id();
+    s.apply(PLACE_UNIT, &json!({"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let (pin_a, pin_b) = {
+        let project = s.project().unwrap();
+        let symbols = project.symbols();
+        let a = symbols[0].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+        let b = symbols[1].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+        (project.terminal_position(a).unwrap(), project.terminal_position(b).unwrap())
+    };
+    s.apply(net_labels::ADD, &json!({"name":"VCC","style":"global","x_nm":pin_a.x_nm,"y_nm":pin_a.y_nm,"expected_revision":s.revision()})).unwrap();
+    s.apply(net_labels::ADD, &json!({"name":"GND","style":"global","x_nm":pin_b.x_nm,"y_nm":pin_b.y_nm,"expected_revision":s.revision()})).unwrap();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":{},"inspect":false})).unwrap()
+    };
+    let ran = call(&mut s, erc::RUN);
+    let rule = &ran["erc_report"]["rules"][2];
+    assert_eq!(rule["rule"], erc::MULTI_UNIT_CONSISTENCY.id);
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["multi_unit_consistency"]["findings"][0];
+    assert_eq!(finding["rule"], erc::multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["terminal"], "3");
+    assert_eq!(finding["nets"], json!(["GND", "VCC"]));
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    assert_eq!(ran["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), revision)).unwrap());
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
 /// The same public command accepts wire-end identity and returns termination findings even
 /// when callers omit the general inspection payload. No private GUI-only edit is involved.
 #[test]

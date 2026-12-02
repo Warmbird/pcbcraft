@@ -291,6 +291,20 @@ impl Project {
     /// sheet. When `include_display_names` is false (cold ERC runs), skip display-name hashing
     /// that ERC connectivity checks do not inspect.
     pub(crate) async fn build_named_graph_batched(&self, batch: &mut crate::erc::Batch, include_display_names: bool) -> Connectivity {
+        self.build_graph_batched(batch, true, include_display_names).await
+    }
+
+    /// Build the same whole-project graph in resumable batches without aliasing repeated
+    /// multi-unit logical pins across units, so ERC can check whether a shared pin is wired
+    /// to conflicting nets. Display names are omitted here and assigned lazily in batches only
+    /// when a conflict is actually reported.
+    pub(crate) async fn build_unaliased_named_graph_batched(&self, batch: &mut crate::erc::Batch) -> Connectivity {
+        self.build_graph_batched(batch, false, false).await
+    }
+
+    /// Collect whole-project labels, hierarchy links and wires in resumable batches, optionally
+    /// aliasing shared multi-unit pins and assigning qualified net display names.
+    async fn build_graph_batched(&self, batch: &mut crate::erc::Batch, alias_shared_pins: bool, include_display_names: bool) -> Connectivity {
         let mut symbols = Vec::new();
         for symbol in self.all_symbols() {
             batch.item().await;
@@ -302,9 +316,13 @@ impl Project {
             wires.push(wire.clone());
         }
         if !self.requires_project_graph() {
-            let mut graph = Connectivity::build_linked_batched(&symbols, &wires, std::iter::empty(), batch).await;
+            let mut graph = if alias_shared_pins {
+                Connectivity::build_linked_batched(&symbols, &wires, std::iter::empty(), batch).await
+            } else {
+                Connectivity::build_linked_unaliased_batched(&symbols, &wires, std::iter::empty(), batch).await
+            };
             if include_display_names {
-                crate::nets::display::assign(self, &mut graph);
+                crate::nets::display::assign_batched(self, &mut graph, batch).await;
             }
             return graph;
         }
@@ -360,10 +378,14 @@ impl Project {
                 routes.visit_contacts(at, |target| links.push([end, target]));
             }
         }
-        let mut graph = Connectivity::build_linked_batched(&symbols, &wires, links, batch).await;
+        let mut graph = if alias_shared_pins {
+            Connectivity::build_linked_batched(&symbols, &wires, links, batch).await
+        } else {
+            Connectivity::build_linked_unaliased_batched(&symbols, &wires, links, batch).await
+        };
         graph.assign_names_batched(&names, batch).await;
         if include_display_names {
-            crate::nets::display::assign(self, &mut graph);
+            crate::nets::display::assign_batched(self, &mut graph, batch).await;
         }
         graph
     }

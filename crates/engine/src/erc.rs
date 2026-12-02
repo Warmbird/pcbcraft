@@ -17,6 +17,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+pub mod multi_unit;
 pub mod references;
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -39,11 +40,12 @@ impl Rule {
         finish(self.evaluate_batched(project, revision, &mut Batch::default()))
     }
 
-    /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`.
+    /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`. Read-only.
     async fn evaluate_batched(&self, project: &Project, revision: u64, batch: &mut Batch) -> RuleResult {
         match self.kind {
             Kind::NoConnect => RuleResult::NoConnectCheck(project.check_no_connects_batched(revision, batch).await),
             Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, batch).await),
+            Kind::MultiUnitConsistency => RuleResult::MultiUnitConsistency(multi_unit::check(project, revision, batch).await),
         }
     }
 }
@@ -51,6 +53,7 @@ impl Rule {
 enum Kind {
     NoConnect,
     ReferenceDesignators,
+    MultiUnitConsistency,
 }
 
 /// Bound incremental traversal between cancellation or frame boundaries.
@@ -108,8 +111,11 @@ pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unc
 pub const REFERENCE_DESIGNATORS: Rule =
     Rule { id: "reference_designators", title: "Duplicate and unannotated references", kind: Kind::ReferenceDesignators };
 
+/// The multi-unit consistency rule: value, footprint and shared-pin agreement across units.
+pub const MULTI_UNIT_CONSISTENCY: Rule = Rule { id: "multi_unit_consistency", title: "Multi-unit consistency", kind: Kind::MultiUnitConsistency };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, REFERENCE_DESIGNATORS];
+static RULES: &[Rule] = &[NO_CONNECT, REFERENCE_DESIGNATORS, MULTI_UNIT_CONSISTENCY];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -124,6 +130,8 @@ pub enum RuleResult {
     NoConnectCheck(no_connect::Report),
     /// Duplicate and unannotated reference designator findings.
     ReferenceDesignators(references::Report),
+    /// Multi-unit value, footprint and shared-pin consistency findings.
+    MultiUnitConsistency(multi_unit::Report),
 }
 
 impl RuleResult {
@@ -132,6 +140,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::ReferenceDesignators(report) => report.total_findings,
+            Self::MultiUnitConsistency(report) => report.total_findings,
         }
     }
 
@@ -140,6 +149,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
             Self::ReferenceDesignators(report) => report.truncated,
+            Self::MultiUnitConsistency(report) => report.truncated,
         }
     }
 
@@ -147,7 +157,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::ReferenceDesignators(_) => None,
+            Self::ReferenceDesignators(_) | Self::MultiUnitConsistency(_) => None,
         }
     }
 
@@ -155,7 +165,15 @@ impl RuleResult {
     pub fn reference_designators(&self) -> Option<&references::Report> {
         match self {
             Self::ReferenceDesignators(report) => Some(report),
-            Self::NoConnectCheck(_) => None,
+            Self::NoConnectCheck(_) | Self::MultiUnitConsistency(_) => None,
+        }
+    }
+
+    /// This result as the multi-unit consistency report, when it is that rule's result.
+    pub fn multi_unit_consistency(&self) -> Option<&multi_unit::Report> {
+        match self {
+            Self::MultiUnitConsistency(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::ReferenceDesignators(_) => None,
         }
     }
 }
@@ -205,6 +223,11 @@ impl Report {
     /// The reference designator rule's report, which the schematic findings list navigates.
     pub fn reference_designators(&self) -> Option<&references::Report> {
         self.rules.iter().find_map(|run| run.result.reference_designators())
+    }
+
+    /// The multi-unit consistency rule's report, which the schematic findings list navigates.
+    pub fn multi_unit_consistency(&self) -> Option<&multi_unit::Report> {
+        self.rules.iter().find_map(|run| run.result.multi_unit_consistency())
     }
 }
 

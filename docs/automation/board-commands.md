@@ -158,7 +158,7 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-Two rules are registered, in order:
+Three rules are registered, in order:
 
 - `no_connect`: `result.no_connect_check` matches what
   `schematic.check_no_connects` returns under that key, with the same finding keys.
@@ -167,6 +167,13 @@ Two rules are registered, in order:
   and unannotated references ending in `?` or empty (`unannotated_reference/<part>`).
   Findings name the affected parts and each placed sheet, symbol, unit and position.
   At most 256 detailed findings are retained; `total_findings` is exact.
+- `multi_unit_consistency`: `result.multi_unit_consistency` contains errors for
+  multi-unit value mismatches (`unit_value_mismatch/<reference>/<part_1>,...`),
+  footprint mismatches (`unit_footprint_mismatch/<reference>/<part_1>,...`) and
+  shared pins wired to distinct nets across units
+  (`shared_pin_net_conflict/<part_1>,.../<terminal>`). Findings name the affected
+  units, values, footprints or nets and each placed sheet, symbol, unit and
+  position. At most 256 detailed findings are retained; `total_findings` is exact.
 
 Two runs on one revision return identical bytes. The live editor prepares a run
 on a snapshot while other requests can proceed. If the project changes or is
