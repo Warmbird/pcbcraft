@@ -317,3 +317,56 @@ fn relink_choice_can_be_deferred_with_dependent_net_changes() {
     let residual = recovery(&mut session);
     assert_eq!(residual["changes"]["components"].as_array().unwrap().len(), 2);
 }
+
+/// Designator relink preserves locked board-only footprints and refuses non-boolean flags cleanly.
+#[test]
+fn relink_preserves_locked_board_only_footprint() {
+    let mut session = initialized();
+    let mut snapshot = session.project().unwrap().clone();
+    let package = crate::board::definition::basic_components("resistor-0402").unwrap();
+    let board_only_id = snapshot.board.footprints().iter().map(|footprint| footprint.id).max().unwrap_or(0) + 1;
+    let mut board_only = crate::board::Footprint::default_for(board_only_id, 0, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 }, 1);
+    board_only.board_reference = Some("H1".into());
+    board_only.library = Some(package.library.clone());
+    board_only.definition = package.id.clone();
+    board_only.definition_revision = package.revision;
+    board_only.mapping = Some(BTreeMap::new());
+    board_only.unconnected_pads = package.pads.iter().map(|pad| pad.number.clone()).collect();
+    board_only.pin_1_pad = 0;
+    board_only.locked = true;
+    {
+        let board = Arc::make_mut(&mut snapshot.board);
+        board.definitions.insert(package.key(), package);
+        board.append_saved(board_only).unwrap();
+    }
+    let bytes = encode_documents(Arc::new(snapshot)).unwrap();
+    session.open_snapshot(decode_documents(&bytes).unwrap());
+
+    let [old_r1, _]: [u64; 2] = session.project().unwrap().components.keys().copied().collect::<Vec<_>>().try_into().unwrap();
+    let old_fp_id = session.project().unwrap().board.footprints()[session.project().unwrap().board.by_component[&old_r1]].id;
+    let new_r1 = replace_part(&mut session, old_r1, "R1");
+
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let bad = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"relink_by_designator":"yes"})).unwrap_err();
+    assert!(matches!(bad, CommandError::InvalidParams(_)), "{bad}");
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert!(session.cached_board_update().is_none());
+
+    let report = recovery(&mut session);
+    assert_eq!(report["changes"]["components"], json!([{"kind":"relinked","previous_part_instance":old_r1,"component":new_r1}]));
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+
+    let project = session.snapshot().unwrap();
+    let kept = project.board.footprints().iter().find(|footprint| footprint.id == board_only_id).unwrap();
+    assert_eq!(kept.component, 0);
+    assert_eq!(kept.board_reference.as_deref(), Some("H1"));
+    assert!(kept.locked);
+    let relinked = &project.board.footprints()[project.board.by_component[&new_r1]];
+    assert_eq!(relinked.id, old_fp_id);
+    assert!(project.package_assignments().contains_key(&new_r1));
+    let roundtrip = decode_documents(&encode_documents(project).unwrap()).unwrap();
+    assert!(roundtrip.board.footprints().iter().any(|footprint| footprint.id == board_only_id && footprint.component == 0 && footprint.locked));
+    assert_eq!(plan(&mut session)["changes"]["components"], json!([]));
+}

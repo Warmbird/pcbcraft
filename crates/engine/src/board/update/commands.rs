@@ -228,12 +228,14 @@ impl Session {
                 "Initialize the existing board's accepted baseline before previewing changes; its earlier accepted history is unavailable.".into(),
             ));
         };
-        let mut desired = Baseline::current_choices(&snapshot);
-        let recovered = if params.get("relink_by_designator").and_then(Value::as_bool) == Some(true) && !accepted.components.is_empty() {
-            relink::pairs(&snapshot, &accepted, &mut desired)
-        } else {
-            BTreeMap::new()
+        let relink_by_designator = match params.get("relink_by_designator") {
+            None => false,
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(_) => return Err(CommandError::InvalidParams("`relink_by_designator` must be a boolean".into())),
         };
+        let mut desired = Baseline::current_choices(&snapshot);
+        let recovered =
+            if relink_by_designator && !accepted.components.is_empty() { relink::pairs(&snapshot, &accepted, &mut desired) } else { BTreeMap::new() };
         let has_relinks = !recovered.is_empty();
         let proposed = Baseline::proposed(&snapshot, &desired, source).map_err(CommandError::InvalidParams)?;
         if has_relinks {
