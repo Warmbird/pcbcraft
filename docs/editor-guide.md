@@ -297,8 +297,8 @@ including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
-The check runs in the background, so the editor stays responsive on large
-schematics. While it runs, the dialog shows the revision it is checking and
+On desktop, the editor starts the check on a snapshot instead of waiting for
+all rules to finish. While it runs, the dialog shows the revision it is checking and
 disables **Run again** and row actions. Escape or **Close** cancels the run and
 keeps the dialog open; press it again to close. If you edit while it runs, the
 dialog says the schematic changed and keeps no result from that run.
