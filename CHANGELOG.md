@@ -103,6 +103,15 @@ while keeping clearance, board-edge clearance, locked segments, junctions, pads
 and vias intact. An applied gloss is one undo step; `dry_run` returns the same
 diff without changing the project.
 
+`pcb.clip_dangling_tracks` removes dangling stubs from 1–2048 selected straight
+tracks: it clips a segment with a free end and no mid-stroke contact, then repeats
+for the segments that exposes. Locked tracks, tracks touching locked copper, pads
+(including test points) and vias stay, unselected tracks are never removed, and
+the surviving copper must keep its exact island partition. Boards with zones, arcs
+or teardrops are refused. A dry run returns the same before/after diff and removed
+IDs without changing the project; an applied clip is one undo step prepared on the
+copper worker.
+
 `pcb.add_tracks` accepts optional `remove_loops` and `dry_run` flags: when
 `remove_loops` is true, routing a new path that closes a cycle with existing
 copper on the same island removes the redundant old segments (and redundant

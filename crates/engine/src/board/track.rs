@@ -34,6 +34,8 @@ pub const RESHAPE_TRACKS: &str = "pcb.reshape_tracks";
 pub const SET_TRACK_WIDTH: &str = "pcb.set_track_width";
 /// Reapply current width rules without moving selected centerlines.
 pub const RETRACE_TRACKS: &str = "pcb.retrace_tracks";
+/// Clip selected free track ends without changing the surviving copper islands.
+pub const CLIP_DANGLING_TRACKS: &str = "pcb.clip_dangling_tracks";
 /// Change the pad diameter and drill of addressed vias.
 pub const SET_VIA_SIZE: &str = "pcb.set_via_size";
 /// Remove addressed track segments and vias without changing footprints or other copper.
@@ -55,8 +57,11 @@ pub const MERGE_REPORT_MAX_BYTES: usize = 15 << 20;
 pub const GLOSS_REPORT_MAX_BYTES: usize = 15 << 20;
 /// Largest encoded `retrace_tracks` report, checked before anything is published.
 pub const RETRACE_REPORT_MAX_BYTES: usize = 1024 * 1024;
+/// Largest encoded `clip_dangling_tracks` report, checked before anything is published.
+pub const CLIP_REPORT_MAX_BYTES: usize = 1024 * 1024;
 
 pub(crate) mod chains;
+pub(crate) mod clip;
 pub(crate) mod gloss;
 mod locks;
 mod loops;
@@ -77,6 +82,8 @@ pub(crate) use locks::protect_locked;
 pub use loops::LoopRemovalReport;
 #[cfg(test)]
 mod capacity_tests;
+#[cfg(test)]
+mod clip_tests;
 #[cfg(test)]
 mod gloss_tests;
 #[cfg(test)]

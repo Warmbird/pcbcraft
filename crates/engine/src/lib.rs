@@ -55,8 +55,8 @@ pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, GLOSS_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, RETRACE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH,
-    SET_VIA_SIZE, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, CLIP_DANGLING_TRACKS, DELETE_TRACKS, GLOSS_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, RETRACE_TRACKS,
+    SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use session_scope::{SessionScope, is_read_command};
@@ -229,6 +229,7 @@ enum ParamKind {
     PreviousRoute,
     TrackWidth,
     TrackIds,
+    ClipTrackIds,
     RetraceIds,
     RetraceWiden,
     RetraceScope,
@@ -467,6 +468,11 @@ impl ParamKind {
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
+            }
+            Self::ClipTrackIds => {
+                let mut schema = Self::TrackIds.schema();
+                schema["maxItems"] = json!(board::track::clip::SELECTION_LIMIT);
+                schema
             }
             Self::RetraceIds => {
                 let mut schema = Self::TrackIds.schema();
@@ -812,6 +818,7 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::ClipTrackIds if board::track::clip::valid_track_ids(value) => Ok(()),
             Self::RetraceIds if board::track::retrace::valid_track_ids(value) => Ok(()),
             Self::RetraceWiden if board::track::retrace::valid_widen(value) => Ok(()),
             Self::RetraceScope if matches!(value.as_str(), Some("segment" | "whole_track")) => Ok(()),
@@ -952,6 +959,7 @@ impl ParamKind {
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
+            Self::ClipTrackIds => Err("must contain 1 to 2048 unique non-nil track UUIDs"),
             Self::RetraceIds => Err("must contain 1 to 512 unique non-nil track UUIDs"),
             Self::RetraceWiden => Err("must contain per-layer lists of unique supported widths"),
             Self::RetraceScope => Err("must be segment or whole_track"),
@@ -2762,6 +2770,17 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: CLIP_DANGLING_TRACKS,
+        title: "Clip Dangling Track Ends",
+        summary: "Remove selected straight free-end tracks in one undo step without disconnecting surviving copper, or preview the same diff.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "tracks", required: true, summary: "Selected track UUIDs", kind: ParamKind::ClipTrackIds },
+            Param { name: "dry_run", required: false, summary: "Report without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: SET_TRACK_WIDTH,
         title: "Set Track Width",
         summary: "Give addressed track segments one width, in one undo step. Refused if wider copper would join two different nets.",
@@ -4279,6 +4298,7 @@ impl Session {
             | MERGE_TRACKS
             | GLOSS_TRACKS
             | RETRACE_TRACKS
+            | CLIP_DANGLING_TRACKS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
             | SET_VIA_SIZE
@@ -4407,13 +4427,14 @@ impl Session {
     }
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; circular
-    /// record replacement, track merging, track glossing, and `pcb.add_tracks` with
-    /// `remove_loops` or `dry_run` return their full authored diff. Library
+    /// record replacement, track merging, track glossing, track retracing, dangling-track
+    /// clipping, and `pcb.add_tracks` with `remove_loops` or `dry_run` return their full
+    /// authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
-    /// Authorized symbol-field, gloss and `pcb.add_tracks` dry runs, and annotation and split previews,
+    /// Authorized symbol-field, gloss, retrace, dangling-track clip and `pcb.add_tracks` dry runs, and annotation and split previews,
     /// return proposals or diffs without publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
     /// returns a stale query outcome, as `pcb.plan_route` does.
@@ -4612,6 +4633,9 @@ impl Session {
         }
         if id == RETRACE_TRACKS {
             return self.retrace_tracks(params);
+        }
+        if id == CLIP_DANGLING_TRACKS {
+            return self.clip_dangling_tracks(params);
         }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
@@ -4825,6 +4849,7 @@ impl Session {
                 | MERGE_TRACKS
                 | GLOSS_TRACKS
                 | RETRACE_TRACKS
+                | CLIP_DANGLING_TRACKS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
                 | SET_VIA_SIZE
@@ -5234,6 +5259,9 @@ impl Session {
             }
             RETRACE_TRACKS => {
                 self.retrace_tracks(params)?;
+            }
+            CLIP_DANGLING_TRACKS => {
+                self.clip_dangling_tracks(params)?;
             }
             ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?

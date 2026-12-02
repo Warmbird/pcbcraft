@@ -194,6 +194,18 @@ worker. Reports exceeding 1 MiB are refused with `cap_exceeded` without edits. T
 per-track widths, steps and stop reasons, preferred-width narrowings, and skipped locked tracks.
 This base does not supply a maximum-width rule, cleanup exemption flag, or same-net spacing rule.
 
+`pcb.clip_dangling_tracks` takes an explicit `board`, `expected_revision`, and 1–2048
+selected straight track UUIDs (spellings of one UUID that differ only in case are
+refused). It repeatedly clips definite free-end segments until no more are exposed.
+Only selected tracks can be removed; locked tracks, tracks contacting locked copper,
+pads (including test points), and vias are preserved. Ambiguous mid-stroke connections
+are not cut, and the surviving physical copper islands must match the original partition.
+This command refuses boards with zones, arcs, or teardrops rather than ignoring
+connections it cannot model. Preview with `dry_run` returns the same before/after
+records, removed IDs, and skipped locked IDs without changing the revision or undo
+history; apply is one undo step prepared on the copper worker. Exceeding the 32,768
+candidate-contact search bound or the 1 MiB report cap returns `cap_exceeded` without edits.
+
 `pcb.add_tracks` also accepts optional `remove_loops` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
 copper on the same island removes the redundant old segments (and redundant

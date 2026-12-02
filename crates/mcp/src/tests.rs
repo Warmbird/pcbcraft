@@ -3396,6 +3396,46 @@ fn retrace_width_report_and_preview_over_mcp() {
     assert_eq!(after["project"]["boards"][0]["tracks"][0]["width_nm"], 250_000);
 }
 
+#[test]
+fn clip_dangling_tracks_report_over_mcp_matches_preview() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":layer,"width_nm":250_000,
+        "points":[{"x_nm":0,"y_nm":0},{"x_nm":3_000_000,"y_nm":0}],"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let track = setup.project().unwrap().board_view(board).unwrap().tracks()[0].id;
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let command = pcbcraft_engine::CLIP_DANGLING_TRACKS;
+    let mut params = json!({"board":board.board,"tracks":[track],"expected_revision":before["revision"],"dry_run":true});
+    let envelope = call(&mut server, "execute", json!({"command":command,"inspect":false,"params":params}));
+    assert_ne!(envelope["isError"], true, "{envelope}");
+    let preview = body(&envelope);
+    assert_eq!(preview["revision"], before["revision"]);
+    assert_eq!(preview["clip_dangling_tracks"]["removed"], json!([track]));
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    params["dry_run"] = json!(false);
+    let applied = body(&call(&mut server, "execute", json!({"command":command,"inspect":false,"params":params})));
+    assert_ne!(applied["revision"], before["revision"]);
+    assert_eq!(applied["clip_dangling_tracks"], preview["clip_dangling_tracks"]);
+}
+
 /// MCP runs the editor's shove-aware connected drag: one revision-checked reshape stretches the
 /// connected pair, pushes the neighboring rail exactly as the engine command does, refuses a
 /// stale retry without a change, and undoes as one step.
