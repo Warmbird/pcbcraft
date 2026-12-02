@@ -14,8 +14,17 @@ use serde::{Deserialize, Serialize, de::DeserializeSeed as _};
 use std::{collections::BTreeSet, io::Write};
 use uuid::Uuid;
 
+mod pinning;
+#[cfg(test)]
+mod pinning_tests;
 #[cfg(test)]
 mod tests;
+
+pub use pinning::{
+    Adoption, Catalog, MAX_CATALOG_BYTES, MAX_PROFILES, MAX_REVISIONS, PIN_FABRICATION_PROFILE, ProfileHead, RevisionWatermark,
+    SET_FABRICATION_PROFILE,
+};
+pub(crate) use pinning::{CatalogEncoding, CatalogValidation, content_schema, parse_command_content, parse_pin, pin_schema};
 
 /// Maximum portable fabrication profile payload in bytes, enforced on incoming input before
 /// parsing and on canonical pretty-printed JSON export (including its trailing newline).
@@ -1012,7 +1021,7 @@ fn keyed<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D)
 }
 
 /// An optional record may be omitted, but a present one must be a keyed object (never null or positional).
-fn present_keyed<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present_keyed<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
     keyed(deserializer).map(Some)
 }
 

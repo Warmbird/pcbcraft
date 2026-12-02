@@ -43,8 +43,10 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 /// Bound directory metadata as well as payload allocation.
 pub const MAX_DOCUMENTS: usize = 4096;
-/// The sole project entry-point version emitted by the native writer.
+/// The default project entry-point version emitted by the native writer when no fabrication profiles are pinned.
 pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/68";
+/// Project entry-point version carrying pinned project-owned fabrication profiles.
+pub const FABRICATION_PROFILE_PROJECT_FORMAT: &str = "pcbcraft-project/72";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -126,6 +128,8 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
+/// Board document format carrying a pinned fabrication profile reference and digest.
+pub const FABRICATION_PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/79";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -183,6 +187,8 @@ struct ProjectDocument {
     parameters: Option<crate::parameters::Parameters>,
     #[serde(default, deserialize_with = "present")]
     assembly_profiles: Option<crate::board::assembly_profile::Catalog>,
+    #[serde(default, deserialize_with = "crate::board::fabrication_profile::present_keyed")]
+    fabrication_profiles: Option<crate::board::fabrication_profile::Catalog>,
     #[serde(default, deserialize_with = "crate::board::output_recipe::stored_recipes")]
     output_recipes: Option<Vec<crate::board::output_recipe::Recipe>>,
     sheets: Vec<SheetReference>,
@@ -230,7 +236,8 @@ impl ProjectDocument {
             | PRE_APPEARANCE_PROJECT_FORMAT
             | LEGACY_APPEARANCE_PROJECT_FORMAT
             | PRE_INTENT_PROJECT_FORMAT
-            | CURRENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | CURRENT_PROJECT_FORMAT
+            | FABRICATION_PROFILE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -411,6 +418,8 @@ struct BoardDocument {
     placement_origin: Option<crate::board::origin::Origin>,
     #[serde(default, deserialize_with = "present")]
     assembly_profiles: Option<Vec<crate::board::assembly_profile::Adoption>>,
+    #[serde(default, deserialize_with = "crate::board::fabrication_profile::present_keyed")]
+    fabrication_profile: Option<crate::board::fabrication_profile::Adoption>,
     #[serde(default, deserialize_with = "present")]
     baseline: Option<crate::board::update::Baseline>,
     #[serde(default, deserialize_with = "present")]
@@ -495,7 +504,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
-    let current_format = project.format == CURRENT_PROJECT_FORMAT;
+    let fabrication_profile_format = project.format == FABRICATION_PROFILE_PROJECT_FORMAT;
+    let current_format = project.format == CURRENT_PROJECT_FORMAT || fabrication_profile_format;
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
         Some(bytes) if current_format => {
             crate::library::sources::lifecycle::Assessments::decode(bytes).map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
@@ -507,7 +517,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let pre_intent = project.format == PRE_INTENT_PROJECT_FORMAT;
     let supports_appearance = current_format || pre_intent || legacy_appearance;
     let canonical_instances = match project.format.as_str() {
-        CURRENT_PROJECT_FORMAT => Some(CURRENT_INSTANCES_FORMAT),
+        CURRENT_PROJECT_FORMAT | FABRICATION_PROFILE_PROJECT_FORMAT => Some(CURRENT_INSTANCES_FORMAT),
         PRE_INTENT_PROJECT_FORMAT => Some(PRE_INTENT_INSTANCES_FORMAT),
         PRE_RECIPE_PROJECT_FORMAT | PRE_APPEARANCE_PROJECT_FORMAT | LEGACY_APPEARANCE_PROJECT_FORMAT => Some(PRE_APPEARANCE_INSTANCES_FORMAT),
         _ => None,
@@ -542,6 +552,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err(format!("{ENTRY_POINT}: assembly_profiles must be nonempty when present in {incoming_format}."));
     }
     let profile_catalog = project.assembly_profiles.take().unwrap_or_default();
+    check_project_field(&incoming_format, "fabrication_profiles", fabrication_profile_format, project.fabrication_profiles.is_some())?;
+    if project.fabrication_profiles.as_ref().is_some_and(|catalog| catalog.is_empty()) {
+        return Err(format!("{ENTRY_POINT}: fabrication_profiles must be nonempty when present in {incoming_format}."));
+    }
+    let fabrication_profile_catalog = project.fabrication_profiles.take().unwrap_or_default();
     let parameter_format = project.format == PARAMETER_PROJECT_FORMAT;
     if project.components.iter().any(|part| part.designator_locked == Some(false)) {
         return Err(format!("{ENTRY_POINT}: designator_locked must be true when present in {incoming_format}; omit unlocked flags."));
@@ -1024,6 +1039,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        fabrication_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         part_groups: Arc::default(),
@@ -1108,6 +1124,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             rules: None,
             placement_origin: None,
             assembly_profiles: None,
+            fabrication_profile: None,
             setup: None,
             silkscreen: None,
             assignments: None,
@@ -1125,8 +1142,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_pour_keepouts = board.format == POUR_KEEPOUT_BOARD_FORMAT;
-    if supports_pour_keepouts != board.pour_keepouts.as_ref().is_some_and(|areas| !areas.is_empty())
+    let supports_fabrication_profile = board.format == FABRICATION_PROFILE_BOARD_FORMAT;
+    if supports_fabrication_profile != board.fabrication_profile.is_some() {
+        return Err("board.json: fabrication_profile requires board format 79, and format 79 requires fabrication_profile".into());
+    }
+    let supports_pour_keepouts = supports_fabrication_profile || board.format == POUR_KEEPOUT_BOARD_FORMAT;
+    if (!supports_pour_keepouts && board.pour_keepouts.is_some())
+        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && board.pour_keepouts.as_ref().is_none_or(Vec::is_empty))
         || board.pour_keepouts.as_ref().is_some_and(Vec::is_empty)
     {
         return Err("board.json: a nonempty pour_keepouts array requires board format 64, and format 64 requires a pour keepout".into());
@@ -1187,6 +1209,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err("board.json: an empty assembly_profiles array is not allowed".into());
     }
     profile_catalog.validate(board.assembly_profiles.as_deref().unwrap_or_default())?;
+    fabrication_profile_catalog.validate(board.fabrication_profile.as_ref())?;
     let originated = board.format == ORIGIN_BOARD_FORMAT;
     if (originated && board.placement_origin.is_none())
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
@@ -1458,7 +1481,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            POUR_KEEPOUT_BOARD_FORMAT
+            FABRICATION_PROFILE_BOARD_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
@@ -1470,7 +1494,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            POUR_KEEPOUT_BOARD_FORMAT
+            FABRICATION_PROFILE_BOARD_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
@@ -1745,6 +1770,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).rules = board.rules;
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
+    Arc::make_mut(&mut project_data.board).fabrication_profile = board.fabrication_profile;
     Arc::make_mut(&mut project_data.board).outline = board.outline;
     Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
@@ -1792,6 +1818,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     project_data.parameters = Arc::new(project_parameters);
     project_data.assembly_profiles = Arc::new(profile_catalog);
+    project_data.fabrication_profiles = Arc::new(fabrication_profile_catalog);
     project_data.output_recipes = Arc::new(output_recipes);
     if let Some(records) = instance_records {
         project_data.install_sheet_instances(records)?;
@@ -1932,7 +1959,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = CURRENT_PROJECT_FORMAT;
+    const NEWEST: &'static str = FABRICATION_PROFILE_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -1953,7 +1980,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = POUR_KEEPOUT_BOARD_FORMAT;
+    const NEWEST: &'static str = FABRICATION_PROFILE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2101,6 +2128,8 @@ pub struct DocumentsEncoder {
     dependency_encoding: crate::part_instances::storage::DependencyEncoding,
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
+    fabrication_profile_validation: crate::board::fabrication_profile::CatalogValidation,
+    fabrication_profile_encoding: crate::board::fabrication_profile::CatalogEncoding,
     board_rows: BoardRows,
 }
 
@@ -2152,6 +2181,8 @@ impl DocumentsEncoder {
             dependency_encoding: crate::part_instances::storage::DependencyEncoding::default(),
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
+            fabrication_profile_validation: crate::board::fabrication_profile::CatalogValidation::default(),
+            fabrication_profile_encoding: crate::board::fabrication_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
         }
     }
@@ -2275,6 +2306,12 @@ impl DocumentsEncoder {
                 36 => {
                     let p = &self.project;
                     if self.profile_validation.step(&p.assembly_profiles, &p.board.assembly_profiles)? {
+                        self.phase = 42;
+                    }
+                }
+                42 => {
+                    let p = &self.project;
+                    if self.fabrication_profile_validation.step(&p.fabrication_profiles, p.board.fabrication_profile.as_ref())? {
                         if p.has_sheet_occurrences() && !p.net_registry.records.is_empty() {
                             let records = p.occurrence_instances();
                             Project::clone(p).install_sheet_instances(records.clone())?;
@@ -2327,6 +2364,7 @@ impl DocumentsEncoder {
                         return Err("Numbered net registries require a number on every record.".into());
                     }
                     let has_profiles = !p.assembly_profiles.is_empty();
+                    let has_fabrication_profiles = !p.fabrication_profiles.is_empty();
                     let recipes = p.output_recipes();
                     crate::board::output_recipe::validate_recipes(recipes, p.board_target().map(|target| target.board))?;
                     if p.pin_function_count() > crate::pin_functions::MAX_CHOICES {
@@ -2346,7 +2384,12 @@ impl DocumentsEncoder {
                     if !p.lifecycle.is_empty() {
                         self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
                     }
-                    write!(self.bytes, "{{\n  \"format\": \"{CURRENT_PROJECT_FORMAT}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
+                    let project_format = if has_fabrication_profiles {
+                        FABRICATION_PROFILE_PROJECT_FORMAT
+                    } else {
+                        CURRENT_PROJECT_FORMAT
+                    };
+                    write!(self.bytes, "{{\n  \"format\": \"{project_format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
                     writeln!(self.bytes, "  \"numeric_id_high_water\": {high_water},").map_err(|e| e.to_string())?;
@@ -2374,12 +2417,26 @@ impl DocumentsEncoder {
                     if has_profiles {
                         self.bytes.extend_from_slice(b"  \"assembly_profiles\": ");
                         self.phase = 37;
+                    } else if has_fabrication_profiles {
+                        self.bytes.extend_from_slice(b"  \"fabrication_profiles\": ");
+                        self.phase = 43;
                     } else {
                         self.phase = 38;
                     }
                 }
                 37 => {
                     if self.profile_encoding.step(&mut self.bytes, &self.project.assembly_profiles)? {
+                        self.bytes.extend_from_slice(b",\n");
+                        if !self.project.fabrication_profiles.is_empty() {
+                            self.bytes.extend_from_slice(b"  \"fabrication_profiles\": ");
+                            self.phase = 43;
+                        } else {
+                            self.phase = 38;
+                        }
+                    }
+                }
+                43 => {
+                    if self.fabrication_profile_encoding.step(&mut self.bytes, &self.project.fabrication_profiles)? {
                         self.bytes.extend_from_slice(b",\n");
                         self.phase = 38;
                     }
@@ -3075,6 +3132,9 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
     if !project.board.assembly_profiles.is_empty() {
         project.assembly_profiles.validate(&project.board.assembly_profiles)?;
     }
+    if project.board.fabrication_profile.is_some() {
+        project.fabrication_profiles.validate(project.board.fabrication_profile.as_ref())?;
+    }
     board_metadata_tail(&mut bytes, project)?;
     let mut rows = BoardRows::default();
     while !rows.step(&mut bytes, &project.board)? {}
@@ -3154,6 +3214,9 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), 
     }
     if !board.assembly_profiles.is_empty() {
         writeln!(bytes, "  \"assembly_profiles\": {},", json(&board.assembly_profiles)?).map_err(|e| e.to_string())?;
+    }
+    if let Some(pin) = &board.fabrication_profile {
+        writeln!(bytes, "  \"fabrication_profile\": {},", json(pin)?).map_err(|e| e.to_string())?;
     }
     if let Some(settings) = &board.silkscreen {
         writeln!(bytes, "  \"silkscreen\": {},", serde_json::to_string(settings).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -3306,7 +3369,9 @@ impl BoardChecks {
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if !board.pour_keepouts.is_empty() {
+        if board.fabrication_profile.is_some() {
+            FABRICATION_PROFILE_BOARD_FORMAT
+        } else if !board.pour_keepouts.is_empty() {
             POUR_KEEPOUT_BOARD_FORMAT
         } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
             ZONE_HOLES_BOARD_FORMAT
