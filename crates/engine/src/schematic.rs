@@ -158,6 +158,12 @@ pub struct PinDefinition {
 }
 
 impl PinDefinition {
+    /// Absolute position of this unit pin after mirroring and rotation about the placement center.
+    pub(crate) fn placed_position(&self, center: Point, turns: u8, mirrored: bool) -> Point {
+        let (x, y) = place(self.offset.x_nm, self.offset.y_nm, turns, mirrored);
+        Point { x_nm: center.x_nm + x, y_nm: center.y_nm + y }
+    }
+
     /// Look up an alternate by its exact name, never by its presentation order.
     pub fn alternate(&self, name: &str) -> Option<&AlternatePinFunction> {
         self.alternates.iter().find(|function| function.name == name)
@@ -231,14 +237,8 @@ impl SymbolUnit {
     }
     /// Transform this unit's pin anchors into absolute schematic coordinates. A mirrored unit is
     /// reflected left-to-right about its center before it is turned.
-    pub fn pin_positions(&self, Point { x_nm, y_nm }: Point, turns: u8, mirrored: bool) -> Vec<Point> {
-        self.pins
-            .iter()
-            .map(|pin| {
-                let (x, y) = place(pin.offset.x_nm, pin.offset.y_nm, turns, mirrored);
-                Point { x_nm: x_nm + x, y_nm: y_nm + y }
-            })
-            .collect()
+    pub fn pin_positions(&self, center: Point, turns: u8, mirrored: bool) -> Vec<Point> {
+        self.pins.iter().map(|pin| pin.placed_position(center, turns, mirrored)).collect()
     }
 }
 

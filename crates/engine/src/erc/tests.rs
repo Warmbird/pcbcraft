@@ -907,6 +907,54 @@ fn declare_pair(s: &mut Session, id: u128, name: &str, positive_name: &str, nega
     pair
 }
 
+/// A local label contacts all stacked pins. One high-fanout member crosses the detail cap;
+/// individual job steps must yield within that member and within its one large placed unit.
+#[test]
+fn polarity_fanout_indexes_one_unit_once_and_yields_within_the_member() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let mut docs = usb_library_documents(true);
+    let file = docs.get_mut("symbols/usb-port.json").unwrap();
+    let mut symbol: serde_json::Value = serde_json::from_str(file).unwrap();
+    let mut terminals = Vec::new();
+    let mut pins = Vec::new();
+    for i in 0..library::MAX_TERMINALS {
+        let id = (i + 1).to_string();
+        let polarity = if i <= MAX_FINDINGS { "negative" } else { "positive" };
+        terminals.push(json!({"id":id, "electrical_type":"bidirectional", "differential_polarity":polarity}));
+        pins.push(json!({"terminal":id, "at_nm":[-5_080_000, 1_270_000]}));
+    }
+    symbol["terminals"] = json!(terminals);
+    symbol["units"][0]["pins"] = json!(pins);
+    *file = symbol.to_string();
+    s.execute(LOAD_LIBRARY_SOURCE, &json!({"source":"usb-parts", "documents":docs})).unwrap();
+    let (at, _) = place_usb_part(&mut s, true, 0, 0);
+    for (name, x_nm) in [("USB_P", at.x_nm), ("USB_N", 25_400_000)] {
+        s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()})).unwrap();
+    }
+    declare_pair(&mut s, 9104, "USB", "USB_P", "USB_N");
+    let mut job = s.prepare_erc_job(&json!({})).unwrap();
+    let mut previous = (0, 0, 0);
+    while !job.step(1) {
+        if let Some(state) = &job.differential_pair {
+            let work = state.polarity_work();
+            assert!(work.0 - previous.0 <= 1 && work.1 - previous.1 <= 1 && work.2 - previous.2 <= 1);
+            previous = work;
+        }
+    }
+    assert_eq!(previous, (MAX_FINDINGS + 1, library::MAX_TERMINALS, MAX_FINDINGS));
+    let report = job.take_report().unwrap();
+    let dp = report.differential_pair().unwrap();
+    assert!(dp.truncated);
+    let mut expected: Vec<_> = (1..=MAX_FINDINGS + 1).map(|id| id.to_string()).collect();
+    expected.sort();
+    expected.truncate(MAX_FINDINGS);
+    assert_eq!(dp.polarity_findings.iter().map(|f| &f.target.terminal).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+    assert!(dp.polarity_findings.iter().all(|f| f.appearances.len() == 1 && f.appearances[0].at == at));
+    let sync = run(s.project().unwrap(), s.revision());
+    assert_eq!(serde_json::to_vec(&report).unwrap(), serde_json::to_vec(&sync).unwrap());
+}
+
 /// Done test: USB_P wired to a D- pin of a USB part reports one polarity-swapped error naming
 /// both the net and the pin/part; incremental CheckJob matches sync run byte-for-byte; swapping
 /// USB_P back to D+ clears the error.

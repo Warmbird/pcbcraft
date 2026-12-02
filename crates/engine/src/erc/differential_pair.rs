@@ -6,13 +6,18 @@
 //! pair member net; pin polarity is never inferred from pin names.
 
 use crate::{
-    Project, SheetTarget,
-    nets::{AnchorKind, PairMemberResolver, PairMemberStatus},
+    Project,
+    nets::{Anchor, AnchorKind, PairMemberResolver, PairMemberStatus},
     no_connect::Appearance,
-    schematic::{DifferentialPolarity, SymbolPlacement},
+    schematic::DifferentialPolarity,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Bound::{Excluded, Unbounded},
+};
+
+mod appearances;
 use uuid::Uuid;
 
 /// Bound detailed finding records independently of pair count, matching no-connect ERC.
@@ -143,15 +148,6 @@ impl Report {
         }
         self.truncated = self.total_findings > self.retained();
     }
-
-    /// Count every polarity-mismatch finding while sharing the bounded detailed prefix.
-    fn push_polarity(&mut self, finding: impl FnOnce() -> PolarityFinding) {
-        self.total_findings += 1;
-        if self.retained() < MAX_FINDINGS {
-            self.polarity_findings.push(finding());
-        }
-        self.truncated = self.total_findings > self.retained();
-    }
 }
 
 /// Map a non-active member resolution to its reported missing-member state.
@@ -166,6 +162,25 @@ fn missing_state(status: PairMemberStatus) -> Option<MemberState> {
     }
 }
 
+/// One active member. Anchor keys sort terminal lengths first; the report instead orders
+/// logical terminals lexically, so gathering and draining are separate resumable passes.
+struct MemberScan {
+    side: MemberPolarity,
+    net: Uuid,
+    network: usize,
+    generated_number: Option<u32>,
+    name: Option<String>,
+    last_anchor: Option<Anchor>,
+    gathered: bool,
+    terminals: BTreeSet<(u64, String)>,
+}
+
+#[derive(Default)]
+struct MarkedPins {
+    inspected: usize,
+    by_number: BTreeMap<String, (usize, DifferentialPolarity)>,
+}
+
 /// Resumable, bounded-batch differential-pair ERC evaluator over one immutable snapshot.
 /// Shared by synchronous [`check`] and incremental/off-thread [`super::CheckJob`].
 pub(super) struct CheckState {
@@ -174,10 +189,9 @@ pub(super) struct CheckState {
     resolver: PairMemberResolver,
     /// Per-`SymbolDefinition` (keyed by immutable `Arc` address) index of `pcbcraft-symbol/10`
     /// terminals that declare explicit `differential_polarity`, mapped to pin index and polarity.
-    pins_by_definition: BTreeMap<usize, BTreeMap<String, (usize, DifferentialPolarity)>>,
-    /// Lazily populated symbol location map, built at most once when a retained polarity mismatch
-    /// needs navigation appearances.
-    locations: Option<BTreeMap<u64, (SheetTarget, SymbolPlacement)>>,
+    pins_by_definition: BTreeMap<usize, MarkedPins>,
+    members: VecDeque<MemberScan>,
+    appearances: appearances::Collector,
     report: Report,
 }
 
@@ -196,7 +210,8 @@ impl CheckState {
             cursor: 0,
             resolver: PairMemberResolver::new(),
             pins_by_definition: BTreeMap::new(),
-            locations: None,
+            members: VecDeque::new(),
+            appearances: appearances::Collector::default(),
             report: Report {
                 project: project.id(),
                 revision,
@@ -214,13 +229,25 @@ impl CheckState {
         self.resolver.step_graph(project, budget)
     }
 
-    /// Evaluate at most `budget` declared pairs and return whether all pairs have been checked.
+    /// Charge each pair, member anchor, logical or definition pin, and appearance step to the budget.
     pub(super) fn step(&mut self, project: &Project, budget: usize) -> bool {
         let pairs = &project.net_registry.pairs;
-        let end = self.cursor.saturating_add(budget.max(1)).min(pairs.len());
-        while self.cursor < end {
+        for _ in 0..budget.max(1) {
+            if self.cursor == pairs.len() {
+                if self.appearances.step(project, &mut self.report.polarity_findings) {
+                    return true;
+                }
+                continue;
+            }
             let index = self.order.as_ref().map_or(self.cursor, |indices| indices[self.cursor]);
-            self.cursor += 1;
+            if let Some(mut member) = self.members.pop_front() {
+                if !self.step_member(project, &pairs[index], &mut member) {
+                    self.members.push_front(member);
+                } else if self.members.is_empty() {
+                    self.cursor += 1;
+                }
+                continue;
+            }
             let pair = &pairs[index];
             let positive = self.resolver.resolve(project, pair.positive);
             let negative = self.resolver.resolve(project, pair.negative);
@@ -230,121 +257,120 @@ impl CheckState {
             if let Some(member_state) = missing_state(negative) {
                 self.record_finding(project, pair, MemberPolarity::Negative, pair.negative, pair.positive, positive, member_state);
             }
-            self.check_member_polarity(project, pair, MemberPolarity::Positive, pair.positive, positive);
-            self.check_member_polarity(project, pair, MemberPolarity::Negative, pair.negative, negative);
+            for (side, net, status) in [(MemberPolarity::Positive, pair.positive, positive), (MemberPolarity::Negative, pair.negative, negative)] {
+                if let PairMemberStatus::Active { network, generated_number } = status {
+                    self.members.push_back(MemberScan {
+                        side,
+                        net,
+                        network,
+                        generated_number,
+                        name: None,
+                        last_anchor: None,
+                        gathered: false,
+                        terminals: BTreeSet::new(),
+                    });
+                }
+            }
+            if self.members.is_empty() {
+                self.cursor += 1;
+            }
         }
-        self.cursor >= pairs.len()
+        false
     }
 
-    /// Check connected terminals on one active differential-pair member net against explicit
-    /// `pcbcraft-symbol/10` terminal polarity markings in canonical `(component, terminal)` order.
-    fn check_member_polarity(
-        &mut self,
-        project: &Project,
-        pair: &crate::nets::Pair,
-        net_polarity: MemberPolarity,
-        net_id: Uuid,
-        status: PairMemberStatus,
-    ) {
-        let PairMemberStatus::Active { network, generated_number } = status else {
-            return;
-        };
-        let Some(anchors) = self.resolver.network_anchors(network) else {
-            return;
-        };
-        let mut terminals: Vec<(u64, &str)> =
-            anchors.iter().filter(|anchor| anchor.kind == AnchorKind::Terminal).map(|anchor| (anchor.object, anchor.terminal.as_str())).collect();
-        if terminals.is_empty() {
-            return;
-        }
-        terminals.sort_unstable();
-        terminals.dedup();
-        let mut cached_net_name: Option<String> = None;
-        for (component, terminal) in terminals {
-            let Some(part) = project.components.get(&component) else {
-                continue;
-            };
-            if part.definition.format() != crate::library::SYMBOL_FORMAT_V10 {
-                continue;
-            }
-            let def_key = std::sync::Arc::as_ptr(&part.definition) as usize;
-            let pins = self.pins_by_definition.entry(def_key).or_insert_with(|| {
-                part.definition
-                    .pins()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, pin)| pin.differential_polarity.map(|polarity| (pin.number.clone(), (index, polarity))))
-                    .collect()
+    /// Gather one anchor, extend one shared definition index, or consume one canonical terminal.
+    fn step_member(&mut self, project: &Project, pair: &crate::nets::Pair, member: &mut MemberScan) -> bool {
+        if !member.gathered {
+            let anchor = self.resolver.network_anchors(member.network).and_then(|anchors| match &member.last_anchor {
+                Some(last) => anchors.range((Excluded(last), Unbounded)).next(),
+                None => anchors.first(),
             });
-            let Some(&(pin_index, declared)) = pins.get(terminal) else {
-                continue;
-            };
-            if net_polarity.matches_pin(declared) {
-                continue;
-            }
-            if self.report.retained() >= MAX_FINDINGS {
-                self.report.total_findings += 1;
-                self.report.truncated = true;
-                continue;
-            }
-            let net_name = cached_net_name.get_or_insert_with(|| self.resolver.active_name(project, network, generated_number)).clone();
-            let locations = self.locations.get_or_insert_with(|| {
-                let mut map = BTreeMap::new();
-                for sheet in project.sheets() {
-                    let Some(view) = project.for_sheet(sheet.target) else { continue };
-                    for symbol in view.symbols() {
-                        map.insert(symbol.ordinal, (sheet.target, symbol.clone()));
-                    }
+            if let Some(anchor) = anchor {
+                if anchor.kind == AnchorKind::Terminal {
+                    member.terminals.insert((anchor.object, anchor.terminal.clone()));
                 }
-                map
-            });
-            let appearances = project
-                .component_terminals(component, terminal)
-                .filter_map(|reached| {
-                    let (sheet, symbol) = locations.get(&reached.symbol)?;
-                    let pin = symbol.unit_definition().pin_index(terminal)?;
-                    Some(Appearance { sheet: *sheet, symbol: symbol.id(), at: *symbol.pins().get(pin)? })
-                })
-                .collect::<Vec<_>>();
+                member.last_anchor = Some(anchor.clone());
+            } else {
+                member.gathered = true;
+            }
+            return false;
+        }
+        let Some((component, terminal)) = member.terminals.first() else { return true };
+        let component = *component;
+        let Some(part) = project.components.get(&component).filter(|part| part.definition.format() == crate::library::SYMBOL_FORMAT_V10) else {
+            member.terminals.pop_first();
+            return false;
+        };
+        let pins = self.pins_by_definition.entry(std::sync::Arc::as_ptr(&part.definition) as usize).or_default();
+        if let Some(pin) = part.definition.pins().get(pins.inspected) {
+            if let Some(declared) = pin.differential_polarity {
+                pins.by_number.insert(pin.number.clone(), (pins.inspected, declared));
+            }
+            pins.inspected += 1;
+            return false;
+        }
+        let mismatch = pins.by_number.get(terminal).copied().filter(|(_, polarity)| !member.side.matches_pin(*polarity));
+        member.terminals.pop_first();
+        if let Some((pin_index, declared)) = mismatch {
+            self.report.total_findings += 1;
+            if self.report.retained() == MAX_FINDINGS {
+                self.report.truncated = true;
+                return false;
+            }
             let pin = &part.definition.pins()[pin_index];
-            let pin_polarity = MemberPolarity::from_pin(declared);
-            let part_id = part.id();
-            let part_reference = part.reference().to_owned();
-            let message = match &pin.name {
-                Some(pin_name) => format!(
-                    "Differential pair {} polarity swapped: {} net {net_name} connects to {} pin {} ({pin_name}) of {part_reference}.",
-                    pair.name,
-                    net_polarity.as_str(),
-                    pin_polarity.as_str(),
-                    pin.number,
-                ),
-                None => format!(
-                    "Differential pair {} polarity swapped: {} net {net_name} connects to {} pin {} of {part_reference}.",
-                    pair.name,
-                    net_polarity.as_str(),
-                    pin_polarity.as_str(),
-                    pin.number,
-                ),
-            };
-            self.report.push_polarity(|| PolarityFinding {
-                key: format!("polarity_swapped/{}/{}/{part_id}/{}", pair.id, net_polarity.as_str(), pin.number),
-                rule: "polarity_swapped",
-                severity: "error",
-                message,
-                target: PolarityTarget {
-                    pair: pair.id,
-                    pair_name: pair.name.clone(),
-                    net: net_id,
-                    net_name,
-                    net_polarity,
-                    part: part_id,
-                    part_reference,
-                    terminal: pin.number.clone(),
-                    pin_name: pin.name.clone(),
-                    pin_polarity,
-                },
-                appearances,
-            });
+            self.appearances.request(component, &pin.number, self.report.polarity_findings.len());
+            let net_name = member.name.get_or_insert_with(|| self.resolver.active_name(project, member.network, member.generated_number)).clone();
+            self.report.polarity_findings.push(Self::polarity_finding(pair, member, part, pin, declared, net_name));
+        }
+        false
+    }
+
+    fn polarity_finding(
+        pair: &crate::nets::Pair,
+        member: &MemberScan,
+        part: &crate::PartInstance,
+        pin: &crate::schematic::PinDefinition,
+        declared: DifferentialPolarity,
+        net_name: String,
+    ) -> PolarityFinding {
+        let net_polarity = member.side;
+        let pin_polarity = MemberPolarity::from_pin(declared);
+        let part_id = part.id();
+        let part_reference = part.reference().to_owned();
+        let message = match &pin.name {
+            Some(pin_name) => format!(
+                "Differential pair {} polarity swapped: {} net {net_name} connects to {} pin {} ({pin_name}) of {part_reference}.",
+                pair.name,
+                net_polarity.as_str(),
+                pin_polarity.as_str(),
+                pin.number,
+            ),
+            None => format!(
+                "Differential pair {} polarity swapped: {} net {net_name} connects to {} pin {} of {part_reference}.",
+                pair.name,
+                net_polarity.as_str(),
+                pin_polarity.as_str(),
+                pin.number,
+            ),
+        };
+        PolarityFinding {
+            key: format!("polarity_swapped/{}/{}/{part_id}/{}", pair.id, net_polarity.as_str(), pin.number),
+            rule: "polarity_swapped",
+            severity: "error",
+            message,
+            target: PolarityTarget {
+                pair: pair.id,
+                pair_name: pair.name.clone(),
+                net: member.net,
+                net_name,
+                net_polarity,
+                part: part_id,
+                part_reference,
+                terminal: pin.number.clone(),
+                pin_name: pin.name.clone(),
+                pin_polarity,
+            },
+            appearances: Vec::new(),
         }
     }
 
@@ -394,6 +420,11 @@ impl CheckState {
         (self.cursor, self.report.total_pairs)
     }
 
+    #[cfg(test)]
+    pub(super) fn polarity_work(&self) -> (usize, usize, usize) {
+        (self.report.total_findings, self.appearances.inspected, self.appearances.transformed)
+    }
+
     /// Consume the completed evaluation state and return the final report.
     pub(super) fn into_report(self) -> Report {
         self.report
@@ -404,8 +435,6 @@ impl CheckState {
 /// Read-only: never mutates the project, promotes nets, or infers pairs from net-name suffixes.
 pub(super) fn check(project: &Project, revision: u64) -> Report {
     let mut state = CheckState::new(project, revision);
-    if state.report.total_pairs > 0 {
-        state.step(project, state.report.total_pairs);
-    }
+    while !state.step(project, 1024) {}
     state.into_report()
 }
