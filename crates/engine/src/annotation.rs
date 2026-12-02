@@ -18,10 +18,13 @@ mod apply;
 pub use apply::APPLY;
 pub(crate) use apply::ReviewedPreview;
 pub(crate) mod options;
+pub mod ranges;
 use options::Options;
 
 #[cfg(test)]
 mod order_tests;
+#[cfg(test)]
+mod range_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -56,8 +59,16 @@ struct Row<'a> {
 #[serde(tag = "code", rename_all = "snake_case")]
 enum Finding<'a> {
     DuplicateReference { reference: &'a str, part_instances: Vec<String> },
+    RangedSlotCollision { prefix: &'a str, number: usize },
     NoAvailableReference { part_instance: String },
     StartCollision { part_instance: String, reference: String, sheet: Uuid },
+    RangeOverlap { sheets: [Uuid; 2], prefixes: [Option<String>; 2], bounds: [[usize; 2]; 2], relation: &'static str },
+    RangePolicyConflict { part_instance: String, sheets: [Uuid; 2] },
+    MoreRangeOverlaps,
+    OutsideRange { part_instance: String, reference: &'a str, sheet: Uuid, start: usize, end: usize },
+    RangeFull { part_instance: String, sheet: Uuid, start: usize, end: usize },
+    RangedSuffixStartsWithDigit { sheet: Uuid },
+    StartOutsideRange { sheet: Uuid, start: usize, minimum: usize, maximum: usize },
 }
 
 #[derive(Serialize)]
@@ -134,7 +145,7 @@ fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Optio
 
 /// Reserve all visible names that won't be edited. Duplicate originals involving the scope
 /// produce a diagnostic and cannot be renamed by either mode. Proposals only change display names.
-fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance>, options: &Options) -> Preview<'a> {
+fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance>, options: &Options) -> Preview<'a> {
     let mut occupied: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for part in parts {
         #[cfg(test)]
@@ -157,22 +168,82 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
         .filter(|(_, parts)| !matches!(parts.as_slice(), [only] if scoped.contains(&only.ordinal) && eligible(only)))
         .map(|(&reference, _)| reference.to_owned())
         .collect();
+    let has_ranges = ranges::has_ranges(project);
+    let range_index = has_ranges.then(|| ranges::RangeIndex::new(project));
+    if let Some(index) = &range_index {
+        errors.extend(ranges::conflicts(project, index));
+    }
+    // Kept parts outside the scope can already own a ranged slot. Resolve their pools as
+    // well as the pools of proposed edits, but only report policy conflicts in the scope.
+    let policies = ranges::part_ranges(
+        project,
+        project.sheets.iter().flat_map(|sheet| sheet.symbols.iter().map(|unit| (sheet.sheet_id, unit.component))),
+        &project.components,
+    );
+    let mut numeric = ranges::SlotClaims::default();
+    if has_ranges {
+        let mut kept = BTreeMap::new();
+        for (&reference, owners) in &occupied {
+            if !reserved.contains(reference) {
+                continue;
+            }
+            let Some((prefix, number)) = ranges::displayed_slot(reference) else { continue };
+            let ranged = owners.iter().any(|part| ranges::claims_range(part, prefix, policies.get(&part.ordinal).copied()));
+            let (collision, in_scope) = kept.entry((prefix, number)).or_insert((false, false));
+            *collision |= !numeric.allows(prefix, number, ranged);
+            *in_scope |= owners.iter().any(|part| scoped.contains(&part.ordinal));
+            numeric.record(prefix, number, ranged);
+        }
+        errors.extend(kept.into_iter().filter_map(|((prefix, number), (collision, in_scope))| {
+            (collision && in_scope).then_some(Finding::RangedSlotCollision { prefix, number })
+        }));
+    }
+    let mut invalid_suffixes = BTreeSet::new();
+    let mut invalid_starts = BTreeSet::new();
     let mut cursors = BTreeMap::new();
+    let mut resolved_rules = BTreeMap::new();
+    for target in targets {
+        if let Some(ranges::PartRange::Owned { owner, .. }) = policies.get(&target.part.ordinal) {
+            let prefix = target.part.definition.reference_prefix();
+            resolved_rules.entry((owner.sheet, prefix)).or_insert_with(|| range_index.as_ref().and_then(|index| index.pool(*owner, prefix)));
+        }
+    }
+    let policy = |ordinal, prefix| {
+        let Some(ranges::PartRange::Owned { owner, .. }) = policies.get(&ordinal) else { return (None, &[][..]) };
+        resolved_rules
+            .get(&(owner.sheet, prefix))
+            .and_then(Option::as_ref)
+            .map_or((None, &[][..]), |(range, children)| (Some((*owner, *range)), children.as_slice()))
+    };
     let mut explicit = BTreeMap::new();
-    // Claim each explicit first reference before any automatic allocation. Kept references
-    // and another eligible sheet/prefix with the same explicit literal still cause a conflict.
+    // Claim each valid explicit first reference before automatic allocation, including when
+    // the start belongs to an inherited pool shared with an earlier automatic sheet.
     if !options.sheets.is_empty() {
         for target in targets {
             let part = target.part;
-            if !eligible(part) {
+            if !eligible(part) || matches!(policies.get(&part.ordinal), Some(ranges::PartRange::Conflict(_))) {
                 continue;
             }
             let Some(settings) = options.sheets.get(&target.sheet) else { continue };
             let Some(start) = settings.start else { continue };
             let prefix = part.definition.reference_prefix();
-            if let std::collections::btree_map::Entry::Vacant(entry) = cursors.entry((Some(target.sheet), prefix)) {
-                let cursor = entry.insert(start);
-                explicit.insert(part.ordinal, reserve_reference(prefix, &settings.suffix, cursor, true, &mut reserved));
+            let (rule, children) = policy(part.ordinal, prefix);
+            if rule.is_some() && settings.suffix.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            let (min, max) = rule.map_or((1, MAX_REFERENCE_NUMBER), |(_, range)| (range.start, range.end));
+            let key = (rule.map(|(owner, _)| owner.sheet), Some(target.sheet), prefix);
+            if let std::collections::btree_map::Entry::Vacant(entry) = cursors.entry(key) {
+                if !(min..=max).contains(&start) || ranges::skip_children(start, children) != start {
+                    errors.push(Finding::StartOutsideRange { sheet: target.sheet, start, minimum: min, maximum: max });
+                    entry.insert(max + 1);
+                    invalid_starts.insert(key);
+                } else {
+                    let slots = has_ranges.then_some((&mut numeric, rule.is_some()));
+                    let result =
+                        reserve_reference(prefix, &settings.suffix, entry.insert(start), true, Pool { limit: max, children, slots }, &mut reserved);
+                    explicit.insert(part.ordinal, result);
+                }
             }
         }
     }
@@ -182,19 +253,44 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
         tests::count_work(|work| work.rows += 1);
         let part = target.part;
         let mut proposed = part.reference().to_owned();
-        if eligible(part) {
-            let prefix = part.definition.reference_prefix();
+        let prefix = part.definition.reference_prefix();
+        let (rule, children) = policy(part.ordinal, prefix);
+        if let Some(ranges::PartRange::Conflict(sheets)) = policies.get(&part.ordinal) {
+            errors.push(Finding::RangePolicyConflict { part_instance: part.id(), sheets: *sheets });
+        } else if eligible(part) {
             let settings = options.sheets.get(&target.sheet);
             let suffix = settings.map_or("", |settings| settings.suffix.as_str());
-            let key = (settings.map(|_| target.sheet), prefix);
-            let result = explicit
-                .remove(&part.ordinal)
-                .unwrap_or_else(|| reserve_reference(prefix, suffix, cursors.entry(key).or_insert(1), false, &mut reserved));
-            match result {
-                Ok(Some(reference)) => proposed = reference,
-                Ok(None) => errors.push(Finding::NoAvailableReference { part_instance: part.id() }),
-                Err(reference) => errors.push(Finding::StartCollision { part_instance: part.id(), reference, sheet: target.sheet }),
+            let (min, max) = rule.map_or((1, MAX_REFERENCE_NUMBER), |(_, range)| (range.start, range.end));
+            let key = (rule.map(|(owner, _)| owner.sheet), settings.map(|_| target.sheet), prefix);
+            if rule.is_some() && suffix.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                if invalid_suffixes.insert(target.sheet) {
+                    errors.push(Finding::RangedSuffixStartsWithDigit { sheet: target.sheet });
+                }
+            } else if !invalid_starts.contains(&key) {
+                let result = explicit.remove(&part.ordinal).unwrap_or_else(|| {
+                    let slots = has_ranges.then_some((&mut numeric, rule.is_some()));
+                    let pool = Pool { limit: max, children, slots };
+                    reserve_reference(prefix, suffix, cursors.entry(key).or_insert(min), false, pool, &mut reserved)
+                });
+                match result {
+                    Ok(Some((_, reference))) => proposed = reference,
+                    Ok(None) if rule.is_some() => {
+                        errors.push(Finding::RangeFull { part_instance: part.id(), sheet: target.sheet, start: min, end: max })
+                    }
+                    Ok(None) => errors.push(Finding::NoAvailableReference { part_instance: part.id() }),
+                    Err(reference) => errors.push(Finding::StartCollision { part_instance: part.id(), reference, sheet: target.sheet }),
+                }
             }
+        } else if let Some((_, range)) = rule
+            && !ranges::in_range(part.reference(), prefix, range, children)
+        {
+            errors.push(Finding::OutsideRange {
+                part_instance: part.id(),
+                reference: part.reference(),
+                sheet: target.sheet,
+                start: range.start,
+                end: range.end,
+            });
         }
         rows.push(Row {
             ordinal: part.ordinal,
@@ -212,6 +308,13 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
     Preview { rows, errors }
 }
 
+/// Bounded numbering pool, with slot tracking enabled only in projects with saved ranges.
+struct Pool<'a> {
+    limit: usize,
+    children: &'a [(usize, usize)],
+    slots: Option<(&'a mut ranges::SlotClaims, bool)>,
+}
+
 /// Reserve the next valid free name. An explicit start must itself be available; later numbers
 /// skip conflicts. The prefix and suffix stay fixed, so length cannot improve as numbers grow.
 fn reserve_reference(
@@ -219,19 +322,27 @@ fn reserve_reference(
     suffix: &str,
     cursor: &mut usize,
     strict_start: bool,
+    mut pool: Pool<'_>,
     reserved: &mut BTreeSet<String>,
-) -> Result<Option<String>, String> {
-    while *cursor <= MAX_REFERENCE_NUMBER {
+) -> Result<Option<(usize, String)>, String> {
+    *cursor = ranges::skip_children(*cursor, pool.children);
+    while *cursor <= pool.limit {
         #[cfg(test)]
         tests::count_work(|work| work.probes += 1);
         let number = *cursor;
-        *cursor += 1;
+        *cursor = ranges::skip_children(number + 1, pool.children);
         let reference = format!("{prefix}{number}{suffix}");
         if check_reference(&reference).is_err() {
             return Ok(None);
         }
-        if reserved.insert(reference.clone()) {
-            return Ok(Some(reference));
+        let slot = pool.slots.as_ref().and_then(|_| ranges::displayed_slot(&reference));
+        let compatible =
+            pool.slots.as_ref().zip(slot).is_none_or(|((claims, ranged), (shown_prefix, shown))| claims.allows(shown_prefix, shown, *ranged));
+        if compatible && reserved.insert(reference.clone()) {
+            if let Some(((claims, ranged), (shown_prefix, shown))) = pool.slots.as_mut().zip(slot) {
+                claims.record(shown_prefix, shown, *ranged);
+            }
+            return Ok(Some((number, reference)));
         }
         if strict_start {
             return Err(reference);
@@ -242,7 +353,7 @@ fn reserve_reference(
 
 /// Produce the same proposal from a resolved scope and settings for review and publication.
 fn draft<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Options) -> Preview<'a> {
-    plan(&targets(project, scope, options), project.components.values(), options)
+    plan(project, &targets(project, scope, options), project.components.values(), options)
 }
 
 impl Session {

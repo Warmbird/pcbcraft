@@ -62,6 +62,242 @@ fn paste(s: &Session, text: &str, sheet: SheetTarget) -> Value {
     json!({"text":text,"sheet":sheet.id(),"x_nm":50*crate::schematic::GRID_NM,"y_nm":50*crate::schematic::GRID_NM,"expected_revision":s.revision()})
 }
 
+/// A copied whole sheet carries its own rules, while selected root geometry uses the target's rules.
+#[test]
+fn hierarchy_copy_carries_ranges_and_flat_copy_uses_the_destination() {
+    let mut s = fixture();
+    let root = s.project().unwrap().sheet_target();
+    let child = s.project().unwrap().sheets().find(|p| p.name == "Power").unwrap().target;
+    let range = |start, end| json!([{"prefix":"R","start":start,"end":end}]);
+    let rules = crate::annotation::ranges::SET;
+    apply(&mut s, rules, json!({"sheet":root.id(),"ranges":range(100,199)}));
+    let unranged = s.execute(COPY, &selection(&s, false)).unwrap();
+    let unranged_text = unranged["clipboard"].as_str().unwrap();
+    let mut unranged_envelope: Value = serde_json::from_str(unranged_text).unwrap();
+    assert_eq!(unranged_envelope["format"], "pcbcraft-clipboard/2");
+    assert!(unranged_envelope["root_sheet"].is_string());
+    assert!(Fragment::from_text(unranged_text).unwrap().has_hierarchy());
+    unranged_envelope["format"] = json!("pcbcraft-clipboard/16");
+    assert!(matches!(
+        Fragment::from_text(&unranged_envelope.to_string()),
+        Err(CommandError::InvalidParams(message)) if message.contains("Clipboard format 16 requires saved annotation ranges")
+    ));
+    apply(&mut s, rules, json!({"sheet":child.id(),"ranges":range(130,139)}));
+    let clipboard = s.execute(COPY, &selection(&s, false)).unwrap();
+    let text = clipboard["clipboard"].as_str().unwrap();
+    let mut envelope: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(envelope["format"], "pcbcraft-clipboard/16");
+    assert!(envelope["root_sheet"].is_string());
+    let mut downgraded = envelope.clone();
+    downgraded["format"] = json!("pcbcraft-clipboard/2");
+    assert!(matches!(
+        Fragment::from_text(&downgraded.to_string()),
+        Err(CommandError::InvalidParams(message)) if message.contains("Saved annotation ranges require clipboard format 16")
+    ));
+    envelope.as_object_mut().unwrap().remove("root_sheet");
+    assert!(matches!(
+        Fragment::from_text(&envelope.to_string()),
+        Err(CommandError::InvalidParams(message)) if message.contains("explicit root sheet UUID")
+    ));
+    envelope["root_sheet"] = json!(uuid::Uuid::nil());
+    assert!(matches!(
+        Fragment::from_text(&envelope.to_string()),
+        Err(CommandError::InvalidParams(message)) if message.contains("explicit root sheet UUID")
+    ));
+    let fragment = Fragment::from_text(text).unwrap();
+    assert!(fragment.project.annotation_ranges().is_empty());
+    assert_eq!(fragment.to_text().unwrap(), text);
+    let symbol = s.project().unwrap().symbols()[0].id();
+    let flat = s.execute(COPY, &json!({"sheet":root.id(),"items":{"symbols":[symbol],"wires":[]},"expected_revision":s.revision()})).unwrap();
+    let flat_text = flat["clipboard"].as_str().unwrap();
+    let flat_envelope: Value = serde_json::from_str(flat_text).unwrap();
+    assert_eq!(flat_envelope["format"], "pcbcraft-clipboard/1");
+    assert!(flat_envelope.get("root_sheet").is_none());
+    assert!(!Fragment::from_text(flat_text).unwrap().has_hierarchy());
+    s.apply(PASTE, &paste(&s, flat_text, child)).unwrap();
+    let project = s.project().unwrap().for_sheet(child).unwrap();
+    assert_eq!(project.reference(project.symbols().last().unwrap()), "R130");
+    let before = s.snapshot().unwrap();
+    s.apply(PASTE, &paste(&s, text, root)).unwrap();
+    let project = s.project().unwrap();
+    let copy = project.child_sheet(project.subsheets.last().unwrap().id).unwrap();
+    assert_ne!(copy, child);
+    assert_eq!(json!(project.for_sheet(copy).unwrap().annotation_ranges()), range(130, 139));
+    assert_eq!(json!(project.annotation_ranges()), range(100, 199));
+    let review = s.execute(crate::annotation::PREVIEW, &json!({"options":{"renumber_unlocked":true}})).unwrap();
+    assert!(review["annotation_preview"]["errors"].as_array().unwrap().iter().any(|error| error["code"] == "range_overlap"));
+    s.apply("edit.undo", &json!({})).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+}
+
+/// Duplicating a shared owner uses the full destination subtree, including child-only rules.
+#[test]
+fn hierarchy_paste_checks_all_units_before_publishing_a_shared_designator() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"range-clipboard-fixture","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    apply(&mut s, model::CREATE_CHILD, json!({"sheet":root.id(),"name":"Child","x_nm":0,"y_nm":0}));
+    let child = s.project().unwrap().sheets().find(|item| item.name == "Child").unwrap().target;
+    apply(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Destination"}));
+    let dest = s.project().unwrap().sheets().find(|item| item.name == "Destination").unwrap().target;
+    apply(
+        &mut s,
+        crate::PLACE_SYMBOL,
+        json!({"sheet":root.id(),"library":"parts-demo","definition":"dual-amplifier",
+        "definition_revision":1,"definition_digest":digest,"unit":"b","x_nm":0,"y_nm":100_000_000}),
+    );
+    let part = s.project().unwrap().components().next().unwrap().id();
+    apply(&mut s, crate::PLACE_UNIT, json!({"sheet":child.id(),"component":part,"unit":"a","x_nm":0,"y_nm":0}));
+    let rules = crate::annotation::ranges::SET;
+    apply(&mut s, rules, json!({"sheet":child.id(),"ranges":[{"prefix":"U","start":200,"end":209}]}));
+    apply(&mut s, rules, json!({"sheet":dest.id(),"ranges":[{"prefix":"U","start":100,"end":299}]}));
+    let text = s.execute(COPY, &selection(&s, true)).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    assert!(
+        matches!(s.apply(PASTE, &paste(&s, &text, dest)), Err(CommandError::InvalidParams(message)) if message.contains("different saved numbering ranges"))
+    );
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    apply(&mut s, rules, json!({"sheet":dest.id(),"ranges":[]}));
+    s.apply(PASTE, &paste(&s, &text, dest)).unwrap();
+    let project = s.project().unwrap().for_sheet(dest).unwrap();
+    let dup = project.for_sheet(project.child_sheet(project.subsheets[0].id).unwrap()).unwrap();
+    assert_eq!(project.symbols()[0].component, dup.symbols()[0].component);
+    assert_eq!(project.reference(&project.symbols()[0]), "U200");
+    assert_eq!(dup.reference(&dup.symbols()[0]), "U200");
+
+    // A relocation must also check live units outside the captured subtree.
+    let cut = s.execute(CUT, &selection(&s, false)).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    apply(&mut s, rules, json!({"sheet":root.id(),"ranges":[{"prefix":"U","start":100,"end":199}]}));
+    let mut relocation = paste(&s, &cut, dest);
+    relocation["reuse_sheets"] = json!(true);
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    assert!(matches!(s.apply(PASTE, &relocation), Err(CommandError::InvalidParams(message)) if message.contains("different saved numbering ranges")));
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Moving a live child cannot turn a shared slot into a ranged claim, whether the other
+/// part stays behind or moves with it. A rejected paste leaves the detached tree untouched.
+#[test]
+fn subtree_relocation_rejects_an_occupied_ranged_slot_atomically() {
+    for both_move in [false, true] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        let root = s.project().unwrap().sheet_target();
+        apply(&mut s, model::CREATE_CHILD, json!({"sheet":root.id(),"name":"Child","x_nm":0,"y_nm":0}));
+        let child = s.project().unwrap().sheets().find(|item| item.name == "Child").unwrap().target;
+        apply(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Destination"}));
+        let dest = s.project().unwrap().sheets().find(|item| item.name == "Destination").unwrap().target;
+        let other = if both_move { child } else { root };
+        let rename = |s: &mut Session, sheet: SheetTarget, symbol: &str, reference: &str| {
+            apply(s, crate::SET_SYMBOL_FIELDS, json!({"sheet":sheet.id(),"symbol":symbol,"reference":reference,"value":"fixture"}));
+        };
+        let place = |s: &mut Session, sheet: SheetTarget, x: i64, reference: &str| {
+            apply(s, crate::PLACE_RESISTOR, json!({"sheet":sheet.id(),"x_nm":x*crate::schematic::GRID_NM,"y_nm":0}));
+            let project = s.project().unwrap().for_sheet(sheet).unwrap();
+            let symbol = project.symbols().last().unwrap().id();
+            rename(s, sheet, &symbol, reference);
+            symbol
+        };
+        place(&mut s, child, 10, "R100_A");
+        let blocker = place(&mut s, other, 20, "R100_B");
+        apply(&mut s, crate::annotation::ranges::SET, json!({"sheet":dest.id(),"ranges":[{"prefix":"R","start":100,"end":199}]}));
+        let cut = s.execute(CUT, &selection(&s, false)).unwrap()["clipboard"].as_str().unwrap().to_owned();
+        let relocation = |s: &Session| {
+            let mut params = paste(s, &cut, dest);
+            params["reuse_sheets"] = json!(true);
+            params
+        };
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        assert!(matches!(
+            s.apply(PASTE, &relocation(&s)),
+            Err(CommandError::InvalidParams(message)) if message == "number 100 is already in use for R"
+        ));
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+        rename(&mut s, other, &blocker, "R101_B");
+        s.apply(PASTE, &relocation(&s)).unwrap();
+        let project = s.project().unwrap().for_sheet(dest).unwrap();
+        assert_eq!(project.child_sheet(project.subsheets[0].id), Some(child));
+        let moved = project.for_sheet(child).unwrap();
+        assert_eq!(moved.reference(&moved.symbols()[0]), "R100_A");
+    }
+}
+
+/// Relocating a full-size sheet checks all retained parts but visits destination descendants
+/// once for their shared range pool, not once per displayed designator.
+#[test]
+fn subtree_relocation_builds_one_pool_for_all_retained_parts() {
+    use crate::{
+        annotation::{ranges, tests::measure_work},
+        schematic::MAX_SYMBOLS,
+        sheets::MAX_SHEETS,
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    apply(&mut s, model::CREATE_CHILD, json!({"sheet":root.id(),"name":"Moved","x_nm":0,"y_nm":0}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Moved").unwrap().target;
+    apply(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Destination"}));
+    let dest = s.project().unwrap().sheets().find(|sheet| sheet.name == "Destination").unwrap().target;
+    apply(&mut s, ranges::SET, json!({"sheet":dest.id(),"ranges":[{"prefix":"R","start":1,"end":10000}]}));
+    for i in 0..MAX_SHEETS - 3 {
+        let name = format!("Reserved {i}");
+        apply(
+            &mut s,
+            model::CREATE_CHILD,
+            json!({"sheet":dest.id(),"name":name,"x_nm":(i as i64 % 8)*100_000_000,"y_nm":(i as i64 / 8)*100_000_000}),
+        );
+        let sibling = s.project().unwrap().sheets().find(|sheet| sheet.name == name).unwrap().target;
+        apply(&mut s, ranges::SET, json!({"sheet":sibling.id(),"ranges":[{"prefix":"R","start":9000+i,"end":9000+i}]}));
+    }
+    apply(&mut s, crate::PLACE_RESISTOR, json!({"sheet":child.id(),"x_nm":0,"y_nm":0}));
+    let mut project = s.project().unwrap().for_sheet(child).unwrap();
+    let original = project.symbols()[0].clone();
+    let template = project.component(&original).unwrap().clone();
+    let first = project.allocation_high_water() + 1;
+    // Populate the valid immutable snapshot in one pass; only relocation is measured.
+    for i in 1..MAX_SYMBOLS {
+        let mut part = template.clone();
+        part.ordinal = first + 2 * i as u64;
+        part.reference_number = i + 1;
+        part.reference = format!("R{}", i + 1);
+        let mut unit = original.clone();
+        unit.ordinal = part.ordinal + 1;
+        unit.component = part.ordinal;
+        unit.position = Point { x_nm: (i % 64) as i64 * 10 * crate::schematic::GRID_NM, y_nm: (i / 64) as i64 * 10 * crate::schematic::GRID_NM };
+        Arc::make_mut(&mut project.units).insert((part.ordinal, unit.unit.clone()), unit.ordinal);
+        Arc::make_mut(&mut project.components).insert(part.ordinal, part);
+        Arc::make_mut(&mut project.sheet_mut().symbols).push(unit);
+    }
+    s.open_snapshot(Arc::new(project.for_sheet(root).unwrap()));
+    let text = s.execute(CUT, &selection(&s, false)).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    let mut relocation = paste(&s, &text, dest);
+    relocation["reuse_sheets"] = json!(true);
+    let (result, work) = measure_work(|| s.apply(PASTE, &relocation));
+    result.unwrap();
+    let project = s.project().unwrap();
+    assert_eq!(project.parent_sheet(child), Some(dest));
+    assert_eq!(project.for_sheet(child).unwrap().symbols().len(), MAX_SYMBOLS);
+    assert_eq!(work.range_pools, 1);
+    assert_eq!(work.range_pool_descendants, MAX_SHEETS - 2);
+}
+
 /// Hierarchy copies and cuts exclude both captured and unrelated part groups. Duplicated parts
 /// start ungrouped while existing source memberships and their undo history remain intact.
 #[test]

@@ -72,6 +72,7 @@ fn invalid_or_duplicate_occurrences_are_rejected() {
     assert!(error.to_string().contains(&format!("child.kicad_sch (/{ROOT}/{A}): no matching instance record")));
 }
 
+/// Explicit child-interface positions survive reopening, including a sheet with saved annotation ranges.
 #[test]
 fn native_sheet_interface_keeps_pins_at_source_coordinates_after_reopen() {
     let root = project(&format!(
@@ -124,9 +125,24 @@ fn native_sheet_interface_keeps_pins_at_source_coordinates_after_reopen() {
         .unwrap_or_else(|error| panic!("decode sheet header: {error}"));
     assert_eq!(other_headers, [serde_json::json!("pcbcraft-sheet/10")]);
 
-    let mut invalid = docs;
-    let document: serde_json::Value = serde_json::from_slice(&invalid[&path]).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&docs[&path]).unwrap();
     assert_eq!(document["format"], "pcbcraft-sheet/11");
+
+    // The ranges envelope must retain explicit child-interface positions when both are used.
+    let mut ranged_docs = docs.clone();
+    let mut ranged = document.clone();
+    ranged["format"] = serde_json::json!("pcbcraft-sheet/18");
+    ranged["annotation_ranges"] = serde_json::json!([{"prefix":"R","start":100,"end":199}]);
+    ranged_docs.insert(path.clone(), serde_json::to_vec(&ranged).unwrap());
+    let ranged_project = crate::persistence::decode_documents(&ranged_docs).unwrap();
+    assert_eq!(ranged_project.sheet_pins(&ranged_project.sheet_symbols()[0]).map(|pin| pin.at).collect::<Vec<_>>(), [right.at, top.at]);
+    let canonical = crate::persistence::encode_documents(ranged_project).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&canonical[&path]).unwrap();
+    assert_eq!(written["format"], ranged["format"]);
+    assert_eq!(written["annotation_ranges"], ranged["annotation_ranges"]);
+    assert_eq!(written["labels"], ranged["labels"]);
+
+    let mut invalid = docs;
     let mut downgraded = document;
     downgraded["format"] = serde_json::json!("pcbcraft-sheet/10");
     invalid.insert(path, serde_json::to_vec(&downgraded).unwrap());

@@ -256,6 +256,7 @@ enum ParamKind {
     OutputRecipeId,
     /// Complete authored output recipe content, or null to remove it.
     OutputRecipeContent,
+    AnnotationRanges,
     ClassRules,
     ClassSet,
     ClassId,
@@ -443,6 +444,7 @@ impl ParamKind {
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
             Self::AnnotationOptions => annotation::options::schema(),
+            Self::AnnotationRanges => annotation::ranges::schema(),
             Self::ClassRules => net_classes::rules_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
@@ -839,6 +841,7 @@ impl ParamKind {
             Self::TeardropEdits => board::teardrop::Batch::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain bounded add and remove lists with valid teardrop dimensions"),
+            Self::AnnotationRanges => annotation::ranges::parse(value).map(|_| ()).map_err(|_| "must contain valid sheet annotation ranges"),
             Self::ZoneOptions => serde_json::from_value::<board::zones::Options>(value.clone())
                 .map_err(|_| "must contain complete zone options")
                 .and_then(|options| options.validate().map_err(|_| "zone option values are out of range")),
@@ -1451,7 +1454,7 @@ const CATALOG: &[Command] = &[
                 name: "text",
                 required: true,
                 kind: ParamKind::ClipboardText,
-                summary: "Schematic UTF-8 clipboard envelope in format 1, 2, 3, 6, 7, 8 or 10",
+                summary: "Schematic UTF-8 clipboard envelope in format 1, 2, 3, 6, 7, 8, 10 or 16",
             },
             SYMBOL_X,
             SYMBOL_Y,
@@ -2014,6 +2017,21 @@ const CATALOG: &[Command] = &[
         title: "Delete Symbol",
         summary: "Remove a symbol, its incident wires and unused component. With an accepted baseline, retain its footprint pending review; otherwise remove it. Undoable.",
         params: &[SYMBOL, EXPECTED_REVISION],
+    },
+    Command {
+        id: annotation::ranges::SET,
+        title: "Set Sheet Annotation Ranges",
+        summary: "Replace a sheet's saved annotation ranges. An empty list removes its ranges. Undoable.",
+        params: &[
+            Param { required: true, name: "sheet", summary: "Sheet UUID", kind: ParamKind::SheetId },
+            Param {
+                required: true,
+                name: "ranges",
+                summary: "Inclusive numbering ranges, optionally per reference prefix",
+                kind: ParamKind::AnnotationRanges,
+            },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: annotation::APPLY,
@@ -3844,6 +3862,8 @@ pub struct Session {
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
     annotation_preview: Option<annotation::ReviewedPreview>,
+    /// Exact logical document sizes from a previous range-only edit, keyed to that snapshot.
+    annotation_range_budget: Option<annotation::ranges::NativeBudget>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.
@@ -3867,6 +3887,7 @@ impl Default for Session {
             update_plan: None,
             setup_preview: None,
             annotation_preview: None,
+            annotation_range_budget: None,
             defer_net_reconciliation: false,
             observer: None,
         }
@@ -3906,6 +3927,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.annotation_range_budget = None;
         let project = self.retain_allocation_watermark(project);
         let highest = project.highest_id();
         self.revision = self.revision.max(highest) + 1;
@@ -4136,6 +4158,7 @@ impl Session {
             | sheet_split::SPLIT
             | wire::cleanup::PREVIEW
             | wire::cleanup::CLEAN_UP
+            | annotation::ranges::SET
             | PLACE_FOOTPRINT
             | ASSIGN_FOOTPRINT
             | INITIALIZE_UPDATE_BASELINE
@@ -4251,7 +4274,7 @@ impl Session {
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
                 "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
-                "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
+                "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "annotation_ranges":p.for_sheet(sheet.target).map(|sheet| json!(sheet.annotation_ranges())), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
                     let mut value = part.inspect();
@@ -4786,6 +4809,7 @@ impl Session {
                 | sheet_split::SPLIT
                 | wire::cleanup::PREVIEW
                 | wire::cleanup::CLEAN_UP
+                | annotation::ranges::SET
                 | PLACE_FOOTPRINT
                 | ASSIGN_FOOTPRINT
                 | INITIALIZE_UPDATE_BASELINE
@@ -5031,6 +5055,7 @@ impl Session {
                 self.preview_wire_cleanup(params)?;
             }
             wire::cleanup::CLEAN_UP => self.clean_up_wires(params)?,
+            annotation::ranges::SET => self.set_annotation_ranges(params)?,
             ASSIGN_FOOTPRINT => self.assign_footprint(params)?,
             INITIALIZE_UPDATE_BASELINE => self.initialize_update_baseline(params)?,
             PREVIEW_UPDATE => self.preview_board_update(params)?,
@@ -5159,24 +5184,47 @@ impl Session {
             if project.units.contains_key(&(id, unit.clone())) {
                 return Err(CommandError::InvalidParams("part unit is already placed".into()));
             }
-            project.components.get(&id).ok_or_else(|| CommandError::NotFound("unknown part instance".into()))?.clone()
+            let part = project.components.get(&id).ok_or_else(|| CommandError::NotFound("unknown part instance".into()))?;
+            let memberships = project
+                .sheets
+                .iter()
+                .filter(|sheet| sheet.symbols.iter().any(|unit| unit.component == id))
+                .map(|sheet| (sheet.sheet_id, id))
+                .chain(std::iter::once((project.sheet_target().sheet, id)));
+            let policies = annotation::ranges::part_ranges(project, memberships, &project.components);
+            annotation::ranges::check_retained_references(project, &policies)?;
+            part.clone()
         } else {
-            let mut reference_number = project
-                .components
-                .values()
-                .filter(|component| component.definition.reference_prefix == definition.reference_prefix)
-                .map(|component| component.reference_number)
-                .max()
-                .unwrap_or_default()
-                + 1;
-            // An edited reference may already use the next automatic one, such as R1 renamed to R2.
-            let shown: std::collections::BTreeSet<String> = project.components.values().map(|component| component.reference.clone()).collect();
-            while shown.contains(&format!("{}{reference_number}", definition.reference_prefix)) {
-                reference_number += 1;
-            }
-            if reference_number > MAX_REFERENCE_NUMBER {
-                return Err(CommandError::CapExceeded("no more reference numbers are available for this symbol type".to_owned()));
-            }
+            use annotation::ranges;
+            let prefix = definition.reference_prefix();
+            let has_ranges = ranges::has_ranges(project);
+            let (reference_number, reference) =
+                if has_ranges && let Some(mut numbers) = ranges::PlacementNumbers::new(project, project.sheet_target(), prefix) {
+                    numbers.next(prefix)?
+                } else {
+                    let mut numbers = ranges::UnrangedNumbers::new(has_ranges);
+                    let memberships = project.sheets.iter().flat_map(|sheet| sheet.symbols.iter().map(|unit| (sheet.sheet_id, unit.component)));
+                    let policies = if has_ranges { ranges::part_ranges(project, memberships, &project.components) } else { Default::default() };
+                    let mut ranged_slots = std::collections::BTreeSet::new();
+                    let mut shown = std::collections::BTreeSet::new();
+                    for part in project.components.values() {
+                        if part.definition.reference_prefix() == prefix {
+                            numbers.observe(part.reference_number);
+                        }
+                        shown.insert(part.reference());
+                        if policies.contains_key(&part.ordinal)
+                            && let Some((p, slot)) = ranges::displayed_slot(part.reference())
+                            && p == prefix
+                            && ranges::claims_range(part, p, policies.get(&part.ordinal).copied())
+                        {
+                            ranged_slots.insert(slot);
+                        }
+                    }
+                    let number = numbers
+                        .next(|n| !ranged_slots.contains(&n) && !shown.contains(format!("{prefix}{n}").as_str()))
+                        .ok_or_else(|| CommandError::CapExceeded("no more reference numbers are available for this symbol type".into()))?;
+                    (number, format!("{prefix}{number}"))
+                };
             if let Some(value) = params.get("value") {
                 schematic::check_value(value.as_str().unwrap_or_default()).map_err(CommandError::InvalidParams)?;
             }
@@ -5184,7 +5232,7 @@ impl Session {
                 ordinal,
                 definition: definition.clone(),
                 reference_number,
-                reference: format!("{}{reference_number}", definition.reference_prefix),
+                reference,
                 designator_locked: false,
                 value: params["value"].as_str().unwrap_or(definition.default_value()).to_owned(),
                 metadata: defaults.metadata,

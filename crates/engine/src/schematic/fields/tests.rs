@@ -127,6 +127,11 @@ fn native_versions_reject_downgraded_fields_and_null_extensions() {
         let mut docs = original.clone();
         let mut record: Value = serde_json::from_slice(&docs[path]).unwrap();
         record[key] = value;
+        if path == sheet {
+            let fields = record.as_object_mut().unwrap();
+            fields.remove("annotation_ranges");
+            fields.remove("page");
+        }
         docs.insert(path.into(), serde_json::to_vec(&record).unwrap());
         assert!(decode_documents(&docs).is_err());
     }

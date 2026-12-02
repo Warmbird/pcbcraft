@@ -91,6 +91,7 @@ const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 /// Current sheet write format. Raw snapshots may omit paper until opened for editing.
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
 pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
+pub(super) const RANGES_SHEET_FORMAT: &str = "pcbcraft-sheet/18";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
 const FIELDS_SHEET_FORMAT: &str = "pcbcraft-sheet/4";
@@ -372,6 +373,8 @@ struct SheetDocument {
     parameters: Option<crate::parameters::Parameters>,
     #[serde(default, deserialize_with = "present")]
     texts: Option<Vec<crate::sheet_text::Text>>,
+    #[serde(default, deserialize_with = "present")]
+    annotation_ranges: Option<Vec<crate::annotation::ranges::Range>>,
 }
 
 /// Persisted provenance for a leg drawn by a retained named-contact pose. The exact wire
@@ -876,14 +879,18 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     for reference in &project.sheets {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
-        let current = explicit_pins || sheet.format == CURRENT_SHEET_FORMAT;
+        let current_sheet = sheet.format == RANGES_SHEET_FORMAT;
+        let current = current_sheet || explicit_pins || sheet.format == CURRENT_SHEET_FORMAT;
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
-        if explicit_pins != has_pin_positions {
-            return Err(format!("{}: explicit parent pin positions require sheet format 11, and format 11 requires a position", reference.file));
+        if !current_sheet && explicit_pins != has_pin_positions {
+            return Err(format!(
+                "{}: explicit parent pin positions require sheet format 11 or 18, and format 11 requires a position",
+                reference.file
+            ));
         }
         // Notes are an optional record of the current formats; the writer omits an empty one.
         if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
-            return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
+            return Err(format!("{}: text notes require sheet format 10, 11 or 18 and at least one note", reference.file));
         }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
@@ -894,7 +901,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | (MIRROR_SHEET_FORMAT, true, true, true)
             | (GENERATED_SHEET_FORMAT, true, true, true)
             | (WIRE_END_SHEET_FORMAT, true, true, true)
-            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT, true, true, true) => {}
+            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT | RANGES_SHEET_FORMAT, true, true, true) => {}
             _ => return Err(format!("{}: incompatible sheet format and hierarchy fields", reference.file)),
         }
         if !current
@@ -966,6 +973,18 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             return Err(format!("{}: sheet format 9 and only sheet format 9 requires paper", reference.file));
         }
         let mut metadata = crate::sheets::SchematicSheet::empty(reference.id, reference.name.clone());
+        if current_sheet {
+            let mut ranges =
+                sheet.annotation_ranges.take().ok_or_else(|| format!("{}: sheet format 18 requires annotation_ranges", reference.file))?;
+            if ranges.is_empty() {
+                return Err(format!("{}: sheet format 18 requires a nonempty annotation_ranges list", reference.file));
+            }
+            crate::annotation::ranges::check(&ranges).map_err(|error| format!("{}: {error}", reference.file))?;
+            ranges.sort_unstable_by(|a, b| a.prefix.cmp(&b.prefix));
+            metadata.annotation_ranges = Arc::new(ranges);
+        } else if sheet.annotation_ranges.is_some() {
+            return Err(format!("{}: annotation_ranges requires sheet format 18", reference.file));
+        }
         metadata.page =
             sheet.page.clone().map(crate::sheets::page::Page::try_from).transpose().map_err(|error| format!("{}: {error}", reference.file))?;
         if let Some(parameters) = sheet.parameters.take() {
@@ -1701,6 +1720,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 page: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.page,
                 parameters: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.parameters.clone(),
                 texts: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.texts.clone(),
+                annotation_ranges: hierarchy_sheets
+                    .iter()
+                    .find(|s| s.sheet_id == reference.id)
+                    .ok_or("missing hierarchy sheet")?
+                    .annotation_ranges
+                    .clone(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1931,7 +1956,7 @@ impl Versioned for InstancesDocument {
 }
 
 impl Versioned for SheetDocument {
-    const NEWEST: &'static str = SHEET_PIN_FORMAT;
+    const NEWEST: &'static str = RANGES_SHEET_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2970,8 +2995,15 @@ impl DocumentsEncoder {
     /// Write the current sheet header and continue with its net labels.
     fn write_sheet_header(&mut self) -> Result<(), String> {
         self.cursor = 0;
-        let format = if self.sheet_has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT };
-        sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor], format)?;
+        let sheet = &self.project.sheets[self.sheet_cursor];
+        let format = if !sheet.annotation_ranges.is_empty() {
+            RANGES_SHEET_FORMAT
+        } else if self.sheet_has_parent_pin {
+            SHEET_PIN_FORMAT
+        } else {
+            CURRENT_SHEET_FORMAT
+        };
+        sheet_header(&mut self.bytes, sheet, format)?;
         self.phase = 12;
         Ok(())
     }
@@ -3489,7 +3521,7 @@ fn write_parameters(bytes: &mut Vec<u8>, parameters: &crate::parameters::Paramet
     Ok(())
 }
 
-/// Begin a sheet in the selected format, retaining any authored paper and its parameters.
+/// Begin a sheet in the selected format, retaining any authored paper, parameters and ranges.
 /// Bus labels use the existing `net_labels` array.
 fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet, format: &str) -> Result<(), String> {
     write!(bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n", sheet.sheet_id).map_err(|e| e.to_string())?;
@@ -3499,8 +3531,27 @@ fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet, form
     } else if !sheet.parameters.is_empty() {
         return Err("sheet parameters require paper".into());
     }
+    write_annotation_ranges(bytes, &sheet.annotation_ranges)?;
     bytes.extend_from_slice(b"  \"net_labels\": [\n");
     Ok(())
+}
+
+/// Write non-empty validated annotation ranges into a sheet header.
+fn write_annotation_ranges(bytes: &mut Vec<u8>, ranges: &[crate::annotation::ranges::Range]) -> Result<(), String> {
+    if !ranges.is_empty() {
+        crate::annotation::ranges::check(ranges)?;
+        writeln!(bytes, "  \"annotation_ranges\": {},", json(&ranges)?).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Other sheet bytes are unchanged by a range-only edit. The alternative tags currently
+/// have equal widths; fail compilation if a future format makes the line delta insufficient.
+pub(crate) fn annotation_range_bytes(ranges: &[crate::annotation::ranges::Range]) -> Result<usize, String> {
+    const { assert!(RANGES_SHEET_FORMAT.len() == SHEET_PIN_FORMAT.len() && RANGES_SHEET_FORMAT.len() == CURRENT_SHEET_FORMAT.len()) };
+    let mut bytes = Vec::new();
+    write_annotation_ranges(&mut bytes, ranges)?;
+    Ok(bytes.len())
 }
 
 #[cfg(test)]

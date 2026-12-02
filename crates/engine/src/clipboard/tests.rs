@@ -60,6 +60,77 @@ fn portable_copy_paste_is_atomic_and_offline() {
     crate::assert_same_content(&after, &target.snapshot().unwrap());
 }
 
+/// Preserve only shares a displayed slot when neither claimant uses a saved range.
+#[test]
+fn preserve_paste_rejects_a_ranged_slot_from_either_direction() {
+    use crate::annotation::{PREVIEW, ranges};
+    let mut source = fixture();
+    let symbol = source.project().unwrap().symbols()[1].id();
+    source
+        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R100_B","value":"fixture","expected_revision":source.revision()}))
+        .unwrap();
+    assert_eq!(source.project().unwrap().components().last().unwrap().reference_number, 2);
+    let copied = source.execute(COPY, &json!({"items":Selection::one_symbol(symbol),"expected_revision":source.revision()})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap();
+    for ranged_existing in [Some(true), Some(false), None] {
+        let mut target = Session::default();
+        target.apply("project.new", &json!({})).unwrap();
+        let root = target.project().unwrap().sheet_target().id();
+        target.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Paste here","expected_revision":target.revision()})).unwrap();
+        let paste_sheet = target.project().unwrap().sheets().last().unwrap().target.id();
+        let place = |target: &mut Session, sheet| {
+            target
+                .apply(PLACE_SYMBOL, &json!({"sheet":sheet,"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":target.revision()}))
+                .unwrap();
+            target.project().unwrap().for_sheet(crate::SheetTarget { project: target.project().unwrap().id(), sheet }).unwrap().symbols()[0].id()
+        };
+        let rename = |target: &mut Session, sheet, symbol, reference| {
+            target
+                .apply(
+                    crate::SET_SYMBOL_FIELDS,
+                    &json!({"sheet":sheet,"symbol":symbol,"reference":reference,"value":"fixture","expected_revision":target.revision()}),
+                )
+                .unwrap();
+        };
+        let existing = place(&mut target, root);
+        rename(&mut target, root, existing, "R100_A");
+        assert_eq!(target.project().unwrap().components().next().unwrap().reference_number, 1);
+        let (sheet, prefix) = match ranged_existing {
+            Some(true) => (root, "R"),
+            Some(false) => (paste_sheet, "R"),
+            None => (root, "C"),
+        };
+        target
+            .apply(ranges::SET, &json!({"sheet":sheet,"ranges":[{"prefix":prefix,"start":100,"end":101}],"expected_revision":target.revision()}))
+            .unwrap();
+        let before = target.snapshot().unwrap();
+        let revision = target.revision();
+        let paste = json!({"text":text,"sheet":paste_sheet,"references":"preserve","x_nm":0,"y_nm":0,"expected_revision":revision});
+        if ranged_existing.is_some() {
+            assert!(
+                matches!(target.apply(PASTE, &paste), Err(CommandError::InvalidParams(message)) if message.contains("number 100 is already in use for R"))
+            );
+            assert_eq!(target.revision(), revision);
+            assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+
+            // An already-authored pair with the same displayed number also blocks fill-gaps.
+            let second = place(&mut target, paste_sheet);
+            rename(&mut target, paste_sheet, second, "R100_B");
+            for params in [json!({}), json!({"sheet":root}), json!({"sheet":paste_sheet})] {
+                let preview = target.execute(PREVIEW, &params).unwrap();
+                assert_eq!(preview["annotation_preview"]["errors"], json!([{"code":"ranged_slot_collision","prefix":"R","number":100}]));
+                assert!(
+                    matches!(target.apply(crate::annotation::APPLY, &json!({"token":preview["token"]})), Err(CommandError::Unavailable(message)) if message.contains("preview errors"))
+                );
+            }
+        } else {
+            target.apply(PASTE, &paste).unwrap();
+            let preview = target.execute(PREVIEW, &json!({})).unwrap();
+            assert_eq!(preview["annotation_preview"]["errors"], json!([]));
+        }
+    }
+}
+
 /// Group catalogs and memberships stay project-owned for both selected and unrelated parts;
 /// Copy/Cut remain portable, Paste does not inherit groups, and Undo restores source membership.
 #[test]

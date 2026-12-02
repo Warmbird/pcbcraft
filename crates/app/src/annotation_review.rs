@@ -3,7 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Dialog, PcbApp, ViewId, editor_view::DocumentTarget};
 use pcbcraft_chrome::{controls, pcb_update as form, properties, shell};
-use pcbcraft_engine::{CommandError, Project, SessionScope, SheetTarget, annotation};
+use pcbcraft_engine::{
+    CommandError, Project, SessionScope, SheetTarget,
+    annotation::{
+        self,
+        ranges::{MAX_RANGES, Range, SET},
+    },
+};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -23,6 +29,63 @@ struct SheetOptions {
     suffix: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RangeDraft {
+    prefix: String,
+    start: String,
+    end: String,
+}
+
+impl From<&Range> for RangeDraft {
+    fn from(range: &Range) -> Self {
+        Self { prefix: range.prefix.clone().unwrap_or_default(), start: range.start.to_string(), end: range.end.to_string() }
+    }
+}
+
+/// Keep unfinished text in the dialog instead of writing invalid ranges to the document.
+fn range_rows(ui: &mut egui::Ui, ranges: &mut Vec<RangeDraft>, editable: bool) -> bool {
+    let mut changed = false;
+    let mut remove = None;
+    for (index, row) in ranges.iter_mut().enumerate() {
+        ui.push_id(index, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                let label = ui.label("Prefix (blank for fallback)");
+                changed |= controls::text(ui, &mut row.prefix).labelled_by(label.id).changed();
+                let label = ui.label("First number");
+                changed |= controls::text(ui, &mut row.start).labelled_by(label.id).changed();
+                let label = ui.label("Last number");
+                changed |= controls::text(ui, &mut row.end).labelled_by(label.id).changed();
+                if controls::enabled_button(ui, editable, "Remove range").clicked() {
+                    remove = Some(index);
+                }
+            });
+        });
+    }
+    if let Some(index) = remove {
+        ranges.remove(index);
+        changed = true;
+    }
+    if controls::enabled_button(ui, editable && ranges.len() < MAX_RANGES, "Add range").clicked() {
+        ranges.push(RangeDraft::default());
+        changed = true;
+    }
+    changed
+}
+
+/// Translate draft text to the typed engine contract. Bounds and uniqueness are checked by the command.
+fn authored_ranges(rows: &[RangeDraft]) -> Result<Vec<Range>, String> {
+    let number = |value: &str| value.trim().parse().map_err(|_| "Enter a whole number for each range bound.".to_owned());
+    rows.iter()
+        .map(|row| {
+            Ok(Range {
+                prefix: (!row.prefix.trim().is_empty()).then(|| row.prefix.trim().to_owned()),
+                start: number(&row.start)?,
+                end: number(&row.end)?,
+            })
+        })
+        .collect()
+}
+
 /// One opened review. The engine owns the proposal and its token; this keeps only the
 /// opening, the chosen scope/options and the frozen report, so a reopened project revives nothing.
 #[derive(Debug)]
@@ -36,6 +99,9 @@ pub(super) struct Edit {
     origin: usize,
     renumber: bool,
     sheets: Vec<SheetOptions>,
+    ranges: Vec<RangeDraft>,
+    saved_ranges: Vec<RangeDraft>,
+    confirm_discard: bool,
     review: Option<Review>,
     /// Number of parts renamed by this review's successful Apply.
     applied: Option<usize>,
@@ -45,6 +111,11 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// Whether the current sheet's saved-range editor has no unsaved local edits.
+    fn ranges_saved(&self) -> bool {
+        self.sheet.is_none() || self.ranges == self.saved_ranges
+    }
+
     /// Refresh sheet names and order from `project`, preserving any entered starts and suffixes.
     fn sync_sheets(&mut self, project: &Project) {
         let mut entered: BTreeMap<Uuid, (String, String)> = self.sheets.drain(..).map(|sheet| (sheet.id, (sheet.start, sheet.suffix))).collect();
@@ -56,11 +127,18 @@ impl Edit {
                 SheetOptions { id, name: sheet.name.to_owned(), start, suffix }
             })
             .collect();
-        if let Some((target, name)) = &mut self.sheet
-            && let Some(sheet) = project.sheets().find(|sheet| sheet.target == *target)
-        {
-            name.clear();
-            name.push_str(sheet.name);
+        if let Some((target, name)) = &mut self.sheet {
+            if let Some(sheet) = project.sheets().find(|sheet| sheet.target == *target) {
+                name.clear();
+                name.push_str(sheet.name);
+            }
+            if let Some(sheet) = project.for_sheet(*target) {
+                let live: Vec<_> = sheet.annotation_ranges().iter().map(RangeDraft::from).collect();
+                if self.ranges == self.saved_ranges {
+                    self.ranges.clone_from(&live);
+                }
+                self.saved_ranges = live;
+            }
         }
     }
 
@@ -150,6 +228,9 @@ impl PcbApp {
             origin: 0,
             renumber: false,
             sheets: Vec::new(),
+            ranges: Vec::new(),
+            saved_ranges: Vec::new(),
+            confirm_discard: false,
             review: None,
             applied: None,
             error: None,
@@ -218,7 +299,8 @@ impl PcbApp {
         let reviewed = edit.review.as_ref().is_some_and(|review| context && edit.applied.is_none() && review.revision == revision);
         let stale = context && edit.applied.is_none() && edit.review.is_some() && !reviewed;
         let current = reviewed && edit.review.as_ref().is_some_and(|review| !review.refused);
-        let can_apply = current && !read_only && edit.review.as_ref().is_some_and(|review| review.renames > 0 && review.errors == 0);
+        let ranges_saved = edit.ranges_saved();
+        let can_apply = current && ranges_saved && !read_only && edit.review.as_ref().is_some_and(|review| review.renames > 0 && review.errors == 0);
         if stale != edit.stale {
             edit.stale = stale;
             // An edit made outside the dialog changes the status; show it before the next click.
@@ -229,11 +311,24 @@ impl PcbApp {
         let mut origin = edit.origin;
         let mut renumber = edit.renumber;
         let mut text_changed = false;
+        let mut ranges_changed = false;
+        let mut save_ranges = false;
+        let mut keep = false;
+        let mut discard = false;
         let mut again = false;
         let response = form::review_form(ctx, "annotation_review", "Annotate Schematic", "Annotate", can_apply, true, |ui| {
             if !context {
                 ui.label("The project changed. Close this review and open Annotate again.");
                 return;
+            }
+            let space = pcbcraft_chrome::Tokens::get().space_8;
+            if edit.confirm_discard {
+                ui.label("Discard unsaved sheet range edits? Saved ranges will not be changed.");
+                ui.horizontal(|ui| {
+                    keep = controls::button(ui, "Keep editing").clicked();
+                    discard = controls::button(ui, "Discard unsaved ranges").clicked();
+                });
+                ui.add_space(space);
             }
             ui.strong("Scope");
             let sheet_label = edit.sheet.as_ref().map(|(_, name)| format!("Current sheet: {name}"));
@@ -242,7 +337,6 @@ impl PcbApp {
                 options.push((true, "sheet", label.as_str()));
             }
             properties::named_tabs(ui, &mut sheet_scope, &options, "annotation_review:scope");
-            let space = pcbcraft_chrome::Tokens::get().space_8;
             ui.add_space(space);
             choose(ui, "Order", &mut order, ORDERS);
             choose(ui, "Reference point", &mut origin, ORIGINS);
@@ -262,19 +356,33 @@ impl PcbApp {
                 changed
             })
             .unwrap_or(false);
+            if edit.sheet.is_some() {
+                ranges_changed = controls::collapsing(ui, "saved_annotation_ranges", "Current sheet's saved ranges", false, None, |ui| {
+                    ui.label("These ranges are inherited by child sheets unless overridden.");
+                    let changed = range_rows(ui, &mut edit.ranges, !read_only);
+                    let can_save = context && !read_only && edit.ranges != edit.saved_ranges;
+                    save_ranges = controls::enabled_button(ui, can_save, "Save sheet ranges").clicked();
+                    changed
+                })
+                .unwrap_or(false);
+            }
             ui.add_space(space);
             // One status row above the report, always present, so a changed state never
             // moves the report or pushes the reason out of the bounded body.
+            let ranges_saved = edit.ranges_saved();
             ui.horizontal(|ui| {
-                again = controls::named_button(ui, true, "Preview again", "annotation_review:preview_again").clicked();
-                match (&edit.error, &edit.review) {
-                    (Some(error), _) => {
+                again = controls::named_button(ui, ranges_saved, "Preview again", "annotation_review:preview_again").clicked();
+                match (&edit.error, ranges_saved, &edit.review) {
+                    (Some(error), _, _) => {
                         ui.label(shell::error(error));
                     }
-                    (None, Some(review)) => {
+                    (None, false, _) => {
+                        ui.label("Save the sheet ranges before previewing annotation.");
+                    }
+                    (None, true, Some(review)) => {
                         ui.label(status(review, edit.applied, stale, read_only));
                     }
-                    (None, None) => {
+                    (None, true, None) => {
                         ui.label("Settings changed. Preview again before annotating.");
                     }
                 }
@@ -287,8 +395,44 @@ impl PcbApp {
                 }
             }
         });
-        if response.close {
+        if discard {
             self.repaint_editors(ctx);
+            return;
+        }
+        if keep {
+            edit.confirm_discard = false;
+        } else if response.close {
+            if !context || edit.ranges_saved() {
+                self.repaint_editors(ctx);
+                return;
+            }
+            edit.confirm_discard = true;
+            self.dialog = Dialog::Annotate(edit);
+            self.repaint_editors(ctx);
+            return;
+        }
+        if save_ranges && context && !read_only && let Some((target, _)) = edit.sheet {
+            let saved = authored_ranges(&edit.ranges).and_then(|ranges| {
+                self.session
+                    .apply(SET, &json!({"sheet": target.id(), "ranges": ranges, "expected_revision": revision}))
+                    .map_err(|error| error.to_string())
+            });
+            match saved {
+                Ok(_) => {
+                    self.views.sync(&self.session);
+                    edit.saved_ranges.clone_from(&edit.ranges);
+                    edit.confirm_discard = false;
+                    edit.error = None;
+                    self.preview_annotation(&mut edit);
+                }
+                Err(error) => {
+                    edit.review = None;
+                    edit.applied = None;
+                    edit.error = Some(error);
+                }
+            }
+            self.repaint_editors(ctx);
+            self.dialog = Dialog::Annotate(edit);
             return;
         }
         if sheet_scope != edit.sheet_scope || order != edit.order || origin != edit.origin || renumber != edit.renumber {
@@ -296,17 +440,25 @@ impl PcbApp {
             edit.order = order;
             edit.origin = origin;
             edit.renumber = renumber;
-            again = true;
+            if edit.ranges_saved() {
+                again = true;
+            } else {
+                edit.review = None;
+                edit.applied = None;
+            }
         }
-        if text_changed {
+        if text_changed || ranges_changed {
             edit.review = None;
             edit.applied = None;
             edit.error = None;
+            if ranges_changed {
+                edit.confirm_discard = false;
+            }
         }
-        if context && again {
+        if context && again && edit.ranges_saved() {
             self.preview_annotation(&mut edit);
             self.repaint_editors(ctx);
-        } else if response.primary && can_apply && !text_changed {
+        } else if response.primary && can_apply && !text_changed && !ranges_changed {
             self.apply_annotation(&mut edit);
             self.views.sync(&self.session);
             self.repaint_editors(ctx);
@@ -382,9 +534,46 @@ fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
         rows_by_part.get(id).copied()
     };
     for error in errors {
+        let sheet_name = |id: &Value| id.as_str().and_then(|id| names.get(id).copied()).unwrap_or("Schematic");
+        let sheet_label = sheet_name(&error["sheet"]);
+        if error["code"] == "more_range_overlaps" {
+            report.insert(0, message(form::Kind::Error, "More range overlaps are not shown. Fix the listed ranges and preview again.".into()));
+            continue;
+        }
         report.push(message(
             form::Kind::Error,
             match error["code"].as_str() {
+                Some("range_overlap") => {
+                    let describe = |i: usize| {
+                        let name = sheet_name(&error["sheets"][i]);
+                        let prefix = error["prefixes"][i].as_str().unwrap_or("fallback");
+                        format!("{name} ({prefix} {}–{})", error["bounds"][i][0], error["bounds"][i][1])
+                    };
+                    let left = describe(0);
+                    let right = describe(1);
+                    if error["relation"] == "not_contained" {
+                        format!("{left} overlaps {right}, but the child range is not contained in its ancestor's range.")
+                    } else {
+                        format!("Saved ranges overlap: {left} and {right}.")
+                    }
+                }
+                Some("range_policy_conflict") => format!(
+                    "{} has units on {} and {} that use different saved numbering ranges.",
+                    error["part_instance"].as_str().unwrap_or("A part"),
+                    sheet_name(&error["sheets"][0]),
+                    sheet_name(&error["sheets"][1]),
+                ),
+                Some("ranged_suffix_starts_with_digit") => format!("{sheet_label}: a suffix for a saved range cannot start with a digit."),
+                Some("outside_range") => {
+                    format!("{sheet_label}: {} is outside its saved range ({}–{}).", text(error, "reference"), error["start"], error["end"])
+                }
+                Some("range_full") => format!("{sheet_label}: no free designator in range {}–{}.", error["start"], error["end"]),
+                Some("start_outside_range") => format!("{sheet_label}: start {} is not available in the saved numbering range.", error["start"]),
+                Some("ranged_slot_collision") => format!(
+                    "More than one reference uses {}{}; a saved range requires that number to be unique.",
+                    error["prefix"].as_str().unwrap_or_default(),
+                    error["number"],
+                ),
                 Some("duplicate_reference") => {
                     let ids = error["part_instances"].as_array().map(Vec::as_slice).unwrap_or_default();
                     let mut matched: Vec<(usize, &Value)> = ids.iter().filter_map(|id| id.as_str().and_then(&lookup)).collect();

@@ -433,8 +433,10 @@ and review again after a concurrent edit.
 Inspection reports `designator_locked` even when false.
 **Analyze → Annotate** and [`annotate.preview`/`annotate.apply`](schematic/annotation.md)
 respect this lock when filling placeholders or renumbering unlocked parts, and report
-locked placeholders that stay unnumbered. There is no separate unit-letter lock. See the
-[storage contract](formats/native-project-storage.md#designator-locks).
+locked placeholders that stay unnumbered. To set persistent numbering limits, expand
+**Current sheet's saved ranges**, add an inclusive first and last number (and optionally a
+prefix), then choose **Save sheet ranges** before previewing again. There is no separate
+unit-letter lock. See the [storage contract](formats/native-project-storage.md#designator-locks).
 
 ### Complete loose packages
 

@@ -131,13 +131,16 @@
 - **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project or the current
   sheet, with ordering, reference point, renumbering and per-sheet numbering controls, listing proposed designators
   and diagnostics and applying them as one undo step.
+- [Saved per-sheet numbering ranges](../schematic/annotation.md#saved-numbering-ranges) (`annotate.set_sheet_ranges`
+  and **Current sheet's saved ranges** in **Analyze → Annotate**) constrain annotation, placement and paste. Child
+  sheets inherit the nearest matching policy.
 - [Placed footprints follow new designators](../schematic/annotation.md#what-changes-on-an-existing-pcb)
   without an Update PCB step.
 
 ### Remaining scope
 
-- Selection and sheet-set scope, duplicate repair, repeated block occurrences, ranges and board-position annotation
-  remain in [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
+- Selection and sheet-set scope, duplicate repair, repeated block occurrences, per-occurrence ranges and board-position
+  annotation remain in [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
 
 ## Sheet split
 

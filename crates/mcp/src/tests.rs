@@ -439,6 +439,39 @@ fn sheet_text_commands_are_shared_with_mcp() {
     assert_eq!(session.project().unwrap().texts()[0].text, "TP1");
 }
 
+/// A ranged review through shared MCP dispatch is read-only and bound to the policy revision.
+#[test]
+fn annotation_sheet_ranges_are_discoverable_and_revision_bound_in_mcp() {
+    use pcbcraft_engine::annotation::{APPLY, PREVIEW, ranges::SET};
+
+    assert!(pcbcraft_engine::command(SET).is_some());
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let sheet = s.project().unwrap().sheet_target().id();
+    s.apply(PLACE_RESISTOR, &json!({"sheet":sheet,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let execute = |s: &mut Session, command, params| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":params,"inspect":false}))
+    };
+    let revision = s.revision();
+    let bounds: Value = serde_json::from_str(r#"[{"start":1e2,"end":199.0}]"#).unwrap();
+    execute(&mut s, SET, json!({"sheet":sheet,"ranges":bounds,"expected_revision":revision})).unwrap();
+    assert_eq!(s.inspect()["project"]["sheets"][0]["annotation_ranges"], json!([{"start":100,"end":199}]));
+    let revision = s.revision();
+    let before = s.snapshot().unwrap();
+    let refused = execute(&mut s, SET, json!({"sheet":sheet,"ranges":[{"prefix":null,"start":200,"end":299}],"expected_revision":revision}));
+    assert_eq!(refused.unwrap_err().code(), "invalid_params");
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    let review = execute(&mut s, PREVIEW, json!({"options":{"renumber_unlocked":true}})).unwrap();
+    assert_eq!(review["revision"], revision);
+    assert_eq!(review["annotation_preview"]["rows"][0]["proposed"], "R100");
+    assert!(review.get("project").is_none());
+    execute(&mut s, SET, json!({"sheet":sheet,"ranges":[{"start":200,"end":299}],"expected_revision":revision})).unwrap();
+    let stale = execute(&mut s, APPLY, json!({"token":review["token"]})).unwrap_err();
+    assert_eq!(stale.code(), "stale_revision");
+    assert_eq!(s.project().unwrap().components().next().unwrap().reference(), "R1");
+    assert_eq!(s.inspect()["project"]["sheets"][0]["annotation_ranges"], json!([{"start":200,"end":299}]));
+}
 /// Shared MCP dispatch preserves focused query data with inspect:false and uses the same edit.
 #[test]
 fn no_connect_commands_and_focused_check_are_shared_with_mcp() {

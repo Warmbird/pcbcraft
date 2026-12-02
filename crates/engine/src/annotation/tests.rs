@@ -104,7 +104,7 @@ fn annotation_preview_reports_duplicates_across_scope_without_repairing_them() {
     let options = Options::default();
     let mut targets = targets(project, Some(second), &options);
     targets[0].part = &duplicate;
-    let report = serde_json::to_value(plan(&targets, [first, &duplicate].into_iter(), &options)).unwrap();
+    let report = serde_json::to_value(plan(project, &targets, [first, &duplicate].into_iter(), &options)).unwrap();
     assert_eq!(report["errors"], json!([{"code":"duplicate_reference","reference":"R1","part_instances":[first.id(),duplicate.id()]}]));
     assert_eq!(report["rows"][0]["current"], "R1");
     assert_eq!(report["rows"][0]["proposed"], "R1");
@@ -207,6 +207,11 @@ pub(crate) struct Work {
     pub(super) stale_units: usize,
     pub(super) stale_part_keys: usize,
     pub(super) stale_parts: usize,
+    pub(crate) range_pools: usize,
+    pub(crate) range_pool_descendants: usize,
+    pub(super) range_sheet_pairs: usize,
+    pub(super) range_rule_pairs: usize,
+    pub(super) range_native_encodes: usize,
     pub(crate) preparations: usize,
     pub(crate) presentation_parts: usize,
     pub(crate) invalidated_sheets: usize,
@@ -246,7 +251,7 @@ fn large_annotation_fixture() -> (Session, SheetTarget, String) {
 }
 
 /// Count only the shared command under test, not fixture work or surrounding checks.
-fn measure_work<T>(run: impl FnOnce() -> T) -> (T, Work) {
+pub(crate) fn measure_work<T>(run: impl FnOnce() -> T) -> (T, Work) {
     WORK.set(Some(Work::default()));
     let result = run();
     (result, WORK.take().unwrap())
@@ -377,6 +382,10 @@ fn annotation_apply_token_renames_only_parts_reviewed_on_its_sheet() {
 fn annotation_preview_stops_at_the_reference_number_limit() {
     let mut reserved = BTreeSet::new();
     let mut cursor = MAX_REFERENCE_NUMBER;
-    assert_eq!(reserve_reference("R", "", &mut cursor, false, &mut reserved), Ok(Some(format!("R{MAX_REFERENCE_NUMBER}"))));
-    assert_eq!(reserve_reference("R", "", &mut cursor, false, &mut reserved), Ok(None));
+    let pool = || Pool { limit: MAX_REFERENCE_NUMBER, children: &[], slots: None };
+    assert_eq!(
+        reserve_reference("R", "", &mut cursor, false, pool(), &mut reserved),
+        Ok(Some((MAX_REFERENCE_NUMBER, format!("R{MAX_REFERENCE_NUMBER}"))))
+    );
+    assert_eq!(reserve_reference("R", "", &mut cursor, false, pool(), &mut reserved), Ok(None));
 }

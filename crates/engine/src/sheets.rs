@@ -52,6 +52,8 @@ pub struct SchematicSheet {
     pub(crate) parameters: Arc<crate::parameters::Parameters>,
     /// Free text notes in ascending identity order; they carry no electrical meaning.
     pub(crate) texts: Arc<Vec<crate::sheet_text::Text>>,
+    /// Authored reference-number pools on this sheet; an empty list inherits from the parent.
+    pub(crate) annotation_ranges: Arc<Vec<crate::annotation::ranges::Range>>,
 }
 
 impl SchematicSheet {
@@ -75,6 +77,7 @@ impl SchematicSheet {
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            annotation_ranges: Arc::default(),
         }
     }
 

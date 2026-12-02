@@ -82,6 +82,61 @@
         "type": "object"
       }
     },
+    "annotate.set_sheet_ranges": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ranges": {
+            "description": "Start must not exceed end. Each prefix, including the fallback (omitted prefix), can appear only once.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "end": {
+                  "maximum": 1000000,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "prefix": {
+                  "maxLength": 4,
+                  "minLength": 1,
+                  "not": {
+                    "pattern": "[^A-Z]"
+                  },
+                  "type": "string"
+                },
+                "start": {
+                  "maximum": 1000000,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "start",
+                "end"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "ranges",
+          "sheet"
+        ],
+        "type": "object"
+      }
+    },
     "edit.redo": {
       "params": {
         "additionalProperties": false,

@@ -24,6 +24,8 @@ const FORMAT: &str = "pcbcraft-clipboard/1";
 const HIERARCHY_FORMAT: &str = "pcbcraft-clipboard/2";
 const DESIGNATOR_LOCK_FORMAT: &str = "pcbcraft-clipboard/3";
 const NPTH_FORMAT: &str = "pcbcraft-clipboard/6";
+const RANGES_FORMAT: &str = "pcbcraft-clipboard/16";
+
 const SLOT_FORMAT: &str = "pcbcraft-clipboard/7";
 const RATED_PART_FORMAT: &str = "pcbcraft-clipboard/8";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/10";
@@ -255,14 +257,17 @@ impl Fragment {
     /// ranges and slots. These feature envelopes permit locks and use flat scope when
     /// `root_sheet` is omitted or null. All versions reject board owners, orphan scope and
     /// invalid records before destination edits or identity allocation.
+    /// Version 16 requires saved ranges on copied child sheets and can carry earlier features.
     pub fn from_text(text: &str) -> Result<Self, CommandError> {
         if text.len() > MAX_BYTES {
             return Err(invalid("clipboard exceeds the 8 MiB limit"));
         }
         let envelope: Envelope =
             serde_json::from_str(text).map_err(|_| invalid("Clipboard does not contain a supported PCBcraft design fragment."))?;
-        let lock_capable =
-            matches!(envelope.format.as_str(), DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT);
+        let lock_capable = matches!(
+            envelope.format.as_str(),
+            DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT | RANGES_FORMAT
+        );
         if !(lock_capable || matches!(envelope.format.as_str(), FORMAT | HIERARCHY_FORMAT))
             || envelope.kind != "schematic"
             || !crate::wire::valid_point(&envelope.anchor)
@@ -271,13 +276,21 @@ impl Fragment {
         }
         let documents = envelope.documents.into_iter().map(|(path, text)| (path, text.into_bytes())).collect();
         let project = crate::persistence::decode_documents(&documents).map_err(invalid)?;
+        let has_ranges = crate::annotation::ranges::has_ranges(&project);
+        if (envelope.format == RANGES_FORMAT) != has_ranges {
+            return Err(invalid(if has_ranges {
+                "Saved annotation ranges require clipboard format 16."
+            } else {
+                "Clipboard format 16 requires saved annotation ranges."
+            }));
+        }
         let has_locks = project.components.values().any(|part| part.designator_locked);
         if (envelope.format == DESIGNATOR_LOCK_FORMAT && !has_locks) || (has_locks && !lock_capable) {
             return Err(invalid(
-                "Designator locks require clipboard format 3, 6, 7, 8 or 10, and format 3 requires at least one locked part instance.",
+                "Designator locks require clipboard format 3, 6, 7, 8, 10 or 16, and format 3 requires at least one locked part instance.",
             ));
         }
-        let hierarchical = envelope.format == HIERARCHY_FORMAT || (lock_capable && envelope.root_sheet.is_some());
+        let hierarchical = matches!(envelope.format.as_str(), HIERARCHY_FORMAT | RANGES_FORMAT) || (lock_capable && envelope.root_sheet.is_some());
         let project = if hierarchical {
             let root =
                 envelope.root_sheet.filter(|id| !id.is_nil()).ok_or_else(|| invalid("hierarchy clipboard needs an explicit root sheet UUID"))?;
@@ -292,9 +305,12 @@ impl Fragment {
             }
             project
         };
+        if !project.annotation_ranges().is_empty() {
+            return Err(invalid("Clipboard root geometry cannot carry sheet annotation ranges."));
+        }
         let fragment = Self { project, anchor: envelope.anchor, cut_sheets: envelope.cut_sheets };
         if envelope.format != fragment.native_format(hierarchical) {
-            return Err(invalid("clipboard format does not match its pinned footprint holes or device supply ranges"));
+            return Err(invalid("clipboard format does not match its pinned footprint holes, device supply ranges or saved annotation ranges"));
         }
         fragment.validate_scope(hierarchical)?;
         Ok(fragment)
@@ -319,6 +335,9 @@ impl Fragment {
 
     /// Use the schematic envelope for the copied ratings, holes, locks and hierarchy.
     fn native_format(&self, hierarchical: bool) -> &'static str {
+        if crate::annotation::ranges::has_ranges(&self.project) {
+            return RANGES_FORMAT;
+        }
         match (self.has_rated_parts(), self.hole_content()) {
             (true, HoleContent::Slot) => RATED_SLOT_FORMAT,
             (true, _) => RATED_PART_FORMAT,
@@ -332,6 +351,7 @@ impl Fragment {
 
     /// Serialize just the fragment; no paths, credentials, unused definitions or source files travel.
     /// Feature envelopes preserve ratings and hole definitions, including their combination.
+    /// Saved annotation ranges on descendant sheets select format 16.
     pub fn to_text(&self) -> Result<String, CommandError> {
         let documents = crate::persistence::encode_documents(self.project.clone())
             .map_err(invalid)?
@@ -390,7 +410,8 @@ impl Fragment {
         if self.has_hierarchy() {
             return self.placed_hierarchy(destination, at, first_id, options);
         }
-        let (mut next, selected, introduced_lock) = self.placed_with_parts(destination, at, first_id, options, &mut BTreeMap::new())?;
+        let (mut next, selected, introduced_lock) =
+            self.placed_with_parts(destination, at, first_id, options, &mut BTreeMap::new(), &BTreeMap::new())?;
         if introduced_lock {
             next.prepare_designator_metadata().map_err(invalid)?;
         }
@@ -406,6 +427,7 @@ impl Fragment {
         first_id: u64,
         options: &PasteOptions,
         shared_parts: &mut BTreeMap<u64, u64>,
+        part_ranges: &BTreeMap<u64, crate::annotation::ranges::PartRange>,
     ) -> Result<(Project, Selection, bool), CommandError> {
         if options.reuse_sheets {
             return Err(invalid("flat fragments have no child sheets to relocate"));
@@ -429,16 +451,36 @@ impl Fragment {
         let mut junctions = BTreeMap::new();
         let mut labels = BTreeMap::new();
         let mut used_references: BTreeSet<_> = destination.components.values().map(|c| c.reference.clone()).collect();
-        let mut next_references = BTreeMap::<String, usize>::new();
+        use crate::annotation::ranges;
+        let has_ranges = ranges::has_ranges(&next);
+        let mut next_references = BTreeMap::<String, ranges::UnrangedNumbers>::new();
+        let mut ranged_numbers: BTreeMap<String, BTreeMap<_, Option<ranges::PlacementNumbers>>> = BTreeMap::new();
         let mut pinned = BTreeMap::new();
         for component in destination.components.values() {
             let prefix = component.definition.reference_prefix.clone();
-            let maximum = next_references.entry(prefix).or_default();
-            *maximum = (*maximum).max(component.reference_number);
+            if !options.preserve_references {
+                next_references.entry(prefix).or_insert_with(|| ranges::UnrangedNumbers::new(has_ranges)).observe(component.reference_number);
+            }
             let d = &component.definition;
             pinned.insert((d.library.clone(), d.id.clone(), d.revision()), d);
         }
         let retained_parts: BTreeSet<_> = shared_parts.keys().copied().collect();
+        let mut slots = if has_ranges {
+            let memberships = next.sheets.iter().flat_map(|sheet| sheet.symbols.iter().map(|unit| (sheet.sheet_id, unit.component)));
+            let mut policies = ranges::part_ranges(&next, memberships, &next.components);
+            // Units copied on a prior sheet may not yet include the unit that supplies its pool.
+            policies.extend(shared_parts.iter().filter_map(|(source, dest)| part_ranges.get(source).map(|policy| (*dest, *policy))));
+            let mut slots = ranges::SlotClaims::default();
+            for component in next.components.values() {
+                if let Some((prefix, number)) = ranges::displayed_slot(component.reference()) {
+                    let ranged = ranges::claims_range(component, prefix, policies.get(&component.ordinal).copied());
+                    slots.record(prefix, number, ranged);
+                }
+            }
+            Some(slots)
+        } else {
+            None
+        };
         let mut introduced_lock = false;
         for component in self.project.components.values() {
             if let Some(id) = shared_parts.get(&component.ordinal) {
@@ -458,23 +500,71 @@ impl Fragment {
             shared_parts.insert(component.ordinal, id);
             let mut copy = component.clone();
             copy.ordinal = id;
+            let prefix = copy.definition.reference_prefix();
+            let numbers = if has_ranges {
+                let sheet = ranges::require_owner(part_ranges.get(&component.ordinal).copied(), component)?.unwrap_or_else(|| next.sheet_target());
+                ranged_numbers
+                    .entry(prefix.to_owned())
+                    .or_default()
+                    .entry(sheet.sheet)
+                    .or_insert_with(|| ranges::PlacementNumbers::new(&next, sheet, prefix))
+                    .as_mut()
+            } else {
+                None
+            };
+            let numbers_were_ranged = numbers.is_some();
             if options.preserve_references {
                 if !used_references.insert(copy.reference.clone()) {
                     return Err(invalid(format!("reference {} already exists", copy.reference)));
                 }
+                if let Some(slots) = &mut slots
+                    && let Some((shown_prefix, shown)) = crate::annotation::ranges::displayed_slot(&copy.reference)
+                {
+                    let ranged = numbers_were_ranged && shown_prefix == prefix;
+                    if !slots.allows(shown_prefix, shown, ranged) {
+                        return Err(invalid(format!("number {shown} is already in use for {shown_prefix}")));
+                    }
+                    slots.record(shown_prefix, shown, ranged);
+                }
+                if let Some(numbers) = numbers {
+                    copy.reference_number = numbers.preserve(prefix, &copy.reference, copy.reference_number)?;
+                }
+            } else if let Some(numbers) = numbers {
+                (copy.reference_number, copy.reference) = numbers.next(prefix)?;
+                used_references.insert(copy.reference.clone());
             } else {
-                let prefix = &copy.definition.reference_prefix;
-                let number = next_references.entry(prefix.clone()).or_default();
-                *number += 1;
-                while used_references.contains(&format!("{prefix}{number}")) {
-                    *number += 1;
-                }
-                if *number > crate::MAX_REFERENCE_NUMBER {
-                    return Err(invalid("no unused references remain"));
-                }
-                copy.reference_number = *number;
+                let number = next_references
+                    .entry(prefix.to_owned())
+                    .or_insert_with(|| ranges::UnrangedNumbers::new(has_ranges))
+                    .next(|n| {
+                        slots.as_ref().is_none_or(|claims| claims.allows(prefix, n, false)) && !used_references.contains(&format!("{prefix}{n}"))
+                    })
+                    .ok_or_else(|| invalid("no unused references remain"))?;
+                copy.reference_number = number;
                 copy.reference = format!("{prefix}{number}");
                 used_references.insert(copy.reference.clone());
+            }
+            // Another effective owner can have a different pool for this prefix in the same
+            // paste pass. Share each newly allocated number with already initialized pools.
+            if let Some(allocators) = ranged_numbers.get_mut(prefix) {
+                for numbers in allocators.values_mut().flatten() {
+                    numbers.observe_internal(copy.reference_number);
+                }
+            }
+            if let Some((shown_prefix, shown)) = crate::annotation::ranges::displayed_slot(&copy.reference)
+                && let Some(allocators) = ranged_numbers.get_mut(shown_prefix)
+            {
+                for numbers in allocators.values_mut().flatten() {
+                    numbers.observe_slot(shown);
+                }
+            }
+            if !options.preserve_references && numbers_were_ranged {
+                next_references.entry(prefix.to_owned()).or_insert_with(|| ranges::UnrangedNumbers::new(has_ranges)).observe(copy.reference_number);
+                if let Some(slots) = &mut slots
+                    && let Some((shown_prefix, shown)) = ranges::displayed_slot(&copy.reference)
+                {
+                    slots.record(shown_prefix, shown, true);
+                }
             }
             if copy.definition.power_terminal().is_some() && !options.net_name_suffix.is_empty() {
                 copy.value.push_str(&options.net_name_suffix);

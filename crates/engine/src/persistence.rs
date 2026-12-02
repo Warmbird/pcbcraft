@@ -18,9 +18,9 @@ use crate::{
 mod archive;
 pub use archive::ArchiveEncoder;
 mod documents;
-pub(crate) use documents::check_board_document_size;
 #[cfg(test)]
 pub(crate) use documents::historical_documents;
+pub(crate) use documents::{annotation_range_bytes, check_board_document_size};
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
@@ -598,6 +598,9 @@ impl Encoder {
         if project.sheets.iter().any(|sheet| !sheet.parameters.is_empty()) {
             return Err("legacy diagnostic encoding cannot represent sheet parameters; use split documents or a packed archive".into());
         }
+        if project.sheets.iter().any(|sheet| !sheet.annotation_ranges.is_empty()) {
+            return Err("legacy diagnostic encoding cannot represent annotation ranges; use split documents or a packed archive".into());
+        }
         if project.sheets.iter().any(|sheet| sheet.page.is_some()) {
             return Err("legacy diagnostic encoding cannot represent sheet paper; use split documents or a packed archive".into());
         }
@@ -1103,6 +1106,7 @@ fn validate_with_hierarchy(
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            annotation_ranges: Arc::default(),
         }]),
         sheet_index: 0,
         name,

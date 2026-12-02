@@ -1,5 +1,6 @@
 //! Closed sheet-tree capture and composition through the existing flat fragment remapper.
 use super::*;
+use crate::annotation::ranges;
 use crate::{SheetTarget, hierarchy as model, sheets::SchematicSheet};
 use uuid::Uuid;
 
@@ -184,7 +185,7 @@ impl Fragment {
         let mut next = destination.clone();
         let root = destination.sheet_target();
         let mut sheet_map = BTreeMap::from([(self.project.sheet_target().id(), root.id())]);
-        let descendants = descendants(&self.project, &self.project.subsheets)?;
+        let source_descendants = descendants(&self.project, &self.project.subsheets)?;
         let mut labels = BTreeMap::new();
         let mut cursor = first_id.max(destination.allocation_high_water().saturating_add(1));
         if options.reuse_sheets {
@@ -199,14 +200,15 @@ impl Fragment {
                 }
             }
         } else {
-            if next.sheets.len() + descendants.len() > crate::sheets::MAX_SHEETS {
+            if next.sheets.len() + source_descendants.len() > crate::sheets::MAX_SHEETS {
                 return Err(CommandError::CapExceeded("pasted subtree exceeds the 64-sheet limit".into()));
             }
             let mut names: BTreeSet<_> = next.sheets.iter().map(|s| s.sheet_name.to_lowercase()).collect();
             for source in sources.iter().skip(1) {
                 let id = crate::fresh_id()?;
                 sheet_map.insert(source.sheet_id, id);
-                let sheet = next.new_sheet_record(id, unique_sheet_name(&source.sheet_name, &mut names)?)?;
+                let mut sheet = next.new_sheet_record(id, unique_sheet_name(&source.sheet_name, &mut names)?)?;
+                sheet.annotation_ranges = source.annotation_ranges.clone();
                 Arc::make_mut(&mut next.sheets).push(sheet);
             }
         }
@@ -252,6 +254,20 @@ impl Fragment {
                 }
             }
         }
+        let has_ranges = ranges::has_ranges(&next);
+        if has_ranges {
+            // Policy resolution walks parents. Reject malformed links before that walk.
+            next.validate_hierarchy().map_err(invalid)?;
+        }
+        let policies = if has_ranges && !options.reuse_sheets {
+            let memberships = sources
+                .iter()
+                .filter_map(|source| sheet_map.get(&source.sheet_id).map(|&sheet| (sheet, source)))
+                .flat_map(|(sheet, source)| source.symbols.iter().map(move |unit| (sheet, unit.component)));
+            ranges::part_ranges(&next, memberships, &self.project.components)
+        } else {
+            BTreeMap::new()
+        };
         let mut selected = Selection::default();
         let mut introduced_lock = false;
         for (index, source) in sources.iter().enumerate() {
@@ -282,7 +298,8 @@ impl Fragment {
                 policy.quarter_turns = 0;
             }
             let position = if index == 0 { transformed(flat.anchor(), self.anchor, at, options.quarter_turns)? } else { flat.anchor() };
-            let (mut candidate, added, copied_lock) = flat.placed_with_parts(&destination, position, cursor, &policy, &mut shared_parts)?;
+            let (mut candidate, added, copied_lock) =
+                flat.placed_with_parts(&destination, position, cursor, &policy, &mut shared_parts, &policies)?;
             introduced_lock |= copied_lock;
             if source.labels.iter().any(|label| !label.imported_aliases.is_empty()) {
                 let aliases: BTreeMap<_, _> = source
@@ -332,6 +349,26 @@ impl Fragment {
             next.prepare_designator_metadata().map_err(invalid)?;
         }
         let next = validate_candidate(next)?;
+        if has_ranges && options.reuse_sheets {
+            // Relocation retains the current child contents, not the clipboard snapshot.
+            // Include units on those sheets and any other units belonging to the same parts.
+            let moved = descendants(&next, &self.project.subsheets)?;
+            let affected: BTreeSet<_> = shared_parts
+                .values()
+                .copied()
+                .chain(
+                    next.sheets
+                        .iter()
+                        .filter(|sheet| moved.contains(&sheet.sheet_id))
+                        .flat_map(|sheet| sheet.symbols.iter().map(|unit| unit.component)),
+                )
+                .collect();
+            let memberships = next.sheets.iter().flat_map(|sheet| {
+                sheet.symbols.iter().filter(|unit| affected.contains(&unit.component)).map(|unit| (sheet.sheet_id, unit.component))
+            });
+            let policies = ranges::part_ranges(&next, memberships, &next.components);
+            ranges::check_retained_references(&next, &policies)?;
+        }
         Ok((next, selected))
     }
 }

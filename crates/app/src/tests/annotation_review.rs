@@ -369,3 +369,100 @@ fn annotate_short_viewport_keeps_controls_and_close_usable() {
     assert_eq!(h.state().session.revision(), revision);
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// A range draft cannot be previewed or lost silently; saving applies one shared sheet edit
+/// and refreshes the review against the new saved numbering pool.
+#[test]
+fn annotation_dialog_saves_ranges_and_protects_the_unsaved_draft() {
+    let (mut h, _) = fixture();
+    let revision = h.state().session.revision();
+    open(&mut h);
+    click(&mut h, "Current sheet's saved ranges");
+    click(&mut h, "Add range");
+    assert!(h.get_by_label("Preview again").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+    click(&mut h, "Close");
+    click(&mut h, "Keep editing");
+    for (label, value) in [("First number", "100"), ("Last number", "199")] {
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).click();
+        h.run();
+        for ch in value.chars() {
+            let key = match ch {
+                '0' => Key::Num0,
+                '1' => Key::Num1,
+                '9' => Key::Num9,
+                _ => unreachable!(),
+            };
+            h.key_press_modifiers(egui::Modifiers::NONE, key);
+        }
+        h.run();
+    }
+    click(&mut h, "Save sheet ranges");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().annotation_ranges()[0].start, 100);
+    assert!(!h.get_by_label("Preview again").accesskit_node().is_disabled());
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert!(h.state().session.project().unwrap().annotation_ranges().is_empty());
+}
+
+/// Overlaps for two prefixes on one sheet pair must be distinguishable in the review.
+#[test]
+fn annotation_dialog_displays_each_overlapping_prefix_and_its_bounds() {
+    let (mut h, _) = fixture();
+    let session = &mut h.state_mut().session;
+    let mut sheet_ids = session.project().unwrap().sheets().map(|s| s.target.id());
+    let root = sheet_ids.next().unwrap();
+    let peer = sheet_ids.next().unwrap();
+    session.apply("sheet.rename", &json!({"sheet":root,"name":"First","expected_revision":session.revision()})).unwrap();
+    session.apply("sheet.rename", &json!({"sheet":peer,"name":"Second","expected_revision":session.revision()})).unwrap();
+    for (sheet, c, r) in [(root, 100, 200), (peer, 105, 205)] {
+        session
+            .apply(
+                "annotate.set_sheet_ranges",
+                &json!({"sheet":sheet,"expected_revision":session.revision(),
+                    "ranges":[{"prefix":"C","start":c,"end":c+10},{"prefix":"R","start":r,"end":r+10}],
+                }),
+            )
+            .unwrap();
+    }
+    h.run();
+    open(&mut h);
+    h.get_by_label("Saved ranges overlap: First (C 100–110) and Second (C 105–115).");
+    h.get_by_label("Saved ranges overlap: First (R 200–210) and Second (R 205–215).");
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+}
+
+/// Closing an Annotate dialog with an unsaved range draft after the project opening changes
+/// must close immediately rather than trapping the modal open without a discard button.
+#[test]
+fn annotation_dialog_closes_unsaved_range_draft_after_project_change() {
+    for (trigger_confirm, use_escape) in [(false, false), (false, true), (true, false)] {
+        let (mut h, _) = fixture();
+        open(&mut h);
+        click(&mut h, "Current sheet's saved ranges");
+        click(&mut h, "Add range");
+        assert!(h.get_by_label("Preview again").accesskit_node().is_disabled());
+        if trigger_confirm {
+            click(&mut h, "Close");
+            h.get_by_label("Discard unsaved ranges");
+        }
+        // Open a different project behind the modal so annotation_context becomes false.
+        let app = h.state_mut();
+        app.session.apply("project.new", &json!({})).unwrap();
+        app.views.sync(&app.session);
+        h.run();
+        let after_change = h.state().session.snapshot().unwrap();
+        let revision = h.state().session.revision();
+        h.get_by_label("The project changed. Close this review and open Annotate again.");
+        assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+        if use_escape {
+            h.key_press(Key::Escape);
+            h.run();
+        } else {
+            click(&mut h, "Close");
+        }
+        assert!(h.query_by_label("Annotate Schematic").is_none());
+        assert_eq!(h.state().session.revision(), revision);
+        assert!(Arc::ptr_eq(&after_change, &h.state().session.snapshot().unwrap()));
+    }
+}

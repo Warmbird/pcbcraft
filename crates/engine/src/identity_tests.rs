@@ -160,6 +160,7 @@ const RECORDS: &[(&str, &[Form], &str)] = &[
     ("sheets/*:page.at_nm[]", &[Form::Value], "page origin coordinate"),
     ("sheets/*:page.template", &[Form::Owned], "sheet page template"),
     ("sheets/*:parameters", &[Form::Owned], "sheet parameters"),
+    ("sheets/*:annotation_ranges[]", &[Form::Owned], "sheet annotation range"),
     ("sheets/*:symbols[]", &[Form::Counter], "placed symbol unit"),
     ("sheets/*:symbols[].field_layout", &[Form::Owned], "symbol field layout"),
     ("sheets/*:symbols[].field_layout.reference", &[Form::Owned], "reference field placement"),
@@ -330,6 +331,7 @@ fn fixture() -> Session {
     apply(&mut s, parameters::SET, json!({"scope":"project","name":"Revision","value":"B"}));
     apply(&mut s, parameters::SET, json!({"scope":"sheet","sheet":root.id(),"name":"Title","value":"Audit"}));
     apply(&mut s, sheets::page::SET_PAGE, json!({"sheet":root.id(),"paper":"a3","orientation":"landscape"}));
+    apply(&mut s, annotation::ranges::SET, json!({"sheet":root.id(),"ranges":[{"prefix":"R","start":100,"end":199}]}));
     s
 }
 

@@ -38,11 +38,19 @@ carry locks in the native documents. These formats use flat scope when
 UUID. Copy and Cut relocation preserve locks
 under the same scope and authority checks. Earlier envelopes refuse locks instead
 of dropping them. See [clipboard](../schematic/clipboard.md).
+Hierarchical fragments whose copied child sheets have saved annotation ranges
+use `pcbcraft-clipboard/16`, with `pcbcraft-sheet/18` for ranged child sheets.
+The root never carries ranges. A duplicated descendant keeps its local ranges;
+relocation keeps the actual sheet’s current ranges. Format 16 also supports the
+features of earlier schematic envelopes; those envelopes refuse saved ranges.
 
 Default paste creates fresh child UUIDs and numeric object/component/interface
 IDs. Existing names are retained when free, otherwise bounded copy names are
 allocated; names never determine ownership. References renumber by default and
-preservation rejects collisions. A suffix changes copied net labels, interface
+preservation rejects collisions. A multi-unit copy uses one saved range across
+all copied units, including those in duplicated child sheets. Units with no
+applicable range add no constraint; distinct range owners reject the paste.
+A suffix changes copied net labels, interface
 names and power values. Child coordinates remain local; root placement moves
 only selected root geometry. Sheet symbols and hierarchical interfaces retain
 their model-supported orientation, so nonzero group rotation is refused.
@@ -52,7 +60,8 @@ Unselected incident routes remain as dangling routes at their old coordinates,
 including both sides of a removed interface. Paste with `reuse_sheets: true`
 reparents eligible original unparented children from a same-project Cut, retaining
 their current content and identities. It rejects foreign, missing, occupied or
-cyclic ownership and cannot rename current child nets. An earlier Cut flag grants
+cyclic ownership, checks the retained designators of affected parts against the
+new hierarchy's ranges, and cannot rename current child nets. An earlier Cut flag grants
 no authority to bypass live checks. All modes use explicit destination sheet and
 revision guards and publish one validated history step; failures leave the
 snapshot/history intact.

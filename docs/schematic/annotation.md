@@ -101,14 +101,15 @@ has since restored the same design. A stale-token refusal carries
 added, removed, renamed, locked or unlocked, or with moved, rotated, mirrored,
 added or removed units or units whose selected reference point changed. An
 empty list means no such differences remain; it does not make the token valid.
-Preview again before applying.
+Changing the saved numbering policy also invalidates the review, even if
+no part has changed. Preview again before applying.
 
 All proposed renames publish as one edit and one undo step; empty proposals do
 not change the revision or history. Part instance IDs, placements and native
-file formats are unchanged. Apply writes only display names, leaving the
+file formats are unchanged by Apply. Apply writes only display names, leaving the
 internal numbers used to allocate new parts unchanged. There is no automatic
 save. Selection and sheet-set scope, duplicate repair, repeated block
-occurrences, ranges and board-position annotation are not covered here.
+occurrences and board-position annotation are not covered here.
 
 ## Review in the editor
 
@@ -116,29 +117,97 @@ occurrences, ranges and board-position annotation are not covered here.
 `annotate.preview` at once for the **Entire project**. Choose **Current sheet**
 to preview only the sheet the view showed when the review opened, pick an
 **Order** and **Reference point**, toggle **Renumber all unlocked part
-instances**, or expand **Sheet numbering** to enter per-sheet **Start** numbers
-and **Suffix** strings. Changing scope, order, reference point or renumbering
-previews again at once; editing **Sheet numbering** text clears the preview and
-disables **Annotate** until you choose **Preview again**. Opening the review or
-changing settings does not edit the project.
+instances**, expand **Sheet numbering** to enter per-sheet **Start** numbers
+and **Suffix** strings, or expand **Current sheet's saved ranges** (when opened
+from a schematic sheet) to edit and save per-sheet numbering pools. Changing
+scope, order, reference point or renumbering previews again at once; editing
+**Sheet numbering** text clears the preview and disables **Annotate** until you
+choose **Preview again**. Editing saved ranges clears the preview and disables
+**Preview again** and **Annotate** until you choose **Save sheet ranges** or
+discard the draft. Opening the review or changing settings does not edit the
+project.
 
 The report lists each proposed change with every sheet its shared designator
 changes on, such as `R? → R2 · Main` or `U? → U1 · Main, Second` for a part
 with units on two sheets, even when the scope is one sheet, every duplicate
-reference, start collision and missing number from the preview's `errors`, and
-locked placeholders that stay unnumbered. The row above it says what
-**Annotate** will do or why it is unavailable. **Annotate** sends
+reference, start collision, range diagnostic and missing number from the
+preview's `errors`, and locked placeholders that stay unnumbered. The row above
+it says what **Annotate** will do or why it is unavailable. **Annotate** sends
 `annotate.apply` with the review's token, so every rename is one undo step; the
 review stays open and reports how many parts it annotated.
 
 **Annotate** is unavailable, with the reason, when the scope has nothing to
-annotate, when settings were edited without a fresh preview, when the preview
-has errors, in a read-only session, and when the design changed after the
-preview. **Preview again** makes a new preview; the review also asks for one
-when the engine refuses a token that a later preview replaced, and **Annotate**
-stays unavailable until that new preview. A scope whose only placeholders are
-locked reports that no unlocked placeholder can be annotated. **Close**, the
-title bar's close button and Escape change nothing.
+annotate, when settings were edited without a fresh preview, when range edits
+are unsaved, when the preview has errors, in a read-only session, and when the
+design changed after the preview. **Preview again** makes a new preview; the
+review also asks for one when the engine refuses a token that a later preview
+replaced, and **Annotate** stays unavailable until that new preview. A scope
+whose only placeholders are locked reports that no unlocked placeholder can be
+annotated. **Close**, the title bar's close button and Escape change nothing,
+and ask for confirmation before discarding unsaved range edits.
+
+## Saved numbering ranges
+
+Open **Current sheet's saved ranges** in **Annotate** to assign inclusive
+number limits to the open sheet. **Save sheet ranges** records one undoable
+sheet edit; it does not renumber existing parts. Unsaved range edits must be
+saved or discarded before previewing. Use an uppercase reference
+prefix of one to four letters, or leave it blank as a fallback. A named
+rule wins over the fallback on the same sheet. If a sheet has no applicable
+rule, it looks for one on its parent, then further up the tree. Descendants
+that inherit a rule share its interval. A child may reserve a narrower
+interval from its parent; the parent's assignments skip those reserved
+numbers. Repeated occurrences are not supported.
+
+For automation, use `annotate.set_sheet_ranges` with the sheet UUID,
+`expected_revision`, and `ranges`, for example
+`[{"prefix":"R","start":100,"end":199}]`. Use `[]` to remove the sheet's own
+rules. Project inspection lists authored rules on each sheet. Bounds are whole
+numbers from 1 to 1,000,000, including integral JSON decimals such as `100.0`.
+The first bound cannot exceed the last. Each named prefix can appear only once
+per sheet, and the fallback (an omitted `prefix`, not `null`) can appear only once.
+A range edit that would exceed the native sheet or total document byte limit is
+refused without changing the sheet or its Undo history.
+Rules for unrelated sheets cannot overlap for the same
+prefix. A partially overlapping child rule is also an error. Even in
+single-sheet scope, preview reports both sheet UUIDs, the two authored
+prefixes (JSON `null` for fallback), their inclusive bounds, and whether
+the sheets are unrelated or the child rule is not contained. Preview
+returns up to 128 detailed overlaps in sheet and prefix order. It stops
+at the first additional overlap and reports that more exist, without counting
+them. Fix the listed ranges and preview again.
+It reports kept references outside their range and refuses Apply until
+the errors are resolved. Renumbering may fix unlocked references;
+locked references are never changed. A temporary start must fit the usable
+range and exhaustion never spills into the next interval. A suffix for a
+ranged reference must not start with a digit, so the reference number stays
+unambiguous. Ranged annotation and placement skip already occupied displayed
+numbers, including those with a suffix. A ranged proposal and an unranged
+proposal cannot share a displayed number for the same prefix, even with
+unequal suffixes; two unranged proposals still can. Preview also reports
+conflicting kept numbers. Paste with reference preservation rejects a shared
+number if either designator uses a saved range. Internal storage numbers
+do not reserve visible designators.
+
+Each multi-unit part has one designator. All of its ranged units must resolve
+to the same rule owner; unranged units add no constraint. Preview checks all
+units of each included part, not just the unit shown in the report. It blocks
+Apply if units use different owners, even in single-sheet scope.
+
+New placements and automatically numbered pasted parts use the destination's
+applicable range. For a part without an applicable rule, automatic numbering
+starts above the highest internal number for its prefix. If no number remains
+above it, a project with saved ranges can reuse a lower free slot. A project
+without saved ranges refuses the edit rather than numbering from a lower slot.
+Adding a unit or reparenting a cut sheet tree checks the
+retained designators against their resulting pools. The edit is refused if
+another part already uses a retained ranged designator's displayed prefix
+and number, even with a different suffix. Other units of the same part do
+not count as another claimant. A paste that explicitly preserves names cannot
+put a name outside its pool. Copying a complete child tree carries the child
+sheets' own rules, but a fragment of the current sheet does not carry that
+sheet's rules. A copied tree can introduce overlaps; review its rules before
+applying another annotation.
 
 ## What changes on an existing PCB
 

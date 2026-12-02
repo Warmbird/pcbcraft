@@ -1091,6 +1091,43 @@ fn untitled() -> Session {
     s
 }
 
+/// Save As keeps exact source bytes for logically unchanged feature-free current sheets, without bumping to sheet/18.
+#[test]
+fn save_as_preserves_feature_free_sheet_bytes_for_folder_and_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Old paper","create_board":false})).unwrap();
+    let snapshot = s.snapshot().unwrap();
+    let id = snapshot.sheet_target().id();
+    let path = format!("sheets/{id}.json");
+    let mut documents = encode_documents(snapshot).unwrap();
+    // Keep the upstream migration of truly old formats; current-format bytes are already valid.
+    let sheet = documents.get_mut(&path).unwrap();
+    let header: serde_json::Value = serde_json::from_slice(sheet).unwrap();
+    assert_eq!(header["format"], CURRENT_SHEET_FORMAT);
+    sheet.extend_from_slice(b"\n  ");
+    let source_bytes = sheet.clone();
+    documents.get_mut(ENTRY_POINT).unwrap().extend_from_slice(b"\n  ");
+    let source = dir.path().join("source");
+    folder::save(&source, None, &documents, &mut |_| Ok(())).unwrap();
+    let loaded = load(&source).unwrap();
+    assert!(loaded.snapshot.page().is_some());
+    assert_eq!(loaded.target.documents.as_ref().unwrap()[&path], source_bytes);
+    let outcome = save_target(loaded.snapshot.clone(), Some(&loaded.snapshot), loaded.target, &mut |_| Ok(())).unwrap();
+    let Outcome::Saved(in_place, _) = outcome else { panic!("expected in-place save") };
+    let previous = (in_place.snapshot, in_place.target);
+    for (format, destination) in [(SaveFormat::Folder, "copy"), (SaveFormat::Archive, "copy.pc")] {
+        let destination = dir.path().join(destination);
+        save_new(previous.0.clone(), Some(&previous), format, destination.clone()).unwrap();
+        let reopened = load(&destination).unwrap();
+        let written = reopened.target.documents.unwrap();
+        assert_eq!(written[&path], source_bytes);
+        assert_eq!(reopened.snapshot.page(), previous.0.page());
+        assert_eq!(written[ENTRY_POINT], documents[ENTRY_POINT]);
+    }
+    assert_eq!(fs::read(source.join(path)).unwrap(), source_bytes);
+}
+
 /// A first save names an Untitled project after its folder or archive, in the saved file and in
 /// the open session, without a new revision or undo step. Undo keeps the name, and the project
 /// is clean once its saved snapshot is current again.

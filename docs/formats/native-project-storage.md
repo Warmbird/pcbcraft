@@ -624,7 +624,7 @@ advance the footprint format.
 |---|---|---|
 | `project.json` | `pcbcraft-project/68` | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
-| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
+| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10`, `/11` or `/18` | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Version 11 stores explicit parent pin positions; version 18 adds saved annotation ranges and can also carry explicit pin positions. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance and any authored assembly orientation statement |
@@ -899,6 +899,20 @@ is kept. `sheet.set_template` takes `sheet` and a `template` address or `null`.
 Each is one revision-checked project undo step, and setting the current value
 changes nothing. Inspection reports each sheet's `page` in the same shape.
 
+### Sheet annotation range records
+
+Sheets with saved [annotation ranges](../schematic/annotation.md#saved-numbering-ranges)
+use `pcbcraft-sheet/18`, with a required nonempty `annotation_ranges` array of
+inclusive `start` and `end` numbers and an optional `prefix`. Sheets without
+local rules—including sheets whose last rule was removed—omit
+`annotation_ranges` and use the existing `sheet/10` or `sheet/11` writer, so
+this feature does not change the bytes of an unchanged current sheet. Format 18
+requires the three hierarchy/named arrays and supports optional geometry,
+explicit parent pin positions, paper and parameter records (parameters still
+require paper). Inherited ranges are not copied into saved sheets. Earlier
+readers reject `sheet/18` rather than silently dropping ranges, and the legacy
+diagnostic single-file encoder refuses saved ranges.
+
 ### Designator locks
 
 Project/51 stores optional `designator_locked: true` on each locked part-instance
@@ -951,7 +965,7 @@ Parameters are named text values that texts show as `@project.Name`,
 values that differ from the defaults are stored, so a project that sets none
 keeps its earlier bytes.
 
-Sheet/9 and /10 documents may carry a nonempty `parameters` object directly after
+Sheet/9, /10, /11 and /18 documents may carry a nonempty `parameters` object directly after
 `page`. The current project entry point accepts an optional nonempty
 `parameters` object alongside other authored records. The writer places it
 directly before `sheets`:
