@@ -216,6 +216,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::net_classes::RESOLVE
                         | pcbcraft_engine::part_groups::INSPECT
                         | pcbcraft_engine::part_groups::INSPECT_GROUPS
+                        | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
                         | pcbcraft_engine::PREVIEW_UPDATE
                         | pcbcraft_engine::annotation::PREVIEW
                         | pcbcraft_engine::sheet_split::PREVIEW

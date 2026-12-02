@@ -193,6 +193,8 @@ enum ParamKind {
     Text,
     /// Whole-name `*`/`?` glob pattern: 1–200 characters without control characters.
     GlobPattern,
+    /// Optional part-field name: 1–64 trimmed characters without control characters.
+    PartFieldName,
     SymbolDefinition,
     SymbolId,
     FootprintDefinition,
@@ -534,6 +536,12 @@ impl ParamKind {
                 "minLength": 1,
                 "maxLength": glob::MAX_PATTERN_CHARS,
                 "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+            }),
+            Self::PartFieldName => json!({
+                "type": "string",
+                "minLength": 1,
+                "maxLength": part_groups::MAX_FIELD_NAME_CHARS,
+                "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?$",
             }),
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
@@ -1035,6 +1043,7 @@ impl ParamKind {
             Self::TextAlign if serde_json::from_value::<schematic::TextAlign>(value.clone()).is_ok() => Ok(()),
             Self::Name | Self::Text if value.is_string() => Ok(()),
             Self::GlobPattern if value.as_str().is_some_and(|s| glob::validate_pattern(s).is_ok()) => Ok(()),
+            Self::PartFieldName if value.as_str().is_some_and(|s| part_groups::validate_field(s).is_ok()) => Ok(()),
             Self::SymbolId if value.as_str().and_then(schematic::parse_symbol_id).is_some() => Ok(()),
             Self::SymbolDefinition if value.as_str().is_some_and(board::definition::valid_id) => Ok(()),
             Self::Coordinate if value.as_i64().is_some_and(|n| (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -1086,6 +1095,7 @@ impl ParamKind {
             Self::TextAlign => Err("must be start, middle or end"),
             Self::Name | Self::Text => Err("must be a string"),
             Self::GlobPattern => Err("must contain 1–200 characters without control characters"),
+            Self::PartFieldName => Err("must contain 1–64 trimmed characters without control characters"),
             Self::SymbolId => Err("must identify a placed symbol"),
             Self::SymbolDefinition => Err("must identify a native symbol"),
             Self::Coordinate => Err("must be a whole number of nanometers within the schematic bounds"),
@@ -3400,6 +3410,25 @@ const CATALOG: &[Command] = &[
             summary: "Optional part-instance ID; omit to list every part instance that belongs to a group",
         }],
     },
+    Command {
+        id: part_groups::FIND_GROUP_CANDIDATES,
+        title: "Find Part-Group Candidates",
+        summary: "List part instances whose named optional part field has a value matching a case-sensitive `*`/`?` pattern, with addresses and complete group sets for part_instances.set_groups. Saves nothing.",
+        params: &[
+            Param {
+                name: "field",
+                kind: ParamKind::PartFieldName,
+                required: true,
+                summary: "Exact, case-sensitive part-field name of 1–64 trimmed characters",
+            },
+            Param {
+                name: "pattern",
+                kind: ParamKind::GlobPattern,
+                required: true,
+                summary: "Whole-value pattern of 1–200 characters; `*` matches any run and `?` one character",
+            },
+        ],
+    },
     Command { id: "edit.undo", title: "Undo", summary: "Undo the last change.", params: &[] },
     Command { id: "edit.redo", title: "Redo", summary: "Redo the last undone change.", params: &[] },
 ];
@@ -4187,6 +4216,7 @@ impl Session {
             | part_groups::INSPECT
             | part_groups::SET_GROUPS
             | part_groups::INSPECT_GROUPS
+            | part_groups::FIND_GROUP_CANDIDATES
             | nets::PROMOTE
             | nets::RESOLVE_AMBIGUITY
             | PLACE_RESISTOR
@@ -4564,6 +4594,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.part_group_query(id, params);
         }
+        if id == part_groups::FIND_GROUP_CANDIDATES {
+            self.validate_project_command(id, params)?;
+            return self.find_part_group_candidates(params);
+        }
         if matches!(id, parameters::LIST | parameters::RESOLVE) {
             self.validate_project_command(id, params)?;
             return self.parameter_query(id, params);
@@ -4852,6 +4886,7 @@ impl Session {
                 | part_groups::INSPECT
                 | part_groups::SET_GROUPS
                 | part_groups::INSPECT_GROUPS
+                | part_groups::FIND_GROUP_CANDIDATES
                 | nets::PROMOTE
                 | nets::RESOLVE_AMBIGUITY
                 | PLACE_RESISTOR
@@ -5008,6 +5043,9 @@ impl Session {
             }
             part_instances::INSPECT_FIELDS => {
                 self.inspect_part_fields()?;
+            }
+            part_groups::FIND_GROUP_CANDIDATES => {
+                self.find_part_group_candidates(params)?;
             }
             nets::PROMOTE => self.promote_net(params)?,
             nets::RESOLVE_AMBIGUITY => self.resolve_net_ambiguity(params)?,
