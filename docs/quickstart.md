@@ -609,6 +609,11 @@ choose **Preview rename**. The report uses the shared part reference, not custom
 printed text. After review, choose **Rename part** to accept the change in one
 undo step, or **Cancel rename** to leave the design unchanged.
 
+On a synchronized board before routing, **Swap pins or gates…** in the same
+Properties panel opens a [terminal-swap review](pcb/single-board-update.md#review-a-pin-or-gate-swap-from-the-board).
+Use IDs from the placed part's pinned symbol. Preview the pad changes before
+applying the same exchange to the schematic and board together.
+
 To forward a captured schematic, choose **Capture → PCB → Update PCB**; from PCB
 layout use **Layout → Board → Update PCB**. **Create board** explicitly adds
 the first PCB when needed. Existing footprints without recorded accepted state

@@ -23,6 +23,15 @@ pub(crate) trait Work: Send + 'static {
     fn browser_request(&mut self) -> Option<Result<String, String>> {
         None
     }
+    /// Some isolated jobs capture their input over multiple editor batches before dispatch.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_captures(&self) -> bool {
+        false
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn capture_browser_batch(&mut self, _budget: usize) -> Result<Option<String>, String> {
+        Err("Missing isolated capture adapter".into())
+    }
     /// Some isolated work prepares a job that must subsequently resume incremental phases.
     #[cfg(target_arch = "wasm32")]
     fn browser_prepares(&self) -> bool {
@@ -113,6 +122,35 @@ impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
         self.step(budget)
     }
     /// Keep engine refusals in the completed output, distinct from worker failures.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+}
+
+impl Work for pcbcraft_engine::TerminalSwapJob {
+    type Output = Result<pcbcraft_engine::PreparedTerminalSwap, pcbcraft_engine::CommandError>;
+    #[cfg(target_arch = "wasm32")]
+    fn browser_captures(&self) -> bool {
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn capture_browser_batch(&mut self, budget: usize) -> Result<Option<String>, String> {
+        self.capture_browser_request(budget)
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
+        self.accept_browser_response(response).map(Some)
+    }
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    /// Keep native validation errors distinct from worker failure or cancellation.
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(self.take_result().transpose())
     }
@@ -331,6 +369,8 @@ mod incremental {
         #[cfg(target_arch = "wasm32")]
         worker: Option<u32>,
         #[cfg(target_arch = "wasm32")]
+        capturing: bool,
+        #[cfg(target_arch = "wasm32")]
         failure: Option<String>,
     }
     impl<J: Work> Running<J> {
@@ -338,6 +378,8 @@ mod incremental {
         pub fn start(request: Request<J>) -> Self {
             #[cfg(target_arch = "wasm32")]
             let mut request = request;
+            #[cfg(target_arch = "wasm32")]
+            let capturing = request.job.browser_captures();
             #[cfg(target_arch = "wasm32")]
             let (worker, failure) = match request.job.browser_request() {
                 Some(Ok(payload)) => match super::browser_worker::start(&payload) {
@@ -352,6 +394,8 @@ mod incremental {
                 canceled: false,
                 #[cfg(target_arch = "wasm32")]
                 worker,
+                #[cfg(target_arch = "wasm32")]
+                capturing,
                 #[cfg(target_arch = "wasm32")]
                 failure,
             }
@@ -386,6 +430,19 @@ mod incremental {
         }
         /// Advance one engine batch, publishing only a complete report or cancellation.
         fn poll_batch(&mut self) -> Option<Completion<J::Output>> {
+            #[cfg(target_arch = "wasm32")]
+            if !self.canceled && self.capturing {
+                let capture = self.request.as_mut()?.job.capture_browser_batch(32);
+                match capture {
+                    Ok(None) => return None,
+                    Ok(Some(payload)) => match super::browser_worker::start(&payload) {
+                        Ok(id) => self.worker = Some(id),
+                        Err(error) => self.failure = Some(error),
+                    },
+                    Err(error) => self.failure = Some(error),
+                }
+                self.capturing = false;
+            }
             #[cfg(target_arch = "wasm32")]
             if !self.canceled && (self.worker.is_some() || self.failure.is_some()) {
                 let response = if let Some(error) = self.failure.take() {
@@ -427,7 +484,7 @@ mod incremental {
                     if let Some(completion) = self.poll_batch() {
                         return Some(completion);
                     }
-                    if checker_now() - began >= 2.0 {
+                    if self.worker.is_some() || checker_now() - began >= 2.0 {
                         return None;
                     }
                 }

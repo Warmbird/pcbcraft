@@ -12,6 +12,18 @@ revision as `expected_revision` to `pcb.apply_reference_rename`. Apply rechecks
 that proposal and edits the shared reference in one undo step. A stale revision
 or invalid proposal is refused without an edit; an unchanged reference is a no-op.
 
+## Pin and gate swaps
+
+[`pcb.preview_terminal_swap`](../pcb/single-board-update.md#review-a-pin-or-gate-swap-from-the-board)
+reviews one pin or gate pair on a placed, group-bearing footprint. The wire field
+`kind` is either `pin` or `gate`. Preview returns the pad changes and session-local
+`plan_token` even with `inspect: false`. Apply with `pcb.apply_terminal_swap` using
+the reviewed board, token and revision, or discard with `pcb.cancel_terminal_swap`.
+The non-nil UUID syntax is checked separately from the token's ownership and
+currency; a well-formed foreign or expired token cannot authorize an edit. The
+shared edit changes schematic connectivity and accepted board connections
+together; it does not move or reroute copper.
+
 ## Placement origin
 
 `pcb.set_placement_origin` requires an explicit `board`, `expected_revision` and

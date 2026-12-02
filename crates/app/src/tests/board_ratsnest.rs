@@ -188,6 +188,145 @@ fn board_only_footprint_hides_rename_while_schematic_footprint_renames() {
     assert_eq!(after.board_view(target).unwrap().footprint(&board_only_id).unwrap().reference, "H1");
 }
 
+/// The short PCB Properties form previews a real swap and uses the same engine report as live MCP.
+#[test]
+fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
+    use pcbcraft_engine::{
+        ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT,
+        library::{SWAP_GROUP_FORMAT, sources::symbol_digest},
+    };
+    let mut h = board(false);
+    h.set_size(egui::vec2(1240., 650.));
+    h.state_mut().browser.open = false;
+    let footprint = {
+        let s = &mut h.state_mut().session;
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let manifest = json!({"format":"pcbcraft-library/1","id":"swap-demo","name":"Swap demo","license":"MIT OR Apache-2.0"});
+        let symbol = json!({"format":SWAP_GROUP_FORMAT,"id":"link","revision":1,"name":"Symmetric link","reference_prefix":"U","default_value":"Link",
+            "terminals":[{"id":"1","electrical_type":"passive"},{"id":"2","electrical_type":"passive"}],
+            "units":[{"id":"a","drawing":[],"pins":[{"terminal":"1","at_nm":[-1270000,0]},{"terminal":"2","at_nm":[1270000,0]}]}],
+            "swap_groups":{"pins":[["1","2"]]}});
+        let package = json!({"format":"pcbcraft-footprint/1","library":"swap-demo","id":"link-package","revision":1,"name":"Demo package",
+            "license":"MIT OR Apache-2.0","source":{"kind":"original","reference":"Synthetic test","locator":"link-package"},
+            "pads":[{"number":"1","center":{"x_nm":0,"y_nm":0},"width_nm":500000,"height_nm":500000,"rotation":0,"shape":"rectangle","copper":"component_side"},
+                    {"number":"2","center":{"x_nm":1000000,"y_nm":0},"width_nm":500000,"height_nm":500000,"rotation":0,"shape":"rectangle","copper":"component_side"}]});
+        s.execute(
+            "library.load_source",
+            &json!({"source":"swap-demo","documents":{
+                "library.json":manifest.to_string(),"symbols/link.json":symbol.to_string(),"footprints/link.json":package.to_string()
+            }}),
+        )
+        .unwrap();
+        let digest = symbol_digest(&s.libraries().latest_symbol("swap-demo", "link").unwrap()).unwrap();
+        s.apply(
+            PLACE_SYMBOL,
+            &json!({"library":"swap-demo","definition":"link","definition_revision":1,"definition_digest":digest,
+            "x_nm":20_320_000,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let link = s.project().unwrap().symbols().last().unwrap();
+        let part = link.component_id();
+        let link = link.id();
+        let peer = s.project().unwrap().symbols()[0].id();
+        s.apply(CONNECT_PINS, &json!({"from":{"symbol":link,"terminal":"1"},"to":{"symbol":peer,"terminal":"2"},"expected_revision":s.revision()}))
+            .unwrap();
+        s.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"board":board,"component":part,"library":"swap-demo","definition":"link-package","definition_revision":1,
+            "mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"board":board,"component":part,"x_nm":20_000_000,"y_nm":0,"expected_revision":s.revision()}))
+            .unwrap();
+        s.apply(INITIALIZE_BASELINE, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+        s.project().unwrap().boards().next().unwrap().footprint_ids().last().unwrap()
+    };
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let app = h.state_mut();
+    app.views.sync(&app.session);
+    app.views.select_board_reference(footprint.clone(), &app.session, app.preferences.selection_follow);
+    h.run();
+    click(&mut h, "Swap pins or gates…");
+    type_field(&mut h, "First ID", "1");
+    type_field(&mut h, "Second ID", "2");
+    assert!(h.get_by_label("Apply swap").accesskit_node().is_disabled());
+    click(&mut h, "Preview swap");
+    for _ in 0..12 {
+        h.run();
+    }
+    h.get_by_label("U1 pin: 1 ↔ 2");
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ctx = egui::Context::default();
+        let board = before.board_target().unwrap().board;
+        let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::PREVIEW_SWAP,"params":{
+            "board":board,"footprint":footprint,"kind":"pin","from":"1","to":"2","expected_revision":revision},"inspect":false}});
+        let app = h.state_mut();
+        assert!(app.defer_copper(&request));
+        let (canceled, reply, cancel) = crate::live_control::test_editor_request(app, &ctx, request.clone());
+        app.start_remote_copper(&ctx, canceled, false);
+        app.poll_remote_copper(&ctx);
+        assert_eq!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        cancel();
+        app.poll_remote_copper(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["code"], "cancelled");
+        let (queued, reply, _) = crate::live_control::test_editor_request(app, &ctx, request);
+        app.start_remote_copper(&ctx, queued, false);
+        let response = (0..32)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert!(response.get("error").is_none(), "{response}");
+        let response = &response["result"];
+        let row = &response["back_annotation_preview"]["changes"][0];
+        assert_eq!(row["kind"], "pin");
+        assert_eq!(row["pads"][0]["pad"], "1");
+        assert!(row["pads"][0]["before_net"].is_string());
+        assert!(row["pads"][0]["after_net"].is_null());
+        let apply = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::APPLY_SWAP,"params":{
+            "board":board,"plan_token":response["back_annotation_preview"]["plan_token"],"expected_revision":revision},"inspect":false}});
+        use pcbcraft_engine::error_codes::ErrorCode;
+        let inspection = h.state().session.inspect();
+        let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+        let denied = pcbcraft_mcp::live::call_editor_with_package_commit(&mut editor, &apply, || {
+            Err(pcbcraft_mcp::Failure::new(ErrorCode::Cancelled, "commit grant refused"))
+        })
+        .unwrap_err();
+        assert_eq!(denied.code(), ErrorCode::Cancelled.as_str());
+        assert_eq!(h.state().session.revision(), revision);
+        let after = h.state().session.inspect();
+        assert_eq!(after["can_undo"], inspection["can_undo"]);
+        assert_eq!(after["can_redo"], inspection["can_redo"]);
+        assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+        // Branch from this same pre-Apply session and consume the *same* capability successfully.
+        // One actual Undo must restore the original authored state.
+        let editor = &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+        let accepted = pcbcraft_mcp::live::call_editor_with_package_commit(editor, &apply, || Ok(())).unwrap();
+        assert_eq!(accepted["revision"], revision + 1);
+        editor.app.session.apply("edit.undo", &json!({"expected_revision":revision+1})).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&before, &editor.app.session.snapshot().unwrap()));
+    }
+    let revision = h.state().session.revision();
+    type_field(&mut h, "Second ID", "1");
+    assert!(h.get_by_label("Apply swap").accesskit_node().is_disabled());
+    click(&mut h, "Discard swap proposal");
+    h.get_by_label("Swap pins or gates…");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    click(&mut h, "Swap pins or gates…");
+    type_field(&mut h, "First ID", "1");
+    type_field(&mut h, "Second ID", "2");
+    click(&mut h, "Preview swap");
+    for _ in 0..12 {
+        h.run();
+    }
+    click(&mut h, "Apply swap");
+    assert_eq!(h.state().session.revision(), revision + 1);
+}
 /// Text selection exposes local properties and owner airwires while physical edit selection stays empty.
 #[test]
 fn reference_selection_highlights_its_owner_and_protects_footprint_geometry() {

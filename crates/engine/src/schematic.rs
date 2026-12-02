@@ -12,7 +12,7 @@ mod swap_groups;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
 pub use swap_groups::{GateMember, SwapGroups};
 #[cfg(test)]
-mod swap_groups_tests;
+pub(crate) mod swap_groups_tests;
 
 pub use wiring::{Connectivity, PinNumber, Terminal, Wire, WireEndpoint, orthogonal_path};
 

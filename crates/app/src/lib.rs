@@ -3094,6 +3094,7 @@ impl PcbApp {
         self.detached_editor(&ctx);
         self.finish_editor_drag(&ctx);
         self.finish_view_actions(&ctx);
+        self.poll_reference_swaps(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
         for view in self.views.all_mut() {

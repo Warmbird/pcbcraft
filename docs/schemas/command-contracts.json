@@ -4011,6 +4011,52 @@
         "type": "object"
       }
     },
+    "pcb.apply_terminal_swap": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "plan_token": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "minLength": 32
+              },
+              {
+                "maxLength": 36,
+                "minLength": 36
+              },
+              {
+                "maxLength": 38,
+                "minLength": 38
+              },
+              {
+                "maxLength": 45,
+                "minLength": 45
+              }
+            ],
+            "not": {
+              "pattern": "^(0{32}|00000000-0000-0000-0000-000000000000|\\{00000000-0000-0000-0000-000000000000\\}|[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:00000000-0000-0000-0000-000000000000)$"
+            },
+            "pattern": "^([0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|\\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\}|[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "plan_token",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.apply_update": {
       "params": {
         "additionalProperties": false,
@@ -4120,6 +4166,42 @@
             "type": "string"
           },
           "plan_token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan_token"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.cancel_terminal_swap": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "plan_token": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "minLength": 32
+              },
+              {
+                "maxLength": 36,
+                "minLength": 36
+              },
+              {
+                "maxLength": 38,
+                "minLength": 38
+              },
+              {
+                "maxLength": 45,
+                "minLength": 45
+              }
+            ],
+            "not": {
+              "pattern": "^(0{32}|00000000-0000-0000-0000-000000000000|\\{00000000-0000-0000-0000-000000000000\\}|[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:00000000-0000-0000-0000-000000000000)$"
+            },
+            "pattern": "^([0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|\\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\}|[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$",
             "type": "string"
           }
         },
@@ -8491,6 +8573,47 @@
           "board",
           "footprint",
           "reference",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.preview_terminal_swap": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "footprint": {
+            "pattern": "^footprint-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "pin",
+              "gate"
+            ],
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "footprint",
+          "kind",
+          "from",
+          "to",
           "expected_revision"
         ],
         "type": "object"

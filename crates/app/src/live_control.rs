@@ -13,7 +13,7 @@ use std::{
 
 use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
-    APPLY_FOOTPRINT_REVISION, CommandError, Session,
+    APPLY_FOOTPRINT_REVISION, CommandError, PREVIEW_SWAP, PreparedTerminalSwap, Session, TerminalSwapJob,
     board::{
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
@@ -105,6 +105,17 @@ impl RequestAuthority {
             }
         }
     }
+}
+
+/// Test the authenticated transport-to-editor queue boundary with a real endpoint generation.
+#[cfg(test)]
+pub(super) fn test_editor_request(app: &mut PcbApp, ctx: &egui::Context, body: Value) -> (Request, Receiver<Value>, impl Fn()) {
+    let live = app.live_control.get_or_insert_with(|| LiveControl::start(ctx).unwrap());
+    let (reply, receive) = mpsc::sync_channel(1);
+    let authority = Arc::new(RequestAuthority::default());
+    let request =
+        Request { body, deadline: Instant::now() + Duration::from_secs(10), reply, generation: live.current(), authority: authority.clone() };
+    (request, receive, move || authority.cancel())
 }
 
 /// Keep the response channel and deadline with the request until the editor answers it.
@@ -288,22 +299,48 @@ enum RemoteEditJob {
     Rename(Box<pcbcraft_engine::board::back_annotation::RenameJob>, Value, usize),
     Copper(Box<CopperEditJob>),
     Footprint(Box<FootprintRevisionJob>),
+    Swap(Box<TerminalSwapJob>),
 }
 
 enum PreparedRemoteEdit {
     Rename(Box<pcbcraft_engine::board::back_annotation::PreparedRename>, Option<Value>),
     Copper(Box<PreparedCopperEdit>),
     Footprint(Box<PreparedFootprintRevision>),
+    Swap(Box<PreparedTerminalSwap>),
 }
 
 impl crate::board_drc::jobs::Work for RemoteEditJob {
     type Output = Result<PreparedRemoteEdit, CommandError>;
+
+    #[cfg(target_arch = "wasm32")]
+    fn browser_captures(&self) -> bool {
+        matches!(self, Self::Swap(_))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn capture_browser_batch(&mut self, budget: usize) -> Result<Option<String>, String> {
+        match self {
+            Self::Swap(job) => job.capture_browser_request(budget),
+            _ => Err("Only swap reviews need isolated capture here".into()),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
+        match self {
+            Self::Swap(job) => {
+                job.accept_browser_response(response).map(|result| Some(result.map(|review| PreparedRemoteEdit::Swap(Box::new(review)))))
+            }
+            _ => Err("Unexpected isolated edit reply".into()),
+        }
+    }
 
     fn source(&self) -> &Source {
         match self {
             Self::Rename(job, ..) => job.source(),
             Self::Copper(job) => job.source(),
             Self::Footprint(job) => job.source(),
+            Self::Swap(job) => job.source(),
         }
     }
 
@@ -312,6 +349,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
             Self::Rename(job, ..) => job.progress(),
             Self::Copper(job) => job.progress(),
             Self::Footprint(job) => job.progress(),
+            Self::Swap(job) => job.progress(),
         }
     }
 
@@ -320,6 +358,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
             Self::Rename(job, ..) => job.step(budget),
             Self::Copper(job) => job.step(budget),
             Self::Footprint(job) => job.step(budget),
+            Self::Swap(job) => job.step(budget),
         }
     }
 
@@ -341,18 +380,20 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
             }),
             Self::Copper(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Copper(Box::new(edit)))),
             Self::Footprint(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Footprint(Box::new(edit)))),
+            Self::Swap(job) => job.take_result().map(|review| review.map(|review| PreparedRemoteEdit::Swap(Box::new(review)))),
         }
         .transpose())
     }
 }
 
 impl PreparedRemoteEdit {
-    /// Prepared footprint revisions always require a commit grant; copper preparation can return a report without publishing.
+    /// Only authored changes require the commit grant; swap previews change runtime review state.
     fn is_effectful(&self) -> bool {
         match self {
             Self::Rename(edit, _) => edit.is_effectful(),
             Self::Copper(edit) => edit.is_effectful(),
             Self::Footprint(_) => true,
+            Self::Swap(_) => false,
         }
     }
 
@@ -362,6 +403,7 @@ impl PreparedRemoteEdit {
             Self::Rename(edit, reply) => session.complete_reference_rename(*edit).map(|(revision, report)| (revision, reply.or(report))),
             Self::Copper(edit) => session.commit_copper_edit_with_report(*edit),
             Self::Footprint(edit) => session.commit_footprint_revision(*edit).map(|revision| (revision, None)),
+            Self::Swap(review) => session.install_terminal_swap_preview(*review).map(|report| (session.revision(), Some(report))),
         }
     }
 }
@@ -371,6 +413,7 @@ fn edit_subject(command: &str) -> &'static str {
     match command {
         APPLY_FOOTPRINT_REVISION => "Footprint revision",
         pcbcraft_engine::PREVIEW_REFERENCE_RENAME | pcbcraft_engine::APPLY_REFERENCE_RENAME => "Reference rename",
+        PREVIEW_SWAP => "Terminal swap review",
         _ => "Copper preparation",
     }
 }
@@ -525,13 +568,15 @@ impl PcbApp {
         }
     }
 
-    /// Use the bounded worker for prepared copper edits and footprint revisions. Parameter and policy checks remain shared.
+    /// Use the bounded worker for copper edits, footprint revisions and swap reviews.
     pub(super) fn defer_copper(&self, body: &Value) -> bool {
         let call = &body["params"];
         body["method"] == "engine.execute"
             && call["command"].as_str().is_some_and(|command| {
-                matches!(command, APPLY_FOOTPRINT_REVISION | pcbcraft_engine::PREVIEW_REFERENCE_RENAME | pcbcraft_engine::APPLY_REFERENCE_RENAME)
-                    || can_prepare_copper_edit(command, &call["params"])
+                matches!(
+                    command,
+                    PREVIEW_SWAP | APPLY_FOOTPRINT_REVISION | pcbcraft_engine::PREVIEW_REFERENCE_RENAME | pcbcraft_engine::APPLY_REFERENCE_RENAME
+                ) || can_prepare_copper_edit(command, &call["params"])
             })
     }
 
@@ -566,6 +611,8 @@ impl PcbApp {
             })
         } else if command == APPLY_FOOTPRINT_REVISION {
             self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
+        } else if command == PREVIEW_SWAP {
+            self.session.prepare_terminal_swap(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Swap(Box::new(job)))
         } else {
             let prepared = if command == pcbcraft_engine::MERGE_TRACKS {
                 let params = request.take_command_params();

@@ -133,7 +133,8 @@ each unit row.
 Eligibility uses only the authored declarations. It does not rewire nets or
 confirm package mappings. Pinned copies and clipboards carry the declarations;
 editing or forking an existing grouped symbol preserves them using
-`pcbcraft-library-item/15`. There is no group editor or board swap action.
+`pcbcraft-library-item/15`. There is no group editor. See [reviewing a board swap](../pcb/single-board-update.md#review-a-pin-or-gate-swap-from-the-board)
+for the additional checks before applying an exchange.
 
 ## Explicit category defaults
 

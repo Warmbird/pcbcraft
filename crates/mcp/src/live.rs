@@ -299,8 +299,8 @@ pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Fa
     call_editor_with_package_commit(editor, request, || Ok(()))
 }
 
-/// Dispatch through the same live policy, letting the host authorize effectful package completion
-/// and bulk component edits after preparation and reply-size validation. Previews and no-ops
+/// Dispatch through the same live policy, letting the host authorize effectful package completion,
+/// bulk component edits and terminal swaps after validation. Previews and no-ops
 /// do not invoke the supplied authorization.
 pub fn call_editor_with_package_commit(
     editor: &mut dyn Editor,
@@ -378,6 +378,12 @@ fn call_editor_with_commit_limit(
                     }
                     Ok(())
                 });
+            }
+            if id == pcbcraft_engine::APPLY_SWAP {
+                check_deferred_version(id, params)?;
+                let session = editor.session();
+                let revision = session.apply_terminal_swap_with_commit(&params["params"], authorize)?;
+                return if params["inspect"].as_bool() == Some(false) { Ok(json!({"revision":revision})) } else { Ok(session.inspect()) };
             }
             if !is_window_command(id) {
                 let result = call_session(editor.session(), method, params)?;

@@ -174,14 +174,6 @@ removal is not performed by calling initialization again. Ordinary explicit PCB
 footprint deletion remains available
 and undoable; accepted history and its package assets remain until reconciled.
 
-## Swap eligibility
-
-A pinned [symbol definition](../libraries/symbol-schema.md#pin-and-gate-swap-groups)
-can declare interchangeable logical pins and gate units. Eligibility checks
-refuse exchanges outside the declared groups. They do not change board nets,
-accepted state or the Update PCB dialog. Applying and back-annotating the swap
-remain separate work.
-
 ## Reveal parts from the review
 
 Activate a change message to highlight its affected symbols and existing
@@ -303,8 +295,45 @@ custom printed text nor accepted connectivity. Where forward update preview is
 supported, an otherwise synchronized board has no pending changes on the next
 forward preview; boards with circular copper arcs or teardrops still refuse
 forward update preview while keeping reference renames available. Bulk
-renumbering, swaps and value/field/package/population proposals are outside this
+renumbering and value/field/package/population proposals are outside the rename
 workflow.
+
+## Review a pin or gate swap from the board
+
+Select a placed reference on the PCB and choose **Swap pins or gates…** in
+Properties. Enter two terminal IDs, or enable **Swap gates (units)** and enter
+two unit IDs. **Preview swap** shows which pad connections change; **Apply swap**
+accepts the exchange on both the schematic and board as one undo step. The form
+shows when a review is preparing. Editing an input clears the preview and discards
+pending work. **Discard swap proposal** leaves both documents alone.
+
+`pcb.preview_terminal_swap` takes explicit `board`, `footprint`, `kind` (`pin`
+or `gate`), `from`, `to`, and `expected_revision`. The exact pinned
+[symbol definition](../libraries/symbol-schema.md#pin-and-gate-swap-groups) must declare both
+members in the same group. The report identifies the part instance and the
+terminal and pad exchanges, with old and new net labels. A gate swap exchanges
+the two placed unit identities at their existing locations and keeps shared
+terminals fixed. A pin swap exchanges schematic attachments without moving a
+symbol. The terminal-to-pad map and footprint geometry don't change. Existing
+net IDs and their class assignments follow the exchanged connections.
+
+`pcb.apply_terminal_swap` takes the same explicit board, the report's
+`plan_token`, and its revision as `expected_revision`. `pcb.cancel_terminal_swap`
+needs only the token. Tokens are session-local and are never saved. A new
+successful swap preview replaces the previous one. Pending results from older
+requests cannot replace newer reviews. Edits, undo/redo and document replacement
+invalidate the review. The next forward preview is empty after an accepted swap.
+The editor and live MCP use the same preparation as the headless command. A
+read-only session may preview and cancel a swap; Apply is an edit and returns
+`out_of_scope` there. Live MCP declines an Apply canceled before authorization
+without consuming the reviewed token.
+
+This workflow requires a synchronized accepted board without tracks, vias,
+arcs, teardrops or copper zones. It does not reroute copper or run DRC. Each exchanged terminal
+must map to one physical pad. Both gate drawings must be placed, with matching
+attachment positions for equivalent roles. The engine refuses exchanges that
+would move generated wire attachments or cause unrelated connectivity changes.
+No new saved records or format versions are needed.
 
 ## Following slices
 

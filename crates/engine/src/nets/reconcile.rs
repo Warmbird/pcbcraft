@@ -1,6 +1,6 @@
 //! Transactional continuation evidence comes from frozen before/after graphs, never saved members.
 
-use super::{Anchor, Appearance, Lineage, MAX_RECORDS, Record, Registry, Retirement, Scope, State, graph::Graph};
+use super::{Anchor, AnchorKind, Appearance, Lineage, MAX_RECORDS, Record, Registry, Retirement, Scope, State, graph::Graph};
 use crate::{CommandError, Project, Terminal, WireEndpoint, board::update::SourceCapture};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -177,6 +177,42 @@ impl Project {
             }
         }
         if registry != *self.net_registry {
+            self.net_registry = Arc::new(registry);
+            self.invalidate_net_presentation();
+            self.net_registry.validate(self).map_err(CommandError::InvalidParams)?;
+        }
+        Ok(())
+    }
+
+    /// Continue existing electrical networks through an explicit terminal permutation. Unlike
+    /// generic topology reconciliation, the swapped terminals are known moves, not evidence of
+    /// a split or merge. Refuse collateral rewiring rather than attach a record to a guess.
+    pub(crate) fn remap_terminal_net_anchors(&mut self, before: &Self, component: u64, exchange: &BTreeMap<&str, &str>) -> Result<(), CommandError> {
+        let old = Graph::build(before).map_err(CommandError::InvalidParams)?;
+        let new = Graph::build(self).map_err(CommandError::InvalidParams)?;
+        let translate = |mut anchor: Anchor| {
+            if anchor.kind == AnchorKind::Terminal
+                && anchor.object == component
+                && let Some(&terminal) = exchange.get(anchor.terminal.as_str())
+            {
+                terminal.clone_into(&mut anchor.terminal);
+            }
+            anchor
+        };
+        let expected: BTreeSet<_> =
+            old.networks.into_iter().map(|group| (group.anchors.into_iter().map(translate).collect::<BTreeSet<_>>(), group.names)).collect();
+        let actual: BTreeSet<_> = new.networks.into_iter().map(|group| (group.anchors, group.names)).collect();
+        if expected != actual {
+            return Err(CommandError::Unavailable("the swap would alter other schematic wire or label attachments".into()));
+        }
+        if !before.net_registry.records.is_empty() {
+            let mut registry = (*before.net_registry).clone();
+            for record in registry.records.iter_mut().filter(|record| matches!(record.state, State::Active {})) {
+                record.primary = translate(record.primary.clone());
+                for fallback in &mut record.fallbacks {
+                    *fallback = translate(fallback.clone());
+                }
+            }
             self.net_registry = Arc::new(registry);
             self.invalidate_net_presentation();
             self.net_registry.validate(self).map_err(CommandError::InvalidParams)?;

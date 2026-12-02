@@ -1,0 +1,89 @@
+//! Revision-bound swap review in the board reference properties.
+
+use super::{Action, Edit, Value};
+use crate::board_drc::jobs::Queue;
+use pcbcraft_chrome::properties;
+use pcbcraft_engine::TerminalSwapJob;
+
+#[derive(Debug, Default)]
+pub(super) struct SwapDraft {
+    gate: bool,
+    from: String,
+    to: String,
+    pub(super) review: Option<Value>,
+    pub(super) queue: Queue<TerminalSwapJob>,
+    pub(super) pending: bool,
+}
+
+impl SwapDraft {
+    /// Return only the capability produced by a successful review of the current inputs.
+    fn token(&self) -> Option<String> {
+        Some(self.review.as_ref()?.get("plan_token")?.as_str()?.to_owned())
+    }
+}
+
+/// Review stable unit or terminal IDs in a scrollable form; editing any input invalidates Apply.
+pub(super) fn show(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, body_height: f32) -> Option<Action> {
+    egui::ScrollArea::vertical()
+        .id_salt("terminal_swap")
+        .max_height(body_height)
+        .show(ui, |ui| {
+            let draft = edit.swap.as_mut()?;
+            ui.label("Exchange two terminals or units from the same group in the pinned symbol. Review the pad connections before applying.");
+            let changed = ui.checkbox(&mut draft.gate, "Swap gates (units)").changed()
+                | properties::text(ui, "First ID", &mut draft.from).changed()
+                | properties::text(ui, "Second ID", &mut draft.to).changed();
+            if changed {
+                let old_token = draft.token();
+                draft.queue.cancel();
+                draft.pending = false;
+                draft.review = None;
+                edit.error = None;
+                if let Some(token) = old_token {
+                    return Some(Action::CancelSwap { token });
+                }
+            }
+            if ui.button("Discard swap proposal").clicked() {
+                let token = draft.token();
+                edit.swap = None;
+                edit.error = None;
+                return token.map(|token| Action::CancelSwap { token });
+            }
+            if draft.pending {
+                ui.label("Preparing swap review…");
+            }
+            if ui
+                .add_enabled(enabled && !draft.queue.busy() && !draft.from.is_empty() && !draft.to.is_empty(), egui::Button::new("Preview swap"))
+                .clicked()
+            {
+                edit.error = None;
+                return Some(Action::PreviewSwap {
+                    source: edit.source,
+                    footprint: edit.footprint.clone(),
+                    gate: draft.gate,
+                    from: draft.from.clone(),
+                    to: draft.to.clone(),
+                });
+            }
+            if let Some(change) = draft.review.as_ref().and_then(|review| review.get("changes")?.get(0)) {
+                let text = |key: &str| change.get(key).and_then(Value::as_str).unwrap_or_default();
+                ui.strong(format!("{} {}: {} ↔ {}", text("reference"), text("kind"), text("from"), text("to")));
+                if let Some(pads) = change.get("pads").and_then(Value::as_array) {
+                    for row in pads {
+                        let pad = row.get("pad").and_then(Value::as_str).unwrap_or("?");
+                        let before = row.get("before_net").and_then(Value::as_str).unwrap_or("Unconnected");
+                        let after = row.get("after_net").and_then(Value::as_str).unwrap_or("Unconnected");
+                        let details = format!("Pad {pad}: {before} → {after}");
+                        ui.label(&details).on_hover_text(details);
+                    }
+                }
+            }
+            let token = draft.token();
+            let apply = ui.add_enabled(enabled && token.is_some(), pcbcraft_chrome::settings::action_button("Apply swap", true)).clicked();
+            if let Some(error) = &edit.error {
+                ui.label(error);
+            }
+            token.filter(|_| apply).map(|token| Action::ApplySwap { source: edit.source, token })
+        })
+        .inner
+}

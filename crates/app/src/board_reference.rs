@@ -1,4 +1,4 @@
-//! Reference text selection, local print properties and shared reference proposals.
+//! Reference text selection, local print properties, shared reference proposals, and pin/gate terminal swap review.
 use crate::{
     PcbApp, ViewInput,
     board_drc::jobs::{Queue, Request, Work},
@@ -16,7 +16,10 @@ use pcbcraft_engine::{
     },
     schematic::{Point, TextAlign},
 };
-use serde_json::json;
+use serde_json::{Value, json};
+
+mod swap;
+use swap::SwapDraft;
 
 impl Work for RenameJob {
     type Output = Result<PreparedRename, pcbcraft_engine::CommandError>;
@@ -57,6 +60,7 @@ struct Edit {
     checked: Option<Box<PreparedRename>>,
     queue: Queue<RenameJob>,
     generation: u64,
+    swap: Option<SwapDraft>,
     error: Option<String>,
 }
 
@@ -70,6 +74,9 @@ pub(super) enum Action {
     Appearance { source: ViewInput, footprint: String, appearance: Option<Text>, offset: Point },
     Rename { source: ViewInput, checked: Box<PreparedRename> },
     PreviewRename { source: ViewInput, footprint: String, reference: String },
+    PreviewSwap { source: ViewInput, footprint: String, gate: bool, from: String, to: String },
+    ApplySwap { source: ViewInput, token: String },
+    CancelSwap { token: String },
 }
 
 impl Edit {
@@ -90,6 +97,7 @@ impl Edit {
             checked: None,
             queue: Queue::default(),
             generation: 0,
+            swap: None,
             error: None,
         }
     }
@@ -153,7 +161,7 @@ impl State {
         }
     }
 
-    /// Present local print controls and an explicit shared-reference rename, bound to this view/revision.
+    /// Present local print controls, an explicit shared-reference rename, and pin/gate terminal swap review, bound to this view/revision.
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -163,8 +171,9 @@ impl State {
         enabled: bool,
         body_height: f32,
     ) -> Option<Action> {
-        let replace =
-            self.draft.as_ref().is_none_or(|edit| edit.footprint != footprint.id || (edit.source != source && !edit.dirty && edit.rename.is_none()));
+        let replace = self.draft.as_ref().is_none_or(|edit| {
+            edit.footprint != footprint.id || (edit.source != source && !edit.dirty && edit.rename.is_none() && edit.swap.is_none())
+        });
         if replace {
             self.draft = Some(Edit::new(footprint, source, unit));
         }
@@ -175,6 +184,7 @@ impl State {
             ui.label(footprint.reference.as_ref());
             if !footprint.component.is_empty()
                 && edit.rename.is_none()
+                && edit.swap.is_none()
                 && ui
                     .add_enabled(enabled && !edit.dirty && edit.source == source, egui::Button::new("Rename…").small())
                     .on_hover_text("Rename the component in the schematic, PCB and outputs. Apply or reset pending silkscreen edits first.")
@@ -259,6 +269,13 @@ impl State {
                     }
                 })
                 .inner;
+        }
+        if edit.swap.is_some() {
+            return swap::show(ui, edit, enabled, body_height);
+        }
+        if ui.add_enabled(enabled && !edit.dirty && !footprint.pending_removal, egui::Button::new("Swap pins or gates…")).clicked() {
+            edit.error = None;
+            edit.swap = Some(SwapDraft::default());
         }
         let mut action = None;
         ui.add_enabled_ui(enabled, |ui| {
@@ -380,10 +397,19 @@ impl PcbApp {
         true
     }
 
-    /// Validate form authority before running an appearance edit, rename or read-only preview.
+    /// Validate form authority before running an appearance edit, reference rename, terminal-swap apply, or read-only preview (`CancelSwap` discards its token directly without re-checking view authority).
     pub(super) fn apply_reference_action(&mut self, action: Action) {
         let source = match &action {
-            Action::Appearance { source, .. } | Action::Rename { source, .. } | Action::PreviewRename { source, .. } => *source,
+            Action::Appearance { source, .. }
+            | Action::Rename { source, .. }
+            | Action::PreviewRename { source, .. }
+            | Action::PreviewSwap { source, .. }
+            | Action::ApplySwap { source, .. } => *source,
+            Action::CancelSwap { token } => {
+                // Another client may already have replaced the discarded proposal.
+                let _ = self.session.apply(pcbcraft_engine::CANCEL_SWAP, &json!({"plan_token":token}));
+                return;
+            }
         };
         if !self.views.active.accepts(source, &self.session) {
             self.views.active.board.reference.completed(Some("View or board changed; reload properties to continue.".into()));
@@ -399,6 +425,16 @@ impl PcbApp {
                 self.preview_reference_rename(source, footprint, reference);
                 return;
             }
+            Action::PreviewSwap { footprint, gate, from, to, .. } => {
+                self.preview_terminal_swap(source, footprint, gate, from, to);
+                return;
+            }
+            Action::ApplySwap { token, .. } => {
+                if let Some(target) = self.views.active.board.target {
+                    self.run(pcbcraft_engine::APPLY_SWAP, &json!({"board":target.board,"plan_token":token,"expected_revision":source.revision}));
+                }
+            }
+            Action::CancelSwap { .. } => return,
             Action::Rename { checked, .. } => {
                 self.file_notice = None;
                 self.message = self.session.apply_reviewed_reference(*checked).err().map(|error| error.to_string());
@@ -406,6 +442,64 @@ impl PcbApp {
             }
         }
         self.views.active.board.reference.completed(self.message.clone());
+    }
+
+    /// Capture the current form and queue the shared detached swap preparation.
+    fn preview_terminal_swap(&mut self, source: ViewInput, footprint: String, gate: bool, from: String, to: String) {
+        let Some(target) = self.views.active.board.target else { return };
+        let kind = if gate { "gate" } else { "pin" };
+        let result = self.session.prepare_terminal_swap(&json!({
+            "board":target.board,"footprint":footprint,"kind":kind,"from":from,"to":to,"expected_revision":source.revision
+        }));
+        if let Some(edit) = &mut self.views.active.board.reference.draft
+            && let Some(swap) = &mut edit.swap
+        {
+            swap.review = None;
+            match result {
+                Ok(job) => {
+                    swap.queue.submit(crate::board_drc::jobs::Request { id: 0, job });
+                    swap.pending = true;
+                }
+                Err(error) => edit.error = Some(error.to_string()),
+            }
+        }
+    }
+
+    /// Adopt completed reviews only if their form, board, and snapshot still own the request.
+    pub(super) fn poll_reference_swaps(&mut self, ctx: &egui::Context) {
+        let blocked = self.close_allowed
+            || !matches!(self.dialog, crate::Dialog::None)
+            || self.files.busy()
+            || self.project_action_pending()
+            || self.parts.is_modal();
+        for view in self.views.all_mut() {
+            let current = view.input(&self.session);
+            let Some(edit) = &mut view.board.reference.draft else { continue };
+            let Some(swap) = &mut edit.swap else { continue };
+            if !swap.queue.busy() {
+                continue;
+            }
+            if swap.pending && (blocked || current != Some(edit.source)) {
+                swap.queue.cancel();
+                swap.pending = false;
+                edit.error = Some("View or board changed; reload properties to continue.".into());
+            }
+            if let Some(done) = swap.queue.poll() {
+                if std::mem::take(&mut swap.pending) {
+                    let result = done.report.and_then(|result| {
+                        let review = result.ok_or_else(|| "Swap review canceled".to_owned())?.map_err(|error| error.to_string())?;
+                        self.session.install_terminal_swap_preview(review).map_err(|error| error.to_string())
+                    });
+                    match result {
+                        Ok(report) => swap.review = report.get("back_annotation_preview").cloned(),
+                        Err(error) => edit.error = Some(error),
+                    }
+                }
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
+        }
     }
 
     /// Show only the response to this form's proposal; preserve input on errors and no-ops.

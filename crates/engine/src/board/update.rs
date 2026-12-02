@@ -408,7 +408,12 @@ impl Baseline {
         for (&id, component) in &baseline.components {
             if let Some(package) = &component.package
                 && package.library.is_none()
-                && !project.board.footprints().iter().any(|footprint| footprint.component == id && Package::from_footprint(footprint) == *package)
+                && !project
+                    .board
+                    .by_component
+                    .get(&id)
+                    .and_then(|&index| project.board.footprints().get(index))
+                    .is_some_and(|footprint| Package::from_footprint(footprint) == *package)
             {
                 return Err("a legacy marker choice requires its existing accepted placement".into());
             }

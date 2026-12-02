@@ -12,7 +12,7 @@ const MANIFEST: &str = r#"{"format":"pcbcraft-library/1","id":"swap-tests","name
 
 /// Create four equivalent amplifier units, with symmetric inputs (not an inverting/non-inverting pair),
 /// one shared supply terminal and an ungrouped auxiliary power unit.
-fn quad_symbol() -> Value {
+pub(crate) fn quad_symbol() -> Value {
     let mut terminals = Vec::new();
     let mut units = Vec::new();
     let mut gates = Vec::new();
@@ -36,7 +36,12 @@ fn quad_symbol() -> Value {
 
 /// Generate a not-for-manufacture package with one pad per logical terminal.
 fn package() -> Value {
-    let pads: Vec<_> = (1..=14)
+    package_with_pad_count(14)
+}
+
+/// Generate the same package with an extra board pad for mapping tests.
+pub(crate) fn package_with_pad_count(count: i64) -> Value {
+    let pads: Vec<_> = (1..=count)
         .map(|n| {
             json!({"number":n.to_string(),"center":{"x_nm":n*1_000_000,"y_nm":0},"width_nm":500_000,"height_nm":500_000,
             "rotation":0,"shape":"rectangle","copper":"component_side"})
@@ -56,12 +61,17 @@ fn ungrouped_quad_symbol() -> Value {
 }
 
 /// Load the supplied native file through the shared source command and pin its exact revision when placing.
-fn place(session: &mut Session, symbol: &Value) {
+pub(crate) fn place(session: &mut Session, symbol: &Value) {
+    place_with_package(session, symbol, &package());
+}
+
+/// Install a chosen synthetic footprint alongside the pinned symbol.
+pub(crate) fn place_with_package(session: &mut Session, symbol: &Value, footprint: &Value) {
     session
         .execute(
             "library.load_source",
             &json!({"source":"swap-tests","documents":{
-                "library.json":MANIFEST,"symbols/quad.json":symbol.to_string(),"footprints/quad.json":package().to_string(),
+                "library.json":MANIFEST,"symbols/quad.json":symbol.to_string(),"footprints/quad.json":footprint.to_string(),
             }}),
         )
         .unwrap();

@@ -208,6 +208,8 @@ enum ParamKind {
     Terminal,
     Rotation,
     MirrorAxis,
+    TerminalSwapKind,
+    TerminalSwapToken,
     WireAnchor,
     WireEndpoint,
     WireBends,
@@ -563,6 +565,18 @@ impl ParamKind {
             Self::Point => point_schema(),
             Self::Rotation => json!({"type": "integer", "enum": [0, 90, 180, 270]}),
             Self::MirrorAxis => json!({"type": "string", "enum": ["horizontal", "vertical"]}),
+            Self::TerminalSwapKind => json!({"type":"string","enum":TERMINAL_SWAP_KINDS}),
+            Self::TerminalSwapToken => {
+                let hex = "[0-9A-Fa-f]";
+                let hyphenated = format!("{hex}{{8}}-{hex}{{4}}-{hex}{{4}}-{hex}{{4}}-{hex}{{12}}");
+                let urn = "[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:";
+                let nil = "00000000-0000-0000-0000-000000000000";
+                json!({"type":"string",
+                    "pattern":format!(r"^({hex}{{32}}|{hyphenated}|\{{{hyphenated}\}}|{urn}{hyphenated})$"),
+                    "not":{"pattern":format!(r"^(0{{32}}|{nil}|\{{{nil}\}}|{urn}{nil})$"),},
+                    "anyOf":[32,36,38,45].map(|n| json!({"minLength":n,"maxLength":n})),
+                })
+            }
             Self::Revision => json!({"type": "integer", "minimum": 0}),
             Self::Terminal => json!({
                 "type": "object",
@@ -1051,6 +1065,8 @@ impl ParamKind {
             Self::Point if serde_json::from_value::<schematic::Point>(value.clone()).ok().is_some_and(|point| wire::valid_point(&point)) => Ok(()),
             Self::Rotation if matches!(value.as_u64(), Some(0 | 90 | 180 | 270)) => Ok(()),
             Self::MirrorAxis if value.as_str().and_then(schematic::MirrorAxis::parse).is_some() => Ok(()),
+            Self::TerminalSwapKind if value.as_str().is_some_and(|kind| TERMINAL_SWAP_KINDS.contains(&kind)) => Ok(()),
+            Self::TerminalSwapToken if value.as_str().and_then(parse_swap_token).is_some() => Ok(()),
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
             Self::Selection => Err("must contain bounded unique symbol and wire ID lists"),
             Self::HierarchyId => Err("must identify a sheet symbol or hierarchical label"),
@@ -1102,6 +1118,8 @@ impl ParamKind {
             Self::Point => Err("must be a point with whole-nanometer x_nm and y_nm within the schematic bounds"),
             Self::Rotation => Err("must be 0, 90, 180 or 270 degrees"),
             Self::MirrorAxis => Err("must be horizontal or vertical"),
+            Self::TerminalSwapKind => Err("must be pin or gate"),
+            Self::TerminalSwapToken => Err("must be a non-nil terminal swap plan UUID"),
             Self::Terminal => Err("must identify a symbol and one of its terminal numbers"),
         }
     }
@@ -1229,7 +1247,11 @@ pub const SET_SYMBOL_FIELDS: &str = "schematic.set_symbol_fields";
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
-pub use board::back_annotation::{APPLY_REFERENCE_RENAME, PREVIEW_REFERENCE_RENAME};
+#[cfg(target_arch = "wasm32")]
+pub use board::back_annotation::execute_terminal_swap_worker;
+pub use board::back_annotation::{
+    APPLY_REFERENCE_RENAME, APPLY_SWAP, CANCEL_SWAP, PREVIEW_REFERENCE_RENAME, PREVIEW_SWAP, PreparedTerminalSwap, TerminalSwapJob,
+};
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
 pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
@@ -1256,6 +1278,26 @@ const REFERENCE_RENAME_PARAMS: &[Param] = &[
     Param { required: true, name: "reference", summary: "Proposed shared reference, such as R50", kind: ParamKind::Text },
     EXPECTED_REVISION,
 ];
+
+const TERMINAL_SWAP_KINDS: [&str; 2] = ["pin", "gate"];
+
+fn parse_swap_token(text: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(text).ok().filter(|uuid| !uuid.is_nil())
+}
+
+const TERMINAL_SWAP_PREVIEW_PARAMS: &[Param] = &[
+    Param { required: true, ..BOARD },
+    Param { required: true, name: "footprint", summary: "Placed footprint ID from the addressed board", kind: ParamKind::FootprintId },
+    Param { required: true, name: "kind", summary: "pin or gate", kind: ParamKind::TerminalSwapKind },
+    Param { required: true, name: "from", summary: "First terminal or unit ID", kind: ParamKind::Text },
+    Param { required: true, name: "to", summary: "Second terminal or unit ID", kind: ParamKind::Text },
+    EXPECTED_REVISION,
+];
+const SWAP_PLAN_TOKEN: Param = Param {
+    summary: "Opaque token returned by the current session's terminal swap preview",
+    kind: ParamKind::TerminalSwapToken,
+    ..UPDATE_PLAN_TOKEN
+};
 
 const BOARD: Param = Param {
     required: false,
@@ -2234,6 +2276,24 @@ const CATALOG: &[Command] = &[
         title: "Apply Board Reference Rename",
         summary: "Apply an explicit previewed reference proposal at the same revision in one undo step. A matching reference is a no-op.",
         params: REFERENCE_RENAME_PARAMS,
+    },
+    Command {
+        id: PREVIEW_SWAP,
+        title: "Preview Pin or Gate Swap",
+        summary: "Review a board-originated terminal exchange using the footprint's pinned symbol groups, without editing the project.",
+        params: TERMINAL_SWAP_PREVIEW_PARAMS,
+    },
+    Command {
+        id: APPLY_SWAP,
+        title: "Apply Pin or Gate Swap",
+        summary: "Accept the reviewed terminal swap on both the schematic and the board in one undo step.",
+        params: &[Param { required: true, ..BOARD }, SWAP_PLAN_TOKEN, EXPECTED_REVISION],
+    },
+    Command {
+        id: CANCEL_SWAP,
+        title: "Cancel Pin or Gate Swap",
+        summary: "Revoke only the addressed terminal-swap preview without editing the project.",
+        params: &[SWAP_PLAN_TOKEN],
     },
     Command {
         id: APPLY_UPDATE,
@@ -3942,6 +4002,10 @@ pub struct Session {
     history_root_revision: u64,
     /// One runtime-only review capability; never serialized or counted as an authored edit.
     update_plan: Option<board::update::CachedPlan>,
+    /// A detached reverse-update candidate, invalidated by snapshot changes.
+    swap_plan: Option<board::back_annotation::CachedSwap>,
+    /// Identifies the latest preview request, independently of any previously installed plan.
+    swap_request: Option<Arc<()>>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
@@ -3967,6 +4031,8 @@ impl Default for Session {
             revision: 0,
             history_root_revision: 0,
             update_plan: None,
+            swap_plan: None,
+            swap_request: None,
             setup_preview: None,
             annotation_preview: None,
             defer_net_reconciliation: false,
@@ -4006,6 +4072,7 @@ impl Session {
     pub fn open_snapshot(&mut self, project: Arc<Project>) {
         self.clearance_cache = std::sync::Mutex::new(None);
         self.update_plan = None;
+        self.swap_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
         let project = self.retain_allocation_watermark(project);
@@ -4102,6 +4169,7 @@ impl Session {
         }
         if changed {
             self.update_plan = None;
+            self.swap_plan = None;
             if self.board_setup_preview().is_none() {
                 self.setup_preview = None;
             }
@@ -4244,6 +4312,9 @@ impl Session {
             | PREVIEW_UPDATE
             | PREVIEW_REFERENCE_RENAME
             | APPLY_REFERENCE_RENAME
+            | PREVIEW_SWAP
+            | APPLY_SWAP
+            | CANCEL_SWAP
             | APPLY_UPDATE
             | APPLY_FOOTPRINT_REVISION
             | CANCEL_UPDATE
@@ -4476,6 +4547,10 @@ impl Session {
         if id == wire::cleanup::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_wire_cleanup(params);
+        }
+        if id == PREVIEW_SWAP {
+            self.validate_project_command(id, params)?;
+            return self.preview_terminal_swap(params);
         }
         if id == sheets::page::LIST_TEMPLATES {
             check_params(command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?, params)?;
@@ -4921,6 +4996,9 @@ impl Session {
                 | PREVIEW_UPDATE
                 | PREVIEW_REFERENCE_RENAME
                 | APPLY_REFERENCE_RENAME
+                | PREVIEW_SWAP
+                | APPLY_SWAP
+                | CANCEL_SWAP
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | CANCEL_UPDATE
@@ -5169,6 +5247,11 @@ impl Session {
                 self.preview_reference_rename(params)?;
             }
             APPLY_REFERENCE_RENAME => self.apply_reference_rename(params)?,
+            PREVIEW_SWAP => {
+                self.preview_terminal_swap(params)?;
+            }
+            APPLY_SWAP => self.apply_terminal_swap(params)?,
+            CANCEL_SWAP => self.cancel_terminal_swap(params)?,
             APPLY_UPDATE => self.apply_board_update(params)?,
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
@@ -5912,6 +5995,7 @@ impl Session {
     /// preserve topology, identities and allocation metadata.
     fn publish_change(&mut self, project: Arc<Project>, highest: u64) {
         self.update_plan = None;
+        self.swap_plan = None;
         self.setup_preview = None;
         let previous = self.project.replace(project);
         self.new_history_entry(HistoryEntry::Project(previous));
@@ -5952,6 +6036,7 @@ impl Session {
             }
             Some(HistoryEntry::Project(state)) => {
                 self.update_plan = None;
+                self.swap_plan = None;
                 self.setup_preview = None;
                 let prior = std::mem::replace(&mut self.project, state);
                 if let (Some(project), Some(previous)) = (&self.project, &prior)

@@ -91,8 +91,11 @@
 - [Preview and apply one proposed shared reference from a placed footprint](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
   in PCB Properties or live/headless MCP. Preview edits nothing; Apply changes the shared
   designator in one undo step without changing custom printed text or connectivity.
-  Positional renumbering, other fields and board-driven pin or gate swapping remain outside
-  this workflow ([#148](https://github.com/tangency-labs/pcbcraft/issues/148)).
+  Positional renumbering and other fields remain outside the rename workflow
+  ([#148](https://github.com/tangency-labs/pcbcraft/issues/148)).
+- [Review and apply a pin or gate swap](../pcb/single-board-update.md#review-a-pin-or-gate-swap-from-the-board)
+  in PCB Properties or MCP on a synchronized, unrouted board. The schematic and accepted board
+  connections change together in one undo step.
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and

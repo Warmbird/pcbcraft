@@ -6,6 +6,12 @@ use serde_json::{Value, json};
 
 use crate::{CommandError, Project, Session, schematic};
 
+mod swap;
+pub(crate) use swap::CachedSwap;
+#[cfg(target_arch = "wasm32")]
+pub use swap::worker::execute as execute_terminal_swap_worker;
+pub use swap::{APPLY_SWAP, CANCEL_SWAP, PREVIEW_SWAP, PreparedTerminalSwap, TerminalSwapJob};
+
 /// Preview one explicitly proposed reference change without issuing an Apply token.
 pub const PREVIEW_REFERENCE_RENAME: &str = "pcb.preview_reference_rename";
 /// Apply the explicit reference proposal at its reviewed revision in one undo step.

@@ -1,0 +1,853 @@
+use super::*;
+use crate::{
+    ASSIGN_FOOTPRINT, CONNECT_PINS, DELETE_ITEMS, INITIALIZE_UPDATE_BASELINE, MOVE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PLACE_FOOTPRINT, PLACE_SYMBOL,
+    PLACE_UNIT, PREVIEW_UPDATE, SET_SYMBOL_FIELDS, assert_same_content,
+    persistence::{decode_documents, encode_documents},
+    schematic::{
+        GRID_NM,
+        swap_groups_tests::{package_with_pad_count, place, place_with_package, quad_symbol},
+    },
+};
+
+/// The designated input pair is interchangeable on the pinned quad symbol.
+fn pin_swap_params(mut params: Value) -> Value {
+    params["kind"] = json!("pin");
+    params["from"] = json!("2");
+    params["to"] = json!("3");
+    params
+}
+
+/// Check the precise refusal without publishing a candidate or changing the revision.
+fn assert_preview_refused(s: &mut Session, mut params: Value, reason: &str) {
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    params["expected_revision"] = json!(revision);
+    let error = s.execute(PREVIEW_SWAP, &params).unwrap_err();
+    assert!(matches!(&error, CommandError::Unavailable(message) if message == reason), "{error}");
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert!(s.swap_plan.is_none());
+}
+
+/// Determine whether a fixture wire touches either exchangeable terminal of the first drawing.
+fn touches_pin_pair(wire: &crate::schematic::Wire, symbol: u64) -> bool {
+    wire.endpoints().iter().any(|end| matches!(end, WireEndpoint::Terminal(pin) if pin.symbol == symbol && matches!(pin.number(), "2" | "3")))
+}
+
+/// Strip out explicit exchanged wire ends so the named-contact fixture tests only coincidence.
+fn remove_pin_pair_wires(s: &mut Session) {
+    let project = s.project().unwrap();
+    let symbol = project.symbols()[0].ordinal;
+    let ids = project.wires().iter().filter(|wire| touches_pin_pair(wire, symbol)).map(|wire| wire.id()).collect::<Vec<_>>();
+    assert_eq!(ids.len(), 2);
+    run(s, DELETE_ITEMS, json!({"items":{"symbols":[],"wires":ids}}));
+}
+
+/// The same fixture without the added attachment can preview the same pin pair.
+fn assert_pin_preview_without_attachment(s: &Session, params: &Value) {
+    let mut control = Session::default();
+    control.open_snapshot(s.snapshot().unwrap());
+    run(&mut control, INITIALIZE_UPDATE_BASELINE, json!({"board":params["board"]}));
+    let report = run(&mut control, PREVIEW_SWAP, pin_swap_params(params.clone()));
+    assert_eq!(report["back_annotation_preview"]["changes"][0]["kind"], "pin");
+}
+
+/// Use shared commands both to author the fixture and submit the proposal.
+fn run(s: &mut Session, command: &str, mut params: Value) -> Value {
+    if crate::command(command).unwrap().params.iter().any(|param| param.name == "expected_revision") {
+        params["expected_revision"] = json!(s.revision());
+    }
+    s.execute(command, &params).unwrap()
+}
+
+/// An original quad amplifier U3 with two placed gates and two distinct peer nets per swap kind.
+fn fixture(place_second_gate: bool, initialize: bool) -> (Session, Value) {
+    fixture_with_mapping(place_second_gate, initialize, false)
+}
+
+/// Optionally route the first interchangeable input to two accepted physical pads.
+fn fixture_with_mapping(place_second_gate: bool, initialize: bool, multipad: bool) -> (Session, Value) {
+    let mut s = Session::default();
+    run(&mut s, "project.new", json!({"create_board":true}));
+    if multipad {
+        place_with_package(&mut s, &quad_symbol(), &package_with_pad_count(15));
+    } else {
+        place(&mut s, &quad_symbol());
+    }
+    let first = s.project().unwrap().symbols()[0].id();
+    let part = s.project().unwrap().symbols()[0].component_id();
+    run(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":first,"reference":"U3"}));
+    if place_second_gate {
+        run(&mut s, PLACE_UNIT, json!({"component":part,"unit":"b","x_nm":20*GRID_NM,"y_nm":0}));
+    }
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let mut mapping: serde_json::Map<String, Value> = (1..=14).map(|n| (n.to_string(), json!(n.to_string()))).collect();
+    if multipad {
+        mapping.insert("2".into(), json!(["2", "15"]));
+    }
+    run(
+        &mut s,
+        ASSIGN_FOOTPRINT,
+        json!({"board":board,"component":part,"library":"swap-tests","definition":"quad-package","definition_revision":1,"mapping":mapping}),
+    );
+    run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"board":board,"component":part,"x_nm":0,"y_nm":0}));
+    let footprint = s.project().unwrap().boards().next().unwrap().footprint_ids().next().unwrap();
+    for i in 1..=2 {
+        run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":i*20*GRID_NM,"y_nm":20*GRID_NM}));
+        let peer = s.project().unwrap().symbols().last().unwrap().id();
+        let gate = s.project().unwrap().symbols()[if place_second_gate { i as usize - 1 } else { 0 }].id();
+        if i == 1 || place_second_gate {
+            run(&mut s, CONNECT_PINS, json!({"from":{"symbol":gate,"terminal":if i == 1 { "1" } else { "4" }},"to":{"symbol":peer,"terminal":"1"}}));
+        }
+        run(&mut s, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":(i+1).to_string()},"to":{"symbol":peer,"terminal":"2"}}));
+        run(
+            &mut s,
+            PLACE_FOOTPRINT,
+            json!({"board":board,"symbol":peer,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":i*30_000_000,"y_nm":0}),
+        );
+    }
+    if initialize {
+        run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+    }
+    (s, json!({"board":board,"footprint":footprint,"kind":"gate","from":"a","to":"b"}))
+}
+
+/// Convert an explicit review result to an Apply request without inventing its authority.
+fn approval(report: &Value) -> Value {
+    json!({"board":report["back_annotation_preview"]["board"],"plan_token":report["back_annotation_preview"]["plan_token"],"expected_revision":report["revision"]})
+}
+
+/// Compare browser and native swap outcomes, allowing each path's fresh capture UUID while
+/// checking exact content digests, watermarks, layout, occurrences, registries and documents.
+fn assert_browser_matches_native(browser: &Arc<Project>, native: &Arc<Project>) {
+    assert_eq!(browser.layout, native.layout);
+    assert_eq!(browser.circuit_use, native.circuit_use);
+    assert_eq!(browser.has_sheet_occurrences(), native.has_sheet_occurrences());
+    assert_eq!(browser.numeric_id_high_water, native.numeric_id_high_water);
+    assert_eq!(browser.net_registry, native.net_registry);
+    let browser_baseline = browser.board.baseline.as_deref().unwrap();
+    let native_baseline = native.board.baseline.as_deref().unwrap();
+    assert!(!browser_baseline.source.capture_id.is_nil());
+    assert!(!native_baseline.source.capture_id.is_nil());
+    assert_eq!(browser_baseline.source.content_digest, native_baseline.source.content_digest);
+    let mut aligned = browser.as_ref().clone();
+    Arc::make_mut(&mut aligned.board).baseline = Some(Arc::new(Baseline {
+        source: update::SourceCapture { capture_id: native_baseline.source.capture_id, ..browser_baseline.source.clone() },
+        ..browser_baseline.clone()
+    }));
+    assert_eq!(aligned.board.baseline, native.board.baseline);
+    assert_eq!(encode_documents(Arc::new(aligned)).unwrap(), encode_documents(native.clone()).unwrap());
+}
+
+/// Evaluate the exact committed JSON Schema contract for `plan_token` without extra crates.
+fn matches_plan_token_schema(schema: &Value, text: &str) -> bool {
+    let lengths: Vec<(usize, usize)> = schema["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| (entry["minLength"].as_u64().unwrap() as usize, entry["maxLength"].as_u64().unwrap() as usize))
+        .collect();
+    if !lengths.iter().any(|&(min, max)| text.chars().count() >= min && text.chars().count() <= max) {
+        return false;
+    }
+    let is_hex = |part: &str, len: usize| part.len() == len && part.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let is_hyphenated = |part: &str| {
+        let mut sections = part.split('-');
+        let ok = sections.next().is_some_and(|s| is_hex(s, 8))
+            && sections.next().is_some_and(|s| is_hex(s, 4))
+            && sections.next().is_some_and(|s| is_hex(s, 4))
+            && sections.next().is_some_and(|s| is_hex(s, 4))
+            && sections.next().is_some_and(|s| is_hex(s, 12));
+        ok && sections.next().is_none()
+    };
+    let matches_pattern = is_hex(text, 32)
+        || is_hyphenated(text)
+        || text.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')).is_some_and(is_hyphenated)
+        || (text.len() == 45 && text.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:uuid:")) && is_hyphenated(&text[9..]));
+    let is_nil = text == "00000000000000000000000000000000"
+        || text == "00000000-0000-0000-0000-000000000000"
+        || text == "{00000000-0000-0000-0000-000000000000}"
+        || (text.len() == 45
+            && text.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:uuid:"))
+            && &text[9..] == "00000000-0000-0000-0000-000000000000");
+    matches_pattern && !is_nil
+}
+
+/// Compare the published input vocabulary with real command refusals, and show that both Undo
+/// and Redo still contain exactly the same snapshots after the malformed requests.
+#[test]
+fn terminal_swap_wire_shapes_preserve_exact_undo_history() {
+    let (mut s, params) = fixture(true, true);
+    let report = run(&mut s, PREVIEW_SWAP, pin_swap_params(params.clone()));
+    let apply = approval(&report);
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let (undo, redo) = (s.undo.clone(), s.redo.clone());
+    let snapshot: Value = serde_json::from_str(include_str!("../../../../../../docs/schemas/command-contracts.json")).unwrap();
+    let kind_schema = &snapshot["commands"][PREVIEW_SWAP]["params"]["properties"]["kind"];
+    for kind in ["pin", "gate", "package", "", "PIN"] {
+        let mut trial = params.clone();
+        trial["kind"] = json!(kind);
+        trial["expected_revision"] = json!(revision);
+        let listed = kind_schema["enum"].as_array().unwrap().contains(&json!(kind));
+        assert_eq!(crate::check_params(crate::command(PREVIEW_SWAP).unwrap(), &trial).is_ok(), listed);
+        if !listed {
+            assert!(matches!(s.execute(PREVIEW_SWAP, &trial), Err(CommandError::InvalidParams(_))));
+        }
+    }
+    let apply_token_schema = &snapshot["commands"][APPLY_SWAP]["params"]["properties"]["plan_token"];
+    let cancel_token_schema = &snapshot["commands"][CANCEL_SWAP]["params"]["properties"]["plan_token"];
+    assert_eq!(apply_token_schema, cancel_token_schema);
+    assert_eq!(apply_token_schema["type"], "string");
+    assert_eq!(
+        apply_token_schema["anyOf"],
+        json!([
+            {"minLength": 32, "maxLength": 32},
+            {"minLength": 36, "maxLength": 36},
+            {"minLength": 38, "maxLength": 38},
+            {"minLength": 45, "maxLength": 45}
+        ])
+    );
+    assert_eq!(
+        apply_token_schema["pattern"],
+        "^([0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|\\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\}|[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$"
+    );
+    assert_eq!(
+        apply_token_schema["not"]["pattern"],
+        "^(0{32}|00000000-0000-0000-0000-000000000000|\\{00000000-0000-0000-0000-000000000000\\}|[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:00000000-0000-0000-0000-000000000000)$"
+    );
+    let uuid = Uuid::parse_str(apply["plan_token"].as_str().unwrap()).unwrap();
+    let hyphenated = uuid.hyphenated().to_string();
+    let simple = uuid.simple().to_string();
+    let braced = uuid.braced().to_string();
+    let urn_upper = uuid.urn().to_string().to_uppercase();
+    let urn_mixed = format!("UrN:UuId:{hyphenated}");
+    let trailing_newline = format!("{hyphenated}\n");
+    let leading_space = format!(" {hyphenated}");
+    let braced_urn = format!("urn:uuid:{braced}");
+    let short = simple[..31].to_owned();
+    let long = format!("{simple}a");
+    let non_hex = format!("g{}", &simple[1..]);
+    for token in [
+        simple.as_str(),
+        hyphenated.as_str(),
+        braced.as_str(),
+        urn_upper.as_str(),
+        urn_mixed.as_str(),
+        "",
+        "not-a-uuid",
+        "00000000000000000000000000000000",
+        "00000000-0000-0000-0000-000000000000",
+        "{00000000-0000-0000-0000-000000000000}",
+        "URN:UUID:00000000-0000-0000-0000-000000000000",
+        trailing_newline.as_str(),
+        leading_space.as_str(),
+        braced_urn.as_str(),
+        short.as_str(),
+        long.as_str(),
+        non_hex.as_str(),
+    ] {
+        let mut trial = apply.clone();
+        trial["plan_token"] = json!(token);
+        let schema_ok = matches_plan_token_schema(apply_token_schema, token);
+        assert_eq!(crate::check_params(crate::command(APPLY_SWAP).unwrap(), &trial).is_ok(), schema_ok, "apply parity for {token:?}");
+        assert_eq!(
+            crate::check_params(crate::command(CANCEL_SWAP).unwrap(), &json!({"plan_token": token})).is_ok(),
+            schema_ok,
+            "cancel parity for {token:?}"
+        );
+        if !schema_ok {
+            assert!(matches!(s.apply(APPLY_SWAP, &trial), Err(CommandError::InvalidParams(_))));
+            assert!(matches!(s.execute(CANCEL_SWAP, &json!({"plan_token":token})), Err(CommandError::InvalidParams(_))));
+        }
+    }
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    for (after, before) in [(&s.undo, &undo), (&s.redo, &redo)] {
+        assert_eq!(after.len(), before.len());
+        assert!(after.iter().zip(before).all(|(left, right)| left.same_entry(right)));
+    }
+    let mut apply = apply;
+    apply["plan_token"] = json!(urn_upper);
+    assert_eq!(s.apply(APPLY_SWAP, &apply).unwrap(), revision + 1);
+}
+
+/// Exercise the browser adapter itself, not the synchronous command, at the review's
+/// 1,000 legacy-placement scale. Late output must not take the newer client's token.
+#[test]
+fn large_browser_swap_capture_yields_and_matches_native_after_replacement() {
+    let (mut s, mut params) = fixture(true, false);
+    let original = s.snapshot().unwrap();
+    let mut large = original.as_ref().clone();
+    let template = original.symbols().last().unwrap();
+    let part = &original.components[&template.component];
+    let footprint = original.board.footprints().last().unwrap();
+    assert!(footprint.library.is_none());
+    for index in 0..1000u64 {
+        let component = 10_000 + index * 3;
+        let mut peer = part.clone();
+        peer.ordinal = component;
+        peer.reference_number = 100 + index as usize;
+        peer.reference = format!("R{}", peer.reference_number);
+        Arc::make_mut(&mut large.components).insert(component, peer);
+        let mut drawing = template.clone();
+        drawing.component = component;
+        drawing.ordinal = component + 1;
+        drawing.position.x_nm = (index % 40) as i64 * 20 * GRID_NM;
+        drawing.position.y_nm = (index / 40 + 2) as i64 * 20 * GRID_NM;
+        Arc::make_mut(&mut large.units).insert((component, drawing.unit.clone()), drawing.ordinal);
+        Arc::make_mut(&mut Arc::make_mut(&mut large.sheets)[0].symbols).push(drawing);
+        let mut placement = footprint.clone();
+        placement.id = component + 2;
+        placement.component = component;
+        Arc::make_mut(&mut large.board).append(placement).unwrap();
+    }
+    large.named_graph = Arc::default();
+    Arc::make_mut(&mut large.sheets)[0].connectivity = Arc::default();
+    // Adopt the exact wire-equivalent representation before comparing the two paths.
+    s.open_snapshot(decode_documents(&encode_documents(Arc::new(large)).unwrap()).unwrap());
+    run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":params["board"]}));
+    params["expected_revision"] = json!(s.revision());
+    let base = s.snapshot().unwrap();
+    let rev = s.revision();
+    let mut retired = s.prepare_terminal_swap(&params).unwrap();
+    assert!(retired.capture_browser_request(0).unwrap().is_none());
+    assert!(retired.capture_browser_request(32).unwrap().is_none());
+    let mut successor = s.prepare_terminal_swap(&params).unwrap();
+    let capture =
+        |job: &mut TerminalSwapJob| (1..1024).find_map(|batches| job.capture_browser_request(32).unwrap().map(|wire| (batches, wire))).unwrap();
+    let (batches, request) = capture(&mut successor);
+    assert!(batches > 1000 / 32, "large capture must yield repeatedly");
+    let foreign = worker::execute(&capture(&mut retired).1).unwrap();
+    assert!(successor.accept_browser_response(&foreign).is_err());
+    assert!(s.install_terminal_swap_preview(retired.accept_browser_response(&foreign).unwrap().unwrap()).is_err());
+    assert!(s.swap_plan.is_none());
+    assert!(Arc::ptr_eq(&base, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), rev);
+    let response = worker::execute(&request).unwrap();
+    assert!(response.len() < 16_384, "browser reply must carry only the swap delta, got {} bytes", response.len());
+    let report = s.install_terminal_swap_preview(successor.accept_browser_response(&response).unwrap().unwrap()).unwrap();
+    let mut native = Session::default();
+    native.open_snapshot(base);
+    let expected = run(&mut native, PREVIEW_SWAP, params);
+    assert_eq!(report["back_annotation_preview"]["changes"], expected["back_annotation_preview"]["changes"]);
+    s.apply(APPLY_SWAP, &approval(&report)).unwrap();
+    native.apply(APPLY_SWAP, &approval(&expected)).unwrap();
+    assert_browser_matches_native(&s.snapshot().unwrap(), &native.snapshot().unwrap());
+}
+
+/// Multi-sheet and unsaved-with-no-connect snapshots must match native after browser swaps
+/// without pre-encoding through the persistence codec, and worker decode errors must surface.
+#[test]
+fn browser_swap_matches_native_on_unsaved_multisheet_with_no_connect_and_reports_worker_errors() {
+    use crate::schematic::Point;
+
+    let (mut s, params) = fixture(true, false);
+    let root = s.project().unwrap().sheet_target();
+    run(&mut s, crate::hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Child","x_nm":-40*GRID_NM,"y_nm":-40*GRID_NM}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    run(&mut s, crate::hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"SIG","direction":"input","x_nm":0,"y_nm":0}));
+    let label = s.project().unwrap().for_sheet(child).unwrap().labels[0].id;
+    run(&mut s, PLACE_SYMBOL, json!({"sheet":child.id(),"definition":"resistor","x_nm":20*GRID_NM,"y_nm":0}));
+    let child_view = s.project().unwrap().for_sheet(child).unwrap();
+    let child_symbol = child_view.symbols()[0].id();
+    let child_pin = child_view.symbols()[0].terminals()[0];
+    let child_label_end = WireEndpoint::Label(label);
+    let from = child_view.terminal_position(child_pin).unwrap();
+    let to = child_view.endpoint_position(child_label_end).unwrap();
+    let bends = if from.x_nm != to.x_nm && from.y_nm != to.y_nm { vec![Point { x_nm: to.x_nm, y_nm: from.y_nm }] } else { vec![] };
+    run(
+        &mut s,
+        crate::DRAW_WIRE,
+        json!({"sheet":child.id(),"from":child_pin.inspect(),"to":child_label_end.inspect(),"bends":bends,"auto_heal":false}),
+    );
+    run(
+        &mut s,
+        PLACE_FOOTPRINT,
+        json!({"sheet":child.id(),"board":params["board"],"symbol":child_symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":90_000_000,"y_nm":0}),
+    );
+    let root_view = s.project().unwrap().for_sheet(root).unwrap();
+    let u3_pin2 = Terminal::from_number(root_view.symbols()[0].ordinal, root_view.symbols()[0].unit_definition(), "2").unwrap();
+    let sheet_pin = WireEndpoint::SheetPin(label);
+    let from = root_view.terminal_position(u3_pin2).unwrap();
+    let to = root_view.endpoint_position(sheet_pin).unwrap();
+    let bends = if from.x_nm != to.x_nm && from.y_nm != to.y_nm { vec![Point { x_nm: to.x_nm, y_nm: from.y_nm }] } else { vec![] };
+    run(&mut s, crate::DRAW_WIRE, json!({"sheet":root.id(),"from":u3_pin2.inspect(),"to":sheet_pin.inspect(),"bends":bends,"auto_heal":false}));
+    let part = s.project().unwrap().symbols()[0].component_id();
+    run(&mut s, crate::no_connect::SET, json!({"target":{"part":part,"terminal":"5"},"marked":true}));
+    run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":params["board"]}));
+
+    // Construct an unsaved in-memory snapshot directly without pre-encoding through the save codec,
+    // and populate sheet 2's lazy connectivity cache before the swap.
+    let mut unsaved = s.snapshot().unwrap().as_ref().clone();
+    unsaved.layout = None;
+    unsaved.circuit_use = None;
+    unsaved.numeric_id_high_water = None;
+    for sheet in Arc::make_mut(&mut unsaved.sheets) {
+        sheet.occurrence_id = None;
+        sheet.connectivity = Arc::default();
+    }
+    let base = Arc::new(unsaved);
+    let _ = base.for_sheet(child).unwrap().connectivity();
+    assert!(base.layout.is_none());
+    assert!(!base.has_sheet_occurrences());
+    assert!(base.numeric_id_high_water.is_none());
+    assert!(base.no_connect_count() > 0);
+    assert!(base.sheets[1].connectivity.get().is_some());
+
+    let mut browser = Session::default();
+    browser.open_snapshot(base.clone());
+    let mut native = Session::default();
+    native.open_snapshot(base);
+
+    let mut swap_params = pin_swap_params(params);
+    swap_params["expected_revision"] = json!(browser.revision());
+    let mut job = browser.prepare_terminal_swap(&swap_params).unwrap();
+    let request = (1..256).find_map(|_| job.capture_browser_request(32).unwrap()).unwrap();
+    let response = worker::execute(&request).unwrap();
+    let report = browser.install_terminal_swap_preview(job.accept_browser_response(&response).unwrap().unwrap()).unwrap();
+    let expected = run(&mut native, PREVIEW_SWAP, swap_params.clone());
+    assert_eq!(report["back_annotation_preview"]["changes"], expected["back_annotation_preview"]["changes"]);
+
+    browser.apply(APPLY_SWAP, &approval(&report)).unwrap();
+    native.apply(APPLY_SWAP, &approval(&expected)).unwrap();
+    let browser_after = browser.snapshot().unwrap();
+    let native_after = native.snapshot().unwrap();
+    assert!(native_after.sheets[1].connectivity.get().is_none());
+    assert!(browser_after.sheets[1].connectivity.get().is_none());
+    assert!(browser_after.layout.is_some());
+    assert!(browser_after.has_sheet_occurrences());
+    assert!(browser_after.numeric_id_high_water.is_some());
+    assert_eq!(browser_after.for_sheet(child).unwrap().connectivity().nets, native_after.for_sheet(child).unwrap().connectivity().nets);
+    assert_browser_matches_native(&browser_after, &native_after);
+
+    // Malformed worker requests return an explicit error envelope instead of an empty string.
+    let bad_reply = worker::execute("terminal-swap\n{not-json").unwrap();
+    assert!(bad_reply.starts_with("terminal-swap-error\n"), "{bad_reply}");
+    swap_params["expected_revision"] = json!(browser.revision());
+    let mut failing_job = browser.prepare_terminal_swap(&swap_params).unwrap();
+    let _ = (1..256).find_map(|_| failing_job.capture_browser_request(32).unwrap()).unwrap();
+    let error = failing_job.accept_browser_response(&bad_reply).err().unwrap();
+    assert!(!error.contains("EOF while parsing"), "{error}");
+}
+
+/// Browser preparation must refuse tracks, zones, circular arcs and teardrops in O(1)
+/// before creating a job or starting document capture.
+#[test]
+fn browser_prepare_refuses_routed_arc_teardrop_and_zone_boards_immediately() {
+    use crate::{
+        ADD_DRAWING, ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP,
+        board::{
+            arc::{self, ArcTrack, Direction},
+            setup::LayerPurpose,
+            teardrop::{self, Length, Parameters, Record},
+            zones::ADD_ZONE,
+        },
+        schematic::Point,
+    };
+
+    let assert_refused_immediately = |s: &mut Session, mut params: Value, reason: &str| {
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        params["expected_revision"] = json!(revision);
+        let error = s.prepare_terminal_swap(&params).err().unwrap();
+        assert!(matches!(&error, CommandError::Unavailable(message) if message == reason), "{error}");
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert!(s.swap_request.is_none());
+        assert!(s.swap_plan.is_none());
+    };
+
+    // 1. Straight track
+    let (mut s, params) = fixture(true, true);
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let layer = s.project().unwrap().board_setup().unwrap().layers()[0].id;
+    run(
+        &mut s,
+        ADD_TRACKS,
+        json!({"board":params["board"],"layer":layer,"points":[{"x_nm":0,"y_nm":20_000_000},{"x_nm":5_000_000,"y_nm":20_000_000}]}),
+    );
+    assert_refused_immediately(&mut s, params, "terminal swaps require a board without tracks, vias or copper zones");
+
+    // 2. Copper zone (no tracks or vias)
+    let (mut s, params) = fixture(true, true);
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let p = s.project().unwrap();
+    let layer =
+        p.board_view(p.board_target().unwrap()).unwrap().setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    let nets = p.inspect_net_registry().unwrap();
+    let zone_points = [
+        Point { x_nm: 0, y_nm: 20_000_000 },
+        Point { x_nm: 10_000_000, y_nm: 20_000_000 },
+        Point { x_nm: 10_000_000, y_nm: 30_000_000 },
+        Point { x_nm: 0, y_nm: 30_000_000 },
+    ];
+    run(
+        &mut s,
+        ADD_ZONE,
+        json!({"board":params["board"],"layer":layer,"points":zone_points,"target":{"kind":"derived","anchor":nets["nets"][0]["anchor"]}}),
+    );
+    assert_refused_immediately(&mut s, params, "terminal swaps require a board without tracks, vias or copper zones");
+
+    // 3. Circular arc (no straight tracks, vias or zones)
+    let (mut s, params) = fixture(true, true);
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let layer = s.project().unwrap().board_setup().unwrap().layers()[0].id;
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa11c),
+        layer,
+        width_nm: 250_000,
+        center: Point { x_nm: 0, y_nm: 20_000_000 },
+        start: Point { x_nm: 5_000_000, y_nm: 20_000_000 },
+        end: Point { x_nm: 0, y_nm: 25_000_000 },
+        direction: Direction::Clockwise,
+    };
+    run(&mut s, arc::SET_ARCS, json!({"board":params["board"],"arcs":[arc]}));
+    assert_refused_immediately(&mut s, params, arc::UNSUPPORTED);
+
+    // 4. Teardrops (both command-authored and isolated teardrop-only board check)
+    let (mut s, params) = fixture(true, true);
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let p = s.project().unwrap();
+    let board_view = p.board_view(p.board_target().unwrap()).unwrap();
+    let layer = board_view.setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    let outline = board_view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [
+        Point { x_nm: -10_000_000, y_nm: -10_000_000 },
+        Point { x_nm: 80_000_000, y_nm: -10_000_000 },
+        Point { x_nm: 80_000_000, y_nm: 45_000_000 },
+        Point { x_nm: -10_000_000, y_nm: 45_000_000 },
+    ];
+    run(&mut s, ADD_DRAWING, json!({"board":params["board"],"layer":outline,"points":corners,"closed":true}));
+    let at = Point { x_nm: 0, y_nm: 20_000_000 };
+    let end = Point { x_nm: 600_000, y_nm: 20_000_000 };
+    run(&mut s, ADD_VIA, json!({"board":params["board"],"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+    run(&mut s, ADD_TRACKS, json!({"board":params["board"],"layer":layer,"width_nm":100_000,"points":[at,end]}));
+    let p = s.project().unwrap();
+    let board_view = p.board_view(p.board_target().unwrap()).unwrap();
+    let record = Record {
+        id: Uuid::from_u128(0x7ea1),
+        via: board_view.vias()[0].id,
+        track: board_view.tracks()[0].id,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    run(&mut s, teardrop::EDIT_TEARDROPS, json!({"board":params["board"],"edits":{"add":[record],"remove":[]}}));
+    assert_refused_immediately(&mut s, params.clone(), "terminal swaps require a board without tracks, vias or copper zones");
+
+    let mut teardrop_only = s.snapshot().unwrap().as_ref().clone();
+    Arc::make_mut(&mut teardrop_only.board).tracks.clear();
+    Arc::make_mut(&mut teardrop_only.board).vias.clear();
+    assert_eq!(teardrop_only.board.teardrops.len(), 1);
+    s.open_snapshot(Arc::new(teardrop_only));
+    assert_refused_immediately(&mut s, params, teardrop::UNSUPPORTED);
+}
+
+/// A unique peer terminal proves which electrical group the addressed pad actually belongs to.
+fn pad_peer(project: &Project, pad: &str) -> update::TerminalKey {
+    let baseline = project.board.baseline.as_deref().unwrap();
+    let owner = project.board.footprints()[0].component;
+    let package = baseline.components[&owner].package.as_ref().unwrap();
+    let terminal = package.mapping.iter().find(|(_, pads)| pads.pads().iter().any(|id| id == pad)).unwrap().0.as_str();
+    baseline
+        .nets
+        .iter()
+        .find(|net| net.terminals.iter().any(|item| item.component == owner && item.terminal == terminal))
+        .unwrap()
+        .terminals
+        .iter()
+        .find(|item| item.component != owner)
+        .unwrap()
+        .clone()
+}
+
+/// U3 A/B approval swaps the unit labels and physical pad connections, not the geometry or IDs.
+/// An already-saved project reopens offline; one Undo restores both sides and the next forward review is empty.
+#[test]
+fn u3_gate_swap_round_trips_same_board_netlist_and_one_undo() {
+    let (s, params) = fixture(true, true);
+    let before_docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut s = Session::default();
+    s.open_snapshot(decode_documents(&before_docs).unwrap());
+    let original = s.snapshot().unwrap();
+    let forward = run(&mut s, PREVIEW_UPDATE, json!({"board":params["board"]}));
+    let report = run(&mut s, PREVIEW_SWAP, params.clone());
+    let row = &report["back_annotation_preview"]["changes"][0];
+    assert_eq!(row["kind"], "gate");
+    assert_eq!(row["reference"], "U3");
+    assert_eq!(row["from"], "a");
+    assert_eq!(row["to"], "b");
+    assert_eq!(row["pads"].as_array().unwrap().len(), 6); // Shared supply stays fixed.
+    assert_eq!(row["pads"][0]["pad"], "1");
+    assert_eq!(row["pads"][0]["from_terminal"], "4");
+    assert!(Arc::ptr_eq(&original, &s.snapshot().unwrap()));
+    assert_eq!(s.cached_board_update().unwrap().plan_token.to_string(), forward["board_update_preview"]["plan_token"].as_str().unwrap());
+    let rev = s.revision();
+    assert_eq!(s.apply(APPLY_SWAP, &approval(&report)).unwrap(), rev + 1);
+    let swapped = s.snapshot().unwrap();
+    assert!(s.cached_board_update().is_none());
+    assert_eq!(swapped.board.footprints(), original.board.footprints());
+    for (index, unit) in [(0, "b"), (1, "a")] {
+        assert_eq!(swapped.symbols()[index].unit_id(), unit);
+        assert_eq!(swapped.symbols()[index].id(), original.symbols()[index].id());
+        assert_eq!(swapped.symbols()[index].position, original.symbols()[index].position);
+    }
+    assert_eq!(pad_peer(&swapped, "1"), pad_peer(&original, "4"));
+    assert_eq!(pad_peer(&swapped, "4"), pad_peer(&original, "1"));
+    let owner = swapped.board.footprints()[0].component;
+    let old_net = original
+        .net_registry
+        .records
+        .iter()
+        .find(|record| {
+            matches!(record.state, crate::nets::State::Active {}) && record.anchors().any(|anchor| anchor.object == owner && anchor.terminal == "1")
+        })
+        .unwrap();
+    let continued = swapped.net_registry.record(old_net.id).unwrap();
+    assert!(matches!(continued.state, crate::nets::State::Active {}));
+    assert!(continued.anchors().any(|anchor| anchor.object == owner && anchor.terminal == "4"));
+    assert_eq!(continued.class_bindings, old_net.class_bindings);
+    run(&mut s, PREVIEW_UPDATE, json!({"board":params["board"]}));
+    assert!(s.cached_board_update().unwrap().changes.is_noop());
+    let after_docs = encode_documents(swapped.clone()).unwrap();
+    let reopened = decode_documents(&after_docs).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), after_docs);
+    assert_eq!(reopened.board.baseline, swapped.board.baseline);
+    run(&mut s, "edit.undo", json!({}));
+    assert_same_content(&original, &s.snapshot().unwrap());
+    run(&mut s, "edit.redo", json!({}));
+    assert_same_content(&swapped, &s.snapshot().unwrap());
+}
+
+/// Deleting either swapped drawing releases its new role, not the role it had before Apply.
+#[test]
+fn swapped_gate_can_be_deleted_and_replaced_without_reopening() {
+    for (deleted, missing, survivor) in [(0, "b", "a"), (1, "a", "b")] {
+        let (mut s, params) = fixture(true, true);
+        let report = run(&mut s, PREVIEW_SWAP, params);
+        s.apply(APPLY_SWAP, &approval(&report)).unwrap();
+        let placement = &s.project().unwrap().symbols()[deleted];
+        assert_eq!(placement.unit_id(), missing);
+        let drawing = placement.id();
+        let component = placement.component_id();
+        run(&mut s, DELETE_ITEMS, json!({"items":{"symbols":[drawing],"wires":[]}}));
+        let before = s.snapshot().unwrap();
+        let x_nm = 40 * GRID_NM;
+        let duplicate = json!({"component":component,"unit":survivor,"x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()});
+        assert!(matches!(s.apply(PLACE_UNIT, &duplicate), Err(CommandError::InvalidParams(message)) if message == "part unit is already placed"));
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        run(&mut s, PLACE_UNIT, json!({"component":component,"unit":missing,"x_nm":x_nm,"y_nm":0}));
+        let placements = s.project().unwrap().symbols();
+        let mut roles =
+            placements.iter().filter(|placement| placement.component_id() == component).map(|placement| placement.unit_id()).collect::<Vec<_>>();
+        roles.sort_unstable();
+        assert_eq!(roles, ["a", "b"]);
+    }
+}
+
+/// A pin swap exchanges connections on the same drawing without changing the pinned package map.
+#[test]
+fn pin_swap_exchanges_pad_peers_without_moving_the_gate() {
+    let (mut s, params) = fixture(true, true);
+    let params = pin_swap_params(params);
+    let before = s.snapshot().unwrap();
+    let report = run(&mut s, PREVIEW_SWAP, params.clone());
+    s.apply(APPLY_SWAP, &approval(&report)).unwrap();
+    let after = s.snapshot().unwrap();
+    assert_eq!(after.symbols(), before.symbols());
+    assert_eq!(after.board.footprints(), before.board.footprints());
+    assert_eq!(pad_peer(&after, "2"), pad_peer(&before, "3"));
+    assert_eq!(pad_peer(&after, "3"), pad_peer(&before, "2"));
+    assert_eq!(pad_peer(&after, "1"), pad_peer(&before, "1"));
+    run(&mut s, PREVIEW_UPDATE, json!({"board":params["board"]}));
+    assert!(s.cached_board_update().unwrap().changes.is_noop());
+}
+
+/// Malformed, ungrouped, unplaced, unaccepted and pending requests refuse without altering state.
+#[test]
+fn swap_refusals_preserve_the_exact_authored_snapshot() {
+    for (placed, initialized, field, value, message) in [
+        (true, true, "kind", json!("package"), "pin or gate"),
+        (true, true, "board", json!(Uuid::nil()), "unknown board"),
+        (true, true, "footprint", json!("footprint-99999"), "unknown placed footprint"),
+        (true, true, "to", json!("power"), "do not share a gate swap group"),
+        (true, true, "to", json!("a"), "two distinct units"),
+        (false, true, "to", json!("b"), "place both swap members"),
+        (true, false, "to", json!("b"), "initialize the board"),
+    ] {
+        let (mut s, mut params) = fixture(placed, initialized);
+        params[field] = value;
+        params["expected_revision"] = json!(s.revision());
+        let before = s.snapshot().unwrap();
+        let error = s.execute(PREVIEW_SWAP, &params).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert!(s.swap_plan.is_none());
+    }
+    let (mut s, mut params) = fixture(true, true);
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":40*GRID_NM}));
+    params["expected_revision"] = json!(s.revision());
+    let before = s.snapshot().unwrap();
+    assert!(s.execute(PREVIEW_SWAP, &params).unwrap_err().to_string().contains("pending forward"));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// A live generated-leg record cannot be carried through a terminal rewrite.
+#[test]
+fn swap_refuses_to_retarget_a_generated_leg() {
+    let (mut s, params) = fixture(true, false);
+    remove_pin_pair_wires(&mut s);
+    assert_pin_preview_without_attachment(&s, &params);
+    let project = s.project().unwrap();
+    let gate = &project.symbols()[0];
+    let pin = Terminal::from_number(gate.ordinal, gate.unit_definition(), "2").unwrap();
+    let at = project.terminal_position(pin).unwrap();
+    let definition = s.libraries().latest_symbol("power", "gnd").unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    run(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"library":"power","definition":"gnd","definition_revision":definition.revision(),
+            "definition_digest":digest,"x_nm":at.x_nm,"y_nm":at.y_nm}),
+    );
+    let marker = s.project().unwrap().symbols().last().unwrap().id();
+    run(&mut s, MOVE_SYMBOL, json!({"symbol":marker,"x_nm":at.x_nm-8*GRID_NM,"y_nm":at.y_nm}));
+    run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":params["board"]}));
+    let project = s.project().unwrap();
+    assert!(
+        project
+            .generated_legs
+            .iter()
+            .any(|leg| { project.wires().iter().any(|wire| leg.matches(wire) && wire.endpoints().contains(&WireEndpoint::Terminal(pin))) })
+    );
+    assert_preview_refused(&mut s, pin_swap_params(params), "remove generated wire attachments before exchanging their terminals");
+}
+
+/// A label at a terminal's drawn position cannot follow a logical pin-only exchange.
+#[test]
+fn swap_refuses_to_move_a_coincident_named_attachment() {
+    let (mut s, params) = fixture(true, false);
+    remove_pin_pair_wires(&mut s);
+    assert_pin_preview_without_attachment(&s, &params);
+    let project = s.project().unwrap();
+    let gate = &project.symbols()[0];
+    let pin = Terminal::from_number(gate.ordinal, gate.unit_definition(), "2").unwrap();
+    let at = project.terminal_position(pin).unwrap();
+    run(&mut s, crate::net_labels::ADD, json!({"name":"FIXED","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    let project = s.project().unwrap();
+    let graph = project.electrical_connectivity();
+    let index = graph.net_index_for(pin).unwrap();
+    assert!(graph.net_names(index).iter().any(|name| name == "FIXED"));
+    let gate = &project.symbols()[0];
+    let other = Terminal::from_number(gate.ordinal, gate.unit_definition(), "3").unwrap();
+    assert_ne!(graph.net_index_for(other), Some(index));
+    run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":params["board"]}));
+    assert_preview_refused(&mut s, pin_swap_params(params), "the swap would alter other schematic wire or label attachments");
+}
+
+/// A valid, accepted two-pad mapping is not eligible for the single-pad exchange.
+#[test]
+fn swap_refuses_an_exchanged_terminal_with_two_pads() {
+    let (control, control_params) = fixture(true, true);
+    assert_pin_preview_without_attachment(&control, &control_params);
+    let (mut s, params) = fixture_with_mapping(true, true, true);
+    let project = s.project().unwrap();
+    let component = project.symbols()[0].component;
+    let accepted = project.board.baseline.as_deref().unwrap();
+    let package = accepted.components[&component].package.as_ref().unwrap();
+    assert_eq!(package.mapping["2"].pads().len(), 2);
+    assert_preview_refused(&mut s, pin_swap_params(params), "a swap must exchange distinct terminals with one accepted pad each");
+}
+
+/// A clean layout can preview; its first track makes the same request unsafe for this slice.
+#[test]
+fn swap_refuses_to_reconnect_an_already_routed_layout() {
+    let (mut s, mut params) = fixture(true, true);
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    run(&mut s, PREVIEW_SWAP, params.clone());
+    let layer = s.project().unwrap().board_setup().unwrap().layers()[0].id;
+    run(
+        &mut s,
+        crate::ADD_TRACKS,
+        json!({"board":params["board"],"layer":layer,
+        "points":[{"x_nm":0,"y_nm":20_000_000},{"x_nm":5_000_000,"y_nm":20_000_000}]}),
+    );
+    let before = s.snapshot().unwrap();
+    params["expected_revision"] = json!(s.revision());
+    assert!(s.execute(PREVIEW_SWAP, &params).unwrap_err().to_string().contains("without tracks, vias or copper zones"));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert!(s.swap_plan.is_none());
+}
+
+/// A read-only session may review and discard a swap, but approving it is an edit.
+#[test]
+fn read_only_sessions_preview_and_cancel_swaps_but_cannot_apply_them() {
+    let (s, params) = fixture(true, true);
+    let snapshot = s.snapshot().unwrap();
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(snapshot.clone());
+    let revision = reader.revision();
+    let first = run(&mut reader, PREVIEW_SWAP, params.clone());
+    assert_eq!(first["back_annotation_preview"]["changes"][0]["kind"], "gate");
+    run(&mut reader, CANCEL_SWAP, json!({"plan_token":first["back_annotation_preview"]["plan_token"]}));
+    assert!(reader.swap_plan.is_none());
+    let second = run(&mut reader, PREVIEW_SWAP, params);
+    let error = reader.apply(APPLY_SWAP, &approval(&second)).unwrap_err();
+    assert!(matches!(error, CommandError::OutOfScope { command } if command == APPLY_SWAP), "{error}");
+    assert!(reader.swap_plan.is_some());
+    assert_eq!(reader.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &reader.snapshot().unwrap()));
+}
+
+/// A completed deferred answer cannot replace a newer preview or cross an authored edit.
+#[test]
+fn deferred_swap_review_refuses_replaced_or_stale_results() {
+    let (mut s, mut params) = fixture(true, true);
+    params["expected_revision"] = json!(s.revision());
+    let finish = |mut job: TerminalSwapJob| {
+        assert!(!job.step(1));
+        while !job.step(256) {}
+        job.take_result().unwrap().unwrap()
+    };
+    let older = finish(s.prepare_terminal_swap(&params).unwrap());
+    let newer = finish(s.prepare_terminal_swap(&params).unwrap());
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
+    assert!(matches!(s.install_terminal_swap_preview(older), Err(CommandError::Unavailable(_))));
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+    let report = s.install_terminal_swap_preview(newer).unwrap();
+    let pending = finish(s.prepare_terminal_swap(&params).unwrap());
+    assert_eq!(s.apply(APPLY_SWAP, &approval(&report)).unwrap(), revision + 1);
+    let edited = s.snapshot().unwrap();
+    let history = (s.undo.len(), s.redo.len());
+    assert!(matches!(s.install_terminal_swap_preview(pending), Err(CommandError::StaleRevision { .. })));
+    assert_eq!(s.revision(), revision + 1);
+    assert!(Arc::ptr_eq(&edited, &s.snapshot().unwrap()));
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+}
+
+/// Preview authority is session-local and single use; cancellation, replacement and edits invalidate it.
+#[test]
+fn swap_approval_refuses_foreign_cancelled_replaced_or_stale_previews() {
+    let (mut s, params) = fixture(true, true);
+    let before = s.snapshot().unwrap();
+    let first = approval(&run(&mut s, PREVIEW_SWAP, params.clone()));
+    let mut foreign = Session { project: Some(before.clone()), revision: s.revision(), ..Session::default() };
+    assert!(matches!(foreign.apply(APPLY_SWAP, &first), Err(CommandError::Unavailable(_))));
+    let newer = approval(&run(&mut s, PREVIEW_SWAP, params.clone()));
+    assert_ne!(first["plan_token"], newer["plan_token"]);
+    assert!(matches!(s.apply(APPLY_SWAP, &first), Err(CommandError::Unavailable(_))));
+    assert!(matches!(s.apply(CANCEL_SWAP, &json!({"plan_token":first["plan_token"]})), Err(CommandError::Unavailable(_))));
+    run(&mut s, CANCEL_SWAP, json!({"plan_token":newer["plan_token"]}));
+    assert!(matches!(s.apply(APPLY_SWAP, &newer), Err(CommandError::Unavailable(_))));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    let mut stale = approval(&run(&mut s, PREVIEW_SWAP, params));
+    run(&mut s, "project.rename", json!({"name":"Renamed"}));
+    let edited = s.snapshot().unwrap();
+    assert!(matches!(s.apply(APPLY_SWAP, &stale), Err(CommandError::StaleRevision { .. })));
+    stale["expected_revision"] = json!(s.revision());
+    assert!(matches!(s.apply(APPLY_SWAP, &stale), Err(CommandError::Unavailable(_))));
+    assert!(Arc::ptr_eq(&edited, &s.snapshot().unwrap()));
+}

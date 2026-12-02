@@ -179,10 +179,10 @@ pub(crate) fn call_session(session: &mut Session, method: &str, params: &Value) 
 
 /// Whether `inspect: false` still returns this command's own data because the engine admits
 /// it to read-only sessions, so a new query is covered once it is reviewed for that scope.
-/// The two preview cancellations are read commands that answer with the project inspection,
-/// so they keep the revision-only reply.
+/// Preview cancellations do not return query data; they keep the revision-only reply.
 fn read_command_keeps_result(id: &str) -> bool {
-    pcbcraft_engine::is_read_command(id) && !matches!(id, pcbcraft_engine::CANCEL_UPDATE | pcbcraft_engine::CANCEL_BOARD_SETUP_PREVIEW)
+    pcbcraft_engine::is_read_command(id)
+        && !matches!(id, pcbcraft_engine::CANCEL_UPDATE | pcbcraft_engine::CANCEL_BOARD_SETUP_PREVIEW | pcbcraft_engine::CANCEL_SWAP)
 }
 
 /// Dispatch with the serving backend's version before invoking engine handlers.
