@@ -1253,9 +1253,9 @@ geometry. Explicit engine and MCP arc transforms, group moves, and board
 clipboard operations also preserve exact records. The board clipboard uses
 `pcbcraft-clipboard/14` for fragments containing arcs. PCB Layout renders arc
 boards view-only (unless teardrops are also present), while canvas picking and
-editing, copper preparation, route planning, straight-only PCB edits, and
-default fabrication exports or recipes selecting copper layers still refuse
-rather than flatten these records.
+editing, copper preparation, route planning and straight-only PCB edits still
+refuse rather than flatten these records. Fabrication emits circular tracks as
+native Gerber strokes.
 
 Board format 12 adds a `tracks` array and may carry every earlier field, so routing
 a board never drops its baseline, pending intent, graphics or setup. Each record is

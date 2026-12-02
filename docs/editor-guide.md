@@ -1015,8 +1015,12 @@ The review uses the exported coordinates and checks that frame identifiers agree
 when present. The workspace is read-only. The manifest records
 the generator version and file hashes. It cannot identify the source board
 revision or tell whether it matches a board currently open in the editor. The
-viewer supports PCBcraft’s bare-board exports, including round drill hits, with
-a 64 MiB ZIP limit. Use PCB Layout’s DRC to check design rules.
+viewer supports PCBcraft’s bare-board exports, including round drill hits and
+[native circular tracks](pcb/circular-copper-records.md#gerber-export), within
+its 64 MiB ZIP limit and shared 1,000,000-mark display budget (each circular
+track is flattened into display chords, so a bare-board archive that succeeds
+at export can still exceed the review budget). Use PCB Layout’s DRC to check
+design rules.
 
 Gerber X2 `.AperFunction` distinguishes copper-defined surface-mount pad flashes,
 through-hole pad flashes, via pads and tracks, even when their apertures have the
