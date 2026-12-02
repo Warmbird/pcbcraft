@@ -411,7 +411,11 @@ impl PcbApp {
             self.repaint_editors(ctx);
             return;
         }
-        if save_ranges && context && !read_only && let Some((target, _)) = edit.sheet {
+        if save_ranges
+            && context
+            && !read_only
+            && let Some((target, _)) = edit.sheet
+        {
             let saved = authored_ranges(&edit.ranges).and_then(|ranges| {
                 self.session
                     .apply(SET, &json!({"sheet": target.id(), "ranges": ranges, "expected_revision": revision}))
