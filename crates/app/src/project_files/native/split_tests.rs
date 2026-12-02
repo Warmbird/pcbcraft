@@ -118,6 +118,45 @@ fn unchanged_native_save_migrates_only_the_old_instances_document() {
     }
 }
 
+/// The previous production envelopes both migrate once, even with no electrical intent.
+#[test]
+fn unchanged_native_save_migrates_pre_intent_envelopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Electrical intent migration","create_board":true})).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    let instance = snapshot.instances_document_path().unwrap();
+    let board = snapshot.board_document_path().unwrap();
+    let mut canonical = encode_documents(snapshot).unwrap();
+    canonical.get_mut(&board).unwrap().extend_from_slice(b"\n  ");
+    let mut original = canonical.clone();
+    for (path, current, previous) in
+        [(ENTRY_POINT, "pcbcraft-project/68", "pcbcraft-project/63"), (instance.as_str(), "pcbcraft-instances/12", "pcbcraft-instances/10")]
+    {
+        let bytes = String::from_utf8(canonical[path].clone()).unwrap();
+        assert!(bytes.contains(current));
+        original.insert(path.into(), bytes.replacen(current, previous, 1).into_bytes());
+    }
+
+    let root = dir.path().join("legacy");
+    let archive = dir.path().join("legacy.pc");
+    folder::save(&root, None, &original, &mut |_| Ok(())).unwrap();
+    fs::write(&archive, encode_packed_documents(original.clone()).unwrap()).unwrap();
+    for target in [&root, &archive] {
+        let opened = load(target).unwrap();
+        assert!(opened.target.needs_upgrade());
+        assert!(opened.opened.is_none());
+        assert_eq!(opened.target.documents.as_deref(), Some(&original));
+        save_target(opened.snapshot.clone(), Some(&opened.snapshot), opened.target, &mut |_| Ok(())).unwrap();
+
+        let reopened = load(target).unwrap();
+        assert!(!reopened.target.needs_upgrade());
+        assert_eq!(reopened.target.documents.as_deref(), Some(&canonical));
+        save_target(reopened.snapshot.clone(), Some(&reopened.snapshot), reopened.target, &mut |_| panic!("second save should be a no-op")).unwrap();
+        assert_eq!(load(target).unwrap().target.documents.as_deref(), Some(&canonical));
+    }
+}
+
 /// Start from the checked-in migration fixture so comparisons retain stable UUIDs. The
 /// snapshot is prepared as opening does, so it already has its paper.
 fn session() -> Session {
@@ -1459,4 +1498,49 @@ fn bundled_library_upgrade_is_saved_once_and_preserves_unrelated_source_bytes() 
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), encode_documents(loaded.snapshot.clone()).unwrap());
         save_target(loaded.snapshot.clone(), Some(&loaded.snapshot), loaded.target, &mut |_| panic!("repeat Save must be a no-op")).unwrap();
     }
+}
+
+/// Ordinary edits to a project without adopted lifecycle assessments keep the current project
+/// header, write no lifecycle document and keep desktop byte reuse on unaffected documents.
+#[test]
+fn ordinary_edit_save_keeps_the_current_header_and_unrelated_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ordinary");
+    let mut s = session();
+    let mut initial = encode_documents(s.snapshot().unwrap()).unwrap();
+    let initial_entry: serde_json::Value = serde_json::from_slice(&initial[ENTRY_POINT]).unwrap();
+    assert_eq!(initial_entry["format"], CURRENT_PROJECT_FORMAT);
+    let board_path = s.project().unwrap().board_document_path().unwrap();
+    initial.get_mut(&board_path).unwrap().extend_from_slice(b"\n  ");
+    folder::save(&root, None, &initial, &mut |_| Ok(())).unwrap();
+    let loaded = load(&root.join(ENTRY_POINT)).unwrap();
+    s.open_snapshot(loaded.snapshot.clone());
+    let symbol = s.project().unwrap().symbols()[0].id();
+    s.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R1","value":"10k","expected_revision":s.revision()})).unwrap();
+    save_target(s.snapshot().unwrap(), Some(&loaded.snapshot), loaded.target, &mut |_| Ok(())).unwrap();
+    let after = folder::load(&root).unwrap();
+    let header: serde_json::Value = serde_json::from_slice(&after[ENTRY_POINT]).unwrap();
+    assert_eq!(header["format"], CURRENT_PROJECT_FORMAT);
+    assert!(!after.contains_key("library/lifecycle.json"));
+    assert_eq!(after[&board_path], initial[&board_path]);
+    assert_eq!(pcbcraft_storage::open(&root.join(ENTRY_POINT)).unwrap().components().next().unwrap().value(), "10k");
+}
+
+/// Desktop folder loading refuses an unrecognized top-level `library/<doc>.json` document,
+/// naming its path whether opened by folder or by `project.json` entry point.
+#[test]
+fn unrecognized_top_level_library_document_is_refused_on_folder_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("future-advisory");
+    let s = session();
+    let initial = encode_documents(s.snapshot().unwrap()).unwrap();
+    folder::save(&root, None, &initial, &mut |_| Ok(())).unwrap();
+    fs::create_dir_all(root.join("library")).unwrap();
+    fs::write(root.join("library/future-advisory.json"), br#"{"format":"pcbcraft-future-advisory/1","entries":[]}"#).unwrap();
+
+    let expected = "library/future-advisory.json: unexpected project file";
+    assert_eq!(folder::load(&root).err().as_deref(), Some(expected));
+    assert_eq!(load(&root).err().as_deref(), Some(expected));
+    assert_eq!(load(&root.join(ENTRY_POINT)).err().as_deref(), Some(expected));
+    assert_eq!(pcbcraft_storage::open(&root.join(ENTRY_POINT)).err().as_deref(), Some(expected));
 }

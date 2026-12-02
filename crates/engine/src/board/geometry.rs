@@ -1,23 +1,53 @@
 //! Supported copper contours shared by connectivity, clearance and board-edge checks.
 //! A convex integer core expanded by a floating radius preserves the existing nanometer
 //! projection, including rotated pad rounding and half-nanometer track/via radii.
+use super::arc::{
+    ArcTrack,
+    geometry::{ArcGeometry, CONTACT_TOLERANCE_NM},
+};
 use crate::schematic::Point;
 
-/// The pad's inner rectangle, segment or point, expanded by a round radius.
-#[derive(Clone, Debug)]
+/// Exact rounded copper: a convex core or a native circular sweep.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Contour {
     pub(crate) core: [Point; 4],
     pub(crate) radius: f64,
+    pub(super) arc: Option<Box<ArcGeometry>>,
 }
 
 impl Contour {
+    /// Return the convex core and expansion radius in nanometres, or no core for an arc.
+    pub fn rounded_core(&self) -> Option<([Point; 4], f64)> {
+        self.arc.is_none().then_some((self.core, self.radius))
+    }
+
+    /// Capture the exact sweep of a validated native arc for candidate enumeration and probes.
+    pub fn circular(track: &ArcTrack) -> Result<Self, crate::CommandError> {
+        ArcGeometry::from_track(track).map(Self::from_arc).map_err(crate::CommandError::InvalidParams)
+    }
+
+    /// Return the validated sweep for a circular contour.
+    pub fn arc_geometry(&self) -> Option<&ArcGeometry> {
+        self.arc.as_deref()
+    }
+
+    /// Store the sweep and an authored centerline anchor for outline containment.
+    pub(super) fn from_arc(arc: ArcGeometry) -> Self {
+        Self { core: [arc.start_point(); 4], radius: arc.half_width(), arc: Some(Box::new(arc)) }
+    }
+
+    /// Normalize numerical equality for comparisons involving a circular sweep.
+    pub(super) fn clearance_gap(&self, other: &Self, gap: f64, required: f64) -> f64 {
+        if (self.arc.is_some() || other.arc.is_some()) && (gap - required).abs() <= CONTACT_TOLERANCE_NM { required } else { gap }
+    }
+
     /// Resolve a trusted pad through the same contour used for copper connectivity.
     /// `size_nm` is the authored width and height before rotation. A circle takes its radius
     /// from that diameter, so rounding its rotated bounds cannot make it depend on the angle.
     pub(super) fn pad(center: Point, corners: [Point; 4], shape: super::definition::PadShape, corner_radius_nm: i64, size_nm: (i64, i64)) -> Self {
         use super::definition::PadShape;
         if shape == PadShape::Rectangle {
-            return Self { core: corners, radius: 0. };
+            return Self { core: corners, radius: 0., arc: None };
         }
         let c = &corners;
         let (ux, uy) = ((c[1].x_nm - c[0].x_nm) as f64, (c[1].y_nm - c[0].y_nm) as f64);
@@ -43,7 +73,7 @@ impl Contour {
             x_nm: (x + a * ux / w.max(1.) + b * vx / h.max(1.)).round() as i64,
             y_nm: (y + a * uy / w.max(1.) + b * vy / h.max(1.)).round() as i64,
         });
-        Self { core, radius }
+        Self { core, radius, arc: None }
     }
 
     /// A round-ended segment in board nanometers. A zero-length skeleton is supported for
@@ -60,7 +90,7 @@ impl Contour {
 
     /// Construct a trusted native segment or circle, preserving fractional radii.
     pub(crate) fn capsule(start: Point, end: Point, radius: f64) -> Self {
-        Self { core: [start, end, end, start], radius }
+        Self { core: [start, end, end, start], radius, arc: None }
     }
 
     /// Only straight, nondegenerate capsule cores describe track centerlines.
@@ -79,10 +109,18 @@ impl Contour {
             .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
     }
 
-    /// Copper separation in nanometers. Zero or negative means contact; containment returns
-    /// zero, not a penetration depth. Equality with a required clearance passes. Distances use
-    /// the existing floating predicates and rounded integer pad cores, without a new epsilon.
+    /// Copper separation in nanometers. Zero or negative means contact; containment may return
+    /// zero. Arc pairs normalize numerical tangency using the documented arc contact tolerance.
     pub fn gap(&self, other: &Self) -> f64 {
+        let arc_gap = match (self.arc_geometry(), other.arc_geometry()) {
+            (Some(a), Some(b)) => Some(a.arc_gap(b)),
+            (Some(a), None) => Some(a.contour_gap(other)),
+            (None, Some(b)) => Some(b.contour_gap(self)),
+            (None, None) => None,
+        };
+        if let Some(gap) = arc_gap {
+            return self.clearance_gap(other, gap, 0.);
+        }
         if self.core.iter().any(|p| other.contains_core(*p)) || other.core.iter().any(|p| self.contains_core(*p)) {
             return 0.;
         }
@@ -129,6 +167,9 @@ impl Contour {
     /// Test whether an unexpanded board edge enters copper's interior. Exact tangency is
     /// distinct from penetration, including point/line cores and a zero rounding radius.
     pub(crate) fn penetrates_segment(&self, start: Point, end: Point) -> bool {
+        if let Some(arc) = self.arc_geometry() {
+            return arc.distance_to_segment(start, end) < arc.half_width() - CONTACT_TOLERANCE_NM;
+        }
         if self.radius > 0. {
             return self.contains_core(start)
                 || self.contains_core(end)
@@ -169,8 +210,67 @@ impl Contour {
         self.touches(other)
     }
 
+    /// Bound the nearest pair of core points, expanding each by its own copper radius and
+    /// rounding outward to whole nanometres. Overlapping cores use a common point. This is
+    /// display geometry only: it does not change the checking distance or predicate.
+    /// For circular copper, return the conservative envelope of both contours.
+    pub fn nearest_pair_bounds(&self, other: &Self) -> [Point; 2] {
+        if self.arc.is_some() || other.arc.is_some() {
+            let [ax, ay, bx, by] = self.bounds();
+            let [cx, cy, dx, dy] = other.bounds();
+            return [
+                Point { x_nm: ax.min(cx).floor() as i64, y_nm: ay.min(cy).floor() as i64 },
+                Point { x_nm: bx.max(dx).ceil() as i64, y_nm: by.max(dy).ceil() as i64 },
+            ];
+        }
+        let (a, b) = self.nearest_core_pair(other);
+        [
+            Point {
+                x_nm: (a.0 - self.radius).min(b.0 - other.radius).floor() as i64,
+                y_nm: (a.1 - self.radius).min(b.1 - other.radius).floor() as i64,
+            },
+            Point {
+                x_nm: (a.0 + self.radius).max(b.0 + other.radius).ceil() as i64,
+                y_nm: (a.1 + self.radius).max(b.1 + other.radius).ceil() as i64,
+            },
+        ]
+    }
+
+    /// The middle of the gap between two contours: halfway between the nearest points of their
+    /// copper boundaries, rounded to whole nanometres. Each nearest core point moves out by its
+    /// own radius towards the other; cores that cross or overlap give a point they share. Like
+    /// [`Self::nearest_pair_bounds`], display geometry only. An arc uses its sweep midpoint.
+    pub fn gap_midpoint(&self, other: &Self) -> Point {
+        if let Some(arc) = self.arc_geometry().or_else(|| other.arc_geometry()) {
+            return arc.midpoint();
+        }
+        let ((ax, ay), (bx, by)) = self.nearest_core_pair(other);
+        let (dx, dy) = (bx - ax, by - ay);
+        let length = dx.hypot(dy);
+        let shift = if length > 0. { (self.radius - other.radius) / 2. / length } else { 0. };
+        Point { x_nm: ((ax + bx) / 2. + dx * shift).round() as i64, y_nm: ((ay + by) / 2. + dy * shift).round() as i64 }
+    }
+
+    /// The nearest pair of core points, in caller order. A core point inside the other core is
+    /// shared; otherwise the closest witnesses of every pair of core edges decide.
+    fn nearest_core_pair(&self, other: &Self) -> Witness {
+        let shared =
+            self.core.iter().find(|&&point| other.contains_core(point)).or_else(|| other.core.iter().find(|&&point| self.contains_core(point)));
+        if let Some(&point) = shared {
+            let point = point_xy(point);
+            return (point, point);
+        }
+        self.edges()
+            .flat_map(|(a, b)| other.edges().map(move |(c, d)| closest_segment_pair(a, b, c, d)))
+            .min_by(|left, right| witness_distance_sq(*left).total_cmp(&witness_distance_sq(*right)))
+            .unwrap_or_else(|| (point_xy(self.core[0]), point_xy(other.core[0])))
+    }
+
     /// Bounds for pruning pad contact and clearance candidates before testing their contours.
     pub fn bounds(&self) -> [f64; 4] {
+        if let Some(arc) = self.arc_geometry() {
+            return arc.bounds();
+        }
         let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         for p in self.core {
             let (x, y) = (p.x_nm as f64, p.y_nm as f64);
@@ -218,11 +318,106 @@ pub(super) fn segment_distance(a: Point, b: Point, c: Point, d: Point) -> f64 {
 
 /// Distance from a point to a closed segment; a degenerate segment is a point.
 pub(super) fn point_distance(p: Point, a: Point, b: Point) -> f64 {
-    let (px, py, ax, ay, bx, by) = (p.x_nm as f64, p.y_nm as f64, a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+    let ((px, py), (ax, ay), (dx, dy), t) = segment_projection(p, a, b);
+    ((px - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
+}
+
+type XY = (f64, f64);
+type Witness = (XY, XY);
+
+fn point_xy(point: Point) -> XY {
+    (point.x_nm as f64, point.y_nm as f64)
+}
+
+/// Return the point, segment origin and direction, and its clamped projection fraction.
+/// Keeping the fraction separate preserves the arithmetic of the existing gap predicate.
+fn segment_projection(p: Point, a: Point, b: Point) -> (XY, XY, XY, f64) {
+    let (px, py) = point_xy(p);
+    let (ax, ay) = point_xy(a);
+    let (bx, by) = point_xy(b);
     let (dx, dy) = (bx - ax, by - ay);
     let length = dx * dx + dy * dy;
     let t = if length > 0. { (((px - ax) * dx + (py - ay) * dy) / length).clamp(0., 1.) } else { 0. };
-    ((px - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
+    ((px, py), (ax, ay), (dx, dy), t)
+}
+
+fn closest_point(p: Point, a: Point, b: Point) -> XY {
+    let (_, (ax, ay), (dx, dy), t) = segment_projection(p, a, b);
+    (ax + t * dx, ay + t * dy)
+}
+
+fn witness_distance_sq(((ax, ay), (bx, by)): Witness) -> f64 {
+    (ax - bx).powi(2) + (ay - by).powi(2)
+}
+
+/// Return paired witnesses in caller order. A strict interior crossing uses its intersection;
+/// touching, overlapping collinear, and degenerate segments are covered by endpoint projections.
+fn closest_segment_pair(a: Point, b: Point, c: Point, d: Point) -> Witness {
+    let cross = |o: Point, p: Point, q: Point| {
+        let (px, py) = (i128::from(p.x_nm) - i128::from(o.x_nm), i128::from(p.y_nm) - i128::from(o.y_nm));
+        let (qx, qy) = (i128::from(q.x_nm) - i128::from(o.x_nm), i128::from(q.y_nm) - i128::from(o.y_nm));
+        px * qy - py * qx
+    };
+    let (ab_c, ab_d, cd_a, cd_b) = (cross(a, b, c), cross(a, b, d), cross(c, d, a), cross(c, d, b));
+    if ab_c.signum() * ab_d.signum() < 0 && cd_a.signum() * cd_b.signum() < 0 {
+        let t = cd_a as f64 / (cd_a - cd_b) as f64;
+        let ((ax, ay), (bx, by)) = (point_xy(a), point_xy(b));
+        let crossing = (ax + t * (bx - ax), ay + t * (by - ay));
+        return (crossing, crossing);
+    }
+    let first = (point_xy(a), closest_point(a, c, d));
+    [(point_xy(b), closest_point(b, c, d)), (closest_point(c, a, b), point_xy(c)), (closest_point(d, a, b), point_xy(d))]
+        .into_iter()
+        .fold(first, |best, pair| if witness_distance_sq(pair) < witness_distance_sq(best) { pair } else { best })
+}
+
+#[cfg(test)]
+mod nearest_pair_tests {
+    use super::*;
+
+    fn at(x_nm: i64, y_nm: i64) -> Point {
+        Point { x_nm, y_nm }
+    }
+
+    /// The far track endpoint does not affect the local frame; both half-nanometre radii fit.
+    #[test]
+    fn nearest_bounds_frame_local_parts_of_long_copper() {
+        let track = Contour::capsule(at(-10_000, 0), at(10_000, 0), 50.5);
+        let via = Contour::capsule(at(250, 190), at(250, 190), 60.5);
+        let bounds = [at(189, -51), at(311, 251)];
+        assert_eq!(track.nearest_pair_bounds(&via), bounds);
+        assert_eq!(via.nearest_pair_bounds(&track), bounds);
+    }
+
+    /// Proper crossings and containment choose a point shared by the two cores.
+    #[test]
+    fn nearest_bounds_cover_crossing_and_contained_cores() {
+        let a = Contour::capsule(at(-1_000, 0), at(1_000, 0), 31.5);
+        let b = Contour::capsule(at(0, -1_000), at(0, 1_000), 25.0);
+        assert_eq!(a.nearest_pair_bounds(&b), [at(-32, -32), at(32, 32)]);
+        let pad = Contour::pad(
+            at(0, 0),
+            [at(-100, -100), at(100, -100), at(100, 100), at(-100, 100)],
+            crate::board::definition::PadShape::Rectangle,
+            0,
+            (200, 200),
+        );
+        let via = Contour::capsule(at(20, 30), at(20, 30), 10.0);
+        assert_eq!(pad.nearest_pair_bounds(&via), [at(10, 20), at(30, 40)]);
+    }
+
+    /// The gap midpoint lies halfway between the copper boundaries, not the centres, in either
+    /// argument order; crossing cores give their crossing point.
+    #[test]
+    fn gap_midpoint_is_halfway_between_the_copper_boundaries() {
+        let track = Contour::capsule(at(-10_000, 0), at(10_000, 0), 50.);
+        let via = Contour::capsule(at(250, 1_000), at(250, 1_000), 100.);
+        assert_eq!(track.gap_midpoint(&via), at(250, 475));
+        assert_eq!(via.gap_midpoint(&track), at(250, 475));
+        let a = Contour::capsule(at(-1_000, 10), at(1_000, 10), 31.5);
+        let b = Contour::capsule(at(20, -1_000), at(20, 1_000), 25.0);
+        assert_eq!(a.gap_midpoint(&b), at(20, 10));
+    }
 }
 
 /// Locate closest approach on the first closed segment. For a tied parallel

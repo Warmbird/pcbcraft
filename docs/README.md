@@ -5,11 +5,14 @@ The [capability inventory](capabilities.md) records implemented support and limi
 design pages also contain planned behavior. Their scope and version notes matter
 when deciding what the current application supports.
 
+See [Build the documentation book](book/README.md) to preview the searchable
+user and developer guides locally.
+
 ## Start here
 
 | Task | Reading path |
 | --- | --- |
-| Try the application | [Quickstart](quickstart.md) → [Dual LED editing example](../examples/README.md) → [Editor guide](editor-guide.md) |
+| Try the application | [Quickstart](quickstart.md) → [Dual LED editing example](../examples/flasher.md) → [Editor guide](editor-guide.md) |
 | Edit a PCB | [PCB layout workflow](pcb-layout-workflow.md) and [Editor guide](editor-guide.md), with current limits in [Capabilities](capabilities.md) |
 | Connect an AI agent | [Assistant and MCP](mcp.md) · [Headless MCP](automation/headless-mcp.md) · [UI automation](automation/ui-automation.md) |
 | Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) |
@@ -42,11 +45,14 @@ before treating an older plan as implemented behavior.
 | Review reference designators | [Schematic annotation preview](schematic/annotation.md) |
 | Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) |
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) |
+| Redraw selected wires around obstacles | [Wire cleanup](schematic/wire-cleanup.md) |
+| Free text on sheets | [Text notes](schematic/sheet-text.md) |
 | Schematic-to-board review and airwires | [Single-board updates](pcb/single-board-update.md) · [Accepted board connections](pcb/board-ratsnest.md) |
 | Inspect individual pins and pads | [Per-view inspection selection](schematic/pin-pad-selection.md) |
-| Explicit via nets | [Placement, Properties and storage](pcb/via-net-assignments.md) |
+| Explicit via nets | [Placement, Properties and storage](pcb/via-net-assignments.md) · [Track current capacity](pcb/track-capacity.md) |
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
+| Align footprints to one that stays fixed | [Align to a reference footprint](pcb/align-to-reference-footprint.md) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |
 | Board rules and materials | [Board rules](pcb/board-rules.md) · [Materials and dielectric construction](pcb/board-materials.md) |
 | Create classes, assign nets and inspect effective rules | [Shared net-class editor](pcb/net-class-editor.md) |
@@ -62,12 +68,15 @@ supported versions and deferred work before extending a format or consumer.
 | --- | --- |
 | Native files and compatibility | [Project storage](formats/native-project-storage.md) · [Reading a saved project](formats/reading-native-projects.md) · [Optional single-board foundation](formats/single-board-storage.md) · [Single-use sheet occurrences](formats/sheet-occurrence-storage.md) |
 | Persistent net records and differential pairs | [Sparse net registry](formats/net-registry-storage.md) |
+| KiCad interchange | [Schematic import](schematic/kicad-import.md) |
+| Altium interchange | [Altium ASCII reader](formats/altium-ascii-reader.md): record framing and limits for schematic saves |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
 | Schematic document output | [Schematic PDF writer](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |
 | Object-query parsing | [Syntax, trees and byte-offset diagnostics](design/object-queries.md), without evaluation or UI |
+| Board revision comparison | [Read-only object diff by UUID](pcb/board-object-diff.md) in the engine |
 | Pin/pad correspondence | [Complete counterparts and unavailable states](formats/pin-pad-correspondence.md) |
-| Dimensional net classes | [Catalog and resolver](formats/net-classes.md) · [Assignments and topology reconciliation](formats/net-class-assignments.md) · [Routing and checking consumers](formats/net-class-consumers.md) |
+| Dimensional net classes | [Catalog and resolver](formats/net-classes.md) · [Assignments and topology reconciliation](formats/net-class-assignments.md) · [Routing and checking consumers](formats/net-class-consumers.md) · [Authored electrical intent](formats/electrical-intent.md) |
 | Part groups | [Catalog, membership and storage](formats/part-groups.md) |
 | Library records | [Symbol schema](libraries/symbol-schema.md) · [Footprint and placement schema](libraries/footprint-schema.md) · [Parts, categories and manufacturer records](libraries/part-schema.md), with [format-5 descriptive metadata](libraries/part-schema.md#descriptive-metadata-and-search) · [Machine-readable schemas](schemas/) |
 | Typed quantities | [Quantities and units](formats/quantity-units.md) |
@@ -81,8 +90,9 @@ supported versions and deferred work before extending a format or consumer.
 
 [Continuous integration](testing/continuous-integration.md) describes quick PR feedback,
 approval and affected native checks, deferred platform coverage and build caches.
-[Desktop builds and releases](testing/desktop-builds-and-releases.md)
-covers nightly downloads and the release checklist.
+[Desktop builds and releases](testing/desktop-builds-and-releases.md) and
+[Releasing PCBcraft](releasing.md) cover nightly downloads and the release
+checklist.
 
 These documents explain design decisions and staged work. Several combine
 delivered foundations with proposed extensions; they do not establish feature

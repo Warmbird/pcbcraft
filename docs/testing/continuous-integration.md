@@ -2,9 +2,9 @@
 
 PRs use staged validation so development pushes do not repeat the complete suite.
 Drafts skip CI jobs. Ready code PRs run repository checks, formatting and a quick
-native workspace compile. Adding `approved-for-ci` enables Clippy and native tests
-for the affected packages and their dependents. A passing selected stage reports
-`checks` as successful; missing approval is not an error.
+native workspace compile. Adding `approved-for-ci` enables the `linux-tests` job
+with Clippy and tests for the affected packages and their dependents. The
+aggregate `checks` result reports whether the selected stage passed.
 
 ## What runs when
 
@@ -16,6 +16,7 @@ for the affected packages and their dependents. A passing selected stage reports
 | Code PR with `approved-for-ci` | Repository checks, formatting, affected-package Clippy and unit/integration tests, plus command-contract comparison |
 | PR changing Cargo manifests, Cargo.lock or deny.toml | Dependency license/source/ban checks in addition to its selected stage |
 | Main code push, merge group, nightly or manual workflow | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
+| Release branch push or manual run on `release` | Full CI, followed by desktop packaging and a GitHub release draft |
 | Unrelated label change on an approved PR | Repository checks and reuse of an actual approved native pass for the identical head and merge commit; no new native build |
 
 Windows and macOS tests, browser packaging, WASI, doctests and the opt-in performance harness do
@@ -58,23 +59,19 @@ pushes supersede prior PR work; unrelated labels cannot cancel a real build.
 
 ## Full builds, desktop platforms and caches
 
-Pages builds and deploys run inside CI after the aggregate `checks` job succeeds
-in full-validation mode. Only public-repository main pushes and manual CI runs
-on main can deploy; PR, nightly and documentation-only runs do not publish the
-site. The build checks out the exact tested commit, and deployment checks main
-again before publishing so a superseded revision is skipped. An API failure
-prevents deployment. The separate push-triggered Pages workflow has been removed,
-so manual deployment also goes through the full CI workflow.
-
-Both Pages jobs use explicit status conditions so the quick-compile job's
-intentional skip during full CI does not suppress publication. Cancellation
-still stops publication, and deployment requires both the aggregate checks and
-the Pages build to succeed.
+The `web` job builds the release site once from the exact tested commit. It
+stages that output for Pages on public-repository main pushes and manual full
+CI runs on main. Deployment requires both the web build and the aggregate
+`checks` job to succeed, and checks main again before publishing so a
+superseded revision is skipped. A Pages artifact upload failure surfaces in
+deployment while desktop nightlies can continue. PR, scheduled, and
+documentation-only runs skip publication.
 
 Full runs retain the complete Windows workspace suite, both Windows Clippy
 passes, Python/Node regressions and the opt-in harness. Windows checkouts keep
 `core.autocrlf=true`; Git attributes protect recorded evidence bytes. The build
-job stages the existing native-window lifecycle test from Cargo's JSON output.
+job stages the native-window lifecycle executable reported by Cargo during
+the workspace tests, so the desktop smoke job uses that build.
 A separate GitHub Windows desktop runs that normally opt-in test with DX12/FXC
 and a 180-second deadline. Zero tests or a nonzero exit fail, and only the owned
 process is killed on timeout. This checks frame delivery, window lifetimes and
@@ -87,8 +84,13 @@ still require a separate run.
 The Cargo `ci` profile retains assertions and overflow checks, disables incremental
 builds, and uses reduced debug metadata with optimized dependencies. Shipping
 release and ordinary development profiles are unchanged. Platforms have separate
-cache keys; only main saves caches and PRs restore them. New keys initially build
-cold. The defaults are `ubuntu-latest`, `windows-latest` and `macos-latest`.
+cache keys, and only main saves caches. Linux quick and native checks share a
+cache. The native, browser, and WASI jobs cache compiled dependencies and omit
+workspace crate outputs so more targets can fit in the repository's cache
+storage. A cache miss requires a cold build. The Linux test job has 45 minutes,
+and the Windows and macOS test jobs each have 105 minutes to allow for
+compilation, tests and cache upload. The defaults are `ubuntu-latest`,
+`windows-latest` and `macos-latest`.
 `CI_RUNNER`, `CI_RUNNER_WINDOWS` and `CI_RUNNER_MACOS` select provisioned runners.
 Custom Windows builds must be x64 MSVC executables compatible with the presenting
 `windows-latest` desktop. `CI_BUILD_JOBS` defaults to four on Linux, and
@@ -111,8 +113,11 @@ exact-revision reuse. Actual full Windows desktop qualification requires a full
 hosted run; local Linux results do not establish it.
 
 [Desktop packages](desktop-builds-and-releases.md) are available from the manual
-preview workflow and as nightly artifacts after full CI passes on main.
-When all desktop packages succeed and the commit is still current, CI also
-updates the rolling Nightly prerelease.
-The manual **Prepare release** workflow builds the same native packages and
-creates the version tag and draft GitHub release.
+preview workflow. For full CI on `main`, nightly packages build alongside the
+platform checks and are staged as workflow artifacts. CI updates the rolling
+Nightly prerelease after all checks and package builds succeed and the commit
+is still current.
+
+On `release`, full CI qualifies the exact candidate commit and stages a draft
+with the same native packages. See [Releasing PCBcraft](../releasing.md) for
+versioning and publication.

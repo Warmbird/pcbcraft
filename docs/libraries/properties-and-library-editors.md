@@ -22,7 +22,7 @@ icons, artwork, library assets or example project files informed the implementat
 | Reference | Documented feature | PCBcraft direction |
 | --- | --- | --- |
 | [KiCad 10 Schematic Editor](https://docs.kicad.org/10.0/en/eeschema/eeschema.html), Editing symbol properties / Properties Manager | A selection inspector complements a detailed properties dialog; compatible properties can be edited across a selection. | Keep the compact inspector and expanded form on the same command path. Add bulk editing only for explicitly supported common properties. |
-| Same manual, Creating and editing symbols | The symbol editor separates graphics, terminals and fields; library edits and schematic-copy edits have different update scopes. Pin tables support larger devices. | Preserve stable terminal identities. Make source versus project-copy editing explicit, and review updates to existing components. Multi-unit authoring is available; pin-table import remains later bounded work. |
+| Same manual, Creating and editing symbols | The symbol editor separates graphics, terminals and fields; library edits and schematic-copy edits have different update scopes. Pin tables support larger devices. | Preserve stable terminal identities. Make source versus project-copy editing explicit, and review updates to existing components. Multi-unit authoring is available; pin tables can be previewed and validated, and creating pins from them remains later bounded work. |
 | [KiCad 10 PCB Editor](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html), Footprint editor / Footprint pads | Footprint authoring has its own canvas; pads have explicit numbers, geometry and technology. Repeated placement, pad tables, arrays and defaults assist larger packages. | Start with original SMD and plated-hole geometry supported by the native schema. Keep pad numbers distinct from positions and preserve mappings. Provide arrays with automatic unused numbers; leave bulk pad tables for a subsequent slice. |
 | Same manual, Checking footprints | Checks cover courtyard problems, holes/annuli, incompatible layers and copper or silkscreen collisions. | Report the checks actually implemented. A definition passing schema validation must not be presented as manufacturing-qualified or as passing full DRC. |
 | [Altium: Creating a Schematic Symbol](https://www.altium.com/documentation/altium-designer/components-libraries/creating-schematic-symbol) | Graphics and electrically active pin ends are separate; symbol-level and primitive-level properties are contextual. | Keep the selected primitive's inspector separate from definition metadata. Show connection points clearly while editing. |
@@ -35,6 +35,8 @@ are behavioral references, not permission to inspect implementation pages or to
 reuse separately licensed content.
 
 ## Properties behavior
+
+[![Symbol properties for R1, showing its reference, value, footprint and placement fields.](../book/images/symbol-properties.png)](../book/images/symbol-properties.png)
 
 The compact inspector belongs to the focused editor's selection. Counterpart
 highlights do not grant edit authority. Reference, value and orientation are
@@ -73,8 +75,9 @@ package cannot be silently exchanged by this chooser.
 Symbol Editor and Footprint Editor appear alongside Schematic and PCB layout
 in the shared workspace picker. Each has Draw, Library and View ribbon tabs,
 a canvas, Browser and compact/expanded Properties. The picker can open them
-here, beside the current pane or in a new native window. Their View ribbon
-also provides Split, Detach/Dock and New window, using the same host/layout
+here, beside the current pane or in a new native window. The Symbol Editor's
+View ribbon has a Pin types toggle (see [Pin type labels](#pin-type-labels)).
+Their View ribbon also provides Split, Detach/Dock and New window, using the same host/layout
 controller as project views. Browser builds support splits within one tab.
 
 Up to four definition documents can remain open, each with one session and undo
@@ -106,6 +109,8 @@ acceptance evidence.
 
 ## Authoring basics
 
+[![An editable copy of the Resistor 0603 footprint, showing numbered pads, the reference text, and its Properties.](../book/images/footprint-editor.png)](../book/images/footprint-editor.png)
+
 Choose **Symbol Editor** or **Footprint Editor** from the workspace picker.
 The picker remains accessible in compact headers, and each editor's **Library → New**
 creates another definition of its kind. **Library → Open** loads a saved item.
@@ -132,15 +137,22 @@ a legacy pin can also gain a lead through Properties → Add pin lead → Apply.
 Both editors draw lines, rectangles, circles, parameterized arcs, polylines and
 stroke text. A two-click arc starts as a semicircle; Properties sets its exact
 start/sweep angles. Polyline clicks add vertices; Enter/double-click finishes an
-open path and clicking the first vertex closes it. Symbol bodies support no fill,
-solid fill or canvas-background fill (filled polygons must be convex). Footprint
+open path and clicking the first vertex closes it. Symbol drawings support no
+fill, solid fill or background fill (filled polygons must be convex). Background
+fill is meant for symbol bodies: the Symbol Editor and the schematic paint it in a
+shared symbol-body colour for the theme, and PDF export prints it opaque white.
+Solid fill uses the drawing ink, for small marks such as arrows and dots; pin
+names, numbers and other lettering use the surface colour where a Solid fill
+is visible (white in PDF). Rectangles clip the lettering at their edges, and
+circles and filled polygons choose the lettering colour at its anchor. Footprint
 artwork carries fabrication, silkscreen or courtyard purpose and physical stroke
 width; footprint fills are not supported. Text retains editable content, size,
 alignment and rotation rather than becoming anonymous line segments.
 
 Footprint **Definition** properties can enable a generated silkscreen reference
-and set its default X/Y offset. The editor shows `REF` at that position, and the
-native definition retains the offset when exported or forked.
+and set its default X/Y offset. The editor shows the whole `REF` at that position
+and warns below the offset fields while the default pad clearance would clip it.
+The native definition retains the offset when exported or forked.
 
 Footprints support SMD/plated through-hole rectangular, rounded, circular and oval
 pads. Pad numbers accept the same 1–8 alphanumeric/`+`/`-`/`_` spelling as terminal
@@ -156,15 +168,21 @@ electrical numbers in row order. The whole operation is one validated undo step.
 Duplicate and paste have a cancellable placement preview. The internal clipboard
 works between documents of the same kind. Pin/pad repeat placement inherits the
 selected prototype's dimensions, type and orientation while allocating an unused
-number. Selected pin names remain unchanged so users can name related signals.
+number; in a multi-unit symbol that is a number no unit uses yet. Selected pin names
+remain unchanged so users can name related signals.
 
 Fields accept explicit mm, mil or inch lengths and store integer nanometres.
 Drawing and movement snap to the editor grid; symbol attachment points retain the
 native 1.27 mm grid and ±12.7 mm limit. Non-electrical symbol drawing may extend to
-±100 mm. Set origin moves the entire definition relative to one selected anchor,
+±100 mm, or ±500 mm in a version-8 definition. Set origin moves the entire definition relative to one selected anchor,
 subject to the same validation. The origin remains visible on the canvas.
 M starts a move, R/Shift+R rotates, P places a pin/pad, L draws a line, T places
 text, E/double-click opens expanded properties and Escape cancels a gesture.
+A single selected rectangle or circle shows drag handles: corners and edge
+midpoints resize a rectangle, and four points on a circle set its radius. A drag
+snaps to the grid, previews live and commits one undoable edit on release;
+Escape or a right click cancels it, and a zero width, height or radius is refused.
+Courtyard outlines keep their own vertex handles.
 Ctrl/Cmd+A/C/V/D select all, copy, paste and duplicate in the focused canvas.
 Schema validation checks geometry, unique numbers and valid drills/annuli; it does
 not perform manufacturing DRC. Drafts can temporarily have no terminals or pads
@@ -199,7 +217,7 @@ confirm a durable editor save, so they retain the unsaved state.
 
 Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
-[`pcbcraft-footprint/6`](footprint-schema.md) for footprints, including after
+[`pcbcraft-footprint/7`](footprint-schema.md) for footprints, including after
 optional records are removed. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
@@ -225,6 +243,19 @@ navigation. `app.set_workspace` accepts source pane and placement; ordinary
 that library revision and use the same engine authoring transactions as the GUI.
 Headless project sessions do not yet host these editor documents. Bulk tables, arbitrary pad shapes, mask/paste, 3D, browser/remote publishing
 and reviewed updates to placed components remain follow-up scope under #78/#79.
+
+## Pin type labels
+
+The Symbol Editor writes each pin's electrical type (Input, Output, Power in,
+Passive and so on) as a small label in the accent colour beyond the pin's
+connection point, in line with the lead. Labels on vertical pins read from
+bottom to top. The label scales with the pin numbers and is left out when it
+would be too small to read. Fit keeps the labels in view.
+
+The labels are editor presentation only. They are not part of the symbol and
+are not drawn on the schematic or in any output. **View → Pin types** switches
+them off and on for the open symbol; pins without a native lead are not
+labelled.
 
 ## Alternate pin functions
 

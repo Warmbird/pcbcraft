@@ -22,11 +22,23 @@
   edits for selected symbols, attached-wire movement and read-only terminal/library details.
 - place, rotate, mirror horizontally or vertically about the symbol center with attached wires, edit
   standard/custom component fields and population/exclusion attributes, move/delete symbols.
+- edit references, values, component fields and footprint assignments on several components as
+  one undo step, with a dry run listing every change (`part.set_fields`).
+- a component table (Analyze → Reports → Fields) with one row per physical component,
+  display-only filter and column sort, and a grouped field or footprint edit that is previewed
+  before it is applied as one undo step; agents read the same rows with `part.inspect_fields`.
+- mirror a multi-item selection (symbols, wires and net labels) as one undoable edit about the
+  selection center, snapped so pins stay on the grid.
 - Independently drag reference/value/custom text with per-unit visibility, name display, physical
   size/alignment/rotation, offsets and automatic-layout reset.
 - Local/global net labels with automatic orientation away from snapped pins and upright default
-  global text, plus global power/ground anchors, named inspection, shared GUI/MCP commands and
+  global text, sheet-local [bus labels](../schematic/net-labels.md#buses) such as `D[0..7]` that
+  group the member nets D0–D7, plus global power/ground anchors, named inspection, shared GUI/MCP commands and
   undo/save/reopen.
+- Free text notes on sheets (Capture → Text or T): one line in the symbol stroke font with height,
+  quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,
+  copied across sheets and exported to PDF through shared GUI/MCP commands and a Text selection
+  filter. See [text notes](../schematic/sheet-text.md).
 - M/Disconnect and Move picks a selected or hovered symbol and preserves old wiring for replacement.
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.
@@ -40,10 +52,14 @@
 - Explicit plain-text conversion to local/global net-label groups.
 - Complete hierarchical subtree/interface clipboard, independent duplication or explicitly selected
   cut relocation, stable cached previews and pan/zoom.
+- A read-only list of nets that cross sheets, with pages and how each arrives (Net Inspector
+  **Across sheets**, `nets.sheet_overview`).
 
 ### Remaining scope
 
 - Repeated child instances remain deferred.
+- Drawing that inter-sheet flow on the root sheet:
+  [#287](https://github.com/tangency-labs/pcbcraft/issues/287).
 - Remaining group G-drag: [#44](https://github.com/tangency-labs/pcbcraft/issues/44).
 - Template editing and logos: [#46](https://github.com/tangency-labs/pcbcraft/issues/46).
 
@@ -62,14 +78,21 @@
 - Slice, Heal and Delete in the ribbon.
 - Contextual Break releases one or both attached ends, with free movement of detached straight
   pieces, guarded departure and reconnection on return.
+- **Join at Crossing** on two selected wires connects them at one ordinary crossing with a
+  junction, after a preview of the nets that join (`schematic.join_wires`, with `dry_run`).
 - A selected wire’s **Net appearance** in Properties sets the color and width for all wires on
   that logical net, with width shown as a percentage of the default stroke. The same commands
   are available through MCP.
 - Shared undo and headless MCP commands.
+- [Clean Up Wires…](../schematic/wire-cleanup.md) in the Modify menu and the wire context menu, with
+  before/after drawings and bend and crossing counts, and read-only `schematic.preview_wire_cleanup`
+  with `schematic.clean_up_wires` in the engine and live/headless MCP: selected wires are redrawn
+  between their unchanged endpoints around symbols, labels and other wires in one undo step.
 
 ### Remaining scope
 
-- Obstacle-aware routing [#30](https://github.com/tangency-labs/pcbcraft/issues/30).
+- Wire cleanup tries routes with at most two bends, and wires have no lock of their own;
+  unselected wires stay fixed.
 - Ambiguous contacts and edits beyond healing's complexity limits are refused.
 - Loops with intermediate pins or branches are preserved.
 
@@ -101,20 +124,41 @@
 
 ### Available
 
-- [Read-only `annotate.preview`](../schematic/annotation.md) in the engine and live/headless MCP, with sheet or
-  project scope, lock-aware gap filling for placeholders and duplicate diagnostics.
+- [`annotate.preview` and `annotate.apply`](../schematic/annotation.md) in the engine and live/headless MCP, with
+  sheet or project scope, lock-aware gap filling for placeholders, duplicate diagnostics, stale-token refusal and
+  one-step undo.
+- **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project or the current
+  sheet, listing proposed designators and duplicates and applying them as one undo step.
 
 ### Remaining scope
 
-- Applying proposals, duplicate repair, full renumbering and a graphical review control remain in
+- Duplicate repair and full renumbering remain in
   [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
+
+## Sheet split
+
+### Available
+
+- [Read-only `schematic.preview_split_sheet`](../schematic/hierarchical-sheets.md#preview-a-split-to-a-new-sheet)
+  and [`schematic.split_sheet`](../schematic/hierarchical-sheets.md#move-a-selection-to-a-new-sheet) in the
+  engine and live/headless MCP, and a Move to New Sheet… form from the schematic context menu and
+  Sheets ribbon menu.
+- Moved symbols, wires and part instances keep their IDs.
+- Boundary nets become hierarchical labels and sheet pins with previewed names and directions;
+  global or power nets need no port.
+- One undo step, refused if the netlist would change.
+
+### Remaining scope
+
+- Merging sheets back, choosing port names or directions in the form, and splits that need assembly
+  variants.
 
 ## Implementation notes
 
 The engine can produce a [vector schematic PDF](../manufacturing/schematic-pdf.md) of one sheet
 or all project sheets in hierarchy order, with searchable text at each sheet's
-saved paper size and project-export bookmarks. There is no export action in
-the UI or MCP yet.
+saved paper size. A project PDF includes hierarchy bookmarks and internal
+sheet and net navigation links. There is no export action in the UI or MCP yet.
 
 [Intentional no-connect markers](../schematic/no-connect-markers.md) attach to logical part
 terminals and open wire ends through Q, Capture and context actions. They follow

@@ -4,9 +4,8 @@
 editable, net-addressed outlines on one copper layer. [Fill #232](https://github.com/tangency-labs/pcbcraft/issues/232)
 derives conductive material inside a closed Board Outline, with clearance holes,
 thermal or solid pad connections, priority and minimum island area. Short diagonal
-boundary hatching continues to identify the authored outline. Fabrication export
-rejects boards containing zones until Gerber zone output is available in
-[#233](https://github.com/tangency-labs/pcbcraft/issues/233).
+boundary hatching continues to identify the authored outline. [Fabrication output #233](https://github.com/tangency-labs/pcbcraft/issues/233)
+writes the poured copper into each copper layer's Gerber file.
 
 ## Drawing and editing
 
@@ -69,7 +68,8 @@ file and project revision unchanged.
 ## Filling and checking
 
 Fill runs automatically after committed board or electrical edits. **Layout →
-Board → Pour copper** explicitly recalculates it. The status bar shows active
+Board → Pour copper** explicitly recalculates it. Circular tracks participate
+as curved copper on their own layer. The status bar shows active
 work or a calculation failure, while zone Properties shows whether current fill
 is ready. Pending or failed fill contributes no copper; a previous revision's
 material is never displayed as current. A closed Board Outline is required. **Layout → Board → Remove pours** removes
@@ -89,7 +89,11 @@ class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are
 filled first; equal-priority foreign zones clear each other's authored outlines.
 Thermal connections use up to four board-axis spokes, retaining only spokes that
 reach the remaining material. Solid connects pads directly; None leaves gaps.
-Minimum-area removal reports affected pad islands in DRC. Retired or ambiguous
+Minimum-area removal reports affected pad islands in DRC. **Remove unconnected
+islands** in zone Properties also removes any island that touches no pad, via or
+track of the zone's net, whatever its size; it is off by default. Fill inspection
+lists every removed island with its reason (`minimum_area` or `unconnected`),
+area and bounds. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
@@ -107,8 +111,8 @@ their analytic cuts. A neighborhood includes every interacting pad and the
 foreign copper that can affect its spokes. The fill still checks the resulting
 plane's islands and connectivity before publishing it for the new board.
 During the preview, the existing pour still describes the board before the edit.
-A non-plated hole gets clearance on every copper layer. Boards containing arcs or
-teardrops report fill as unavailable until those shapes have clearance support.
+A non-plated hole gets clearance on every copper layer. Circular tracks participate in zone clearance and connectivity on their copper layer.
+Active teardrops still make fill unavailable.
 
 Fill uses the layer's copper envelopes to select nearby clearance shapes. It
 checks each thermal spoke against the local cutouts it can reach. After clipping
@@ -129,6 +133,54 @@ a 30-second timeout and no foreground geometry fallback. Worker failure leaves
 fill unavailable until another edit or explicit refill. These bounds do not
 promise a maximum duration for an individual native kernel operation.
 
+## Fabrication output
+
+**Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` write the
+current fill, the same material DRC checks, into the copper Gerber file of each
+zone's layer. Export never pours copper itself. While the fill for the current
+board is still being calculated, or after **Remove pours**, it is refused with a
+message naming **Pour copper**; it is also refused when the fill failed or a
+zone has no fill because its net is not active. A zone whose fill completed
+without keeping any island, for example because **Remove unconnected islands**
+removed them all, writes no copper and does not block the export.
+
+Fill, DRC, and fabrication group closed Board Outline drawings whose boundaries
+meet and apply even-odd nesting to those components. An enclosed cutout
+excludes copper, and a closed outline inside a cutout adds board material
+again. Fill applies the board edge clearance around each cutout. Fabrication
+also checks the current fill against the cutouts before writing files.
+
+Each filled island is one dark region (`G36`/`G37`) tagged `.AperFunction,Conductor`
+and carrying its zone's net as `.N`, the same name its pads carry. Every outer
+boundary and hole of the island is one contour; holes join their outer boundary by
+cut-ins, pairs of coincident segments, as the Gerber specification requires
+(§4.10), so no clear polarity is written. Cut-ins are horizontal; when one would
+meet a circular edge tangentially, which the specification forbids, or would leave
+an arc piece that cannot be written within tolerance, all cut-ins of that contour
+turn to another direction. Circular boundary pieces stay
+circular arcs (`G75` with `G02`/`G03`), split at quarter turns. Every vertex and arc
+centre is rounded once to the file's 1 nm resolution, so lines and the arcs that
+stay arcs lie within about 2 nm of the fill. Arcs whose end points are less than
+about 2.4 µm apart are written as lines, so the processing tolerance of the Gerber
+specification (±0.5 µm per coordinate, §4.14.2) cannot turn one into a nearly full
+circle. Such an arc that bulges into copper becomes its chord; one that bulges into
+a clearance becomes two lines through the point where its end tangents meet, so the
+written copper never enters the clearance. These lines may lie further from the
+fill, up to the 100 nm limit below.
+Export never changes the fill: a zone that cannot be written within 100 nm of it,
+such as a tiny clearance circle that would become a square, or whose edges come
+within about 2.4 µm of each other without meeting, such as a copper strip that
+narrow between two clearances or a notch whose sides are joined by a short floor,
+is refused with a message naming the zone's net and layer. A boundary that
+touches itself after rounding is also refused. Processing may move
+each coordinate by 0.5 µm and must still leave 1 µm between edges that do not
+meet (§4.14.2); a coordinate moved by 0.5 µm on both axes travels up to 0.71 µm,
+so two edges need 1 + 2 × 0.71 = 2.41 µm. Only edges that share an end point,
+a cut-in and the edge it lands on, and edges of one boundary joined by less
+than 2.41 µm of that boundary that turns by at most a right angle are exempt. The
+drill files and boards without zones are unchanged. The Manufacturing review draws
+pour regions; it flattens arcs to within 1 µm for display only.
+
 ## Shared commands
 
 `pcb.add_zone` takes `layer`, `points`, and either a registered `net` UUID or a
@@ -146,9 +198,10 @@ path. Unknown/foreign targets, malformed geometry and stale requests leave the
 snapshot and history unchanged.
 
 Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
-`spoke_width_nm`, `connection` (`thermal`, `solid`, `none`) and
-`min_island_area_nm2`. Omitted options on creation use priority 0, inherited
-clearance, 0.3 mm gap/spoke width, thermal connections and zero minimum area.
+`spoke_width_nm`, `connection` (`thermal`, `solid`, `none`),
+`min_island_area_nm2` and optional `remove_unconnected_islands`. Omitted options
+on creation use priority 0, inherited clearance, 0.3 mm gap/spoke width, thermal
+connections, zero minimum area and no unconnected island removal.
 An omitted `clearance_nm` within a replacement options object restores inherited
 clearance. Explicit stored null is not an alternate encoding.
 
@@ -156,13 +209,26 @@ clearance. Explicit stored null is not an alternate encoding.
 deleting zone records. `pcb.refill_zones` accepts an optional explicit `board` and replaces only derived
 fill. Headless execution completes synchronously; the live editor schedules work
 and returns its pending state. `pcb.inspect_zone_fill` reports pending, ready, unfilled or
-unavailable without starting work. Neither command dirties native files or adds
+unavailable without starting work; it is a query, so a read-only
+[headless session](../automation/headless-mcp.md) can run it. A ready result lists, for each zone, its
+retained island count, `dropped` count and `removed` islands (`reason`,
+`area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). Neither command dirties native files or adds
 a document undo entry.
+
+## Holes in a zone outline
+
+Import preserves enclosed holes in a KiCad zone outline. The canvas shows their
+boundaries and keeps the outline hatch on the surrounding material. Movement
+translates the exterior and holes together. To set or clear holes through MCP,
+pass the optional `holes` array to `pcb.add_zone` or `pcb.set_zone`. Each entry
+is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 ## Storage and limits
 
-Current board files use [format 43](../formats/native-project-storage.md#current-board-records).
-Each zone is one JSON line in UUID order and contains only authored intent.
+Current board files use [format 59](../formats/native-project-storage.md#current-board-records).
+Each zone is one JSON line in UUID order and contains only authored intent,
+including whether to remove unconnected islands. Older boards load with that
+option off.
 Removing the final zone omits the array. Historical format 20 requires a
 nonempty `zones` array. Folder and archive codecs, recovery, and Undo/Redo
 use the authored records. Fill and preview are derived in memory.

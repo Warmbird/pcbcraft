@@ -113,7 +113,7 @@ fn recipe_reader_refuses_wrong_header_and_invalid_records() {
         ["pcbcraft-project/36", "pcbcraft-project/39", "pcbcraft-project/45", "pcbcraft-project/51", "pcbcraft-project/56", "pcbcraft-project/61"]
     {
         let invalid = replace_entry(&saved, |entry| entry["format"] = json!(header));
-        assert!(decode_documents(&invalid).err().unwrap().contains("output_recipes requires project format 47, 57, 60, 62 or 63"), "{header}");
+        assert!(decode_documents(&invalid).err().unwrap().contains("output_recipes requires project format"), "{header}");
     }
     let missing = replace_entry(&saved, |entry| {
         entry.as_object_mut().unwrap().remove("output_recipes");
@@ -150,8 +150,37 @@ fn recipe_reader_refuses_wrong_header_and_invalid_records() {
 
 /// The same content in the field order of the struct, as a derived positional sequence.
 fn positional(content: &Value) -> Value {
-    let fields = ["name", "board", "units", "file_stem", "gerber_layers", "drill", "origin", "assembly_profile"];
+    let fields = ["name", "board", "units", "file_stem", "gerber_layers", "drill", "assembly_layers", "origin", "assembly_profile"];
     Value::Array(fields.iter().map(|field| content[field].clone()).collect())
+}
+
+/// The assembly-layer switch is optional, boolean and additive: recipes that leave it off keep
+/// their bytes and the published schema, and it never stands in for a Gerber layer or drill.
+#[test]
+fn assembly_layers_are_an_optional_additive_switch() {
+    let (mut session, mut content) = fixture();
+    content.as_object_mut().unwrap().remove("assembly_profile");
+    set(&mut session, ID, &content).unwrap();
+    let stored = &session.project().unwrap().output_recipes()[0].content;
+    assert!(serde_json::to_value(stored).unwrap().get("assembly_layers").is_none(), "off is not written");
+    assert_eq!(schema()["oneOf"][1]["properties"]["assembly_layers"], json!({"type":"boolean"}));
+    assert!(schema()["oneOf"][1]["required"].as_array().unwrap().iter().all(|field| field != "assembly_layers"));
+    content["assembly_layers"] = json!(true);
+    let accepted = set(&mut session, ID, &content).unwrap();
+    let stored = &session.project().unwrap().output_recipes()[0].content;
+    assert_eq!(serde_json::to_value(stored).unwrap()["assembly_layers"], json!(true));
+    let snapshot = session.snapshot().unwrap();
+    for (gerber_layers, drill, value) in
+        [(json!([]), json!(false), json!(true)), (json!([]), json!(false), json!("yes")), (content["gerber_layers"].clone(), json!(true), json!(1))]
+    {
+        let mut invalid = content.clone();
+        invalid["gerber_layers"] = gerber_layers;
+        invalid["drill"] = drill;
+        invalid["assembly_layers"] = value;
+        assert!(set(&mut session, ID, &invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(session.revision(), accepted);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }
 
 /// Intrinsic and ownership refusals leave both the snapshot and the revision untouched.
@@ -246,7 +275,7 @@ fn recipe_and_designator_lock_share_the_current_format() {
     // The older lock headers refuse recipes.
     for header in ["pcbcraft-project/51", "pcbcraft-project/56"] {
         let downgraded = replace_entry(&both, |entry| entry["format"] = json!(header));
-        assert!(decode_documents(&downgraded).err().unwrap().contains("output_recipes requires project format 47, 57, 60, 62 or 63"), "{header}");
+        assert!(decode_documents(&downgraded).err().unwrap().contains("output_recipes requires project format"), "{header}");
     }
     // Files saved earlier as project/47 (recipes) or /57 (recipes and a lock) still open, and the
     // next save writes the current format with the same records.
@@ -263,7 +292,7 @@ fn recipe_and_designator_lock_share_the_current_format() {
     });
     assert!(decode_documents(&missing).err().unwrap().contains("formats 47, 57 and 60 require it"));
     let locked = replace_entry(&both, |entry| entry["format"] = json!("pcbcraft-project/47"));
-    assert!(decode_documents(&locked).err().unwrap().contains("Designator locks require"));
+    assert_eq!(decode_documents(&locked).unwrap_err(), "project.json: designator_locked not allowed in pcbcraft-project/47.");
     let unlocked = replace_entry(&recipes_only, |entry| entry["format"] = json!("pcbcraft-project/57"));
     assert!(decode_documents(&unlocked).err().unwrap().contains("at least one true"));
 

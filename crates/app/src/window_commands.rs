@@ -110,6 +110,53 @@ impl PcbApp {
             }
         }
     }
+
+    /// Frame the addressed view on its own selection: the selected objects on its schematic
+    /// sheet, including a selected sheet symbol or hierarchical label, or the selected objects on
+    /// its board. Label names are measured as drawn, so a long or offset name stays in view. This
+    /// is view state only; the project, its history and other views stay unchanged. Fails, leaving
+    /// the camera alone, when the view closed or shows no sheet or board, when nothing in it is
+    /// selected, or before its first paint.
+    pub(super) fn zoom_to_selection(&mut self, ctx: &Context, id: crate::ViewId) -> Result<(), String> {
+        let session = &self.session;
+        let view = self.views.view_mut(id).ok_or("The addressed view closed")?;
+        let project = view.snapshot(session).ok_or("The addressed view must show a schematic sheet or a board")?;
+        let framed = if view.workspace == crate::Workspace::Board {
+            let project = session.snapshot().unwrap_or(project);
+            let selection = crate::board_clipboard::selection(&view.board, &project);
+            view.board
+                .target
+                .and_then(|target| project.board_view(target))
+                .is_some_and(|board| view.camera.zoom_to_board_selection(board, &selection))
+        } else {
+            let painter = ctx.debug_painter();
+            let (selection, hierarchy) = (&view.schematic.selection, view.schematic.selected_hierarchy);
+            let measure = |camera: &crate::canvas_camera::Camera| {
+                let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
+                labels
+                    .map(|label| crate::net_labels::bounds(&painter, camera, egui::Rect::ZERO, label))
+                    .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
+                    .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
+            };
+            // Label names appear only above a zoom threshold and label outlines keep a minimum
+            // size far out, so the drawn extent does not scale with the zoom. Frame twice, so a
+            // name shown at the framed zoom is measured, then reframe on the measured extent until
+            // it fits the usable canvas. Shrinking the zoom converges on the minimum-size outline;
+            // the pass limit ends an alternation at the name threshold and a selection that does
+            // not fit at the smallest zoom.
+            let mut passes = 0;
+            loop {
+                if !view.camera.frame_bounds(measure(&view.camera)) {
+                    break false;
+                }
+                passes += 1;
+                if passes >= 2 && view.camera.shows(measure(&view.camera)) || passes == 8 {
+                    break true;
+                }
+            }
+        };
+        framed.then_some(()).ok_or_else(|| "Select something in this view first".into())
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -194,6 +241,7 @@ mod live {
         Selection,
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
+        NetHighlight,
         /// A list of distinct footprint IDs.
         Footprints,
         /// Persistent document/object UUID, resolved against the addressed view before acting.
@@ -286,6 +334,7 @@ mod live {
                 Self::Point => {
                     json!({"type": "object", "properties": {"x_nm": coordinate, "y_nm": coordinate}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
                 }
+                Self::NetHighlight => crate::net_highlight::Request::schema(),
                 Self::Inspection => {
                     json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::schema()})
                 }
@@ -340,6 +389,7 @@ mod live {
                 Self::ZipMember => value.as_str().is_some_and(|name| !name.is_empty() && name.len() <= 65_535),
                 Self::Path => value.as_str().is_some_and(|path| path.chars().count() <= 4096 && std::path::Path::new(path).is_absolute()),
                 Self::Inspection => crate::inspection_selection::parse(value).is_ok(),
+                Self::NetHighlight => return crate::net_highlight::Request::parse(value).map(|_| ()),
                 Self::Selection => Selection::parse(value).is_some(),
                 Self::Footprints => footprints(value).is_some(),
             };
@@ -374,6 +424,7 @@ mod live {
                 Self::Minutes => "must be 0 (Off), 1, 5 or 10 minutes".to_owned(),
                 Self::Point => "must be a point with whole-nanometre x_nm and y_nm within the schematic bounds".to_owned(),
                 Self::Inspection => "must be a bounded list of distinct qualified terminal or pad addresses".into(),
+                Self::NetHighlight => "must specify one net source or clear".into(),
                 Self::Selection => "must contain unique symbol, wire and optional named-net anchor ID lists".to_owned(),
                 Self::Footprints => "must be a list of distinct footprint IDs".to_owned(),
             })
@@ -487,6 +538,7 @@ mod live {
     const SCROLL: &[&str] = &["zoom", "pan"];
     const ZOOM_AROUND: &[&str] = &["pointer", "center"];
     const PAPER_BACKGROUNDS: &[&str] = &["uniform", "shaded", "custom"];
+    const PANEL_PLACEMENTS: &[&str] = &["window_edges", "focused_pane"];
     const PANEL_STYLES: &[&str] = &["floating", "compact"];
     const PANELS: &[&str] = &["browser", "parts", "nets", "properties", "selection_filters"];
     const CATALOG_MODES: &[&str] = &["expanded", "compact"];
@@ -922,7 +974,7 @@ mod live {
         WindowCommand {
             id: "view.open_window",
             title: "New Window",
-            summary: "Open another view of the same sheet in a new editor window.",
+            summary: "Open a new editor window that starts with the same panes, split and cameras as the view's window, focused on `view`'s pane or on the window's focused pane when `view` is a cached document. Each pane is an independent view of its document.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -959,6 +1011,12 @@ mod live {
             params: &[VIEW],
         },
         WindowCommand {
+            id: "view.zoom_to_selection",
+            title: "Zoom to Selection",
+            summary: "Zoom and pan so the view's selected schematic or board objects fill it, clear of the visible panels. Fails when nothing in the view is selected.",
+            params: &[VIEW],
+        },
+        WindowCommand {
             id: "view.center",
             title: "Center View",
             summary: "Pan so a schematic point is at the middle of the view's uncovered canvas, keeping the zoom.",
@@ -981,14 +1039,20 @@ mod live {
         WindowCommand {
             id: "view.set_grid",
             title: "Grid Spacing",
-            summary: "Set the view's snap grid spacing, as the status bar's grid menu does. Later views start from it.",
+            summary: "Set the view's snap grid spacing, snapping or both, as the status bar's grid menu does. Later views start from them.",
             params: &[
                 VIEW,
                 Param {
                     name: "spacing_nm",
                     summary: "The spacing in nanometres (50 mil is 1270000)",
-                    required: true,
+                    required: false,
                     kind: Kind::Integer { min: *grid::SPACING_RANGE_NM.start(), max: *grid::SPACING_RANGE_NM.end(), step: 1 },
+                },
+                Param {
+                    name: "snap",
+                    summary: "Snap placement and drags to the grid; false places at the exact pointer position",
+                    required: false,
+                    kind: Kind::Bool,
                 },
             ],
         },
@@ -1139,6 +1203,27 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.highlight_net",
+            title: "Highlight Net",
+            summary: "Highlight a net across schematic and PCB views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
+            params: &[
+                VIEW,
+                Param { name: "target", summary: "Wire, sheet net index, pad, routed copper, or clear", required: true, kind: Kind::NetHighlight },
+                Param {
+                    name: "expected_revision",
+                    summary: "Current project revision",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+                Param {
+                    name: "history_root_revision",
+                    summary: "Current editor project opening",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+            ],
+        },
+        WindowCommand {
             id: "view.select",
             title: "Select",
             summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors and no-connect markers, as clicking or box selection does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
@@ -1266,6 +1351,7 @@ mod live {
                 setting("zoom_around", "The point that stays still while zooming", Kind::Choice(ZOOM_AROUND)),
                 setting("middle_drag_zoom", "Make middle-button drag zoom instead of panning", Kind::Bool),
                 setting("right_drag_pan", "Make right-button drag pan instead of selecting a box", Kind::Bool),
+                setting("panel_placement", "Where the focused workspace anchors its panels", Kind::Choice(PANEL_PLACEMENTS)),
                 setting("panel_style", "How the ribbon and edge panels are framed", Kind::Choice(PANEL_STYLES)),
                 setting(
                     "autosave_minutes",
@@ -1284,6 +1370,12 @@ mod live {
             title: "Home",
             summary: "Show the Home page in place of the workspace, or return to the workspace. The project stays open.",
             params: &[Param { name: "shown", summary: "Whether Home shows", required: true, kind: Kind::Bool }],
+        },
+        WindowCommand {
+            id: "file.close",
+            title: "Close Project",
+            summary: "Close the current project and return to Home. If there are unsaved changes, the editor asks the user what to do.",
+            params: &[],
         },
         WindowCommand {
             id: "file.save",
@@ -1410,6 +1502,7 @@ mod live {
             "zoom_around": match preferences.navigation.zoom_around { ZoomAround::Pointer => "pointer", ZoomAround::Center => "center" },
             "middle_drag_zoom": preferences.navigation.middle_drag_zoom,
             "right_drag_pan": preferences.navigation.right_drag_pan,
+            "panel_placement": preferences.panel_placement,
             "panel_style": match preferences.panel_style { PanelStyle::Floating => "floating", PanelStyle::Compact => "compact" },
             "autosave_minutes": preferences.autosave_minutes,
             "save_to_project_minutes": preferences.save_to_project_minutes,
@@ -1496,6 +1589,10 @@ mod live {
         if let Some(pan) = params.get("right_drag_pan").and_then(Value::as_bool) {
             preferences.navigation.right_drag_pan = pan;
         }
+        if let Some(placement) = text("panel_placement") {
+            use crate::preferences::PanelPlacement;
+            preferences.panel_placement = if placement == "focused_pane" { PanelPlacement::FocusedPane } else { PanelPlacement::WindowEdges };
+        }
         if let Some(style) = text("panel_style") {
             preferences.panel_style = if style == "compact" { PanelStyle::Compact } else { PanelStyle::Floating };
         }
@@ -1514,6 +1611,7 @@ mod live {
             Tool::NoConnect { .. } => "no_connect",
             Tool::Field { .. } => "move_symbol_field",
             Tool::NetLabel { .. } => "net_label",
+            Tool::Text { .. } => "text",
             Tool::SheetGesture { .. } => "sheet_geometry",
             Tool::Hierarchy { .. } => "hierarchy",
             Tool::PlaceSymbol { .. } => "place_symbol",
@@ -1566,7 +1664,7 @@ mod live {
             .flat_map(|(id, host)| host.layout.views().into_iter().map(move |view| (*id, host.focused == view, view)))
             .filter_map(|(window, focused, id)| {
                 let view = app.views.view(id)?;
-                Some(json!({
+                let mut entry = json!({
                     "id": id.0,
                     "window": window.0,
                     "focused": focused,
@@ -1612,7 +1710,13 @@ mod live {
                         "drawing_selection": view.board.drawing.selected,
                         "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle"}),
                     })),
-                }))
+                });
+                // Added outside the literal above, which is at serde_json's macro recursion limit.
+                entry["grid_snap"] = json!(view.camera.snap_enabled());
+                entry["highlighted_net"] = view.target().and_then(|target| {
+                    app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
+                }).unwrap_or(Value::Null);
+                Some(entry)
             })
             .collect();
         json!({
@@ -1886,7 +1990,7 @@ mod live {
                     let action = match id {
                         "view.open_beside" => split_side(params).map_or(ViewAction::OpenBeside, ViewAction::OpenAt),
                         "view.close" => ViewAction::Close,
-                        "view.open_window" => ViewAction::OpenWindow,
+                        "view.open_window" => ViewAction::NewWindow,
                         "view.detach" => ViewAction::Detach,
                         _ => ViewAction::Dock,
                     };
@@ -1899,6 +2003,7 @@ mod live {
                         self.fit_view(view);
                     }
                 }
+                ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,
                 ("view.center", Some((view, _)), _) => {
                     let at = point(&params["at"]).ok_or("`at` must be a point")?;
                     if let Some(view) = self.views.view_mut(view) {
@@ -1989,6 +2094,16 @@ mod live {
                     self.views.sync(&self.session);
                 }
                 ("view.set_panel_position", Some((view, _)), _) => self.set_panel_position(view, params)?,
+                ("view.highlight_net", Some((id, _)), _) => {
+                    if params["expected_revision"].as_u64() != Some(self.session.revision())
+                        || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
+                    {
+                        return Err("Net highlighting requires the current project revision and opening.".into());
+                    }
+                    let view = self.views.view(id).ok_or("The source pane is unavailable.")?;
+                    let target = crate::net_highlight::Request::parse(&params["target"])?.resolve(view, &self.session)?;
+                    self.views.set_net_probe(id, &self.session, target, self.preferences.selection_follow)?;
+                }
                 ("view.select_inspection", Some((view, _)), _) => {
                     if params["expected_revision"].as_u64() != Some(self.session.revision())
                         || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
@@ -2002,7 +2117,18 @@ mod live {
                     )?;
                 }
                 ("view.set_selection_filters", Some((view, _)), _) => self.set_selection_filters(view, params)?,
-                ("view.set_grid", Some((view, _)), _) => self.set_view_grid(view, params["spacing_nm"].as_i64().unwrap_or_default()),
+                ("view.set_grid", Some((view, _)), _) => {
+                    let (spacing, snap) = (params["spacing_nm"].as_i64(), params["snap"].as_bool());
+                    if spacing.is_none() && snap.is_none() {
+                        return Err("view.set_grid needs spacing_nm, snap or both".into());
+                    }
+                    if let Some(spacing) = spacing {
+                        self.set_view_grid(view, spacing);
+                    }
+                    if let Some(snap) = snap {
+                        self.set_view_snap(view, snap);
+                    }
+                }
                 ("view.select" | "view.select_footprints", Some((view, _)), _)
                     if self.views.view(view).map(|view| view.workspace)
                         != Some(if id == "view.select" { Workspace::Schematic } else { Workspace::Board }) =>
@@ -2153,6 +2279,7 @@ mod live {
                         self.home = false;
                     }
                 }
+                ("file.close", _, _) => self.request_close_document(ctx)?,
                 ("file.save", _, _) => {
                     if self.session.project().is_none() {
                         return Err("No project is open.".to_owned());
@@ -2810,13 +2937,14 @@ mod live {
         fn preferences_round_trip_through_their_command_names() {
             let changed = updated_preferences(
                 Preferences::default(),
-                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
+                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
             );
             assert_eq!(changed.panel_style, PanelStyle::Compact);
             assert!(!changed.schematic_grid_outside_paper);
             assert!(changed.navigation.middle_drag_zoom && changed.navigation.right_drag_pan);
             let inspected = inspect_preferences(&changed);
             assert_eq!(inspected["panel_style"], "compact");
+            assert_eq!(inspected["panel_placement"], "focused_pane");
             assert_eq!(inspected["middle_drag_zoom"], true);
             assert_eq!(inspected["right_drag_pan"], true);
             assert_eq!(inspected["schematic_grid_outside_paper"], false);

@@ -39,12 +39,13 @@
 - Per-view selection filters for symbols (including power/ground), wires, labels/sheets, footprints
   and board graphics, with All items/Reset, collapse and disabled unsupported categories.
 - Zoom (one shared manual range up to 1024× across all four editors), middle-button drag pan or drag
-  up/down zoom, optional right-button drag pan, Fit, floating Browser/Net Inspector cards, Parts
+  up/down zoom, optional right-button drag pan, Fit, Zoom to selection for schematic and board
+  selections, Zoom in/out steps (+/− on a sheet), floating Browser/Net Inspector cards, Parts
   Catalog with cross-library/MPN search, a dense expanded list, independent symbol/package zoom
   previews, remembered window/divider sizing and a compact dock/float presentation, once/repeat part
   and power placement, theme/scale/navigation preferences.
-- Per-view schematic and PCB grid spacing with separate remembered preferences and presets, and
-  shared opacity.
+- Per-view schematic and PCB grid spacing and grid snapping with separate remembered preferences
+  and presets, and shared opacity.
 - PCB grid hidden by default, with Off/Dots/Lines in Preferences.
 - Mil/mm display units with a pointer coordinate readout and unit-aware spacing entry.
 
@@ -92,6 +93,23 @@
   storage/assignment [#122](https://github.com/tangency-labs/pcbcraft/issues/122), portable
   arrangement export, full multi-monitor restoration, outside-client drag previews, provider view
   payloads.
+
+## Interchange
+
+### Available
+
+- [KiCad schematic import](../schematic/kicad-import.md) of one self-contained KiCad 6–10
+  `.kicad_sch` through `project.import_kicad_schematic` in headless MCP and
+  `pcbcraft-cli import-kicad`: symbols, units, pins, references, values, fields, power symbols,
+  wires, labels and no-connects.
+- The import is exact or refused with reasons (including KiCad 10 jumper pin groups and parts
+  shown in another body style than the normal one), checked against the nets the file describes.
+
+### Remaining scope
+
+- Sub-sheets, buses, board import and a desktop menu entry remain in
+  [#60](https://github.com/tangency-labs/pcbcraft/issues/60).
+- IPC-2581/ODB++/EDIF in [#119](https://github.com/tangency-labs/pcbcraft/issues/119).
 
 ## Sharing
 
