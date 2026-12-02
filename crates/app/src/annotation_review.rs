@@ -12,6 +12,8 @@ use pcbcraft_engine::{
 };
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+mod pending;
+use pending::Pending;
 
 const ORDERS: &[(&str, &str)] = &[
     ("across_then_down", "Across, then down"),
@@ -123,6 +125,9 @@ pub(super) struct Edit {
     saved_ranges: Vec<RangeDraft>,
     confirm_discard: bool,
     review: Option<Review>,
+    pending: Option<Pending>,
+    #[cfg(test)]
+    pub(crate) hold_completion: bool,
     /// Number of parts renamed by this review's successful Apply.
     applied: Option<usize>,
     error: Option<String>,
@@ -284,12 +289,14 @@ impl PcbApp {
             saved_ranges: Vec::new(),
             confirm_discard: false,
             review: None,
+            pending: None,
+            #[cfg(test)]
+            hold_completion: false,
             applied: None,
             error: None,
             stale: false,
             filters: form::Filters::default(),
         };
-        edit.sync_sheets(project);
         self.preview_annotation(&mut edit);
         self.dialog = Dialog::Annotate(Box::new(edit));
         Ok(())
@@ -305,6 +312,7 @@ impl PcbApp {
     fn preview_annotation(&mut self, edit: &mut Edit) {
         edit.applied = None;
         edit.review = None;
+        edit.pending = None;
         if let Some(project) = self.session.project() {
             edit.sync_sheets(project);
         }
@@ -315,6 +323,19 @@ impl PcbApp {
                 return;
             }
         };
+        if edit.board {
+            edit.error = self
+                .session
+                .annotation_request(&params)
+                .map_err(|error| error.to_string())
+                .and_then(|request| {
+                    let project = self.session.snapshot().ok_or("No project is open.")?;
+                    edit.pending = Some(Pending::start(request, project, edit.renumber)?);
+                    Ok(())
+                })
+                .err();
+            return;
+        }
         let result = self.session.execute(annotation::PREVIEW, &params);
         edit.error = match (result, self.session.project()) {
             (Ok(reply), Some(project)) => {
@@ -346,6 +367,24 @@ impl PcbApp {
     /// renames and no errors in an editing session; every other state says why it is not.
     pub(super) fn annotation_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let context = self.annotation_context(&edit);
+        #[cfg(test)]
+        let receive = !edit.hold_completion;
+        #[cfg(not(test))]
+        let receive = true;
+        if !context {
+            edit.pending = None;
+        } else if receive && let Some(pending) = &mut edit.pending {
+            match pending.poll(&self.session) {
+                std::task::Poll::Pending => ctx.request_repaint_after(std::time::Duration::from_millis(16)),
+                std::task::Poll::Ready(result) => {
+                    edit.pending = None;
+                    match result {
+                        Ok(review) => edit.review = Some(review),
+                        Err(error) => edit.error = Some(error),
+                    }
+                }
+            }
+        }
         let read_only = self.session.scope() == SessionScope::ReadOnly;
         let revision = self.session.revision();
         let reviewed = edit.review.as_ref().is_some_and(|review| context && edit.applied.is_none() && review.revision == revision);
@@ -449,6 +488,9 @@ impl PcbApp {
                     (None, true, Some(review)) => {
                         ui.label(status(review, edit.applied, stale, read_only));
                     }
+                    (None, true, None) if edit.pending.is_some() => {
+                        ui.label("Preparing board annotation…");
+                    }
                     (None, true, None) => {
                         ui.label("Settings changed. Preview again before annotating.");
                     }
@@ -524,6 +566,8 @@ impl PcbApp {
             }
         }
         if text_changed || ranges_changed {
+            edit.pending = None;
+            again = false;
             edit.review = None;
             edit.applied = None;
             edit.error = None;
@@ -573,6 +617,27 @@ fn refusal(error: &CommandError) -> String {
 /// stay unnumbered because they are locked. Unchanged numbered parts are not listed. Returns
 /// `None` when the reply lacks its token or revision.
 fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
+    let mut task = std::pin::pin!(review_rows(project, reply, renumber));
+    loop {
+        if let std::task::Poll::Ready(report) =
+            std::future::Future::poll(task.as_mut(), &mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            return report;
+        }
+    }
+}
+
+/// Break report formatting into groups for cooperative browser scheduling.
+async fn review_rows(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
+    let mut count = 0usize;
+    let mut tick = async || {
+        count = (count + 1) % 128;
+        if count == 0 {
+            let mut suspended = false;
+            std::future::poll_fn(|_| if std::mem::replace(&mut suspended, true) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending })
+                .await;
+        }
+    };
     let token = reply["token"].as_str()?.to_owned();
     let revision = reply["revision"].as_u64()?;
     let preview = &reply["annotation_preview"];
@@ -597,6 +662,7 @@ fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
     let mut rows_by_part: BTreeMap<&str, (usize, &Value)> = BTreeMap::new();
     if !errors.is_empty() {
         for (index, row) in rows.iter().enumerate() {
+            tick().await;
             if let Some(id) = row["part_instance"].as_str() {
                 rows_by_part.entry(id).or_insert((index, row));
             }
@@ -609,6 +675,7 @@ fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
     };
     let mut has_overlap = false;
     for error in errors {
+        tick().await;
         let sheet_name = |id: &Value| id.as_str().and_then(|id| names.get(id).copied()).unwrap_or("Schematic");
         let sheet_label = sheet_name(&error["sheet"]);
         if error["code"] == "more_range_overlaps" {
@@ -679,6 +746,7 @@ fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
     }
     let (mut renames, mut held, mut unplaced) = (0, 0, 0);
     for row in rows {
+        tick().await;
         let (current, proposed) = (text(row, "current"), text(row, "proposed"));
         let side = match row.get("side").and_then(Value::as_str) {
             Some("top") => "Top · ",
@@ -694,6 +762,7 @@ fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
         }
     }
     for row in preview.get("not_on_board").and_then(Value::as_array).into_iter().flatten() {
+        tick().await;
         unplaced += 1;
         let sheet = row.get("sheet").and_then(Value::as_str).and_then(|id| names.get(id)).copied().unwrap_or("Schematic");
         let reference = row.get("current").and_then(Value::as_str).unwrap_or_default();

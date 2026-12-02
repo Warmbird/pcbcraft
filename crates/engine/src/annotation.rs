@@ -15,8 +15,11 @@ use crate::{
 pub const PREVIEW: &str = "annotate.preview";
 
 mod apply;
+mod preparation;
 pub use apply::APPLY;
 pub(crate) use apply::ReviewedPreview;
+pub use preparation::AnnotationRequest;
+use preparation::{Batch, finish};
 pub(crate) mod options;
 pub mod ranges;
 use options::{Options, Side, Source};
@@ -100,14 +103,16 @@ struct Unplaced<'a> {
 
 /// Only live, board-eligible parts with placed footprints participate. A footprint pending
 /// removal is presentation history, not a source of annotation authority.
-fn board_positions(project: &Project) -> BTreeMap<u64, BoardPosition> {
-    project
-        .board
-        .footprints()
-        .iter()
-        .filter(|footprint| project.component_is_board_eligible(footprint.component))
-        .map(|footprint| (footprint.component, BoardPosition { at: Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm }, bottom: footprint.bottom }))
-        .collect()
+async fn board_positions(project: &Project, batch: &mut Batch) -> BTreeMap<u64, BoardPosition> {
+    let mut positions = BTreeMap::new();
+    for footprint in project.board.footprints().iter() {
+        batch.tick().await;
+        if project.component_is_board_eligible(footprint.component) {
+            positions
+                .insert(footprint.component, BoardPosition { at: Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm }, bottom: footprint.bottom });
+        }
+    }
+    positions
 }
 
 /// List, in project order, every sheet holding a unit of `part`, including sheets outside a
@@ -126,23 +131,24 @@ fn part_sheets(project: &Project, part: u64) -> Vec<Uuid> {
 
 /// Choose the lowest-ID unit in scope, then order by Browser page and schematic position
 /// or by board side and footprint origin. Break spatial ties by stable part ID.
-fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Options) -> Vec<Target<'a>> {
+async fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Options, batch: &mut Batch) -> Vec<Target<'a>> {
     let occurrences: BTreeMap<_, _> =
         project.occurrence_instances().sheet_occurrences.into_iter().map(|occurrence| (occurrence.definition, occurrence.id)).collect();
     #[cfg(test)]
     tests::count_work(|work| work.occurrences += occurrences.len());
     let sheets: BTreeMap<_, _> = project.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
-    let board = (options.source == Source::Board).then(|| board_positions(project));
+    let board = if options.source == Source::Board { board_positions(project, batch).await } else { BTreeMap::new() };
     let mut representatives: BTreeMap<u64, Target<'_>> = BTreeMap::new();
     for (page, address) in project.page_order().into_iter().enumerate().filter(|(_, address)| scope.is_none_or(|scope| scope == *address)) {
         let (Some(sheet), Some(&occurrence)) = (sheets.get(&address.sheet), occurrences.get(&address.sheet)) else { continue };
         for unit in sheet.symbols.iter() {
+            batch.tick().await;
             #[cfg(test)]
             tests::count_work(|work| work.units += 1);
             if representatives.get(&unit.component).is_none_or(|target| (unit.unit_id(), unit.ordinal) < (target.unit.unit_id(), target.unit.ordinal))
                 && let Some(part) = project.components.get(&unit.component)
             {
-                let board = board.as_ref().and_then(|positions| positions.get(&unit.component).copied());
+                let board = board.get(&unit.component).copied();
                 representatives.insert(
                     unit.component,
                     Target { part, unit, page, at: unit.position, sheet: sheet.sheet_id, sheets: Vec::new(), occurrence, board },
@@ -152,15 +158,18 @@ fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Optio
     }
     if project.sheets.len() <= 1 {
         for target in representatives.values_mut() {
+            batch.tick().await;
             target.sheets.push(target.sheet);
         }
     } else if representatives.len() <= project.sheets.len() {
         for (&component, target) in &mut representatives {
+            batch.tick().await;
             target.sheets = part_sheets(project, component);
         }
     } else {
         for sheet in project.sheets.iter() {
             for unit in sheet.symbols.iter() {
+                batch.tick().await;
                 if let Some(target) = representatives.get_mut(&unit.component)
                     && target.sheets.last() != Some(&sheet.sheet_id)
                 {
@@ -169,11 +178,10 @@ fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Optio
             }
         }
     }
-    let mut targets: Vec<_> = representatives.into_values().collect();
-    for target in &mut targets {
+    let mut ordered = BTreeMap::new();
+    for mut target in representatives.into_values() {
+        batch.tick().await;
         target.at = target.board.map_or_else(|| options.point(target.unit), |position| position.at);
-    }
-    targets.sort_unstable_by_key(|target| {
         #[cfg(test)]
         tests::count_work(|work| work.sort_keys += 1);
         let (group, spatial) = match (options.source, target.board) {
@@ -181,9 +189,14 @@ fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Optio
             (Source::Board, Some(board)) => (if board.bottom { 1 } else { 0 }, options.key(target.at)),
             (Source::Board, None) => (usize::MAX, (0, 0)),
         };
-        (group, spatial, target.part.ordinal)
-    });
-    targets
+        ordered.insert((group, spatial, target.part.ordinal), target);
+    }
+    let mut result = Vec::with_capacity(ordered.len());
+    for target in ordered.into_values() {
+        batch.tick().await;
+        result.push(target);
+    }
+    result
 }
 
 /// A schematic row is always in scope; a board row also needs a placement on the requested side.
@@ -198,29 +211,43 @@ fn selected(target: &Target<'_>, options: &Options) -> bool {
 
 /// Reserve all visible names that won't be edited. Duplicate originals involving the scope
 /// produce a diagnostic and cannot be renamed by either mode. Proposals only change display names.
-fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance>, options: &Options) -> Preview<'a> {
+async fn plan<'a>(
+    project: &Project,
+    targets: &[Target<'a>],
+    parts: impl Iterator<Item = &'a PartInstance>,
+    options: &Options,
+    batch: &mut Batch,
+) -> Preview<'a> {
     let mut occupied: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for part in parts {
+        batch.tick().await;
         #[cfg(test)]
         tests::count_work(|work| work.references += 1);
         occupied.entry(part.reference()).or_default().push(part);
     }
-    let scoped: BTreeSet<_> = targets.iter().filter(|target| selected(target, options)).map(|target| target.part.ordinal).collect();
-    let mut errors: Vec<_> = occupied
-        .iter()
-        .filter(|(_, parts)| parts.len() > 1 && parts.iter().any(|part| scoped.contains(&part.ordinal)))
-        .map(|(&reference, parts)| Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() })
-        .collect();
+    let mut scoped = BTreeSet::new();
+    for target in targets {
+        batch.tick().await;
+        if selected(target, options) {
+            scoped.insert(target.part.ordinal);
+        }
+    }
+    let mut errors = Vec::new();
     let eligible = |part: &PartInstance| {
         part.can_annotate_designator()
             && occupied.get(part.reference()).is_some_and(|parts| parts.len() == 1)
             && (options.renumber_unlocked || part.reference().strip_prefix(part.definition.reference_prefix()) == Some("?"))
     };
-    let mut reserved: BTreeSet<_> = occupied
-        .iter()
-        .filter(|(_, parts)| !matches!(parts.as_slice(), [only] if scoped.contains(&only.ordinal) && eligible(only)))
-        .map(|(&reference, _)| reference.to_owned())
-        .collect();
+    let mut reserved = BTreeSet::new();
+    for (&reference, parts) in &occupied {
+        batch.tick().await;
+        if parts.len() > 1 && parts.iter().any(|part| scoped.contains(&part.ordinal)) {
+            errors.push(Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() });
+        }
+        if !matches!(parts.as_slice(), [only] if scoped.contains(&only.ordinal) && eligible(only)) {
+            reserved.insert(reference.to_owned());
+        }
+    }
     let has_ranges = ranges::has_ranges(project);
     let range_index = has_ranges.then(|| ranges::RangeIndex::new(project));
     if let Some(index) = &range_index {
@@ -238,6 +265,7 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
     if has_ranges {
         let mut kept = BTreeMap::new();
         for (&reference, owners) in &occupied {
+            batch.tick().await;
             if !reserved.contains(reference) {
                 continue;
             }
@@ -257,6 +285,7 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
     let mut cursors = BTreeMap::new();
     let mut resolved_rules = BTreeMap::new();
     for target in targets {
+        batch.tick().await;
         if let Some(ranges::PartRange::Owned { owner, .. }) = policies.get(&target.part.ordinal) {
             let prefix = target.part.definition.reference_prefix();
             resolved_rules.entry((owner.sheet, prefix)).or_insert_with(|| range_index.as_ref().and_then(|index| index.pool(*owner, prefix)));
@@ -273,7 +302,11 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
     // Claim each valid explicit first reference before automatic allocation, including when
     // the start belongs to an inherited pool shared with an earlier automatic sheet.
     if !options.sheets.is_empty() {
-        for target in targets.iter().filter(|target| selected(target, options)) {
+        for target in targets {
+            batch.tick().await;
+            if !selected(target, options) {
+                continue;
+            }
             let part = target.part;
             if !eligible(part) || matches!(policies.get(&part.ordinal), Some(ranges::PartRange::Conflict(_))) {
                 continue;
@@ -302,7 +335,11 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
         }
     }
     let mut rows = Vec::with_capacity(scoped.len());
-    for target in targets.iter().filter(|target| selected(target, options)) {
+    for target in targets {
+        batch.tick().await;
+        if !selected(target, options) {
+            continue;
+        }
         #[cfg(test)]
         tests::count_work(|work| work.rows += 1);
         let part = target.part;
@@ -370,13 +407,15 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
             proposed,
         });
     }
-    let not_on_board = (options.source == Source::Board).then(|| {
-        targets
-            .iter()
-            .filter(|target| target.board.is_none())
-            .map(|target| Unplaced { part_instance: target.part.id(), sheet: target.sheet, current: target.part.reference() })
-            .collect()
-    });
+    let mut not_on_board = (options.source == Source::Board).then(Vec::new);
+    if let Some(unplaced) = &mut not_on_board {
+        for target in targets {
+            batch.tick().await;
+            if target.board.is_none() {
+                unplaced.push(Unplaced { part_instance: target.part.id(), sheet: target.sheet, current: target.part.reference() });
+            }
+        }
+    }
     Preview { rows, errors, not_on_board }
 }
 
@@ -424,24 +463,38 @@ fn reserve_reference(
 }
 
 /// Produce the same proposal from a resolved scope and settings for review and publication.
-fn draft<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Options) -> Preview<'a> {
-    plan(project, &targets(project, scope, options), project.components.values(), options)
+async fn draft<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Options) -> Preview<'a> {
+    let mut batch = Batch::default();
+    let targets = targets(project, scope, options, &mut batch).await;
+    plan(project, &targets, project.components.values(), options, &mut batch).await
 }
 
 impl Session {
+    /// Run the same captured calculation to completion for a synchronous command caller.
+    pub(super) fn preview_annotation(&mut self, params: &Value) -> Result<Value, CommandError> {
+        Ok(finish(self.capture_annotation(params)?.prepare()))
+    }
+
     /// Resolve the catalog-validated sheet scope and options at the current revision.
     /// Omitted scope means the whole project, regardless of the active sheet. The returned
     /// revision is preview-only and grants no Apply authority. Only the separate session-local
     /// token authorizes Apply; replacing it does not touch the authored snapshot or history.
-    pub(super) fn preview_annotation(&mut self, params: &Value) -> Result<Value, CommandError> {
+    pub fn annotation_request(&mut self, params: &Value) -> Result<AnnotationRequest, CommandError> {
+        self.authorize_command(PREVIEW)?;
+        self.refuse_stale(PREVIEW, params)?;
+        self.validate_project_command(PREVIEW, params)?;
+        self.capture_annotation(params)
+    }
+
+    fn capture_annotation(&mut self, params: &Value) -> Result<AnnotationRequest, CommandError> {
         let project = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let scope = params.get("sheet").and_then(Value::as_str).map(|sheet| project.resolve_sheet(Some(sheet))).transpose()?;
         let options = params.get("options").map(options::parse).transpose().map_err(CommandError::InvalidParams)?.unwrap_or_default();
         options.check_scope(&project, scope)?;
         let revision = self.revision();
         let token = crate::fresh_id()?;
-        let reply = json!({"revision":revision, "token":token, "annotation_preview":draft(&project, scope, &options)});
-        self.annotation_preview = Some(ReviewedPreview { token, revision, scope, options, project });
-        Ok(reply)
+        let proposal = ReviewedPreview { token, revision, scope, options, project };
+        self.annotation_preview = Some(proposal.clone());
+        Ok(AnnotationRequest(proposal))
     }
 }

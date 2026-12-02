@@ -9,7 +9,7 @@ pub const APPLY: &str = "annotate.apply";
 
 /// One session-local preview. Keeping the immutable snapshot lets stale results name the affected
 /// parts, including when an intervening Undo removed the original state from ordinary history.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ReviewedPreview {
     pub(super) token: Uuid,
     pub(super) revision: u64,
@@ -38,8 +38,8 @@ fn changed_parts(before: &Project, after: &Project, options: &Options) -> Vec<St
     let old_units = units(before);
     let new_units = units(after);
     let board = options.source == Source::Board;
-    let old_board = board.then(|| board_positions(before));
-    let new_board = board.then(|| board_positions(after));
+    let old_board = board.then(|| finish(board_positions(before, &mut Batch::default())));
+    let new_board = board.then(|| finish(board_positions(after, &mut Batch::default())));
     let ids = before.components.keys().chain(after.components.keys());
     #[cfg(test)]
     let ids = ids.inspect(|_| super::tests::count_work(|work| work.stale_part_keys += 1));
@@ -118,7 +118,7 @@ impl Session {
                 part_instances: changed_parts(&reviewed.project, project, &reviewed.options),
             });
         }
-        let review = draft(project, reviewed.scope, &reviewed.options);
+        let review = finish(draft(project, reviewed.scope, &reviewed.options));
         if !review.errors.is_empty() {
             return Err(CommandError::Unavailable("resolve the annotation preview errors before applying".into()));
         }

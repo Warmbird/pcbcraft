@@ -475,6 +475,18 @@ fn open_board_annotation(h: &mut Harness<'_, PcbApp>) {
     h.key_press(Key::Enter);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::Annotate(_)));
+    wait_for_board_preview(h);
+}
+
+/// Wait for the result of the native worker, not an assumed number of repaint frames.
+fn wait_for_board_preview(h: &mut Harness<'_, PcbApp>) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    h.step();
+    while h.query_by_label("Preparing board annotation…").is_some() {
+        assert!(std::time::Instant::now() < until, "board preview did not finish");
+        std::thread::yield_now();
+        h.step();
+    }
 }
 
 /// Close an untouched board review directly, but protect each independently edited board option.
@@ -571,6 +583,36 @@ fn place_resistor_on_board(h: &mut Harness<'_, PcbApp>) {
         app.views.active.switch(Workspace::Board, &app.session);
     }
     h.run();
+}
+
+/// Withhold receipt while the user switches from all sides to bottom. The top-side
+/// R42 rename must never re-enable Annotate, even if its worker already finished.
+#[test]
+fn board_side_change_during_preparation_never_enables_the_old_rename() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1100., 700.));
+    resistor_with_board_at_origin(&mut h);
+    place_resistor_on_board(&mut h);
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let view = h.state().views.active.id();
+    h.state_mut().begin_annotation(view).unwrap();
+    let Dialog::Annotate(edit) = &mut h.state_mut().dialog else { panic!("expected annotation dialog") };
+    edit.hold_completion = true;
+    h.run();
+    h.get_by_label("Preparing board annotation…");
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Board side").click();
+    h.run();
+    click(&mut h, "Bottom only");
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+    let Dialog::Annotate(edit) = &mut h.state_mut().dialog else { panic!("expected annotation dialog") };
+    edit.hold_completion = false;
+    wait_for_board_preview(&mut h);
+    h.get_by_label("No unlocked designators need to change.");
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
 }
 
 /// A short PCB host can reach the keyboard entry, review a placed part and publish its rename.

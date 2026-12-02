@@ -102,9 +102,10 @@ fn annotation_preview_reports_duplicates_across_scope_without_repairing_them() {
     let mut duplicate = project.components().nth(1).unwrap().clone();
     duplicate.reference = first.reference().to_owned();
     let options = Options::default();
-    let mut targets = targets(project, Some(second), &options);
+    let mut batch = Batch::default();
+    let mut targets = finish(targets(project, Some(second), &options, &mut batch));
     targets[0].part = &duplicate;
-    let report = serde_json::to_value(plan(project, &targets, [first, &duplicate].into_iter(), &options)).unwrap();
+    let report = serde_json::to_value(finish(plan(project, &targets, [first, &duplicate].into_iter(), &options, &mut batch))).unwrap();
     assert_eq!(report["errors"], json!([{"code":"duplicate_reference","reference":"R1","part_instances":[first.id(),duplicate.id()]}]));
     assert_eq!(report["rows"][0]["current"], "R1");
     assert_eq!(report["rows"][0]["proposed"], "R1");
@@ -296,6 +297,33 @@ fn annotation_preview_2000_parts_bounds_shared_command_work() {
     assert_eq!((work.occurrences, work.references, work.units, work.rows, work.probes), (2, PARTS, PARTS, PARTS, PARTS + 1));
     assert!(work.sort_keys <= 4 * PARTS * PARTS.ilog2() as usize, "sort key evaluations: {}", work.sort_keys);
     assert_eq!(session.project().unwrap().components().count(), PARTS);
+}
+
+/// Hold a real board calculation at a suspension point while the user changes sides.
+/// Its late reply must not replace the new token, even at the same project revision.
+#[test]
+fn superseded_board_preview_cannot_authorize_apply_after_resuming() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+    let (mut session, _, _) = large_annotation_fixture();
+    session.apply("pcb.create_board", &json!({"expected_revision":session.revision()})).unwrap();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let params = |side| json!({"options":{"source":"board","side":side,"renumber_unlocked":true}});
+    let top = session.annotation_request(&params("top")).unwrap();
+    let mut suspended = Box::pin(top.prepare());
+    assert!(matches!(suspended.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Pending));
+    let bottom = session.annotation_request(&params("bottom")).unwrap();
+    let latest = finish(bottom.prepare());
+    let late = finish(suspended);
+    assert!(!top.is_current(&session));
+    assert!(bottom.is_current(&session));
+    assert_ne!(late["token"], latest["token"]);
+    assert!(session.apply(APPLY, &json!({"token":late["token"]})).is_err());
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
 /// A scoped Apply may index the whole project but must not replan off-sheet rows, copy the

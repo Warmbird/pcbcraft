@@ -213,9 +213,10 @@ applying another annotation.
 
 In a PCB pane, choose **Analyze → Annotate** or open the context menu and
 choose **Annotate by Board Position…**. The Analyze action can be focused and
-activated with Enter. Opening the board review runs `annotate.preview` at once
-with **Renumber all unlocked part instances** on; changing order, board side,
-or renumbering previews again at once, while editing **Prefix starts** or
+activated with Enter. Opening the board review starts preparing a proposal with
+**Renumber all unlocked part instances** on. Changing order, board side, or
+renumbering replaces the pending proposal. **Annotate** stays disabled until
+the current preview is ready. Editing **Prefix starts** or
 **Sheet numbering** text clears the preview and disables **Annotate** until
 you choose **Preview again**. Closing an unapplied board review after changing
 its settings asks whether to keep editing or discard the annotation without
