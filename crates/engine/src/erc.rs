@@ -11,12 +11,9 @@
 use crate::{CommandError, Project, Session, no_connect, schematic::ElectricalType};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{
-    ops::Bound,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -30,22 +27,36 @@ pub struct Rule {
     pub id: &'static str,
     /// Plain label for reports and the editor.
     pub title: &'static str,
-    evaluate: fn(&Project, u64, &no_connect::PinConnectivity) -> RuleResult,
+    kind: RuleKind,
+}
+
+#[derive(Clone, Copy)]
+enum RuleKind {
+    NoConnect,
+    ConnectedPin,
+}
+
+impl RuleKind {
+    fn evaluate(self, project: &Project, revision: u64, connectivity: &no_connect::PinConnectivity) -> RuleResult {
+        match self {
+            Self::NoConnect => no_connect_rule(project, revision, connectivity),
+            Self::ConnectedPin => no_connect_pin_connected_rule(project, revision, connectivity),
+        }
+    }
 }
 
 impl Rule {
     /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        (self.evaluate)(project, revision, &no_connect::PinConnectivity::collect(project))
+        self.kind.evaluate(project, revision, &no_connect::PinConnectivity::collect(project))
     }
 }
 
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
-pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
+pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", kind: RuleKind::NoConnect };
 
 /// Pin of effective type `no_connect` connected to any net (wire, stub, label or direct contact).
-pub const NO_CONNECT_PIN_CONNECTED: Rule =
-    Rule { id: "no_connect_pin_connected", title: "Connected no-connect pins", evaluate: no_connect_pin_connected_rule };
+pub const NO_CONNECT_PIN_CONNECTED: Rule = Rule { id: "no_connect_pin_connected", title: "Connected no-connect pins", kind: RuleKind::ConnectedPin };
 
 /// The registry, in evaluation and report order. Later rules append here.
 static RULES: &[Rule] = &[NO_CONNECT, NO_CONNECT_PIN_CONNECTED];
@@ -68,25 +79,34 @@ fn no_connect_pin_connected_part(
     findings: &mut Vec<no_connect::Finding>,
     total_findings: &mut usize,
 ) -> usize {
-    let pin_choices = project.pin_functions.owner(part.ordinal);
     let pins = part.definition.pins();
     for pin in pins {
-        if crate::pin_functions::effective(pin_choices, pin).1 == ElectricalType::NoConnect && connectivity.connected(part.ordinal, &pin.number, true)
-        {
-            *total_findings += 1;
-            if findings.len() < no_connect::MAX_FINDINGS {
-                let target = no_connect::Target { part: part.id(), terminal: pin.number.clone() };
-                findings.push(no_connect::Finding {
-                    key: format!("{}/{}/{}", NO_CONNECT_PIN_CONNECTED.id, target.part, target.terminal),
-                    rule: NO_CONNECT_PIN_CONNECTED.id,
-                    severity: "error",
-                    appearances: connectivity.appearances(project, part.ordinal, &pin.number),
-                    target,
-                });
-            }
-        }
+        connected_pin(project, part, pin, connectivity, findings, total_findings);
     }
     pins.len()
+}
+
+fn connected_pin(
+    project: &Project,
+    part: &crate::PartInstance,
+    pin: &crate::schematic::PinDefinition,
+    connectivity: &no_connect::PinConnectivity,
+    findings: &mut Vec<no_connect::Finding>,
+    total_findings: &mut usize,
+) {
+    if project.effective_pin(part, pin).1 == ElectricalType::NoConnect && connectivity.connected(part.ordinal, &pin.number, true) {
+        *total_findings += 1;
+        if findings.len() < no_connect::MAX_FINDINGS {
+            let target = no_connect::Target { part: part.id(), terminal: pin.number.clone() };
+            findings.push(no_connect::Finding {
+                key: format!("{}/{}/{}", NO_CONNECT_PIN_CONNECTED.id, target.part, target.terminal),
+                rule: NO_CONNECT_PIN_CONNECTED.id,
+                severity: "error",
+                appearances: connectivity.appearances(project, part.ordinal, &pin.number),
+                target,
+            });
+        }
+    }
 }
 
 /// Report every placed pin whose effective electrical type is `no_connect` and that is connected
@@ -254,256 +274,8 @@ impl ErcProgress {
     }
 }
 
-enum RuleEvalState {
-    NoConnect { next: Option<u64>, done: usize, report: no_connect::Report },
-    NoConnectPinConnected { next: Option<u64>, done: usize, findings: Vec<no_connect::Finding>, total_findings: usize },
-    Direct,
-}
-
-enum Phase {
-    PrepareGraph,
-    IndexUnits { next: Option<(u64, String)>, done: usize },
-    EvalRule { index: usize, state: RuleEvalState },
-    Done,
-}
-
-/// Resumable, cancellable ERC evaluation over one immutable project snapshot.
-/// Uses the same per-part rule evaluators as [`run`], so batched and synchronous runs produce
-/// byte-identical reports without touching session state until explicitly published.
-pub struct ErcJob {
-    source: ErcSource,
-    phase: Phase,
-    connectivity: Option<no_connect::PinConnectivity>,
-    results: Vec<RuleRun>,
-    report: Option<Report>,
-    rule_pin_visits: usize,
-    total_units: usize,
-    total_components: usize,
-}
-
-impl ErcJob {
-    fn new(source: ErcSource) -> Self {
-        let total_units = source.snapshot.units.len();
-        let total_components = source.snapshot.components.len();
-        Self {
-            source,
-            phase: Phase::PrepareGraph,
-            connectivity: None,
-            results: Vec::with_capacity(RULES.len()),
-            report: None,
-            rule_pin_visits: 0,
-            total_units,
-            total_components,
-        }
-    }
-
-    /// Initialize resumable evaluation state for the registered rule at `index`.
-    fn rule_state(project: &Project, revision: u64, index: usize) -> RuleEvalState {
-        let rule = &RULES[index];
-        if rule.id == NO_CONNECT.id {
-            RuleEvalState::NoConnect { next: None, done: 0, report: project.empty_no_connect_report(revision) }
-        } else if rule.id == NO_CONNECT_PIN_CONNECTED.id {
-            RuleEvalState::NoConnectPinConnected { next: None, done: 0, findings: Vec::new(), total_findings: 0 }
-        } else {
-            RuleEvalState::Direct
-        }
-    }
-
-    /// Transition to the next registered rule or finalize the combined ERC report.
-    fn advance_rule(&mut self, next_index: usize) {
-        if next_index < RULES.len() {
-            let state = Self::rule_state(&self.source.snapshot, self.source.revision, next_index);
-            self.phase = Phase::EvalRule { index: next_index, state };
-        } else {
-            let rules = std::mem::take(&mut self.results);
-            let total_findings = rules.iter().map(|run| run.total_findings).sum();
-            self.report = Some(Report { project: self.source.snapshot.id(), revision: self.source.revision, rules, total_findings });
-            self.phase = Phase::Done;
-        }
-    }
-
-    /// Captured snapshot authority for staleness checks while work is in flight.
-    pub fn source(&self) -> &ErcSource {
-        &self.source
-    }
-
-    /// Total pin visits performed so far across index construction and rule checks.
-    pub fn pin_visits(&self) -> usize {
-        self.connectivity.as_ref().map_or(0, no_connect::PinConnectivity::pin_visits) + self.rule_pin_visits
-    }
-
-    /// Current bounded stage progress.
-    pub fn progress(&self) -> ErcProgress {
-        let total = 1 + self.total_units + self.total_components * RULES.len();
-        let (stage, completed) = match &self.phase {
-            Phase::PrepareGraph => ("Building electrical graph", 0),
-            Phase::IndexUnits { done, .. } => ("Indexing placed pins", 1 + *done),
-            Phase::EvalRule { index, state } => {
-                let done = match state {
-                    RuleEvalState::NoConnect { done, .. } | RuleEvalState::NoConnectPinConnected { done, .. } => *done,
-                    RuleEvalState::Direct => 0,
-                };
-                (RULES[*index].title, 1 + self.total_units + index * self.total_components + done)
-            }
-            Phase::Done => ("Done", total),
-        };
-        ErcProgress { revision: self.source.revision, stage, completed: completed.min(total), total }
-    }
-
-    /// Advance by at most `budget` unit/pin work items; returns `true` when the report is ready.
-    pub fn step(&mut self, budget: usize) -> bool {
-        let budget = budget.max(1);
-        let mut spent = 0usize;
-        loop {
-            match &mut self.phase {
-                Phase::PrepareGraph => {
-                    self.connectivity = Some(no_connect::PinConnectivity::prepare(&self.source.snapshot));
-                    self.phase = Phase::IndexUnits { next: None, done: 0 };
-                    spent += 1;
-                    if spent >= budget {
-                        return false;
-                    }
-                }
-                Phase::IndexUnits { next, done } => {
-                    let Some(connectivity) = self.connectivity.as_mut() else {
-                        self.phase = Phase::PrepareGraph;
-                        continue;
-                    };
-                    let project = &self.source.snapshot;
-                    let start = match next.as_ref() {
-                        None => Bound::Unbounded,
-                        Some(prev) => Bound::Excluded(prev.clone()),
-                    };
-                    for ((component, unit_id), &symbol_ordinal) in project.units.range((start, Bound::Unbounded)) {
-                        let work = connectivity.index_unit(project, *component, unit_id, symbol_ordinal).max(1);
-                        *next = Some((*component, unit_id.clone()));
-                        *done += 1;
-                        spent += work;
-                        if spent >= budget {
-                            return false;
-                        }
-                    }
-                    self.advance_rule(0);
-                    if spent >= budget {
-                        return false;
-                    }
-                }
-                Phase::EvalRule { index, state } => {
-                    let rule_index = *index;
-                    let project = &self.source.snapshot;
-                    let revision = self.source.revision;
-                    let Some(connectivity) = self.connectivity.as_ref() else {
-                        self.phase = Phase::PrepareGraph;
-                        continue;
-                    };
-                    match state {
-                        RuleEvalState::NoConnect { next, done, report } => {
-                            let start = match *next {
-                                None => Bound::Unbounded,
-                                Some(prev) => Bound::Excluded(prev),
-                            };
-                            for (&ordinal, part) in project.components.range((start, Bound::Unbounded)) {
-                                let work = project.check_no_connects_part(part, connectivity, report);
-                                self.rule_pin_visits += work;
-                                *next = Some(ordinal);
-                                *done += 1;
-                                spent += work.max(1);
-                                if spent >= budget {
-                                    return false;
-                                }
-                            }
-                            project.finalize_no_connect_report(report);
-                            let finished = std::mem::replace(report, project.empty_no_connect_report(revision));
-                            let result = RuleResult::NoConnectCheck(finished);
-                            let rule = &RULES[rule_index];
-                            self.results.push(RuleRun {
-                                rule: rule.id,
-                                title: rule.title,
-                                total_findings: result.total_findings(),
-                                truncated: result.truncated(),
-                                result,
-                            });
-                        }
-                        RuleEvalState::NoConnectPinConnected { next, done, findings, total_findings } => {
-                            let start = match *next {
-                                None => Bound::Unbounded,
-                                Some(prev) => Bound::Excluded(prev),
-                            };
-                            for (&ordinal, part) in project.components.range((start, Bound::Unbounded)) {
-                                let work = no_connect_pin_connected_part(project, part, connectivity, findings, total_findings);
-                                self.rule_pin_visits += work;
-                                *next = Some(ordinal);
-                                *done += 1;
-                                spent += work.max(1);
-                                if spent >= budget {
-                                    return false;
-                                }
-                            }
-                            let finished_findings = std::mem::take(findings);
-                            let total = *total_findings;
-                            let truncated = total > finished_findings.len();
-                            let result = RuleResult::PinFindings(PinFindingsReport {
-                                project: project.id(),
-                                revision,
-                                findings: finished_findings,
-                                total_findings: total,
-                                truncated,
-                            });
-                            let rule = &RULES[rule_index];
-                            self.results.push(RuleRun {
-                                rule: rule.id,
-                                title: rule.title,
-                                total_findings: result.total_findings(),
-                                truncated: result.truncated(),
-                                result,
-                            });
-                        }
-                        RuleEvalState::Direct => {
-                            let rule = &RULES[rule_index];
-                            let result = (rule.evaluate)(project, revision, connectivity);
-                            self.results.push(RuleRun {
-                                rule: rule.id,
-                                title: rule.title,
-                                total_findings: result.total_findings(),
-                                truncated: result.truncated(),
-                                result,
-                            });
-                            spent += 1;
-                        }
-                    }
-                    self.advance_rule(rule_index + 1);
-                    if matches!(self.phase, Phase::Done) {
-                        return true;
-                    }
-                    if spent >= budget {
-                        return false;
-                    }
-                }
-                Phase::Done => return true,
-            }
-        }
-    }
-
-    /// Run to completion off the editor thread, stopping cooperatively if `cancelled` is set.
-    pub fn run_cancellable(mut self, cancelled: &AtomicBool) -> Option<Report> {
-        loop {
-            if cancelled.load(Ordering::Relaxed) {
-                return None;
-            }
-            if self.step(256) {
-                if cancelled.load(Ordering::Relaxed) {
-                    return None;
-                }
-                return self.take_report();
-            }
-        }
-    }
-
-    /// Take the finished report once [`Self::step`] returns `true`.
-    pub fn take_report(&mut self) -> Option<Report> {
-        self.report.take()
-    }
-}
+mod batch;
+pub use batch::ErcJob;
 
 /// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
@@ -511,7 +283,7 @@ pub fn run(project: &Project, revision: u64) -> Report {
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = (rule.evaluate)(project, revision, &connectivity);
+            let result = rule.kind.evaluate(project, revision, &connectivity);
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();

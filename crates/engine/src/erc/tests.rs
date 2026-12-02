@@ -553,6 +553,7 @@ fn no_connect_pin_connected_covers_labels_stubs_and_never_suppressed_by_marker()
     )
     .unwrap();
     let labeled = run(s.project().unwrap(), s.revision());
+    assert_batched_report(&s, &labeled);
     assert_eq!(labeled.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap().total_findings, 1);
     let label_id = s.project().unwrap().net_labels()[0].object_id();
     s.apply(crate::net_labels::DELETE, &json!({"id": label_id, "expected_revision": s.revision()})).unwrap();
@@ -577,6 +578,7 @@ fn no_connect_pin_connected_covers_labels_stubs_and_never_suppressed_by_marker()
         "marker conflict is still reported by the no_connect rule"
     );
     let nc_rule = report.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap();
+    assert_batched_report(&s, &report);
     assert_eq!(nc_rule.total_findings, 1, "a no-connect marker never suppresses no_connect_pin_connected");
     assert_eq!(nc_rule.findings[0].severity, "error");
 }
@@ -602,6 +604,7 @@ fn no_connect_pin_connected_counts_shared_symbol_contact_without_a_wire() {
     assert_eq!(nc.findings[0].key, format!("no_connect_pin_connected/{part}/2"));
     assert_eq!(ran["erc_report"]["rules"][0]["result"]["no_connect_check"], s.execute(CHECK, &json!({})).unwrap()["no_connect_check"]);
     assert!(report.no_connect().unwrap().findings.iter().any(|f| f.rule == "unconnected_pin" && f.target.part == part && f.target.terminal == "1"));
+    assert_batched_report(&s, &report);
 }
 
 /// A wired `no_connect`-type pin on a non-root sheet is reported with that sheet's target and coordinates.
@@ -657,8 +660,16 @@ fn no_connect_pin_connected_checks_all_sheets() {
     let report = run(s.project().unwrap(), s.revision());
     let nc_rule = report.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap();
     assert_eq!(nc_rule.total_findings, 1);
+    assert_batched_report(&s, &report);
     assert_eq!(nc_rule.findings[0].appearances[0].sheet, aux);
     assert_eq!(nc_rule.findings[0].appearances[0].at, nc_at);
+}
+
+/// Compare editor batches with the independent whole-project graph on the same snapshot.
+fn assert_batched_report(s: &Session, expected: &Report) {
+    let mut job = s.prepare_erc(&json!({})).unwrap();
+    while !job.step(1) {}
+    assert_eq!(text(&job.take_report().unwrap()), text(expected));
 }
 
 /// Build a single-unit wide symbol with `pin_count` `no_connect` terminals on two sides.
@@ -690,6 +701,55 @@ fn wide_nc_symbol(pin_count: usize) -> String {
     .to_string()
 }
 
+/// A cold wide part, populated wire ends and their junction findings all yield between
+/// input records, including during setup. Cancel after work starts, not merely before it.
+#[test]
+fn cold_wired_erc_honors_one_record_steps_and_mid_run_cancel() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let digest = load_nc_device(&mut s, &wide_nc_symbol(128));
+    place_nc_device(&mut s, &digest, 0, 0);
+    for i in 0..8 {
+        let project = s.project().unwrap();
+        let pin = project.symbols()[0].terminals()[i];
+        let at = project.terminal_position(pin).unwrap();
+        s.apply(
+            DRAW_WIRE,
+            &json!({"from":pin.inspect(), "to":{"x_nm":at.x_nm-12_700_000,"y_nm":at.y_nm}, "bends":[], "expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let mut source = s.prepare_erc(&json!({})).unwrap().source().clone();
+    Arc::make_mut(&mut source.snapshot).named_graph = Arc::default();
+    let mut job = ErcJob::new(source.clone());
+    let mut observed = 0;
+    loop {
+        batch::OBSERVED.set(0);
+        let ready = job.step(1);
+        let count = batch::OBSERVED.get();
+        assert!(count <= 1, "one step consumed {count} symbol, pin, wire-end or junction records");
+        observed += count;
+        assert!(source.snapshot.named_graph.get().is_none(), "a step built the full cold graph");
+        if ready {
+            break;
+        }
+    }
+    assert!(observed >= 4 * 128 + 16 + 8);
+    let report = job.take_report().unwrap();
+    assert_eq!(report.no_connect().unwrap().wire_findings.len(), 8);
+    assert_eq!(text(&report), text(&run(s.project().unwrap(), s.revision())));
+
+    let before = s.snapshot().unwrap();
+    let history = s.inspect();
+    let mut partial = s.prepare_erc(&json!({})).unwrap();
+    assert!(!partial.step(64));
+    assert!(partial.pin_visits() > 0);
+    assert!(partial.run_cancellable(&AtomicBool::new(true)).is_none());
+    assert!(s.erc_report().is_none());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.inspect(), history);
+}
+
 /// Wide symbols index placed unit terminals once instead of rescanning unit pin definitions per
 /// pin: total pin visits stay strictly linear in `parts * pins`, batched `ErcJob` matches `run`
 /// byte-for-byte, cooperative cancellation stops cleanly, and stale publication is refused.
@@ -710,7 +770,6 @@ fn no_connect_pin_connected_wide_symbol_work_is_linear_and_cancellable() {
     let project = s.project().unwrap();
     assert_eq!(project.components.len(), PARTS);
     assert!(project.wires().is_empty());
-    let _ = project.borrowed_electrical_connectivity();
 
     let mut job = s.prepare_erc(&json!({})).unwrap();
     let mut steps = 0usize;
@@ -720,9 +779,9 @@ fn no_connect_pin_connected_wide_symbol_work_is_linear_and_cancellable() {
     assert!(steps > 1, "large wide-symbol schematic must advance across multiple bounded batches");
     assert_eq!(
         job.pin_visits(),
-        3 * TOTAL_PINS,
-        "expected linear index + two rule passes ({}), never quadratic pin scans ({})",
-        3 * TOTAL_PINS,
+        4 * TOTAL_PINS,
+        "expected contact preparation, placement index and two rule passes ({}), never quadratic pin scans ({})",
+        4 * TOTAL_PINS,
         PARTS * PINS * (PINS + 1) / 2
     );
     let batched = job.take_report().unwrap();

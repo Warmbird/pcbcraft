@@ -150,11 +150,11 @@ struct PinEntry {
 }
 
 /// Snapshot-wide symbol locations and single-pass pin connectivity shared by ERC rules.
+#[derive(Default)]
 pub(crate) struct PinConnectivity {
-    locations: HashMap<u64, (usize, usize)>,
+    locations: BTreeMap<u64, (usize, usize)>,
     wired_nets: BTreeSet<usize>,
-    pins: HashMap<(u64, PinNumber), PinEntry>,
-    pin_visits: usize,
+    pins: BTreeMap<(u64, PinNumber), PinEntry>,
 }
 
 impl PinConnectivity {
@@ -168,14 +168,13 @@ impl PinConnectivity {
             .flat_map(|wire| wire.terminals())
             .filter_map(|terminal| graph.net_index_for(terminal))
             .collect();
-        let symbol_count: usize = project.sheets.iter().map(|sheet| sheet.symbols.len()).sum();
-        let mut locations = HashMap::with_capacity(symbol_count);
+        let mut locations = BTreeMap::new();
         for (sheet_idx, sheet) in project.sheets.iter().enumerate() {
             for (symbol_idx, symbol) in sheet.symbols.iter().enumerate() {
                 locations.insert(symbol.ordinal, (sheet_idx, symbol_idx));
             }
         }
-        Self { locations, wired_nets, pins: HashMap::new(), pin_visits: 0 }
+        Self { locations, wired_nets, pins: BTreeMap::new() }
     }
 
     /// Index one placed unit's pins in a single linear pass, returning the pins visited.
@@ -193,22 +192,29 @@ impl PinConnectivity {
             let net = graph.net_index_for(terminal);
             let connected_any = net.is_some();
             let connected_wire_or_named = net.is_some_and(|n| self.wired_nets.contains(&n) || !graph.net_names(n).is_empty());
-            match self.pins.entry((component, number)) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(PinEntry { first: (symbol_ordinal, pin_idx), extra: Vec::new(), connected_any, connected_wire_or_named });
+            self.locate_pin(component, number, symbol_ordinal, pin_idx, connected_any, connected_wire_or_named);
+        }
+        visited
+    }
+
+    pub(crate) fn locate(&mut self, symbol: u64, sheet: usize, index: usize) {
+        self.locations.insert(symbol, (sheet, index));
+    }
+
+    pub(crate) fn locate_pin(&mut self, component: u64, number: PinNumber, symbol: u64, index: usize, any: bool, wired: bool) {
+        match self.pins.entry((component, number)) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(PinEntry { first: (symbol, index), extra: Vec::new(), connected_any: any, connected_wire_or_named: wired });
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let entry = slot.get_mut();
+                if entry.first.0 != symbol && entry.extra.last().is_none_or(|&(s, _)| s != symbol) {
+                    entry.extra.push((symbol, index));
                 }
-                std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    let entry = slot.get_mut();
-                    if entry.first.0 != symbol_ordinal && entry.extra.last().is_none_or(|&(s, _)| s != symbol_ordinal) {
-                        entry.extra.push((symbol_ordinal, pin_idx));
-                    }
-                    entry.connected_any |= connected_any;
-                    entry.connected_wire_or_named |= connected_wire_or_named;
-                }
+                entry.connected_any |= any;
+                entry.connected_wire_or_named |= wired;
             }
         }
-        self.pin_visits += visited;
-        visited
     }
 
     /// Collect placed symbol locations and wired groups in a single pass over placed units.
@@ -220,9 +226,14 @@ impl PinConnectivity {
         connectivity
     }
 
-    /// Total unit pins visited while constructing this index.
-    pub(crate) fn pin_visits(&self) -> usize {
-        self.pin_visits
+    /// Release one placement or pin entry after the last resumable rule has consumed it.
+    pub(crate) fn retire_one(&mut self) -> bool {
+        self.pins.pop_first().is_some() || self.locations.pop_first().is_some()
+    }
+
+    /// Resolve a placed symbol without searching its sheet.
+    pub(crate) fn location(&self, symbol: u64) -> Option<(usize, usize)> {
+        self.locations.get(&symbol).copied()
     }
 
     /// Whether this logical part terminal has at least one placed appearance in the schematic.
@@ -325,48 +336,69 @@ impl Project {
     /// Evaluate one logical part into `report` using the pre-built pin index, returning the pin
     /// checks performed so resumable ERC jobs can bound work per batch.
     pub(crate) fn check_no_connects_part(&self, part: &crate::PartInstance, connectivity: &PinConnectivity, report: &mut Report) -> usize {
-        let pin_choices = self.pin_functions.owner(part.ordinal);
         let pins = part.definition.pins();
         if !part.no_connects.is_empty() {
             let pins_by_number: HashMap<&str, &crate::schematic::PinDefinition> = pins.iter().map(|pin| (pin.number.as_str(), pin)).collect();
             for (token, &expected) in &part.no_connects {
-                let target = Target { part: part.id(), terminal: token.clone() };
-                let positions = connectivity.appearances(self, part.ordinal, token);
-                let pin = pins_by_number.get(token.as_str()).copied();
-                let mut issues = Vec::new();
-                if pin.is_none() || positions.is_empty() {
-                    issues.push("no_connect_missing_target");
-                }
-                if pin.is_some_and(|pin| crate::pin_functions::effective(pin_choices, pin).1 != expected) {
-                    issues.push("no_connect_incompatible_terminal");
-                }
-                if connectivity.connected(part.ordinal, token, false) {
-                    issues.push("no_connect_connected");
-                }
-                for &rule in &issues {
-                    report.finding(rule, &target, positions.clone());
-                }
-                report.total_markers += 1;
-                if report.markers.len() < MAX_FINDINGS {
-                    report.markers.push(Marker { target, electrical_type: expected, appearances: positions, issues });
-                }
+                self.check_marker(part, connectivity, report, token, expected, pins_by_number.get(token.as_str()).copied());
             }
         }
         for pin in pins {
-            if !part.no_connects.contains_key(&pin.number)
-                && crate::pin_functions::effective(pin_choices, pin).1 != ElectricalType::NoConnect
-                && connectivity.placed(part.ordinal, &pin.number)
-                && !connectivity.connected(part.ordinal, &pin.number, false)
-            {
-                let target = Target { part: part.id(), terminal: pin.number.clone() };
-                report.finding(
-                    "unconnected_pin",
-                    &target,
-                    if report.findings.len() < MAX_FINDINGS { connectivity.appearances(self, part.ordinal, &pin.number) } else { Vec::new() },
-                );
-            }
+            self.check_unmarked_pin(part, connectivity, report, pin);
         }
         pins.len() + part.no_connects.len()
+    }
+
+    pub(crate) fn check_marker(
+        &self,
+        part: &crate::PartInstance,
+        connectivity: &PinConnectivity,
+        report: &mut Report,
+        token: &str,
+        expected: ElectricalType,
+        pin: Option<&crate::schematic::PinDefinition>,
+    ) {
+        let target = Target { part: part.id(), terminal: token.to_owned() };
+        let positions = connectivity.appearances(self, part.ordinal, token);
+        let pin_choices = self.pin_functions.owner(part.ordinal);
+        let mut issues = Vec::new();
+        if pin.is_none() || positions.is_empty() {
+            issues.push("no_connect_missing_target");
+        }
+        if pin.is_some_and(|pin| crate::pin_functions::effective(pin_choices, pin).1 != expected) {
+            issues.push("no_connect_incompatible_terminal");
+        }
+        if connectivity.connected(part.ordinal, token, false) {
+            issues.push("no_connect_connected");
+        }
+        for &rule in &issues {
+            report.finding(rule, &target, positions.clone());
+        }
+        report.total_markers += 1;
+        if report.markers.len() < MAX_FINDINGS {
+            report.markers.push(Marker { target, electrical_type: expected, appearances: positions, issues });
+        }
+    }
+
+    pub(crate) fn check_unmarked_pin(
+        &self,
+        part: &crate::PartInstance,
+        connectivity: &PinConnectivity,
+        report: &mut Report,
+        pin: &crate::schematic::PinDefinition,
+    ) {
+        if !part.no_connects.contains_key(&pin.number)
+            && self.effective_pin(part, pin).1 != ElectricalType::NoConnect
+            && connectivity.placed(part.ordinal, &pin.number)
+            && !connectivity.connected(part.ordinal, &pin.number, false)
+        {
+            let target = Target { part: part.id(), terminal: pin.number.clone() };
+            report.finding(
+                "unconnected_pin",
+                &target,
+                if report.findings.len() < MAX_FINDINGS { connectivity.appearances(self, part.ordinal, &pin.number) } else { Vec::new() },
+            );
+        }
     }
 
     /// Finish the focused report with wire-end checks and the combined truncation flag.
