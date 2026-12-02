@@ -146,7 +146,8 @@ fn optional_fields_compare_by_stored_id_not_name() {
 }
 
 /// Two copies edited separately can give the same component ID to different parts. When the
-/// reference and the symbol both differ, the pair is listed as ambiguous instead of as edits.
+/// reference and the symbol both differ, the pair is listed as ambiguous instead of as edits,
+/// with both candidates and the reason the match is uncertain.
 #[test]
 fn same_id_with_new_reference_and_symbol_is_ambiguous() {
     let root = fixture().snapshot().unwrap();
@@ -160,11 +161,119 @@ fn same_id_with_new_reference_and_symbol_is_ambiguous() {
     assert_ne!(a.reference(), b.reference());
 
     let diff = compare(&old, &new).unwrap();
-    let [PartRow::Ambiguous { component, old: was, new: now }] = &diff.parts[..] else { panic!("{diff:?}") };
+    let [PartRow::Ambiguous { component, reason, old: was, new: now }] = &diff.parts[..] else { panic!("{diff:?}") };
     assert_eq!(*component, a.id());
+    assert_eq!(reason, AMBIGUOUS_REASON);
     assert_eq!((was.reference.as_str(), now.reference.as_str()), (a.reference(), b.reference()));
     assert!(was.symbol.contains("/resistor@") && now.symbol.contains("/capacitor@"), "{diff:?}");
-    assert!(diff.to_text().starts_with("Ambiguous"));
+    let json = serde_json::from_str::<Value>(&diff.to_json().unwrap()).unwrap();
+    assert_eq!(json["parts"][0]["kind"], "ambiguous");
+    assert_eq!(json["parts"][0]["reason"], AMBIGUOUS_REASON);
+    let text = diff.to_text();
+    assert!(text.starts_with("Ambiguous") && text.contains(AMBIGUOUS_REASON), "{text}");
+}
+
+/// When the same component ID keeps the same reference and only the symbol differs, it stays
+/// a normal edit instead of an ambiguous match.
+#[test]
+fn same_id_with_same_reference_and_different_symbol_is_a_change() {
+    let root = fixture().snapshot().unwrap();
+    let mut left = branch(&root);
+    apply(&mut left, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":5_080_000,"y_nm":0}));
+    let left_symbol = left.project().unwrap().symbols().last().unwrap().id();
+    set_fields(&mut left, &left_symbol, "X1", "10k", None);
+    let mut right = branch(&root);
+    apply(&mut right, PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":5_080_000,"y_nm":0}));
+    let right_symbol = right.project().unwrap().symbols().last().unwrap().id();
+    set_fields(&mut right, &right_symbol, "X1", "10k", None);
+
+    let diff = compare(&left.snapshot().unwrap(), &right.snapshot().unwrap()).unwrap();
+    assert!(
+        matches!(&diff.parts[..], [PartRow::Changed { reference, property, old: Some(old), new: Some(new), .. }]
+            if reference == "X1" && property == "symbol" && old.contains("/resistor@") && new.contains("/capacitor@")),
+        "{diff:?}"
+    );
+}
+
+/// An optional field with an explicitly empty value is distinct from an absent field.
+#[test]
+fn empty_optional_field_value_is_distinct_from_absent() {
+    let mut session = fixture();
+    let before = session.snapshot().unwrap();
+    let part = before.components().next().unwrap();
+    let symbol = before.symbols()[0].id();
+    set_fields(&mut session, &symbol, part.reference(), part.value(), Some(metadata("Manufacturer part number", "", false)));
+    let with_empty = session.snapshot().unwrap();
+
+    let added_empty = compare(&before, &with_empty).unwrap();
+    assert_eq!(
+        added_empty.parts,
+        [PartRow::Changed {
+            component: part.id(),
+            reference: part.reference().into(),
+            property: "field:manufacturer_part_number".into(),
+            label: "Manufacturer part number".into(),
+            old: None,
+            new: Some(String::new()),
+        }]
+    );
+
+    let removed_empty = compare(&with_empty, &before).unwrap();
+    assert_eq!(
+        removed_empty.parts,
+        [PartRow::Changed {
+            component: part.id(),
+            reference: part.reference().into(),
+            property: "field:manufacturer_part_number".into(),
+            label: "Manufacturer part number".into(),
+            old: Some(String::new()),
+            new: None,
+        }]
+    );
+}
+
+/// Matching 5,000 removed and 5,000 added parts uses the identity index instead of a quadratic
+/// scan and keeps first-ordinal tie-breaking when references repeat.
+#[test]
+fn large_removed_and_added_diff_uses_indexed_matching() {
+    let empty = Metadata::default();
+    let make_part = |ordinal: u64, reference: String| Part {
+        netlist: Component {
+            id: format!("component-{ordinal}"),
+            kind: ComponentKind::Part,
+            reference,
+            value: "10k".into(),
+            definition: crate::netlist::DefinitionRef { library: "builtin".into(), id: "resistor".into(), revision: 1 },
+            units: Vec::new(),
+            terminals: Vec::new(),
+            package: None,
+        },
+        metadata: &empty,
+    };
+    const COUNT: u64 = 5_000;
+    let mut old_parts = BTreeMap::new();
+    let mut new_parts = BTreeMap::new();
+    for index in 1..=COUNT {
+        let reference = if index <= 2 { "R_DUP".into() } else { format!("R{index}") };
+        old_parts.insert(index, make_part(index, reference.clone()));
+        new_parts.insert(COUNT + index, make_part(COUNT + index, reference));
+    }
+    let old_side = Side { parts: old_parts, sheets: BTreeMap::new() };
+    let new_side = Side { parts: new_parts, sheets: BTreeMap::new() };
+
+    let diff = diff_sides(&old_side, &new_side);
+    assert_eq!(diff.parts.len(), (COUNT * 2) as usize);
+    // Duplicate references both resolve to the first counterpart in component ID order.
+    assert!(matches!(&diff.parts[0], PartRow::Removed { component, possible_match: Some(m), .. }
+        if component == "component-1" && m == "component-5001"));
+    assert!(matches!(&diff.parts[1], PartRow::Removed { component, possible_match: Some(m), .. }
+        if component == "component-2" && m == "component-5001"));
+    assert!(matches!(&diff.parts[(COUNT - 1) as usize], PartRow::Removed { component, possible_match: Some(m), .. }
+        if component == "component-5000" && m == "component-10000"));
+    assert!(matches!(&diff.parts[COUNT as usize], PartRow::Added { component, possible_match: Some(m), .. }
+        if component == "component-5001" && m == "component-1"));
+    assert!(matches!(&diff.parts[(COUNT * 2 - 1) as usize], PartRow::Added { component, possible_match: Some(m), .. }
+        if component == "component-10000" && m == "component-5000"));
 }
 
 /// A removed part and an added part with the same reference and symbol stay separate rows and

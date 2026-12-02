@@ -86,13 +86,17 @@ fn listing(folder: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     files
 }
 
-/// A saved project folder (including `.` and `..`) matches its own project file. With `--json`
-/// in either position, the same empty report is JSON. The inputs stay unchanged: no lock,
-/// recovery or other file appears. A missing input names its side and prints no report.
+/// A saved project folder (including `.` and `..`) matches its own project file and `.pc`
+/// package. With `--json` in any position, the same empty report is JSON. The inputs stay
+/// unchanged: no lock, recovery or other file appears. A missing input names its side, and
+/// different projects are refused without printing a report.
 #[test]
 fn diff_reports_saved_versions_and_writes_nothing() {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led");
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let folder = examples.join("dual-led");
     let project = folder.join("project.json");
+    let packed = examples.join("dual-led.pc");
+    let other = examples.join("sensor-node");
     let json = OsStr::new("--json");
     let before = listing(&folder);
 
@@ -102,7 +106,12 @@ fn diff_reports_saved_versions_and_writes_nothing() {
         assert_eq!(text(&plain.stdout), "No part differences.\n");
         assert!(plain.stderr.is_empty());
     }
-    for args in [[folder.as_os_str(), project.as_os_str(), json], [json, folder.as_os_str(), project.as_os_str()]] {
+    for args in [
+        [folder.as_os_str(), project.as_os_str(), json],
+        [folder.as_os_str(), json, project.as_os_str()],
+        [json, folder.as_os_str(), project.as_os_str()],
+        [packed.as_os_str(), folder.as_os_str(), json],
+    ] {
         let output = diff_command(&args).output().unwrap();
         assert!(output.status.success(), "{}", text(&output.stderr));
         assert_eq!(text(&output.stdout), "{\"format\":\"pcbcraft-schematic-diff/1\",\"parts\":[]}\n");
@@ -116,6 +125,100 @@ fn diff_reports_saved_versions_and_writes_nothing() {
         assert!(failure.stdout.is_empty());
         assert!(text(&failure.stderr).contains(&format!("could not open {side}")), "{}", text(&failure.stderr));
     }
+
+    let different = diff_command(&[folder.as_os_str(), other.as_os_str()]).output().unwrap();
+    assert_eq!(different.status.code(), Some(1));
+    assert!(different.stdout.is_empty());
+    assert!(text(&different.stderr).contains("not versions of the same project"), "{}", text(&different.stderr));
+}
+
+/// Save a project snapshot to a fresh folder or `.pc` destination.
+fn save_project(project: std::sync::Arc<pcbcraft_engine::Project>, destination: &Path) {
+    let encoding = pcbcraft_storage::conversion::encoding_for(destination);
+    pcbcraft_storage::conversion::create(project, destination, encoding).unwrap();
+}
+
+/// Apply an ordinary editing command against the session's current revision.
+fn apply_edit(session: &mut pcbcraft_engine::Session, command: &str, mut params: serde_json::Value) {
+    params["expected_revision"] = serde_json::json!(session.revision());
+    session.apply(command, &params).unwrap();
+}
+
+/// Normal edits report changed and added rows through `pcbcraft-cli diff`, and divergent
+/// copies that assign the same component ID to different parts report an ambiguous match with
+/// both candidates and the reason, without touching the saved folders.
+#[test]
+fn diff_reports_part_edits_and_divergent_same_id_ambiguity() {
+    use pcbcraft_engine::{PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session};
+    use serde_json::{Value, json};
+
+    let temp = tempfile::tempdir().unwrap();
+    let old_dir = temp.path().join("old");
+    let edited_dir = temp.path().join("edited");
+    let left_dir = temp.path().join("left");
+    let right_dir = temp.path().join("right");
+
+    let mut base = Session::default();
+    base.apply("project.new", &json!({"name":"CliDiff","create_board":false})).unwrap();
+    apply_edit(&mut base, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let root = base.snapshot().unwrap();
+    save_project(root, &old_dir);
+
+    // Normal edit: change the resistor's value and add a capacitor.
+    let mut edited = Session::default();
+    edited.open_snapshot(pcbcraft_storage::preview(&old_dir).unwrap());
+    let resistor = edited.project().unwrap().components().next().unwrap().clone();
+    let symbol = edited.project().unwrap().symbols()[0].id();
+    apply_edit(&mut edited, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":resistor.reference(),"value":"47k"}));
+    apply_edit(&mut edited, PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":5_080_000,"y_nm":0}));
+    save_project(edited.snapshot().unwrap(), &edited_dir);
+
+    let before_old = listing(&old_dir);
+    let before_edited = listing(&edited_dir);
+    let text_out = diff_command(&[old_dir.as_os_str(), edited_dir.as_os_str()]).output().unwrap();
+    assert!(text_out.status.success(), "{}", text(&text_out.stderr));
+    assert!(text_out.stderr.is_empty());
+    let report = text(&text_out.stdout);
+    assert!(report.contains("Changed") && report.contains("Value:") && report.contains("-> 47k"), "{report}");
+    assert!(report.contains("Added"), "{report}");
+
+    let json_out = diff_command(&[old_dir.as_os_str(), edited_dir.as_os_str(), OsStr::new("--json")]).output().unwrap();
+    assert!(json_out.status.success(), "{}", text(&json_out.stderr));
+    let parsed: Value = serde_json::from_str(text(&json_out.stdout)).unwrap();
+    assert_eq!(parsed["format"], "pcbcraft-schematic-diff/1");
+    assert_eq!(parsed["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["parts"][0]["kind"], "changed");
+    assert_eq!(parsed["parts"][0]["property"], "value");
+    assert_eq!(parsed["parts"][0]["new"], "47k");
+    assert_eq!(parsed["parts"][1]["kind"], "added");
+    assert_eq!(listing(&old_dir), before_old);
+    assert_eq!(listing(&edited_dir), before_edited);
+
+    // Divergent copies that assign the same component ID to different parts.
+    let mut left = Session::default();
+    left.open_snapshot(pcbcraft_storage::preview(&old_dir).unwrap());
+    apply_edit(&mut left, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":5_080_000,"y_nm":0}));
+    save_project(left.snapshot().unwrap(), &left_dir);
+
+    let mut right = Session::default();
+    right.open_snapshot(pcbcraft_storage::preview(&old_dir).unwrap());
+    apply_edit(&mut right, PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":5_080_000,"y_nm":0}));
+    save_project(right.snapshot().unwrap(), &right_dir);
+
+    let amb_text = diff_command(&[left_dir.as_os_str(), right_dir.as_os_str()]).output().unwrap();
+    assert!(amb_text.status.success(), "{}", text(&amb_text.stderr));
+    let amb_report = text(&amb_text.stdout);
+    assert!(amb_report.starts_with("Ambiguous"), "{amb_report}");
+    assert!(amb_report.contains("same component ID, but both reference and symbol differ"), "{amb_report}");
+
+    let amb_json = diff_command(&[left_dir.as_os_str(), right_dir.as_os_str(), OsStr::new("--json")]).output().unwrap();
+    assert!(amb_json.status.success(), "{}", text(&amb_json.stderr));
+    let amb_parsed: Value = serde_json::from_str(text(&amb_json.stdout)).unwrap();
+    assert_eq!(amb_parsed["parts"].as_array().unwrap().len(), 1);
+    assert_eq!(amb_parsed["parts"][0]["kind"], "ambiguous");
+    assert_eq!(amb_parsed["parts"][0]["reason"], "same component ID, but both reference and symbol differ");
+    assert!(amb_parsed["parts"][0]["old"]["symbol"].as_str().unwrap().contains("/resistor@"));
+    assert!(amb_parsed["parts"][0]["new"]["symbol"].as_str().unwrap().contains("/capacitor@"));
 }
 
 /// The help text an alias prints is the same usage an error reports.
@@ -123,5 +226,7 @@ fn diff_reports_saved_versions_and_writes_nothing() {
 fn help_matches_the_error_usage() {
     let help = run(&["--help"]);
     let error = run(&["nonsense"]);
+    let diff_error = run(&["diff", "only-old"]);
     assert_eq!(help.stdout, error.stderr);
+    assert_eq!(help.stdout, diff_error.stderr);
 }

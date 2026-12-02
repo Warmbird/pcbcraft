@@ -70,7 +70,7 @@
 - Read-only [`pcbcraft-cli diff`](../schematic/diff.md) compares two saved versions of one
   project. It reports parts added and removed and changes to reference, value, kind, symbol,
   unit placement, optional fields and attributes. Parts are matched by component ID, with
-  ambiguous matches reported separately.
+  ambiguous matches reported separately with both candidates and why the match is uncertain.
 
 ### Remaining scope
 

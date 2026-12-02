@@ -11,11 +11,14 @@ use uuid::Uuid;
 use crate::{
     Project,
     netlist::{Component, ComponentKind},
-    schematic::{PartInstance, fields::STANDARD},
+    schematic::fields::{Metadata, STANDARD},
 };
 
 /// The report tag of the JSON output. It names a report, not a saved document format.
 pub const FORMAT: &str = "pcbcraft-schematic-diff/1";
+
+/// Explanation attached to an ambiguous same-ID match.
+const AMBIGUOUS_REASON: &str = "same component ID, but both reference and symbol differ";
 
 /// Every part difference between an old and a new version, in component ID order.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -60,7 +63,13 @@ pub enum PartRow {
     },
     /// Same component ID, but both the reference and the symbol differ: the two versions may
     /// have given the same ID to different parts, so the pair is listed and not merged.
-    Ambiguous { component: String, old: Identity, new: Identity },
+    Ambiguous {
+        component: String,
+        /// Why the two same-ID parts were not merged as edits.
+        reason: String,
+        old: Identity,
+        new: Identity,
+    },
 }
 
 /// How a part of an ambiguous pair appears in one version.
@@ -94,9 +103,12 @@ impl Diff {
                 PartRow::Changed { component, reference, label, old, new, .. } => {
                     ("Changed", reference.as_str(), component, format!("{label}: {} -> {}", shown(old.as_deref()), shown(new.as_deref())))
                 }
-                PartRow::Ambiguous { component, old, new } => {
-                    ("Ambiguous", "", component, format!("old: {} ({})  new: {} ({})", old.reference, old.symbol, new.reference, new.symbol))
-                }
+                PartRow::Ambiguous { component, reason, old, new } => (
+                    "Ambiguous",
+                    "",
+                    component,
+                    format!("old: {} ({})  new: {} ({}); {reason}", old.reference, old.symbol, new.reference, new.symbol),
+                ),
             };
             let line = format!("{kind:<10} {reference:<8} {component:<14} {detail}");
             text.push_str(line.trim_end());
@@ -128,24 +140,29 @@ pub fn compare(old: &Project, new: &Project) -> Result<Diff, String> {
     }
     let old_side = Side::read(old)?;
     let new_side = Side::read(new)?;
+    Ok(diff_sides(&old_side, &new_side))
+}
+
+/// Compare two already-read project sides. Kept separate from [`Side::read`] so the matching
+/// and indexing logic can be exercised directly at large part counts.
+fn diff_sides(old_side: &Side, new_side: &Side) -> Diff {
     let mut rows = Vec::<(u64, PartRow)>::new();
     let mut removed = Vec::new();
     let mut added = Vec::new();
     for (ordinal, before) in &old_side.parts {
         match new_side.parts.get(ordinal) {
             None => removed.push(*ordinal),
-            Some(after) => compare_part(&old_side, before, &new_side, after, &mut |row: PartRow| rows.push((*ordinal, row))),
+            Some(after) => compare_part(old_side, before, new_side, after, &mut |row: PartRow| rows.push((*ordinal, row))),
         }
     }
     added.extend(new_side.parts.keys().filter(|ordinal| !old_side.parts.contains_key(*ordinal)).copied());
     // A removed and an added part with the same reference and symbol stay separate rows; each
-    // names the first such counterpart.
-    let counterpart = |part: &Component, others: &[u64], side: &Side| {
-        others.iter().map(|ordinal| &side.parts[ordinal].netlist).find(|other| same_reference_and_symbol(other, part)).map(|other| other.id.clone())
-    };
+    // names the first such counterpart in component ID order, indexed once to avoid O(n^2) scans.
+    let added_by_identity = first_by_identity(&added, new_side);
+    let removed_by_identity = first_by_identity(&removed, old_side);
     for ordinal in &removed {
         let part = &old_side.parts[ordinal];
-        let possible_match = counterpart(&part.netlist, &added, &new_side);
+        let possible_match = added_by_identity.get(&identity_key(&part.netlist)).map(|&id| id.to_owned());
         rows.push((
             *ordinal,
             PartRow::Removed {
@@ -158,7 +175,7 @@ pub fn compare(old: &Project, new: &Project) -> Result<Diff, String> {
     }
     for ordinal in &added {
         let part = &new_side.parts[ordinal];
-        let possible_match = counterpart(&part.netlist, &removed, &old_side);
+        let possible_match = removed_by_identity.get(&identity_key(&part.netlist)).map(|&id| id.to_owned());
         rows.push((
             *ordinal,
             PartRow::Added {
@@ -171,7 +188,7 @@ pub fn compare(old: &Project, new: &Project) -> Result<Diff, String> {
     }
     // Rows of one component keep their property order; components appear in ID order.
     rows.sort_by_key(|(ordinal, _)| *ordinal);
-    Ok(Diff { format: FORMAT, parts: rows.into_iter().map(|(_, row)| row).collect() })
+    Diff { format: FORMAT, parts: rows.into_iter().map(|(_, row)| row).collect() }
 }
 
 /// One version's parts, with the sheet names that unit rows display.
@@ -180,10 +197,10 @@ struct Side<'a> {
     sheets: BTreeMap<Uuid, &'a str>,
 }
 
-/// A part as both the netlist export and the stored component see it.
+/// A part as both the netlist export and its stored component metadata see it.
 struct Part<'a> {
     netlist: Component,
-    instance: &'a PartInstance,
+    metadata: &'a Metadata,
 }
 
 impl Part<'_> {
@@ -195,14 +212,14 @@ impl Part<'_> {
 }
 
 impl<'a> Side<'a> {
-    /// Export the components once and pair each with its stored instance.
+    /// Export the components once and pair each with its stored metadata.
     fn read(project: &'a Project) -> Result<Self, String> {
         let export = project.netlist()?;
         let mut by_id: BTreeMap<String, Component> = export.netlist.components.into_iter().map(|c| (c.id.clone(), c)).collect();
         let mut parts = BTreeMap::new();
         for instance in project.components() {
             let netlist = by_id.remove(&instance.id()).ok_or("a component is missing from the netlist export")?;
-            parts.insert(instance.ordinal, Part { netlist, instance });
+            parts.insert(instance.ordinal, Part { netlist, metadata: &instance.metadata });
         }
         let sheets = project.sheets().map(|sheet| (sheet.target.id(), sheet.name)).collect();
         Ok(Self { parts, sheets })
@@ -230,6 +247,7 @@ fn compare_part(old_side: &Side, old: &Part, new_side: &Side, new: &Part, push: 
     if a.reference != b.reference && a.definition != b.definition {
         push(PartRow::Ambiguous {
             component: component.clone(),
+            reason: AMBIGUOUS_REASON.into(),
             old: Identity { reference: a.reference.clone(), symbol: old.symbol() },
             new: Identity { reference: b.reference.clone(), symbol: new.symbol() },
         });
@@ -259,7 +277,7 @@ fn compare_part(old_side: &Side, old: &Part, new_side: &Side, new: &Part, push: 
             change(format!("unit:{unit}"), format!("Unit {unit}"), before, after);
         }
     }
-    let (before, after) = (&old.instance.metadata, &new.instance.metadata);
+    let (before, after) = (old.metadata, new.metadata);
     let mut ids: Vec<&String> = before.fields.keys().chain(after.fields.keys()).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -276,7 +294,7 @@ fn compare_part(old_side: &Side, old: &Part, new_side: &Side, new: &Part, push: 
             );
         }
     }
-    let attributes = |metadata: &crate::schematic::fields::Metadata| {
+    let attributes = |metadata: &Metadata| {
         let a = &metadata.attributes;
         [
             ("do_not_populate", "Do not populate", a.do_not_populate),
@@ -291,9 +309,19 @@ fn compare_part(old_side: &Side, old: &Part, new_side: &Side, new: &Part, push: 
     }
 }
 
-/// Whether both parts carry the same reference and the same pinned symbol.
-fn same_reference_and_symbol(a: &Component, b: &Component) -> bool {
-    a.reference == b.reference && a.definition == b.definition
+/// Key a removed or added part by its reference and pinned symbol.
+fn identity_key(part: &Component) -> (&str, &str, &str, u32) {
+    (&part.reference, &part.definition.library, &part.definition.id, part.definition.revision)
+}
+
+/// Map each `(reference, symbol)` key to the first component ID in ascending ordinal order.
+fn first_by_identity<'a>(ordinals: &[u64], side: &'a Side<'a>) -> BTreeMap<(&'a str, &'a str, &'a str, u32), &'a str> {
+    let mut index = BTreeMap::new();
+    for ordinal in ordinals {
+        let part = &side.parts[ordinal].netlist;
+        index.entry(identity_key(part)).or_insert(part.id.as_str());
+    }
+    index
 }
 
 /// The default display name of a standard field ID.

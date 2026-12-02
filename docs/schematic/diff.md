@@ -39,7 +39,8 @@ Component IDs are project counters, so two copies edited separately can give the
 same ID to different parts. The report doesn't merge such cases:
 
 - A same-ID pair whose reference and symbol both differ is listed as
-  `ambiguous`, with both identities, instead of as edits.
+  `ambiguous`, with both identities and the reason the match is uncertain,
+  instead of as edits.
 - A removed part and an added part with the same reference and symbol stay
   separate rows, and each names the other as a `possible_match`.
 
@@ -52,7 +53,7 @@ Rows appear in component ID order. Each has a `kind`:
 | `added` | `component`, `reference`, `value`, optional `possible_match` | The part exists only in `NEW`. |
 | `removed` | `component`, `reference`, `value`, optional `possible_match` | The part exists only in `OLD`. |
 | `changed` | `component`, `reference` (in `NEW`), `property`, `label`, `old`, `new` | One property of a matched part differs. `old` or `new` is null when the property is absent on that side. |
-| `ambiguous` | `component`, `old` and `new`, each with `reference` and `symbol` | The same ID names what may be two different parts. |
+| `ambiguous` | `component`, `reason`, `old` and `new`, each with `reference` and `symbol` | The same ID names what may be two different parts, with the reason the match is uncertain. |
 
 A `changed` row's `property` is one of:
 
