@@ -8,11 +8,11 @@ use std::{
 use pcbcraft_engine::{
     CommandError, Session,
     board::{
-        impedance::{self, Dimensions, Layer, Mode, Profile, ProfileJob, Target},
+        impedance::{self, Dimensions, Layer, Mode, Profile, ProfileJob, Target, WidthCheckJob},
         view::BoardTarget,
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
@@ -29,10 +29,15 @@ pub(super) struct Draft {
     revision: u64,
     copper: CopperLayers,
     profiles: Vec<Profile>,
+    saved_ids: BTreeSet<Uuid>,
     selected: usize,
     pending: Queue<ProfileJob>,
     notice: Option<String>,
     error: Option<String>,
+    check_copper: String,
+    check_pending: Queue<WidthCheckJob>,
+    check_report: Option<Value>,
+    check_error: Option<String>,
 }
 
 /// The physical order and ID index stay fixed for the lifetime of a captured draft.
@@ -62,6 +67,8 @@ impl Draft {
     fn capture(session: &Session, source: ViewInput, board: BoardTarget) -> Option<Self> {
         let project = session.project()?;
         let setup = project.board_view(board)?.setup()?;
+        let profiles = project.impedance_profiles().to_vec();
+        let saved_ids = profiles.iter().map(|profile| profile.id).collect();
         Some(Self {
             source,
             board,
@@ -76,12 +83,30 @@ impl Draft {
                     })
                     .collect(),
             ),
-            profiles: project.impedance_profiles().to_vec(),
+            profiles,
+            saved_ids,
             selected: 0,
             pending: Queue::default(),
             notice: None,
             error: None,
+            check_copper: String::new(),
+            check_pending: Queue::default(),
+            check_report: None,
+            check_error: None,
         })
+    }
+
+    fn selected_saved_profile(&self) -> Option<Uuid> {
+        self.profiles.get(self.selected).map(|profile| profile.id).filter(|id| self.saved_ids.contains(id))
+    }
+
+    fn submit_width_check(&mut self, session: &Session, profile: Uuid) -> Result<(), CommandError> {
+        let job = session.prepare_impedance_width_check(&json!({
+            "board": self.board.board,
+            "bindings": [{"copper": self.check_copper.trim(), "profile": profile}],
+        }))?;
+        self.check_pending.submit(Request { id: 0, job });
+        Ok(())
     }
 
     fn current(&self, session: &Session) -> bool {
@@ -258,16 +283,94 @@ impl PcbApp {
     pub(super) fn impedance_profiles_dialog(&mut self, ctx: &egui::Context, mut draft: Box<Draft>) {
         if self.views.view(draft.source.view()).is_none() {
             draft.pending.cancel();
+            draft.check_pending.cancel();
             return;
         }
         let current = draft.current(&self.session) && self.views.view(draft.source.view()).is_some_and(|v| v.accepts(draft.source, &self.session));
         let mut submit = None;
+        let mut run_check = None;
         let mut cancel = false;
         let closing = shell::dialog(ctx, "impedance_profiles", "Impedance Profiles", |ui| {
             ui.label("Board-owned target declarations. No calculation or electrical verification.");
-            if ui.add_enabled_ui(current && !draft.pending.busy(), |ui| draft.fields(ui)).inner {
+            let previous_profile = draft.selected_saved_profile();
+            if ui.add_enabled_ui(current && !draft.pending.busy() && !draft.check_pending.busy(), |ui| draft.fields(ui)).inner {
                 draft.notice = None;
                 draft.error = None;
+            }
+            if !draft.saved_ids.is_empty() {
+                ui.separator();
+                ui.label("Check routed widths against the selected saved profile (read-only).");
+                let selected_saved = draft.selected_saved_profile();
+                if !current || previous_profile != selected_saved {
+                    draft.check_report = None;
+                    draft.check_error = None;
+                }
+                ui.horizontal(|ui| {
+                    let label = ui.label("Copper object");
+                    if ui
+                        .add_enabled(
+                            current && !draft.check_pending.busy(),
+                            egui::TextEdit::singleline(&mut draft.check_copper).hint_text("Pad (footprint-1:1) or track UUID"),
+                        )
+                        .labelled_by(label.id)
+                        .on_hover_text("Enter a pad address (footprint-N:pad) or track UUID on the net to check")
+                        .changed()
+                    {
+                        draft.check_report = None;
+                        draft.check_error = None;
+                    }
+                    let can_check = current && !draft.pending.busy() && !draft.check_pending.busy() && selected_saved.is_some();
+                    // egui shows `on_hover_text` only on enabled widgets; say why a disabled check is unavailable.
+                    let unavailable = if selected_saved.is_none() {
+                        "Apply this profile before checking routed widths against it"
+                    } else if !current {
+                        "Board changed. Close and reopen this editor."
+                    } else {
+                        "Wait for the current preview or width check to finish"
+                    };
+                    if ui
+                        .add_enabled(can_check, egui::Button::new("Check widths"))
+                        .on_hover_text("Compare routed track widths on the bound net with this saved profile's declared widths")
+                        .on_disabled_hover_text(unavailable)
+                        .clicked()
+                    {
+                        run_check = selected_saved;
+                    }
+                });
+                if draft.check_pending.busy() {
+                    ui.label("Checking routed widths…");
+                }
+                if let Some(error) = &draft.check_error {
+                    ui.label(shell::error(error));
+                }
+                if let Some(report) = &draft.check_report {
+                    let summary = report["summary"].as_str().unwrap_or("Width check complete.");
+                    ui.label(summary).on_hover_text(summary);
+                    let total_findings = report["total_findings"].as_u64().unwrap_or(0);
+                    let counts = format!(
+                        "Checked: {} | Conforming: {} | Findings: {}",
+                        report["checked_tracks"].as_u64().unwrap_or(0),
+                        report["conforming_tracks"].as_u64().unwrap_or(0),
+                        total_findings,
+                    );
+                    ui.label(&counts).on_hover_text(&counts);
+                    if let Some(findings) = report["findings"].as_array().filter(|items| !items.is_empty()) {
+                        let shown = findings.len().min(50);
+                        egui::ScrollArea::vertical().id_salt("impedance-width-findings").max_height(120.0).show(ui, |ui| {
+                            for finding in findings.iter().take(shown) {
+                                let kind = finding["kind"].as_str().unwrap_or("finding");
+                                let msg = finding["message"].as_str().unwrap_or("");
+                                let track = finding["track"].as_str().unwrap_or("");
+                                let line = format!("{kind}: {msg}");
+                                let tooltip = format!("{line}\nTrack: {track}");
+                                ui.label(&line).on_hover_text(tooltip);
+                            }
+                            if total_findings > shown as u64 {
+                                ui.label(format!("Showing first {shown} of {total_findings} findings."));
+                            }
+                        });
+                    }
+                }
             }
             if !current {
                 ui.label(shell::error("Board changed. Close and reopen this editor."));
@@ -282,7 +385,7 @@ impl PcbApp {
                 ui.label("Validating the proposed catalog…");
             }
             ui.horizontal(|ui| {
-                let enabled = current && !draft.pending.busy();
+                let enabled = current && !draft.pending.busy() && !draft.check_pending.busy();
                 if ui.add_enabled(enabled, egui::Button::new("Preview")).clicked() {
                     submit = Some(true);
                 }
@@ -294,10 +397,34 @@ impl PcbApp {
         });
         if closing || cancel {
             draft.pending.cancel();
+            draft.check_pending.cancel();
             return;
         }
         if !current {
             draft.pending.cancel();
+            draft.check_pending.cancel();
+        }
+        if let Some(profile) = run_check {
+            draft.check_report = None;
+            draft.check_error = draft.submit_width_check(&self.session, profile).err().map(|error| error.to_string());
+        }
+        if let Some(done) = draft.check_pending.poll()
+            && current
+        {
+            let result = done
+                .report
+                .and_then(|report| report.ok_or("Impedance width check canceled".into()))
+                .and_then(|report| report.map_err(|error| error.to_string()));
+            match result {
+                Ok(report) => {
+                    draft.check_report = Some(report["impedance_width_check"].clone());
+                    draft.check_error = None;
+                }
+                Err(error) => {
+                    draft.check_report = None;
+                    draft.check_error = Some(error);
+                }
+            }
         }
         if let Some(preview) = submit {
             draft.notice = None;
@@ -314,6 +441,7 @@ impl PcbApp {
                 .and_then(|prepared| self.session.commit_impedance_profiles(prepared, || Ok::<_, CommandError>(())).map_err(|e| e.to_string()));
             match result {
                 Ok(report) if !preview => {
+                    draft.check_pending.cancel();
                     self.views.sync(&self.session);
                     self.file_notice = Some(
                         if report["changed"] == true {
@@ -340,7 +468,7 @@ impl PcbApp {
                 Err(error) => draft.error = Some(error),
             }
         }
-        if draft.pending.busy() {
+        if draft.pending.busy() || draft.check_pending.busy() {
             ctx.request_repaint_after(Duration::from_millis(8));
         }
         self.dialog = Dialog::ImpedanceProfiles(draft);

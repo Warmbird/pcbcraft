@@ -19,6 +19,10 @@
 - Board-owned [impedance profiles](../automation/board-commands.md#impedance-profiles)
   retain named targets and declared layer dimensions through native save/reopen.
   The command supports dry run and Undo; no calculation or routing integration is implied.
+  [`pcb.check_impedance_widths`](../automation/board-commands.md#checking-routed-widths-against-profiles)
+  compares routed widths on bound nets with declared profile widths, read-only,
+  from the Impedance Profiles dialog and automation; it reports geometry
+  conformance, not verified impedance.
 
 ### Remaining scope
 

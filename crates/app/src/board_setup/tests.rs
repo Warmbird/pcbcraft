@@ -113,6 +113,104 @@ fn impedance_profiles_modal_guard_preserves_active_dialog_and_requires_board_vie
     assert_eq!(h.state().rule_dialog_source(), None);
 }
 
+/// The Impedance Profiles dialog runs the read-only width check against a saved profile,
+/// renders summary/counts/findings or lookup errors, leaves the board unchanged, and disables
+/// checking while an unsaved profile is selected.
+#[test]
+fn impedance_profiles_dialog_checks_routed_widths_without_editing() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
+    let mut h = harness(1200.0);
+    click(&mut h, "Board setup");
+    click(&mut h, "Apply board setup");
+    let pad = {
+        let session = &mut h.state_mut().session;
+        for index in 0..2 {
+            session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        }
+        let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|s| (s.id(), s.component)).collect();
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[1].0,"terminal":"1"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let definition = session.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
+        for (index, (_, component)) in symbols.iter().enumerate() {
+            let part = format!("component-{component}");
+            session
+                .apply(
+                    ASSIGN_FOOTPRINT,
+                    &json!({"component":part,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    PLACE_ASSIGNED_FOOTPRINT,
+                    &json!({"component":part,"x_nm":index as i64 * 8_000_000,"y_nm":2_000_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        session.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let (front, pad, from, to) = {
+            let view = session.project().unwrap().board_view(target).unwrap();
+            let front = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+            let line = view.ratsnest().unwrap().lines[0].clone();
+            (front, format!("{}:{}", line.from.footprint, line.from.pad.number), line.from.position, line.to.position)
+        };
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":front,"width_nm":250_000,"points":[from,to],"expected_revision":session.revision()}))
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::board::impedance::SET,
+                &json!({
+                    "expected_revision": session.revision(),
+                    "profiles": [{
+                        "id": "00000000-0000-0000-0000-000000000050",
+                        "name": "Target 50",
+                        "target": {"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
+                        "layers": [{"signal": front, "dimensions": {"width_nm": 300_000}}]
+                    }]
+                }),
+            )
+            .unwrap();
+        pad
+    };
+    h.run();
+    let before = h.state().session.inspect();
+    let before_snapshot = h.state().session.snapshot().unwrap();
+
+    click(&mut h, "Impedance Profiles");
+    assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
+    replace(&mut h, "Copper object", &pad);
+    click(&mut h, "Check widths");
+    for _ in 0..20 {
+        h.run_steps(4);
+    }
+    h.get_by_label("Checked: 1 | Conforming: 0 | Findings: 1");
+    assert_eq!(h.state().session.inspect(), before);
+    assert!(std::sync::Arc::ptr_eq(&before_snapshot, &h.state().session.snapshot().unwrap()));
+
+    // Unknown copper reports an inline error without editing.
+    replace(&mut h, "Copper object", "footprint-99:1");
+    assert!(h.query_by_label("Checked: 1 | Conforming: 0 | Findings: 1").is_none());
+    click(&mut h, "Check widths");
+    for _ in 0..20 {
+        h.run_steps(4);
+    }
+    h.get_by_label("Unknown copper object footprint-99:1.");
+    assert_eq!(h.state().session.inspect(), before);
+
+    // Adding an unsaved profile clears the previous error and disables Check widths until applied.
+    click(&mut h, "Add profile");
+    assert!(h.query_by_label("Unknown copper object footprint-99:1.").is_none());
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Check widths").accesskit_node().is_disabled());
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.inspect(), before);
+}
+
 /// Replace or clear one real field through ordinary editing keys, retaining its accessible name.
 fn replace(h: &mut Harness<'_, PcbApp>, label: &str, text: &str) {
     h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).scroll_to_me();

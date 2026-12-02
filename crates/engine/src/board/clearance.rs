@@ -214,6 +214,13 @@ impl Session {
         self.clearance_query_impl(target, &serde_json::json!({}), true)
     }
 
+    /// Read an already-prepared board geometry from the session's disposable cache without building.
+    pub(crate) fn cached_board_geometry(&self, snapshot: &Arc<Project>, target: BoardTarget) -> Option<Arc<BoardGeometry>> {
+        self.clearance_cache.try_lock().ok().and_then(|cache| {
+            cache.as_ref().filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(snapshot))).map(|c| c.geometry.clone())
+        })
+    }
+
     /// Share immutable geometry and policy; only the teardrop command supplies its own polygons.
     fn clearance_query_impl(
         &self,

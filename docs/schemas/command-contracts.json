@@ -4171,6 +4171,53 @@
         "type": "object"
       }
     },
+    "pcb.check_impedance_widths": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "bindings": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "copper": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "not": {
+                    "pattern": "[\\u0000-\\u001F\\u007F-\\u009F]"
+                  },
+                  "pattern": "^[^\\u0000-\\u0020\\u007F-\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000](?:[\\s\\S]*[^\\u0000-\\u0020\\u007F-\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000])?$",
+                  "type": "string"
+                },
+                "profile": {
+                  "format": "uuid",
+                  "not": {
+                    "const": "00000000-0000-0000-0000-000000000000"
+                  },
+                  "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "copper",
+                "profile"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bindings"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.copy": {
       "params": {
         "additionalProperties": false,

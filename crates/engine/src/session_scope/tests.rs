@@ -254,6 +254,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            board::impedance::CHECK_WIDTHS => {
+                // A read: this fixture has no profiles, so both hosts must give the same lookup
+                // failure, never a scope refusal. Successful checks are in board::impedance::check.
+                let params = json!({"bindings":[{"copper":"absent","profile":uuid::Uuid::from_u128(7)}]});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             sources::PREPARE_PART_PUBLICATION => part_publication.clone(),
             sources::PREPARE_PUBLICATION => item_publication.clone(),
             check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),

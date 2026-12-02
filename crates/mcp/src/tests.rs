@@ -1471,6 +1471,112 @@ fn headless_impedance_dry_run_returns_the_candidate() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// Headless impedance width check runs in ReadOnly scope, keeps its full report even when
+/// `inspect: false`, and leaves the revision and project untouched on both success and refusal.
+#[test]
+fn headless_impedance_width_check_is_read_only_and_keeps_report_without_inspect() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT};
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"create_board":true})).unwrap();
+    for index in 0..2 {
+        editor.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":editor.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = editor.project().unwrap().symbols.iter().map(|s| (s.id(), s.component)).collect();
+    editor
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[1].0,"terminal":"1"},"expected_revision":editor.revision()}),
+        )
+        .unwrap();
+    let definition = editor.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
+    for (index, (_, component)) in symbols.iter().enumerate() {
+        let part = format!("component-{component}");
+        editor
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":part,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":editor.revision()}),
+            )
+            .unwrap();
+        editor
+            .apply(
+                PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":part,"x_nm":index as i64 * 8_000_000,"y_nm":2_000_000,"expected_revision":editor.revision()}),
+            )
+            .unwrap();
+    }
+    editor
+        .apply(
+            pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+            &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":editor.revision()}),
+        )
+        .unwrap();
+    editor.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":editor.revision()})).unwrap();
+    let target = editor.project().unwrap().board_target().unwrap();
+    let (front, pad, from, to) = {
+        let view = editor.project().unwrap().board_view(target).unwrap();
+        let front = view
+            .layers()
+            .into_iter()
+            .find(|layer| {
+                layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && layer.side == Some(pcbcraft_engine::board::setup::Side::Front)
+            })
+            .unwrap()
+            .id;
+        let line = view.ratsnest().unwrap().lines[0].clone();
+        (front, format!("{}:{}", line.from.footprint, line.from.pad.number), line.from.position, line.to.position)
+    };
+    editor
+        .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":front,"width_nm":250_000,"points":[from,to],"expected_revision":editor.revision()}))
+        .unwrap();
+    let profile_id = "00000000-0000-0000-0000-000000000050";
+    editor
+        .apply(
+            pcbcraft_engine::board::impedance::SET,
+            &json!({
+                "expected_revision": editor.revision(),
+                "profiles": [{
+                    "id": profile_id,
+                    "name": "Target 50",
+                    "target": {"mode": "single_ended", "nominal_milliohm": 50000, "tolerance_milliohm": 2500},
+                    "layers": [{"signal": front, "dimensions": {"width_nm": 300_000}}]
+                }]
+            }),
+        )
+        .unwrap();
+    let mut server = Server::new(Box::new(Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, editor.snapshot())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let ok = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::board::impedance::CHECK_WIDTHS,
+            "inspect": false,
+            "params": {"bindings": [{"copper": pad, "profile": profile_id}]}
+        }),
+    );
+    assert_ne!(ok["isError"], true, "{ok}");
+    let report = body(&ok);
+    assert_eq!(report["impedance_width_check"]["basis"], "declared_dimensions");
+    assert_eq!(report["impedance_width_check"]["status"], "geometry_differs");
+    assert_eq!(report["impedance_width_check"]["checked_tracks"], 1);
+    assert_eq!(report["impedance_width_check"]["total_findings"], 1);
+    assert_eq!(report["impedance_width_check"]["findings"][0]["kind"], "width_mismatch");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+
+    let missing = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::board::impedance::CHECK_WIDTHS,
+            "inspect": false,
+            "params": {"bindings": [{"copper": "footprint-99:1", "profile": profile_id}]}
+        }),
+    );
+    assert_eq!(missing["isError"], true, "{missing}");
+    assert_eq!(missing["structuredContent"]["error"]["code"], "not_found");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
 /// A failed headless tool call keeps its message as the first text part and adds the published
 /// code and details, as a second text part and as the structured result.
 #[test]

@@ -104,7 +104,7 @@ impl Profile {
 }
 
 /// Require the same hyphenated, non-nil UUID representation as the public schema.
-fn profile_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
+pub(super) fn profile_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
     let text = String::deserialize(deserializer)?;
     if text.len() == 36
         && let Ok(id) = Uuid::parse_str(&text)
@@ -113,6 +113,18 @@ fn profile_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Uuid,
         return Ok(id);
     }
     Err(serde::de::Error::custom("expected a non-nil hyphenated UUID"))
+}
+
+/// Non-nil hyphenated UUID JSON Schema shared by impedance commands.
+pub(super) fn uuid_schema() -> Value {
+    json!({"type":"string","format":"uuid","pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$","not":{"const":"00000000-0000-0000-0000-000000000000"}})
+}
+
+/// Non-empty, non-padded, non-control UTF-8 string schema matching Rust's `trim()` and `is_control()`.
+pub(super) fn text_schema(max_length: usize) -> Value {
+    // Match Rust's Unicode White_Space/Control classes explicitly so ECMA and Rust validators agree.
+    let edge = r"[^\u0000-\u0020\u007F-\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
+    json!({"type":"string","minLength":1,"maxLength":max_length,"pattern":format!("^{edge}(?:[\\s\\S]*{edge})?$"),"not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}})
 }
 
 /// Optional fields may be omitted but never explicitly null.
@@ -127,10 +139,8 @@ fn integer_schema(minimum: u32, maximum: u32) -> Value {
 
 /// Publish static shape and bounds. Identity uniqueness, target arithmetic and physical stack checks run in the engine.
 pub(crate) fn schema() -> Value {
-    let uuid = json!({"type":"string","format":"uuid","pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$","not":{"const":"00000000-0000-0000-0000-000000000000"}});
-    // Match Rust's Unicode White_Space/Control classes explicitly so ECMA and Rust validators agree.
-    let edge = r"[^\u0000-\u0020\u007F-\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
-    let name = json!({"type":"string","minLength":1,"maxLength":MAX_NAME,"pattern":format!("^{edge}(?:[\\s\\S]*{edge})?$"),"not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}});
+    let uuid = uuid_schema();
+    let name = text_schema(MAX_NAME);
     let dimension = integer_schema(1, MAX_DIMENSION_NM);
     let profile = |mode: &str, differential: bool| {
         let dimensions = if differential {

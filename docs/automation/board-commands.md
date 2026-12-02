@@ -133,6 +133,33 @@ board's `impedance_profiles` for saved records. See the
 [native storage contract](../formats/native-project-storage.md#impedance-profile-records).
 Profiles do not calculate impedance, apply routing rules, or qualify a design.
 
+### Checking routed widths against profiles
+
+In **Board → Impedance Profiles**, once a profile is saved on the board, enter a
+pad address (`footprint-N:pad`) or track UUID in **Copper object** and choose
+**Check widths** to compare every routed segment on that net against the
+selected saved profile's declared layer widths without editing the board.
+
+Automation and live MCP use the same read-only `pcb.check_impedance_widths`
+command with optional `board` and required `bindings`: 1 to 64 entries of
+`{"copper": ..., "profile": ...}`. Each `copper` address must be 1–200 trimmed
+Unicode characters with no control characters (a track UUID or pad address such
+as `footprint-3:1`), and each `profile` must be a non-nil hyphenated profile
+UUID. Every track on each bound net is compared with the width its profile
+declares for that track's copper layer.
+
+The result's `impedance_width_check` reports `status` (`no_bound_copper`,
+`geometry_conforms` or `geometry_differs`), `basis: "declared_dimensions"`,
+`checked_tracks`, `conforming_tracks`, `total_findings` and up to 1000
+`findings`. Each finding gives `kind` (`width_mismatch`,
+`layer_not_in_profile`, `width_not_declared` or `ambiguous_net`), `track`,
+`layer`, `net`, `profile`, `measured_width_nm`, `required_width_nm` when
+declared, the segment midpoint `at` and a `message`. Unknown profiles or copper
+return `not_found`. Copper with no intended net, malformed bindings, or two
+bindings that give one net different profiles are refused as `invalid_params`.
+Shorted bindings and boards with arc tracks or teardrops return `unavailable`.
+Only geometry is compared: no impedance is calculated or verified.
+
 ## Saved board defaults
 
 `pcb.set_rules` requires an explicit `board`, `expected_revision` and complete

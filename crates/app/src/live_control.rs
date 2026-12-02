@@ -15,7 +15,8 @@ use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
     APPLY_FOOTPRINT_REVISION, CommandError, Session,
     board::{
-        impedance::{self, PreparedProfiles, ProfileJob},
+        drc::{CheckJob, Report as DrcReport},
+        impedance::{self, PreparedProfiles, ProfileJob, WidthCheckJob},
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -272,8 +273,58 @@ impl LiveControl {
 /// another check is refused while this slot is occupied, rather than growing a queue.
 #[derive(Debug, Default)]
 pub(super) struct RemoteCheck {
-    queue: crate::board_drc::jobs::Queue,
+    queue: crate::board_drc::jobs::Queue<RemoteCheckJob>,
     request: Option<(Request, bool, u16)>,
+}
+
+enum RemoteCheckJob {
+    Design(Box<CheckJob>),
+    ImpedanceWidths(Box<WidthCheckJob>),
+}
+
+enum RemoteCheckOutput {
+    Design(DrcReport),
+    ImpedanceWidths(Result<Value, CommandError>),
+}
+
+impl crate::board_drc::jobs::Work for RemoteCheckJob {
+    type Output = RemoteCheckOutput;
+
+    fn source(&self) -> &Source {
+        match self {
+            Self::Design(job) => job.source(),
+            Self::ImpedanceWidths(job) => job.source(),
+        }
+    }
+
+    fn progress(&self) -> Progress {
+        match self {
+            Self::Design(job) => job.progress(),
+            Self::ImpedanceWidths(job) => job.progress(),
+        }
+    }
+
+    fn step(&mut self, budget: usize) -> bool {
+        match self {
+            Self::Design(job) => job.step(budget),
+            Self::ImpedanceWidths(job) => job.step(budget),
+        }
+    }
+
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(match self {
+            Self::Design(job) => job.take_report().map(RemoteCheckOutput::Design),
+            Self::ImpedanceWidths(job) => job.take_result().transpose().map(RemoteCheckOutput::ImpedanceWidths),
+        })
+    }
+}
+
+/// Preserve existing design-check diagnostics and distinguish impedance width checks.
+fn check_subject(command: &str) -> (&'static str, &'static str, &'static str) {
+    match command {
+        impedance::CHECK_WIDTHS => ("Impedance width check", "impedance width check", "A board check"),
+        _ => ("Design check", "design check", "A design check"),
+    }
 }
 
 /// One deferred mutation shares the checker worker limit and retains an authenticated lease.
@@ -449,32 +500,42 @@ fn obsolete(valid: bool, message: &str, revision: u64) -> Failure {
 }
 
 impl PcbApp {
-    /// Recognize the existing read-only command while preserving the live dispatcher's policy.
+    /// Recognize read-only deferred board checks while preserving the live dispatcher's policy.
     pub(super) fn defer_design_check(&mut self, _ctx: &egui::Context, body: &Value) -> bool {
-        body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
+        body["method"] == "engine.execute"
+            && matches!(body["params"]["command"].as_str(), Some(pcbcraft_engine::CHECK_DESIGN | impedance::CHECK_WIDTHS))
     }
 
     /// Validate through the shared command path, then hand only the captured job to the queue.
     pub(super) fn start_remote_check(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
         use pcbcraft_mcp::live::Editor as _;
+        let command = request.body()["params"]["command"].as_str().unwrap_or(pcbcraft_engine::CHECK_DESIGN).to_owned();
+        let (title, _, busy_subject) = check_subject(&command);
         if request.expired() {
-            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Design check request expired")));
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{title} request expired"))));
             return;
         }
         if self.remote_check.queue.busy() {
-            request.answer(Err(Failure::new(ErrorCode::Busy, "A design check is already running; retry after it completes")));
+            request.answer(Err(Failure::new(ErrorCode::Busy, format!("{busy_subject} is already running; retry after it completes"))));
             return;
         }
-        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::CHECK_DESIGN) {
+        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(&command) {
             request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
             return;
         }
-        if let Err(failure) = check_deferred_version(pcbcraft_engine::CHECK_DESIGN, &request.body()["params"]) {
+        if let Err(failure) = check_deferred_version(&command, &request.body()["params"]) {
             request.answer(Err(failure));
             return;
         }
         let params = &request.body()["params"]["params"];
-        let job = self.session.apply(pcbcraft_engine::CHECK_DESIGN, params).and_then(|_| self.session.design_check_job(params));
+        let job = match command.as_str() {
+            impedance::CHECK_WIDTHS => self.session.prepare_impedance_width_check(params).map(|job| RemoteCheckJob::ImpedanceWidths(Box::new(job))),
+            _ => self
+                .session
+                .apply(pcbcraft_engine::CHECK_DESIGN, params)
+                .and_then(|_| self.session.design_check_job(params))
+                .map(|job| RemoteCheckJob::Design(Box::new(job))),
+        };
         match job {
             Ok(job) => {
                 let port = self.live_control.as_ref().map_or(0, LiveControl::port);
@@ -500,20 +561,24 @@ impl PcbApp {
         if !valid || !self.remote_check.queue.authority_current(&self.session) {
             self.remote_check.queue.cancel();
             if let Some((request, _, _)) = self.remote_check.request.take() {
-                request.answer(Err(obsolete(valid, "Design check canceled or request expired", self.session.revision())));
+                let command = request.body()["params"]["command"].as_str().unwrap_or(pcbcraft_engine::CHECK_DESIGN);
+                let (title, _, _) = check_subject(command);
+                request.answer(Err(obsolete(valid, &format!("{title} canceled or request expired"), self.session.revision())));
             }
         }
         if let Some(completion) = self.remote_check.queue.poll()
             && let Some((request, _, _)) = self.remote_check.request.take()
         {
+            let command = request.body()["params"]["command"].as_str().unwrap_or(pcbcraft_engine::CHECK_DESIGN);
+            let (title, lower, _) = check_subject(command);
             let result = if !completion.source.is_current(&self.session) {
-                Err(Failure::new(ErrorCode::StaleRevision, "Project changed during design check; retry against the current revision")
+                Err(Failure::new(ErrorCode::StaleRevision, format!("Project changed during {lower}; retry against the current revision"))
                     .with_details(serde_json::Map::from_iter([("current_revision".into(), self.session.revision().into())])))
             } else {
-                completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| {
-                    report
-                        .map(|report| json!({"revision":completion.source.revision(),"design_check":report}))
-                        .ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Design check canceled"))
+                completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| match report {
+                    Some(RemoteCheckOutput::Design(report)) => Ok(json!({"revision":completion.source.revision(),"design_check":report})),
+                    Some(RemoteCheckOutput::ImpedanceWidths(result)) => result.map_err(Failure::from),
+                    None => Err(Failure::new(ErrorCode::Cancelled, format!("{title} canceled"))),
                 })
             };
             request.answer(result);
@@ -1274,6 +1339,162 @@ mod checker_tests {
         assert_eq!(revoked["code"], "cancelled");
         assert_eq!(revoked["error"], "Design check canceled or request expired");
         assert_eq!(app.session.revision(), rev + 1);
+        assert!(!app.remote_check.queue.busy());
+    }
+
+    /// Deferred live `pcb.check_impedance_widths` matches headless execution and enforces busy,
+    /// stale-revision, expiry, revocation and modal-dialog refusals without editing the session.
+    #[test]
+    fn deferred_impedance_width_check_matches_headless_and_enforces_lifecycle() {
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+        for index in 0..2 {
+            app.session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
+        }
+        let symbols: Vec<_> = app.session.project().unwrap().symbols.iter().map(|s| (s.id(), s.component)).collect();
+        app.session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[1].0,"terminal":"1"},"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        let definition = app.session.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
+        for (index, (_, component)) in symbols.iter().enumerate() {
+            let part = format!("component-{component}");
+            app.session
+                .apply(
+                    ASSIGN_FOOTPRINT,
+                    &json!({"component":part,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":app.session.revision()}),
+                )
+                .unwrap();
+            app.session
+                .apply(
+                    PLACE_ASSIGNED_FOOTPRINT,
+                    &json!({"component":part,"x_nm":index as i64 * 8_000_000,"y_nm":2_000_000,"expected_revision":app.session.revision()}),
+                )
+                .unwrap();
+        }
+        app.session
+            .apply(
+                pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+                &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        app.session.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":app.session.revision()})).unwrap();
+        let target = app.session.project().unwrap().board_target().unwrap();
+        let (front, pad, from, to) = {
+            let view = app.session.project().unwrap().board_view(target).unwrap();
+            let front = view
+                .layers()
+                .into_iter()
+                .find(|l| {
+                    l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && l.side == Some(pcbcraft_engine::board::setup::Side::Front)
+                })
+                .unwrap()
+                .id;
+            let line = view.ratsnest().unwrap().lines[0].clone();
+            (front, format!("{}:{}", line.from.footprint, line.from.pad.number), line.from.position, line.to.position)
+        };
+        app.session
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"layer":front,"width_nm":250_000,"points":[from,to],"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        let profile = uuid::Uuid::from_u128(0x50);
+        app.session
+            .apply(
+                impedance::SET,
+                &json!({
+                    "expected_revision": app.session.revision(),
+                    "profiles": [{
+                        "id": profile,
+                        "name": "SE50",
+                        "target": {"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
+                        "layers": [{"signal": front, "dimensions": {"width_nm": 300_000}}]
+                    }]
+                }),
+            )
+            .unwrap();
+        let params = json!({"bindings":[{"copper":pad,"profile":profile}]});
+        let expected = app.session.execute(impedance::CHECK_WIDTHS, &params).unwrap();
+        assert_eq!(expected["impedance_width_check"]["status"], "geometry_differs");
+        let call = json!({"method":"engine.execute","params":{"command":impedance::CHECK_WIDTHS,"inspect":false,"params":params}});
+        assert!(app.defer_design_check(&ctx, &call));
+
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        let make = |app: &PcbApp, expired: bool| {
+            let (reply, receive) = mpsc::sync_channel(1);
+            let deadline = if expired { Instant::now() - Duration::from_secs(1) } else { Instant::now() + Duration::from_secs(10) };
+            (
+                Request {
+                    body: call.clone(),
+                    deadline,
+                    reply,
+                    generation: app.live_control.as_ref().unwrap().current(),
+                    authority: Arc::new(RequestAuthority::default()),
+                },
+                receive,
+            )
+        };
+
+        // 1. Success matches headless execution and leaves revision unchanged.
+        let rev = app.session.revision();
+        let (r, reply) = make(&app, false);
+        app.start_remote_check(&ctx, r, false);
+        // 2. While the slot is busy, a second request is refused cleanly.
+        let (second, busy_reply) = make(&app, false);
+        app.start_remote_check(&ctx, second, false);
+        let busy = busy_reply.try_recv().unwrap();
+        assert_eq!(busy["code"], "busy", "{busy}");
+        assert_eq!(busy["error"], "A board check is already running; retry after it completes");
+        for _ in 0..100 {
+            app.poll_remote_check(&ctx);
+        }
+        assert_eq!(reply.try_recv().unwrap()["result"], expected);
+        assert_eq!(app.session.revision(), rev);
+
+        // 3. Stale revision cancels in-flight width check.
+        let (r, reply) = make(&app, false);
+        app.start_remote_check(&ctx, r, false);
+        app.session.apply(PLACE_RESISTOR, &json!({"x_nm":20_000_000,"y_nm":0,"expected_revision":rev})).unwrap();
+        for _ in 0..100 {
+            app.poll_remote_check(&ctx);
+        }
+        let stale = reply.try_recv().unwrap();
+        assert_eq!(stale["code"], "stale_revision", "{stale}");
+        assert_eq!(stale["error"], "Impedance width check canceled or request expired");
+        assert_eq!(stale["details"], json!({"current_revision": rev + 1}));
+
+        // 4. Expired request is refused immediately.
+        let (r, reply) = make(&app, true);
+        app.start_remote_check(&ctx, r, false);
+        let expired = reply.try_recv().unwrap();
+        assert_eq!(expired["code"], "cancelled", "{expired}");
+        assert_eq!(expired["error"], "Impedance width check request expired");
+
+        // 5. Open modal dialog refuses deferred check as unavailable without queuing.
+        app.dialog = Dialog::About;
+        let (r, reply) = make(&app, false);
+        app.start_remote_check(&ctx, r, false);
+        let modal = reply.try_recv().unwrap();
+        assert_eq!(modal["code"], "unavailable", "{modal}");
+        assert!(modal["error"].as_str().unwrap().contains(impedance::CHECK_WIDTHS), "{modal}");
+        assert!(!app.remote_check.queue.busy());
+        app.dialog = Dialog::None;
+
+        // 6. Revoked endpoint cancels in-flight width check.
+        let (r, reply) = make(&app, false);
+        app.start_remote_check(&ctx, r, false);
+        app.live_control = None;
+        for _ in 0..100 {
+            app.poll_remote_check(&ctx);
+        }
+        let revoked = reply.try_recv().unwrap();
+        assert_eq!(revoked["code"], "cancelled", "{revoked}");
+        assert_eq!(revoked["error"], "Impedance width check canceled or request expired");
         assert!(!app.remote_check.queue.busy());
     }
 }

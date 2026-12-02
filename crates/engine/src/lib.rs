@@ -217,6 +217,7 @@ enum ParamKind {
     Selection,
     BoardSetup,
     ImpedanceProfiles,
+    ImpedanceBindings,
     SilkscreenSettings,
     ZoneOptions,
     ZonePoints,
@@ -501,6 +502,7 @@ impl ParamKind {
             Self::ParameterText => json!({"type":"string", "maxLength":parameters::MAX_TEXT_LEN}),
             Self::BoardSetup => board::setup::BoardSetup::schema(),
             Self::ImpedanceProfiles => board::impedance::schema(),
+            Self::ImpedanceBindings => board::impedance::bindings_schema(),
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
                 "stroke_width_nm":{"type":"integer","minimum":1,"maximum":5_000_000},
@@ -989,6 +991,7 @@ impl ParamKind {
             }
             Self::BoardSetup | Self::SilkscreenSettings if value.is_object() => Ok(()),
             Self::ImpedanceProfiles if value.is_array() => Ok(()),
+            Self::ImpedanceBindings if board::impedance::parse_bindings(value).is_ok() => Ok(()),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected if value.is_boolean() => Ok(()),
             Self::Junctions
@@ -1060,6 +1063,7 @@ impl ParamKind {
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
             Self::BoardSetup | Self::SilkscreenSettings => Err("must contain a settings object"),
             Self::ImpedanceProfiles => Err("must contain an impedance profile array"),
+            Self::ImpedanceBindings => Err("must contain 1 to 64 copper-to-profile bindings"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected => Err("must be a boolean"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
@@ -2407,6 +2411,20 @@ const CATALOG: &[Command] = &[
             },
             Param { required: false, name: "dry_run", summary: "Validate and report changes without applying them", kind: ParamKind::Flag },
             EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: board::impedance::CHECK_WIDTHS,
+        title: "Check Widths Against Impedance Profiles",
+        summary: "Compare every track on each bound net with the width its impedance profile declares for the track's layer, without editing. Reports geometry conformance only; impedance is not calculated or verified.",
+        params: &[
+            BOARD,
+            Param {
+                required: true,
+                name: "bindings",
+                summary: "Copper object (track UUID or footprint-N:pad address) on each net to check, with the profile UUID that net uses",
+                kind: ParamKind::ImpedanceBindings,
+            },
         ],
     },
     Command {
@@ -4281,7 +4299,7 @@ impl Session {
             | board::clipboard::DELETE
             | DELETE_ITEMS => self.project.is_some(),
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
-            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS | board::impedance::SET => {
+            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS | board::impedance::SET | board::impedance::CHECK_WIDTHS => {
                 self.project.as_ref().is_some_and(|p| p.board.setup.is_some())
             }
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
@@ -4540,6 +4558,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.track_capacity_query(params);
         }
+        if id == board::impedance::CHECK_WIDTHS {
+            self.validate_project_command(id, params)?;
+            return self.impedance_width_check(params);
+        }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
@@ -4772,6 +4794,7 @@ impl Session {
                 | CANCEL_BOARD_SETUP_PREVIEW
                 | INSPECT_LAYER_GROUPS
                 | board::impedance::SET
+                | board::impedance::CHECK_WIDTHS
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
@@ -5178,6 +5201,9 @@ impl Session {
             }
             board::power::TRACK_CAPACITY => {
                 self.track_capacity_query(params)?;
+            }
+            board::impedance::CHECK_WIDTHS => {
+                self.impedance_width_check(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

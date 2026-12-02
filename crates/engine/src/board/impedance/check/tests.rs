@@ -1,0 +1,413 @@
+use super::*;
+use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+use crate::board::impedance::{CHECK_WIDTHS, SET};
+use crate::board::setup::LayerPurpose;
+use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+use crate::board::track::{DEFAULT_WIDTH_NM, SET_TRACK_WIDTH, Track, lands};
+use crate::error_codes::ErrorCode;
+use crate::persistence::{decode_documents, encode_documents};
+use crate::{ADD_DRAWING, ADD_TRACKS, ADD_VIA, SessionScope};
+
+const PROFILE: Uuid = Uuid::from_u128(0x50);
+const OTHER: Uuid = Uuid::from_u128(0x51);
+
+/// A single-ended profile whose rows are `(signal layer, declared width)`; `None` declares no width.
+fn profile(id: Uuid, name: &str, rows: &[(Uuid, Option<u32>)]) -> Value {
+    let layers: Vec<Value> = rows
+        .iter()
+        .map(|(signal, width)| match width {
+            Some(width) => json!({"signal":signal,"dimensions":{"width_nm":width}}),
+            None => json!({"signal":signal}),
+        })
+        .collect();
+    json!({"id":id,"name":name,"target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},"layers":layers})
+}
+
+fn set_profiles(session: &mut Session, profiles: Value) {
+    session.apply(SET, &json!({"profiles":profiles,"expected_revision":session.revision()})).unwrap();
+}
+
+/// The routed fixture with its first airwire routed on front copper as three segments that leave
+/// both pads vertically. Returns the session, the front and back layers, the bound pad address,
+/// a pad address on the other net, and the three track IDs.
+fn routed() -> (Session, Uuid, Uuid, String, String, Vec<Uuid>) {
+    let mut s = routed_fixture();
+    let ratsnest = view(&s).ratsnest().unwrap();
+    let line = ratsnest.lines[0].clone();
+    let other = ratsnest.lines.iter().find(|airwire| airwire.net != line.net).unwrap().from.clone();
+    let layers = copper_layers(&s);
+    let (from, to) = (line.from.position, line.to.position);
+    let y = from.y_nm.max(to.y_nm) + 2_000_000;
+    let path = [from, Point { x_nm: from.x_nm, y_nm: y }, Point { x_nm: to.x_nm, y_nm: y }, to];
+    route(&mut s, layers[0], &path).unwrap();
+    let tracks: Vec<Uuid> = view(&s).tracks().iter().map(|track| track.id).collect();
+    assert_eq!(tracks.len(), 3, "one three-segment route");
+    let pad = format!("{}:{}", line.from.footprint, line.from.pad.number);
+    let other = format!("{}:{}", other.footprint, other.pad.number);
+    (s, layers[0], layers[1], pad, other, tracks)
+}
+
+/// The routed fixture with its tracks replaced by one continuous chain of `count` default-width
+/// segments from the first track's start, so every segment is on the bound pad's net and fails a
+/// 0.3 mm profile row. Track IDs run in reverse input order so report sorting is exercised.
+/// Returns the session and the bound pad address.
+fn chained(count: usize) -> (Session, String) {
+    let (mut s, front, _, pad, _, tracks) = routed();
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let snapshot = s.snapshot().unwrap();
+    let path = snapshot.board_document_path().unwrap();
+    let mut docs = encode_documents(snapshot).unwrap();
+    let mut native: Value = serde_json::from_slice(&docs[&path]).unwrap();
+    let seed: Track = serde_json::from_value(native["tracks"][0].clone()).unwrap();
+    let chain: Vec<Track> = (0..count)
+        .map(|i| {
+            let mut track = seed.clone();
+            track.id = Uuid::from_u128((count - i) as u128);
+            track.width_nm = DEFAULT_WIDTH_NM;
+            let x0 = seed.start.x_nm + (i as i64) * 50_000;
+            track.start = Point { x_nm: x0, y_nm: seed.start.y_nm };
+            track.end = Point { x_nm: x0 + 50_000, y_nm: seed.start.y_nm };
+            track
+        })
+        .collect();
+    native["tracks"] = json!(chain);
+    docs.insert(path, serde_json::to_vec(&native).unwrap());
+    s.open_snapshot(decode_documents(&docs).unwrap());
+    assert_ne!(tracks[0], Uuid::from_u128(1), "fixture IDs never collide with chain IDs");
+    (s, pad)
+}
+
+fn check(session: &mut Session, bindings: Value) -> Result<Value, CommandError> {
+    session.execute(CHECK_WIDTHS, &json!({ "bindings": bindings })).map(|result| result["impedance_width_check"].clone())
+}
+
+fn widen(session: &mut Session, tracks: &[Uuid]) {
+    session.apply(SET_TRACK_WIDTH, &json!({"tracks":tracks,"width_nm":300_000,"expected_revision":session.revision()})).unwrap();
+}
+
+/// One narrow segment on a bound net is the only finding, with its measured and required width;
+/// widening it makes the geometry conform. The check never edits the board.
+#[test]
+fn a_narrow_segment_on_a_bound_net_is_reported_until_widened() {
+    let (mut s, front, _, pad, _, tracks) = routed();
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    widen(&mut s, &tracks[..2]);
+    let (revision, before) = (s.revision(), encode_documents(s.snapshot().unwrap()).unwrap());
+    let report = check(&mut s, json!([{"copper":pad,"profile":PROFILE}])).unwrap();
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before), "the check is read-only");
+    assert_eq!(report["status"], "geometry_differs");
+    assert_eq!(report["basis"], "declared_dimensions");
+    assert_eq!(
+        (report["checked_tracks"].as_u64(), report["conforming_tracks"].as_u64(), report["total_findings"].as_u64()),
+        (Some(3), Some(2), Some(1))
+    );
+    assert!(report["summary"].as_str().unwrap().contains("not calculated or verified"));
+    let finding = &report["findings"][0];
+    assert_eq!(finding["kind"], "width_mismatch");
+    assert_eq!(finding["track"], json!(tracks[2]));
+    assert_eq!(finding["layer"], json!(front));
+    assert_eq!(finding["profile"], json!(PROFILE));
+    assert_eq!((finding["measured_width_nm"].as_i64(), finding["required_width_nm"].as_i64()), (Some(DEFAULT_WIDTH_NM), Some(300_000)));
+    assert!(finding["message"].as_str().unwrap().contains("0.250 mm"));
+
+    // Binding by a track on the same net gives the same report.
+    let by_track = check(&mut s, json!([{"copper":tracks[0].to_string(),"profile":PROFILE}])).unwrap();
+    assert_eq!(by_track["findings"], report["findings"]);
+
+    widen(&mut s, &tracks[2..]);
+    let report = check(&mut s, json!([{"copper":pad,"profile":PROFILE},{"copper":tracks[1].to_string(),"profile":PROFILE}])).unwrap();
+    assert_eq!(report["status"], "geometry_conforms");
+    assert_eq!((report["checked_tracks"].as_u64(), report["total_findings"].as_u64()), (Some(3), Some(0)));
+}
+
+/// A profile without a row for the track's layer, or a row without a width, is reported rather
+/// than treated as conforming; tracks on unbound nets are not checked.
+#[test]
+fn missing_layer_rows_and_widths_are_findings_and_unbound_nets_are_skipped() {
+    let (mut s, front, back, pad, other, _) = routed();
+    set_profiles(&mut s, json!([profile(PROFILE, "Back only", &[(back, Some(300_000))]), profile(OTHER, "No width", &[(front, None)])]));
+    let report = check(&mut s, json!([{"copper":pad,"profile":PROFILE}])).unwrap();
+    assert_eq!(report["total_findings"].as_u64(), Some(3));
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|finding| finding["kind"] == "layer_not_in_profile" && finding.get("required_width_nm").is_none())
+    );
+    let report = check(&mut s, json!([{"copper":pad,"profile":OTHER}])).unwrap();
+    assert!(report["findings"].as_array().unwrap().iter().all(|finding| finding["kind"] == "width_not_declared"));
+    assert_eq!(report["status"], "geometry_differs");
+    let report = check(&mut s, json!([{"copper":other,"profile":PROFILE}])).unwrap();
+    assert_eq!((report["status"].as_str(), report["checked_tracks"].as_u64()), (Some("no_bound_copper"), Some(0)));
+}
+
+/// Unknown profiles and copper are lookup failures; contradictory or malformed bindings are refused.
+#[test]
+fn unknown_or_contradictory_bindings_are_refused() {
+    let (mut s, front, _, pad, _, tracks) = routed();
+    set_profiles(&mut s, json!([profile(PROFILE, "A", &[(front, Some(300_000))]), profile(OTHER, "B", &[(front, Some(250_000))])]));
+    let revision = s.revision();
+    assert!(matches!(check(&mut s, json!([{"copper":pad,"profile":Uuid::from_u128(9)}])), Err(CommandError::NotFound(_))));
+    assert!(matches!(check(&mut s, json!([{"copper":"footprint-99:1","profile":PROFILE}])), Err(CommandError::NotFound(_))));
+    assert!(matches!(
+        check(&mut s, json!([{"copper":pad,"profile":PROFILE},{"copper":tracks[0].to_string(),"profile":OTHER}])),
+        Err(CommandError::InvalidParams(_))
+    ));
+    assert!(check(&mut s, json!([])).is_err());
+    assert!(check(&mut s, json!([{"copper":"","profile":PROFILE}])).is_err());
+    assert!(check(&mut s, json!([{"copper":pad,"profile":PROFILE,"extra":true}])).is_err());
+    assert_eq!(s.revision(), revision);
+}
+
+/// Published schema bounds and runtime binding validation agree on copper text, profile UUIDs,
+/// array length limits and unknown fields, without mutating the session on any refusal.
+#[test]
+fn command_contract_and_runtime_reject_malformed_bindings() {
+    let (mut s, front, _, pad, _, _) = routed();
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let published = crate::command(CHECK_WIDTHS).unwrap().to_json();
+    let bindings = &published["params"]["properties"]["bindings"];
+    assert_eq!((bindings["minItems"].as_u64(), bindings["maxItems"].as_u64()), (Some(1), Some(MAX_BINDINGS as u64)));
+    let item = &bindings["items"]["properties"];
+    assert_eq!(item["copper"]["maxLength"], json!(MAX_COPPER_ADDRESS));
+    assert!(item["copper"]["pattern"].as_str().is_some_and(|p| p.contains(r"\u00A0")));
+    assert!(item["copper"]["not"]["pattern"].is_string());
+    assert_eq!(item["profile"]["not"]["const"], json!(Uuid::nil()));
+
+    let before = s.inspect();
+    let too_many: Vec<Value> = (0..=MAX_BINDINGS).map(|_| json!({"copper":pad,"profile":PROFILE})).collect();
+    let oversized_copper = "a".repeat(MAX_COPPER_ADDRESS + 1);
+    for invalid in [
+        json!("not-an-array"),
+        json!([]),
+        json!(too_many),
+        json!([{"copper":format!(" {pad}"),"profile":PROFILE}]),
+        json!([{"copper":format!("{pad}\u{00a0}"),"profile":PROFILE}]),
+        json!([{"copper":"pad\u{0085}1","profile":PROFILE}]),
+        json!([{"copper":"pad\n1","profile":PROFILE}]),
+        json!([{"copper":oversized_copper,"profile":PROFILE}]),
+        json!([{"copper":pad,"profile":Uuid::nil()}]),
+        json!([{"copper":pad,"profile":"00000000000000000000000000000050"}]),
+        json!([{"copper":pad,"profile":PROFILE,"extra":1}]),
+    ] {
+        let error = check(&mut s, invalid.clone()).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams, "{invalid}: {error}");
+        assert_eq!(s.inspect(), before);
+    }
+
+    // Uppercase hyphenated UUIDs match both the published pattern and runtime parser.
+    let upper = PROFILE.to_string().to_uppercase();
+    assert_eq!(check(&mut s, json!([{"copper":pad,"profile":upper}])).unwrap()["status"], "geometry_differs");
+}
+
+/// Floating copper without a net is refused as `invalid_params`; shorted copper is refused as
+/// `unavailable` when bound directly, and produces `ambiguous_net` when reached from an unshorted
+/// pad on the bound net.
+#[test]
+fn shorted_and_floating_copper_report_ambiguous_net_and_refuse_invalid_bindings() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+
+    // Add a floating track far from every pad.
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "layer": front,
+            "width_nm": 250_000,
+            "points": [{"x_nm": 40_000_000, "y_nm": 40_000_000}, {"x_nm": 45_000_000, "y_nm": 40_000_000}],
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let floating = view(&s).tracks()[0].id;
+    let err = check(&mut s, json!([{"copper":floating.to_string(),"profile":PROFILE}])).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidParams, "{err}");
+
+    // Short one pad of ACCEPTED to a pad on another net while leaving a third ACCEPTED pad unshorted.
+    let board_lands = lands(view(&s));
+    let mut accepted: Vec<_> = board_lands.iter().filter(|l| l.net.as_deref() == Some("ACCEPTED")).collect();
+    accepted.sort_by_key(|l| l.center.x_nm);
+    assert_eq!(accepted.len(), 3);
+    let other = board_lands.iter().find(|l| l.net.is_some() && l.net.as_deref() != Some("ACCEPTED")).unwrap();
+    let bound_pad = format!("{}:{}", accepted[0].key.0, accepted[0].key.1);
+    let shorted_pad = format!("{}:{}", accepted[2].key.0, accepted[2].key.1);
+
+    let y = accepted[2].center.y_nm.max(other.center.y_nm) + 3_000_000;
+    let short_path = [accepted[2].center, Point { x_nm: accepted[2].center.x_nm, y_nm: y }, Point { x_nm: other.center.x_nm, y_nm: y }, other.center];
+    route(&mut s, front, &short_path).unwrap();
+    let short_tracks: Vec<Uuid> = view(&s).tracks().iter().filter(|t| t.id != floating).map(|t| t.id).collect();
+    assert_eq!(short_tracks.len(), 3);
+
+    // Direct binding on the shorted pad or any shorting track is refused as Unavailable.
+    for copper in [shorted_pad, short_tracks[0].to_string()] {
+        let err = check(&mut s, json!([{"copper":copper,"profile":PROFILE}])).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unavailable, "{copper}: {err}");
+    }
+
+    // Binding via the unshorted ACCEPTED pad checks the shorting segments and flags AmbiguousNet.
+    let report = check(&mut s, json!([{"copper":bound_pad,"profile":PROFILE}])).unwrap();
+    assert_eq!(report["status"], "geometry_differs");
+    assert_eq!(
+        (report["checked_tracks"].as_u64(), report["conforming_tracks"].as_u64(), report["total_findings"].as_u64()),
+        (Some(3), Some(0), Some(3))
+    );
+    for finding in report["findings"].as_array().unwrap() {
+        assert_eq!(finding["kind"], "ambiguous_net");
+        assert!(finding.get("profile").is_none());
+        assert!(finding.get("required_width_nm").is_none());
+    }
+}
+
+/// Boards with arc tracks or teardrops are refused as `unavailable` without editing the board.
+#[test]
+fn arc_and_teardrop_boards_are_refused_without_editing() {
+    // 1. Arc board refusal
+    let (mut arc_session, front, _, pad, _, _) = routed();
+    set_profiles(&mut arc_session, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let board_id = view(&arc_session).target.board;
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa101),
+        layer: front,
+        width_nm: 250_000,
+        center: Point { x_nm: 30_000_000, y_nm: 30_000_000 },
+        start: Point { x_nm: 29_000_000, y_nm: 30_000_000 },
+        end: Point { x_nm: 31_000_000, y_nm: 30_000_000 },
+        direction: Direction::Clockwise,
+    };
+    arc_session.apply(SET_ARCS, &json!({"board":board_id,"expected_revision":arc_session.revision(),"arcs":[arc]})).unwrap();
+    let before = arc_session.inspect();
+    let err = check(&mut arc_session, json!([{"copper":pad,"profile":PROFILE}])).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unavailable, "{err}");
+    assert_eq!(arc_session.inspect(), before);
+
+    // 2. Teardrop board refusal
+    let (mut td_session, front, _, pad, _, _) = routed();
+    set_profiles(&mut td_session, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let target = view(&td_session).target;
+    let outline = view(&td_session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [(-50_000_000, -50_000_000), (50_000_000, -50_000_000), (50_000_000, 50_000_000), (-50_000_000, 50_000_000)]
+        .map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    td_session
+        .apply(ADD_DRAWING, &json!({"board":target.board,"layer":outline,"points":corners,"closed":true,"expected_revision":td_session.revision()}))
+        .unwrap();
+    let center = Point { x_nm: 30_000_000, y_nm: 30_000_000 };
+    let outer = Point { x_nm: 36_000_000, y_nm: 30_000_000 };
+    td_session
+        .apply(ADD_VIA, &json!({"at":center,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":td_session.revision()}))
+        .unwrap();
+    td_session
+        .apply(ADD_TRACKS, &json!({"layer":front,"width_nm":100_000,"points":[center,outer],"expected_revision":td_session.revision()}))
+        .unwrap();
+    let via_id = view(&td_session).vias()[0].id;
+    let track_id = view(&td_session).tracks().iter().find(|t| t.start == center).unwrap().id;
+    let record = Record {
+        id: Uuid::from_u128(0x7d01),
+        via: via_id,
+        track: track_id,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    td_session
+        .execute(
+            EDIT_TEARDROPS,
+            &json!({"board":target.board,"expected_revision":td_session.revision(),"edits":{"add":[record],"remove":[]},"dry_run":false}),
+        )
+        .unwrap();
+    let before = td_session.inspect();
+    let err = check(&mut td_session, json!([{"copper":pad,"profile":PROFILE}])).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unavailable, "{err}");
+    assert_eq!(td_session.inspect(), before);
+}
+
+/// More than `MAX_LISTED` findings preserve exact `total_findings` and `conforming_tracks`,
+/// truncate deterministically in `(track, kind)` order, and compute midpoints without overflow.
+#[test]
+fn large_findings_are_deterministically_truncated_and_midpoint_never_overflows() {
+    let high = segment_midpoint(Point { x_nm: i64::MAX - 4, y_nm: i64::MIN + 2 }, Point { x_nm: i64::MAX, y_nm: i64::MIN });
+    assert_eq!(high, Point { x_nm: i64::MAX - 2, y_nm: i64::MIN + 1 });
+
+    let total_tracks = MAX_LISTED + 5;
+    let (mut s, pad) = chained(total_tracks);
+
+    let report = check(&mut s, json!([{"copper":pad,"profile":PROFILE}])).unwrap();
+    assert_eq!(report["status"], "geometry_differs");
+    assert_eq!(report["checked_tracks"].as_u64(), Some(total_tracks as u64));
+    assert_eq!(report["total_findings"].as_u64(), Some(total_tracks as u64));
+    assert_eq!(report["conforming_tracks"].as_u64(), Some(0));
+    let listed = report["findings"].as_array().unwrap();
+    assert_eq!(listed.len(), MAX_LISTED);
+    assert_eq!(listed[0]["track"], json!(Uuid::from_u128(1)));
+    assert_eq!(listed[MAX_LISTED - 1]["track"], json!(Uuid::from_u128(MAX_LISTED as u128)));
+}
+
+/// A bound chain eight times longer costs at most twice eight times the resumable work units
+/// (a nested track-by-item scan would cost about sixty-four times), and every segment is checked.
+/// Elapsed times are printed for the release benchmark.
+#[test]
+fn width_check_work_grows_linearly_with_bound_tracks() {
+    let mut units = Vec::new();
+    for count in [1024usize, 8192] {
+        let (s, pad) = chained(count);
+        let started = std::time::Instant::now();
+        let mut job = s.prepare_impedance_width_check(&json!({"bindings":[{"copper":pad,"profile":PROFILE}]})).unwrap();
+        let mut steps = 0usize;
+        while !job.step(256) {
+            steps += 1;
+        }
+        let elapsed = started.elapsed();
+        let report = job.take_result().unwrap().unwrap();
+        assert_eq!(report["impedance_width_check"]["checked_tracks"].as_u64(), Some(count as u64));
+        assert_eq!(report["impedance_width_check"]["total_findings"].as_u64(), Some(count as u64));
+        eprintln!("impedance width check: {count} bound tracks, {steps} steps of 256 units, {elapsed:?}");
+        units.push(steps);
+    }
+    assert!(units[1] <= units[0] * 16, "work grew faster than linear: {units:?}");
+}
+
+/// Resumable width checks yield incrementally, honor zero budget, support drop-to-cancel,
+/// reuse the session's clearance cache, agree with `execute`, and run in read-only sessions.
+#[test]
+fn resumable_width_check_job_yields_caches_and_cancels_cleanly() {
+    let (mut s, front, _, pad, _, _) = routed();
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let params = json!({"bindings":[{"copper":pad,"profile":PROFILE}]});
+    let before_snapshot = s.snapshot().unwrap();
+    let before = s.inspect();
+
+    // 1. Cold resumable run yields across multiple steps and refuses to progress on budget 0.
+    let mut job = s.prepare_impedance_width_check(&params).unwrap();
+    assert!(!job.step(0), "zero budget must do no work");
+    assert!(job.take_result().unwrap().is_none());
+    let mut steps = 0usize;
+    while !job.step(1) {
+        steps += 1;
+    }
+    assert!(steps >= 4, "cold job must yield across phases, got {steps}");
+    let cold_report = job.take_result().unwrap().expect("completed job must yield report");
+    assert!(job.take_result().unwrap().is_none(), "result is consumed once");
+
+    // 2. Dropping an unfinished job cancels cleanly without editing the session.
+    let mut canceled = s.prepare_impedance_width_check(&params).unwrap();
+    assert!(!canceled.step(1));
+    drop(canceled);
+    assert!(Arc::ptr_eq(&before_snapshot, &s.snapshot().unwrap()));
+    assert_eq!(s.inspect(), before);
+
+    // 3. Warm clearance cache skips projection phases and matches both cold and execute results.
+    let target = view(&s).target;
+    let _ = s.clearance_query(target, 100_000).unwrap();
+    let mut cached = s.prepare_impedance_width_check(&params).unwrap();
+    assert_eq!(cached.progress().stage, "Finding bound copper");
+    let cached_report = cached.finish().unwrap();
+    let direct_report = s.execute(CHECK_WIDTHS, &params).unwrap();
+    assert_eq!(cached_report, cold_report);
+    assert_eq!(direct_report, cold_report);
+
+    // 4. Read-only sessions admit both execute and prepare_impedance_width_check.
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(before_snapshot);
+    let read_only_report = reader.prepare_impedance_width_check(&params).unwrap().finish().unwrap();
+    assert_eq!(read_only_report["impedance_width_check"], cold_report["impedance_width_check"]);
+}
