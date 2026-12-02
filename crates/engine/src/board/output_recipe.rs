@@ -47,10 +47,6 @@ const RECIPE_NAME_PATTERN: &str =
     "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])";
 /// Lowercase ASCII file stem with interior hyphens only.
 const FILE_STEM_PATTERN: &str = "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])";
-/// Lowercase hyphenated layer UUID, the spelling the engine writes. One spelling per layer lets
-/// the published `uniqueItems` refuse the same duplicates as the decoded runtime check.
-const LAYER_ID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])";
-
 /// The desired output units, not the units of authored board coordinates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", try_from = "String")]
@@ -204,8 +200,7 @@ pub(crate) fn validate_recipes(recipes: &[Recipe], board: Option<Uuid>) -> Resul
 /// optional boolean property; the published `anyOf` still requires drill or a Gerber layer.
 pub(crate) fn schema() -> Value {
     let id = crate::non_nil_uuid_schema();
-    let mut layer_id = id.clone();
-    layer_id["pattern"] = json!(LAYER_ID_PATTERN);
+    let layer_id = crate::lowercase_uuid_schema();
     let origin = super::origin::schema();
     json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
         "required":["name","board","units","file_stem","gerber_layers","drill"],

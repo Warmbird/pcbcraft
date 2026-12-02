@@ -22,15 +22,17 @@ use uuid::Uuid;
 pub(crate) const SELECTION_LIMIT: usize = 2048;
 const CONTACT_LIMIT: usize = 32768;
 
-/// Validate 1 to `SELECTION_LIMIT` unique, non-nil track UUID strings, refusing spellings
-/// of the same UUID that differ only in case.
+/// Accept only distinct, non-nil IDs in the lowercase hyphenated spelling advertised by the command schema.
 pub(crate) fn valid_track_ids(value: &Value) -> bool {
     let Some(ids) = value.as_array() else { return false };
     if ids.is_empty() || ids.len() > SELECTION_LIMIT {
         return false;
     }
     let mut seen = BTreeSet::new();
-    ids.iter().all(|id| id.as_str().and_then(|s| Uuid::parse_str(s).ok()).is_some_and(|u| !u.is_nil() && seen.insert(u)))
+    ids.iter().all(|id| {
+        let Some(text) = id.as_str() else { return false };
+        Uuid::parse_str(text).is_ok_and(|id| !id.is_nil() && id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == text && seen.insert(id))
+    })
 }
 
 /// A definite leaf has one free end and no mid-stroke attachment. Pads and vias protect

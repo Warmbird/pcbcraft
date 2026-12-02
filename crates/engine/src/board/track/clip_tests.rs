@@ -1,6 +1,6 @@
 use super::{
     Copper, Track,
-    clip::{SELECTION_LIMIT, same_partition, valid_track_ids},
+    clip::{SELECTION_LIMIT, same_partition},
     lands,
     tests::{copper_layers, route, routed_fixture, view},
 };
@@ -102,7 +102,13 @@ fn clip_protects_locked_and_midspan_contacts_ignores_off_layer_crossing() {
     assert_eq!(r["clip_dangling_tracks"]["removed"], json!([crossing]));
     assert_eq!(r["clip_dangling_tracks"]["locked"], json!([locked]));
     assert_eq!(tracks(&s), BTreeSet::from([locked, horiz]));
+    let history = (s.undo.len(), s.redo.len());
+    let revision = s.revision();
+    let snapshot = s.snapshot().unwrap();
     assert!(matches!(s.execute(CLIP_DANGLING_TRACKS, &p), Err(CommandError::StaleRevision { .. })));
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
+    assert_eq!((s.undo.len(), s.redo.len()), history);
 }
 
 /// Clip with every track selected must refuse on both `execute` and `prepare_copper_edit`
@@ -110,9 +116,11 @@ fn clip_protects_locked_and_midspan_contacts_ignores_off_layer_crossing() {
 fn assert_refused(s: &mut Session, expected: CommandError) {
     let snapshot = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
     let p = params(s, &tracks(s), false);
     assert_eq!(s.execute(CLIP_DANGLING_TRACKS, &p).unwrap_err(), expected);
     assert_eq!(s.prepare_copper_edit(CLIP_DANGLING_TRACKS, &p).err().unwrap(), expected);
+    assert_eq!((s.undo.len(), s.redo.len()), history);
     assert_eq!(s.revision(), revision);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), snapshot);
 }
@@ -125,6 +133,7 @@ fn clip_keeps_unlocked_midspan_t_junction_and_noop_leaves_history() {
     let mut s = routed_fixture();
     let front = copper_layers(&s)[0];
     let stem = add(&mut s, front, at(-27_000_000, -30_000_000), at(-27_000_000, -35_000_000));
+    let before_horiz = encode_documents(s.snapshot().unwrap()).unwrap();
     let horiz = add(&mut s, front, at(-30_000_000, -30_000_000), at(-24_000_000, -30_000_000));
     assert_eq!(tracks(&s), BTreeSet::from([stem, horiz]));
     let snapshot = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -139,6 +148,8 @@ fn clip_keeps_unlocked_midspan_t_junction_and_noop_leaves_history() {
     let r = s.execute(CLIP_DANGLING_TRACKS, &both).unwrap()["clip_dangling_tracks"].clone();
     assert_eq!(r["removed"], json!(BTreeSet::from([stem, horiz])));
     assert_eq!(r["changed"], true);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_horiz);
 }
 
 /// A via protects the track that touches it; the free track beyond it is clipped.
@@ -208,13 +219,13 @@ fn clip_refuses_zone_arc_and_teardrop_boards() {
     assert_refused(&mut s, CommandError::Unavailable(teardrop::UNSUPPORTED.into()));
 }
 
-/// Selections over 2048 tracks, nil UUIDs, and differently-cased duplicate UUIDs are refused
-/// by shared validation before any lookup or change.
+/// An oversized selection is refused without changing the document or its edit history.
 #[test]
 fn clip_refuses_selection_over_cap() {
     let mut s = routed_fixture();
     let front = copper_layers(&s)[0];
-    let id = add(&mut s, front, at(-30_000_000, -30_000_000), at(-27_000_000, -30_000_000));
+    add(&mut s, front, at(-30_000_000, -30_000_000), at(-27_000_000, -30_000_000));
+    let history = (s.undo.len(), s.redo.len());
     let before = s.snapshot().unwrap();
     let revision = s.revision();
     let ids: BTreeSet<_> = (1..=SELECTION_LIMIT as u128 + 1).map(Uuid::from_u128).collect();
@@ -222,20 +233,81 @@ fn clip_refuses_selection_over_cap() {
     assert!(matches!(s.execute(CLIP_DANGLING_TRACKS, &p), Err(CommandError::InvalidParams(_))));
     assert_eq!(s.revision(), revision);
     assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+}
 
-    let dup_case = json!([id.to_string(), id.to_string().to_uppercase()]);
-    assert!(!valid_track_ids(&dup_case));
-    let dup_params = json!({"board": view(&s).target.board, "tracks": dup_case, "expected_revision": revision});
-    assert!(matches!(s.execute(CLIP_DANGLING_TRACKS, &dup_params), Err(CommandError::InvalidParams(_))));
-    assert_eq!(s.revision(), revision);
-    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+/// Reject noncanonical spellings even when they identify an existing track, in both preview and apply.
+#[test]
+fn clip_requires_canonical_track_ids() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let id = Uuid::from_u128(0xabcd);
+    let mut project = s.project().unwrap().clone();
+    Arc::make_mut(&mut project.board).tracks.push(Track {
+        id,
+        layer,
+        width_nm: 250_000,
+        start: at(-30_000_000, -30_000_000),
+        end: at(-27_000_000, -30_000_000),
+        locked: false,
+    });
+    s.open_snapshot(Arc::new(project));
+    let revision = s.revision();
+    let before = s.snapshot().unwrap();
+    let mut p = params(&s, &BTreeSet::from([id]), true);
+    assert_eq!(s.execute(CLIP_DANGLING_TRACKS, &p).unwrap()["clip_dangling_tracks"]["removed"], json!([id]));
+    let text = id.to_string();
+    for ids in [
+        json!([]),
+        json!([Uuid::nil()]),
+        json!([id, id]),
+        json!([id, text.to_uppercase()]),
+        json!([text.to_uppercase()]),
+        json!([id.simple().to_string()]),
+        json!([id.braced().to_string()]),
+        json!([id.urn().to_string()]),
+        json!([format!("{text}\n")]),
+    ] {
+        p["tracks"] = ids;
+        for dry_run in [true, false] {
+            p["dry_run"] = json!(dry_run);
+            assert!(matches!(s.execute(CLIP_DANGLING_TRACKS, &p), Err(CommandError::InvalidParams(_))), "{p}");
+            assert!(matches!(s.prepare_copper_edit(CLIP_DANGLING_TRACKS, &p), Err(CommandError::InvalidParams(_))), "{p}");
+            assert_eq!(s.revision(), revision);
+            assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+            assert!(s.undo.is_empty() && s.redo.is_empty());
+        }
+    }
+}
 
-    let nil_ids = json!([Uuid::nil().to_string()]);
-    assert!(!valid_track_ids(&nil_ids));
-    let nil_params = json!({"board": view(&s).target.board, "tracks": nil_ids, "expected_revision": revision});
-    assert!(matches!(s.execute(CLIP_DANGLING_TRACKS, &nil_params), Err(CommandError::InvalidParams(_))));
-    assert_eq!(s.revision(), revision);
-    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+/// Two separate thin tracks overlap only the start cap of a wider one: an apparent leaf is actually their bridge.
+#[test]
+fn clip_refuses_to_split_copper_joined_by_a_wide_end_cap() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let left = add(&mut s, layer, at(-30_500_000, -32_000_000), at(-30_500_000, -30_000_000));
+    let top = add(&mut s, layer, at(-30_000_000, -29_500_000), at(-30_000_000, -28_000_000));
+    let islands = view(&s).copper().unwrap();
+    assert_ne!(islands.tracks[&left], islands.tracks[&top]);
+    let before_bridge = encode_documents(s.snapshot().unwrap()).unwrap();
+    let old = tracks(&s);
+    s.apply(ADD_TRACKS, &json!({"layer": layer, "width_nm": 1_000_000, "points": [at(-30_000_000, -30_000_000), at(-25_000_000, -30_000_000)], "expected_revision": s.revision()})).unwrap();
+    let bridge = *tracks(&s).difference(&old).next().unwrap();
+    let islands = view(&s).copper().unwrap();
+    assert_eq!(islands.tracks[&left], islands.tracks[&top]);
+    let revision = s.revision();
+    let snapshot = s.snapshot().unwrap();
+    for dry_run in [true, false] {
+        let p = params(&s, &BTreeSet::from([bridge]), dry_run);
+        assert_eq!(
+            s.execute(CLIP_DANGLING_TRACKS, &p).unwrap_err(),
+            CommandError::Unavailable("Clipping would change surviving copper connectivity.".into())
+        );
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
+    }
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_bridge);
 }
 
 /// The surviving-connectivity check accepts a pure renumbering and refuses a merge, a split,
@@ -308,8 +380,12 @@ fn clip_prepares_on_worker_honors_cancellation_dry_run_and_stale_refusal() {
     assert!(tracks(&s).is_empty());
 
     // A prepared edit from the superseded revision is refused cleanly at commit.
+    let snapshot = s.snapshot().unwrap();
+    let history = (s.undo.len(), s.redo.len());
     assert!(matches!(s.commit_copper_edit_with_report(stale_prepared), Err(CommandError::InvalidParams(_))));
     assert_eq!(s.revision(), rev + 1);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
+    assert_eq!((s.undo.len(), s.redo.len()), history);
 }
 
 /// Read-only sessions refuse `pcb.clip_dangling_tracks` on both execute and prepared paths
@@ -331,13 +407,16 @@ fn clip_refuses_read_only_and_oversized_report() {
         assert!(matches!(ro.prepare_copper_edit(CLIP_DANGLING_TRACKS, &p), Err(CommandError::OutOfScope { .. })));
         assert_eq!(ro.revision(), ro_rev);
         assert!(Arc::ptr_eq(&ro.snapshot().unwrap(), &ro_before));
+        assert!(ro.undo.is_empty() && ro.redo.is_empty());
     }
 
     let rev = s.revision();
     let before = s.snapshot().unwrap();
+    let history = (s.undo.len(), s.redo.len());
     for dry_run in [true, false] {
         let p = params(&s, &chosen, dry_run);
         assert!(matches!(s.clip_dangling_tracks_within(&p, 32), Err(CommandError::CapExceeded(_))));
+        assert_eq!((s.undo.len(), s.redo.len()), history);
         assert_eq!(s.revision(), rev);
         assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
     }

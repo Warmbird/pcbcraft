@@ -488,6 +488,7 @@ impl ParamKind {
             Self::ClipTrackIds => {
                 let mut schema = Self::TrackIds.schema();
                 schema["maxItems"] = json!(board::track::clip::SELECTION_LIMIT);
+                schema["items"] = lowercase_uuid_schema();
                 schema
             }
             Self::RetraceIds => {
@@ -975,7 +976,7 @@ impl ParamKind {
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
-            Self::ClipTrackIds => Err("must contain 1 to 2048 unique non-nil track UUIDs"),
+            Self::ClipTrackIds => Err("must contain 1 to 2048 unique non-nil track UUIDs in lowercase hyphenated form"),
             Self::RetraceIds => Err("must contain 1 to 512 unique non-nil track UUIDs"),
             Self::RetraceWiden => Err("must contain per-layer lists of unique supported widths"),
             Self::RetraceScope => Err("must be segment or whole_track"),
@@ -1128,6 +1129,13 @@ impl ParamKind {
 /// Canonical RFC 4122 UUID schema that rejects the all-zero nil UUID.
 pub(crate) fn non_nil_uuid_schema() -> Value {
     json!({"type":"string","format":"uuid","not":{"const":uuid::Uuid::nil()}})
+}
+
+/// Require one spelling per non-nil UUID so array uniqueness also means identity uniqueness.
+fn lowercase_uuid_schema() -> Value {
+    let mut id = non_nil_uuid_schema();
+    id["pattern"] = json!(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\s\S])");
+    id
 }
 
 /// Publish the strict bounded point representation used by free wire endpoints and bends.
