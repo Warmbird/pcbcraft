@@ -391,9 +391,9 @@ impl Upload {
                     Ok(StepOutcome::Done { cost: 1, pads: 0 })
                 }
             }
-            // Phase 7: net registry records (only when explicit via assignments exist).
+            // Phase 7: net registry records (for unbaselined boards or explicit via assignments).
             7 => {
-                if self.has_via_assignment
+                if (self.has_via_assignment || self.project.board.baseline.is_none())
                     && let Some(rec) = self.project.net_registry.records.get(self.index)
                 {
                     let record = WireRecord::NetRecord(Box::new(WireNetRecord {
@@ -401,7 +401,7 @@ impl Upload {
                         generated_number: rec.generated_number,
                         primary: rec.primary.clone(),
                         fallbacks: rec.fallbacks.clone(),
-                        state: rec.state,
+                        state: rec.state.clone(),
                     }));
                     self.push_record(&record)?;
                     self.index += 1;

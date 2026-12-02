@@ -589,19 +589,62 @@ fn worker_upload_matches_execute_for_unbaselined_and_explicit_via_boards() {
         assert_eq!(actual, expected);
     }
 
-    // 2. Unbaselined board relying on live schematic connectivity.
-    let (mut unbaselined, front, _, pad, _, _) = routed();
+    // 2. Unbaselined board without explicit vias relying on live schematic connectivity and
+    // stored/retired net numbers in `net_registry.records`.
+    let mut unbaselined = routed_fixture();
+    let unnamed = view(&unbaselined).ratsnest().unwrap().lines.into_iter().find(|line| line.net != "ACCEPTED").unwrap();
+    let front = copper_layers(&unbaselined)[0];
+    let (from, to) = (unnamed.from.position, unnamed.to.position);
+    let y = from.y_nm.max(to.y_nm) + 2_000_000;
+    route(&mut unbaselined, front, &[from, Point { x_nm: from.x_nm, y_nm: y }, Point { x_nm: to.x_nm, y_nm: y }, to]).unwrap();
+    let unnamed_pad = format!("{}:{}", unnamed.from.footprint, unnamed.from.pad.number);
     set_profiles(&mut unbaselined, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+
+    let unnamed_symbol = unbaselined.project().unwrap().symbols[1].id();
+    let rev = unbaselined.revision();
+    unbaselined.apply(crate::nets::PROMOTE, &json!({"anchor": {"symbol": unnamed_symbol, "terminal": "2"}, "expected_revision": rev})).unwrap();
     let mut project = (*unbaselined.snapshot().unwrap()).clone();
+    let capture = crate::board::update::capture_source(&project).unwrap();
+    let expected_num = {
+        let registry = Arc::make_mut(&mut project.net_registry);
+        let max_num = registry.records.iter().filter_map(|rec| rec.generated_number).max().unwrap_or(0);
+        let active = registry
+            .records
+            .iter_mut()
+            .find(|rec| matches!(rec.state, crate::nets::State::Active {}) && rec.primary.terminal == "2")
+            .expect("promoted unnamed net record");
+        let expected_num = max_num + 5;
+        active.generated_number = Some(expected_num);
+        let active_id = active.id;
+        let retired = crate::nets::Record {
+            id: Uuid::from_u128(0x9001),
+            generated_number: Some(max_num + 1),
+            state: crate::nets::State::Retired { snapshot: capture, reason: crate::nets::Retirement::Removed, successors: vec![active_id] },
+            ..active.clone()
+        };
+        registry.records.push(retired);
+        registry.records.sort_by_key(|rec| rec.id);
+        expected_num
+    };
     Arc::make_mut(&mut project.board).baseline = None;
+    project.named_graph = Arc::default();
+    for sheet in Arc::make_mut(&mut project.sheets) {
+        sheet.connectivity = Arc::default();
+    }
     unbaselined.open_snapshot(Arc::new(project));
     assert!(unbaselined.snapshot().unwrap().board.baseline.is_none());
+    assert!(unbaselined.snapshot().unwrap().board.vias.is_empty());
 
-    let params = json!({"bindings":[{"copper":pad,"profile":PROFILE}]});
-    let expected = unbaselined.execute(CHECK_WIDTHS, &params);
+    let expected_net = format!("Net-{expected_num:04}");
+    let params = json!({"bindings":[{"copper":unnamed_pad,"profile":PROFILE}]});
+    let expected = unbaselined.execute(CHECK_WIDTHS, &params).unwrap();
+    assert_eq!(expected["impedance_width_check"]["bindings"][0]["net"], expected_net);
+    let findings = expected["impedance_width_check"]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 3);
+    assert!(findings.iter().all(|finding| finding["net"] == expected_net));
     let job = unbaselined.prepare_impedance_width_check(&params).unwrap();
     let (_, _, max_units, _, max_bytes, actual) = run_worker_upload(&job);
     assert!(max_units <= 32);
     assert!(max_bytes <= 64 * 1024);
-    assert_eq!(actual, expected);
+    assert_eq!(actual.unwrap(), expected);
 }

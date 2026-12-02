@@ -2422,7 +2422,7 @@ const CATALOG: &[Command] = &[
             Param {
                 required: true,
                 name: "bindings",
-                summary: "Copper object (track UUID or footprint-N:pad address) on each net to check, with the profile UUID that net uses",
+                summary: "Copper object (pad address footprint-N:pad, track UUID or via UUID) on each net to check, with the profile UUID that net uses",
                 kind: ParamKind::ImpedanceBindings,
             },
         ],
