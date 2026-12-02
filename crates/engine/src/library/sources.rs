@@ -1100,10 +1100,10 @@ pub fn check_documents(documents: &Documents) -> Result<(), String> {
     Ok(())
 }
 
-/// The canonical fingerprint first seen at an address, or `None` once it has conflicted.
 #[cfg(test)]
 thread_local! { static REFRESH_KEY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+/// The canonical fingerprint first seen at an address, or `None` once it has conflicted.
 type RevisionHistory = BTreeMap<Key, Option<sha2::digest::Output<Sha256>>>;
 
 /// A session-local index. Refresh/removal cannot edit a project or its undo/redo snapshots.

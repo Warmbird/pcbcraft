@@ -167,7 +167,7 @@ fn duplicate_refresh_preserves_quarantine() {
     symbol["default_value"] = json!("2k");
     let divergent = symbol.to_string();
     let mut catalog = Catalog::default();
-    let load = |files| Arc::new(NativeSource::load(files).unwrap());
+    let load = |files: &Documents| Arc::new(NativeSource::load(files).unwrap());
     let mut identical = original.clone();
     identical.insert("symbols/another-copy.json".into(), SYMBOL.into());
     catalog.install("local", load(&identical)).unwrap();
