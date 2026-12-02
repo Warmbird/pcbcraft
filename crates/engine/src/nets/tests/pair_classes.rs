@@ -66,6 +66,7 @@ fn stored_pair_class_layers_refuse_ambiguous_rows() {
         format!(r#""{}":{{}}"#, layer.simple()),
         format!(r#""{}":{{}}"#, Uuid::nil()),
         format!(r#""{layer}":{{"gap_nm":null}}"#),
+        format!(r#""{layer}":{{"gap_nm":1.0}}"#),
         rows(65),
     ] {
         docs.insert(ENTRY_POINT.into(), encode(&bad));
@@ -106,6 +107,113 @@ fn pair_class_edit_preserves_multisheet_connectivity() {
         after.net_registry.require_records_proof(&after).unwrap();
     }
     assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), 0);
+}
+
+/// Command dimensions follow JSON Schema's mathematical integers, while missing or technical
+/// layer targets cannot acquire a rule. Both failures preserve the exact captured history.
+#[test]
+fn pair_layer_authoring_matches_query_integer_and_target_semantics() {
+    use crate::CommandError;
+    let (mut session, pair) = fixture(true);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let copper = setup.copper_stack().next().unwrap().layer;
+    let technical = setup.layers().iter().find(|l| l.purpose != crate::board::setup::LayerPurpose::Copper).unwrap().id;
+    let class = Uuid::from_u128(1);
+    let draft = |layer: Uuid, gap: Value, rev: u64| json!({"class":class,"name":"Signal","priority":0,"pairs":[pair],"expected_revision":rev,"layers":{(layer.to_string()):{"gap_nm":gap}}});
+    let mut valid = draft(copper, json!(1.0), session.revision());
+    valid["priority"] = json!(3.0);
+    valid["width_nm"] = json!(120000.0);
+    valid["dry_run"] = json!(true);
+    let preview = session.execute(SET_PAIR_CLASS, &valid).unwrap();
+    assert_eq!(preview["pair_class_change"]["after"]["layers"][copper.to_string()]["gap_nm"].as_i64(), Some(1));
+    valid["dry_run"] = json!(false);
+    session.apply(SET_PAIR_CLASS, &valid).unwrap();
+    let rules = resolve(&mut session, pair, json!({"layer":copper,"from_endpoint_nm":0.0}));
+    assert_eq!(rules["gap_nm"]["value_nm"], 1);
+    assert_eq!(rules["width_nm"]["value_nm"], 120000);
+    assert_eq!(rules["classes"][0]["priority"], 3);
+    assert_eq!(resolve(&mut session, pair, json!({"pair_override":{"gap_nm":2.0}}))["gap_nm"]["value_nm"], 2);
+    let rev = session.revision();
+    let source = session.snapshot().unwrap();
+    let history = [session.undo.len(), session.redo.len()];
+    for (layer, gap) in [(copper, json!(1.25)), (copper, Value::Null), (technical, json!(1)), (Uuid::from_u128(123), json!(1))] {
+        let mut args = draft(layer, gap.clone(), rev);
+        assert!(matches!(session.apply(SET_PAIR_CLASS, &args), Err(CommandError::InvalidParams(_))));
+        args["dry_run"] = json!(true);
+        assert!(matches!(session.execute(SET_PAIR_CLASS, &args), Err(CommandError::InvalidParams(_))));
+        assert!(matches!(
+            session.execute(RESOLVE_PAIR_CLASS, &json!({"pair":pair,"expected_revision":rev,"layer":layer,"pair_override":{"gap_nm":gap}})),
+            Err(CommandError::InvalidParams(_))
+        ));
+    }
+    assert!(Arc::ptr_eq(&source, &session.snapshot().unwrap()));
+    assert_eq!(rev, session.revision());
+    assert_eq!(history, [session.undo.len(), session.redo.len()]);
+
+    // Retain historical IDs on read; renaming the class must not rewrite or rebind its row.
+    let mut docs = encode_documents(source).unwrap();
+    let gone = Uuid::from_u128(123);
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    entry["net_classes"]["pair_classes"][0]["layers"] = json!({(gone.to_string()):{"gap_nm":1}});
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    session.open_snapshot(decode_documents(&docs).unwrap());
+    let mut rename = draft(gone, json!(1), session.revision());
+    rename["name"] = json!("Retained");
+    session.apply(SET_PAIR_CLASS, &rename).unwrap();
+    let retained = session.snapshot().unwrap();
+    assert_eq!(retained.net_classes.pair_classes[0].layers[&gone].gap_nm, Some(1));
+    assert!(session.apply(SET_PAIR_CLASS, &draft(gone, json!(2), session.revision())).is_err());
+    assert!(Arc::ptr_eq(&retained, &session.snapshot().unwrap()));
+}
+
+/// The browser drives this same job with step(8). Cancel halfway through first adoption;
+/// resubmission must match ordinary storage migration, including hierarchy and allocation metadata.
+#[test]
+fn legacy_pair_class_adoption_yields_before_document_sizing() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut old = session.project().unwrap().clone();
+    old.layout = None;
+    old.circuit_use = None;
+    old.numeric_id_high_water = None;
+    for i in 1..64 {
+        let child = old.new_sheet_record(Uuid::from_u128(i), format!("Child {i}")).unwrap();
+        Arc::make_mut(&mut old.sheets).push(child);
+    }
+    let root = &mut Arc::make_mut(&mut old.sheets)[0];
+    root.occurrence_id = None;
+    Arc::make_mut(&mut root.subsheets).push(crate::hierarchy::SheetSymbol {
+        id: 123,
+        child: Uuid::from_u128(63),
+        at: crate::Point { x_nm: 0, y_nm: 0 },
+        size: None,
+    });
+    let expected = old.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(Arc::new(old));
+    let rev = session.revision();
+    let source = session.snapshot().unwrap();
+    let history = [session.undo.len(), session.redo.len()];
+    let args = json!({"class":Uuid::from_u128(200),"name":"First","priority":0,"pairs":[],"expected_revision":rev});
+    crate::pin_functions::FULL_PREPARATIONS.set(0);
+    let mut job = session.prepare_pair_class_edit(SET_PAIR_CLASS, &args).unwrap();
+    for _ in 0..10 {
+        assert!(!job.step(8));
+        assert!(job.document_work_done().is_none(), "the first browser batch drained legacy adoption");
+    }
+    drop(job);
+    assert_eq!(session.revision(), rev);
+    assert!(Arc::ptr_eq(&source, &session.snapshot().unwrap()));
+    assert_eq!(history, [session.undo.len(), session.redo.len()]);
+    session.apply(SET_PAIR_CLASS, &args).unwrap();
+    let adopted = session.snapshot().unwrap();
+    assert_eq!(adopted.sheet_instances(), expected.sheet_instances());
+    assert_eq!(adopted.numeric_id_high_water, expected.numeric_id_high_water);
+    assert_eq!(adopted.board_folder(), expected.board_folder());
+    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), 0);
+    let docs = encode_documents(adopted).unwrap();
+    assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
 }
 
 /// Neck gap and width apply up to the inclusive endpoint distance limit and fall back outside it.

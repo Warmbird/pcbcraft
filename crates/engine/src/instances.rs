@@ -84,7 +84,7 @@ impl Project {
     }
 
     /// Resolve this project's shared use without deriving identity from any hierarchy path.
-    fn resolved_circuit_use(&self) -> Uuid {
+    pub(crate) fn resolved_circuit_use(&self) -> Uuid {
         self.circuit_use.unwrap_or_else(|| legacy_id(b"pcbcraft:legacy-circuit-use:1\0", self.id, None))
     }
 

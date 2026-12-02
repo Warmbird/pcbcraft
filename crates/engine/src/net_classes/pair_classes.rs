@@ -1,11 +1,15 @@
 //! Classes refer to differential pair records; membership never changes a pair's identity or nets.
 
+mod adoption;
+
 use super::{Catalog, MAX_CLASSES, validate_name};
+use crate::board::assembly_profile::integer;
 use crate::{
     CommandError, Project, Session,
     nets::{MAX_PAIRS, PairEditSource},
     persistence::{Documents, DocumentsEncoder, present},
 };
+use adoption::LegacyAdoption;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -216,7 +220,20 @@ pub(crate) fn parse_layers(value: &Value) -> Result<BTreeMap<Uuid, PairDimension
 
 /// Read a sparse dimensions object and reject contradictory values before resolving it.
 pub(crate) fn parse_dimensions(value: &Value) -> Result<PairDimensions, CommandError> {
-    let dimensions: PairDimensions = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    let object =
+        value.as_object().filter(|row| row.len() <= 5).ok_or_else(|| CommandError::InvalidParams("Expected a sparse dimensions object.".into()))?;
+    let mut dimensions = PairDimensions::default();
+    for (key, value) in object {
+        let field = match key.as_str() {
+            "gap_nm" => &mut dimensions.gap_nm,
+            "width_nm" => &mut dimensions.width_nm,
+            "neck_gap_nm" => &mut dimensions.neck_gap_nm,
+            "neck_width_nm" => &mut dimensions.neck_width_nm,
+            "neck_max_length_nm" => &mut dimensions.neck_max_length_nm,
+            _ => return Err(CommandError::InvalidParams("Unknown pair dimension.".into())),
+        };
+        *field = Some(integer(value).ok_or_else(|| CommandError::InvalidParams("Expected an integer dimension.".into()))?);
+    }
     dimensions.validate().map_err(CommandError::InvalidParams)?;
     Ok(dimensions)
 }
@@ -431,12 +448,11 @@ struct PairClassDocumentProbe {
     releasing: Option<Documents>,
 }
 
-/// Prepare a pair-class edit on a captured snapshot, running both general candidate preparation
-/// and exact native 16 MiB / 48 MiB document size checks in bounded, cancellable batches.
+/// Prepare a catalog on its captured snapshot. Legacy occurrence adoption yields between
+/// records; exact document sizing uses the native Save encoder. Dropping the job publishes nothing.
 pub struct PairClassEditJob {
     source: PairEditSource,
-    defer_net_reconciliation: bool,
-    previous_watermark: Option<u64>,
+    adoption: Option<Box<LegacyAdoption>>,
     revision: u64,
     command: &'static str,
     params: Value,
@@ -477,8 +493,18 @@ impl PairClassEditJob {
         self.result.take().transpose()
     }
 
-    /// Run candidate construction + `prepare_change` once, then meter native document encoding.
+    /// Change only the catalog and (on first use) storage metadata, never electrical topology.
     fn advance(&mut self, records: usize) -> Result<Option<PreparedPairClassEdit>, CommandError> {
+        if let Some(adoption) = &mut self.adoption {
+            if !adoption.step(records).map_err(CommandError::InvalidParams)? {
+                return Ok(None);
+            }
+            let adoption = self.adoption.take().ok_or_else(|| CommandError::Unavailable("Missing legacy adoption.".into()))?;
+            let (candidate, preview, instances) = adoption.finish();
+            let encoder = Box::new(DocumentsEncoder::with_adopted_instances(candidate.clone(), instances));
+            self.probe = Some(PairClassDocumentProbe { candidate, highest: self.revision, preview, encoder, releasing: None });
+            return Ok(None);
+        }
         if let Some(probe) = &mut self.probe {
             if let Some(documents) = &mut probe.releasing {
                 for _ in 0..records {
@@ -516,17 +542,13 @@ impl PairClassEditJob {
             }));
         };
         let original = self.source.project();
-        let (candidate, highest) = if original.layout.is_some() && original.has_sheet_occurrences() {
-            // Only the pair catalog changed. Numeric IDs, board, sheets and electrical inputs
-            // are shared with the captured snapshot; do not invalidate them as a topology edit.
-            next.carry_net_proof_after_pair_class_edit(original);
-            (Arc::new(next), self.revision)
-        } else {
-            // A legacy project's first pair class also adopts the required storage layout.
-            let (prepared, highest) =
-                Session::prepare_change_from_snapshot(Some(original), self.defer_net_reconciliation, next, Project::reconcile_nets)?;
-            (Project::with_allocation_watermark(Arc::new(prepared), self.previous_watermark), highest)
-        };
+        if !original.has_sheet_occurrences() {
+            self.adoption = Some(Box::new(LegacyAdoption::new(next, preview).map_err(CommandError::InvalidParams)?));
+            return Ok(None);
+        }
+        next.carry_net_proof_after_pair_class_edit(original);
+        let candidate = Arc::new(next);
+        let highest = self.revision;
         let encoder = Box::new(DocumentsEncoder::new(candidate.clone()));
         self.probe = Some(PairClassDocumentProbe { candidate, highest, preview, encoder, releasing: None });
         Ok(None)
@@ -537,6 +559,14 @@ impl PairClassEditJob {
         while !self.step(256) {}
         self.take_result()?.ok_or_else(|| CommandError::Unavailable("Pair-class preparation ended without a result.".into()))
     }
+}
+
+/// Resolve a copper ID in the current board's sorted stackup catalog. Drawing layers cannot be copper.
+fn current_copper(project: &Project, id: Uuid) -> bool {
+    project.board_setup().is_some_and(|setup| {
+        let layers = setup.layers();
+        layers.binary_search_by_key(&id, |layer| layer.id).is_ok_and(|i| layers[i].purpose == crate::board::setup::LayerPurpose::Copper)
+    })
 }
 
 /// Build and validate a pair-class catalog replacement or removal against one immutable snapshot.
@@ -561,22 +591,27 @@ fn build_pair_class_candidate(project: &Project, revision: u64, command: &str, p
         }
         let mut pairs = parse_members(&params["pairs"])?;
         pairs.sort_unstable();
+        let layers = params.get("layers").map(parse_layers).transpose()?.unwrap_or_default();
+        // A native record may retain a historical layer. Only an unchanged row may be
+        // carried forward without a current copper target; never rebind it by display name.
+        if layers.iter().any(|(id, row)| !current_copper(project, *id) && before.as_ref().and_then(|class| class.layers.get(id)) != Some(row)) {
+            return Err(CommandError::InvalidParams("A new or changed override requires a current copper layer.".into()));
+        }
         Some(PairClass {
             id,
             name: name.into(),
-            priority: params["priority"]
-                .as_u64()
+            priority: integer(&params["priority"])
                 .and_then(|value| u32::try_from(value).ok())
                 .ok_or_else(|| CommandError::InvalidParams("Priority must fit an unsigned 32-bit integer.".into()))?,
             net_class,
-            gap_nm: params["gap_nm"].as_i64(),
-            width_nm: params["width_nm"].as_i64(),
-            neck_gap_nm: params["neck_gap_nm"].as_i64(),
-            neck_width_nm: params["neck_width_nm"].as_i64(),
-            neck_max_length_nm: params["neck_max_length_nm"].as_i64(),
-            layers: params.get("layers").map(parse_layers).transpose()?.unwrap_or_default(),
-            max_uncoupled_nm: params["max_uncoupled_nm"].as_i64(),
-            max_skew_nm: params["max_skew_nm"].as_i64(),
+            gap_nm: integer(&params["gap_nm"]),
+            width_nm: integer(&params["width_nm"]),
+            neck_gap_nm: integer(&params["neck_gap_nm"]),
+            neck_width_nm: integer(&params["neck_width_nm"]),
+            neck_max_length_nm: integer(&params["neck_max_length_nm"]),
+            layers,
+            max_uncoupled_nm: integer(&params["max_uncoupled_nm"]),
+            max_skew_nm: integer(&params["max_skew_nm"]),
             pairs,
         })
     };
@@ -595,10 +630,7 @@ fn build_pair_class_candidate(project: &Project, revision: u64, command: &str, p
     }
     catalog.select_pair_format();
     catalog.validate().map_err(CommandError::InvalidParams)?;
-    let mut next = if project.layout.is_none() { project.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { project.clone() };
-    if !next.has_sheet_occurrences() {
-        next = next.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
-    }
+    let mut next = project.clone();
     next.net_classes = Arc::new(catalog);
     next.validate_pair_memberships().map_err(CommandError::NotFound)?;
     Ok((Some(next), change))
@@ -619,12 +651,10 @@ impl Session {
         self.validate_project_command(command, params)?;
         self.check_revision(params)?;
         let source = PairEditSource::capture(self)?;
-        let previous_watermark = source.project().numeric_id_high_water;
         let command = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?.id;
         Ok(PairClassEditJob {
             source,
-            defer_net_reconciliation: self.defer_net_reconciliation,
-            previous_watermark,
+            adoption: None,
             revision: self.revision(),
             command,
             params: params.clone(),
@@ -686,11 +716,8 @@ impl Session {
         let mut classes: Vec<_> = project.net_classes.pair_classes.iter().filter(|class| class.pairs.binary_search(&id).is_ok()).collect();
         classes.sort_by_key(|class| (Reverse(class.priority), class.id));
         let layer = optional_id(params, "layer")?;
-        let mut boards = project.boards().filter(|board| {
-            layer.is_none_or(|id| board.layers().iter().any(|layer| layer.id == id && layer.purpose == crate::board::setup::LayerPurpose::Copper))
-        });
-        let board = boards.next();
-        if layer.is_some() && (board.is_none() || boards.next().is_some()) {
+        let board = project.boards().next();
+        if layer.is_some_and(|id| board.is_none() || !current_copper(project, id)) {
             return Err(CommandError::InvalidParams("Select an unambiguous current copper layer.".into()));
         }
         let board_defaults = board.filter(|_| layer.is_some() || project.board_target().is_some()).map_or(PairDimensions::default(), |board| {
@@ -700,7 +727,7 @@ impl Session {
         let ctx = PairResolutionContext {
             layer,
             board_defaults,
-            from_endpoint_nm: params["from_endpoint_nm"].as_i64(),
+            from_endpoint_nm: integer(&params["from_endpoint_nm"]),
             pair_override: params.get("pair_override").map(parse_dimensions).transpose()?,
             ..PairResolutionContext::default()
         };

@@ -221,7 +221,10 @@ Optional dimensions and `layers` are documented in the [storage contract](../for
 An optional `net_class` supplies a preferred width when neither pair-class row
 provides one. `pair_classes.remove` keeps every pair intact. Both edits can be
 previewed with `dry_run` without changing the revision; the applied edit uses
-one Undo step. Removing a pair clears only that pair's memberships.
+one Undo step. On legacy projects, first use adopts storage metadata in that same
+edit; cancelling preparation adopts nothing. Command dimensions are integer-valued
+JSON numbers (`1.0` and `1` both mean one nanometre); native rows store integer
+tokens. Removing a pair clears only that pair's memberships.
 
 `pair_classes.resolve` reads a pair at `expected_revision`, optionally on a
 copper `layer`, at `from_endpoint_nm` from the nearer endpoint, and with a

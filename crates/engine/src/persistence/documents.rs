@@ -2243,6 +2243,14 @@ impl DocumentsEncoder {
         }
     }
 
+    /// Start the first-class size probe with the occurrence rows its migration just validated.
+    /// These rows belong to this exact candidate; legacy migration refuses nonempty registries.
+    pub(crate) fn with_adopted_instances(project: Arc<Project>, instances: crate::instances::Instances) -> Self {
+        let mut encoder = Self::new(project);
+        encoder.instance_records = Some(instances);
+        encoder
+    }
+
     /// Advance at most `records` row, nested-row or phase-transition units. The board header
     /// includes its independently bounded stackup; large accepted nets and history lists yield
     /// between their members rather than counting their entire collection as a single unit.
