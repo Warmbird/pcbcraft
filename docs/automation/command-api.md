@@ -68,7 +68,11 @@ Without references or unevaluated keywords, the rules are:
   included), a bound loosened, a `pattern`, `format`, `const`, `multipleOf`
   or `uniqueItems` dropped, `additionalProperties`, `items` or `propertyNames`
   loosened, `anyOf` alternatives appended, a `$defs` or `definitions` entry
-  added, `examples` changed, or an equal-length `prefixItems` child loosened;
+  added, `examples` changed, or an equal-length `prefixItems` child loosened.
+  A new `if`/`then` pair without `else` is also compatible on an object if
+  the guard cannot match an old input: it requires a property the old closed
+  schema excluded (directly or in every `anyOf` alternative), or tests an old
+  required enum property exclusively for new values;
 - breaking otherwise: a command or parameter removed, a parameter newly
   required, enum values removed, a type narrowed or added, a bound tightened or
   added, a `pattern`, `format`, `const` or `multipleOf` added or changed, a
@@ -79,7 +83,7 @@ Without references or unevaluated keywords, the rules are:
   accepted unknown names (a call may already pass that name with another
   value), a changed `prefixItems` length or a tightened child, any `oneOf`
   change (a value may then match two alternatives), any
-  change under a keyword compared as a whole (`not`, `allOf`, `$ref`, `if`,
+  other change under a keyword compared as a whole (`not`, `allOf`, `$ref`, `if`,
   `then`, `else`, `patternProperties`, `dependentRequired`,
   `dependentSchemas`, `dependencies`), and any change under a keyword without
   a rule.

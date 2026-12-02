@@ -315,10 +315,14 @@ fn board_multi_unit_saved_policy_is_scope_invariant() {
 fn annotation_source_options_describe_the_runtime_combinations() {
     let schema = options::schema();
     assert_eq!(schema["properties"]["source"]["default"], "schematic");
-    for key in ["side", "prefix_starts"] {
-        assert!(schema["properties"][key]["description"].as_str().unwrap().contains("Requires source: board"));
-    }
-    assert_eq!(schema["properties"]["origin"]["description"], "Omit when source is board.");
+    assert_eq!(schema["if"], json!({"anyOf":[{"required":["source"]},{"required":["side"]},{"required":["prefix_starts"]}]}));
+    assert_eq!(
+        schema["then"],
+        json!({
+            "required":["source"], "if":{"properties":{"source":{"const":"board"}}},
+            "then":{"not":{"required":["origin"]}}, "else":{"not":{"anyOf":[{"required":["side"]},{"required":["prefix_starts"]}]}}
+        })
+    );
     let examples = schema["examples"].as_array().unwrap();
     let mut session = fixture(&[]);
     for (opts, board) in [
@@ -334,15 +338,22 @@ fn annotation_source_options_describe_the_runtime_combinations() {
     for example in examples {
         assert!(session.execute(PREVIEW, &json!({"options":example})).is_ok(), "{example}");
     }
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
     for opts in [
         json!({"side":"top"}),
         json!({"prefix_starts":{"R":100}}),
+        json!({"side":"top","prefix_starts":{"R":100}}),
         json!({"source":"schematic","side":"bottom"}),
         json!({"source":"schematic","prefix_starts":{"R":100}}),
         json!({"source":"board","origin":"designator"}),
         json!({"source":"board","origin":"part_center"}),
     ] {
         assert!(matches!(session.execute(PREVIEW, &json!({"options":opts})), Err(CommandError::InvalidParams(_))), "{opts}");
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.undo.len(), session.redo.len()), history);
     }
 }
 

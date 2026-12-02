@@ -1062,6 +1062,36 @@ fn reshape_shove_limit_is_compatible_with_plain_reshape() {
     }
 }
 
+/// Compare the published schematic options to the live annotation command. A closed base that
+/// permits even one guard alternative must not be classified as disjoint.
+#[test]
+fn board_annotation_preserves_the_closed_schematic_options_contract() {
+    let id = "annotate.preview";
+    let current = contract_of(&crate::command(id).unwrap().to_json());
+    let mut old = current.clone();
+    let options = &mut old["params"]["properties"]["options"];
+    *options = json!({"type":"object","additionalProperties":false,"properties":{
+        "order":{"type":"string","default":"across_then_down","enum":["across_then_down","across_then_up","up_then_across","down_then_across"]},
+        "origin":{"type":"string","default":"part_center","enum":["part_center","designator"]},
+        "renumber_unlocked":{"type":"boolean","default":false},
+        "sheets":{"type":"object","maxProperties":64,"propertyNames":{"format":"uuid"},"additionalProperties":{
+            "type":"object","additionalProperties":false,"properties":{
+                "start":{"type":"integer","minimum":1,"maximum":1000000},"suffix":{"type":"string","maxLength":32}
+            }
+        }}
+    }});
+    let changes = compare(id, &old, &current);
+    assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+
+    let mut open = old.clone();
+    open["params"]["properties"]["options"]["additionalProperties"] = json!(true);
+    old["params"]["properties"]["options"]["properties"]["prefix_starts"] = json!({});
+    for allows_board_option in [open, old] {
+        let changes = compare(id, &allows_board_option, &current);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.properties.options.if:")), "{changes:?}");
+    }
+}
+
 /// Adding an `if`/`then` (without `else`) whose condition matches only values absent from the
 /// old schema's required property enum is compatible, whereas matching an old value, adding an
 /// `else`, or lacking an object/required enum guard remains breaking.

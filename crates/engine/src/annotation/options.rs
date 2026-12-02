@@ -71,8 +71,9 @@ pub(crate) fn schema() -> Value {
     json!({"type":"object", "additionalProperties":false,
         "description":"Omitting source selects schematic ordering. Side and prefix_starts require source: board; origin is accepted only for schematic ordering.",
         "examples":[{}, {"source":"schematic","origin":"designator"}, {"source":"board","side":"top","prefix_starts":{"R":100}}],
-        "if":{"required":["source"]},
+        "if":{"anyOf":[{"required":["source"]},{"required":["side"]},{"required":["prefix_starts"]}]},
         "then":{
+            "required":["source"],
             "if":{"properties":{"source":{"const":"board"}}},
             "then":{"not":{"required":["origin"]}},
             "else":{"not":{"anyOf":[{"required":["side"]},{"required":["prefix_starts"]}]}}

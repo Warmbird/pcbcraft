@@ -210,7 +210,7 @@ const UPPER_BOUNDS: &[&str] = &["maximum", "exclusiveMaximum", "maxLength", "max
 /// more or less depends on the schema around it (`not` inverts, `dependentRequired` and the other
 /// dependency maps tie parameters together, `$ref` points elsewhere). The sole exception is an
 /// added `if`/`then` pair (no `else`) whose guard excludes all old inputs (see
-/// `is_new_variant_if_then` and [`compare`]).
+/// `is_disjoint_if_then` and [`compare`]).
 const WHOLE: &[&str] = &["not", "allOf", "$ref", "if", "then", "else", "patternProperties", "dependentRequired", "dependentSchemas", "dependencies"];
 /// Restrictions: dropping one accepts more; adding or changing one may refuse a valid call.
 const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
@@ -255,8 +255,8 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 /// - `prefixItems`: compared item by item; a changed length is breaking.
 /// - `examples`: an annotation, so compatible.
 /// - `if`/`then`/`else`: adding `if` and `then` together with no `else` is compatible for an
-///   object schema if the guard requires a name excluded by the old closed schema or restricts
-///   an old required enum property to new values. Other changes are breaking.
+///   object schema if the guard requires a name excluded by the old closed schema (directly or
+///   in every `anyOf` branch), or restricts an old required enum property to new values. Other changes are breaking.
 /// - `not`, `allOf`, `$ref`, `patternProperties`, `dependentRequired`, `dependentSchemas`,
 ///   `dependencies`: compared as a whole; any change is breaking.
 /// - any other keyword: any change is breaking, because the classifier cannot tell.
@@ -370,7 +370,7 @@ fn is_disjoint_if_then(old: &Map<String, Value>, new: &Map<String, Value>, close
     if old.contains_key("if") || old.contains_key("then") || old.contains_key("else") || new.contains_key("else") {
         return false;
     }
-    let (Some(Value::Object(if_obj)), Some(_)) = (new.get("if"), new.get("then")) else {
+    let (Some(guard @ Value::Object(if_obj)), Some(_)) = (new.get("if"), new.get("then")) else {
         return false;
     };
     if old.get("type").and_then(Value::as_str) != Some("object") {
@@ -379,11 +379,15 @@ fn is_disjoint_if_then(old: &Map<String, Value>, new: &Map<String, Value>, close
     let Some(old_props) = old.get("properties").and_then(Value::as_object) else {
         return false;
     };
-    if closed
-        && if_obj
+    let requires_excluded_name = |guard: &Value| {
+        guard
             .get("required")
             .and_then(Value::as_array)
             .is_some_and(|names| names.iter().filter_map(Value::as_str).any(|name| !old_props.contains_key(name)))
+    };
+    if closed
+        && (requires_excluded_name(guard)
+            || if_obj.get("anyOf").and_then(Value::as_array).is_some_and(|branches| branches.iter().all(requires_excluded_name)))
     {
         return true;
     }

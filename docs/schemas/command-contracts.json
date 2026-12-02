@@ -40,8 +40,22 @@
               }
             ],
             "if": {
-              "required": [
-                "source"
+              "anyOf": [
+                {
+                  "required": [
+                    "source"
+                  ]
+                },
+                {
+                  "required": [
+                    "side"
+                  ]
+                },
+                {
+                  "required": [
+                    "prefix_starts"
+                  ]
+                }
               ]
             },
             "properties": {
@@ -146,6 +160,9 @@
                   }
                 }
               },
+              "required": [
+                "source"
+              ],
               "then": {
                 "not": {
                   "required": [
