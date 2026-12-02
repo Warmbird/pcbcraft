@@ -80,6 +80,13 @@ they return `cap_exceeded` rather than truncating rows or group lists. Use a
 narrower field value pattern. The live reply, including its envelope, must also
 fit the existing 16 MiB transport limit.
 
+A separate scan budget applies even when there are no matches: 131,072 units
+per query. Visiting a part costs one unit; inspecting an optional field costs
+one plus the byte length of its name. On finding the named field, the query
+charges the full UTF-8 byte length of its value before matching it. Exceeding
+this budget returns `cap_exceeded` with no partial result. Narrowing the
+pattern can reduce output size but does not reduce this input charge.
+
 The query is a preview only. It returns the unchanged `revision` and saves no
 filter, history step or dirty state. To apply a reviewed match, send its
 `part_instance` and its `groups` plus the new group to `part_instances.set_groups`,

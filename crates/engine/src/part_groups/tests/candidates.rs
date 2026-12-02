@@ -258,6 +258,34 @@ fn dense_field_preview_refuses_without_partial_memberships() {
     assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
 }
 
+/// A sparse result and an empty result fit exactly, then both refuse when one more
+/// UTF-8 byte must be matched. No partial row or edit escapes the refusal.
+#[test]
+fn sparse_field_previews_respect_the_input_budget() {
+    let (mut s, parts) = parts(64, false);
+    let prefix = "Ω".repeat(1021);
+    for (idx, part) in parts.iter().enumerate() {
+        let value = format!("{prefix}{}", if idx == 0 { 'a' } else { 'b' });
+        set_fields(&mut s, part, &[("Tag", &value)]);
+    }
+    // Each part costs 1 + (1 + 3) + 2,043 units: 64 parts exhaust the budget exactly.
+    let sparse = json!({"field":"Tag","pattern":"*a"});
+    let none = json!({"field":"Tag","pattern":"*c"});
+    let result = s.execute(FIND_GROUP_CANDIDATES, &sparse).unwrap();
+    assert_eq!(result["candidates"], json!([{"part_instance":parts[0],"value":format!("{prefix}a"),"groups":[]}]));
+    assert_eq!(s.execute(FIND_GROUP_CANDIDATES, &none).unwrap()["candidates"], json!([]));
+
+    set_fields(&mut s, parts.last().unwrap(), &[("Tag", &format!("{prefix}bb"))]);
+    let before = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len(), s.redo.len());
+    for params in [sparse, none] {
+        let err = s.execute(FIND_GROUP_CANDIDATES, &params).unwrap_err();
+        assert!(matches!(err, CapExceeded(ref message) if message.contains("field scan budget")), "{err}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+    }
+}
+
 /// A prefix selects one hundred of a thousand rows; an alternating-star pattern at the length
 /// limit consumes the full shared suffix on every row and returns the complete selection.
 #[test]

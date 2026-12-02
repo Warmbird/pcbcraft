@@ -22,6 +22,10 @@ pub(crate) fn validate_field(field: &str) -> Result<(), String> {
 /// Bound synchronous result preparation independently of the larger live transport limit.
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 
+/// Bound synchronous input work even when the glob produces no rows. UTF-8 byte lengths
+/// upper-bound scalar comparisons and are available without walking the strings.
+const MAX_SCAN_UNITS: usize = 128 * 1024;
+
 impl Session {
     /// List every part instance whose optional field named exactly `field` has a value matching
     /// the case-sensitive `pattern`, with its current complete explicit group set, in part-instance
@@ -36,11 +40,27 @@ impl Session {
         let mut result = json!({"revision":self.revision(),"field":field,"pattern":pattern,"candidates":[]});
         let mut bytes = result.to_string().len();
         let mut rows = Vec::new();
+        let mut remaining = MAX_SCAN_UNITS;
+        let mut charge = |units: usize| -> Result<(), CommandError> {
+            remaining =
+                remaining.checked_sub(units).ok_or_else(|| CommandError::CapExceeded("Candidate preview exceeds its field scan budget.".into()))?;
+            Ok(())
+        };
         for (key, part) in project.part_instance_map().iter() {
             // Even `*` requires the named optional field to exist.
-            let Some(value) = part.metadata.fields.values().find(|entry| entry.name == field && glob.matches(&entry.value)) else { continue };
+            charge(1)?;
+            let mut selected = None;
+            for entry in part.metadata.fields.values() {
+                charge(1 + entry.name.len())?;
+                if entry.name == field {
+                    charge(entry.value.len())?;
+                    selected = glob.matches(&entry.value).then_some(&entry.value);
+                    break; // Optional field names are unique within a part.
+                }
+            }
+            let Some(value) = selected else { continue };
             let groups = project.part_group_memberships().groups_of(*key);
-            let row = json!({"part_instance":part_instance_address(*key),"value":value.value,"groups":[]});
+            let row = json!({"part_instance":part_instance_address(*key),"value":value,"groups":[]});
             // Count the escaped row and its comma. Each canonical UUID inside [] adds
             // 38 bytes (36 ASCII plus quotes), with a comma between consecutive IDs.
             bytes += usize::from(!rows.is_empty()) + row.to_string().len() + groups.len() * 38 + groups.len().saturating_sub(1);
