@@ -363,6 +363,14 @@ same historical records.
 
 ### Current board records
 
+Boards with standalone silkscreen text use `pcbcraft-board/65`. A text
+drawing uses one point as its anchor, a physical `stroke_nm`, and an open,
+unfilled graphic on a silkscreen layer. Its `text` record contains the
+single-line content, nominal height and width in nanometers, counterclockwise
+rotation in millidegrees, horizontal and vertical justification, and a
+mirror flag. Format 65 also accepts keepouts, zone holes, and earlier
+board records.
+
 Normal board saves and packed exports use `pcbcraft-board/59`, even when
 no zones are present. Board-local Pad Properties use `pcbcraft-board/60`
 and store a `pad_overrides` object on each affected footprint, keyed by its
@@ -370,7 +378,7 @@ physical pad number. Reset removes the override and retains the board's format.
 Boards with a pinned [fabrication profile](fabrication-profiles.md#project-pinning-and-board-adoption)
 use `pcbcraft-board/79` and a required `fabrication_profile` object (`profile`,
 `revision` and 64-character lowercase SHA-256 `digest`), while keeping all
-`pcbcraft-board/64` records optional. Projects carrying pinned fabrication profiles
+`pcbcraft-board/65` records optional. Projects carrying pinned fabrication profiles
 or fabrication-profile revision watermarks use `pcbcraft-project/72` and a required
 nonempty `fabrication_profiles` catalog, while keeping all `pcbcraft-project/68`
 records optional. Projects and boards without fabrication profiles remain on their

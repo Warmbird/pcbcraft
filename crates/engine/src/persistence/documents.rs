@@ -128,6 +128,7 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
+pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 /// Board document format carrying a pinned fabrication profile reference and digest.
 pub const FABRICATION_PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/79";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -1146,12 +1147,17 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if supports_fabrication_profile != board.fabrication_profile.is_some() {
         return Err("board.json: fabrication_profile requires board format 79, and format 79 requires fabrication_profile".into());
     }
-    let supports_pour_keepouts = supports_fabrication_profile || board.format == POUR_KEEPOUT_BOARD_FORMAT;
+    let supports_text = supports_fabrication_profile || board.format == BOARD_TEXT_FORMAT;
+    let has_text = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some()));
+    if (!supports_text && has_text) || (board.format == BOARD_TEXT_FORMAT && !has_text) {
+        return Err("board.json: text requires board format 65 or later, and format 65 requires a text drawing".into());
+    }
+    let supports_pour_keepouts = supports_text || board.format == POUR_KEEPOUT_BOARD_FORMAT;
     if (!supports_pour_keepouts && board.pour_keepouts.is_some())
-        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && board.pour_keepouts.as_ref().is_none_or(Vec::is_empty))
+        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && board.pour_keepouts.is_none())
         || board.pour_keepouts.as_ref().is_some_and(Vec::is_empty)
     {
-        return Err("board.json: a nonempty pour_keepouts array requires board format 64, and format 64 requires a pour keepout".into());
+        return Err("board.json: a nonempty pour_keepouts array requires board format 64 or later, and format 64 requires a pour keepout".into());
     }
     let supports_zone_holes = supports_pour_keepouts || board.format == ZONE_HOLES_BOARD_FORMAT;
     let supports_filled = supports_zone_holes || board.format == FILLED_DRAWING_BOARD_FORMAT;
@@ -1482,6 +1488,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let setup = match (board.format.as_str(), board.setup) {
         (
             FABRICATION_PROFILE_BOARD_FORMAT
+            | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
@@ -1495,6 +1502,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ) => Some(decode_setup(&value, false)?),
         (
             FABRICATION_PROFILE_BOARD_FORMAT
+            | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
@@ -3371,6 +3379,8 @@ impl BoardChecks {
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
         if board.fabrication_profile.is_some() {
             FABRICATION_PROFILE_BOARD_FORMAT
+        } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
+            BOARD_TEXT_FORMAT
         } else if !board.pour_keepouts.is_empty() {
             POUR_KEEPOUT_BOARD_FORMAT
         } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
