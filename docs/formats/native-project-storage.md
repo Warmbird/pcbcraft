@@ -420,8 +420,9 @@ restores `pcbcraft-board/60`. Clearing the catalog restores the format selected 
 the remaining board records (59–65). A board may hold up to
 64 profiles with up to 64 signal rows each. Profile and layer IDs use non-nil
 hyphenated UUIDs. Profile IDs are unique on the board; trimmed names of 1–80
-Unicode characters are unique without regard to case and cannot contain control
-characters. Profiles and layer rows are written in stable ID order.
+Unicode characters must be distinct after Unicode default case folding (for
+example, `Σ` and `ς` collide) and cannot contain control characters. The
+original spelling is stored. Profiles and layer rows are written in stable ID order.
 
 `target` stores `mode` (`single_ended` or `differential`),
 `nominal_milliohm`, and `tolerance_milliohm` independently of layer geometry.

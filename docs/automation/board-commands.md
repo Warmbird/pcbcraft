@@ -122,8 +122,9 @@ characters per name (trimmed, no control characters), and 1–100,000,000 nm for
 declared width and gap. Use non-nil hyphenated UUIDs for profiles and layers.
 Targets and dimensions require integer JSON tokens: write `50000`, not `50000.0`
 or `5e4`, even though JSON Schema classifies those values as integers. The
-engine also checks case-insensitive name and UUID uniqueness, the positive
-nonoverflowing target range and physical layer order.
+engine also checks that names are unique after Unicode default case folding,
+UUIDs are unique, the target range is positive without overflow, and reference
+layers are on the declared side of the signal layer.
 
 `dry_run: true` returns `revision`, `changed`, `before`, and `after` without
 editing. Apply returns `revision` and `changed`, replaces the catalog in one

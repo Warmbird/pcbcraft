@@ -116,6 +116,26 @@ fn malformed_or_foreign_records_never_partially_replace_the_catalog() {
 }
 
 #[test]
+fn catalog_names_use_unicode_case_folding_without_changing_stored_spelling() {
+    let (mut session, _, mut records) = fixture();
+    records[0]["name"] = json!("Straße");
+    records[1]["name"] = json!("ς");
+    set(&mut session, &records).unwrap();
+    let before = session.inspect();
+    let names: Vec<_> = session.project().unwrap().impedance_profiles().iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["ς", "Straße"]);
+    for (left, right) in [("Σ", "ς"), ("Straße", "STRASSE"), ("Proﬁle 1", "Profile 1")] {
+        records[0]["name"] = json!(left);
+        records[1]["name"] = json!(right);
+        for dry_run in [true, false] {
+            let request = json!({"profiles":records,"expected_revision":session.revision(),"dry_run":dry_run});
+            assert!(session.execute(SET, &request).unwrap_err().to_string().contains("unique"));
+            assert_eq!(session.inspect(), before);
+        }
+    }
+}
+
+#[test]
 fn board_setup_cannot_move_a_declared_reference_to_the_wrong_side() {
     let (mut s, _, records) = fixture();
     set(&mut s, &records).unwrap();

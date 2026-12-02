@@ -91,6 +91,12 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Comparison key for catalog uniqueness and for choosing an unused editor default.
+    /// Keep the original spelling in the record; do not normalize accents or whitespace.
+    pub fn name_key(name: &str) -> String {
+        unicase::UniCase::new(name).to_folded_case()
+    }
+
     /// Start a target-only draft with a fresh stable identity and no layer declarations.
     pub fn new_target(name: String, target: Target) -> Result<Self, CommandError> {
         Ok(Self { id: crate::fresh_id()?, name, target, layers: Vec::new() })
@@ -182,7 +188,7 @@ pub(crate) fn validate(profiles: &[Profile], setup: Option<&BoardSetup>) -> Resu
             || name.trim() != name
             || name.chars().count() > MAX_NAME
             || name.chars().any(char::is_control)
-            || !names.insert(name.to_lowercase())
+            || !names.insert(Profile::name_key(name))
         {
             return Err(format!("impedance profile names must be unique, with 1 to {MAX_NAME} characters and no padding or controls"));
         }

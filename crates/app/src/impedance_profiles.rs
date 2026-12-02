@@ -1,5 +1,9 @@
 //! Designer editor for board-owned target declarations (not an impedance solver).
-use std::time::Duration;
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    ops::Range,
+    time::Duration,
+};
 
 use pcbcraft_engine::{
     CommandError, Session,
@@ -23,12 +27,30 @@ pub(super) struct Draft {
     board: BoardTarget,
     opening: u64,
     revision: u64,
-    copper: Vec<(Uuid, String)>,
+    copper: CopperLayers,
     profiles: Vec<Profile>,
     selected: usize,
     pending: Queue<ProfileJob>,
     notice: Option<String>,
     error: Option<String>,
+}
+
+/// The physical order and ID index stay fixed for the lifetime of a captured draft.
+#[derive(Debug)]
+struct CopperLayers {
+    ordered: Vec<(Uuid, String)>,
+    positions: HashMap<Uuid, usize>,
+}
+
+impl CopperLayers {
+    fn new(ordered: Vec<(Uuid, String)>) -> Self {
+        let positions = ordered.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+        Self { ordered, positions }
+    }
+
+    fn label(&self, current: Option<Uuid>, range: &Range<usize>) -> &str {
+        current.map_or("None", |id| self.positions.get(&id).filter(|i| range.contains(i)).map_or("Not on this side", |&i| &self.ordered[i].1))
+    }
 }
 
 impl Draft {
@@ -45,13 +67,15 @@ impl Draft {
             board,
             opening: session.history_root_revision(),
             revision: session.revision(),
-            copper: setup
-                .copper_stack()
-                .filter_map(|row| {
-                    let index = setup.layers().binary_search_by_key(&row.layer, |layer| layer.id).ok()?;
-                    Some((row.layer, setup.layers()[index].name.clone()))
-                })
-                .collect(),
+            copper: CopperLayers::new(
+                setup
+                    .copper_stack()
+                    .filter_map(|row| {
+                        let index = setup.layers().binary_search_by_key(&row.layer, |layer| layer.id).ok()?;
+                        Some((row.layer, setup.layers()[index].name.clone()))
+                    })
+                    .collect(),
+            ),
             profiles: project.impedance_profiles().to_vec(),
             selected: 0,
             pending: Queue::default(),
@@ -75,9 +99,10 @@ impl Draft {
     }
 
     fn add(&mut self) -> Result<(), String> {
+        let names: BTreeSet<_> = self.profiles.iter().map(|p| Profile::name_key(&p.name)).collect();
         let name = (1..=impedance::MAX_PROFILES)
             .map(|i| format!("Profile {i}"))
-            .find(|name| !self.profiles.iter().any(|profile| profile.name.eq_ignore_ascii_case(name)))
+            .find(|name| !names.contains(&Profile::name_key(name)))
             .ok_or("No unused default profile name")?;
         let profile = Profile::new_target(name, Target { mode: Mode::SingleEnded, nominal_milliohm: 50_000, tolerance_milliohm: 5_000 })
             .map_err(|error| error.to_string())?;
@@ -86,7 +111,8 @@ impl Draft {
         Ok(())
     }
 
-    fn fields(&mut self, ui: &mut egui::Ui) {
+    fn fields(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
         ui.horizontal(|ui| {
             let label = self.profiles.get(self.selected).map_or("No profiles", |p| p.name.as_str());
             egui::ComboBox::from_id_salt("impedance-profile")
@@ -99,17 +125,21 @@ impl Draft {
                 .response
                 .on_hover_text(label);
             if ui.add_enabled(self.profiles.len() < impedance::MAX_PROFILES, egui::Button::new("Add profile")).clicked() {
-                self.error = self.add().err();
+                match self.add() {
+                    Ok(()) => changed = true,
+                    Err(error) => self.error = Some(error),
+                }
             }
             if ui.add_enabled(!self.profiles.is_empty(), egui::Button::new("Remove profile")).clicked() {
                 self.profiles.remove(self.selected);
+                changed = true;
                 self.selected = self.selected.min(self.profiles.len().saturating_sub(1));
             }
         });
-        let Some(profile) = self.profiles.get_mut(self.selected) else { return };
+        let Some(profile) = self.profiles.get_mut(self.selected) else { return changed };
         ui.horizontal(|ui| {
             let label = ui.label("Profile name");
-            ui.text_edit_singleline(&mut profile.name).labelled_by(label.id);
+            changed |= ui.text_edit_singleline(&mut profile.name).labelled_by(label.id).changed();
         });
         let previous_mode = profile.target.mode;
         ui.horizontal(|ui| {
@@ -117,6 +147,7 @@ impl Draft {
             ui.selectable_value(&mut profile.target.mode, Mode::Differential, "Differential");
         });
         if previous_mode != profile.target.mode {
+            changed = true;
             for row in &mut profile.layers {
                 if let Some(dims) = &mut row.dimensions {
                     dims.gap_nm = (profile.target.mode == Mode::Differential).then_some(150_000);
@@ -124,14 +155,15 @@ impl Draft {
             }
         }
         ui.horizontal(|ui| {
-            number(ui, "Nominal (mΩ)", &mut profile.target.nominal_milliohm, 1..=u32::MAX);
-            number(ui, "Tolerance (mΩ)", &mut profile.target.tolerance_milliohm, 0..=u32::MAX / 2);
+            changed |= number(ui, "Nominal (mΩ)", &mut profile.target.nominal_milliohm, 1..=u32::MAX);
+            changed |= number(ui, "Tolerance (mΩ)", &mut profile.target.tolerance_milliohm, 0..=u32::MAX / 2);
         });
-        let used: std::collections::BTreeSet<_> = profile.layers.iter().map(|row| row.signal).collect();
-        let next = self.copper.iter().find(|(id, _)| !used.contains(id)).map(|(id, _)| *id);
+        let used: HashSet<_> = profile.layers.iter().map(|row| row.signal).collect();
+        let next = self.copper.ordered.iter().find(|(id, _)| !used.contains(id)).map(|(id, _)| *id);
         if let Some(signal) = next.filter(|_| profile.layers.len() < impedance::MAX_LAYERS)
             && ui.button("Add signal layer").clicked()
         {
+            changed = true;
             profile.layers.push(Layer { signal, reference_above: None, reference_below: None, dimensions: None });
         }
         egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
@@ -141,13 +173,14 @@ impl Draft {
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         let mut signal = Some(row.signal);
-                        layer_choice(ui, "Signal", &mut signal, &self.copper, false);
+                        let count = self.copper.ordered.len();
+                        changed |= layer_choice(ui, "Signal", &mut signal, &self.copper, 0..count, false);
                         if let Some(signal) = signal {
                             row.signal = signal;
                         }
-                        let position = self.copper.iter().position(|(id, _)| *id == row.signal).unwrap_or(0);
-                        layer_choice(ui, "Above", &mut row.reference_above, &self.copper[..position], true);
-                        layer_choice(ui, "Below", &mut row.reference_below, self.copper.get(position + 1..).unwrap_or_default(), true);
+                        let position = self.copper.positions.get(&row.signal).copied();
+                        changed |= layer_choice(ui, "Above", &mut row.reference_above, &self.copper, 0..position.unwrap_or(0), true);
+                        changed |= layer_choice(ui, "Below", &mut row.reference_below, &self.copper, position.map_or(count, |i| i + 1)..count, true);
                         if ui.button("Remove layer").clicked() {
                             remove = Some(i);
                         }
@@ -155,13 +188,14 @@ impl Draft {
                     ui.horizontal_wrapped(|ui| {
                         let mut has_dimensions = row.dimensions.is_some();
                         if ui.checkbox(&mut has_dimensions, "Declare dimensions").changed() {
+                            changed = true;
                             row.dimensions = has_dimensions
                                 .then_some(Dimensions { width_nm: 150_000, gap_nm: (profile.target.mode == Mode::Differential).then_some(150_000) });
                         }
                         if let Some(dims) = &mut row.dimensions {
-                            number(ui, "Width (nm)", &mut dims.width_nm, 1..=impedance::MAX_DIMENSION_NM);
+                            changed |= number(ui, "Width (nm)", &mut dims.width_nm, 1..=impedance::MAX_DIMENSION_NM);
                             if let Some(gap) = &mut dims.gap_nm {
-                                number(ui, "Gap (nm)", gap, 1..=impedance::MAX_DIMENSION_NM);
+                                changed |= number(ui, "Gap (nm)", gap, 1..=impedance::MAX_DIMENSION_NM);
                             }
                         }
                     });
@@ -169,32 +203,35 @@ impl Draft {
             }
             if let Some(i) = remove {
                 profile.layers.remove(i);
+                changed = true;
             }
         });
+        changed
     }
 }
 
-fn number(ui: &mut egui::Ui, label: &str, value: &mut u32, range: std::ops::RangeInclusive<u32>) {
+fn number(ui: &mut egui::Ui, label: &str, value: &mut u32, range: std::ops::RangeInclusive<u32>) -> bool {
     let label = ui.label(label);
-    ui.add(egui::DragValue::new(value).range(range)).labelled_by(label.id);
+    ui.add(egui::DragValue::new(value).range(range)).labelled_by(label.id).changed()
 }
 
-fn layer_choice(ui: &mut egui::Ui, caption: &str, current: &mut Option<Uuid>, layers: &[(Uuid, String)], optional: bool) {
+fn layer_choice(ui: &mut egui::Ui, caption: &str, current: &mut Option<Uuid>, layers: &CopperLayers, range: Range<usize>, optional: bool) -> bool {
     ui.label(caption);
-    let label = current.as_ref().map_or("None", |id| layers.iter().find(|(layer, _)| layer == id).map_or("Not on this side", |(_, name)| name));
-    let label = label.to_owned();
+    let before = *current;
+    let label = layers.label(before, &range);
     egui::ComboBox::from_id_salt(caption)
-        .selected_text(&label)
+        .selected_text(label)
         .show_ui(ui, |ui| {
             if optional {
                 ui.selectable_value(current, None, "None");
             }
-            for (id, name) in layers {
+            for (id, name) in &layers.ordered[range] {
                 ui.selectable_value(current, Some(*id), name).on_hover_text(name);
             }
         })
         .response
         .on_hover_text(label);
+    before != *current
 }
 
 impl PcbApp {
@@ -228,10 +265,9 @@ impl PcbApp {
         let mut cancel = false;
         let closing = shell::dialog(ctx, "impedance_profiles", "Impedance Profiles", |ui| {
             ui.label("Board-owned target declarations. No calculation or electrical verification.");
-            let previous_profiles = draft.profiles.clone();
-            ui.add_enabled_ui(current && !draft.pending.busy(), |ui| draft.fields(ui));
-            if draft.profiles != previous_profiles {
+            if ui.add_enabled_ui(current && !draft.pending.busy(), |ui| draft.fields(ui)).inner {
                 draft.notice = None;
+                draft.error = None;
             }
             if !current {
                 ui.label(shell::error("Board changed. Close and reopen this editor."));
@@ -308,5 +344,27 @@ impl PcbApp {
             ctx.request_repaint_after(Duration::from_millis(8));
         }
         self.dialog = Dialog::ImpedanceProfiles(draft);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_labels_follow_physical_order_and_exclude_the_signal() {
+        // Reverse UUID order to ensure lookup positions come from the captured stack.
+        let layers = CopperLayers::new((1..=64).rev().map(|i| (Uuid::from_u128(i), format!("Copper {i}"))).collect());
+        for (i, (id, name)) in layers.ordered.iter().enumerate() {
+            assert_eq!(layers.label(Some(*id), &(0..64)), name);
+            assert_eq!(layers.label(Some(*id), &(0..i)), "Not on this side");
+            assert_eq!(layers.label(Some(*id), &(i + 1..64)), "Not on this side");
+            if i > 0 {
+                let (above, label) = &layers.ordered[i - 1];
+                assert_eq!(layers.label(Some(*above), &(0..i)), label);
+            }
+        }
+        assert_eq!(layers.label(None, &(0..0)), "None");
+        assert_eq!(layers.label(Some(Uuid::nil()), &(0..64)), "Not on this side");
     }
 }
