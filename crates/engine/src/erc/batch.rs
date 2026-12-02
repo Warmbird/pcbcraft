@@ -288,6 +288,7 @@ async fn collect<'a>(
     meter: &Meter,
     contacts: &mut Contacts<'a>,
     index: &mut no_connect::PinConnectivity,
+    objects: &mut floating::Scratch,
 ) -> Report {
     contacts.build(project, index, meter).await;
     let mut rules = Vec::new();
@@ -321,7 +322,7 @@ async fn collect<'a>(
                 contacts.wire_findings(project, &mut report, meter).await;
                 RuleResult::NoConnectCheck(report)
             }
-            RuleKind::Floating(kind) => floating::evaluate(&project, revision, kind, &meter).await,
+            RuleKind::Floating(kind) => floating::evaluate(project, revision, kind, meter, &contacts.sheets, objects).await,
             RuleKind::ConnectedPin => {
                 let mut findings = Vec::new();
                 let mut total_findings = 0;
@@ -352,14 +353,16 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
     // skips all remaining evaluation, but cannot bypass retirement of the entries already built.
     let mut index = no_connect::PinConnectivity::default();
     let mut contacts = Contacts::default();
+    let mut objects = floating::Scratch::default();
     let report = {
-        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut contacts, &mut index));
+        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut contacts, &mut index, &mut objects));
         poll_fn(|cx| if meter.discard.load(Ordering::Relaxed) { Poll::Ready(None) } else { work.as_mut().poll(cx).map(Some) }).await
     };
     meter.stage.store(2 + RULES.len(), Ordering::Relaxed);
     loop {
         meter.visit().await;
-        if !(index.retire_one()
+        if !(objects.retire_one()
+            || index.retire_one()
             || contacts.sheets.pop_first().is_some()
             || contacts.local.pop_first().is_some()
             || contacts.by_number.pop_first().is_some()

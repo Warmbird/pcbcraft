@@ -735,6 +735,42 @@ fn hierarchical_erc_steps_index_and_probe_each_child_once() {
     assert_eq!(text(&job.take_report().unwrap()), text(&run(s.project().unwrap(), s.revision())));
 }
 
+#[test]
+fn discarding_during_label_indexing_retires_partial_object_maps_incrementally() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for i in 0..64 {
+        s.apply(
+            crate::net_labels::ADD,
+            &json!({"name":format!("L{i}"),"style":"local","x_nm":i * 2_540_000,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let release = |advance| {
+        let mut job = s.prepare_erc(&json!({})).unwrap();
+        while job.progress().stage != FLOATING_NET_LABEL.title {
+            assert!(!job.step(1));
+        }
+        assert!(!job.step(advance));
+        assert_eq!(job.progress().stage, FLOATING_NET_LABEL.title);
+        job.discard();
+        let mut retired = 0;
+        loop {
+            batch::OBSERVED.set(0);
+            let done = job.step(1);
+            assert!(batch::OBSERVED.get() <= 1);
+            retired += batch::OBSERVED.get();
+            if done {
+                break;
+            }
+        }
+        assert!(job.take_report().is_none());
+        retired
+    };
+    // The extra 32 labels each populate a position and a candidate entry.
+    assert_eq!(release(33) - release(1), 64);
+}
+
 /// A cold wide part, populated wire ends and their junction findings all yield between
 /// input records, including during setup. Cancel after work starts, not merely before it.
 #[test]

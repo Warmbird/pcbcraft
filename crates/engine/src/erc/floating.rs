@@ -22,7 +22,8 @@ fn finish<T>(future: impl Future<Output = T>) -> T {
     }
 }
 pub(super) fn synchronous(project: &Project, revision: u64, kind: ObjectKind) -> RuleResult {
-    finish(evaluate(project, revision, kind, &Meter::unlimited()))
+    let sheets = project.sheets.iter().enumerate().map(|(i, sheet)| (sheet.sheet_id, i)).collect();
+    finish(evaluate(project, revision, kind, &Meter::unlimited(), &sheets, &mut Scratch::default()))
 }
 
 type Rows = BTreeMap<(i64, i64), i64>;
@@ -114,13 +115,45 @@ impl ObjectFindingsReport {
     }
 }
 
-pub(super) async fn evaluate(project: &Project, revision: u64, kind: ObjectKind, meter: &Meter) -> RuleResult {
-    let mut report = ObjectFindingsReport { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
-    let mut by_id = BTreeMap::new();
-    for sheet in project.sheets.iter() {
-        meter.visit().await;
-        by_id.insert(sheet.sheet_id, sheet);
+/// Keep sheet-sized indexes outside the interruptible evaluation future. Discarding
+/// loop cursors must not drop a whole sheet's maps in the editor's first retirement poll.
+#[derive(Default)]
+pub(super) struct Scratch {
+    pos: BTreeMap<WireEndpoint, Point>,
+    contacts: BTreeSet<(i64, i64)>,
+    markers: Markers,
+    candidates: BTreeMap<u64, (WireEndpoint, Point)>,
+    wired: BTreeSet<WireEndpoint>,
+    routes: WireContacts,
+    adjacent: BTreeMap<u64, Vec<u64>>,
+    pending: Vec<u64>,
+    anchored: BTreeSet<u64>,
+}
+impl Scratch {
+    pub(super) fn retire_one(&mut self) -> bool {
+        self.pos.pop_first().is_some()
+            || self.contacts.pop_first().is_some()
+            || self.markers.horizontal.pop_first().is_some()
+            || self.markers.vertical.pop_first().is_some()
+            || self.candidates.pop_first().is_some()
+            || self.wired.pop_first().is_some()
+            || self.routes.horizontal.pop_first().is_some()
+            || self.routes.vertical.pop_first().is_some()
+            || self.adjacent.pop_first().is_some()
+            || self.pending.pop().is_some()
+            || self.anchored.pop_first().is_some()
     }
+}
+
+pub(super) async fn evaluate(
+    project: &Project,
+    revision: u64,
+    kind: ObjectKind,
+    meter: &Meter,
+    sheets: &BTreeMap<uuid::Uuid, usize>,
+    scratch: &mut Scratch,
+) -> RuleResult {
+    let mut report = ObjectFindingsReport { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
     for sheet in project.sheets.iter() {
         meter.visit().await;
         if (kind == ObjectKind::Wire && sheet.wires.is_empty())
@@ -143,10 +176,7 @@ pub(super) async fn evaluate(project: &Project, revision: u64, kind: ObjectKind,
             }
         }
         let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
-        let mut pos = BTreeMap::new();
-        let mut contacts = BTreeSet::new();
-        let mut markers = Markers::default();
-        let mut candidates = BTreeMap::new();
+        let Scratch { pos, contacts, markers, candidates, wired, routes, adjacent, pending, anchored } = scratch;
         for label in sheet.net_labels.iter() {
             meter.visit().await;
             if !label.style.contact() {
@@ -194,7 +224,8 @@ pub(super) async fn evaluate(project: &Project, revision: u64, kind: ObjectKind,
         }
         for block in sheet.subsheets.iter() {
             meter.visit().await;
-            if let Some(child) = by_id.get(&block.child) {
+            if let Some(&ci) = sheets.get(&block.child) {
+                let child = &project.sheets[ci];
                 let authored = block.size.unwrap_or(Point { x_nm: 16 * GRID_NM, y_nm: 10 * GRID_NM });
                 let mut size = Point { x_nm: authored.x_nm.max(8 * GRID_NM), y_nm: authored.y_nm.max(6 * GRID_NM) };
                 for label in child.labels.iter() {
@@ -213,11 +244,6 @@ pub(super) async fn evaluate(project: &Project, revision: u64, kind: ObjectKind,
             meter.visit().await;
             pos.insert(WireEndpoint::Junction(id), at);
         }
-        let mut wired = BTreeSet::new();
-        let mut routes = WireContacts::default();
-        let mut adjacent = BTreeMap::<u64, Vec<u64>>::new();
-        let mut pending = Vec::new();
-        let mut anchored = BTreeSet::new();
         for wire in sheet.wires.iter() {
             meter.visit().await;
             let ends = wire.endpoints();
@@ -295,22 +321,10 @@ pub(super) async fn evaluate(project: &Project, revision: u64, kind: ObjectKind,
         }
         loop {
             meter.visit().await;
-            if !(pos.pop_first().is_some()
-                || contacts.pop_first().is_some()
-                || markers.horizontal.pop_first().is_some()
-                || markers.vertical.pop_first().is_some()
-                || wired.pop_first().is_some()
-                || routes.horizontal.pop_first().is_some()
-                || routes.vertical.pop_first().is_some()
-                || adjacent.pop_first().is_some()
-                || anchored.pop_first().is_some())
-            {
+            if !scratch.retire_one() {
                 break;
             }
         }
-    }
-    while by_id.pop_first().is_some() {
-        meter.visit().await;
     }
     RuleResult::ObjectFindings(report)
 }
