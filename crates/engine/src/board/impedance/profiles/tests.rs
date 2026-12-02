@@ -195,7 +195,8 @@ fn command_and_contract_cover_profile_text_uuid_and_integer_tokens() {
         assert!(profile["name"]["pattern"].as_str().is_some_and(|s| s.contains(r"\u00A0")));
         assert!(profile["name"]["not"]["pattern"].is_string());
         assert_eq!(profile["id"]["not"]["const"], json!(Uuid::nil()));
-        assert_eq!(profile["classes"]["items"], profile["id"]);
+        assert_eq!(profile["classes"]["uniqueItems"], true);
+        assert_eq!(profile["classes"]["items"]["not"], profile["id"]["not"]);
         for name in ["signal", "reference_above", "reference_below"] {
             assert_eq!(profile["layers"]["items"]["properties"][name], profile["id"]);
         }
@@ -832,13 +833,15 @@ mod bindings {
     fn invalid_bindings_never_replace_the_catalog() {
         let (mut s, copper, class) = routed();
         let before = s.inspect();
-        let dup_case = json!([class.to_string().to_lowercase(), class.to_string().to_uppercase()]);
+        let id = "deadbeef-0000-4000-8000-000000000001";
         for (classes, expected) in [
             (json!([Uuid::from_u128(77)]), "must exist"),
             (json!([]), "1 to"),
             (json!([Uuid::nil()]), "non-nil"),
             (json!(null), "1 to"),
-            (dup_case, "only one profile"),
+            (json!([id, id]), "only one profile"),
+            (json!([id.to_uppercase()]), "lowercase"),
+            (json!([id, id.to_uppercase()]), "lowercase"),
         ] {
             let mut record = profile(&copper, None);
             record["classes"] = classes;

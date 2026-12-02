@@ -134,7 +134,8 @@ board's `impedance_profiles` for saved records. See the
 [native storage contract](../formats/native-project-storage.md#impedance-profile-records).
 Profiles do not calculate impedance or qualify a design.
 
-A profile's optional `classes` array binds project net classes to it. When a
+A profile's optional `classes` array binds project net classes to it. Use distinct,
+non-nil, lowercase hyphenated UUIDs in this array; omit it for an unbound profile. When a
 route on that board starts on copper of a bound class and omits `width_nm`,
 `pcb.add_tracks` gives each segment the declared `width_nm` of the layer it is
 on, including after layer changes; layers without declared dimensions keep the

@@ -167,12 +167,19 @@ fn optional_profile_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
     profile_id(deserializer).map(Some)
 }
 
-/// Optional list of non-nil hyphenated UUIDs; may be omitted but never explicitly null.
+/// Canonical spellings let JSON Schema's string uniqueness match UUID equality.
 fn optional_profile_ids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<Uuid>>, D::Error> {
     struct ProfileId(Uuid);
     impl<'de> Deserialize<'de> for ProfileId {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            profile_id(deserializer).map(Self)
+            let text = String::deserialize(deserializer)?;
+            if let Ok(id) = Uuid::parse_str(&text)
+                && !id.is_nil()
+                && id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == text.as_str()
+            {
+                return Ok(Self(id));
+            }
+            Err(serde::de::Error::custom("expected a non-nil lowercase hyphenated class UUID"))
         }
     }
     Vec::<ProfileId>::deserialize(deserializer).map(|ids| Some(ids.into_iter().map(|id| id.0).collect()))
@@ -186,6 +193,9 @@ fn integer_schema(minimum: u32, maximum: u32) -> Value {
 /// Publish static shape and bounds. Identity uniqueness, target arithmetic and physical stack checks run in the engine.
 pub(crate) fn schema() -> Value {
     let uuid = json!({"type":"string","format":"uuid","pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$","not":{"const":"00000000-0000-0000-0000-000000000000"}});
+    let mut class_id = uuid.clone();
+    class_id["pattern"] = json!("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
+    class_id["maxLength"] = json!(36);
     // Match Rust's Unicode White_Space/Control classes explicitly so ECMA and Rust validators agree.
     let edge = r"[^\u0000-\u0020\u007F-\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
     let name = json!({"type":"string","minLength":1,"maxLength":MAX_NAME,"pattern":format!("^{edge}(?:[\\s\\S]*{edge})?$"),"not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}});
@@ -210,7 +220,7 @@ pub(crate) fn schema() -> Value {
                         "dimensions":dimensions
                     }
                 }},
-                "classes":{"type":"array","minItems":1,"maxItems":crate::net_classes::MAX_CLASSES,"uniqueItems":true,"items":uuid}
+                "classes":{"type":"array","minItems":1,"maxItems":crate::net_classes::MAX_CLASSES,"uniqueItems":true,"items":class_id}
             }
         })
     };

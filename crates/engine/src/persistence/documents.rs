@@ -127,7 +127,7 @@ pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
-/// Current board header when a nonempty impedance profile catalog is present.
+/// Board header for a nonempty impedance profile catalog without class bindings.
 pub const IMPEDANCE_BOARD_FORMAT: &str = "pcbcraft-board/80";
 /// Current board header when at least one impedance profile is bound to net classes.
 pub const IMPEDANCE_BINDING_BOARD_FORMAT: &str = "pcbcraft-board/81";
