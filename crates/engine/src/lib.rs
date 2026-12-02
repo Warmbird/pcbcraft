@@ -3612,11 +3612,6 @@ impl Project {
         self.components.values()
     }
 
-    /// Resolve a stable part ID in this snapshot's logical component index.
-    pub fn component_by_id(&self, id: &str) -> Option<&PartInstance> {
-        self.components.get(&schematic::wiring::parse_id(id, "component-")?)
-    }
-
     /// Adopt storage metadata after an edit introduces a locked part. Decoding already
     /// validates these requirements, and ordinary edits, removals and history retain them.
     /// The caller knows from the changed part that a lock was introduced; do not scan the map.
@@ -3651,6 +3646,12 @@ impl Project {
     /// Resolve a placement's owner in this snapshot. Foreign placements may have no component.
     pub fn component(&self, symbol: &SymbolPlacement) -> Option<&PartInstance> {
         self.components.get(&symbol.component)
+    }
+
+    /// Resolve a stable logical component ID in this snapshot using the component map.
+    pub fn component_by_id(&self, id: &str) -> Option<&PartInstance> {
+        let id = schematic::wiring::parse_id(id, "component-")?;
+        self.components.get(&id)
     }
 
     /// Retire live parts through the board's accepted-state policy. Last visible

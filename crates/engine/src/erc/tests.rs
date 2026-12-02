@@ -1208,3 +1208,24 @@ fn floating_objects_are_checked_across_all_sheets_and_cleared_when_attached() {
     assert_eq!(power_report.total_findings, 1);
     assert_eq!(power_report.findings[0].sheet, aux);
 }
+
+/// Keyed component lookup resolves canonical component IDs directly and rejects malformed spellings.
+#[test]
+fn component_by_id_resolves_canonical_ids_and_rejects_malformed_spellings() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for x in 0..3 {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x * 10_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let project = s.project().unwrap();
+    let parts: Vec<_> = project.components().collect();
+    assert_eq!(parts.len(), 3);
+    for part in &parts {
+        let found = project.component_by_id(&part.id()).expect("canonical component ID resolves");
+        assert_eq!(found.id(), part.id());
+        assert_eq!(found.reference(), part.reference());
+    }
+    for invalid in ["", "component-0", "component-01", "component-99999", "symbol-1", "component-abc"] {
+        assert!(project.component_by_id(invalid).is_none(), "{invalid:?} must not resolve");
+    }
+}

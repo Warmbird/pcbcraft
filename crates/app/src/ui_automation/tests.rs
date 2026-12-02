@@ -2115,7 +2115,7 @@ fn named_erc_ribbon_and_dialog_workflow() {
     assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "stale");
 
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = crate::Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.state_mut().dialog = crate::Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
     let stale_rows = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:report:"})).unwrap();
     assert!(stale_rows["handles"].as_array().unwrap().is_empty(), "{stale_rows}");
