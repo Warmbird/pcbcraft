@@ -296,7 +296,8 @@ physical DRC violations. New wires and endpoint attachments at an X are blocked,
 including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
 ERC also flags board-eligible placed parts with no assigned footprint or a
-footprint that cannot be found in the active libraries. Use **Show** to select the
+footprint that cannot be resolved from the project's pinned copies, built-in
+footprints or active libraries. Use **Show** to select the
 part on its sheet. A project edit (including Undo and Redo) or a library change
 makes the report stale and hides its rows until you choose **Run again**. MCP reads
 the same report. ERC does not yet check type conflicts or power drivers.

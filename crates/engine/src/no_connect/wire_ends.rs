@@ -111,7 +111,6 @@ impl Project {
         degree
     }
 
-
     /// Pickable physical wire ends on this sheet, independent of the net's naming or membership.
     pub fn wire_end_targets(&self) -> impl Iterator<Item = (WireTarget, Point)> + '_ {
         let degree = self.wire_end_degrees();
@@ -204,7 +203,7 @@ impl Project {
             .chain(sheet.symbols.iter().filter_map(|symbol| {
                 let number = symbol.definition.power_terminal()?;
                 let index = symbol.unit_definition().pin_index(number)?;
-                let _ = self.component(symbol)?;
+                self.component(symbol)?;
                 symbol.pins().get(index).copied()
             }))
             .chain(sheet.labels.iter().map(|label| label.at))

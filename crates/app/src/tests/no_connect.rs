@@ -1393,8 +1393,9 @@ fn erc_dialog_caches_rows_across_frames_and_avoids_rescanning() {
     assert_eq!(Arc::strong_count(&report), 1, "rebuilding cached rows must release the prior Arc");
 }
 
-/// Long unresolved library/footprint identities truncate cleanly inside the ERC dialog without
-/// overflowing its width, while exposing the full finding text on the row label and hover tooltip.
+/// Removing a source after assigning its footprint leaves the pinned footprint resolved with no
+/// ERC footprint error, while a long unresolved footprint identity truncates cleanly inside the
+/// ERC dialog without overflowing its width and exposes the full text on hover.
 #[test]
 fn erc_dialog_long_unresolved_footprint_truncates_inside_dialog_width() {
     let mut app = PcbApp::default();
@@ -1425,7 +1426,44 @@ fn erc_dialog_long_unresolved_footprint_truncates_inside_dialog_width() {
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     h.state_mut().session.execute(pcbcraft_engine::library::sources::REMOVE, &json!({"source": long_lib})).unwrap();
     open_erc(&mut h);
-    let expected = format!("R1 · Footprint {long_lib}/{long_fp} (r4) not found in libraries");
+    assert_eq!(
+        h.state().session.erc_report().unwrap().0.footprint().unwrap().total_findings,
+        0,
+        "pinned footprint stays resolved after source removal"
+    );
+    click(&mut h, "Close");
+
+    // Publish an unresolved footprint report on the same resistor to verify long-label truncation and hover tooltip.
+    let mut job = h.state().session.erc_run_job().unwrap();
+    while !job.step(64) {}
+    let mut report = job.take_report().unwrap();
+    let project = h.state().session.project().unwrap();
+    let symbol = &project.symbols()[0];
+    let appearance = pcbcraft_engine::erc::footprint::Appearance { sheet: project.sheet_target(), symbol: symbol.id(), at: symbol.position };
+    let fp_run = report.rules.iter_mut().find(|run| run.rule == "footprint").unwrap();
+    fp_run.total_findings = 1;
+    if let pcbcraft_engine::erc::RuleResult::FootprintCheck(fp_report) = &mut fp_run.result {
+        fp_report.total_findings = 1;
+        fp_report.findings = vec![pcbcraft_engine::erc::footprint::Finding {
+            key: format!("footprint_not_found/{part_id}"),
+            rule: "footprint_not_found",
+            severity: "error",
+            target: pcbcraft_engine::erc::footprint::Target { part: part_id, reference: "R1".into() },
+            footprint: Some(pcbcraft_engine::erc::footprint::FootprintRef {
+                library: Some(long_lib.into()),
+                definition: long_fp.into(),
+                revision: 4,
+            }),
+            appearances: vec![appearance],
+        }];
+    }
+    report.total_findings = report.rules.iter().map(|run| run.total_findings).sum();
+    assert!(h.state_mut().session.publish_erc_report(job.source(), report));
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.run();
+
+    let expected = format!("R1 · Footprint {long_lib}/{long_fp} (r4) could not be resolved");
     let row_rect = h.get_by_label(&expected).rect();
     assert!(row_rect.width() <= 540.0 + 1.0, "row must truncate inside the 540px dialog (got {})", row_rect.width());
     let text_shapes = |h: &Harness<'_, PcbApp>, text: &str, elided: bool| {

@@ -364,9 +364,7 @@ impl PcbApp {
                     ui.add(egui::Label::new(summary.as_str()).truncate());
                     ui.horizontal(|ui| {
                         let show = input.is_some() && position.is_some();
-                        if controls::named_button(ui, show, show_label.as_str(), format!("erc_report:report:{revision}:row:{index}:show"))
-                            .clicked()
-                        {
+                        if controls::named_button(ui, show, show_label.as_str(), format!("erc_report:report:{revision}:row:{index}:show")).clicked() {
                             navigate = position.clone();
                         }
                         if *removable

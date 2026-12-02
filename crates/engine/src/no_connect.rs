@@ -498,9 +498,9 @@ impl Session {
     /// Only the no-connect rule runs, and the response keeps its original shape and keys.
     pub(crate) fn no_connect_report(&self) -> Result<Value, CommandError> {
         let project = self.open_project()?;
-        let check = match crate::erc::NO_CONNECT.evaluate(project, &self.libraries, self.revision()) {
-            crate::erc::RuleResult::NoConnectCheck(check) => check,
-            crate::erc::RuleResult::FootprintCheck(_) => project.check_no_connects(self.revision()),
+        let result = crate::erc::NO_CONNECT.evaluate(project, &self.libraries, self.revision());
+        let Some(check) = result.no_connect() else {
+            return Err(CommandError::Unavailable("No-connect ERC rule did not return a no-connect report.".into()));
         };
         Ok(json!({"revision": self.revision(), "no_connect_check": check}))
     }

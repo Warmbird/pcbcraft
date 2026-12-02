@@ -38,7 +38,8 @@ impl Rule {
 
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
-/// Check that every board-eligible placed part has an assigned footprint found in the libraries.
+/// Check that every board-eligible placed part has an assigned footprint that resolves from
+/// pinned copies, built-in definitions or active libraries.
 pub const FOOTPRINT: Rule = Rule { id: "footprint", title: "Part footprints", evaluate: footprint_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
@@ -54,7 +55,7 @@ fn no_connect_rule(project: &Project, _libraries: &Catalog, revision: u64) -> Ru
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
-/// Evaluate part footprint assignment and library presence.
+/// Evaluate part footprint assignment and resolution.
 fn footprint_rule(project: &Project, libraries: &Catalog, revision: u64) -> RuleResult {
     RuleResult::FootprintCheck(footprint::check(project, libraries, revision))
 }
@@ -65,7 +66,7 @@ fn footprint_rule(project: &Project, libraries: &Catalog, revision: u64) -> Rule
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
-    /// Part footprint assignment and library-presence findings.
+    /// Part footprint assignment and resolution findings.
     FootprintCheck(footprint::Report),
 }
 

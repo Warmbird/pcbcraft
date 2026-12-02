@@ -253,7 +253,11 @@ fn erc_report_ignores_cached_report_from_another_project() -> Result<(), Command
 
     let mut second = Session::default();
     second.execute("project.new", &json!({"name": "Second"}))?;
-    second.erc = Some(foreign_report);
+    second.erc = Some(Cached {
+        report: foreign_report,
+        library_identity: second.libraries.cache_identity(),
+        library_generation: second.libraries.generation(),
+    });
 
     assert!(second.erc_report().is_none());
     assert_eq!(second.execute(REPORT, &json!({}))?, json!({"revision":second.revision(),"status":"not_run","rerun":RUN}));
@@ -333,8 +337,10 @@ fn custom_footprint_source() -> Value {
     })
 }
 
-/// A part with no footprint produces one error; a part whose footprint is not in any loaded
-/// library produces one error naming the part and footprint; fixing both clears both errors.
+/// A part with no footprint produces one error; a part whose assigned footprint has no pinned
+/// copy, is not a built-in definition, and is absent from active libraries produces one
+/// `footprint_not_found` error naming the part and footprint. Loading the missing library or
+/// reassigning both parts clears the errors, and library changes mark cached reports stale.
 #[test]
 fn missing_and_unknown_footprints_report_errors_and_fixing_clears_both() {
     let mut s = Session::default();
@@ -344,7 +350,8 @@ fn missing_and_unknown_footprints_report_errors_and_fixing_clears_both() {
     let r1 = s.project().unwrap().symbols()[0].component_id();
     let r2 = s.project().unwrap().symbols()[1].component_id();
 
-    // Load a custom library, assign its footprint to R2, then remove that library from the session.
+    // Assign a custom footprint to R2, remove that source, and construct a genuinely unpinned
+    // project snapshot whose assignment has neither a pinned copy nor a catalog entry.
     s.execute(sources::LOAD, &custom_footprint_source()).unwrap();
     s.apply(
         ASSIGN_FOOTPRINT,
@@ -359,6 +366,9 @@ fn missing_and_unknown_footprints_report_errors_and_fixing_clears_both() {
     )
     .unwrap();
     s.execute(sources::REMOVE, &json!({"source": "custom-lib"})).unwrap();
+    let mut unpinned = (*s.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut unpinned.schematic_packages).definitions.clear();
+    s.open_snapshot(Arc::new(unpinned));
 
     let before = s.snapshot().unwrap();
     let revision = s.revision();
@@ -382,7 +392,7 @@ fn missing_and_unknown_footprints_report_errors_and_fixing_clears_both() {
     assert_eq!(fp.findings[0].footprint, None);
     assert_eq!(fp.findings[0].appearances.len(), 1);
 
-    // R2: assigned footprint is absent from all loaded libraries.
+    // R2: unpinned assignment absent from built-ins and loaded libraries.
     assert_eq!(fp.findings[1].key, format!("footprint_not_found/{r2}"));
     assert_eq!(fp.findings[1].rule, "footprint_not_found");
     assert_eq!(fp.findings[1].severity, "error");
@@ -394,7 +404,63 @@ fn missing_and_unknown_footprints_report_errors_and_fixing_clears_both() {
     );
     assert_eq!(fp.findings[1].appearances.len(), 1);
 
-    // Fix R1 by assigning a bundled footprint.
+    // Stepped RunJob matches sync run byte-for-byte on the unpinned state.
+    let mut job = s.erc_run_job().unwrap();
+    while !job.step(16) {}
+    assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&*report).unwrap());
+
+    // Loading the missing library resolves R2 through the active catalog and makes the cached report stale.
+    s.execute(sources::LOAD, &custom_footprint_source()).unwrap();
+    assert_eq!(s.erc_report().unwrap().1, Status::Stale);
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
+    s.execute(RUN, &json!({})).unwrap();
+    let (report, _) = s.erc_report().unwrap();
+    let fp = report.footprint().unwrap();
+    assert_eq!(fp.total_findings, 1);
+    assert_eq!(fp.findings[0].key, format!("missing_footprint/{r1}"));
+
+    // Removing the library again makes the report stale and restores R2's unpinned error.
+    s.execute(sources::REMOVE, &json!({"source": "custom-lib"})).unwrap();
+    assert_eq!(s.erc_report().unwrap().1, Status::Stale);
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 2);
+
+    // Reassigning R2 to a bundled footprint replaces the unpinned assignment; assigning R1 clears the rest.
+    for part in [&r2, &r1] {
+        s.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({
+                "component": part,
+                "library": "basic-components",
+                "definition": "resistor-0402",
+                "definition_revision": 4,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+    }
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
+    s.execute(RUN, &json!({})).unwrap();
+    let (report, _) = s.erc_report().unwrap();
+    let fp = report.footprint().unwrap();
+    assert_eq!(fp.total_findings, 0);
+    assert!(fp.findings.is_empty());
+}
+
+/// Project-pinned footprints and bundled built-in definitions remain resolved (matching
+/// `pcb.assign_footprint`) even after removing an external source, disabling `basic-components`,
+/// or marking an external source unavailable.
+#[test]
+fn pinned_and_builtin_footprints_remain_resolved_without_active_catalog() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let r1 = s.project().unwrap().symbols()[0].component_id();
+    let r2 = s.project().unwrap().symbols()[1].component_id();
+
     s.apply(
         ASSIGN_FOOTPRINT,
         &json!({
@@ -407,34 +473,74 @@ fn missing_and_unknown_footprints_report_errors_and_fixing_clears_both() {
         }),
     )
     .unwrap();
-    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
-
-    // Fix R2 by loading the missing library back into the session.
     s.execute(sources::LOAD, &custom_footprint_source()).unwrap();
-    let rerun = s.execute(RUN, &json!({})).unwrap();
-    assert_eq!(rerun["status"], "current");
-    let (report, _) = s.erc_report().unwrap();
-    assert_eq!(report.footprint().unwrap().total_findings, 0);
-    assert!(report.footprint().unwrap().findings.is_empty());
-
-    // Removing the library again makes the cached report stale even without a schematic edit.
-    s.execute(sources::REMOVE, &json!({"source": "custom-lib"})).unwrap();
-    assert_eq!(s.erc_report().unwrap().1, Status::Stale);
-    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
-
-    // Reassigning R2 to a bundled footprint also clears the error.
     s.apply(
         ASSIGN_FOOTPRINT,
         &json!({
             "component": r2,
-            "library": "basic-components",
-            "definition": "resistor-0402",
+            "library": "custom-lib",
+            "definition": "custom-0402",
             "definition_revision": 4,
             "mapping": {"1": "1", "2": "2"},
             "expected_revision": s.revision(),
         }),
     )
     .unwrap();
+
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 0);
+
+    // 1. Removing the custom source leaves the pinned copy intact: stale report, zero errors on rerun.
+    s.execute(sources::REMOVE, &json!({"source": "custom-lib"})).unwrap();
+    assert_eq!(s.erc_report().unwrap().1, Status::Stale);
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 0);
+
+    // 2. Disabling the bundled basic-components library produces zero errors for pinned or built-in parts.
+    s.set_builtin_library_enabled("basic-components", false).unwrap();
+    assert_eq!(s.erc_report().unwrap().1, Status::Stale);
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 0);
+
+    // Even an unpinned basic-components assignment resolves through built-in definitions while disabled.
+    let mut unpinned_builtin = (*s.snapshot().unwrap()).clone();
+    {
+        let packages = Arc::make_mut(&mut unpinned_builtin.schematic_packages);
+        packages.definitions.remove(&("basic-components".into(), "resistor-0402".into(), 4));
+    }
+    s.open_snapshot(Arc::new(unpinned_builtin));
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 0);
+
+    // 3. Marking an external source unavailable while pinned produces zero errors (schematic & board).
+    s.set_builtin_library_enabled("basic-components", true).unwrap();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let r = s.project().unwrap().symbols()[0].component_id();
+    s.execute(sources::LOAD, &custom_footprint_source()).unwrap();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": r,
+            "library": "custom-lib",
+            "definition": "custom-0402",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 0);
+
+    s.mark_library_unavailable("custom-lib");
+    assert_eq!(s.erc_report().unwrap().1, Status::Stale);
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 0);
+
+    // Adopting into a board preserves board-level pinned definitions after removing the source.
+    s.apply(crate::board::identity::CREATE_BOARD, &json!({"expected_revision":s.revision()})).unwrap();
+    s.execute(sources::REMOVE, &json!({"source": "custom-lib"})).unwrap();
     s.execute(RUN, &json!({})).unwrap();
     assert_eq!(s.erc_report().unwrap().0.footprint().unwrap().total_findings, 0);
 }

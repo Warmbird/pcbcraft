@@ -441,8 +441,8 @@ fn extend_footprint_rows(report: &erc::footprint::Report, rows: &mut Vec<Row>) {
         let detail = match finding.rule {
             "missing_footprint" => "No footprint assigned".into(),
             "footprint_not_found" => match &finding.footprint {
-                Some(footprint) => format!("Footprint {} not found in libraries", footprint.display_name()),
-                None => "Footprint not found in libraries".into(),
+                Some(footprint) => format!("Footprint {} could not be resolved", footprint.display_name()),
+                None => "Footprint could not be resolved".into(),
             },
             _ => "Footprint issue".into(),
         };

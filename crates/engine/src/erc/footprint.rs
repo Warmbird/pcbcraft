@@ -1,5 +1,6 @@
 //! Part-to-footprint ERC: verify every board-eligible placed part has a footprint assigned
-//! and that the assigned footprint exists in the active library catalog.
+//! and that the assigned footprint can be resolved from the project's pinned copies, bundled
+//! built-in footprints, or the active library catalog.
 //!
 //! Checking is strictly read-only: it never modifies project data, history, revision or
 //! library state. Findings use stable machine keys (`<rule>/<part>`) and deterministic
@@ -26,7 +27,8 @@ pub struct Appearance {
     pub at: Point,
 }
 
-/// The assigned footprint identity that could not be resolved in the active libraries.
+/// The assigned footprint identity that could not be resolved from pinned copies, built-ins,
+/// or active libraries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FootprintRef {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,11 +93,20 @@ impl Report {
     }
 }
 
-/// Resolved footprint assignment on a placed part, before checking library presence.
+/// Resolved footprint assignment on a placed part, before checking footprint availability.
 enum Assigned<'a> {
     None,
     Catalog { library: &'a str, definition: &'a str, revision: u32 },
     Legacy { definition: &'a str, revision: u32 },
+}
+
+/// Resolve a catalog-qualified footprint identity in the same order as `pcb.assign_footprint`:
+/// the project's pinned copy first, then bundled built-in definitions, then the active library catalog.
+fn is_footprint_resolved(project: &Project, libraries: &Catalog, library: &str, definition: &str, revision: u32) -> bool {
+    let key = (library.to_owned(), definition.to_owned(), revision);
+    project.assignment_definition(&key).is_some()
+        || crate::board::definition::basic_components(definition).is_some_and(|d| d.key() == key)
+        || libraries.footprint(library, definition, revision).is_some()
 }
 
 /// Materialize owned appearances only for retained findings within [`MAX_FINDINGS`].
@@ -111,7 +122,7 @@ fn materialize_appearances(project: &Project, units: &[(usize, usize)]) -> Vec<A
         .collect()
 }
 
-/// Evaluate one logical component's footprint assignment and library presence.
+/// Evaluate one logical component's footprint assignment and resolution.
 /// Shared by [`check`] and [`CheckJob`] so synchronous and resumable runs emit identical bytes.
 fn check_component(
     project: &Project,
@@ -146,7 +157,7 @@ fn check_component(
             }
         }
         Assigned::Catalog { library, definition, revision } => {
-            if libraries.footprint(library, definition, revision).is_none() {
+            if !is_footprint_resolved(project, libraries, library, definition, revision) {
                 if report.findings.len() < MAX_FINDINGS {
                     let target = Target { part: part.id(), reference: part.reference().to_owned() };
                     let appearances = materialize_appearances(project, units);

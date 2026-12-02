@@ -161,7 +161,10 @@ The `erc_report` object contains `project`, the `revision` it ran on,
 The `no_connect` rule's `result.no_connect_check` matches what
 `schematic.check_no_connects` returns under that key. The `footprint` rule's
 `result.footprint_check` reports `missing_footprint` and `footprint_not_found`
-errors for board-eligible placed parts. Findings include a stable part ID,
+errors for board-eligible placed parts. An assigned footprint resolves from the
+project's pinned copies, bundled built-in footprints or active libraries (in
+that order, matching `pcb.assign_footprint`), and reports `footprint_not_found`
+only when all three miss. Findings include a stable part ID,
 designator, sheet appearances for navigation and, when assigned, the unresolved
 footprint identity. Two runs on the same revision and library catalog return
 identical bytes.
