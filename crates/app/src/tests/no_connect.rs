@@ -1285,14 +1285,9 @@ fn erc_dialog_reports_wired_no_connect_pin_and_clears_when_unwired() {
     assert!(h.query_by_label("U1 pin 2 · No-connect pin is connected").is_none());
 }
 
-/// Interactive ERC runs across bounded batches off the synchronous command path: while in flight
-/// the dialog shows progress and Cancel check without publishing, canceling leaves the session
-/// untouched, and an edit before completion discards the stale check instead of publishing it.
-#[test]
-fn erc_dialog_cancels_in_flight_check_and_discards_stale_edit_before_publish() {
-    use pcbcraft_engine::{erc, library::sources::symbol_digest};
+fn wide_erc_app(parts: usize) -> PcbApp {
+    use pcbcraft_engine::library::sources::symbol_digest;
 
-    const PARTS: usize = 8;
     const PINS: usize = 128;
     let half = PINS / 2;
     let mut terminals = Vec::with_capacity(PINS);
@@ -1338,7 +1333,7 @@ fn erc_dialog_cancels_in_flight_check_and_discards_stale_edit_before_publish() {
         .unwrap();
     let definition = app.session.libraries().symbol("app-wide-nc", "wide-nc", 1).unwrap();
     let digest = symbol_digest(&definition).unwrap();
-    for idx in 0..PARTS {
+    for idx in 0..parts {
         app.run(
             PLACE_SYMBOL,
             &json!({
@@ -1346,8 +1341,8 @@ fn erc_dialog_cancels_in_flight_check_and_discards_stale_edit_before_publish() {
                 "definition": "wide-nc",
                 "definition_revision": 1,
                 "definition_digest": digest,
-                "x_nm": (idx as i64 - 4) * 50_800_000,
-                "y_nm": 0,
+                "x_nm": ((idx % 16) as i64 - 4) * 50_800_000,
+                "y_nm": (idx / 16) as i64 * 203_200_000,
                 "expected_revision": app.session.revision()
             }),
         );
@@ -1355,6 +1350,55 @@ fn erc_dialog_cancels_in_flight_check_and_discards_stale_edit_before_publish() {
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
+    app
+}
+
+/// Exercise each browser discard entry point after both placement and logical pin indexing.
+#[test]
+fn erc_runner_detaches_populated_jobs_and_drains_before_replacement() {
+    use crate::no_connect::ErcPoll;
+    let mut app = wide_erc_app(64);
+    for action in ["cancel", "stale", "restart"] {
+        app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap()).unwrap();
+        while app.erc_runner.progress().unwrap().completed < 2 {
+            assert!(matches!(app.erc_runner.poll(&mut app.session), ErcPoll::Running));
+        }
+        match action {
+            "cancel" => app.erc_runner.cancel("Check canceled"),
+            "stale" => {
+                app.run("project.rename", &json!({"name":"Changed mid-check"}));
+                assert!(matches!(app.erc_runner.poll(&mut app.session), ErcPoll::Finished));
+            }
+            _ => {
+                // The second replacement is still cold: it must not displace the populated retiree.
+                for _ in 0..2 {
+                    app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap()).unwrap();
+                }
+                app.erc_runner.cancel("Check canceled");
+            }
+        }
+        assert!(!app.erc_runner.busy());
+        let before = app.session.snapshot().unwrap();
+        let history = app.session.inspect();
+        let mut batches = 0;
+        while matches!(app.erc_runner.poll(&mut app.session), ErcPoll::Running) {
+            batches += 1;
+            assert!(batches <= 33);
+        }
+        assert_eq!(batches, (8192usize + 64 + 1 + 1).div_ceil(256));
+        assert!(app.session.erc_report().is_none());
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.inspect(), history);
+    }
+}
+
+/// Interactive ERC runs across bounded batches off the synchronous command path: while in flight
+/// the dialog shows progress and Cancel check without publishing, canceling leaves the session
+/// untouched, and an edit before completion discards the stale check instead of publishing it.
+#[test]
+fn erc_dialog_cancels_in_flight_check_and_discards_stale_edit_before_publish() {
+    use pcbcraft_engine::erc;
+    let app = wide_erc_app(8);
     let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
 

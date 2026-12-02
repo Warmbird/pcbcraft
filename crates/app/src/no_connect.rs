@@ -23,6 +23,8 @@ pub(super) enum ErcPoll {
 #[derive(Default)]
 pub(super) struct ErcRunner {
     pending: Option<erc_runner::Pending>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    retiring: Option<erc_runner::Pending>,
     notice: Option<String>,
 }
 
@@ -53,9 +55,22 @@ impl ErcRunner {
         self.notice = None;
     }
 
+    /// Detach the active run from publication. A desktop worker owns its indexes; the browser
+    /// keeps at most one started job for cleanup. Pending replacements are not polled until it drains.
+    fn discard(&mut self) -> bool {
+        let Some(pending) = self.pending.take() else { return false };
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+        drop(pending);
+        #[cfg(any(target_arch = "wasm32", test))]
+        if self.retiring.is_none() {
+            self.retiring = Some(pending.into_retirement());
+        }
+        true
+    }
+
     /// Replace any in-flight check (cancelling the older one) with `job`.
     pub(super) fn start(&mut self, job: erc::ErcJob) -> Result<(), String> {
-        self.pending = None;
+        self.discard();
         self.notice = None;
         self.pending = Some(erc_runner::Pending::start(job)?);
         Ok(())
@@ -63,7 +78,7 @@ impl ErcRunner {
 
     /// Cooperatively cancel any in-flight check without waiting for its worker or publishing.
     pub(super) fn cancel(&mut self, notice: impl Into<String>) {
-        if self.pending.take().is_some() {
+        if self.discard() {
             self.notice = Some(notice.into());
         }
     }
@@ -71,13 +86,19 @@ impl ErcRunner {
     /// Advance or collect the active check. Stale or canceled runs are discarded without mutating
     /// the session's kept report; only a still-current opening and revision may publish.
     pub(super) fn poll(&mut self, session: &mut Session) -> ErcPoll {
-        let Some(current) = self.pending.as_ref().map(|pending| pending.source().is_current(session)) else {
-            return ErcPoll::Idle;
-        };
-        if !current {
-            self.pending = None;
-            self.notice = Some("Schematic changed; check canceled.".into());
+        if self.pending.as_ref().is_some_and(|pending| !pending.source().is_current(session)) {
+            self.cancel("Schematic changed; check canceled.");
             return ErcPoll::Finished;
+        }
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(retiring) = self.retiring.as_mut() {
+            if retiring.job.step(256) {
+                self.retiring = None;
+            }
+            return ErcPoll::Running;
+        }
+        if self.pending.is_none() {
+            return ErcPoll::Idle;
         }
         let outcome = match self.pending.as_mut().and_then(erc_runner::Pending::poll) {
             None => return ErcPoll::Running,
@@ -186,10 +207,15 @@ mod erc_runner {
     use pcbcraft_engine::erc;
 
     pub(super) struct Pending {
-        job: erc::ErcJob,
+        pub(super) job: erc::ErcJob,
     }
 
     impl Pending {
+        pub(super) fn into_retirement(mut self) -> Self {
+            self.job.discard();
+            self
+        }
+
         pub(super) fn start(job: erc::ErcJob) -> Result<Self, String> {
             Ok(Self { job })
         }

@@ -706,6 +706,35 @@ fn wide_nc_symbol(pin_count: usize) -> String {
     .to_string()
 }
 
+/// Index each sheet identity once and probe exactly one child record per block. The other
+/// observed operations on these empty sheets are the 64 individual index retirements.
+#[test]
+fn hierarchical_erc_steps_index_and_probe_each_child_once() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    for i in 1..64 {
+        s.apply(
+            crate::hierarchy::CREATE_CHILD,
+            &json!({"sheet":root.id(),"name":format!("Child {i}"),"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let mut job = s.prepare_erc(&json!({})).unwrap();
+    let mut visits = 0;
+    loop {
+        batch::OBSERVED.set(0);
+        let done = job.step(1);
+        assert!(batch::OBSERVED.get() <= 1);
+        visits += batch::OBSERVED.get();
+        if done {
+            break;
+        }
+    }
+    assert_eq!(visits, 64 + 63 + 64);
+    assert_eq!(text(&job.take_report().unwrap()), text(&run(s.project().unwrap(), s.revision())));
+}
+
 /// A cold wide part, populated wire ends and their junction findings all yield between
 /// input records, including during setup. Cancel after work starts, not merely before it.
 #[test]
@@ -775,6 +804,26 @@ fn no_connect_pin_connected_wide_symbol_work_is_linear_and_cancellable() {
     let project = s.project().unwrap();
     assert_eq!(project.components.len(), PARTS);
     assert!(project.wires().is_empty());
+
+    let mut interrupted = s.prepare_erc(&json!({})).unwrap();
+    while interrupted.progress().completed < 2 {
+        assert!(!interrupted.step(256));
+    }
+    let pins_at_abort = interrupted.pin_visits();
+    interrupted.discard();
+    let mut released = 0;
+    loop {
+        batch::OBSERVED.set(0);
+        let done = interrupted.step(1);
+        assert!(batch::OBSERVED.get() <= 1);
+        released += batch::OBSERVED.get();
+        if done {
+            break;
+        }
+    }
+    assert_eq!(released, TOTAL_PINS + PARTS + 1, "all pins, placements and sheet identity retired incrementally");
+    assert_eq!(interrupted.pin_visits(), pins_at_abort, "discard must skip remaining evaluation");
+    assert!(interrupted.take_report().is_none());
 
     let mut job = s.prepare_erc(&json!({})).unwrap();
     let mut steps = 0usize;
