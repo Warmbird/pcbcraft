@@ -189,25 +189,23 @@ impl PcbApp {
             return;
         }
         // Process Cancel, changed parameters and stale authority before consuming a completion.
-        if let Some(done) = draft.queue.poll()
-            && current
-            && done.id == draft.generation
-            && done.source.is_current(&self.session)
-        {
-            let result = done.report.and_then(|edit| {
-                let edit = edit.ok_or("Edge route canceled")?.map_err(|err| err.to_string())?;
-                self.session.commit_copper_edit_with_report(edit).map_err(|err| err.to_string())
-            });
-            match result {
-                Ok((_, Some(report))) => draft.plan = Some(report["edge_route_plan"].clone()),
-                Ok((_, None)) => {
-                    self.views.sync(&self.session);
-                    self.repaint_editors(ctx);
-                    return;
-                }
-                Err(error) => {
-                    draft.plan = None;
-                    draft.error = Some(error);
+        if let Some(done) = draft.queue.poll() {
+            if current && done.id == draft.generation && done.source.is_current(&self.session) {
+                let result = done.report.and_then(|edit| {
+                    let edit = edit.ok_or("Edge route canceled")?.map_err(|err| err.to_string())?;
+                    self.session.commit_copper_edit_with_report(edit).map_err(|err| err.to_string())
+                });
+                match result {
+                    Ok((_, Some(report))) => draft.plan = Some(report["edge_route_plan"].clone()),
+                    Ok((_, None)) => {
+                        self.views.sync(&self.session);
+                        self.repaint_editors(ctx);
+                        return;
+                    }
+                    Err(error) => {
+                        draft.plan = None;
+                        draft.error = Some(error);
+                    }
                 }
             }
             ctx.request_repaint();

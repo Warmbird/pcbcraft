@@ -145,6 +145,64 @@ fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Editing an input while a preview is in flight cancels the stale job and repaints out of the
+/// busy state without waiting for another input event.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn editing_board_edge_route_mid_preview_clears_busy_state_without_extra_input() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let mut h = board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    h.run();
+    let b = h.state().session.project().unwrap().boards().next().unwrap();
+    let layers = b.layers();
+    let edge = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let front = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        ADD_DRAWING,
+        &json!({"layer":edge,"closed":true,
+        "points":[p(0,0),p(20_000_000,0),p(20_000_000,20_000_000),p(0,20_000_000)],"expected_revision":revision}),
+    );
+    h.state_mut().views.active.board.active_layer = Some(front.to_string());
+    h.run();
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().begin_board_edge_route();
+    h.run();
+    click(&mut h, "Preview edge route");
+    h.get_by_label("Checking copper clearance…");
+    assert!(h.get_by_label("Preview edge route").accesskit_node().is_disabled());
+    let right = h.get_by_label("Right").rect().center();
+    h.event(egui::Event::PointerMoved(right));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: right, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.step();
+    assert!(h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+    h.run();
+    assert_eq!(h.get_by_label("Right").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert!(h.query_by_label("Checking copper clearance…").is_none());
+    assert!(!h.get_by_label("Preview edge route").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Place edge route").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Left");
+    click(&mut h, "Preview edge route");
+    for _ in 0..60 {
+        if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+            break;
+        }
+        h.step();
+    }
+    h.get_by_label("Preview gap: 500000.000 nm");
+    assert!(!h.get_by_label("Place edge route").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Dragging an endpoint onto its own off-grid start forms a closed outline in one edit.
 #[test]
 fn endpoint_drag_closes_an_outline_at_its_own_off_grid_vertex() {
