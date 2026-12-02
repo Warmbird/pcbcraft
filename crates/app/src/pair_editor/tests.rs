@@ -7,6 +7,7 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use pcbcraft_engine::{
+    Session,
     command_api::COMMAND_API_VERSION,
     persistence::{Documents, encode_documents},
 };
@@ -66,6 +67,18 @@ fn wait_for_choices(h: &mut Harness<'_, PcbApp>) {
         h.step();
     }
     panic!("pair chooser did not prepare: {:?}", h.state().dialog);
+}
+
+/// Step the deferred review worker until it publishes its report or refusal.
+fn wait_for_review(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..128 {
+        if matches!(&h.state().dialog, Dialog::Pairs(edit) if edit.review.as_ref().is_some_and(|review| !review.busy())) {
+            h.run();
+            return;
+        }
+        h.step();
+    }
+    panic!("pair review did not finish: {:?}", h.state().dialog);
 }
 
 /// Choose exact UI rows, including polarity and record selection, through shared combo controls.
@@ -819,4 +832,125 @@ fn deferred_pair_error_requests_repaint_after_rendering_busy_state() {
     assert!(!h.get_by_role_and_label(egui::Role::Button, "Discard pair changes").accesskit_node().is_disabled());
     assert_eq!(h.state().session.revision(), revision);
     assert!(h.state().session.project().unwrap().differential_pairs().is_empty());
+}
+
+/// The Rules review uses the same read-only deferred query as pinned live MCP and adds no history.
+#[test]
+fn pair_suggestion_review_matches_live_mcp_without_authoring() {
+    let (mut h, _) = fixture().unwrap();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    for (i, name) in [(0, "CLK_P"), (0, "AA"), (1, "CLK_N"), (2, "MISS_P")] {
+        let app = h.state_mut();
+        app.run(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"sheet":sheet,"name":name,"style":"local","x_nm":i*2_540_000,"y_nm":40_640_000,"expected_revision":app.session.revision()}),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+        let id = app.session.project().unwrap().net_labels().last().unwrap().object_id();
+        app.run(nets::PROMOTE, &json!({"sheet":sheet,"anchor":{"net_label":id},"expected_revision":app.session.revision()}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    let mut live = PcbApp::default();
+    live.session.open_snapshot(h.state().session.snapshot().unwrap());
+    let result = mcp(&mut live, nets::PROPOSE_PAIRS, json!({})).unwrap();
+    assert_eq!(result["pair_proposal"]["pairs"][0]["name"], "CLK");
+    assert_eq!(result["pair_proposal"]["skipped"][0]["reason"], "missing_partner");
+    let before = bytes(h.state()).unwrap();
+    let revision = h.state().session.revision();
+    open(&mut h);
+    click(&mut h, "Review pair suggestions…");
+    click(&mut h, "Build review list");
+    wait_for_review(&mut h);
+    h.get_by_label("Suggested pairs: 1 · Skipped nets: 1");
+    h.get_by_label("CLK: CLK_P (+), CLK_N (−)");
+    let positive_id: Uuid = serde_json::from_value(result["pair_proposal"]["pairs"][0]["positive"].clone()).unwrap();
+    let positive_choice = choice_label("AA", positive_id);
+    h.get_by_label(&format!("Positive chooser: {positive_choice}"));
+    h.get_by_label("Skipped MISS_P: No matching partner");
+    click(&mut h, "Back to pairs");
+    select(&mut h, "Positive net", &positive_choice);
+    assert_eq!(bytes(h.state()).unwrap(), before);
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// The custom, paged review keeps Back clickable above long rows at the minimum viewport.
+#[test]
+fn custom_pair_review_can_go_back_at_minimum_viewport() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for i in 0..10 {
+        let revision = session.revision();
+        session
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name":format!("{i:02}{}.POS", "W".repeat(85)),"style":"local","x_nm":i*2_540_000,"y_nm":0,"expected_revision":revision}),
+            )
+            .unwrap();
+    }
+    let mut h = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(egui::vec2(640., 400.)).build_ui_state(
+        |ui, (session, review, back): &mut (Session, review::Review, bool)| {
+            let revision = session.revision();
+            let (done, _) = review.show(ui.ctx(), session, revision, true, None, "differential_pairs:0:review");
+            *back |= done;
+        },
+        (session, review::Review::default(), false),
+    );
+    h.run();
+    h.get_by_label("Use custom suffixes").click();
+    h.run();
+    for (label, suffix) in [("Positive suffix", ".POS"), ("Negative suffix", ".NEG")] {
+        h.get_by_role_and_label(egui::Role::TextInput, label).click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::TextInput, label).type_text(suffix);
+        h.run();
+    }
+    h.get_by_label("Build review list").click();
+    for _ in 0..128 {
+        h.step();
+        if !h.state().1.busy() {
+            break;
+        }
+    }
+    h.run();
+    h.get_by_label("Page 1 of 2");
+    h.get_by_label("Next page").click();
+    h.run();
+    h.get_by_label("Page 2 of 2");
+    h.get_by_label("Back to pairs").click();
+    h.run();
+    assert!(h.state().2);
+}
+
+/// Building a pair review on a 1,000-net project yields bounded worker slices without blocking
+/// the UI frame, stays cancellable via Back, and produces no history changes.
+#[test]
+fn large_pair_review_steps_incrementally_and_cancels_cleanly() {
+    let project = large_chooser_project();
+    let mut session = Session::default();
+    session.open_snapshot(project.clone());
+    let revision = session.revision();
+    let mut h = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(egui::vec2(800., 600.)).build_ui_state(
+        |ui, (session, review, back): &mut (Session, review::Review, bool)| {
+            let revision = session.revision();
+            let (done, _) = review.show(ui.ctx(), session, revision, true, None, "differential_pairs:0:review");
+            *back |= done;
+        },
+        (session, review::Review::default(), false),
+    );
+    h.run();
+    h.get_by_label("Build review list").click();
+    h.step();
+    assert!(h.state().1.busy(), "1,000-net review should stay incremental across frames");
+    let first_progress = h.state().1.progress().unwrap().completed;
+    h.step();
+    assert!(h.state().1.busy());
+    assert!(h.state().1.progress().unwrap().completed > first_progress);
+    h.get_by_label("Building pair review list…");
+    // Going back while the review job is running cancels it cleanly without panicking or mutating.
+    h.get_by_label("Back to pairs").click();
+    h.run();
+    assert!(h.state().2);
+    assert!(!h.state().1.busy());
+    assert_eq!(h.state().0.revision(), revision);
+    assert!(Arc::ptr_eq(&h.state().0.snapshot().unwrap(), &project));
 }

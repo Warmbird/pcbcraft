@@ -8,6 +8,7 @@ use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 mod choices;
+mod review;
 
 /// Immutable chooser data and disposable form fields; member names are never command inputs.
 #[derive(Debug)]
@@ -27,6 +28,7 @@ pub(super) struct Edit {
     search: String,
     error: Option<String>,
     preparation: jobs::Queue<nets::PairEditJob>,
+    review: Option<review::Review>,
 }
 
 impl Edit {
@@ -55,6 +57,7 @@ impl Edit {
             search: String::new(),
             error: None,
             preparation: jobs::Queue::default(),
+            review: None,
         }
     }
 
@@ -174,14 +177,29 @@ impl PcbApp {
             view.accepts(edit.source, &self.session) && self.session.project().is_some_and(|project| std::ptr::eq(project, edit.project.as_ref()));
         edit.poll_choices(current);
         let preparing = edit.preparation.busy();
+        let scope = format!("differential_pairs:{}", edit.source.view().0);
+        if !preparing && let Some(mut review) = edit.review.take() {
+            let review_scope = format!("{scope}:review");
+            let (done, review_busy) = review.show(ctx, &self.session, edit.source.revision, current, edit.index.as_deref(), &review_scope);
+            if !done {
+                edit.review = Some(review);
+            } else {
+                ctx.request_repaint();
+            }
+            if review_busy || edit.choices.busy() {
+                ctx.request_repaint_after(Duration::from_millis(8));
+            }
+            self.dialog = Dialog::Pairs(edit);
+            return;
+        }
         let dirty = edit.changed();
         let mut selected = edit.selected;
         let mut remove = false;
         let mut mark_reviewed = false;
         let mut discard = false;
+        let mut open_review = false;
         let current_pair = edit.current().cloned();
         let index = edit.index.clone();
-        let scope = format!("differential_pairs:{}", edit.source.view().0);
         let action = catalog::settings_form(ctx, "Differential pairs", "Save pair", current && !preparing && dirty && edit.complete(), |ui| {
             egui::ScrollArea::vertical().id_salt("differential_pair_form").auto_shrink([false, false]).show(ui, |ui| {
                 pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
@@ -198,6 +216,9 @@ impl PcbApp {
                     ui.label("Preparing pair choices…");
                 }
                 ui.add_enabled_ui(current && !preparing, |ui| {
+                    let review_button = controls::button(ui, "Review pair suggestions…");
+                    automation::publish(ui, &review_button, format!("{scope}:review"));
+                    open_review = review_button.clicked();
                     let filter = controls::search(
                         ui,
                         ui.scope_id().with("pair_filter"),
@@ -265,6 +286,9 @@ impl PcbApp {
             if edit.choices.busy() {
                 edit.choices.cancel();
             }
+            if let Some(review) = &mut edit.review {
+                review.cancel();
+            }
             return;
         }
         if preparing {
@@ -290,6 +314,9 @@ impl PcbApp {
                 }
                 ctx.request_repaint();
             }
+        } else if current && open_review {
+            edit.review = Some(review::Review::default());
+            ctx.request_repaint();
         } else if current && (discard || selected != edit.selected) {
             edit.select(selected);
         } else if current && (remove || mark_reviewed || action.primary && dirty && edit.complete()) {
