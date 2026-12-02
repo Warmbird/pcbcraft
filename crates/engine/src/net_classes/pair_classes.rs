@@ -4,7 +4,7 @@ use super::{Catalog, MAX_CLASSES, validate_name};
 use crate::{
     CommandError, Project, Session,
     nets::{MAX_PAIRS, PairEditSource},
-    persistence::{Documents, DocumentsEncoder},
+    persistence::{Documents, DocumentsEncoder, present},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,15 +28,15 @@ pub const RESOLVE_PAIR_CLASS: &str = "pair_classes.resolve";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairDimensions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub gap_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub width_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub neck_gap_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub neck_width_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub neck_max_length_nm: Option<i64>,
 }
 
@@ -79,25 +79,55 @@ pub struct PairClass {
     pub id: Uuid,
     pub name: String,
     pub priority: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub net_class: Option<Uuid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub gap_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub width_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub neck_gap_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub neck_width_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub neck_max_length_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "stored_layers")]
     pub layers: BTreeMap<Uuid, PairDimensions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub max_uncoupled_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub max_skew_nm: Option<i64>,
     pub pairs: Vec<Uuid>,
+}
+
+/// Read native rows before a map decoder can coalesce repeated authored keys.
+fn stored_layers<'de, D: serde::Deserializer<'de>>(de: D) -> Result<BTreeMap<Uuid, PairDimensions>, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = BTreeMap<Uuid, PairDimensions>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a nonempty map of distinct canonical copper layer IDs")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut rows = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let Some(id) = parse_canonical_non_nil_uuid(&key) else {
+                    return Err(serde::de::Error::custom("Invalid copper layer ID."));
+                };
+                if rows.len() == MAX_LAYER_ROWS || rows.contains_key(&id) {
+                    return Err(serde::de::Error::custom("Use at most 64 distinct copper layer IDs."));
+                }
+                rows.insert(id, map.next_value()?);
+            }
+            if rows.is_empty() {
+                return Err(serde::de::Error::custom("Omit empty layer overrides."));
+            }
+            Ok(rows)
+        }
+    }
+    de.deserialize_map(Visitor)
 }
 
 /// An explicitly present pair-class array is nonempty; net-only catalogs omit it.
@@ -485,9 +515,18 @@ impl PairClassEditJob {
                 preview,
             }));
         };
-        let (prepared, highest) =
-            Session::prepare_change_from_snapshot(Some(self.source.project()), self.defer_net_reconciliation, next, Project::reconcile_nets)?;
-        let candidate = Project::with_allocation_watermark(Arc::new(prepared), self.previous_watermark);
+        let original = self.source.project();
+        let (candidate, highest) = if original.layout.is_some() && original.has_sheet_occurrences() {
+            // Only the pair catalog changed. Numeric IDs, board, sheets and electrical inputs
+            // are shared with the captured snapshot; do not invalidate them as a topology edit.
+            next.carry_net_proof_after_pair_class_edit(original);
+            (Arc::new(next), self.revision)
+        } else {
+            // A legacy project's first pair class also adopts the required storage layout.
+            let (prepared, highest) =
+                Session::prepare_change_from_snapshot(Some(original), self.defer_net_reconciliation, next, Project::reconcile_nets)?;
+            (Project::with_allocation_watermark(Arc::new(prepared), self.previous_watermark), highest)
+        };
         let encoder = Box::new(DocumentsEncoder::new(candidate.clone()));
         self.probe = Some(PairClassDocumentProbe { candidate, highest, preview, encoder, releasing: None });
         Ok(None)

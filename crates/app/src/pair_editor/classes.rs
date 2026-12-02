@@ -161,7 +161,7 @@ impl ClassEdit {
                 ui.label(shell::error(error));
             }
             if preparing && current {
-                ui.label("Checking native document capacity…");
+                ui.label("Checking native document capacity… Cancel to stop without losing this draft.");
             }
             egui::ScrollArea::vertical().id_salt("pair_class_form").auto_shrink([false, false]).show(ui, |ui| {
                 pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
@@ -251,10 +251,15 @@ impl ClassEdit {
         // Recheck after rendering: a draft field and a navigation action can be delivered
         // in the same frame, before the disabled states reflect the edit.
         let dirty = self.changed(project);
+        if action.close && preparing {
+            // Revoke publication before polling: a native completion may already be in the
+            // channel. Drop the receiver as well so it can never publish after cancellation.
+            self.preparation.cancel();
+            self.preparation = Default::default();
+            ctx.request_repaint();
+            return if dirty { Outcome::Stay } else { Outcome::Back };
+        }
         if (action.close || back) && !dirty {
-            if preparing {
-                self.preparation.cancel();
-            }
             return Outcome::Back;
         }
         if preparing {

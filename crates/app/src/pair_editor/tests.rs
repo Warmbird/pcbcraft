@@ -684,6 +684,36 @@ fn pair_class_form_matches_live_mcp_catalog_bytes() {
     assert_eq!(saved, bytes(&live).unwrap());
 }
 
+/// Cancel an in-flight Save from the form before its next preparation batch publishes.
+#[test]
+fn cancel_pair_class_save_keeps_dirty_draft() {
+    use egui::Role;
+    let (mut h, _) = fixture().unwrap();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    open(&mut h);
+    click(&mut h, "Pair classes…");
+    h.get_by_role_and_label(Role::TextInput, "Pair-class name").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Pair-class name").type_text("Draft");
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Save pair class").click();
+    for _ in 0..8 {
+        h.step();
+        if matches!(&h.state().dialog, Dialog::Pairs(edit) if edit.classes.as_ref().is_some_and(classes::ClassEdit::busy)) {
+            break;
+        }
+    }
+    assert!(matches!(&h.state().dialog, Dialog::Pairs(edit) if edit.classes.as_ref().is_some_and(classes::ClassEdit::busy)));
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert!(!h.get_by_role_and_label(Role::Button, "Save pair class").accesskit_node().is_disabled());
+    click(&mut h, "Save pair class");
+    wait_for_pair(&mut h, revision + 1).unwrap();
+    assert_eq!(h.state().session.project().unwrap().net_classes().pair_classes[0].name, "Draft");
+}
+
 /// Unsaved membership or dimension edits lock destructive navigation, including close.
 /// Explicit discard restores the selected class; Save persists only the chosen class's draft.
 #[test]

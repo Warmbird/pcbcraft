@@ -2338,6 +2338,58 @@ mod copper_tests {
         assert!(Arc::ptr_eq(&after, &app.session.snapshot().unwrap()));
     }
 
+    /// Class edits arbitrate live publication at the same boundary as pair edits. Both a lost
+    /// grant and an obsolete snapshot leave the winning project and its history untouched.
+    #[test]
+    fn remote_pair_class_save_arbitrates_commit_and_rejects_stale_source() {
+        let (mut app, ctx, _) = fixture();
+        let class = uuid::Uuid::from_u128(1);
+        let body = |revision: u64| {
+            json!({"method":"engine.execute","params":{"command":pcbcraft_engine::net_classes::SET_PAIR_CLASS,
+            "inspect":false,"params":{"class":class,"name":"Clock","pairs":[],"priority":0,"expected_revision":revision}}})
+        };
+        let before = app.session.snapshot().unwrap();
+        let rev = app.session.revision();
+        let (req, reply, auth) = request(&app, body(rev));
+        app.start_remote_pair(&ctx, req, false);
+        let cancelled = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair_with_boundary(&ctx, |a| a.cancel());
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(cancelled["code"], "cancelled");
+        assert_eq!(*auth.0.lock().unwrap(), RequestDecision::Cancelled);
+        assert_eq!(app.session.revision(), rev);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        let (req, reply, auth) = request(&app, body(rev));
+        app.start_remote_pair(&ctx, req, false);
+        app.session.apply("project.rename", &json!({"name":"Concurrent edit"})).unwrap();
+        let winner = app.session.snapshot().unwrap();
+        app.poll_remote_pair_with_boundary(&ctx, |_| panic!("stale candidate reached commit grant"));
+        assert_eq!(reply.try_recv().unwrap()["code"], "stale_revision");
+        assert_eq!(*auth.0.lock().unwrap(), RequestDecision::Pending);
+        assert!(Arc::ptr_eq(&winner, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), rev + 1);
+
+        let (req, reply, auth) = request(&app, body(rev + 1));
+        app.start_remote_pair(&ctx, req, false);
+        let applied = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair(&ctx);
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(applied["result"]["revision"], rev + 2);
+        assert_eq!(*auth.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(app.session.project().unwrap().net_classes().pair_classes[0].id, class);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(app.session.project().unwrap().net_classes().pair_classes.is_empty());
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(app.session.project().unwrap().name, before.name);
+    }
+
     /// `nets.propose_pairs` runs through the deferred pair queue without arbitrating a commit,
     /// returns the exact read-only proposal, and refuses cancellation or concurrent revision edits.
     #[test]

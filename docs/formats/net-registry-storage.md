@@ -93,7 +93,9 @@ they do not change layer connectivity, pair identity or routing.
 A nonempty `net_classes.pair_classes` array uses `pcbcraft-net-classes/5` in
 `pcbcraft-project/70`. It may accompany an empty ordinary `definitions` array.
 Class and member UUID lists are sorted by UUID; both classes and memberships
-have fixed caps. `layers` maps copper-layer UUIDs to sparse rows. Default and
+have fixed caps. When present, `layers` maps 1–64 distinct lowercase hyphenated,
+non-nil copper-layer UUIDs to sparse rows. Omit unspecified dimensions rather
+than writing `null`, and omit the map when there are no overrides. Default and
 layer rows carry integer nanometres for `gap_nm`, `width_nm`, `neck_gap_nm`,
 `neck_width_nm` and `neck_max_length_nm`. The ordinary dimensions bound the
 neck dimensions; a neck value only applies within its maximum distance from an

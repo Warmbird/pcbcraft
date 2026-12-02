@@ -209,7 +209,7 @@ impl PairDraft {
         {
             // Removal drops the pair's class memberships in the same measured candidate.
             candidate.forget_pair_class_membership(pair.id, &edit.affected_pair_classes);
-            candidate.carry_net_proof_after_pair_membership_pruning(original);
+            candidate.carry_net_proof_after_pair_class_edit(original);
         }
         edit.replacement = Some(Arc::new(candidate));
         Ok(true)

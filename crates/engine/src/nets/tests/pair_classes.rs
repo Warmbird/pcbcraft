@@ -45,6 +45,69 @@ fn pair_layer_override_wins() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
 }
 
+/// Decode raw member names without letting a JSON value map normalize duplicate stored rows.
+#[test]
+fn stored_pair_class_layers_refuse_ambiguous_rows() {
+    let (mut session, pair) = fixture(true);
+    let layer = Uuid::from_u128(0xabc);
+    apply(&mut session, SET_PAIR_CLASS, json!({"class":Uuid::from_u128(1),"name":"Lane","priority":0,"pairs":[pair]}));
+    let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    entry["net_classes"]["pair_classes"][0]["layers"] = json!("ROWS");
+    let template = entry.to_string();
+    let rows = |count: u128| (1..=count).map(|i| format!(r#""{}":{{}}"#, Uuid::from_u128(i))).collect::<Vec<_>>().join(",");
+    let encode = |members: &str| template.replace(r#""ROWS""#, &format!("{{{members}}}")).into_bytes();
+    docs.insert(ENTRY_POINT.into(), encode(&rows(64)));
+    assert_eq!(decode_documents(&docs).unwrap().net_classes().pair_classes[0].layers.len(), 64);
+    for bad in [
+        String::new(),
+        format!(r#""{layer}":{{}},"{layer}":{{"width_nm":1}}"#),
+        format!(r#""{layer}":{{}},"{}":{{}}"#, layer.to_string().to_uppercase()),
+        format!(r#""{}":{{}}"#, layer.simple()),
+        format!(r#""{}":{{}}"#, Uuid::nil()),
+        format!(r#""{layer}":{{"gap_nm":null}}"#),
+        rows(65),
+    ] {
+        docs.insert(ENTRY_POINT.into(), encode(&bad));
+        assert!(decode_documents(&docs).is_err(), "accepted {bad}");
+    }
+    let class = entry["net_classes"]["pair_classes"][0].as_object_mut().unwrap();
+    class.remove("layers");
+    class.insert("gap_nm".into(), Value::Null);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    assert!(decode_documents(&docs).is_err());
+}
+
+/// A catalog-only change preserves a proven multi-sheet project's electrical inputs and never
+/// enters full change preparation (the path that invalidates caches and reconciles both graphs).
+#[test]
+fn pair_class_edit_preserves_multisheet_connectivity() {
+    let (mut session, pair) = fixture(true);
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Other"}));
+    let sheet = session.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":sheet.id(),"name":"CLK","style":"global","x_nm":0,"y_nm":0}));
+    let class = Uuid::from_u128(1);
+    let draft = |name| json!({"class":class,"name":name,"priority":0,"pairs":[pair]});
+    apply(&mut session, SET_PAIR_CLASS, draft("First"));
+    let before = session.snapshot().unwrap();
+    assert!(before.layout.is_some() && before.has_sheet_occurrences() && before.requires_project_graph());
+    encode_documents(before.clone()).unwrap();
+    before.net_registry.require_records_proof(&before).unwrap();
+    crate::pin_functions::FULL_PREPARATIONS.set(0);
+    for (command, mut params) in [(SET_PAIR_CLASS, draft("Second")), (REMOVE_PAIR_CLASS, json!({"class":class}))] {
+        params["expected_revision"] = json!(session.revision());
+        params["dry_run"] = json!(true);
+        session.execute(command, &params).unwrap();
+        params["dry_run"] = json!(false);
+        session.apply(command, &params).unwrap();
+        let after = session.snapshot().unwrap();
+        assert!(Arc::ptr_eq(&before.sheets, &after.sheets));
+        assert!(Arc::ptr_eq(&before.named_graph, &after.named_graph));
+        after.net_registry.require_records_proof(&after).unwrap();
+    }
+    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), 0);
+}
+
 /// Neck gap and width apply up to the inclusive endpoint distance limit and fall back outside it.
 #[test]
 fn pair_neck_gap_resolved() {
@@ -493,7 +556,12 @@ fn pair_class_command_schemas_match_runtime_validation() {
     let snapshot = session.snapshot().unwrap();
     let class = Uuid::from_u128(1);
     let layer = Uuid::from_u128(0xabc);
+    for row in [&set_props["layers"]["additionalProperties"], &resolve_props["pair_override"]] {
+        assert_eq!(row["properties"]["gap_nm"]["type"], "integer");
+    }
+    let history = [session.undo.len(), session.redo.len()];
     let invalid_set_cases = vec![
+        json!({"class":class,"name":"Lane","priority":0,"pairs":[pair],"layers":{(layer.to_string()):{"gap_nm":null}}}),
         json!({"class":class,"name":"","priority":0,"pairs":[pair]}),
         json!({"class":class,"name":" Leading","priority":0,"pairs":[pair]}),
         json!({"class":class,"name":"Trailing ","priority":0,"pairs":[pair]}),
@@ -527,6 +595,7 @@ fn pair_class_command_schemas_match_runtime_validation() {
         assert!(matches!(preview_err, crate::CommandError::InvalidParams(_)), "preview remove {params}: {preview_err:?}");
     }
     for mut params in [
+        json!({"pair":pair,"pair_override":{"gap_nm":null}}),
         json!({"pair":Uuid::nil()}),
         json!({"pair":pair.simple().to_string()}),
         json!({"pair":pair,"layer":Uuid::nil()}),
@@ -538,6 +607,7 @@ fn pair_class_command_schemas_match_runtime_validation() {
     }
     assert_eq!(session.revision(), rev);
     assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
+    assert_eq!([session.undo.len(), session.redo.len()], history);
 }
 
 /// Removing an ordinary net class with explicit `rebind` rewrites referencing pair classes

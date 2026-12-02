@@ -141,7 +141,9 @@ record gap, width, neck dimensions, maximum uncoupled length or maximum skew
 in whole nanometres. An empty field leaves that dimension unspecified. The
 form preserves layer overrides authored through the command. Save or choose
 **Discard class changes** before switching classes, starting a new class,
-removing the selected class, or leaving the class form. Removing a class keeps
+removing the selected class, or leaving the class form. While Save checks
+capacity, **Cancel** stops the pending save and keeps your draft for editing.
+Removing a class keeps
 all its pairs. A class is authored intent, not a routing change; the
 [resolver](../automation/board-commands.md#differential-pair-classes) reports
 each winning value, its source, and all competing values.

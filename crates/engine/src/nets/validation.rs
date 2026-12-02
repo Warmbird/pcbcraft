@@ -628,9 +628,9 @@ impl Project {
         graph.step_overview_index(&mut index.builder, budget)
     }
 
-    /// Pair membership pruning changes the catalog allocation, not the ordinary class definitions
-    /// used by net records. Carry a prior proof only when every other input still matches.
-    pub(super) fn carry_net_proof_after_pair_membership_pruning(&self, before: &Self) {
+    /// Pair class edits (including membership pruning) replace the catalog allocation without
+    /// changing ordinary net definitions. Only reuse a proof matching every other input.
+    pub(crate) fn carry_net_proof_after_pair_class_edit(&self, before: &Self) {
         let mut proof = RecordsProof::new(&self.net_registry, self);
         let classes = std::mem::replace(&mut proof.classes, Arc::downgrade(&before.net_classes));
         if before.net_records_proof.contains(&proof) && self.net_classes.definitions == before.net_classes.definitions {
