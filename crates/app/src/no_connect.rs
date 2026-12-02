@@ -226,12 +226,13 @@ fn rule_label(rule: &str) -> &'static str {
 impl PcbApp {
     /// Merge pin and wire-end report records without hiding either kind's addressed findings.
     fn no_connect_rows(&self, report: &Report) -> Vec<Row> {
+        let components: std::collections::HashMap<String, &str> = if report.findings.is_empty() && report.markers.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            self.session.project().into_iter().flat_map(Project::components).map(|part| (part.id(), part.reference())).collect()
+        };
         let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue| {
-            let name = self
-                .session
-                .project()
-                .and_then(|p| p.components().find(|part| part.id() == target.part))
-                .map_or(target.part.as_str(), |part| part.reference());
+            let name = components.get(&target.part).copied().unwrap_or(target.part.as_str());
             Row {
                 target: Attachment::Pin(target.clone()),
                 label: format!("{name} pin {}", target.terminal),
@@ -284,11 +285,12 @@ impl PcbApp {
         }
     }
 
-    /// Run ERC through the shared read-only command and show its report. The run changes no
-    /// project data, history or revision; MCP's `schematic.erc_report` then returns the same report.
+    /// Start ERC as a background snapshot run and show the dialog at once. The run changes no
+    /// project data, history or revision; when it finishes on an unchanged schematic its report
+    /// is the session's, the one MCP's `schematic.erc_report` returns.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
-        self.run(erc::RUN, &json!({}));
+        self.message = self.erc.start(&self.session).err();
         if self.message.is_none() {
             self.dialog = Dialog::NoConnects(Box::new(Inspection { source }));
         }
@@ -315,7 +317,17 @@ impl PcbApp {
         let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
         let rows = report.map(|report| self.no_connect_rows(report)).unwrap_or_default();
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
+        let pending = self.erc.pending();
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
+            if let Some(revision) = pending {
+                let progress = self.erc.progress();
+                ui.label(shell::dim(match progress {
+                    Some(p) => format!("Checking revision {revision} · {} {}/{}", p.stage, p.completed, p.total),
+                    None => format!("Checking revision {revision}"),
+                }));
+            } else if let Some(notice) = self.erc.notice() {
+                ui.label(shell::dim(notice));
+            }
             match (&ran, report) {
                 (Some((ran, _)), Some(report)) => {
                     ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
@@ -350,9 +362,10 @@ impl PcbApp {
                 let revision = report_revision.unwrap_or_default();
                 for index in range {
                     let Some(Row { target, label, positions, issue }) = rows.get(index) else { continue };
-                    ui.add(egui::Label::new(format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label))).truncate());
+                    let heading = format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label));
+                    ui.add(egui::Label::new(&heading).truncate().show_tooltip_when_elided(false)).on_hover_text(heading);
                     ui.horizontal(|ui| {
-                        let show = input.is_some() && !positions.is_empty();
+                        let show = input.is_some() && pending.is_none() && !positions.is_empty();
                         if controls::named_button(ui, show, format!("Show {label}"), format!("erc_report:report:{revision}:row:{index}:show"))
                             .clicked()
                         {
@@ -361,7 +374,7 @@ impl PcbApp {
                         if !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
                             && controls::named_button(
                                 ui,
-                                input.is_some(),
+                                input.is_some() && pending.is_none(),
                                 "Remove marker",
                                 format!("erc_report:report:{revision}:row:{index}:remove"),
                             )
@@ -373,20 +386,34 @@ impl PcbApp {
                 }
             });
             ui.horizontal(|ui| {
-                rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_report:run_again").clicked();
+                rerun = controls::named_button(ui, input.is_some() && pending.is_none(), "Run again", "erc_report:run_again").clicked();
                 close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
             });
         });
-        if rerun && input.is_some() {
-            self.run(erc::RUN, &json!({}));
+        if pending.is_some() && (close || closing) {
+            // The first Close or Escape stops the run; the dialog stays to say so.
+            self.erc.cancel();
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }
-        if current && let (Some(source), Some(target)) = (input, remove) {
+        if rerun && input.is_some() && pending.is_none() {
+            self.message = self.erc.start(&self.session).err();
+            self.dialog = Dialog::NoConnects(inspection);
+            return;
+        }
+        if current
+            && pending.is_none()
+            && let (Some(source), Some(target)) = (input, remove)
+        {
+            self.erc.clear_notice();
             self.set_no_connect(source, target, false);
             return;
         }
-        if current && let (Some(source), Some(at)) = (input, navigate) {
+        if current
+            && pending.is_none()
+            && let (Some(source), Some(at)) = (input, navigate)
+        {
+            self.erc.clear_notice();
             if let Some(id) = self.views.open_document(source.view(), DocumentTarget::Sheet(at.sheet), &self.session)
                 && let Some(view) = self.views.view_mut(id)
             {
@@ -400,6 +427,8 @@ impl PcbApp {
         }
         if !close && !closing {
             self.dialog = Dialog::NoConnects(inspection);
+        } else {
+            self.erc.clear_notice();
         }
     }
 }

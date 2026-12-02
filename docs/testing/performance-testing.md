@@ -667,6 +667,19 @@ committed through `pcb.add_tracks` against the exhaustive pair reference. See
 [walkaround route planning](../pcb/route-planning.md#measurement). It measures solver
 service cost only; route-tool preview and commit latency need the tool integration.
 
+The schematic ERC run adds `board_perf erc_jobs PARTS ENVIRONMENT ITERATIONS REPORT`.
+It builds its fixture through shared commands (PARTS resistors, 1 to 4000, each
+with one pin wired to an open end, two findings per part) and records the saved
+documents' SHA-256 so runs on different revisions compare the same schematic.
+The `pcbcraft-erc-performance/1` report times job capture, each rule step,
+the whole engine run, queue polls and cancellation acknowledgement. Before any
+timing it requires the job's report to equal `schematic.run_erc` byte for byte
+and the session's revision, snapshot and saved documents to stay unchanged.
+A step evaluates one whole rule; a rule is not divided further, so a rule's
+step time is the longest the worker holds a stop request. Capture and queue
+polls are what the input path pays. The editor runs the job through the
+same two-worker snapshot queue as checking.
+
 Copper preparation uses the same two-worker process limit and incremental browser
 logic as checking. Each view retains one running job, one coalesced desired input,
 one ready candidate and one immutable source context. Pad projection survives

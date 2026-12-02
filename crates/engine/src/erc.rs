@@ -7,6 +7,10 @@
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
 //! `schematic.check_no_connects` response stay as they were.
+//!
+//! A host that must stay responsive runs the same registry as a [`Job`]: it captures the
+//! snapshot without evaluating anything, evaluates one rule per step, and its report is kept
+//! only while the session still holds that snapshot ([`Session::accept_erc`]).
 
 use crate::{CommandError, Project, Session, no_connect};
 use serde::Serialize;
@@ -126,13 +130,18 @@ impl Report {
 
 /// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
-    let rules = RULES
-        .iter()
-        .map(|rule| {
-            let result = rule.evaluate(project, revision);
-            RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
-        })
-        .collect::<Vec<_>>();
+    let rules = RULES.iter().map(|rule| rule_run(rule, project, revision)).collect();
+    report(project, revision, rules)
+}
+
+/// Evaluate one rule into its report entry. A full run and a background job share this step.
+fn rule_run(rule: &Rule, project: &Project, revision: u64) -> RuleRun {
+    let result = rule.evaluate(project, revision);
+    RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
+}
+
+/// Assemble a report from rule entries already in registry order.
+fn report(project: &Project, revision: u64, rules: Vec<RuleRun>) -> Report {
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
     Report { project: project.id(), revision, rules, total_findings }
 }
@@ -172,6 +181,9 @@ impl Session {
         })
     }
 }
+
+mod job;
+pub use job::{Job, Source};
 
 #[cfg(test)]
 mod tests;

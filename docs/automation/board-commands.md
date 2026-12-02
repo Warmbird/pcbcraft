@@ -168,7 +168,11 @@ Redo it returns `status: "stale"` and `report_revision`, with no findings.
 In both cases `rerun` names the command to run next. Closing, opening,
 creating, importing or stepping to another project discards the report. The ERC
 dialog shows the same report and allows live MCP to read it while the dialog is
-open; edits remain blocked by the dialog.
+open; edits remain blocked by the dialog. The dialog evaluates the same rules
+as a background snapshot job on the revision it started from, keeping the
+result only if that revision is still open when the job finishes. An edit
+during the run discards the result, and Escape or **Close** cancels it.
+`schematic.run_erc` runs to completion before it replies.
 
 ## Explicit net-class rules
 

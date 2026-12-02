@@ -161,7 +161,10 @@ Update PCB report actions include the current report identity. The
 Electrical rules check dialog opens from `toolbar:Electrical:ERC` on the
 Analyze tab and exposes `erc_report:run_again`, `erc_report:close`, and
 revision-scoped row targets `erc_report:report:REVISION:row:INDEX:show`
-and `erc_report:report:REVISION:row:INDEX:remove`. Output Setup
+and `erc_report:report:REVISION:row:INDEX:remove`. While a background ERC run
+is in flight, `erc_report:run_again` and the row actions are disabled, and the
+first `erc_report:close` cancels the run before a second click closes the
+dialog. Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
 with `new` for the unsaved recipe.
 Footprint assignment exposes `footprint_assignment:assign`,
