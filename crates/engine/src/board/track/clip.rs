@@ -94,7 +94,7 @@ async fn clipping_plan(query: &ClearanceQuery, tracks: &[Track], selection: &BTr
     }
     let mut remaining = BTreeMap::new();
     let mut dependents: BTreeMap<usize, Vec<(Uuid, u8)>> = BTreeMap::new();
-    let mut examined = 0;
+    let mut contact_budget = CONTACT_LIMIT;
     for &id in selection {
         yield_unit().await;
         let Ok(pos) = tracks.binary_search_by_key(&id, |track| track.id) else {
@@ -108,11 +108,10 @@ async fn clipping_plan(query: &ClearanceQuery, tracks: &[Track], selection: &BTr
             let at_start = Contour::capsule(t.start, t.start, radius);
             let at_end = Contour::capsule(t.end, t.end, radius);
             let own = &objects[source].contour;
-            for other in query.candidates(own, &[t.layer])? {
-                examined += 1;
-                if examined > CONTACT_LIMIT {
-                    return Err(CommandError::CapExceeded("Clip search exceeds 32768 candidate contacts; select fewer tracks.".into()));
-                }
+            let candidates = query
+                .candidates_with_budget(own, t.layer, &mut contact_budget)?
+                .ok_or_else(|| CommandError::CapExceeded(format!("Clip search exceeds {CONTACT_LIMIT} candidate contacts; select fewer tracks.")))?;
+            for other in candidates {
                 let part = &objects[other];
                 if other == source || part.mechanical || !own.touches(&part.contour) {
                     continue;

@@ -419,6 +419,16 @@ impl ClearanceQuery {
         ids.retain(|i| share_layers(layers, &self.geometry.items[*i].layers));
         Ok(ids)
     }
+    /// As `candidates` for one layer, but return `None` when collecting another index hit would exceed the caller's budget.
+    pub(super) fn candidates_with_budget(&self, contour: &Contour, layer: Uuid, budget: &mut usize) -> Result<Option<Vec<usize>>, CommandError> {
+        self.validate_layers(&[layer])?;
+        let mut ids = self.geometry.index().candidates_with_budget(contour.bounds(), self.authority.clearance_nm as f64, layer, budget);
+        if let Some(ids) = &mut ids {
+            ids.retain(|i| self.geometry.items[*i].layers.contains(&layer));
+        }
+        Ok(ids)
+    }
+
     /// Reject absent, technical or foreign layers before any overlay/query state changes.
     pub(super) fn validate_layers(&self, layers: &[Uuid]) -> Result<(), CommandError> {
         if layers.is_empty() || layers.iter().any(|id| !self.copper_layers.contains(id)) {

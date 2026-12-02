@@ -1,5 +1,5 @@
 //! Immutable local-query acceleration. Shape predicates and layer membership stay outside it.
-use geo_index::rtree::{RTree, RTreeBuilder, RTreeIndex, sort::HilbertSort};
+use geo_index::rtree::{Node, RTree, RTreeBuilder, RTreeIndex, sort::HilbertSort};
 
 /// Small boards retain a contiguous scan; larger boards use packed Hilbert ordering.
 /// Copper connectivity shares it to find candidate touching pairs.
@@ -60,13 +60,57 @@ impl Group {
         Self { source, tree: Tree::new(bounds) }
     }
 
+    /// Emit hits only while there is budget, including when a single query covers the entire tree.
+    fn append_with_budget(&self, bounds: [f64; 4], clearance: f64, budget: &mut usize, out: &mut Vec<usize>) -> Option<()> {
+        let mut emit = |i: usize| {
+            *budget = budget.checked_sub(1)?;
+            out.push(self.source[i]);
+            Some(())
+        };
+        match &self.tree {
+            Tree::Linear(items) => {
+                for (i, b) in items.iter().enumerate() {
+                    if super::near_bounds(bounds, *b, clearance) {
+                        emit(i)?;
+                    }
+                }
+            }
+            Tree::Packed(tree) => visit_hits(tree.root(), bounds, clearance, &mut emit)?,
+        }
+        Some(())
+    }
+
     /// Map packed positions back to the source's stable object order.
     fn append(&self, bounds: [f64; 4], clearance: f64, out: &mut Vec<usize>) {
         out.extend(self.tree.candidates(bounds, clearance).into_iter().map(|i| self.source[i]));
     }
 }
 
+/// Prune disjoint subtrees, stopping at the first matching leaf the caller cannot accept.
+fn visit_hits(node: Node<'_, f64, RTree<f64>>, bounds: [f64; 4], clearance: f64, emit: &mut impl FnMut(usize) -> Option<()>) -> Option<()> {
+    if super::near_bounds(bounds, [node.min_x(), node.min_y(), node.max_x(), node.max_y()], clearance) {
+        if let Some(index) = node.insertion_index() {
+            emit(index as usize)?;
+        } else if let Some(children) = node.children() {
+            for child in children {
+                visit_hits(child, bounds, clearance, emit)?;
+            }
+        }
+    }
+    Some(())
+}
+
 impl Index {
+    /// Single-layer search charging each broad-phase hit before sorting or physical-layer filtering.
+    pub(super) fn candidates_with_budget(&self, bounds: [f64; 4], clearance: f64, layer: uuid::Uuid, budget: &mut usize) -> Option<Vec<usize>> {
+        let mut ids = Vec::new();
+        if let Some(group) = self.single.get(&layer) {
+            group.append_with_budget(bounds, clearance, budget, &mut ids)?;
+        }
+        self.spanning.append_with_budget(bounds, clearance, budget, &mut ids)?;
+        ids.sort_unstable();
+        Some(ids)
+    }
     /// Group source data once; no object is duplicated across physical layers.
     pub(super) fn new(items: &[super::Object]) -> Self {
         let mut groups = std::collections::BTreeMap::<uuid::Uuid, Vec<(usize, [f64; 4])>>::new();
@@ -145,6 +189,15 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(ids, expected);
+                // Every spanning object in this fixture is on all layers, so expected.len() is also the exact broad-phase cost.
+                let mut budget = expected.len();
+                assert_eq!(index.candidates_with_budget(b, clearance, *layer, &mut budget), Some(expected));
+                assert_eq!(budget, 0);
+                if !ids.is_empty() {
+                    let mut short = ids.len() - 1;
+                    assert_eq!(index.candidates_with_budget(b, clearance, *layer, &mut short), None);
+                    assert_eq!(short, 0);
+                }
             }
         }
         for b in [[-1e12, -1e12, -1e12, -1e12], [1e12, 1e12, 1e12, 1e12]] {

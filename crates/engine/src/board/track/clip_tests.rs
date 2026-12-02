@@ -422,6 +422,47 @@ fn clip_refuses_read_only_and_oversized_report() {
     }
 }
 
+/// All fan-out tracks are pad-protected. Finding that first pad must not hide the cost of collecting each fan's candidates.
+#[test]
+fn clip_charges_dense_pad_protected_tracks_before_early_exit() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let start = lands(view(&s)).into_iter().find(|land| land.layers.contains(&layer)).unwrap().center;
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let mut chosen = BTreeSet::new();
+    for n in 0..256_u16 {
+        let id = Uuid::from_u128(0x7600_0000 + u128::from(n));
+        chosen.insert(id);
+        board.tracks.push(Track {
+            id,
+            layer,
+            width_nm: 200_000,
+            start,
+            end: at(start.x_nm + 2_000_000, start.y_nm + i64::from(n) * 1_000),
+            locked: false,
+        });
+    }
+    board.tracks.sort_by_key(|t| t.id);
+    s.open_snapshot(Arc::new(project));
+    let snapshot = s.snapshot().unwrap();
+    let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
+    // One protected track fits the budget. All 256 produce at least 256 * 257 hits.
+    let one = params(&s, &BTreeSet::from([*chosen.first().unwrap()]), false);
+    assert_eq!(s.execute(CLIP_DANGLING_TRACKS, &one).unwrap()["clip_dangling_tracks"]["changed"], false);
+    for dry_run in [true, false] {
+        let p = params(&s, &chosen, dry_run);
+        assert_eq!(
+            s.execute(CLIP_DANGLING_TRACKS, &p).unwrap_err(),
+            CommandError::CapExceeded("Clip search exceeds 32768 candidate contacts; select fewer tracks.".into())
+        );
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
+        assert_eq!((s.undo.len(), s.redo.len()), history);
+    }
+}
+
 /// Scale regression: clipping 1,000 selected free stubs on a 10,000-track board uses the spatial
 /// clearance index and resumable island builder without scanning unselected pairs or mutating
 /// unselected tracks.

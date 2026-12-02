@@ -204,8 +204,11 @@ This command refuses boards with zones, arcs, or teardrops rather than ignoring
 connections it cannot model. Preview with `dry_run` returns the same before/after
 records, removed IDs, and skipped locked IDs without changing the revision or undo
 history. A nonempty clip is one undo step prepared on the copper worker; if no tracks
-are removed, apply leaves the revision and undo history unchanged. Exceeding the 32,768
-candidate-contact search bound or the 1 MiB report cap returns `cap_exceeded` without edits.
+are removed, apply leaves the revision and undo history unchanged. The search allows 32,768
+bounding-box hits in total across the selected unlocked tracks. It counts hits from the track's
+layer and the shared spanning-copper index before filtering by physical contact or stopping at a
+protecting pad, via, or locked track. Exceeding that bound or the 1 MiB report cap returns
+`cap_exceeded` without edits.
 
 `pcb.add_tracks` also accepts optional `remove_loops` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
