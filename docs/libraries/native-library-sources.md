@@ -385,13 +385,16 @@ preflight** report advisory warnings for exact revisions in the captured
 project, without refreshing the source. Current board-eligible instances supply
 native part, symbol and assigned footprint revisions. Retained placements can
 supply a recorded exact footprint or the symbol recorded at the accepted board
-baseline. Neither a missing accepted symbol nor a native part revision is
+baseline. Board-only placements supply their recorded exact footprint revision
+under their stable placement ID (`footprint-<id>`) and board reference
+designator. Neither a missing accepted symbol nor a native part revision is
 inferred from a placement without an exact record. Unselected package variants
 and history without a retained placement do not count as current use.
 Activate a warning row to see its exact revision and paths. One warning lists
-all recorded paths from the same instance to the same revision under its
-adopted assertion and policy. Desired and accepted paths can coexist while a
-board update is pending. Schematic units of one part are not separate instances.
+all recorded paths from the same instance or board-only placement to the same
+revision under its adopted assertion and policy. Desired and accepted paths can
+coexist while a board update is pending. Schematic units of one part are not
+separate instances.
 
 - `placed_revision_state` with `state_source: revision_state`: the adopted policy
   classifies the exact pinned state as draft, deprecated or obsolete. The finding

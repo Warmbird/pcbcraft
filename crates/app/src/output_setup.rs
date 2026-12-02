@@ -235,13 +235,23 @@ fn layer_choices(ui: &mut Ui, layers: &[Layer], selected: &mut Vec<Uuid>, scope:
     changed
 }
 
+/// Only an active PCB Layout pane renders Output preflight for its targeted board.
+fn pcb_layout_board_view(view: &crate::editor_view::EditorView, board: BoardTarget) -> bool {
+    view.manufacturing.is_none()
+        && view.library.is_none()
+        && view.render.is_none()
+        && view.definition.is_none()
+        && view.workspace == Workspace::Board
+        && view.board.target == Some(board)
+}
+
 impl PcbApp {
     /// Resolve Layout's explicit board target or the Manufacturing workspace's current project board.
     fn output_board(&self) -> Option<BoardTarget> {
         let active = &self.views.active;
         if active.manufacturing.is_some() {
             self.session.project()?.board_target()
-        } else if active.workspace == Workspace::Board && active.definition.is_none() {
+        } else if active.library.is_none() && active.render.is_none() && active.definition.is_none() && active.workspace == Workspace::Board {
             active.board.target
         } else {
             None
@@ -404,7 +414,7 @@ impl PcbApp {
             return Err("Finish the current fabrication export first.".into());
         }
         self.file_notice = None;
-        let board_view = self.views.view(draft.view).is_some_and(|view| view.board.target == Some(draft.board));
+        let board_view = self.views.view(draft.view).is_some_and(|view| pcb_layout_board_view(view, draft.board));
         if board_view && let Some(view) = self.views.view_mut(draft.view) {
             view.board.output_preflight.clear();
         }
@@ -419,7 +429,7 @@ impl PcbApp {
         self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory)?;
         if let Some(job) = job
             && let Some(view) = self.views.view_mut(draft.view)
-            && view.board.target == Some(draft.board)
+            && pcb_layout_board_view(view, draft.board)
         {
             view.board.output_preflight.start(job);
         }

@@ -85,7 +85,7 @@ impl Finding {
         }
     }
 
-    /// The stable part-instance ID, including for physically retained use.
+    /// The stable part-instance or board-only placement ID, including for physically retained use.
     pub fn instance(&self) -> &str {
         match &self.details {
             Details::PlacedRevisionState { finding, .. } => &finding.instance,
@@ -193,7 +193,8 @@ impl Job {
         Progress { stage: "Checking library lifecycle", completed: self.completed, total: self.total }
     }
 
-    /// Spend at most one unit per component/placement pair or retained-only placement.
+    /// Spend at most one unit per component/placement pair, retained-only placement, or board-only
+    /// placement.
     pub fn step(&mut self, budget: usize) -> bool {
         let Some(scan) = &mut self.scan else { return true };
         let mut cx = Context::from_waker(Waker::noop());
@@ -228,15 +229,64 @@ impl BoardView<'_> {
     }
 }
 
-/// Merge the component and existing one-placement-per-instance index in stable ID order.
-/// This retains only one instance's path set at a time, with at most five paths per instance.
+/// Per-scan classification cache shared across schematic-owned, retained, and board-only entries.
+struct Scanner<'a> {
+    project: &'a crate::Project,
+    assessments: BTreeMap<Key, Option<Assessment>>,
+    warnings: Vec<Finding>,
+}
+
+impl<'a> Scanner<'a> {
+    fn new(project: &'a crate::Project) -> Self {
+        Self { project, assessments: BTreeMap::new(), warnings: Vec::new() }
+    }
+
+    /// Classify one exact target through the per-scan cache and record non-released findings.
+    fn push(&mut self, instance: String, reference: &str, target: Key, paths: Vec<DependencyPath>) {
+        // Use the full kind/library/item/revision key, including misses and released targets.
+        let assessment = self.assessments.entry(target.clone()).or_insert_with(|| {
+            #[cfg(test)]
+            tests::CLASSIFICATIONS.with(|count| count.set(count.get() + 1));
+            let pins = self.project.lifecycle();
+            pins.assertion(&target).map(|pin| Assessment {
+                assertion: pin.address.clone(),
+                scheme: pin.scheme.clone(),
+                state: pin.state.clone(),
+                disposition: pins.disposition(&target),
+            })
+        });
+        if assessment.as_ref().is_some_and(|pin| pin.disposition == Some(Disposition::Released)) {
+            return;
+        }
+        let assessment = assessment.clone();
+        let reference = reference.into();
+        let details = match assessment {
+            Some(assessment) if assessment.disposition.is_some() => {
+                let finding =
+                    PlacedRevisionState::from_revision_state(instance, reference, target, assessment.state.clone(), assessment.assertion.clone());
+                Details::PlacedRevisionState { finding, assessment }
+            }
+            assessment => Details::AssessmentDiagnostic {
+                rule_id: if assessment.is_some() { "library.lifecycle.unavailable" } else { "library.lifecycle.unknown" },
+                instance,
+                reference,
+                target,
+                assessment,
+            },
+        };
+        self.warnings.push(Finding { severity: Severity::Warning, paths, details });
+    }
+}
+
+/// Merge the component and existing one-placement-per-instance index in stable ID order, then scan
+/// board-only placements in ascending footprint ID order. This retains only one instance's path
+/// set at a time, with at most five paths per instance.
 async fn scan(view: BoardView<'_>) -> Report {
     let project = view.project();
     let board = &project.board;
     let mut parts = project.components.iter().peekable();
     let mut placed = board.by_component.iter().peekable();
-    let mut assessments = BTreeMap::<Key, Option<Assessment>>::new();
-    let mut warnings = Vec::new();
+    let mut scanner = Scanner::new(project);
     loop {
         let instance = match (parts.peek(), placed.peek()) {
             (Some((part, _)), Some((placed, _))) => **part.min(placed),
@@ -288,43 +338,21 @@ async fn scan(view: BoardView<'_>) -> Report {
             }
         }
         for (target, paths) in usage.targets {
-            // Use the full kind/library/item/revision key, including misses and released targets.
-            let assessment = assessments.entry(target.clone()).or_insert_with(|| {
-                #[cfg(test)]
-                tests::CLASSIFICATIONS.with(|count| count.set(count.get() + 1));
-                let pins = project.lifecycle();
-                pins.assertion(&target).map(|pin| Assessment {
-                    assertion: pin.address.clone(),
-                    scheme: pin.scheme.clone(),
-                    state: pin.state.clone(),
-                    disposition: pins.disposition(&target),
-                })
-            });
-            if assessment.as_ref().is_some_and(|pin| pin.disposition == Some(Disposition::Released)) {
-                continue;
-            }
-            let assessment = assessment.clone();
-            let instance = format!("component-{instance}");
-            let reference = usage.reference.into();
-            let details = match assessment {
-                Some(assessment) if assessment.disposition.is_some() => {
-                    let finding =
-                        PlacedRevisionState::from_revision_state(instance, reference, target, assessment.state.clone(), assessment.assertion.clone());
-                    Details::PlacedRevisionState { finding, assessment }
-                }
-                assessment => Details::AssessmentDiagnostic {
-                    rule_id: if assessment.is_some() { "library.lifecycle.unavailable" } else { "library.lifecycle.unknown" },
-                    instance,
-                    reference,
-                    target,
-                    assessment,
-                },
-            };
-            warnings.push(Finding { severity: Severity::Warning, paths: paths.into_iter().collect(), details });
+            scanner.push(format!("component-{instance}"), usage.reference, target, paths.into_iter().collect());
         }
         yield_unit().await;
     }
-    Report { board: view.target, warnings }
+    for footprint in board.footprints().iter().filter(|footprint| footprint.schematic_owner().is_none()) {
+        if let Some(library) = &footprint.library {
+            let placement = format!("footprint-{}", footprint.id);
+            let target = key(Kind::Footprint, library, &footprint.definition, footprint.definition_revision);
+            let reference = footprint.board_reference.as_deref().unwrap_or("");
+            let paths = vec![DependencyPath::AcceptedFootprint { footprint: placement.clone() }];
+            scanner.push(placement, reference, target, paths);
+        }
+        yield_unit().await;
+    }
+    Report { board: view.target, warnings: scanner.warnings }
 }
 
 #[cfg(test)]

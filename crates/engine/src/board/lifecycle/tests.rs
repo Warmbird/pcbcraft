@@ -326,3 +326,93 @@ fn units_share_one_warning_but_revisions_do_not_share_assessments() {
     assert_eq!(warning.target(), &key(Kind::Symbol, "parts-demo", "dual-amplifier", 2));
     assert_eq!(warning.code(), "library.lifecycle.unknown");
 }
+
+/// Append one valid board-only placement and round-trip it through persistence so `by_component`
+/// excludes it just like a loaded or imported `pcbcraft-board/61` board.
+fn place_board_only(session: &mut Session, reference: &str, x_nm: i64) -> String {
+    let definition = session.libraries().footprint("parts-demo", "resistor-0603", 1).unwrap();
+    let id = session.project().unwrap().board.footprints().last().map_or(1, |footprint| footprint.id + 1);
+    let mut placed = crate::board::Footprint::new(id, 0, 0, crate::schematic::Point { x_nm, y_nm: 0 });
+    placed.board_reference = Some(reference.into());
+    placed.library = Some("parts-demo".into());
+    placed.definition.clone_from(&definition.id);
+    placed.definition_revision = definition.revision;
+    placed.mapping = Some(BTreeMap::new());
+    placed.unconnected_pads = definition.pads.iter().map(|pad| pad.number.clone()).collect();
+    let mut project = (*session.snapshot().unwrap()).clone();
+    {
+        let board = std::sync::Arc::make_mut(&mut project.board);
+        board.definitions.insert(definition.key(), definition);
+        board.append(placed).unwrap();
+    }
+    let docs = encode_documents(std::sync::Arc::new(project)).unwrap();
+    session.open_snapshot(decode_documents(&docs).unwrap());
+    format!("footprint-{id}")
+}
+
+/// A board-only placement (`component == 0`, `board_reference: Some(...)`) is excluded from
+/// `board.by_component` but still reports its exact footprint revision on board checks and
+/// fabrication preflight, yields per placement in batched scans, shares the per-scan assessment
+/// cache, and emits zero findings once released.
+#[test]
+fn board_only_placement_warns_for_draft_and_clears_for_released() {
+    let draft = assertion(Kind::Footprint, "resistor-0603", "footprint-draft", "draft");
+    let released = assertion(Kind::Footprint, "resistor-0603", "footprint-released", "released");
+    let mut session = fixture(&[&draft, &released]);
+    adopt(&mut session, &draft, None);
+    let fid1 = place_board_only(&mut session, "FID1", 0);
+    assert!(session.project().unwrap().board.by_component.is_empty());
+
+    let revision = session.revision();
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let capture = report(&session);
+    let [finding] = capture.warnings.as_slice() else {
+        panic!("expected one board-only lifecycle warning: {:?}", capture.warnings);
+    };
+    assert_eq!(finding.code(), PLACED_REVISION_STATE);
+    assert_eq!(finding.severity, Severity::Warning);
+    assert_eq!(finding.instance(), fid1);
+    assert_eq!(finding.reference(), "FID1");
+    assert_eq!(finding.target(), &draft.target);
+    assert_eq!(finding.assessment().and_then(|row| row.disposition), Some(Disposition::Draft));
+    assert_eq!(finding.paths, [DependencyPath::AcceptedFootprint { footprint: fid1.clone() }]);
+
+    let args = json!({"board": capture.board.board});
+    let prepared = session.prepare_fabrication_export(&args).unwrap();
+    assert_eq!(prepared.preflight, capture);
+    let exported = session.execute(EXPORT_FABRICATION, &args).unwrap();
+    let warnings = exported["fabrication"]["preflight_warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["kind"], "placed_revision_state");
+    assert_eq!(warnings[0]["state_source"], "revision_state");
+    assert_eq!(warnings[0]["instance"], fid1);
+    assert_eq!(warnings[0]["reference"], "FID1");
+    assert_eq!(warnings[0]["revision"], json!(draft.target));
+    assert_eq!(warnings[0]["assertion"], json!(draft.address));
+    assert_eq!(warnings[0]["state"], "draft");
+    assert_eq!(warnings[0]["severity"], "warning");
+    assert_eq!(serde_json::to_value(&capture.warnings).unwrap(), json!(warnings));
+    assert_eq!(session.revision(), revision);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), docs);
+
+    // A second board-only placement yields independently and hits the per-scan assessment cache.
+    let fid2 = place_board_only(&mut session, "FID2", 4_000_000);
+    let mut job = session.lifecycle_job(session.project().unwrap().board_target().unwrap()).unwrap();
+    CLASSIFICATIONS.set(0);
+    assert!(!job.step(1));
+    assert_eq!(CLASSIFICATIONS.get(), 1);
+    assert!(job.take_report().is_none());
+    assert!(!job.step(1));
+    assert_eq!(CLASSIFICATIONS.get(), 1, "second board-only placement reuses cached classification");
+    assert!(job.step(1));
+    let batched = job.take_report().unwrap();
+    assert_eq!(batched.warnings.iter().map(Finding::instance).collect::<Vec<_>>(), vec![fid1.as_str(), fid2.as_str()]);
+    assert_eq!(batched.warnings.iter().map(Finding::reference).collect::<Vec<_>>(), vec!["FID1", "FID2"]);
+    assert_eq!(batched, report(&session));
+
+    // Adopting a released assertion clears the warning on both board report and fabrication export.
+    adopt(&mut session, &released, None);
+    assert!(report(&session).warnings.is_empty());
+    let cleared = session.execute(EXPORT_FABRICATION, &args).unwrap();
+    assert_eq!(cleared["fabrication"]["preflight_warnings"], json!([]));
+}

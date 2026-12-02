@@ -39,6 +39,16 @@ impl Preflight {
         self.pending = true;
     }
 
+    #[cfg(test)]
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_pending(&self) -> bool {
+        self.pending || self.queue.busy()
+    }
+
     pub(super) fn poll(&mut self, session: &Session, board: Option<BoardTarget>) -> bool {
         if self.pending && !self.queue.current(session, board) {
             self.clear();

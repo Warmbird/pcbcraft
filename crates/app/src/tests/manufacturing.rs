@@ -182,3 +182,107 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     assert_eq!(h.state().session.revision(), saved_revision);
     assert!(matches!(h.state().dialog, Dialog::None));
 }
+
+/// Switching a PCB Layout pane in-place to Manufacturing retains `view.board.target` while
+/// `view.manufacturing` is active; Generate ZIP from that Manufacturing pane must neither clear
+/// a parked PCB Output preflight capture nor start an unrendered background preflight worker.
+#[test]
+fn manufacturing_generate_zip_after_in_place_switch_leaves_pcb_output_preflight_untouched() {
+    let mut h = board_harness();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+            &json!({
+                "copper_layers":2, "resolve_existing_footprints":true, "expected_revision":revision
+            }),
+        )
+        .unwrap();
+    let outline = h
+        .state()
+        .session
+        .project()
+        .and_then(|p| p.board_view(p.board_target()?))
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.name == "Board Outline")
+        .unwrap()
+        .id;
+    let at = |x_nm, y_nm| json!({"x_nm": x_nm, "y_nm": y_nm});
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({
+                "layer": outline,
+                "points": [at(-4_000_000, -3_000_000), at(4_000_000, -3_000_000), at(4_000_000, 3_000_000), at(-4_000_000, 3_000_000)],
+                "closed": true,
+                "expected_revision": revision,
+            }),
+        )
+        .unwrap();
+
+    // First verify the clean case: PCB Layout -> in-place Manufacturing -> Generate ZIP starts no preflight.
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let target = h.state().views.active.board.target.expect("PCB Layout targets the board");
+    click_tab(&mut h, "Manufacture");
+    click(&mut h, "Open the Manufacturing workspace");
+    assert!(h.state().views.active.manufacturing.is_some());
+    assert_eq!(h.state().views.active.board.target, Some(target));
+    assert_eq!(h.state().views.active.board.output_preflight.generation(), 0);
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
+    assert!(h.state().fabrication_exports.captured.is_some());
+    assert_eq!(h.state().views.active.board.output_preflight.generation(), 0, "Manufacturing must not clear or bump PCB preflight");
+    assert!(!h.state().views.active.board.output_preflight.is_pending(), "Manufacturing must not start a PCB preflight worker");
+    let (name, _) = h.state().fabrication_exports.captured.clone().unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+
+    // Now populate a real PCB Layout Output preflight capture, switch in-place to Manufacturing,
+    // generate a ZIP there, and prove the parked PCB capture and generation survive untouched.
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_tab(&mut h, "Manufacture");
+    assert!(h.query_by_label_contains("Output preflight").is_none(), "no preflight leaked from Manufacturing");
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
+    for _ in 0..120 {
+        if h.query_by_label_contains("Output preflight ·").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run();
+    }
+    assert!(h.query_by_label_contains("Output preflight ·").is_some(), "PCB Layout publishes its own Output preflight");
+    let (name, _) = h.state().fabrication_exports.captured.clone().unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+    let generation_before = h.state().views.active.board.output_preflight.generation();
+    assert!(generation_before > 0);
+
+    click(&mut h, "Open the Manufacturing workspace");
+    assert!(h.state().views.active.manufacturing.is_some());
+    assert_eq!(h.state().views.active.board.target, Some(target));
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
+    assert!(h.state().fabrication_exports.captured.is_some());
+    assert_eq!(
+        h.state().views.active.board.output_preflight.generation(),
+        generation_before,
+        "Manufacturing Generate ZIP must not clear a parked PCB Output preflight"
+    );
+    assert!(!h.state().views.active.board.output_preflight.is_pending(), "Manufacturing Generate ZIP must not queue a PCB preflight worker");
+    let (name, _) = h.state().fabrication_exports.captured.clone().unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_tab(&mut h, "Manufacture");
+    assert!(h.query_by_label_contains("Output preflight ·").is_some(), "parked PCB Output preflight survives Manufacturing export");
+}
