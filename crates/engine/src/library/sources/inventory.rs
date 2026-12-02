@@ -29,6 +29,7 @@ impl Inventory {
     /// accepted board history. Unreferenced definition-cache entries are deliberately excluded.
     pub fn from_project(project: &Project) -> Result<Self, String> {
         let mut inventory = Self::default();
+        let mut template_refs = BTreeMap::new();
         for component in project.components() {
             let used_by = component.reference();
             inventory.insert(Definition::Symbol(component.definition.clone()), used_by)?;
@@ -40,7 +41,7 @@ impl Inventory {
                     inventory.insert(Definition::Category(category.clone()), used_by)?;
                 }
                 for footprint in resolved.footprints.values() {
-                    inventory.insert(Definition::Footprint(footprint.clone()), used_by)?;
+                    inventory.insert_footprint_with_pad_stacks(project, footprint, used_by, &mut template_refs)?;
                 }
                 if let Some(manufacturer) = &selection.manufacturer {
                     inventory.insert(Definition::ManufacturerPart(manufacturer.clone()), used_by)?;
@@ -54,23 +55,42 @@ impl Inventory {
             for assignment in assignments.values() {
                 let definition = definitions.get(&assignment.key()).ok_or("Missing pinned package definition")?;
                 let reference = project.components.get(&assignment.component).map(|component| component.reference()).unwrap_or("Board");
-                inventory.insert(Definition::Footprint(definition.clone()), reference)?;
+                inventory.insert_footprint_with_pad_stacks(project, definition, reference, &mut template_refs)?;
             }
         }
         for footprint in project.board.footprints() {
             if let Some(key) = footprint.key() {
                 let definition = project.board.definitions.get(&key).ok_or("Missing pinned board footprint")?;
                 let reference = footprint.reference_on(project).unwrap_or("Retained on board");
-                inventory.insert(Definition::Footprint(definition.clone()), reference)?;
+                inventory.insert_footprint_with_pad_stacks(project, definition, reference, &mut template_refs)?;
             }
         }
         if let Some(baseline) = &project.board.baseline {
             for key in baseline.package_keys() {
                 let definition = project.board.definitions.get(&key).ok_or("Missing accepted board package")?;
-                inventory.insert(Definition::Footprint(definition.clone()), "Accepted board history")?;
+                inventory.insert_footprint_with_pad_stacks(project, definition, "Accepted board history", &mut template_refs)?;
             }
         }
         Ok(inventory)
+    }
+
+    /// Pin a footprint and every named pad-stack template its pads reference in the inventory,
+    /// caching each distinct footprint definition's template reference set after conflict checks.
+    fn insert_footprint_with_pad_stacks(
+        &mut self,
+        project: &Project,
+        footprint: &Arc<FootprintDefinition>,
+        used_by: &str,
+        cache: &mut BTreeMap<crate::board::definition::Key, BTreeSet<Reference>>,
+    ) -> Result<(), String> {
+        self.insert(Definition::Footprint(footprint.clone()), used_by)?;
+        let refs = cache.entry(footprint.key()).or_insert_with(|| footprint.pad_stack_template_refs());
+        for template_ref in refs.iter() {
+            let key = (template_ref.library.clone(), template_ref.id.clone(), template_ref.revision);
+            let template = project.pad_stacks.get(&key).ok_or("Missing pinned pad-stack template")?;
+            self.insert(Definition::PadStack(template.clone()), used_by)?;
+        }
+        Ok(())
     }
 
     /// Iterate exact revisions in stable address order, without collapsing older project pins.
@@ -160,9 +180,12 @@ impl Inventory {
                 Key { library: value.library.clone(), kind: Kind::ManufacturerPart, id: value.id.clone(), revision: value.revision }
             }
             Definition::Model(value) => Key { library: value.library.clone(), kind: Kind::Model, id: value.id.clone(), revision: value.revision },
+            Definition::PadStack(value) => {
+                Key { library: value.library.clone(), kind: Kind::PadStack, id: value.id.clone(), revision: value.revision }
+            }
         };
         if let Some(entry) = self.entries.get_mut(&key) {
-            if entry.item.definition != definition {
+            if !same_arc(&entry.item.definition, &definition) && entry.item.definition != definition {
                 return Err("Conflicting definitions in project inventory".into());
             }
             entry.used_by.insert(used_by.into());
@@ -192,10 +215,25 @@ impl Inventory {
             Definition::Category(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
             Definition::ManufacturerPart(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
             Definition::Model(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
+            Definition::PadStack(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
         };
         let canonical = canonical.map_err(|error| error.to_string())?;
         let item = Item::new(key.clone(), name.clone(), license, String::new(), definition, canonical);
         self.entries.insert(key, Entry { item, used_by: BTreeSet::from([used_by.into()]) });
         Ok(())
+    }
+}
+
+/// Fast pointer-identity check so repeated placements of the same shared Arc avoid deep pad comparisons.
+fn same_arc(a: &Definition, b: &Definition) -> bool {
+    match (a, b) {
+        (Definition::Symbol(a), Definition::Symbol(b)) => Arc::ptr_eq(a, b),
+        (Definition::Footprint(a), Definition::Footprint(b)) => Arc::ptr_eq(a, b),
+        (Definition::Part(a), Definition::Part(b)) => Arc::ptr_eq(a, b),
+        (Definition::Category(a), Definition::Category(b)) => Arc::ptr_eq(a, b),
+        (Definition::ManufacturerPart(a), Definition::ManufacturerPart(b)) => Arc::ptr_eq(a, b),
+        (Definition::Model(a), Definition::Model(b)) => Arc::ptr_eq(a, b),
+        (Definition::PadStack(a), Definition::PadStack(b)) => Arc::ptr_eq(a, b),
+        _ => false,
     }
 }

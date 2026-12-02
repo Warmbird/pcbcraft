@@ -31,6 +31,8 @@ original formats and addresses.
 | Footprint definition with an opposite-face copper land | `pcbcraft-footprint/8` | [Format 8 schema](../schemas/footprint-v8.schema.json) |
 | Footprint definition with per-layer pad stacks | `pcbcraft-footprint/9` | [Format 9 schema](../schemas/footprint-v9.schema.json) |
 | Footprint definition with polygon pads | `pcbcraft-footprint/10` | [Format 10 schema](../schemas/footprint-v10.schema.json) |
+| Footprint definition with named pad-stack template references | `pcbcraft-footprint/19` | [Format 19 schema](../schemas/footprint-v19.schema.json) |
+| Named pad-stack template library item | `pcbcraft-pad-stack/1` | [Pad-stack v1 schema](../schemas/pad-stack-v1.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).

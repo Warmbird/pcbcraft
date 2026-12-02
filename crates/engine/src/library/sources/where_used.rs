@@ -82,20 +82,38 @@ fn inspect(project: &Project, catalog: &Catalog, revision: u64, key: &Key) -> Re
 }
 
 /// Walk components once and physical placements once, matching exact addresses before
-/// merging by component ordinal. Do not resolve geometry, pad mappings or net snapshots.
+/// merging by component ordinal. For pad-stack queries, cache each unique footprint definition's
+/// template-reference check once so repeated placements do not rescan the same definition's pads.
 fn instances(project: &Project, key: &Key) -> Vec<Instance> {
     let matches = |library: &str, id: &str, revision: u32| (library, id, revision) == (key.library.as_str(), key.id.as_str(), key.revision);
+    let target_template =
+        (key.kind == Kind::PadStack).then(|| Reference { library: key.library.clone(), id: key.id.clone(), revision: key.revision });
+    let mut footprint_uses_template: BTreeMap<crate::board::definition::Key, bool> = BTreeMap::new();
+    let mut footprint_references_target = |fp_key: &crate::board::definition::Key| -> bool {
+        let Some(target) = target_template.as_ref() else {
+            return false;
+        };
+        *footprint_uses_template.entry(fp_key.clone()).or_insert_with(|| {
+            project
+                .assignment_definition(fp_key)
+                .or_else(|| project.board.definitions.get(fp_key))
+                .is_some_and(|def| def.pads.iter().any(|pad| pad.pad_stack_template.as_ref() == Some(target)))
+        })
+    };
     let board = project.boards().next(); // This project model registers at most one physical board.
     let assignments = project.package_assignments();
     let mut uses = BTreeMap::new();
     let mut board_only_uses = Vec::new();
     for component in project.components() {
         let ordinal = component.ordinal;
-        let assigned =
-            key.kind == Kind::Footprint && assignments.get(&ordinal).is_some_and(|a| matches(&a.library, &a.definition, a.definition_revision));
+        let assigned = match key.kind {
+            Kind::Footprint => assignments.get(&ordinal).is_some_and(|a| matches(&a.library, &a.definition, a.definition_revision)),
+            Kind::PadStack => assignments.get(&ordinal).is_some_and(|a| footprint_references_target(&a.key())),
+            _ => false,
+        };
         let selection = component.part.as_ref();
         let used = match key.kind {
-            Kind::Footprint => assigned,
+            Kind::Footprint | Kind::PadStack => assigned,
             Kind::Symbol => matches(&component.definition.library, &component.definition.id, component.definition.revision()),
             Kind::Part => selection.is_some_and(|part| {
                 let item = &part.resolved.definition;
@@ -133,8 +151,15 @@ fn instances(project: &Project, key: &Key) -> Vec<Instance> {
                 footprint: Some(format!("footprint-{}", footprint.id)),
                 pending_removal: footprint.pending_removal(project),
             };
-            let row = if key.kind == Kind::Footprint {
-                if !footprint.library.as_deref().is_some_and(|library| matches(library, &footprint.definition, footprint.definition_revision)) {
+            let row = if matches!(key.kind, Kind::Footprint | Kind::PadStack) {
+                let fp_matches = match key.kind {
+                    Kind::Footprint => {
+                        footprint.library.as_deref().is_some_and(|library| matches(library, &footprint.definition, footprint.definition_revision))
+                    }
+                    Kind::PadStack => footprint.key().is_some_and(|fp_key| footprint_references_target(&fp_key)),
+                    _ => false,
+                };
+                if !fp_matches {
                     continue;
                 }
                 if let Some(reference) = &footprint.board_reference {

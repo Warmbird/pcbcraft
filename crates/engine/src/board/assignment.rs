@@ -348,7 +348,31 @@ impl Session {
         if definition.key() != key || project.assignment_definition(&key).is_some_and(|pinned| pinned != &definition) {
             return Err(CommandError::InvalidParams("Footprint conflicts with the project's pinned content at the same identity/revision.".into()));
         }
+        let mut resolved_pad_stacks = BTreeMap::new();
+        for pad in &definition.pads {
+            let Some(reference) = &pad.pad_stack_template else { continue };
+            let template_key = (reference.library.clone(), reference.id.clone(), reference.revision);
+            let template = if let Some(existing) = resolved_pad_stacks.get(&template_key) {
+                Arc::clone(existing)
+            } else if let Some(pinned) = project.pad_stacks.get(&template_key) {
+                resolved_pad_stacks.insert(template_key, Arc::clone(pinned));
+                Arc::clone(pinned)
+            } else {
+                let loaded = self.libraries.pad_stack(reference).map_err(CommandError::InvalidParams)?;
+                resolved_pad_stacks.insert(template_key, Arc::clone(&loaded));
+                loaded
+            };
+            if !template.matches_pad(pad) {
+                return Err(CommandError::InvalidParams(format!(
+                    "Pad {} does not match referenced pad-stack template {}/{} r{}.",
+                    pad.number, reference.library, reference.id, reference.revision
+                )));
+            }
+        }
         let mut next = project.clone();
+        for (template_key, template) in resolved_pad_stacks {
+            Arc::make_mut(&mut next.pad_stacks).insert(template_key, template);
+        }
         if project.board_target().is_some() {
             Arc::make_mut(&mut next.board).definitions.insert(key, definition);
         } else {
@@ -381,6 +405,20 @@ impl Session {
             packages.assignments.insert(component, assignment);
             let used: std::collections::BTreeSet<_> = packages.assignments.values().map(Assignment::key).collect();
             packages.definitions.retain(|key, _| used.contains(key));
+        }
+        if !next.pad_stacks.is_empty() {
+            let mut used_pad_stacks: std::collections::BTreeSet<_> = next
+                .board
+                .definitions
+                .values()
+                .chain(next.schematic_packages.definitions.values())
+                .flat_map(|def| def.pad_stack_template_refs())
+                .map(|r| (r.library, r.id, r.revision))
+                .collect();
+            for part in next.components.values().filter_map(|c| c.part.as_ref()) {
+                used_pad_stacks.extend(part.resolved.pad_stacks.keys().cloned());
+            }
+            Arc::make_mut(&mut next.pad_stacks).retain(|key, _| used_pad_stacks.contains(key));
         }
         // Schematic-only choices are written into the project document. With an accepted
         // baseline keep checking the full dependency closure and all document budgets.

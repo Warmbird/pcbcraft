@@ -29,6 +29,78 @@ class LibrarySchemaTests(unittest.TestCase):
     def test_bundled_and_example_records_validate_offline(self):
         checker.validate([], [])
 
+    def test_pad_stack_copper_binding_requires_exactly_its_opening(self):
+        record = {
+            "format": "pcbcraft-pad-stack/1",
+            "library": "padstack-demo",
+            "id": "c200h120",
+            "revision": 1,
+            "name": "Circular pad",
+            "license": "MIT",
+            "source": {"kind": "original", "reference": "Example", "locator": "fixture"},
+            "width_nm": 2000000,
+            "height_nm": 2000000,
+            "shape": "circle",
+        }
+        slot = {"width_nm": 800000, "length_nm": 1200000, "rotation_mdeg": 0}
+        validator = self.checks[checker.FORMATS[record["format"]]]
+        for copper, absent, drilled, slotted in [("component_side", True, False, False), ("all_copper", False, True, True)]:
+            pad = {**record, "copper": copper}
+            self.assertEqual(validator.is_valid(pad), absent, f"{copper} omitted opening")
+            self.assertFalse(validator.is_valid({**pad, "drill_nm": None}), f"{copper} null drill_nm")
+            self.assertFalse(validator.is_valid({**pad, "plated_slot": None}), f"{copper} null plated_slot")
+            self.assertEqual(validator.is_valid({**pad, "drill_nm": 1200000}), drilled, f"{copper} drill_nm")
+            self.assertEqual(validator.is_valid({**pad, "plated_slot": slot}), slotted, f"{copper} plated_slot")
+            self.assertFalse(validator.is_valid({**pad, "drill_nm": 1200000, "plated_slot": slot}), f"{copper} both openings")
+        polygon_shape = {
+            "polygon": {
+                "points": [
+                    {"x_nm": -500000, "y_nm": -500000},
+                    {"x_nm": 500000, "y_nm": -500000},
+                    {"x_nm": 500000, "y_nm": 500000},
+                ],
+                "stroke_nm": 0,
+            }
+        }
+        polygon_pad_stack = {**record, "copper": "component_side", "shape": polygon_shape}
+        self.assertTrue(validator.is_valid(polygon_pad_stack), "component_side polygon pad-stack template")
+        self.assertFalse(validator.is_valid({**polygon_pad_stack, "corner_radius_nm": 1}), "polygon template forbids nonzero corner_radius_nm")
+        fp19_validator = self.checks[checker.FORMATS["pcbcraft-footprint/19"]]
+        fp19_record = {
+            "format": "pcbcraft-footprint/19",
+            "library": "padstack-demo",
+            "id": "mixed-poly-template",
+            "revision": 1,
+            "name": "Mixed polygon and template footprint",
+            "license": "MIT",
+            "source": {"kind": "original", "reference": "Example", "locator": "fixture"},
+            "pads": [
+                {
+                    "number": "1",
+                    "center": {"x_nm": 0, "y_nm": 0},
+                    "width_nm": 1000000,
+                    "height_nm": 1000000,
+                    "rotation": 0,
+                    "shape": polygon_shape,
+                    "copper": "component_side",
+                    "pad_stack_template": {"library": "padstack-demo", "id": "poly-smd", "revision": 1},
+                },
+                {
+                    "number": "2",
+                    "center": {"x_nm": 2000000, "y_nm": 0},
+                    "width_nm": 1000000,
+                    "height_nm": 1000000,
+                    "rotation": 0,
+                    "shape": polygon_shape,
+                    "copper": "component_side",
+                },
+            ],
+            "graphics": [],
+        }
+        self.assertTrue(fp19_validator.is_valid(fp19_record), "footprint/19 accepts polygon pads with template references")
+        fp10_validator = self.checks[checker.FORMATS["pcbcraft-footprint/10"]]
+        self.assertFalse(fp10_validator.is_valid({**fp19_record, "format": "pcbcraft-footprint/10"}), "footprint/10 forbids pad_stack_template")
+
     def test_part_keeps_drawing_manufacturer_and_instance_ownership_separate(self):
         validator = self.checks[checker.FORMATS["pcbcraft-part/1"]]
         validator.validate(self.part)

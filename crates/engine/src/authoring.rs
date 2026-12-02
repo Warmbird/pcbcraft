@@ -36,6 +36,7 @@ const EXACT_SYMBOL_FORMAT: &str = "pcbcraft-library-item/6";
 const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
 const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
 const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
+const PAD_STACK_TEMPLATE_ITEM_FORMAT: &str = "pcbcraft-library-item/16";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -435,6 +436,11 @@ pub enum Action {
         #[serde(default = "courtyard::default_replace_existing")]
         replace_existing: bool,
     },
+    /// Explicitly unlink selected pads from their named pad-stack templates (make local),
+    /// preserving all current pad geometry without automatic re-linking.
+    UnlinkPadStackTemplate {
+        objects: Vec<u64>,
+    },
     Undo,
     Redo,
 }
@@ -528,6 +534,7 @@ impl Item {
                             plated_slot: None,
                             opposite_copper: None,
                             pad_stack: None,
+                            pad_stack_template: None,
                         },
                     },
                 );
@@ -695,6 +702,9 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.pad_stack_template.is_some())) {
+            return PAD_STACK_TEMPLATE_ITEM_FORMAT;
+        }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.pad_stack.is_some() || pad.opposite_copper.is_some())) {
             return PADSTACK_ITEM_FORMAT;
         }
@@ -829,7 +839,12 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let format = if pads.iter().any(footprint::RectPad::has_polygon) {
+            let format = if pads.iter().any(|pad| pad.pad_stack_template.is_some()) {
+                for pad in &mut pads {
+                    pad.adopt_legacy_stack();
+                }
+                footprint::PAD_STACK_TEMPLATE_FORMAT
+            } else if pads.iter().any(footprint::RectPad::has_polygon) {
                 footprint::POLYGON_PAD_FORMAT
             } else if pads.iter().any(|pad| pad.pad_stack.is_some()) {
                 for pad in &mut pads {
@@ -893,8 +908,10 @@ impl Item {
                 | SHARED_CONTACT_FORMAT
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
+                | PAD_STACK_TEMPLATE_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT))
+            || (self.kind == Kind::Symbol
+                && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | PAD_STACK_TEMPLATE_ITEM_FORMAT))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                 && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
@@ -1141,17 +1158,22 @@ impl Session {
                         next.other_units.insert(std::mem::replace(&mut next.unit, unit), std::mem::take(&mut next.objects));
                     }
                     Action::Insert { primitive } => {
+                        check_linked_pad_edit(None, &primitive)?;
                         next.objects.insert(cursor, primitive);
                         cursor = cursor.checked_add(1).ok_or("Primitive ID limit reached.")?;
                     }
                     Action::Replace { object, primitive } => {
                         let slot = next.objects.get_mut(&object).ok_or("Unknown primitive ID.")?;
+                        check_linked_pad_edit(Some(slot), &primitive)?;
                         *slot = primitive;
                     }
                     Action::ReplaceMany { primitives } => {
                         let limit = next.max_objects();
                         if primitives.is_empty() || primitives.len() > limit || primitives.keys().any(|id| !next.objects.contains_key(id)) {
                             return Err("Unknown or empty primitive replacement batch.".into());
+                        }
+                        for (id, primitive) in &primitives {
+                            check_linked_pad_edit(Some(&next.objects[id]), primitive)?;
                         }
                         next.objects.extend(primitives);
                     }
@@ -1169,14 +1191,21 @@ impl Session {
                     Action::Transform { objects, transform } => {
                         let originals = operations::selected(&next, &objects)?;
                         for (id, primitive) in objects.into_iter().zip(originals) {
-                            next.objects.insert(id, primitive.transformed(transform)?);
+                            let transformed = primitive.transformed(transform)?;
+                            check_linked_pad_edit(Some(&primitive), &transformed)?;
+                            next.objects.insert(id, transformed);
                         }
                     }
                     Action::Duplicate { objects, offset } => {
                         let originals = operations::selected(&next, &objects)?;
                         operations::paste(&mut next, &originals, offset, &mut cursor)?;
                     }
-                    Action::Paste { primitives, offset } => operations::paste(&mut next, &primitives, offset, &mut cursor)?,
+                    Action::Paste { primitives, offset } => {
+                        for primitive in &primitives {
+                            check_linked_pad_edit(None, primitive)?;
+                        }
+                        operations::paste(&mut next, &primitives, offset, &mut cursor)?;
+                    }
                     Action::Array { objects, columns, rows, column_step, row_step, numbering } => {
                         if let Some(ArrayNumbering::BallGrid { skip_jedec }) = numbering {
                             operations::ball_grid_array(
@@ -1251,6 +1280,19 @@ impl Session {
                         }
                         next.objects.insert(cursor, primitive);
                         cursor = cursor.checked_add(1).ok_or("Primitive ID limit reached.")?;
+                    }
+                    Action::UnlinkPadStackTemplate { objects } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Unlinking pad-stack templates is only available for footprint definitions.".into());
+                        }
+                        let originals = operations::selected(&next, &objects)?;
+                        for (id, primitive) in objects.into_iter().zip(originals) {
+                            let Primitive::Pad { mut pad } = primitive else {
+                                return Err("Only pads can be unlinked from a pad-stack template.".into());
+                            };
+                            pad.pad_stack_template = None;
+                            next.objects.insert(id, Primitive::Pad { pad });
+                        }
                     }
                     Action::Undo | Action::Redo => return Err("History operation cannot be nested.".into()),
                 }
@@ -1363,9 +1405,25 @@ fn action_name(action: &Action) -> &'static str {
         Action::Array { .. } => "array",
         Action::Metadata { .. } => "metadata",
         Action::GenerateCourtyard { .. } => "generate_courtyard",
+        Action::UnlinkPadStackTemplate { .. } => "unlink_pad_stack_template",
         Action::Undo => "undo",
         Action::Redo => "redo",
     }
+}
+
+/// Refuse editing template-governed pad geometry or assigning/retargeting a named pad-stack
+/// template without catalog validation. Position (`center`), `rotation` and `number` belong to the pad.
+fn check_linked_pad_edit(before: Option<&Primitive>, after: &Primitive) -> Result<(), String> {
+    if let Primitive::Pad { pad: after } = after
+        && after.pad_stack_template.is_some()
+        && !matches!(before, Some(Primitive::Pad { pad }) if after.preserves_template_of(pad))
+    {
+        return Err(
+            "A pad linked to a pad-stack template cannot edit template-governed geometry or retarget its template; unlink it (make local) first."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Build a readable summary of the pad and primitive differences between `before` and `after`.

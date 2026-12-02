@@ -161,6 +161,7 @@ fn part_dependency_addresses_and_source_resolution_migrate_together() {
         symbol: Some(legacy),
         category: Some(category),
         footprints: BTreeMap::from([("0603".into(), footprint)]),
+        pad_stacks: BTreeMap::new(),
     });
     let mut before = session.snapshot().unwrap();
     Arc::make_mut(&mut Arc::make_mut(&mut before).components).values_mut().next().unwrap().part =

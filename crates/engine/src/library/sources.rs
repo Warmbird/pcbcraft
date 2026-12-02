@@ -5,7 +5,7 @@ pub mod inventory;
 pub mod lifecycle;
 mod updates;
 pub mod where_used;
-use super::parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference};
+use super::parts::{Category, ManufacturerPart, ModelRecord, PadStackTemplate, PartDefinition, Reference};
 use super::{parse_manifest, parse_symbol, saved_copy};
 use crate::{Command, CommandError, Param, ParamKind, Session, board::definition::FootprintDefinition, schematic::SymbolDefinition};
 pub use deletion::ItemRemoval;
@@ -54,6 +54,8 @@ pub const WHERE_USED: &str = "library.where_used";
 pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
+/// Resolve one exact named pad-stack template revision and list footprints referencing it.
+pub const RESOLVE_PAD_STACK: &str = "library.resolve_pad_stack";
 /// Normalize typed quantity input into the canonical base-unit representation.
 pub const PARSE_QUANTITY: &str = "library.parse_quantity";
 /// Prepare validated native revision documents; only a host can confirm a durable publication.
@@ -96,7 +98,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 16] = [
+pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -183,7 +185,7 @@ pub(crate) const COMMANDS: [Command; 16] = [
             },
             Param {
                 name: "kind",
-                summary: "symbol, footprint, category, part, manufacturer_part or model; omit for all",
+                summary: "symbol, footprint, category, part, manufacturer_part, model or pad_stack; omit for all",
                 required: false,
                 kind: ParamKind::LibraryKind,
             },
@@ -321,6 +323,16 @@ pub(crate) const COMMANDS: [Command; 16] = [
         ],
     },
     Command {
+        id: RESOLVE_PAD_STACK,
+        title: "Resolve named pad-stack template",
+        summary: "Inspect one exact named pad-stack template revision and the loaded footprints referencing it without editing any project or library.",
+        params: &[
+            Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "definition", summary: "Exact pad-stack template identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "definition_revision", summary: "Exact pad-stack template revision", required: true, kind: ParamKind::DefinitionRevision },
+        ],
+    },
+    Command {
         id: super::check::CHECK,
         title: "Check library items",
         summary: "Report typed pad-number and package-map findings for transported documents and optional drafts. No files, project edit or history step.",
@@ -369,6 +381,7 @@ pub enum Kind {
     Part,
     ManufacturerPart,
     Model,
+    PadStack,
 }
 
 /// An exact native item revision, independent of source registration and file location.
@@ -389,6 +402,7 @@ enum Definition {
     Part(Arc<PartDefinition>),
     ManufacturerPart(Arc<ManufacturerPart>),
     Model(Arc<ModelRecord>),
+    PadStack(Arc<PadStackTemplate>),
 }
 
 /// A validated catalog item with portable provenance and its source-relative diagnostic path.
@@ -455,6 +469,13 @@ impl Item {
     pub fn model(&self) -> Option<Arc<ModelRecord>> {
         match &self.definition {
             Definition::Model(record) => Some(record.clone()),
+            _ => None,
+        }
+    }
+    /// Return a validated named pad-stack template for inspection or footprint resolution.
+    pub fn pad_stack(&self) -> Option<Arc<PadStackTemplate>> {
+        match &self.definition {
+            Definition::PadStack(record) => Some(record.clone()),
             _ => None,
         }
     }
@@ -613,6 +634,14 @@ impl NativeSource {
             let key = Key { library: record.library.clone(), kind: Kind::Model, id: record.id.clone(), revision: record.revision };
             let canonical = serde_json::to_value(record.as_ref()).map_err(|error| error.to_string())?;
             (Definition::Model(record.clone()), key, record.name.clone(), record.license.clone(), canonical)
+        } else if file.starts_with("pad-stacks/") {
+            let record = Arc::new(PadStackTemplate::read(text)?);
+            if record.library != self.library {
+                return Err("Pad-stack library does not match library.json".into());
+            }
+            let key = Key { library: record.library.clone(), kind: Kind::PadStack, id: record.id.clone(), revision: record.revision };
+            let canonical = serde_json::to_value(record.as_ref()).map_err(|error| error.to_string())?;
+            (Definition::PadStack(record.clone()), key, record.name.clone(), record.license.clone(), canonical)
         } else {
             let category = Arc::new(Category::read(text)?);
             if category.library != self.library {
@@ -681,7 +710,7 @@ pub fn is_document_path(path: &str) -> bool {
         return true;
     }
     let Some((directory, name)) = path.split_once('/') else { return false };
-    matches!(directory, "symbols" | "footprints" | "categories" | "parts" | "manufacturer-parts" | "models" | lifecycle::DIRECTORY)
+    matches!(directory, "symbols" | "footprints" | "pad-stacks" | "categories" | "parts" | "manufacturer-parts" | "models" | lifecycle::DIRECTORY)
         && name.ends_with(".json")
         && name.len() <= 128
         && !name.starts_with('.')
@@ -748,6 +777,7 @@ pub struct ResolvedPart {
     pub symbol: Option<Arc<SymbolDefinition>>,
     pub category: Option<Arc<Category>>,
     pub footprints: BTreeMap<String, Arc<FootprintDefinition>>,
+    pub pad_stacks: BTreeMap<crate::board::definition::Key, Arc<PadStackTemplate>>,
 }
 impl ResolvedPart {
     /// Schematic placement and pinned electrical instances require an explicitly declared symbol.
@@ -757,7 +787,13 @@ impl ResolvedPart {
     /// Expose exact native documents for shared GUI/MCP inspection without fetching or changing them.
     fn snapshot(&self) -> Value {
         let footprints: BTreeMap<_, _> = self.footprints.iter().map(|(id, definition)| (id, definition.as_ref())).collect();
-        json!({"part":self.definition.as_ref(),"symbol":self.symbol.as_ref().map(|symbol| saved_copy(symbol)),"category":self.category.as_deref(),"footprints":footprints})
+        let mut value = json!({"part":self.definition.as_ref(),"symbol":self.symbol.as_ref().map(|symbol| saved_copy(symbol)),"category":self.category.as_deref(),"footprints":footprints});
+        if !self.pad_stacks.is_empty() {
+            let pad_stacks: BTreeMap<_, _> =
+                self.pad_stacks.iter().map(|(key, template)| (format!("{}/{}@r{}", key.0, key.1, key.2), template.as_ref())).collect();
+            value["pad_stacks"] = json!(pad_stacks);
+        }
+        value
     }
     /// Return immutable native documents and a digest covering the complete dependency closure.
     pub fn inspect(&self) -> Value {
@@ -810,6 +846,51 @@ impl Catalog {
     pub fn footprint(&self, library: &str, id: &str, revision: u32) -> Option<Arc<FootprintDefinition>> {
         self.exact(&Reference { library: library.into(), id: id.into(), revision }, Kind::Footprint).ok()?.footprint()
     }
+    /// Resolve one exact unambiguous named pad-stack template without substituting a newer revision.
+    pub fn pad_stack(&self, reference: &Reference) -> Result<Arc<PadStackTemplate>, String> {
+        self.exact(reference, Kind::PadStack)?.pad_stack().ok_or_else(|| "Expected a pad-stack template record.".into())
+    }
+    /// Resolve every named pad-stack template referenced by `footprint` and verify that each
+    /// linked pad's template-governed geometry matches its referenced template revision exactly.
+    pub fn resolve_footprint_pad_stacks(
+        &self,
+        footprint: &FootprintDefinition,
+    ) -> Result<BTreeMap<crate::board::definition::Key, Arc<PadStackTemplate>>, String> {
+        let mut resolved = BTreeMap::new();
+        for pad in &footprint.pads {
+            let Some(reference) = &pad.pad_stack_template else { continue };
+            let key = (reference.library.clone(), reference.id.clone(), reference.revision);
+            let template = if let Some(existing) = resolved.get(&key) {
+                Arc::clone(existing)
+            } else {
+                let loaded = self.pad_stack(reference)?;
+                resolved.insert(key, Arc::clone(&loaded));
+                loaded
+            };
+            if !template.matches_pad(pad) {
+                return Err(format!(
+                    "Pad {} does not match referenced pad-stack template {}/{} r{}.",
+                    pad.number, reference.library, reference.id, reference.revision
+                ));
+            }
+        }
+        Ok(resolved)
+    }
+    /// List exact footprint keys in available sources that reference `reference`.
+    pub fn footprints_referencing_pad_stack(&self, reference: &Reference) -> Vec<Key> {
+        let mut keys = Vec::new();
+        for (key, (source, index)) in &self.index {
+            if key.kind != Kind::Footprint || self.conflicts.contains(key) || source == super::compatibility::SOURCE {
+                continue;
+            }
+            if let Some(footprint) = self.sources.get(source).and_then(|src| src.items.get(*index)).and_then(Item::footprint)
+                && footprint.pads.iter().any(|pad| pad.pad_stack_template.as_ref() == Some(reference))
+            {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
     /// Resolve native manufacturer metadata and its exact part/package/category dependencies.
     pub fn manufacturer_part(&self, reference: &Reference) -> Result<Arc<ManufacturerPart>, String> {
         let record = self.exact(reference, Kind::ManufacturerPart)?.manufacturer_part().ok_or("Expected a manufacturer-part record.")?;
@@ -850,14 +931,17 @@ impl Catalog {
         part.validate_category(category.as_deref())?;
         part.validate_rating_terminals(symbol.as_deref())?;
         let mut footprints = BTreeMap::new();
+        let mut pad_stacks = BTreeMap::new();
         for (id, package) in &part.packages {
             let footprint = self.exact(&package.footprint, Kind::Footprint)?.footprint().ok_or("Expected a footprint record.")?;
             if let Some(symbol) = &symbol {
                 package.validate_definitions(symbol, &footprint).map_err(|error| format!("Package {id}: {error}"))?;
             }
+            let referenced = self.resolve_footprint_pad_stacks(&footprint).map_err(|error| format!("Package {id}: {error}"))?;
+            pad_stacks.extend(referenced);
             footprints.insert(id.clone(), footprint);
         }
-        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints }, self)
+        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints, pad_stacks }, self)
     }
     /// Install read-only embedded registrations through the ordinary validator and conflict index.
     /// Broken bundled manifests remain visible as unavailable registrations rather than hiding
@@ -1225,9 +1309,15 @@ impl Catalog {
                 {
                     problems.push(format!("{}: {error}",item.file));
                 }
+                if let Some(footprint) = item.footprint()
+                    && let Err(error) = self.resolve_footprint_pad_stacks(&footprint)
+                {
+                    problems.push(format!("{}: {error}", item.file));
+                }
             }
             json!({"source":id,"builtin":self.builtin.contains(id),"library":source.library,"name":source.name,"license":source.license,"available":self.source_available(id),"enabled":!self.disabled_builtin.contains(id),"problems":problems,
                 "symbols":source.items.iter().filter(|i|i.key.kind==Kind::Symbol).count(),"footprints":source.items.iter().filter(|i|i.key.kind==Kind::Footprint).count(),
+                "pad_stacks":source.items.iter().filter(|i|i.key.kind==Kind::PadStack).count(),
                 "manufacturer_parts":source.items.iter().filter(|i|i.key.kind==Kind::ManufacturerPart).count(),"models":source.items.iter().filter(|i|i.key.kind==Kind::Model).count(),
                 "parts":source.items.iter().filter(|i|i.key.kind==Kind::Part).count(),"categories":source.items.iter().filter(|i|i.key.kind==Kind::Category).count()})
         }));
@@ -1398,6 +1488,24 @@ impl Session {
                 };
                 self.libraries.resolve_part(&reference).map(|part| part.inspect()).map_err(CommandError::InvalidParams)
             }
+            RESOLVE_PAD_STACK => {
+                let reference = Reference {
+                    library: params["library"].as_str().unwrap_or_default().into(),
+                    id: params["definition"].as_str().unwrap_or_default().into(),
+                    revision: params["definition_revision"]
+                        .as_u64()
+                        .and_then(|revision| u32::try_from(revision).ok())
+                        .ok_or_else(|| CommandError::InvalidParams("Invalid pad-stack template revision.".into()))?,
+                };
+                let item = self.libraries.exact(&reference, Kind::PadStack).map_err(CommandError::InvalidParams)?;
+                let template = item.pad_stack().ok_or_else(|| CommandError::InvalidParams("Expected a pad-stack template record.".into()))?;
+                let referencing_footprints = self.libraries.footprints_referencing_pad_stack(&reference);
+                Ok(json!({
+                    "pad_stack": template.as_ref(),
+                    "digest": format!("{:x}", item.digest),
+                    "referencing_footprints": referencing_footprints,
+                }))
+            }
             SEARCH => {
                 let query = params["query"].as_str().unwrap_or_default().trim().to_lowercase();
                 let kind = params
@@ -1434,5 +1542,7 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+mod pad_stack_tests;
 #[cfg(test)]
 mod tests;

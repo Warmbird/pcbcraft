@@ -6,6 +6,7 @@ use std::{collections::BTreeSet, sync::Arc};
 #[cfg(test)]
 thread_local! {
     static PADSTACK_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEMPLATE_REF_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -33,9 +34,20 @@ pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
 pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
 /// Format for definitions with polygonal copper lands.
 pub(crate) const POLYGON_PAD_FORMAT: &str = "pcbcraft-footprint/10";
+/// Footprints with at least one pad referencing a named pad-stack library item.
+pub(crate) const PAD_STACK_TEMPLATE_FORMAT: &str = "pcbcraft-footprint/19";
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 8] =
-    [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, CURRENT_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, POLYGON_PAD_FORMAT];
+pub(crate) const FORMATS: [&str; 9] = [
+    LEGACY_FORMAT,
+    NPTH_FORMAT,
+    SLOT_FORMAT,
+    MIXED_HOLES_FORMAT,
+    CURRENT_FORMAT,
+    PADSTACK_FORMAT,
+    LAYER_PADSTACK_FORMAT,
+    POLYGON_PAD_FORMAT,
+    PAD_STACK_TEMPLATE_FORMAT,
+];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -105,6 +117,9 @@ pub struct RectPad {
     /// Optional per-layer copper and process aperture overrides.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub pad_stack: Option<Box<super::padstack::PadStack>>,
+    /// Optional immutable reference to a named pad-stack template library item.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub pad_stack_template: Option<crate::library::parts::Reference>,
 }
 
 /// A slot field must contain actual slot geometry; omit the field for other pad types.
@@ -382,6 +397,7 @@ impl RectPad {
             plated_slot: None,
             opposite_copper: None,
             pad_stack: None,
+            pad_stack_template: None,
         };
         if pad.valid() { Ok(pad) } else { Err("The polygon exceeds footprint pad bounds.".into()) }
     }
@@ -444,9 +460,34 @@ impl RectPad {
         }
     }
 
+    /// Local edits may clear a link (make local), but may not introduce a link, retarget an
+    /// existing link, or alter template-governed geometry while linked.
+    pub(crate) fn preserves_template_of(&self, original: &Self) -> bool {
+        self.pad_stack_template.is_none() || (self.pad_stack_template == original.pad_stack_template && self.template_geometry_matches(original))
+    }
+
+    /// Return whether every template-governed physical property matches `other`.
+    /// Position (`center`), `rotation` and `number` belong to the pad, not to a template.
+    pub(crate) fn template_geometry_matches(&self, other: &Self) -> bool {
+        self.width_nm == other.width_nm
+            && self.height_nm == other.height_nm
+            && self.shape == other.shape
+            && self.copper == other.copper
+            && self.corner_radius_nm == other.corner_radius_nm
+            && self.drill_nm == other.drill_nm
+            && self.plated_slot == other.plated_slot
+            && self.opposite_copper == other.opposite_copper
+            && self.pad_stack == other.pad_stack
+    }
+
     /// Require an enclosed anchor for SMD polygons and exactly one enclosed opening on plated pads.
     pub(crate) fn valid(&self) -> bool {
         let land = self.land();
+        if let Some(template) = &self.pad_stack_template
+            && (template.validate().is_err() || self.opposite_copper.is_some())
+        {
+            return false;
+        }
         if let Some(stack) = &self.pad_stack
             && (self.opposite_copper.is_some() || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some()))
         {
@@ -603,11 +644,27 @@ impl FootprintDefinition {
         })
     }
 
+    /// Return every distinct named pad-stack template referenced by this footprint's pads.
+    pub fn pad_stack_template_refs(&self) -> BTreeSet<crate::library::parts::Reference> {
+        #[cfg(test)]
+        TEMPLATE_REF_VISITS.set(TEMPLATE_REF_VISITS.get() + self.pads.len());
+        self.pads.iter().filter_map(|pad| pad.pad_stack_template.clone()).collect()
+    }
+
     /// Keep the historical feature requirements while allowing any supported mix in formats 6
-    /// and later. Versions 7, 8 and 9 allow orientation. Version 8 is used only when a pad
-    /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack.
-    /// Pad and hole dimensions are validated separately.
+    /// and later. Versions 7, 8, 9, 10 and 19 allow orientation. Version 8 is used only when a pad
+    /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack;
+    /// version 10 is used when a pad has polygon geometry without template references; version 19
+    /// is used only when a pad references a named pad-stack template. Pad and hole dimensions are
+    /// validated separately.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
+        let has_template = self.pads.iter().any(|pad| pad.pad_stack_template.is_some());
+        if (self.format == PAD_STACK_TEMPLATE_FORMAT) != has_template {
+            return Err("footprint format does not match its pad-stack template references".into());
+        }
+        if has_template {
+            return Ok(());
+        }
         let has_polygon = self.pads.iter().any(RectPad::has_polygon);
         if (self.format == POLYGON_PAD_FORMAT) != has_polygon {
             return Err("footprint format does not match its polygon pad geometry".into());
@@ -621,7 +678,7 @@ impl FootprintDefinition {
             return Err("footprint format does not match its authored pad stack".into());
         }
         let matches_content = match self.format.as_str() {
-            CURRENT_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT => true,
+            CURRENT_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT | PAD_STACK_TEMPLATE_FORMAT => true,
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
                 return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
             }

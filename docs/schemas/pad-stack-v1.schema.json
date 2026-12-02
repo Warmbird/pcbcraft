@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:pad-stack:1",
+  "title": "PCBcraft named pad-stack template definition, version 1",
+  "description": "Standalone reusable pad-stack template library item (pcbcraft-pad-stack/1). Position, rotation and pad number belong to each referencing footprint pad.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "library",
+    "id",
+    "revision",
+    "name",
+    "license",
+    "source",
+    "width_nm",
+    "height_nm",
+    "shape",
+    "copper"
+  ],
+  "properties": {
+    "format": {
+      "const": "pcbcraft-pad-stack/1"
+    },
+    "library": {
+      "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/id"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/name"
+    },
+    "license": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/license"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/source"
+    },
+    "width_nm": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+    },
+    "height_nm": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+    },
+    "shape": {
+      "anyOf": [
+        {
+          "enum": [
+            "rectangle",
+            "rounded_rectangle",
+            "circle",
+            "oval"
+          ]
+        },
+        {
+          "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/polygon_shape"
+        }
+      ]
+    },
+    "copper": {
+      "enum": [
+        "component_side",
+        "all_copper"
+      ]
+    },
+    "corner_radius_nm": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 50000000
+    },
+    "drill_nm": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+    },
+    "plated_slot": {
+      "$ref": "urn:pcbcraft:schema:footprint:5#/$defs/slotted_pad/properties/plated_slot"
+    },
+    "pad_stack": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/pad_stack"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "copper": {
+            "const": "all_copper"
+          }
+        }
+      },
+      "then": {
+        "oneOf": [
+          {
+            "required": [
+              "drill_nm"
+            ]
+          },
+          {
+            "required": [
+              "plated_slot"
+            ]
+          }
+        ]
+      },
+      "else": {
+        "properties": {
+          "drill_nm": false,
+          "plated_slot": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "shape": {
+            "const": "rounded_rectangle"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "corner_radius_nm"
+        ],
+        "properties": {
+          "corner_radius_nm": {
+            "minimum": 1
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "corner_radius_nm": {
+            "const": 0
+          }
+        }
+      }
+    }
+  ]
+}

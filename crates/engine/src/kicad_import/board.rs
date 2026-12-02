@@ -469,6 +469,7 @@ fn convert_pad(pad: &source::Pad, number: String, center: Point, angle: i32, bot
         plated_slot,
         opposite_copper: None,
         pad_stack: (stack != PadStack::default()).then(|| Box::new(stack)),
+        pad_stack_template: None,
     };
     if !native.valid() {
         return Err("land geometry or finished hole cannot be represented exactly".into());

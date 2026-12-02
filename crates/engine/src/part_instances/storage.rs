@@ -2,7 +2,7 @@
 use super::{Record, Selection};
 use crate::{
     library::{
-        parts::{Category, ManufacturerPart, PartDefinition, Reference},
+        parts::{Category, ManufacturerPart, PadStackTemplate, PartDefinition, Reference},
         sources::ResolvedPart,
     },
     persistence::Documents,
@@ -57,7 +57,14 @@ pub(crate) struct DependencyEncoding {
 
 impl DependencyEncoding {
     /// Retain the exact bytes of at most one dependency; return true after the complete closure.
-    pub(crate) fn step(&mut self, selection: &Selection, documents: &mut Documents) -> Result<bool, String> {
+    /// Pad-stack template references are validated here and queued into `pad_stack_templates` so
+    /// each distinct template is encoded at most once in its own bounded save phase.
+    pub(crate) fn step(
+        &mut self,
+        selection: &Selection,
+        documents: &mut Documents,
+        pad_stack_templates: &mut BTreeMap<crate::board::definition::Key, Arc<PadStackTemplate>>,
+    ) -> Result<bool, String> {
         match self.phase {
             0 => write(documents, "parts", &selection.resolved.definition.reference(), selection.resolved.definition.as_ref())?,
             1 => {
@@ -74,6 +81,31 @@ impl DependencyEncoding {
                 if let Some((key, footprint)) = next {
                     let reference = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision };
                     insert(documents, path("footprints", &reference)?, crate::board::definition::write_saved(footprint)?)?;
+                    let mut checked: BTreeMap<&Reference, &Arc<PadStackTemplate>> = BTreeMap::new();
+                    for pad in &footprint.pads {
+                        let Some(template_ref) = &pad.pad_stack_template else { continue };
+                        let template = if let Some(&cached) = checked.get(template_ref) {
+                            cached
+                        } else {
+                            let template_key = (template_ref.library.clone(), template_ref.id.clone(), template_ref.revision);
+                            let template = selection.resolved.pad_stacks.get(&template_key).ok_or_else(|| {
+                                format!("Missing pinned pad-stack template {}/{} r{}.", template_key.0, template_key.1, template_key.2)
+                            })?;
+                            if template.reference() != *template_ref {
+                                return Err("Pinned pad-stack template identity mismatch.".into());
+                            }
+                            if pad_stack_templates.get(&template_key).is_some_and(|existing| !Arc::ptr_eq(existing, template) && existing != template)
+                            {
+                                return Err("Conflicting pinned pad-stack templates.".into());
+                            }
+                            pad_stack_templates.insert(template_key, Arc::clone(template));
+                            checked.insert(template_ref, template);
+                            template
+                        };
+                        if !template.matches_pad(pad) {
+                            return Err("Pinned footprint pad does not match its pinned pad-stack template.".into());
+                        }
+                    }
                     self.footprint = Some(key.clone());
                     return Ok(false);
                 }
@@ -128,12 +160,30 @@ impl Reader {
                 })
                 .transpose()?;
             let mut footprints = BTreeMap::new();
+            let mut pad_stacks = BTreeMap::new();
             for (id, package) in &part.packages {
                 let footprint = crate::board::definition::read_saved(text(documents, used, "footprints", &package.footprint)?.as_bytes())?;
                 package.validate_definitions(&symbol, &footprint)?;
+                for pad in &footprint.pads {
+                    let Some(template_ref) = &pad.pad_stack_template else { continue };
+                    let template_key = (template_ref.library.clone(), template_ref.id.clone(), template_ref.revision);
+                    let template = if let Some(existing) = pad_stacks.get(&template_key) {
+                        Arc::clone(existing)
+                    } else {
+                        let loaded = Arc::new(PadStackTemplate::read(text(documents, used, "pad-stacks", template_ref)?)?);
+                        if loaded.reference() != *template_ref {
+                            return Err("Pinned pad-stack template identity does not match its file.".into());
+                        }
+                        pad_stacks.insert(template_key, Arc::clone(&loaded));
+                        loaded
+                    };
+                    if !template.matches_pad(pad) {
+                        return Err("Pinned footprint pad does not match its pinned pad-stack template.".into());
+                    }
+                }
                 footprints.insert(id.clone(), footprint);
             }
-            let resolved = Arc::new(ResolvedPart { definition: part, symbol: Some(symbol), category, footprints });
+            let resolved = Arc::new(ResolvedPart { definition: part, symbol: Some(symbol), category, footprints, pad_stacks });
             self.parts.insert(record.definition, resolved.clone());
             resolved
         };

@@ -35,7 +35,7 @@ are runtime workspaces excluded from saved project arrangements.
 
 **Add library** offers a library folder or a `pcbcraft-library-bundle/1` bundle.
 A folder contains `library.json` and optional flat `symbols/`, `footprints/`,
-`categories/`, `parts/`, `manufacturer-parts/`, `models/`, and `lifecycle-assertions/` directories. A
+`pad-stacks/`, `categories/`, `parts/`, `manufacturer-parts/`, `models/`, and `lifecycle-assertions/` directories. A
 `models/assets/` folder beside the [model records](../design/3d-model-records.md)
 holds their geometry files and is not read as documents. On desktop its
 registration is saved in personal settings and reloaded in the background at
@@ -408,7 +408,7 @@ notice rather than a clean report. The action is not available in the browser,
 for built-in libraries, or for pinned project copies.
 
 Paths in the command are `library.json` or one flat `.json` file in `symbols`,
-`footprints`, `categories`, `parts`, `manufacturer-parts`, `models` or
+`footprints`, `pad-stacks`, `categories`, `parts`, `manufacturer-parts`, `models` or
 `lifecycle-assertions`. Leading dots,
 path separators in filenames, and control characters are not allowed. The
 schema expresses the path shape and character limits; the command also checks
@@ -426,11 +426,16 @@ of `categories/*.json`, `manufacturer-parts/*.json`, `models/*.json` or
 validate those files; use `library.load_source` to validate the whole source.
 
 Every footprint format this build reads is accepted, including footprints with
-plated slots, opposite-side copper (`pcbcraft-footprint/8`) and per-layer pad
-stacks (`pcbcraft-footprint/9`). Format `pcbcraft-footprint/7` and later accept
+plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
+stacks (`pcbcraft-footprint/9`) and named pad-stack template references
+(`pcbcraft-footprint/19`). Format `pcbcraft-footprint/7` and later accept
 any supported mix of holes and optional orientation metadata;
-`pcbcraft-footprint/6` refuses orientation metadata, and formats 8 and 9 must
-match their authored pad-stack fields. An older format must match the authored
+`pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
+match their authored pad-stack fields, and format 19 is used only when at least
+one pad carries `pad_stack_template`. Named pad-stack templates live in
+`pad-stacks/*.json` (`pcbcraft-pad-stack/1`) and are inspectable via
+`library.search` (`kind: "pad_stack"`), `library.resolve_pad_stack` and
+`library.where_used`. An older format must match the authored
 holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.

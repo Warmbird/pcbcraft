@@ -291,10 +291,13 @@ package; ordinary first Save adopts board folders and occurrence identities as f
 and every pinned dependency. A native selection also adopts the numeric ID
 watermark, including schematic-only placement in pre-watermark projects.
 The small selection references deduplicated `library/parts/`,
-`library/categories/` and `library/manufacturer-parts/` documents using the same
+`library/categories/`, `library/manufacturer-parts/` and (when any pinned
+footprint pad references a named pad-stack template) `library/pad-stacks/`
+documents using the same
 `<library>/<id>.r<revision>.json` convention as symbols and footprints. Every
 package footprint is pinned, including unselected variants. Missing or
-conflicting dependencies reject opening before adoption. Native part selections
+conflicting dependencies reject opening before adoption. Projects without
+pad-stack template references emit no `library/pad-stacks/` files. Native part selections
 also travel with schematic clipboard fragments; diagnostic single-document
 export refuses to discard them.
 [Device supply ranges](../libraries/part-schema.md#device-supply-range) live in the same

@@ -188,6 +188,14 @@ impl Session {
         let symbol =
             candidate.components.get(&id).ok_or_else(|| CommandError::InvalidParams("Part instance disappeared.".into()))?.definition.clone();
         Arc::make_mut(&mut selection.resolved).symbol = Some(symbol);
+        for (key, template) in &selection.resolved.pad_stacks {
+            if candidate.pad_stacks.get(key).is_some_and(|existing| existing != template) {
+                return Err(CommandError::InvalidParams(
+                    "Pad-stack template conflicts with the project's pinned content at the same identity/revision.".into(),
+                ));
+            }
+            Arc::make_mut(&mut candidate.pad_stacks).insert(key.clone(), Arc::clone(template));
+        }
         Arc::make_mut(&mut candidate.components).get_mut(&id).ok_or_else(|| CommandError::InvalidParams("Unknown new part.".into()))?.part =
             Some(selection);
         // Native selections require the persisted allocation watermark even when no physical package is chosen.

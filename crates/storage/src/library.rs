@@ -61,7 +61,7 @@ fn read_documents_with(root: &Path, checkpoint: &impl Fn() -> Result<(), String>
     let mut problems = recovery_problems(root, checkpoint)?;
     let mut total = documents["library.json"].len();
     let mut count = 1;
-    for directory in ["symbols", "footprints", "categories", "parts", "manufacturer-parts", "models", "lifecycle-assertions"] {
+    for directory in ["symbols", "footprints", "pad-stacks", "categories", "parts", "manufacturer-parts", "models", "lifecycle-assertions"] {
         checkpoint()?;
         let path = root.join(directory);
         let metadata = match fs::symlink_metadata(&path) {

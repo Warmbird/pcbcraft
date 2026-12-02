@@ -418,16 +418,20 @@ impl BoardFragment {
             }
             let mut fragment = Fragment::capture(&projection, &items)?;
             let mut packages = SchematicPackages::default();
+            let mut copied_pad_stacks = BTreeMap::new();
             for footprint in footprints.iter().filter(|f| fragment.project.components.contains_key(&f.component)) {
                 let definition = &fragment.project.components[&footprint.component].definition;
                 if !project.board.mapping_valid(footprint, definition) {
                     return Err(invalid("copied footprint no longer matches its schematic terminals; review its package first"));
                 }
                 if let Some(key) = footprint.key() {
-                    packages.definitions.insert(
-                        key.clone(),
-                        project.board.definitions.get(&key).ok_or_else(|| invalid("missing copied footprint definition"))?.clone(),
-                    );
+                    let fp_def = project.board.definitions.get(&key).ok_or_else(|| invalid("missing copied footprint definition"))?.clone();
+                    for template_ref in fp_def.pad_stack_template_refs() {
+                        let template_key = (template_ref.library, template_ref.id, template_ref.revision);
+                        let template = project.pad_stacks.get(&template_key).ok_or_else(|| invalid("missing copied pad-stack template"))?;
+                        copied_pad_stacks.insert(template_key, Arc::clone(template));
+                    }
+                    packages.definitions.insert(key.clone(), fp_def);
                     packages.assignments.insert(
                         footprint.component,
                         Assignment {
@@ -441,7 +445,11 @@ impl BoardFragment {
                     );
                 }
             }
-            Arc::make_mut(&mut fragment.project).schematic_packages = Arc::new(packages);
+            let fragment_project = Arc::make_mut(&mut fragment.project);
+            fragment_project.schematic_packages = Arc::new(packages);
+            if !copied_pad_stacks.is_empty() {
+                Arc::make_mut(&mut fragment_project.pad_stacks).extend(copied_pad_stacks);
+            }
             circuits.push(Circuit { source_sheet: sheet.target.id(), name: sheet.name.into(), fragment });
         }
         connectivity::validate(project, &circuits, &components)?;

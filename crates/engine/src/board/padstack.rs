@@ -376,7 +376,12 @@ pub(crate) fn validate_footprint(
     for (number, pad) in &footprint.pad_overrides {
         let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
         if !default.is_some_and(|default| {
-            pad.number == *number && pad.center == default.center && pad.copper == default.copper && pad.valid() && pad != default
+            pad.number == *number
+                && pad.center == default.center
+                && pad.copper == default.copper
+                && pad.valid()
+                && pad != default
+                && pad.preserves_template_of(default)
         }) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
@@ -447,6 +452,14 @@ impl crate::Session {
         let properties = view.pad_properties(id, number).ok_or_else(|| CommandError::NotFound("unknown physical pad".into()))?;
         let mut replacement = serde_json::from_value::<Option<super::definition::RectPad>>(params["properties"].clone())
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+        if let Some(after) = &replacement
+            && after != properties.default
+            && !after.preserves_template_of(properties.effective)
+        {
+            return Err(CommandError::InvalidParams(
+                "A pad linked to a pad-stack template cannot edit template-governed geometry or retarget its template; clear pad_stack_template (make local) first.".into(),
+            ));
+        }
         if replacement.as_ref() == Some(properties.default) {
             replacement = None;
         }

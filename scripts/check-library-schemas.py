@@ -39,6 +39,8 @@ FORMATS = {
     "pcbcraft-footprint/8": "urn:pcbcraft:schema:footprint:8",
     "pcbcraft-footprint/9": "urn:pcbcraft:schema:footprint:9",
     "pcbcraft-footprint/10": "urn:pcbcraft:schema:footprint:10",
+    "pcbcraft-footprint/19": "urn:pcbcraft:schema:footprint:19",
+    "pcbcraft-pad-stack/1": "urn:pcbcraft:schema:pad-stack:1",
     "pcbcraft-category/1": "urn:pcbcraft:schema:category:1",
     "pcbcraft-part/1": "urn:pcbcraft:schema:part:1",
     "pcbcraft-part/2": "urn:pcbcraft:schema:part:2",
@@ -52,6 +54,7 @@ FORMATS = {
 DIRECTORIES = {
     "symbols": "pcbcraft-symbol/",
     "footprints": "pcbcraft-footprint/",
+    "pad-stacks": "pcbcraft-pad-stack/",
     "categories": "pcbcraft-category/",
     "parts": "pcbcraft-part/",
     "manufacturer-parts": "pcbcraft-manufacturer-part/",

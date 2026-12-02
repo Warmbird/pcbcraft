@@ -549,7 +549,7 @@ fn newer_document_formats_are_refused_as_newer() {
         path if path.ends_with("/board.json") => super::documents::BOARD_TEXT_FORMAT,
         path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V8,
-        path if path.starts_with("library/footprints/") => crate::board::definition::LAYER_PADSTACK_FORMAT,
+        path if path.starts_with("library/footprints/") => crate::board::definition::PAD_STACK_TEMPLATE_FORMAT,
         path => panic!("unexpected versioned document {path}"),
     };
     // Collect every refusal before comparing, so one run reports each document kind.
@@ -1339,6 +1339,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
             plated_slot: None,
             opposite_copper: None,
             pad_stack: None,
+            pad_stack_template: None,
         })
         .collect();
     let ordinary_def = Arc::new(FootprintDefinition {
@@ -1399,6 +1400,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                     }],
                     ..PadStack::default()
                 })),
+                pad_stack_template: None,
             },
             RectPad {
                 number: "2".into(),
@@ -1413,6 +1415,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                 plated_slot: None,
                 opposite_copper: None,
                 pad_stack: None,
+                pad_stack_template: None,
             },
         ],
         non_plated_holes: Vec::new(),

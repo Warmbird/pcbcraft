@@ -105,6 +105,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_ADOPTION
             | sources::WHERE_USED
             | sources::RESOLVE_PART
+            | sources::RESOLVE_PAD_STACK
             | sources::PARSE_QUANTITY
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE

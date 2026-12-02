@@ -1424,6 +1424,7 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 plated_slot: None,
                 opposite_copper: None,
                 pad_stack: None,
+                pad_stack_template: None,
             },
         },
         Place::Arc | Place::Polyline | Place::PolygonPad | Place::NonPlatedHole | Place::Courtyard => {

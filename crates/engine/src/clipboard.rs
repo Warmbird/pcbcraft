@@ -481,6 +481,14 @@ impl Fragment {
                 crate::schematic::check_value(&copy.value).map_err(invalid)?;
             }
             introduced_lock |= copy.designator_locked;
+            if let Some(selection) = &copy.part {
+                for (template_key, template) in &selection.resolved.pad_stacks {
+                    if next.pad_stacks.get(template_key).is_some_and(|existing| existing != template) {
+                        return Err(invalid("copied pad-stack template conflicts with a pinned definition of the same identity/revision"));
+                    }
+                    Arc::make_mut(&mut next.pad_stacks).insert(template_key.clone(), Arc::clone(template));
+                }
+            }
             Arc::make_mut(&mut next.components).insert(id, copy);
             if let Some(choices) = self.project.pin_functions.owner(component.ordinal) {
                 Arc::make_mut(&mut next.pin_functions).replace(id, choices.clone()).map_err(invalid)?;
@@ -495,6 +503,14 @@ impl Fragment {
             let definition = self.project.assignment_definition(&copy.key()).ok_or_else(|| invalid("missing copied package"))?;
             if next.assignment_definition(&copy.key()).is_some_and(|existing| existing != definition) {
                 return Err(invalid("copied footprint conflicts with a pinned definition of the same identity/revision"));
+            }
+            for template_ref in definition.pad_stack_template_refs() {
+                let template_key = (template_ref.library, template_ref.id, template_ref.revision);
+                let template = self.project.pad_stacks.get(&template_key).ok_or_else(|| invalid("missing copied pad-stack template"))?;
+                if next.pad_stacks.get(&template_key).is_some_and(|existing| existing != template) {
+                    return Err(invalid("copied pad-stack template conflicts with a pinned definition of the same identity/revision"));
+                }
+                Arc::make_mut(&mut next.pad_stacks).insert(template_key, Arc::clone(template));
             }
             if next.board_target().is_some() {
                 let board = Arc::make_mut(&mut next.board);

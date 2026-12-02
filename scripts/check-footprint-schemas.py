@@ -41,6 +41,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
             "footprint-v8.schema.json",
             "footprint-v9.schema.json",
             "footprint-v10.schema.json",
+            "footprint-v19.schema.json",
             f"footprint-placement-v{placement_version}.schema.json",
             "library-common-v1.schema.json",
         )
@@ -50,9 +51,20 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
     registry = Registry().with_resources(
         (schema["$id"], Resource.from_contents(schema)) for schema in schemas
     )
-    legacy, npth, slots, current, oriented, padstack, layer_padstack, polygon_pad, placement, _common = [Draft202012Validator(schema, registry=registry) for schema in schemas]
+    legacy, npth, slots, current, oriented, padstack, layer_padstack, polygon_pad, padstack_template, placement, _common = [
+        Draft202012Validator(schema, registry=registry) for schema in schemas
+    ]
     # Other or malformed format fields are rejected by the format-1 validator.
-    by_format = {"pcbcraft-footprint/4": npth, "pcbcraft-footprint/5": slots, "pcbcraft-footprint/6": current, "pcbcraft-footprint/7": oriented, "pcbcraft-footprint/8": padstack, "pcbcraft-footprint/9": layer_padstack, "pcbcraft-footprint/10": polygon_pad}
+    by_format = {
+        "pcbcraft-footprint/4": npth,
+        "pcbcraft-footprint/5": slots,
+        "pcbcraft-footprint/6": current,
+        "pcbcraft-footprint/7": oriented,
+        "pcbcraft-footprint/8": padstack,
+        "pcbcraft-footprint/9": layer_padstack,
+        "pcbcraft-footprint/10": polygon_pad,
+        "pcbcraft-footprint/19": padstack_template,
+    }
     bundled = sorted((root / "libraries/basic-components/footprints").glob("*.json"))
     if not bundled:
         raise ValueError("No bundled footprint definitions found.")

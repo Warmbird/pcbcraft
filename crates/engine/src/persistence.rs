@@ -1110,6 +1110,7 @@ fn validate_with_hierarchy(
         pin_functions: Arc::default(),
         units: Arc::new(units),
         schematic_packages: Arc::default(),
+        pad_stacks: Arc::default(),
         board: Arc::new(layout),
         named_graph: Arc::default(),
         board_graphics: Arc::default(),

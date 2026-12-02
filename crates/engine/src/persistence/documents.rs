@@ -441,7 +441,7 @@ pub fn is_document_path(path: &str) -> bool {
     let pieces: Vec<_> = path.split('/').collect();
     match pieces.as_slice() {
         ["sheets", name] => name.strip_suffix(".json").and_then(|name| Uuid::parse_str(name).ok()).is_some(),
-        ["library", "symbols" | "footprints" | "parts" | "categories" | "manufacturer-parts", library, name] => {
+        ["library", "symbols" | "footprints" | "pad-stacks" | "parts" | "categories" | "manufacturer-parts", library, name] => {
             let id = |text: &str| {
                 (1..=64).contains(&text.len())
                     && text.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
@@ -1014,6 +1014,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         pin_functions: Arc::default(),
         units: Arc::default(),
         schematic_packages: Arc::default(),
+        pad_stacks: Arc::default(),
         board: Arc::default(),
         named_graph: Arc::default(),
         board_graphics: Arc::default(),
@@ -1606,13 +1607,43 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::POLYGON_PAD_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::PAD_STACK_TEMPLATE_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
                     return Err(format!("{path}: footprint identity does not match its file name"));
                 }
                 footprint_definitions.insert(key, definition);
+            }
+        }
+    }
+    let mut pad_stack_templates = BTreeMap::new();
+    for definition in footprint_definitions.values() {
+        for pad in &definition.pads {
+            let Some(reference) = &pad.pad_stack_template else { continue };
+            let key = (reference.library.clone(), reference.id.clone(), reference.revision);
+            let template = if let Some(existing) = pad_stack_templates.get(&key) {
+                Arc::clone(existing)
+            } else {
+                let path = format!("library/pad-stacks/{}/{}.r{}.json", reference.library, reference.id, reference.revision);
+                if !is_document_path(&path) {
+                    return Err(format!("board.json: invalid pad-stack template identity {}", reference.id));
+                }
+                let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned pad-stack template"))?;
+                let text = std::str::from_utf8(bytes).map_err(|error| format!("{path}: {error}"))?;
+                let template = Arc::new(crate::library::parts::PadStackTemplate::read(text).map_err(|error| format!("{path}: {error}"))?);
+                if template.key() != key {
+                    return Err(format!("{path}: pad-stack template identity does not match its file name"));
+                }
+                used.insert(path);
+                pad_stack_templates.insert(key, Arc::clone(&template));
+                template
+            };
+            if !template.matches_pad(pad) {
+                return Err(format!(
+                    "footprint {}/{} r{} pad {} does not match pinned pad-stack template {}/{} r{}",
+                    definition.library, definition.id, definition.revision, pad.number, reference.library, reference.id, reference.revision
+                ));
             }
         }
     }
@@ -1739,9 +1770,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         part.no_connects = intents;
     }
     for (id, selection) in selections {
+        for (key, template) in &selection.resolved.pad_stacks {
+            if pad_stack_templates.get(key).is_some_and(|existing| existing != template) {
+                return Err(format!("Conflicting pinned pad-stack template {}/{} r{}.", key.0, key.1, key.2));
+            }
+            pad_stack_templates.insert(key.clone(), Arc::clone(template));
+        }
         let component = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing part instance.")?;
         component.part = Some(selection);
     }
+    project_data.pad_stacks = Arc::new(pad_stack_templates);
     if let Some(baseline) = &project_data.board.baseline {
         if !project_data.boards().any(|board| board.target.board == baseline.board) {
             return Err("board.json: accepted baseline has a foreign board owner".into());
@@ -2091,6 +2129,7 @@ pub struct DocumentsEncoder {
     first: bool,
     definitions: BTreeMap<(String, String, u32), Arc<crate::schematic::SymbolDefinition>>,
     footprint_definitions: BTreeMap<crate::board::definition::Key, Arc<crate::board::definition::FootprintDefinition>>,
+    pad_stack_templates: BTreeMap<crate::board::definition::Key, Arc<crate::library::parts::PadStackTemplate>>,
     instance_records: Option<crate::instances::Instances>,
     membership_catalog_ids: BTreeSet<uuid::Uuid>,
     membership_groups: BTreeSet<uuid::Uuid>,
@@ -2142,6 +2181,7 @@ impl DocumentsEncoder {
             first: true,
             definitions: BTreeMap::new(),
             footprint_definitions: BTreeMap::new(),
+            pad_stack_templates: BTreeMap::new(),
             instance_records: None,
             membership_catalog_ids: BTreeSet::new(),
             membership_groups: BTreeSet::new(),
@@ -2497,7 +2537,7 @@ impl DocumentsEncoder {
                 35 => {
                     let part =
                         self.project.components.get(&self.cursor).and_then(|component| component.part.as_ref()).ok_or("missing part during save")?;
-                    if self.dependency_encoding.step(part, &mut self.documents)? {
+                    if self.dependency_encoding.step(part, &mut self.documents, &mut self.pad_stack_templates)? {
                         self.phase = 1;
                     }
                 }
@@ -2829,6 +2869,43 @@ impl DocumentsEncoder {
                             format!("library/footprints/{library}/{id}.r{revision}.json"),
                             crate::board::definition::write_saved(&definition)?,
                         )?;
+                        let mut checked: BTreeMap<&crate::library::parts::Reference, &Arc<crate::library::parts::PadStackTemplate>> = BTreeMap::new();
+                        for pad in &definition.pads {
+                            let Some(reference) = &pad.pad_stack_template else { continue };
+                            let template = if let Some(&cached) = checked.get(reference) {
+                                cached
+                            } else {
+                                let key = (reference.library.clone(), reference.id.clone(), reference.revision);
+                                let template = self
+                                    .project
+                                    .pad_stacks
+                                    .get(&key)
+                                    .ok_or_else(|| format!("missing pinned pad-stack template {}/{} r{}", key.0, key.1, key.2))?;
+                                if template.reference() != *reference {
+                                    return Err(format!("pinned pad-stack template identity mismatch for {}/{} r{}", key.0, key.1, key.2));
+                                }
+                                collect_definition(&mut self.pad_stack_templates, key, template, "pad-stack template")?;
+                                checked.insert(reference, template);
+                                template
+                            };
+                            if !template.matches_pad(pad) {
+                                return Err(format!(
+                                    "footprint {library}/{id} r{revision} pad {} does not match pinned pad-stack template {}/{} r{}",
+                                    pad.number, reference.library, reference.id, reference.revision
+                                ));
+                            }
+                        }
+                    } else {
+                        self.phase = PAD_STACK_TEMPLATES;
+                    }
+                }
+                PAD_STACK_TEMPLATES => {
+                    if let Some(((library, id, revision), template)) = self.pad_stack_templates.pop_first() {
+                        crate::part_instances::storage::insert(
+                            &mut self.documents,
+                            format!("library/pad-stacks/{library}/{id}.r{revision}.json"),
+                            template.encode()?.into_bytes(),
+                        )?;
                     } else {
                         self.phase = 32;
                     }
@@ -3044,6 +3121,7 @@ impl DocumentsEncoder {
 }
 
 const SHEET_TEXTS: u8 = 41;
+const PAD_STACK_TEMPLATES: u8 = 42;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 

@@ -1299,6 +1299,7 @@ mod tests {
                             plated_slot: None,
                             opposite_copper: None,
                             pad_stack: None,
+                            pad_stack_template: None,
                         },
                     },
                 },
@@ -2497,6 +2498,7 @@ mod tests {
                         plated_slot: None,
                         opposite_copper: None,
                         pad_stack: None,
+                        pad_stack_template: None,
                     },
                 });
             }

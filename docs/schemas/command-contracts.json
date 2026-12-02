@@ -847,6 +847,34 @@
         "type": "object"
       }
     },
+    "library.resolve_pad_stack": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "definition_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "library": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "library",
+          "definition",
+          "definition_revision"
+        ],
+        "type": "object"
+      }
+    },
     "library.resolve_part": {
       "params": {
         "additionalProperties": false,
@@ -889,7 +917,8 @@
               "category",
               "part",
               "manufacturer_part",
-              "model"
+              "model",
+              "pad_stack"
             ],
             "type": "string"
           },
@@ -923,7 +952,8 @@
               "category",
               "part",
               "manufacturer_part",
-              "model"
+              "model",
+              "pad_stack"
             ],
             "type": "string"
           },

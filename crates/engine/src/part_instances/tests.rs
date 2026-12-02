@@ -46,6 +46,7 @@ fn project_inventory_matches_native_dependency_closure_and_deduplicates_uses() {
                     sources::Kind::ManufacturerPart => "manufacturer-parts",
                     // Projects do not pin model records yet, so no entry maps here.
                     sources::Kind::Model => "models",
+                    sources::Kind::PadStack => "pad-stacks",
                 };
                 format!("library/{kind}/{}/{}.r{}.json", key.library, key.id, key.revision)
             })

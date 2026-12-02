@@ -17,6 +17,7 @@ pub fn directory(kind: Kind) -> &'static str {
         Kind::Part => "parts",
         Kind::ManufacturerPart => "manufacturer-parts",
         Kind::Model => "models",
+        Kind::PadStack => "pad-stacks",
     }
 }
 

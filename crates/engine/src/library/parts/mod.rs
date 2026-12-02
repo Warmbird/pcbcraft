@@ -8,6 +8,10 @@ mod model;
 pub use model::{
     Geometry, GeometryKind, MAX_MODEL_BYTES, MAX_ORIGIN_OFFSET_NM, MODEL_FORMAT, ModelRecord, PointNm, Redistribution, SourceFrame, UpAxis,
 };
+mod pad_stack;
+#[cfg(test)]
+pub(crate) use pad_stack::ENCODE_CALLS;
+pub use pad_stack::{PAD_STACK_FORMAT, PadStackTemplate};
 pub(crate) mod mapping;
 pub use mapping::PadIds;
 mod package;
