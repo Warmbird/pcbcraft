@@ -113,6 +113,60 @@ fn impedance_profiles_modal_guard_preserves_active_dialog_and_requires_board_vie
     assert_eq!(h.state().rule_dialog_source(), None);
 }
 
+/// The designer binds a project net class in Impedance Profiles, previews and applies one edit
+/// with the binding board header, verifies duplicate-owner refusal on reopen, and undoes it.
+#[test]
+fn board_ribbon_can_bind_net_classes_to_impedance_profiles() {
+    let mut h = harness(1200.0);
+    click(&mut h, "Board setup");
+    click(&mut h, "Apply board setup");
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::net_classes::CREATE,
+        &json!({"name":"USB Pair","rules":{"preferred_track_width_nm":200000},"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    let class = h.state().session.project().unwrap().net_classes().definitions.iter().find(|def| def.name == "USB Pair").unwrap().id;
+    let before = h.state().session.inspect();
+    click(&mut h, "Impedance Profiles");
+    click(&mut h, "Add profile");
+    replace(&mut h, "Profile name", "Pair 90");
+    click(&mut h, "USB Pair");
+    click(&mut h, "Preview");
+    h.run();
+    let valid = "Preview valid. Apply profiles to save this draft.";
+    h.get_by_label(valid);
+    click(&mut h, "USB Pair");
+    assert!(h.query_by_label(valid).is_none());
+    click(&mut h, "USB Pair");
+    assert_eq!(h.state().session.inspect(), before);
+    click(&mut h, "Apply profiles");
+    h.run();
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.impedance_profiles().len(), 1);
+    assert_eq!(project.impedance_profiles()[0].bound_classes(), &[class]);
+    let path = project.board_document_path().unwrap();
+    let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&saved[&path]).unwrap()["format"],
+        pcbcraft_engine::persistence::IMPEDANCE_BINDING_BOARD_FORMAT
+    );
+    let applied = h.state().session.inspect();
+    click(&mut h, "Impedance Profiles");
+    assert_eq!(h.get_by_label("USB Pair").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    // Binding the same net class to a second profile is refused cleanly on Preview.
+    click(&mut h, "Add profile");
+    replace(&mut h, "Profile name", "Other 100");
+    click(&mut h, "USB Pair");
+    click(&mut h, "Preview");
+    h.run();
+    assert_eq!(h.state().session.inspect(), applied);
+    h.get_by_label("impedance profile Other 100: bound net classes must be non-nil and bound to only one profile");
+    click(&mut h, "Close");
+    click(&mut h, "Undo");
+    assert!(h.state().session.project().unwrap().impedance_profiles().is_empty());
+}
 /// Replace or clear one real field through ordinary editing keys, retaining its accessible name.
 fn replace(h: &mut Harness<'_, PcbApp>, label: &str, text: &str) {
     h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).scroll_to_me();

@@ -101,7 +101,7 @@ fn route_defaults_and_explicit_dimensions_use_the_addressed_net() {
     for (component, terminal, width, class_id) in [(0, "1", 500000, power), (1, "2", 200000, signal)] {
         let (name, at) = pad(&session, component, terminal);
         let policy = view(&session).route_rules_at(at, Some(layer)).unwrap().unwrap();
-        assert_eq!(policy.track_width(None).unwrap(), width);
+        assert_eq!(policy.track_width(None, None).unwrap(), width);
         assert_eq!(policy.resolution.classes, vec![class_id]);
         assert_eq!(policy.bindings.len(), 1);
         let snapshot = session.snapshot().unwrap();
@@ -250,8 +250,8 @@ fn preference_conflicts_do_not_block_unrelated_consumers_or_nets() {
     let power_at = pad(&session, 0, "1").1;
     let signal_at = pad(&session, 1, "2").1;
     let policy = view(&session).route_rules_at(signal_at, Some(layer)).unwrap().unwrap();
-    assert!(policy.track_width(None).is_err());
-    assert_eq!(policy.track_width(Some(250000)).unwrap(), 250000);
+    assert!(policy.track_width(None, None).is_err());
+    assert_eq!(policy.track_width(Some(250000), None).unwrap(), 250000);
     apply(&mut session, crate::ADD_TRACKS, json!({"layer":layer,"points":[power_at,Point{x_nm:power_at.x_nm,y_nm:power_at.y_nm+2000000}]}));
     let snapshot = session.snapshot().unwrap();
     assert!(session.apply(crate::ADD_TRACKS,&json!({"layer":layer,"points":[signal_at,Point{x_nm:signal_at.x_nm,y_nm:signal_at.y_nm+2000000}],"expected_revision":session.revision()})).is_err());
@@ -313,7 +313,7 @@ fn rule_edits_invalidate_queries_jobs_and_pending_review_authority() {
     assert!(check.take_report().is_some());
     assert!(!source.is_current(&session));
     let policy = view(&session).route_rules_at(at, Some(layer)).unwrap().unwrap();
-    assert_eq!(policy.track_width(None).unwrap(), 600000);
+    assert_eq!(policy.track_width(None, None).unwrap(), 600000);
     assert_eq!(policy.clearance_nm().unwrap(), 700000);
     assert!(
         policy.resolution.contributions[&Property::ClearanceNm]
@@ -328,7 +328,7 @@ fn rule_edits_invalidate_queries_jobs_and_pending_review_authority() {
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     session.open_snapshot(decode_documents(&saved).unwrap());
     assert!(!q.authority().is_current(&session));
-    assert_eq!(view(&session).route_rules_at(at, Some(layer)).unwrap().unwrap().track_width(None).unwrap(), 600000);
+    assert_eq!(view(&session).route_rules_at(at, Some(layer)).unwrap().unwrap().track_width(None, None).unwrap(), 600000);
     let label = session.project().unwrap().net_labels()[0].clone();
     apply(
         &mut session,
@@ -361,7 +361,7 @@ fn hard_conflicts_are_limited_to_consumed_dimensions_and_memberships() {
     let endpoint = Point { x_nm: at.x_nm, y_nm: at.y_nm + 2000000 };
     apply(&mut session, crate::ADD_TRACKS, json!({"layer":layer,"points":[at,endpoint]}));
     let policy = view(&session).route_rules_at(at, Some(layer)).unwrap().unwrap();
-    assert_eq!(policy.track_width(None).unwrap(), 200000);
+    assert_eq!(policy.track_width(None, None).unwrap(), 200000);
     assert!(policy.via_sizes(Some(1200000), Some(650000)).is_err());
     let snapshot = session.snapshot().unwrap();
     assert!(

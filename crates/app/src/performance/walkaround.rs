@@ -191,7 +191,7 @@ fn requests(view: pcbcraft_engine::board::view::BoardView<'_>) -> Result<Vec<(St
     let mut requests = Vec::new();
     for (id, head, target) in cases {
         let width_nm = match view.route_rules_at(head, Some(front)).map_err(|e| e.to_string())?.filter(|policy| policy.has_dimensions()) {
-            Some(policy) => policy.track_width(None).map_err(|e| e.to_string())?,
+            Some(policy) => policy.track_width(None, Some(front)).map_err(|e| e.to_string())?,
             None => view.effective_rules().values.preferred_track_width_nm,
         };
         requests.push((

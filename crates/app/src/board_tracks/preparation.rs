@@ -16,7 +16,7 @@ struct Key {
     command: &'static str,
     params: Value,
     layer: Option<String>,
-    sizes: (i64, i64, i64),
+    sizes: Sizes,
 }
 struct Wanted {
     key: Key,
@@ -52,7 +52,7 @@ impl std::fmt::Debug for Preparation {
 impl Preparation {
     /// Coalesce previews but refuse changes while a final edit awaits publication. Promoting
     /// the same preview reuses validation, or retries a scheduling failure on explicit commit.
-    pub(super) fn request(&mut self, edit: Command, layer: Option<String>, sizes: (i64, i64, i64), commit: bool) -> Result<(), &'static str> {
+    pub(super) fn request(&mut self, edit: Command, layer: Option<String>, sizes: Sizes, commit: bool) -> Result<(), &'static str> {
         let key = Key { source: edit.source, command: edit.id, params: edit.params, layer, sizes };
         if let Some(wanted) = &mut self.wanted
             && wanted.key == key
@@ -132,7 +132,7 @@ impl Preparation {
         source: Option<ViewInput>,
         target: Option<BoardTarget>,
         layer: Option<&str>,
-        sizes: (i64, i64, i64),
+        sizes: Sizes,
     ) -> Option<Result<(ViewInput, PreparedCopperEdit), String>> {
         let obsolete = self.wanted.as_ref().is_some_and(|w| Some(w.key.source) != source || w.key.layer.as_deref() != layer || w.key.sizes != sizes)
             || self.context.as_ref().is_some_and(|c| !c.source().is_current(session));
@@ -253,7 +253,8 @@ impl PcbApp {
             if blocked || hidden {
                 tracks.planning.cancel();
             } else {
-                tracks.planning.poll_preview(&self.session, source, layer.as_deref(), (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm));
+                let sizes = tracks.sizes();
+                tracks.planning.poll_preview(&self.session, source, layer.as_deref(), sizes);
                 if tracks.release_blocked_pickup() {
                     self.message = Some("Track start is blocked; choose another point.".into());
                 }
@@ -263,7 +264,7 @@ impl PcbApp {
     /// Route canvas commands through preparation after releasing the immutable painting borrow.
     pub(crate) fn prepare_canvas_copper(&mut self, edit: Command) {
         let tracks = &mut self.views.active.board.tracks;
-        let sizes = (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm);
+        let sizes = tracks.sizes();
         if let Err(error) = tracks.preparation.request(edit, self.views.active.board.active_layer.clone(), sizes, true) {
             self.message = Some(error.into());
         }
@@ -288,7 +289,7 @@ impl PcbApp {
                 tracks.retry_route = None;
                 tracks.committed = None;
             }
-            let sizes = (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm);
+            let sizes = tracks.sizes();
             let validation = tracks.planning.validation_current().then(|| tracks.preparation.validation()).flatten();
             if let Some(result) = tracks.planning.poll(&self.session, source, layer.as_deref(), sizes, validation) {
                 match result {
@@ -299,8 +300,8 @@ impl PcbApp {
                             draft.via_moves = via_moves;
                             draft.shove_prefix_dirty = false;
                             match action {
-                                planning::Action::Vertex { finish: true } => {
-                                    if let Some(mut edit) = add(tracks, draft) {
+                                planning::Action::Vertex { finish: true } => match add(tracks, draft) {
+                                    Ok(Some(mut edit)) => {
                                         if let Some(target) = target {
                                             edit.params["board"] = json!(target.board);
                                         }
@@ -308,14 +309,23 @@ impl PcbApp {
                                             self.message = Some(error.into());
                                         }
                                     }
-                                }
+                                    Ok(None) => {}
+                                    Err(error) => self.message = Some(error.to_string()),
+                                },
                                 planning::Action::Vertex { finish: false } => tracks.draft = Some(draft),
                                 planning::Action::Via(next) => {
                                     let index = draft.points.len() - 1;
                                     if index > 0 && !view.board.hidden_layers.contains(&next) && !draft.changes.iter().any(|(at, _)| *at == index) {
-                                        draft.changes.push((index, next.clone()));
-                                        draft.layer = next.clone();
-                                        view.board.active_layer = Some(next);
+                                        match draft.width_on_named_layer(&next, sizes) {
+                                            Ok(width) => {
+                                                draft.changes.push((index, next.clone()));
+                                                draft.layer = next.clone();
+                                                tracks.width_nm = width;
+                                                view.board.active_layer = Some(next);
+                                                tracks.preparation.cancel();
+                                            }
+                                            Err(error) => self.message = Some(error.to_string()),
+                                        }
                                     }
                                     tracks.draft = Some(draft);
                                 }
@@ -402,7 +412,7 @@ mod tests {
     }
     /// Poll the deterministic browser scheduler with the same authority used by the live host.
     fn poll(p: &mut Preparation, s: &Session, view: &EditorView, layer: &str) -> Option<Result<(ViewInput, PreparedCopperEdit), String>> {
-        p.poll(s, view.input(s), view.board.target, Some(layer), (250_000, 600_000, 300_000))
+        p.poll(s, view.input(s), view.board.target, Some(layer), DEFAULT_SIZES)
     }
     /// Only scheduler failures retry on explicit promotion; invalid geometry remains cached.
     #[test]
@@ -410,13 +420,13 @@ mod tests {
         for retryable in [false, true] {
             let (s, view, layer) = fixture();
             let mut p = Preparation::default();
-            p.request(command(&s, &view, &layer, 1_000_000), Some(layer.clone()), (250_000, 600_000, 300_000), false).unwrap();
+            p.request(command(&s, &view, &layer, 1_000_000), Some(layer.clone()), DEFAULT_SIZES, false).unwrap();
             // Reproduce the state left by a terminal preview completion. The native capacity
             // regression separately verifies that the scheduler marks that error retryable.
             p.failed = true;
             p.retryable_failure = retryable;
             p.notice = Some("preview failed".into());
-            p.request(command(&s, &view, &layer, 1_000_000), Some(layer.clone()), (250_000, 600_000, 300_000), true).unwrap();
+            p.request(command(&s, &view, &layer, 1_000_000), Some(layer.clone()), DEFAULT_SIZES, true).unwrap();
             let mut result = None;
             for _ in 0..30 {
                 if let Some(done) = poll(&mut p, &s, &view, &layer) {
@@ -449,11 +459,11 @@ mod tests {
             )
         };
         let mut state = State::default();
-        state.preparation.request(edit(&s, 800_000, 300_000), Some(layer.clone()), (250_000, 600_000, 300_000), true).unwrap();
+        state.preparation.request(edit(&s, 800_000, 300_000), Some(layer.clone()), DEFAULT_SIZES, true).unwrap();
         assert!(state.busy(), "a released edit keeps canvas ownership while preparing");
         let generation = state.preparation.generation;
         for commit in [true, false] {
-            assert!(state.preparation.request(edit(&s, 600_000, 400_000), Some(layer.clone()), (250_000, 600_000, 300_000), commit).is_err());
+            assert!(state.preparation.request(edit(&s, 600_000, 400_000), Some(layer.clone()), DEFAULT_SIZES, commit).is_err());
             assert_eq!(state.preparation.generation, generation);
         }
         let revision = s.revision();
@@ -466,7 +476,7 @@ mod tests {
         assert_eq!(s.revision(), revision + 1);
         let via = &s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().vias()[0];
         assert_eq!((via.diameter_nm, via.drill_nm), (800_000, 300_000));
-        state.preparation.request(edit(&s, via.diameter_nm, 400_000), Some(layer.clone()), (250_000, 600_000, 300_000), true).unwrap();
+        state.preparation.request(edit(&s, via.diameter_nm, 400_000), Some(layer.clone()), DEFAULT_SIZES, true).unwrap();
         for _ in 0..30 {
             if let Some(result) = poll(&mut state.preparation, &s, &view, &layer) {
                 s.commit_copper_edit(result.unwrap().1).unwrap();
@@ -484,12 +494,12 @@ mod tests {
     fn coalesced_preview_and_out_of_order_completion_publish_only_latest() {
         let (mut s, view, layer) = fixture();
         let mut p = Preparation::default();
-        p.request(command(&s, &view, &layer, 1_000_000), Some(layer.clone()), (250_000, 600_000, 300_000), false).unwrap();
+        p.request(command(&s, &view, &layer, 1_000_000), Some(layer.clone()), DEFAULT_SIZES, false).unwrap();
         poll(&mut p, &s, &view, &layer);
         // Leave the active request unconsumed while replacing its publication generation.
         // Even a finished worker is obsolete before the next host poll.
         for x in 2..100 {
-            p.request(command(&s, &view, &layer, x * 1_000_000), Some(layer.clone()), (250_000, 600_000, 300_000), false).unwrap();
+            p.request(command(&s, &view, &layer, x * 1_000_000), Some(layer.clone()), DEFAULT_SIZES, false).unwrap();
         }
         assert!(p.ready.is_none());
         for _ in 0..30 {
@@ -497,7 +507,7 @@ mod tests {
         }
         assert!(p.ready());
         let revision = s.revision();
-        p.request(command(&s, &view, &layer, 99_000_000), Some(layer.clone()), (250_000, 600_000, 300_000), true).unwrap();
+        p.request(command(&s, &view, &layer, 99_000_000), Some(layer.clone()), DEFAULT_SIZES, true).unwrap();
         let (_, edit) = poll(&mut p, &s, &view, &layer).unwrap().unwrap();
         s.commit_copper_edit(edit).unwrap();
         assert_eq!(s.revision(), revision + 1);
@@ -509,11 +519,7 @@ mod tests {
     fn canceled_or_changed_view_authority_never_publishes() {
         for mode in 0..7 {
             let (mut s, mut view, layer) = fixture();
-            view.board
-                .tracks
-                .preparation
-                .request(command(&s, &view, &layer, 1_000_000), Some(layer.clone()), (250_000, 600_000, 300_000), true)
-                .unwrap();
+            view.board.tracks.preparation.request(command(&s, &view, &layer, 1_000_000), Some(layer.clone()), DEFAULT_SIZES, true).unwrap();
             // Take preparation out briefly to exercise the owner API without aliasing the view.
             let mut p = std::mem::take(&mut view.board.tracks.preparation);
             poll(&mut p, &s, &view, &layer);
@@ -535,9 +541,9 @@ mod tests {
             let mut p = std::mem::take(&mut view.board.tracks.preparation);
             for _ in 0..30 {
                 let result = if mode == 4 {
-                    p.poll(&s, view.input(&s), view.board.target, Some(&layer), (500_000, 600_000, 300_000))
+                    p.poll(&s, view.input(&s), view.board.target, Some(&layer), Sizes { width_nm: 500_000, ..DEFAULT_SIZES })
                 } else if mode == 5 {
-                    p.poll(&s, view.input(&s), view.board.target, Some("different-layer"), (250_000, 600_000, 300_000))
+                    p.poll(&s, view.input(&s), view.board.target, Some("different-layer"), DEFAULT_SIZES)
                 } else if mode == 6 {
                     let mut other = EditorView::new(ViewId(11));
                     other.bind_opened_project(&s);
@@ -551,5 +557,148 @@ mod tests {
             assert!(!p.busy());
             assert!(s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap().tracks().is_empty());
         }
+    }
+
+    /// App-layer draft, route command, committed ghost and preparation publish per-layer bound
+    /// profile widths across L1, L3 and L4, keep an explicit override uniform even when it matches
+    /// L1's width, and refuse a target layer whose profile width violates the class minimum.
+    #[test]
+    fn bound_impedance_profile_routes_l1_l3_l4_through_app_preparation() {
+        let mut s = Session::default();
+        let apply = |s: &mut Session, command: &str, mut params: Value| {
+            params["expected_revision"] = json!(s.revision());
+            s.apply(command, &params).unwrap();
+        };
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let mut symbols = Vec::new();
+        for index in 0..2 {
+            apply(&mut s, pcbcraft_engine::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":index * 10_000_000,"y_nm":0}));
+            let symbol = s.project().unwrap().symbols().last().unwrap().id();
+            symbols.push(symbol.clone());
+            apply(
+                &mut s,
+                pcbcraft_engine::PLACE_FOOTPRINT,
+                json!({"symbol":symbol,"definition":"resistor-0805","mapping":{"1":"2","2":"1"},"x_nm":index * 10_160_000,"y_nm":0}),
+            );
+        }
+        apply(&mut s, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+        apply(&mut s, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4,"resolve_existing_footprints":true}));
+        apply(&mut s, pcbcraft_engine::board::update::INITIALIZE_BASELINE, json!({}));
+        apply(
+            &mut s,
+            pcbcraft_engine::net_classes::CREATE,
+            json!({"name":"Pair","rules":{"min_track_width_nm":100_000,"preferred_track_width_nm":200_000}}),
+        );
+        let class = s.project().unwrap().net_classes().definitions[0].id;
+        let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+        apply(&mut s, pcbcraft_engine::nets::SET_CLASSES, json!({"target":{"kind":"derived","anchor":anchor},"classes":[class]}));
+        let copper: Vec<_> = s.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
+        apply(
+            &mut s,
+            pcbcraft_engine::board::impedance::SET,
+            json!({
+                "profiles": [{
+                    "id": Uuid::from_u128(55),
+                    "name": "Pair 90",
+                    "target": {"mode": "differential", "nominal_milliohm": 90_000, "tolerance_milliohm": 9_000},
+                    "layers": [
+                        {"signal": copper[0], "dimensions": {"width_nm": 150_000, "gap_nm": 160_000}},
+                        {"signal": copper[2], "dimensions": {"width_nm": 110_000, "gap_nm": 180_000}}
+                    ],
+                    "classes": [class]
+                }]
+            }),
+        );
+        let (l1, l3, l4) = (copper[0].to_string(), copper[2].to_string(), copper[3].to_string());
+        let mut view = EditorView::new(ViewId(12));
+        view.bind_opened_project(&s);
+        view.switch(Workspace::Board, &s);
+        view.board.active_layer = Some(l4.clone());
+        let target = view.board.target.unwrap();
+        let start = s.project().unwrap().boards().next().unwrap().ratsnest().unwrap().lines[0].from.position;
+        let a = Point { x_nm: start.x_nm, y_nm: start.y_nm + 2_000_000 };
+        let b = Point { x_nm: a.x_nm + 3_000_000, y_nm: a.y_nm };
+        let c = Point { x_nm: b.x_nm, y_nm: b.y_nm + 2_000_000 };
+
+        let build_draft = |s: &Session, view: &EditorView, state: &mut State| {
+            let board_view = s.project().unwrap().board_view(target).unwrap();
+            let (clearance_nm, rules) = state.contact_defaults(board_view, start, Some(copper[0]), false).unwrap();
+            Draft {
+                source: view.input(s).unwrap(),
+                mode: Mode::Walkaround,
+                shove_prefix_dirty: false,
+                merge_same_net: false,
+                via_moves: Vec::new(),
+                replacements: Vec::new(),
+                contact: None,
+                start: l1.clone(),
+                layer: l4.clone(),
+                points: vec![start, a, b, c],
+                changes: vec![(1, l3.clone()), (2, l4.clone())],
+                clearance_nm,
+                rules,
+            }
+        };
+        let commit_command = |s: &mut Session, view: &EditorView, mut command: Command, sizes: Sizes| {
+            command.params["board"] = json!(target.board);
+            let mut p = Preparation::default();
+            p.request(command, Some(l4.clone()), sizes, true).unwrap();
+            for _ in 0..30 {
+                if let Some(done) = p.poll(s, view.input(s), Some(target), Some(&l4), sizes) {
+                    s.commit_copper_edit(done.unwrap().1).unwrap();
+                    return;
+                }
+            }
+            panic!("prepared copper edit did not complete");
+        };
+
+        // 1. Default route: omits width_nm so L1=150k, L3=110k, L4=200k (class preferred fallback).
+        let mut state = State::default();
+        let draft = build_draft(&s, &view, &mut state);
+        assert_eq!(state.width_nm, 150_000);
+        assert_eq!(draft.width_on(copper[0], state.sizes()).unwrap(), 150_000);
+        assert_eq!(draft.width_on(copper[2], state.sizes()).unwrap(), 110_000);
+        assert_eq!(draft.width_on(copper[3], state.sizes()).unwrap(), 200_000);
+        let command = add(&mut state, draft).unwrap().unwrap();
+        assert!(command.params.get("width_nm").is_none());
+        let ghost_widths: Vec<_> = state.committed.as_ref().unwrap().segments.iter().map(|(_, _, _, w)| *w).collect();
+        assert_eq!(ghost_widths, vec![150_000, 110_000, 200_000]);
+        commit_command(&mut s, &view, command, state.sizes());
+        let mut published: Vec<_> =
+            s.project().unwrap().board_view(target).unwrap().tracks().iter().map(|t| (t.start, t.layer, t.width_nm)).collect();
+        published.sort_by_key(|(start, ..)| (start.y_nm, start.x_nm));
+        let published: Vec<_> = published.into_iter().map(|(_, layer, width)| (layer, width)).collect();
+        assert_eq!(published, vec![(copper[0], 150_000), (copper[2], 110_000), (copper[3], 200_000)]);
+
+        // 2. Explicit override equal to L1's width (150k) still publishes 150k uniformly on L1/L3/L4.
+        s.apply("edit.undo", &json!({})).unwrap();
+        view.bind_opened_project(&s);
+        view.switch(Workspace::Board, &s);
+        view.board.active_layer = Some(l4.clone());
+        let mut state = State { width_nm: 150_000, width_override: Some(150_000), ..Default::default() };
+        let draft = build_draft(&s, &view, &mut state);
+        let command = add(&mut state, draft).unwrap().unwrap();
+        assert_eq!(command.params["width_nm"], json!(150_000));
+        commit_command(&mut s, &view, command, state.sizes());
+        let tracks = s.project().unwrap().board_view(target).unwrap().tracks();
+        assert_eq!(tracks.len(), 3);
+        assert!(tracks.iter().all(|t| t.width_nm == 150_000));
+
+        // 3. Raising class minimum above L3's profile width refuses L3 and add() before mutation.
+        s.apply("edit.undo", &json!({})).unwrap();
+        apply(
+            &mut s,
+            pcbcraft_engine::net_classes::UPDATE,
+            json!({"class":class,"name":"Pair","rules":{"min_track_width_nm":120_000,"preferred_track_width_nm":200_000}}),
+        );
+        view.bind_opened_project(&s);
+        view.switch(Workspace::Board, &s);
+        view.board.active_layer = Some(l4.clone());
+        let mut state = State::default();
+        let draft = build_draft(&s, &view, &mut state);
+        assert!(draft.width_on_named_layer(&l3, state.sizes()).unwrap_err().to_string().contains("minimum"));
+        assert!(add(&mut state, draft).unwrap_err().to_string().contains("minimum"));
+        assert!(state.draft.is_some());
+        assert!(s.project().unwrap().board_view(target).unwrap().tracks().is_empty());
     }
 }

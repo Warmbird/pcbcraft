@@ -38,6 +38,7 @@ impl Session {
         let original = self.open_project()?;
         let mut catalog = (*original.net_classes).clone();
         let mut registry = (*original.net_registry).clone();
+        let mut profiles = original.board.impedance_profiles.clone();
         let id = if command == CREATE {
             if catalog.definitions.len() >= MAX_CLASSES {
                 return Err(CommandError::Unavailable("Net-class catalog is full.".into()));
@@ -51,6 +52,7 @@ impl Session {
                 return Err(CommandError::NotFound("Unknown net class.".into()));
             }
             let referenced = registry.records.iter().any(|record| record.class_bindings.iter().any(|binding| binding.class == id));
+            let profiled = profiles.iter().any(|profile| profile.bound_classes().contains(&id));
             if let Some(value) = params.get("rebind") {
                 let replacement: Uuid = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
                 if replacement == id || catalog.get(replacement).is_none() {
@@ -65,9 +67,22 @@ impl Session {
                     record.class_bindings.sort();
                     record.class_bindings.dedup();
                 }
+                // The replacement inherits impedance profile bindings too; binding it to a second
+                // profile is refused by the profile validation below.
+                for classes in profiles.iter_mut().filter_map(|profile| profile.classes.as_mut()) {
+                    for class in classes.iter_mut().filter(|class| **class == id) {
+                        *class = replacement;
+                    }
+                    classes.sort();
+                    classes.dedup();
+                }
             } else if referenced {
                 return Err(CommandError::InvalidParams(
                     "The class has current or retained net assignments; explicitly rebind it before removal.".into(),
+                ));
+            } else if profiled {
+                return Err(CommandError::InvalidParams(
+                    "The class is bound to an impedance profile; unbind it or explicitly rebind it before removal.".into(),
                 ));
             }
             catalog.definitions.retain(|class| class.id != id);
@@ -99,6 +114,12 @@ impl Session {
         candidate.net_classes = Arc::new(catalog);
         if registry != *original.net_registry {
             candidate.net_registry = Arc::new(registry);
+        }
+        if profiles != original.board.impedance_profiles {
+            let setup = candidate.board.setup.as_ref();
+            crate::board::impedance::validate(&profiles, setup).map_err(CommandError::InvalidParams)?;
+            crate::board::impedance::validate_bindings(&profiles, &candidate.net_classes).map_err(CommandError::InvalidParams)?;
+            Arc::make_mut(&mut candidate.board).impedance_profiles = profiles;
         }
         if candidate.net_registry.has_class_bindings() {
             candidate.net_registry.validate(&candidate).map_err(CommandError::InvalidParams)?;

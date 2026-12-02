@@ -21,17 +21,38 @@ pub struct Applied {
     pub nets: Vec<NetAddress>,
     pub bindings: Vec<ClassBinding>,
     pub resolution: net_classes::Resolution,
+    /// Board impedance profiles bound to any resolved class, with their per-layer width and gap.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub impedance: Vec<super::impedance::Binding>,
 }
 
 impl Applied {
+    /// Attach the board's profile bindings for the resolved classes to one policy.
+    pub(crate) fn new(project: &Project, nets: Vec<NetAddress>, bindings: Vec<ClassBinding>, resolution: net_classes::Resolution) -> Self {
+        let impedance = super::impedance::bindings_for(&project.board.impedance_profiles, &resolution.classes);
+        Self { nets, bindings, resolution, impedance }
+    }
+
+    /// The declared profile width and pair gap for one copper layer, if a bound profile has
+    /// them. Classes bound to different profiles are refused rather than choosing one.
+    pub fn impedance_dimensions(&self, layer: Uuid) -> Result<Option<&super::impedance::Dimensions>, CommandError> {
+        match self.impedance.as_slice() {
+            [] => Ok(None),
+            [binding] => Ok(binding.layers.get(&layer)),
+            _ => Err(CommandError::Unavailable("Net classes on this copper bind different impedance profiles; route with an explicit width.".into())),
+        }
+    }
+
     /// Effective spacing for the addressed net/object; unrelated preference conflicts do not
     /// make this independent hard minimum unavailable.
     pub fn clearance_nm(&self) -> Result<i64, CommandError> {
         self.value(Property::ClearanceNm)
     }
-    /// Empty-rule classifications add identity/provenance but no dimensional requirement.
+    /// Empty-rule classifications add identity/provenance but no dimensional requirement,
+    /// unless one of their classes is bound to an impedance profile.
     pub fn has_dimensions(&self) -> bool {
-        self.resolution.contributions.values().flatten().any(|contribution| matches!(contribution.source, net_classes::Source::Class { .. }))
+        !self.impedance.is_empty()
+            || self.resolution.contributions.values().flatten().any(|contribution| matches!(contribution.source, net_classes::Source::Class { .. }))
     }
     /// Existing copper checks consume hard dimensions without choosing or validating an unused
     /// routing preference. The resolver always supplies hard values, even for contradictory bounds.
@@ -73,11 +94,18 @@ impl Applied {
     }
 
     /// Resolve the upcoming width only when omitted, and enforce its applicable hard minimum.
-    pub fn track_width(&self, explicit: Option<i64>) -> Result<i64, CommandError> {
+    /// On a layer where a bound impedance profile declares a width, that width is the default;
+    /// elsewhere, and without a layer, the class preference applies.
+    pub fn track_width(&self, explicit: Option<i64>, layer: Option<Uuid>) -> Result<i64, CommandError> {
         self.require(&[Property::MinTrackWidthNm])?;
-        let width = match explicit {
-            Some(width) => width,
-            None => self.value(Property::PreferredTrackWidthNm)?,
+        let profile = match (explicit, layer) {
+            (None, Some(layer)) => self.impedance_dimensions(layer)?,
+            _ => None,
+        };
+        let width = match (explicit, profile) {
+            (Some(width), _) => width,
+            (None, Some(dimensions)) => i64::from(dimensions.width_nm),
+            (None, None) => self.value(Property::PreferredTrackWidthNm)?,
         };
         if width < self.value(Property::MinTrackWidthNm)?.max(super::track::MIN_WIDTH_NM) || width > super::track::MAX_WIDTH_NM {
             return Err(CommandError::InvalidParams("Track width cannot weaken an applicable net-class minimum.".into()));
@@ -317,11 +345,8 @@ impl NetRules {
         let bindings: Vec<_> = bindings.into_iter().collect();
         let classes: Vec<_> = bindings.iter().map(|binding| binding.class).collect::<BTreeSet<_>>().into_iter().collect();
         let resolution = project.resolve_net_classes_with_rules(&classes, project.board_target(), Some(&self.baseline))?;
-        Ok(Some(Applied {
-            nets: ids.iter().map(|net| NetAddress { project: project.id, scope: project.net_scope(), net: *net }).collect(),
-            bindings,
-            resolution,
-        }))
+        let nets = ids.iter().map(|net| NetAddress { project: project.id, scope: project.net_scope(), net: *net }).collect();
+        Ok(Some(Applied::new(project, nets, bindings, resolution)))
     }
 
     /// Snapshot object indices refer to deduplicated policies in the result, not saved net IDs.

@@ -20,7 +20,7 @@ struct Key {
     request: Request,
     prefix: Vec<Point>,
     changes: Vec<(usize, String)>,
-    sizes: (i64, i64, i64),
+    sizes: Sizes,
 }
 /// A fully planned and validated local step, ready for adoption by its owning gesture.
 #[derive(Debug)]
@@ -91,7 +91,7 @@ impl Planning {
         self.generation = self.generation.wrapping_add(1);
     }
     /// Freeze a clicked target until its matching plan completes, or coalesce pointer previews.
-    pub(super) fn request(&mut self, draft: &Draft, board: BoardTarget, at: Point, flipped: bool, sizes: (i64, i64, i64), action: Option<Action>) {
+    pub(super) fn request(&mut self, draft: &Draft, board: BoardTarget, at: Point, flipped: bool, sizes: Sizes, action: Option<Action>) {
         if self.committing() {
             return;
         }
@@ -100,42 +100,49 @@ impl Planning {
             return;
         };
         let head = draft.points.last().copied().unwrap_or(at);
-        let request = Request {
-            mode: draft.mode,
-            merge_same_net: draft.merge_same_net,
-            fixed: if draft.mode != Mode::Walkaround {
-                let mut pieces: Vec<_> = draft
-                    .points
-                    .windows(2)
-                    .zip(segment_layers(&draft.start, &draft.changes, draft.points.len()))
-                    .filter_map(|(p, layer)| {
-                        Uuid::parse_str(layer).ok().map(|layer| pcbcraft_engine::board::route::FixedCopper::Segment {
-                            start: p[0],
-                            end: p[1],
-                            layer,
-                            width_nm: sizes.0,
-                        })
-                    })
-                    .collect();
-                pieces.extend(
-                    draft
-                        .changes
-                        .iter()
-                        .map(|(at, _)| pcbcraft_engine::board::route::FixedCopper::Via { at: draft.points[*at], diameter_nm: sizes.1 }),
-                );
-                pieces
-            } else {
-                Vec::new()
-            },
-            head,
-            target: at,
-            layer,
-            origin: draft.points.first().copied().map(|point| (point, start_layer)),
-            width_nm: sizes.0,
-            posture: Posture::Diagonal,
-            flipped,
-            previous: Vec::new(),
+        let width_nm = match draft.width_on(layer, sizes) {
+            Ok(width) => width,
+            Err(error) => {
+                self.cancel();
+                self.error = Some(error.to_string());
+                return;
+            }
         };
+        let request =
+            Request {
+                mode: draft.mode,
+                merge_same_net: draft.merge_same_net,
+                fixed: if draft.mode != Mode::Walkaround {
+                    let mut pieces = Vec::new();
+                    for (pair, dimensions) in draft.points.windows(2).zip(draft.segment_widths(&draft.changes, draft.points.len(), sizes)) {
+                        match dimensions {
+                            Ok((_, layer, width_nm)) => {
+                                pieces.push(pcbcraft_engine::board::route::FixedCopper::Segment { start: pair[0], end: pair[1], layer, width_nm })
+                            }
+                            Err(error) => {
+                                self.cancel();
+                                self.error = Some(error.to_string());
+                                return;
+                            }
+                        }
+                    }
+                    pieces.extend(draft.changes.iter().map(|(at, _)| pcbcraft_engine::board::route::FixedCopper::Via {
+                        at: draft.points[*at],
+                        diameter_nm: sizes.via_diameter_nm,
+                    }));
+                    pieces
+                } else {
+                    Vec::new()
+                },
+                head,
+                target: at,
+                layer,
+                origin: draft.points.first().copied().map(|point| (point, start_layer)),
+                width_nm,
+                posture: Posture::Diagonal,
+                flipped,
+                previous: Vec::new(),
+            };
         let mut key = Key { source: draft.source, board, request, prefix: draft.points.clone(), changes: draft.changes.clone(), sizes };
         // Hints are semantic continuity, not another input generation. Reuse them only from
         // this exact head/layer/size/posture and source, never across a vertex or via.
@@ -258,9 +265,9 @@ impl Planning {
         )
     }
     /// Retain displayed geometry under its captured source and fixed prefix.
-    pub(super) fn preview(&self, draft: &Draft, width: i64) -> Vec<Point> {
+    pub(super) fn preview(&self, draft: &Draft, sizes: Sizes) -> Vec<Point> {
         let mut path = draft.points.clone();
-        if let Some(plan) = self.displayed(draft, width) {
+        if let Some(plan) = self.displayed(draft, sizes) {
             path.extend(plan.points.iter().copied().skip(1));
         }
         path
@@ -274,14 +281,14 @@ impl Planning {
     }
     /// Return displacement geometry only for the displayed route's source, prefix and sizes.
     /// Retained geometry cannot authorize placement without current full-path validation.
-    fn displayed(&self, draft: &Draft, width: i64) -> Option<&Plan> {
+    fn displayed(&self, draft: &Draft, sizes: Sizes) -> Option<&Plan> {
         self.visible
             .as_ref()
             .filter(|ready| {
                 ready.key.source == draft.source
                     && ready.key.prefix == draft.points
                     && ready.key.changes == draft.changes
-                    && ready.key.request.width_nm == width
+                    && ready.key.sizes == sizes
                     && ready.key.request.layer.to_string() == draft.layer
                     && ready.key.request.mode == draft.mode
                     && ready.key.request.merge_same_net == draft.merge_same_net
@@ -289,12 +296,12 @@ impl Planning {
             .map(|ready| &ready.plan)
     }
     /// Track and via previews share the same source and gesture eligibility.
-    pub(super) fn displacements<'a>(&'a self, draft: &'a Draft, width: i64) -> (&'a [Replacement], &'a [ViaMove]) {
-        self.displayed(draft, width).map_or((&draft.replacements, &draft.via_moves), |plan| (&plan.replacements, &plan.via_moves))
+    pub(super) fn displacements<'a>(&'a self, draft: &'a Draft, sizes: Sizes) -> (&'a [Replacement], &'a [ViaMove]) {
+        self.displayed(draft, sizes).map_or((&draft.replacements, &draft.via_moves), |plan| (&plan.replacements, &plan.via_moves))
     }
     /// Consume only completed read-only results before paint, preserving input cancellation
     /// priority over placement. No candidate is adopted and no project mutation occurs here.
-    pub(super) fn poll_preview(&mut self, session: &Session, source: Option<ViewInput>, layer: Option<&str>, sizes: (i64, i64, i64)) {
+    pub(super) fn poll_preview(&mut self, session: &Session, source: Option<ViewInput>, layer: Option<&str>, sizes: Sizes) {
         if self
             .wanted
             .as_ref()
@@ -340,7 +347,7 @@ impl Planning {
         session: &Session,
         source: Option<ViewInput>,
         layer: Option<&str>,
-        sizes: (i64, i64, i64),
+        sizes: Sizes,
         validation: Option<Result<(), String>>,
     ) -> Option<Result<Adoption, String>> {
         self.poll_preview(session, source, layer, sizes);
@@ -461,7 +468,7 @@ mod tests {
             points: vec![Point { x_nm: 0, y_nm: 0 }],
             changes: Vec::new(),
             clearance_nm: 200_000,
-            via_rules: None,
+            rules: None,
         };
         (s, view, draft)
     }
@@ -473,7 +480,7 @@ mod tests {
         draft.mode = Mode::Shove;
         let mut state = State { draft: Some(draft), ..Default::default() };
         assert!(!state.merge_same_net);
-        let sizes = (250_000, 600_000, 300_000);
+        let sizes = state.sizes();
         let at = Point { x_nm: 5_000_000, y_nm: 0 };
         state.planning.request(state.draft.as_ref().unwrap(), view.board.target.unwrap(), at, false, sizes, None);
         assert!(!state.planning.wanted.as_ref().unwrap().key.request.merge_same_net);
@@ -485,7 +492,7 @@ mod tests {
         assert!(!state.select_same_net_merge(false));
         assert!(state.draft.as_ref().unwrap().merge_same_net);
         let draft = state.draft.take().unwrap();
-        let command = add(&mut state, draft).unwrap();
+        let command = add(&mut state, draft).unwrap().unwrap();
         assert_eq!(command.params["merge_same_net"], true);
     }
 
@@ -494,7 +501,7 @@ mod tests {
     fn coalesced_search_freezes_the_clicked_target_and_preserves_old_valid_preview() {
         let (s, view, draft) = fixture();
         let mut p = Planning::default();
-        let sizes = (250_000, 600_000, 300_000);
+        let sizes = DEFAULT_SIZES;
         let a = Point { x_nm: 1_000_000, y_nm: 0 };
         let b = Point { x_nm: 5_000_000, y_nm: 0 };
         p.request(&draft, view.board.target.unwrap(), a, false, sizes, None);
@@ -507,13 +514,13 @@ mod tests {
         assert!(p.current_ready());
         p.mark_preparation_requested();
         assert!(p.validation_current());
-        assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
+        assert_eq!(p.preview(&draft, sizes).last(), Some(&a));
         // Exercise the deferred branch even when this clear target could finish inline.
         p.inline_source = None;
         p.request(&draft, view.board.target.unwrap(), b, false, sizes, Some(Action::Vertex { finish: true }));
         assert!(!p.current_ready());
         assert!(!p.validation_current());
-        assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
+        assert_eq!(p.preview(&draft, sizes).last(), Some(&a));
         p.request(&draft, view.board.target.unwrap(), Point { x_nm: 9_000_000, y_nm: 0 }, false, sizes, None);
         let mut result = None;
         for _ in 0..100 {
@@ -535,7 +542,7 @@ mod tests {
         for (mode, warm) in (0..6).flat_map(|mode| [(mode, false), (mode, true)]) {
             let (mut s, mut view, draft) = fixture();
             let mut p = Planning::default();
-            let sizes = (250_000, 600_000, 300_000);
+            let sizes = DEFAULT_SIZES;
             if warm {
                 p.request(&draft, view.board.target.unwrap(), Point { x_nm: 1_000_000, y_nm: 0 }, false, sizes, None);
                 for _ in 0..100 {
@@ -569,7 +576,7 @@ mod tests {
                         &s,
                         view.input(&s),
                         view.board.active_layer.as_deref(),
-                        if mode == 3 { (500_000, 600_000, 300_000) } else { sizes },
+                        if mode == 3 { Sizes { width_nm: 500_000, ..sizes } } else { sizes },
                         Some(Ok(()))
                     )
                     .is_none()
@@ -585,7 +592,7 @@ mod tests {
     fn clicked_target_waits_for_full_path_validation_and_reports_its_failure() {
         let (s, view, draft) = fixture();
         let mut p = Planning::default();
-        let sizes = (250_000, 600_000, 300_000);
+        let sizes = DEFAULT_SIZES;
         let target = Point { x_nm: 5_000_000, y_nm: 0 };
         p.request(&draft, view.board.target.unwrap(), target, false, sizes, Some(Action::Vertex { finish: true }));
         for _ in 0..100 {
@@ -606,7 +613,7 @@ mod tests {
     fn exhausted_search_preserves_visible_path_without_making_it_current() {
         let (s, view, draft) = fixture();
         let mut p = Planning::default();
-        let sizes = (250_000, 600_000, 300_000);
+        let sizes = DEFAULT_SIZES;
         let good = Point { x_nm: 2_000_000, y_nm: 0 };
         p.request(&draft, view.board.target.unwrap(), good, false, sizes, None);
         for _ in 0..100 {
@@ -616,7 +623,7 @@ mod tests {
             }
         }
         assert!(p.current_ready());
-        let visible = p.preview(&draft, sizes.0);
+        let visible = p.preview(&draft, sizes);
         assert_eq!(visible.last(), Some(&good));
         // Retain the old display while the deliberately exhausted replacement is deferred.
         p.inline_source = None;
@@ -635,12 +642,12 @@ mod tests {
         assert_eq!(p.status().as_deref(), Some("Route search incomplete"));
         assert!(!p.current_ready());
         assert!(p.current_path().is_none(), "display fallback cannot authorize validation");
-        assert_eq!(p.preview(&draft, sizes.0), visible, "a failed search must not erase legal geometry");
+        assert_eq!(p.preview(&draft, sizes), visible, "a failed search must not erase legal geometry");
         p.request(&draft, view.board.target.unwrap(), Point { x_nm: 5_000_000, y_nm: 0 }, false, sizes, Some(Action::Vertex { finish: true }));
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().is_err());
         assert!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks().is_empty());
         p.cancel();
-        assert_eq!(p.preview(&draft, sizes.0), draft.points);
+        assert_eq!(p.preview(&draft, sizes), draft.points);
     }
 
     /// Returning to the fixed head retains the old ghost but validates and adopts only
@@ -652,7 +659,7 @@ mod tests {
         draft.points.push(head);
         draft.mode = Mode::Shove;
         let mut p = Planning::default();
-        let sizes = (250_000, 600_000, 300_000);
+        let sizes = DEFAULT_SIZES;
         let target = Point { x_nm: 5_000_000, y_nm: 0 };
         p.request(&draft, view.board.target.unwrap(), target, false, sizes, None);
         assert!(p.current_path().is_none());
@@ -663,7 +670,7 @@ mod tests {
             }
         }
         assert_eq!(p.current_path().unwrap().last(), Some(&target));
-        let visible = p.preview(&draft, sizes.0);
+        let visible = p.preview(&draft, sizes);
         p.visible.as_mut().unwrap().plan.replacements.push(Replacement { track: Uuid::from_u128(1), points: vec![head, target] });
         let next = s
             .project()
@@ -685,9 +692,9 @@ mod tests {
         }
         assert!(p.current_ready());
         assert_eq!(p.ready.as_ref().unwrap().plan.points, vec![head]);
-        assert_eq!(p.preview(&draft, sizes.0), visible);
+        assert_eq!(p.preview(&draft, sizes), visible);
         assert_eq!(p.current_path(), Some(draft.points.clone()));
-        assert_eq!(p.displacements(&draft, sizes.0).0.len(), 1);
+        assert_eq!(p.displacements(&draft, sizes).0.len(), 1);
         let validation_replacements = p.current_plan().unwrap().replacements.clone();
         assert!(validation_replacements.is_empty());
         p.mark_preparation_requested();

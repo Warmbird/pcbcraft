@@ -129,6 +129,8 @@ pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 /// Current board header when a nonempty impedance profile catalog is present.
 pub const IMPEDANCE_BOARD_FORMAT: &str = "pcbcraft-board/80";
+/// Current board header when at least one impedance profile is bound to net classes.
+pub const IMPEDANCE_BINDING_BOARD_FORMAT: &str = "pcbcraft-board/81";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1132,12 +1134,20 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     };
 
-    let impedance_format = board.format == IMPEDANCE_BOARD_FORMAT;
+    let binding_format = board.format == IMPEDANCE_BINDING_BOARD_FORMAT;
+    let impedance_format = binding_format || board.format == IMPEDANCE_BOARD_FORMAT;
     if impedance_format != board.impedance_profiles.is_some() || board.impedance_profiles.as_ref().is_some_and(Vec::is_empty) {
-        return Err(format!("board.json: impedance profiles require {IMPEDANCE_BOARD_FORMAT} and a nonempty array."));
+        return Err(format!(
+            "board.json: impedance profiles require {IMPEDANCE_BOARD_FORMAT} or {IMPEDANCE_BINDING_BOARD_FORMAT} and a nonempty array."
+        ));
     }
     let mut impedance_profiles = board.impedance_profiles.take().unwrap_or_default();
-    // The impedance header is a strict extension of the ordinary current board envelope.
+    if binding_format != crate::board::impedance::has_bindings(&impedance_profiles) {
+        return Err(format!(
+            "board.json: impedance profile class bindings require {IMPEDANCE_BINDING_BOARD_FORMAT}, and that format requires a binding."
+        ));
+    }
+    // Both impedance headers are strict extensions of the ordinary current board envelope.
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
@@ -1174,7 +1184,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Some(true) if impedance_format && !has_pad_overrides => true,
         Some(_) => {
             return Err(format!(
-                "board.json: pad_override_format requires {IMPEDANCE_BOARD_FORMAT}, must be true, and is omitted when pad overrides are present."
+                "board.json: pad_override_format requires {IMPEDANCE_BOARD_FORMAT} or {IMPEDANCE_BINDING_BOARD_FORMAT}, must be true, and is omitted when pad overrides are present."
             ));
         }
     };
@@ -1491,7 +1501,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            IMPEDANCE_BOARD_FORMAT
+            IMPEDANCE_BINDING_BOARD_FORMAT
+            | IMPEDANCE_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1505,7 +1516,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            IMPEDANCE_BOARD_FORMAT
+            IMPEDANCE_BINDING_BOARD_FORMAT
+            | IMPEDANCE_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1827,6 +1839,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if let Some(catalog) = net_classes {
         project_data.net_classes = Arc::new(catalog);
     }
+    crate::board::impedance::validate_bindings(&project_data.board.impedance_profiles, &project_data.net_classes)
+        .map_err(|error| format!("board.json: {error}"))?;
     if let Some(catalog) = part_groups {
         project_data.part_groups = Arc::new(catalog);
     }
@@ -1993,7 +2007,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = IMPEDANCE_BOARD_FORMAT;
+    const NEWEST: &'static str = IMPEDANCE_BINDING_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3179,10 +3193,11 @@ fn board_metadata_header(bytes: &mut impl Write, project: &Project, checks: &Boa
     let board = &project.board;
     let format = checks.board_format(board);
     write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(|error| error.to_string())?;
-    if format == IMPEDANCE_BOARD_FORMAT && board.pad_override_format && !checks.has_pad_overrides {
+    if matches!(format, IMPEDANCE_BOARD_FORMAT | IMPEDANCE_BINDING_BOARD_FORMAT) && board.pad_override_format && !checks.has_pad_overrides {
         bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|error| error.to_string())?;
     }
     crate::board::impedance::validate(&board.impedance_profiles, board.setup.as_ref())?;
+    crate::board::impedance::validate_bindings(&board.impedance_profiles, &project.net_classes)?;
     if !board.impedance_profiles.is_empty() {
         bytes.write_all(b"  \"impedance_profiles\": [\n").map_err(|e| e.to_string())?;
         let mut first = true;
@@ -3403,7 +3418,7 @@ impl BoardChecks {
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
         if !board.impedance_profiles.is_empty() {
-            IMPEDANCE_BOARD_FORMAT
+            if crate::board::impedance::has_bindings(&board.impedance_profiles) { IMPEDANCE_BINDING_BOARD_FORMAT } else { IMPEDANCE_BOARD_FORMAT }
         } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
             BOARD_TEXT_FORMAT
         } else if !board.pour_keepouts.is_empty() {

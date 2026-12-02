@@ -297,7 +297,7 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> 
             let policy = timed(&mut samples, "class.route_rules.contact", || current_view.route_rules_at(at, object.layers.first().copied()))
                 .map_err(|e| e.to_string())?
                 .ok_or("classified contact lost its policy")?;
-            let width = policy.track_width(None).map_err(|e| e.to_string())?;
+            let width = policy.track_width(None, object.layers.first().copied()).map_err(|e| e.to_string())?;
             let before: BTreeSet<_> = current_view.tracks().iter().map(|track| track.id).collect();
             let layer = *object.layers.first().ok_or("classified contact has no copper layer")?;
             let end = Point { x_nm: at.x_nm, y_nm: at.y_nm - 3_000_000 };

@@ -112,8 +112,9 @@ describes the saved records and compatibility.
 ## Impedance profiles
 
 In the PCB editor, choose **Board → Impedance Profiles** after configuring Board
-Setup. Inspect or edit targets, signal/reference layers and declared dimensions,
-then Preview or Apply profiles. Closing the editor discards an unapplied draft.
+Setup. Inspect or edit targets, bound net classes, signal/reference layers and
+declared dimensions, then Preview or Apply profiles. Closing the editor discards
+an unapplied draft.
 
 Automation uses the same `pcb.set_impedance_profiles` command with the `board`
 UUID, `expected_revision` from project inspection and a complete `profiles`
@@ -131,7 +132,18 @@ editing. Apply returns `revision` and `changed`, replaces the catalog in one
 undo step when different, and accepts `[]` to clear it. Inspect the addressed
 board's `impedance_profiles` for saved records. See the
 [native storage contract](../formats/native-project-storage.md#impedance-profile-records).
-Profiles do not calculate impedance, apply routing rules, or qualify a design.
+Profiles do not calculate impedance or qualify a design.
+
+A profile's optional `classes` array binds project net classes to it. When a
+route on that board starts on copper of a bound class and omits `width_nm`,
+`pcb.add_tracks` gives each segment the declared `width_nm` of the layer it is
+on, including after layer changes; layers without declared dimensions keep the
+class or board preference. An explicit width still wins, and every width must
+meet the applicable class minimum. `pcb.route_rules` reports the bound profile
+with each layer's width and, for differential profiles, its `gap_nm`; no pair
+router consumes the gap yet. Copper whose classes bind two different profiles
+refuses an omitted width. Removing a bound class requires `rebind`, which moves
+the binding to the replacement class.
 
 ## Saved board defaults
 

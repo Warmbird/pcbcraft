@@ -678,7 +678,7 @@ impl CopperEditJob {
                             }
                             if let Some(policy) = context.rules_for(&item.name).filter(|policy| policy.has_dimensions()) {
                                 if let Some(track) = view.tracks().iter().find(|track| track.id == id) {
-                                    policy.track_width(Some(track.width_nm))?;
+                                    policy.track_width(Some(track.width_nm), Some(track.layer))?;
                                 }
                                 if let Some(via) = view.vias().iter().find(|via| via.id == id) {
                                     policy.via_sizes(Some(via.diameter_nm), Some(via.drill_nm))?;

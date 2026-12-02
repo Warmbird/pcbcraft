@@ -65,11 +65,10 @@ impl BoardView<'_> {
 
     /// Read the explicit chooser target's dimensional policy without promotion or geometry edits.
     pub fn via_target_rules(self, target: &ClassTarget) -> Result<Option<super::class_rules::Applied>, CommandError> {
-        Ok(self.project().resolve_net_target(target)?.map(|r| super::class_rules::Applied {
-            nets: vec![r.address],
-            bindings: r.bindings,
-            resolution: r.resolution,
-        }))
+        Ok(self
+            .project()
+            .resolve_net_target(target)?
+            .map(|r| super::class_rules::Applied::new(self.project(), vec![r.address], r.bindings, r.resolution)))
     }
 
     /// Inspect authored intent independently of resolved island membership and physical pad contact.

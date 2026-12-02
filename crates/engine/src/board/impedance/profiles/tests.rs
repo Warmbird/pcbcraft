@@ -195,6 +195,7 @@ fn command_and_contract_cover_profile_text_uuid_and_integer_tokens() {
         assert!(profile["name"]["pattern"].as_str().is_some_and(|s| s.contains(r"\u00A0")));
         assert!(profile["name"]["not"]["pattern"].is_string());
         assert_eq!(profile["id"]["not"]["const"], json!(Uuid::nil()));
+        assert_eq!(profile["classes"]["items"], profile["id"]);
         for name in ["signal", "reference_above", "reference_below"] {
             assert_eq!(profile["layers"]["items"]["properties"][name], profile["id"]);
         }
@@ -235,6 +236,14 @@ fn command_and_contract_cover_profile_text_uuid_and_integer_tokens() {
         *invalid.pointer_mut(field).unwrap() = value;
         for dry_run in [true, false] {
             assert!(s.execute(SET, &json!({"profiles":invalid,"expected_revision":s.revision(),"dry_run":dry_run})).is_err(), "{field}");
+            assert_eq!(s.inspect(), before);
+        }
+    }
+    for classes in [json!(null), json!([null]), json!([Uuid::nil()]), json!(["00000000000000000000000000000001"])] {
+        let mut invalid = records.clone();
+        invalid[1]["classes"] = classes.clone();
+        for dry_run in [true, false] {
+            assert!(s.execute(SET, &json!({"profiles":invalid,"expected_revision":s.revision(),"dry_run":dry_run})).is_err(), "{classes}");
             assert_eq!(s.inspect(), before);
         }
     }
@@ -423,11 +432,9 @@ fn retained_pad_override_format_survives_catalog_reopen_and_clear() {
     assert!(decode_documents(&redundant).unwrap_err().contains("pad_override_format"));
 }
 
-#[test]
-fn board_text_survives_catalog_edit_reopen_and_clear() {
+fn add_board_text(s: &mut Session) {
     use crate::board::setup::LayerPurpose;
 
-    let (mut s, _, records) = fixture();
     let target = s.project().unwrap().board_target().unwrap();
     let layer = s.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
     let text = json!({
@@ -452,6 +459,13 @@ fn board_text_survives_catalog_edit_reopen_and_clear() {
         }),
     )
     .unwrap();
+}
+
+#[test]
+fn board_text_survives_catalog_edit_reopen_and_clear() {
+    let (mut s, _, records) = fixture();
+    add_board_text(&mut s);
+    let target = s.project().unwrap().board_target().unwrap();
     let baseline = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = test_board_path(&baseline);
     assert_eq!(serde_json::from_slice::<Value>(&baseline[&path]).unwrap()["format"], "pcbcraft-board/65");
@@ -616,5 +630,306 @@ fn profile_edit_still_enforces_the_16_mib_board_document_budget() {
         assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
         assert_eq!(s.revision(), revision);
         assert_eq!(s.inspect(), before);
+    }
+}
+
+mod bindings {
+    //! Net classes bound to a profile route with its declared width on each layer, through the
+    //! ordinary command boundary and the production native codecs.
+    use super::*;
+    use crate::board::track::tests::view;
+    use crate::nets::{Anchor, AnchorKind, ClassTarget};
+    use crate::persistence::IMPEDANCE_BINDING_BOARD_FORMAT;
+    use crate::schematic::Point;
+
+    const PREFERRED: i64 = 200_000;
+
+    fn apply(session: &mut Session, command: &str, mut params: Value) -> Result<u64, CommandError> {
+        params["expected_revision"] = json!(session.revision());
+        session.apply(command, &params)
+    }
+
+    /// A routed four-layer board with one class assigned to the first resistor's terminal 1.
+    fn routed() -> (Session, Vec<Uuid>, Uuid) {
+        let mut session = crate::board::ratsnest::tests::fixture();
+        let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+        apply(&mut session, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[1],"terminal":"2"},"to":{"symbol":symbols[2],"terminal":"2"}}))
+            .unwrap();
+        apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4,"resolve_existing_footprints":true})).unwrap();
+        apply(&mut session, crate::board::update::INITIALIZE_BASELINE, json!({})).unwrap();
+        let copper: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
+        let class = new_class(&mut session, "Pair");
+        assign(&mut session, &[class]);
+        (session, copper, class)
+    }
+
+    fn new_class(session: &mut Session, name: &str) -> Uuid {
+        new_class_with_rules(session, name, json!({"min_track_width_nm":100000,"preferred_track_width_nm":PREFERRED}))
+    }
+
+    fn new_class_with_rules(session: &mut Session, name: &str, rules: Value) -> Uuid {
+        let before: BTreeSet<_> = session.project().unwrap().net_classes().definitions.iter().map(|class| class.id).collect();
+        apply(session, crate::net_classes::CREATE, json!({"name":name,"rules":rules})).unwrap();
+        session.project().unwrap().net_classes().definitions.iter().find(|class| !before.contains(&class.id)).unwrap().id
+    }
+
+    fn assign(session: &mut Session, classes: &[Uuid]) {
+        let project = session.project().unwrap();
+        let component = *project.components.keys().next().unwrap();
+        let anchor = Anchor {
+            kind: AnchorKind::Terminal,
+            project: project.id,
+            scope: project.net_scope(),
+            occurrence: Uuid::nil(),
+            object: component,
+            terminal: "1".into(),
+        };
+        apply(session, crate::nets::SET_CLASSES, json!({"target":ClassTarget::Derived{anchor},"classes":classes})).unwrap();
+    }
+
+    /// The real pad center of the classified terminal.
+    fn start(session: &Session) -> Point {
+        let project = session.project().unwrap();
+        let component = *project.components.keys().next().unwrap();
+        let terminal = project.component_terminal(component, "1").unwrap();
+        project.board.pad_position(project.pad_for_terminal(terminal).unwrap()).unwrap()
+    }
+
+    /// One differential profile with declared widths on L1 and L3 only.
+    fn profile(copper: &[Uuid], classes: Option<Vec<Uuid>>) -> Value {
+        let mut record = json!({"id":Uuid::from_u128(5),"name":"Pair 90","target":{"mode":"differential","nominal_milliohm":90000,"tolerance_milliohm":9000},
+            "layers":[{"signal":copper[0],"dimensions":{"width_nm":150000,"gap_nm":160000}},
+                      {"signal":copper[2],"dimensions":{"width_nm":110000,"gap_nm":180000}}]});
+        if let Some(classes) = classes {
+            record["classes"] = json!(classes);
+        }
+        record
+    }
+
+    /// Up from the pad on L1, across on L3, then up again on L4, without a width.
+    fn route(session: &mut Session, copper: &[Uuid], width: Option<i64>) -> Result<Vec<(Uuid, i64)>, CommandError> {
+        let at = start(session);
+        let a = Point { x_nm: at.x_nm, y_nm: at.y_nm + 2_000_000 };
+        let b = Point { x_nm: a.x_nm + 3_000_000, y_nm: a.y_nm };
+        let c = Point { x_nm: b.x_nm, y_nm: b.y_nm + 2_000_000 };
+        let before: BTreeSet<_> = view(session).tracks().iter().map(|track| track.id).collect();
+        let mut params = json!({"layer":copper[0],"points":[at,a,b,c],"layer_changes":[{"at":1,"layer":copper[2]},{"at":2,"layer":copper[3]}],
+            "via_diameter_nm":600000,"via_drill_nm":300000});
+        if let Some(width) = width {
+            params["width_nm"] = json!(width);
+        }
+        apply(session, crate::ADD_TRACKS, params)?;
+        let mut added: Vec<_> = view(session)
+            .tracks()
+            .iter()
+            .filter(|track| !before.contains(&track.id))
+            .map(|track| (track.start, track.layer, track.width_nm))
+            .collect();
+        added.sort_by_key(|(start, ..)| (start.y_nm, start.x_nm));
+        Ok(added.into_iter().map(|(_, layer, width)| (layer, width)).collect())
+    }
+
+    #[test]
+    fn bound_class_routes_each_layer_with_its_declared_width() {
+        let (mut s, copper, class) = routed();
+        set(&mut s, &json!([profile(&copper, Some(vec![class]))])).unwrap();
+        let policy = view(&s).route_rules_at(start(&s), Some(copper[0])).unwrap().unwrap();
+        assert_eq!(policy.track_width(None, Some(copper[0])).unwrap(), 150000);
+        assert_eq!(policy.track_width(None, Some(copper[1])).unwrap(), PREFERRED);
+        assert_eq!(policy.track_width(None, None).unwrap(), PREFERRED);
+        assert!(policy.track_width(Some(90000), Some(copper[0])).is_err(), "the class minimum still applies");
+        let query =
+            s.execute(crate::board::class_rules::ROUTE_RULES, &json!({"board":view(&s).target.board,"at":start(&s),"layer":copper[0]})).unwrap();
+        let bound = &query["route_rules"]["applied"]["impedance"][0];
+        assert_eq!(bound["profile"], json!(Uuid::from_u128(5)));
+        assert_eq!(bound["layers"][copper[2].to_string()], json!({"width_nm":110000,"gap_nm":180000}));
+        let tracks = view(&s).tracks().len();
+        let widths = route(&mut s, &copper, None).unwrap();
+        assert_eq!(widths, vec![(copper[0], 150000), (copper[2], 110000), (copper[3], PREFERRED)]);
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(view(&s).tracks().len(), tracks);
+        let widths = route(&mut s, &copper, Some(250000)).unwrap();
+        assert!(widths.iter().all(|(_, width)| *width == 250000), "an explicit width wins: {widths:?}");
+    }
+
+    #[test]
+    fn bound_profile_respects_class_minimum_empty_class_rules_and_target_only_fallback() {
+        let (mut s, copper, class) = routed();
+        // Profile L3 width (110k) below class minimum (120k) refuses cleanly without mutating state.
+        apply(
+            &mut s,
+            crate::net_classes::UPDATE,
+            json!({"class":class,"name":"Pair","rules":{"min_track_width_nm":120000,"preferred_track_width_nm":PREFERRED}}),
+        )
+        .unwrap();
+        set(&mut s, &json!([profile(&copper, Some(vec![class]))])).unwrap();
+        let before = s.inspect();
+        let snapshot = s.snapshot().unwrap();
+        let error = route(&mut s, &copper, None).unwrap_err().to_string();
+        assert!(error.contains("minimum"), "{error}");
+        assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+        assert_eq!(s.inspect(), before);
+        // Target-only bound profile falls back to the class preferred width while still reporting its binding.
+        let mut target_only = profile(&copper, Some(vec![class]));
+        target_only["layers"] = json!([]);
+        set(&mut s, &json!([target_only])).unwrap();
+        let query =
+            s.execute(crate::board::class_rules::ROUTE_RULES, &json!({"board":view(&s).target.board,"at":start(&s),"layer":copper[0]})).unwrap();
+        assert_eq!(query["route_rules"]["applied"]["impedance"][0]["layers"], json!({}));
+        let widths = route(&mut s, &copper, None).unwrap();
+        assert_eq!(widths, vec![(copper[0], PREFERRED), (copper[2], PREFERRED), (copper[3], PREFERRED)]);
+        s.apply("edit.undo", &json!({})).unwrap();
+        // An empty-rule class bound to a profile still uses per-layer profile widths and board default elsewhere.
+        let empty = new_class_with_rules(&mut s, "EmptyRule", json!({}));
+        assign(&mut s, &[empty]);
+        set(&mut s, &json!([profile(&copper, Some(vec![empty]))])).unwrap();
+        let at = start(&s);
+        let l1_plan = s
+            .execute(crate::board::route::PLAN_ROUTE, &json!({"from":at,"to":{"x_nm":at.x_nm,"y_nm":at.y_nm + 2_000_000},"layer":copper[0]}))
+            .unwrap();
+        assert_eq!(l1_plan["route_plan"]["width_nm"], json!(150000));
+        let board_default = s.project().unwrap().board.effective_rules().values.preferred_track_width_nm;
+        let widths = route(&mut s, &copper, None).unwrap();
+        assert_eq!(widths, vec![(copper[0], 150000), (copper[2], 110000), (copper[3], board_default)]);
+        // From the via on L3, route planning picks the bound L3 profile width directly.
+        let via_at = Point { x_nm: at.x_nm, y_nm: at.y_nm + 2_000_000 };
+        let l3_plan = s
+            .execute(
+                crate::board::route::PLAN_ROUTE,
+                &json!({"from":via_at,"to":{"x_nm":via_at.x_nm - 2_000_000,"y_nm":via_at.y_nm},"layer":copper[2]}),
+            )
+            .unwrap();
+        assert_eq!(l3_plan["route_plan"]["width_nm"], json!(110000));
+    }
+
+    #[test]
+    fn unbound_profiles_and_unclassified_copper_keep_their_defaults() {
+        let (mut s, copper, _) = routed();
+        set(&mut s, &json!([profile(&copper, None)])).unwrap();
+        let widths = route(&mut s, &copper, None).unwrap();
+        assert!(widths.iter().all(|(_, width)| *width == PREFERRED), "{widths:?}");
+        let query =
+            s.execute(crate::board::class_rules::ROUTE_RULES, &json!({"board":view(&s).target.board,"at":start(&s),"layer":copper[0]})).unwrap();
+        assert!(query["route_rules"]["applied"].get("impedance").is_none());
+    }
+
+    #[test]
+    fn classes_bound_to_two_profiles_refuse_an_omitted_width() {
+        let (mut s, copper, class) = routed();
+        let other = new_class(&mut s, "Other");
+        let mut second = profile(&copper, Some(vec![other]));
+        second["id"] = json!(Uuid::from_u128(6));
+        second["name"] = json!("Pair 100");
+        set(&mut s, &json!([profile(&copper, Some(vec![class])), second])).unwrap();
+        assign(&mut s, &[class, other]);
+        let before = s.inspect();
+        assert!(route(&mut s, &copper, None).is_err());
+        assert_eq!(s.inspect(), before);
+        assert!(route(&mut s, &copper, Some(250000)).is_ok());
+    }
+
+    #[test]
+    fn invalid_bindings_never_replace_the_catalog() {
+        let (mut s, copper, class) = routed();
+        let before = s.inspect();
+        let dup_case = json!([class.to_string().to_lowercase(), class.to_string().to_uppercase()]);
+        for (classes, expected) in [
+            (json!([Uuid::from_u128(77)]), "must exist"),
+            (json!([]), "1 to"),
+            (json!([Uuid::nil()]), "non-nil"),
+            (json!(null), "1 to"),
+            (dup_case, "only one profile"),
+        ] {
+            let mut record = profile(&copper, None);
+            record["classes"] = classes;
+            for dry_run in [true, false] {
+                let error = s.execute(SET, &json!({"profiles":[record],"expected_revision":s.revision(),"dry_run":dry_run})).unwrap_err().to_string();
+                assert!(error.contains(expected), "{error}");
+                assert_eq!(s.inspect(), before);
+            }
+            let prepared = s.prepare_impedance_profiles(json!({"profiles":[record],"expected_revision":s.revision()})).unwrap().finish();
+            assert!(prepared.unwrap_err().to_string().contains(expected));
+            assert_eq!(s.inspect(), before);
+        }
+        let mut second = profile(&copper, Some(vec![class]));
+        second["id"] = json!(Uuid::from_u128(6));
+        second["name"] = json!("Pair 100");
+        let error = set(&mut s, &json!([profile(&copper, Some(vec![class])), second])).unwrap_err().to_string();
+        assert!(error.contains("only one profile"), "{error}");
+        assert_eq!(s.inspect(), before);
+    }
+
+    #[test]
+    fn removing_a_bound_class_needs_rebind_which_moves_the_binding() {
+        // The bound class is never assigned to a net, so only the profile binding holds it.
+        let (mut s, copper, _) = routed();
+        let class = new_class(&mut s, "Bound");
+        let replacement = new_class(&mut s, "Replacement");
+        let other_bound = new_class(&mut s, "OtherBound");
+        let mut second = profile(&copper, Some(vec![other_bound]));
+        second["id"] = json!(Uuid::from_u128(6));
+        second["name"] = json!("Pair 100");
+        set(&mut s, &json!([profile(&copper, Some(vec![class])), second])).unwrap();
+        let before = s.inspect();
+        let error = apply(&mut s, crate::net_classes::REMOVE, json!({"class":class})).unwrap_err().to_string();
+        assert!(error.contains("impedance profile"), "{error}");
+        assert_eq!(s.inspect(), before);
+        // Rebinding onto a class already owned by a different profile is refused atomically.
+        let conflict = apply(&mut s, crate::net_classes::REMOVE, json!({"class":class,"rebind":other_bound})).unwrap_err().to_string();
+        assert!(conflict.contains("only one profile"), "{conflict}");
+        assert_eq!(s.inspect(), before);
+        apply(&mut s, crate::net_classes::REMOVE, json!({"class":class,"rebind":replacement})).unwrap();
+        assert_eq!(s.project().unwrap().board.impedance_profiles[0].classes, Some(vec![replacement]));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project().unwrap().board.impedance_profiles[0].classes, Some(vec![class]));
+        // Rebinding onto a sibling class already on the same profile deduplicates cleanly.
+        let sibling = new_class(&mut s, "Sibling");
+        set(&mut s, &json!([profile(&copper, Some(vec![class, sibling]))])).unwrap();
+        apply(&mut s, crate::net_classes::REMOVE, json!({"class":class,"rebind":sibling})).unwrap();
+        assert_eq!(s.project().unwrap().board.impedance_profiles[0].classes, Some(vec![sibling]));
+    }
+
+    #[test]
+    fn bindings_reopen_as_the_binding_header_and_unbinding_returns_to_the_profile_header() {
+        let (mut s, copper, class) = routed();
+        add_board_text(&mut s);
+        let text_only = encode_documents(s.snapshot().unwrap()).unwrap();
+        set(&mut s, &json!([profile(&copper, None)])).unwrap();
+        let unbound = encode_documents(s.snapshot().unwrap()).unwrap();
+        let path = test_board_path(&unbound);
+        set(&mut s, &json!([profile(&copper, Some(vec![class]))])).unwrap();
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+        assert_eq!(board["format"], IMPEDANCE_BINDING_BOARD_FORMAT);
+        assert_eq!(board["impedance_profiles"][0]["classes"], json!([class]));
+        let loaded = decode_documents(&saved).unwrap();
+        assert_eq!(encode_documents(loaded.clone()).unwrap(), saved);
+        let mut reopened = Session::default();
+        reopened.open_snapshot(loaded);
+        assert_eq!(route(&mut reopened, &copper, None).unwrap()[1], (copper[2], 110000));
+        set(&mut s, &json!([profile(&copper, None)])).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), unbound);
+        let check = |mutate: &dyn Fn(&mut Value), expected: &str| {
+            let mut edited = board.clone();
+            mutate(&mut edited);
+            let mut malformed = saved.clone();
+            malformed.insert(path.clone(), serde_json::to_vec(&edited).unwrap());
+            let error = decode_documents(&malformed).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        };
+        check(&|board| board["format"] = json!(IMPEDANCE_BOARD_FORMAT), IMPEDANCE_BINDING_BOARD_FORMAT);
+        check(
+            &|board| {
+                board["impedance_profiles"][0].as_object_mut().unwrap().remove("classes");
+            },
+            IMPEDANCE_BINDING_BOARD_FORMAT,
+        );
+        check(&|board| board["impedance_profiles"][0]["classes"] = json!([Uuid::from_u128(77)]), "must exist");
+        let unbound_board: Value = serde_json::from_slice(&unbound[&path]).unwrap();
+        assert_eq!(unbound_board["format"], IMPEDANCE_BOARD_FORMAT);
+        let mut cleared = Session::default();
+        cleared.open_snapshot(decode_documents(&saved).unwrap());
+        set(&mut cleared, &json!([])).unwrap();
+        assert_eq!(encode_documents(cleared.snapshot().unwrap()).unwrap(), text_only);
     }
 }

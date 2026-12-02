@@ -5059,3 +5059,165 @@ fn filled_board_silkscreen_paints_and_obeys_layer_visibility() {
     h.run();
     assert!(!has_mesh(&h));
 }
+
+/// Interactive routing updates the active width on layer changes, restores it on Backspace,
+/// publishes per-layer profile widths across Top, Bottom and L3, and keeps an explicit ribbon
+/// override uniform even when it matches the starting layer's profile width.
+#[test]
+fn interactive_route_follows_bound_impedance_profile_widths_across_layers_and_respects_overrides() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let mut symbols = Vec::new();
+    for index in 0..2 {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index*10_000_000,"y_nm":0,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0805","mapping":{"1":"2","2":"1"},"x_nm":index*10_160_000,"y_nm":0,"expected_revision":revision}),
+        );
+    }
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":revision}),
+    );
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let view_id = h.state().views.active.id();
+    h.state_mut().set_view_grid(view_id, 50 * pcbcraft_chrome::grid::NM_PER_MIL);
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    click(&mut h, "Activate layer Top");
+
+    let copper: Vec<_> = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
+    let (top, l3, bottom) = (copper[0].to_string(), copper[2].to_string(), copper[3].to_string());
+    let l3_name =
+        h.state().session.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.id == copper[2]).unwrap().name.clone();
+    let class = classify_route(&mut h, "Impedance50", json!({"min_track_width_nm":100_000,"preferred_track_width_nm":200_000}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::impedance::SET,
+        &json!({
+            "profiles": [{
+                "id": Uuid::from_u128(42),
+                "name": "Single 50",
+                "target": {"mode": "single_ended", "nominal_milliohm": 50_000, "tolerance_milliohm": 2_500},
+                "layers": [
+                    {"signal": copper[0], "dimensions": {"width_nm": 400_000}},
+                    {"signal": copper[2], "dimensions": {"width_nm": 110_000}},
+                    {"signal": copper[3], "dimensions": {"width_nm": 180_000}}
+                ],
+                "classes": [class]
+            }],
+            "expected_revision": revision
+        }),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+
+    let line = airwires(&h)[0].clone();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let via_point =
+        h.state().views.active.camera.snap(at(&h, Point { x_nm: line.from.position.x_nm, y_nm: -2_540_000 }), h.get_by_label("PCB canvas").rect());
+    let bottom_end = h
+        .state()
+        .views
+        .active
+        .camera
+        .snap(at(&h, Point { x_nm: line.from.position.x_nm + 2_540_000, y_nm: -2_540_000 }), h.get_by_label("PCB canvas").rect());
+
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, line.from.position);
+    assert_eq!(h.state().views.active.board.tracks.width_nm, 400_000);
+    click_route(&mut h, via_point);
+    via_at(&mut h, via_point);
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
+    assert_eq!(h.state().views.active.board.tracks.width_nm, 180_000);
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(top.as_str()));
+    assert_eq!(h.state().views.active.board.tracks.width_nm, 400_000);
+    via_at(&mut h, via_point);
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
+    assert_eq!(h.state().views.active.board.tracks.width_nm, 180_000);
+    click_route(&mut h, bottom_end);
+    h.key_press(Key::Enter);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while h.state().session.revision() == revision {
+        assert!(std::time::Instant::now() < deadline, "profile route did not publish: {:?}", h.state().message);
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(h.state().message, None);
+    let routed = tracks(&h);
+    assert!(routed.iter().any(|t| t.layer == copper[0] && t.width_nm == 400_000), "L1 track width: {routed:?}");
+    assert!(routed.iter().any(|t| t.layer == copper[3] && t.width_nm == 180_000), "Bottom track width: {routed:?}");
+    assert_eq!(vias(&h).len(), 1);
+
+    // Continue from the through via on L3 and verify L3's profile width publishes interactively.
+    let via_pos = vias(&h)[0].at;
+    let l3_end =
+        h.state().views.active.camera.snap(at(&h, Point { x_nm: via_pos.x_nm - 2_540_000, y_nm: via_pos.y_nm }), h.get_by_label("PCB canvas").rect());
+    let revision = h.state().session.revision();
+    click(&mut h, &format!("Activate layer {l3_name}"));
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(l3.as_str()));
+    click_route(&mut h, via_pos);
+    assert_eq!(h.state().views.active.board.tracks.width_nm, 110_000);
+    click_route(&mut h, l3_end);
+    h.key_press(Key::Enter);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while h.state().session.revision() == revision {
+        assert!(std::time::Instant::now() < deadline, "L3 route did not publish: {:?}", h.state().message);
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(h.state().message, None);
+    assert!(tracks(&h).iter().any(|t| t.layer == copper[2] && t.width_nm == 110_000), "L3 track width: {:?}", tracks(&h));
+
+    // Undo both routes and confirm an explicit ribbon width equal to L1's width overrides Bottom too.
+    h.key_press(Key::Escape);
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    click(&mut h, "Activate layer Top");
+    click(&mut h, "Track / line width");
+    click(&mut h, "0.4 mm");
+    let revision = h.state().session.revision();
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, line.from.position);
+    assert_eq!(h.state().views.active.board.tracks.width_nm, 400_000);
+    click_route(&mut h, via_point);
+    via_at(&mut h, via_point);
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
+    assert_eq!(h.state().views.active.board.tracks.width_nm, 400_000);
+    click_route(&mut h, bottom_end);
+    h.key_press(Key::Enter);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while h.state().session.revision() == revision {
+        assert!(std::time::Instant::now() < deadline, "override route did not publish: {:?}", h.state().message);
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(h.state().message, None);
+    let override_tracks = tracks(&h);
+    assert!(override_tracks.iter().any(|t| t.layer == copper[0] && t.width_nm == 400_000), "{override_tracks:?}");
+    assert!(override_tracks.iter().any(|t| t.layer == copper[3] && t.width_nm == 400_000), "{override_tracks:?}");
+}

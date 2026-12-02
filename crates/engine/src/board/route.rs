@@ -210,7 +210,7 @@ impl Session {
         let (head, goal, layer): (Point, Point, Uuid) = (field(params, "from")?, field(params, "to")?, field(params, "layer")?);
         let explicit_width: Option<i64> = params.get("width_nm").map(|_| field(params, "width_nm")).transpose()?;
         let width_nm = match view.route_rules_at(head, Some(layer))?.filter(|policy| policy.has_dimensions()) {
-            Some(policy) => policy.track_width(explicit_width)?,
+            Some(policy) => policy.track_width(explicit_width, Some(layer))?,
             None => explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
         };
         let posture: Posture = params.get("posture").map(|_| field(params, "posture")).transpose()?.unwrap_or_default();

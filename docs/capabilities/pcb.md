@@ -18,7 +18,8 @@
   board.
 - Board-owned [impedance profiles](../automation/board-commands.md#impedance-profiles)
   retain named targets and declared layer dimensions through native save/reopen.
-  The command supports dry run and Undo; no calculation or routing integration is implied.
+  The command supports dry run and Undo; no calculation is implied. Net classes
+  bound to a profile default new routes to that profile's width on each layer.
 
 ### Remaining scope
 

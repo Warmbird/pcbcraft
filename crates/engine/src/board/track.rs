@@ -1486,8 +1486,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         };
         if let Some((_, address)) = &promoted {
             let resolved = project.resolve_net_assignment(*address)?;
-            Some(super::class_rules::Applied { nets: vec![*address], bindings: resolved.bindings, resolution: resolved.resolution })
-                .filter(|p| p.has_dimensions())
+            Some(super::class_rules::Applied::new(project, vec![*address], resolved.bindings, resolved.resolution)).filter(|p| p.has_dimensions())
         } else {
             view.route_rules_at(at, layer)?.filter(|policy| policy.has_dimensions())
         }
@@ -1499,10 +1498,15 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut added = BTreeSet::new();
     if let Some(RouteAddition { mut layer, points, changes }) = route {
         let explicit_width = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
-        let width_nm = match &policy {
-            Some(policy) => policy.track_width(explicit_width)?,
-            None => explicit_width.unwrap_or(effective.preferred_track_width_nm),
+        // An omitted width is resolved for each layer the route visits, so a bound impedance
+        // profile gives every segment its own layer's width.
+        let width_on = |layer: Uuid| -> Result<i64, CommandError> {
+            match &policy {
+                Some(policy) => policy.track_width(explicit_width, Some(layer)),
+                None => Ok(explicit_width.unwrap_or(effective.preferred_track_width_nm)),
+            }
         };
+        let mut width_nm = width_on(layer)?;
         let size = |name| -> Result<i64, CommandError> {
             if params.get(name).is_none() {
                 Ok(match name {
@@ -1527,6 +1531,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         for (index, pair) in points.windows(2).enumerate() {
             if let Some(change) = changes.next_if(|change| change.at == index) {
                 layer = change.layer;
+                width_nm = width_on(layer)?;
                 let id = crate::fresh_id()?;
                 added.insert(id);
                 vias.push(Via { id, net_assignment: None, locked: false, at: pair[0], diameter_nm, drill_nm, test_points: Default::default() });

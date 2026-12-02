@@ -60,33 +60,74 @@ struct Draft {
     changes: Vec<(usize, String)>,
     /// Captured class spacing for the preview, invalidated with the originating revision.
     clearance_nm: i64,
-    /// Source-contact via policy remains attached to this draft's revision. A track can start
-    /// with unresolved via defaults, but each actual via must resolve them before changing layer.
-    via_rules: Option<Arc<Applied>>,
+    /// Source-contact policy is bound to this revision, including layer widths and via defaults.
+    rules: Option<Arc<Applied>>,
+}
+
+/// A width override equal to the displayed width can still change earlier layers' widths.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Sizes {
+    width_nm: i64,
+    via_diameter_nm: i64,
+    via_drill_nm: i64,
+    width_override: Option<i64>,
+}
+
+#[cfg(test)]
+const DEFAULT_SIZES: Sizes =
+    Sizes { width_nm: DEFAULT_WIDTH_NM, via_diameter_nm: DEFAULT_VIA_DIAMETER_NM, via_drill_nm: DEFAULT_VIA_DRILL_NM, width_override: None };
+
+impl Draft {
+    fn width_on(&self, layer: Uuid, sizes: Sizes) -> Result<i64, CommandError> {
+        self.rules.as_ref().map_or_else(|| Ok(sizes.width_nm), |rules| rules.track_width(sizes.width_override, Some(layer)))
+    }
+
+    fn width_on_named_layer(&self, layer: &str, sizes: Sizes) -> Result<i64, CommandError> {
+        let id = Uuid::parse_str(layer).map_err(|_| CommandError::InvalidParams("Unknown routing layer.".into()))?;
+        self.width_on(id, sizes)
+    }
+
+    /// Resolve the captured source policy once per contiguous layer run, not per segment.
+    fn segment_widths<'a>(
+        &'a self,
+        changes: &'a [(usize, String)],
+        points: usize,
+        sizes: Sizes,
+    ) -> impl Iterator<Item = Result<(&'a str, Uuid, i64), CommandError>> + 'a {
+        let mut current = None;
+        segment_layers(&self.start, changes, points).map(move |name| {
+            if let Some((cached, id, width)) = current
+                && name == cached
+            {
+                return Ok((name, id, width));
+            }
+            let id = Uuid::parse_str(name).map_err(|_| CommandError::InvalidParams("Unknown routing layer.".into()))?;
+            let width = self.width_on(id, sizes)?;
+            current = Some((name, id, width));
+            Ok((name, id, width))
+        })
+    }
 }
 
 /// The layer each segment of a `points`-vertex path runs on, starting on `start` and switching at
 /// each change's vertex. Changes must be in increasing vertex order.
-fn segment_layers<'a>(start: &'a str, changes: &'a [(usize, String)], points: usize) -> Vec<&'a str> {
+fn segment_layers<'a>(start: &'a str, changes: &'a [(usize, String)], points: usize) -> impl Iterator<Item = &'a str> + 'a {
     let mut layer = start;
     let mut changes = changes.iter().peekable();
-    (0..points.saturating_sub(1))
-        .map(|index| {
-            if let Some((_, next)) = changes.next_if(|(at, _)| *at == index) {
-                layer = next;
-            }
-            layer
-        })
-        .collect()
+    (0..points.saturating_sub(1)).map(move |index| {
+        if let Some((_, next)) = changes.next_if(|(at, _)| *at == index) {
+            layer = next;
+        }
+        layer
+    })
 }
 
 /// A route submitted this frame, painted until the next pass sees the engine's result.
 #[derive(Clone, Debug)]
 struct Committed {
-    width_nm: i64,
     via_diameter_nm: i64,
     via_drill_nm: i64,
-    segments: Vec<(String, Point, Point)>,
+    segments: Vec<(String, Point, Point, i64)>,
     vias: Vec<Point>,
 }
 
@@ -311,7 +352,7 @@ impl State {
             return self.preparation.drag_displacements();
         }
         let publishing = self.retry_route.as_ref().filter(|_| self.preparation.committing());
-        self.draft.as_ref().or(publishing).map_or((&[], &[]), |draft| self.planning.displacements(draft, self.width_nm))
+        self.draft.as_ref().or(publishing).map_or((&[], &[]), |draft| self.planning.displacements(draft, self.sizes()))
     }
     /// Expose the displayed track paths for editor geometry assertions.
     #[cfg(test)]
@@ -329,6 +370,10 @@ impl State {
     pub(super) fn held_drag_previewed(&self) -> bool {
         self.segment.as_ref().is_some_and(|drag| drag.held && drag.previewed)
     }
+    fn sizes(&self) -> Sizes {
+        Sizes { width_nm: self.width_nm, via_diameter_nm: self.via_diameter_nm, via_drill_nm: self.via_drill_nm, width_override: self.width_override }
+    }
+
     /// Retain an explicit ribbon width across pickups until board/default-rule replacement.
     pub(super) fn select_width(&mut self, width: i64) {
         self.width_nm = width;
@@ -358,7 +403,7 @@ impl State {
             if via {
                 (self.via_diameter_nm, self.via_drill_nm) = policy.via_sizes(self.via_diameter_override, self.via_drill_override)?;
             } else {
-                self.width_nm = policy.track_width(self.width_override)?;
+                self.width_nm = policy.track_width(self.width_override, layer)?;
                 // Vias use explicit local sizes on commit; an unrelated via preference choice
                 // does not prevent starting a track with a resolved width.
                 if let Ok((diameter, drill)) = policy.via_sizes(self.via_diameter_override, self.via_drill_override) {
@@ -792,36 +837,69 @@ fn width_px(camera: &Camera, rect: Rect, width_nm: i64) -> f32 {
     (camera.screen(Point { x_nm: width_nm, y_nm: 0 }, rect) - camera.screen(Point { x_nm: 0, y_nm: 0 }, rect)).length()
 }
 
-/// Build the one route transaction for a finished path, with its vias and the current sizes.
-/// A path without a single segment produces nothing.
-fn add(state: &mut State, draft: Draft) -> Option<Command> {
-    state.planning.cancel();
-    if draft.points.len() < 2 {
-        return None;
+/// Build the same command for preview validation and publication. For classified routes,
+/// omitting `width_nm` lets the engine apply the source net's per-layer defaults, while a
+/// user override is uniform; unclassified routes carry the active local width explicitly.
+fn route_command(
+    draft: &Draft,
+    points: &[Point],
+    changes: &[(usize, String)],
+    replacements: &[Replacement],
+    via_moves: &[ViaMove],
+    sizes: Sizes,
+) -> Command {
+    let mut params = json!({"layer":draft.start,"points":points,"expected_revision":draft.source.revision});
+    let explicit_width = sizes.width_override.or_else(|| draft.rules.is_none().then_some(sizes.width_nm));
+    if let Some(width) = explicit_width {
+        params["width_nm"] = json!(width);
     }
-    state.retry_route = Some(draft.clone());
-    let layers = segment_layers(&draft.start, &draft.changes, draft.points.len());
-    state.committed = Some(Committed {
-        width_nm: state.width_nm,
-        via_diameter_nm: state.via_diameter_nm,
-        via_drill_nm: state.via_drill_nm,
-        segments: draft.points.windows(2).zip(&layers).map(|(pair, layer)| ((*layer).to_owned(), pair[0], pair[1])).collect(),
-        vias: draft.changes.iter().map(|(at, _)| draft.points[*at]).collect(),
-    });
-    let mut params = json!({"layer":draft.start,"width_nm":state.width_nm,"points":draft.points,"expected_revision":draft.source.revision});
     if draft.mode != Mode::Walkaround {
-        params["replacements"] = json!(draft.replacements);
-        if !draft.via_moves.is_empty() {
-            params["via_moves"] = json!(draft.via_moves);
+        params["replacements"] = json!(replacements);
+        if !via_moves.is_empty() {
+            params["via_moves"] = json!(via_moves);
         }
         params["merge_same_net"] = json!(draft.merge_same_net);
     }
-    if !draft.changes.is_empty() {
-        params["layer_changes"] = json!(draft.changes.iter().map(|(at, layer)| json!({"at":at,"layer":layer})).collect::<Vec<_>>());
-        params["via_diameter_nm"] = json!(state.via_diameter_nm);
-        params["via_drill_nm"] = json!(state.via_drill_nm);
+    if !changes.is_empty() {
+        params["layer_changes"] = json!(changes.iter().map(|(at, layer)| json!({"at":at,"layer":layer})).collect::<Vec<_>>());
+        params["via_diameter_nm"] = json!(sizes.via_diameter_nm);
+        params["via_drill_nm"] = json!(sizes.via_drill_nm);
     }
-    Some(Command::new(draft.source, pcbcraft_engine::ADD_TRACKS, params))
+    Command::new(draft.source, pcbcraft_engine::ADD_TRACKS, params)
+}
+
+/// Finish one route transaction and retain its exact per-layer ghost until publication.
+fn add(state: &mut State, draft: Draft) -> Result<Option<Command>, CommandError> {
+    state.planning.cancel();
+    if draft.points.len() < 2 {
+        return Ok(None);
+    }
+    let sizes = state.sizes();
+    let segments = draft
+        .points
+        .windows(2)
+        .zip(draft.segment_widths(&draft.changes, draft.points.len(), sizes))
+        .map(|(pair, layer)| {
+            let (name, _, width) = layer?;
+            Ok((name.to_owned(), pair[0], pair[1], width))
+        })
+        .collect::<Result<_, CommandError>>();
+    let segments = match segments {
+        Ok(segments) => segments,
+        Err(error) => {
+            state.draft = Some(draft);
+            return Err(error);
+        }
+    };
+    let command = route_command(&draft, &draft.points, &draft.changes, &draft.replacements, &draft.via_moves, sizes);
+    state.committed = Some(Committed {
+        via_diameter_nm: sizes.via_diameter_nm,
+        via_drill_nm: sizes.via_drill_nm,
+        segments,
+        vias: draft.changes.iter().map(|(at, _)| draft.points[*at]).collect(),
+    });
+    state.retry_route = Some(draft);
+    Ok(Some(command))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1003,13 +1081,8 @@ pub(super) fn interact(
                 out.error = Some(error.to_string());
                 return out;
             }
-            state.committed = Some(Committed {
-                width_nm: state.width_nm,
-                via_diameter_nm: state.via_diameter_nm,
-                via_drill_nm: state.via_drill_nm,
-                segments: Vec::new(),
-                vias: vec![at],
-            });
+            state.committed =
+                Some(Committed { via_diameter_nm: state.via_diameter_nm, via_drill_nm: state.via_drill_nm, segments: Vec::new(), vias: vec![at] });
             let mut params =
                 json!({"at":at,"via_diameter_nm":state.via_diameter_nm,"via_drill_nm":state.via_drill_nm,"expected_revision":source.revision});
             if let Some(target) = &state.via_target {
@@ -1074,6 +1147,7 @@ pub(super) fn interact(
         if posture || action == Some(RouteAction::Posture) {
             state.diagonal_first = !state.diagonal_first;
         }
+        let sizes = state.sizes();
         if (backspace || action == Some(RouteAction::Back))
             && let Some(draft) = &mut state.draft
         {
@@ -1085,6 +1159,9 @@ pub(super) fn interact(
             if draft.changes.last().is_some_and(|(at, _)| *at + 1 == draft.points.len()) {
                 draft.changes.pop();
                 draft.layer = draft.changes.last().map_or_else(|| draft.start.clone(), |(_, layer)| layer.clone());
+                if let Ok(width) = draft.width_on_named_layer(&draft.layer, sizes) {
+                    state.width_nm = width;
+                }
                 out.switch_layer = Some(draft.layer.clone());
             } else {
                 draft.points.pop();
@@ -1106,8 +1183,12 @@ pub(super) fn interact(
             let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, false);
             let (at, contact) = state.snap_target(candidate, pointer, camera, rect, &layer);
             state.preview_target = Some((at, contact.is_some()));
-            let Some(draft) = &mut state.draft else { return out };
-            if let Some(policy) = &draft.via_rules {
+            let Some(draft) = &state.draft else { return out };
+            if let Err(error) = draft.width_on_named_layer(&next, state.sizes()) {
+                out.error = Some(error.to_string());
+                return out;
+            }
+            if let Some(policy) = &draft.rules {
                 match policy.via_sizes(state.via_diameter_override, state.via_drill_override) {
                     Ok((diameter, drill)) => {
                         state.via_diameter_nm = diameter;
@@ -1119,14 +1200,8 @@ pub(super) fn interact(
                     }
                 }
             }
-            state.planning.request(
-                draft,
-                view.target,
-                at,
-                state.diagonal_first,
-                (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-                Some(planning::Action::Via(next)),
-            );
+            let sizes = state.sizes();
+            state.planning.request(draft, view.target, at, state.diagonal_first, sizes, Some(planning::Action::Via(next)));
             return out;
         }
 
@@ -1141,14 +1216,8 @@ pub(super) fn interact(
             if let Some(draft) = &state.draft
                 && draft.points.last() != Some(&at)
             {
-                state.planning.request(
-                    draft,
-                    view.target,
-                    at,
-                    state.diagonal_first,
-                    (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-                    Some(planning::Action::Vertex { finish: true }),
-                );
+                let sizes = state.sizes();
+                state.planning.request(draft, view.target, at, state.diagonal_first, sizes, Some(planning::Action::Vertex { finish: true }));
                 state.planning.finish_pending_vertex();
                 return out;
             }
@@ -1159,17 +1228,14 @@ pub(super) fn interact(
                 if draft.shove_prefix_dirty
                     && let Some(&head) = draft.points.last()
                 {
-                    state.planning.request(
-                        &draft,
-                        view.target,
-                        head,
-                        state.diagonal_first,
-                        (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-                        Some(planning::Action::Vertex { finish: true }),
-                    );
+                    let sizes = state.sizes();
+                    state.planning.request(&draft, view.target, head, state.diagonal_first, sizes, Some(planning::Action::Vertex { finish: true }));
                     state.draft = Some(draft);
                 } else {
-                    out.command = add(state, draft);
+                    match add(state, draft) {
+                        Ok(command) => out.command = command,
+                        Err(error) => out.error = Some(error.to_string()),
+                    }
                 }
             }
             return out;
@@ -1186,7 +1252,7 @@ pub(super) fn interact(
                     .map_err(|_| "Unknown routing layer.".to_owned())
                     .and_then(|layer| state.contact_defaults(view, at, Some(layer), false).map_err(|error| error.to_string()))
                 {
-                    Ok((clearance_nm, via_rules)) => {
+                    Ok((clearance_nm, rules)) => {
                         state.draft = Some(Draft {
                             source,
                             mode: state.mode,
@@ -1200,19 +1266,20 @@ pub(super) fn interact(
                             points: vec![at],
                             changes: Vec::new(),
                             clearance_nm,
-                            via_rules,
+                            rules,
                         })
                     }
                     Err(error) => out.error = Some(error),
                 }
             }
             Some(draft) => {
+                let sizes = state.sizes();
                 state.planning.request(
                     &draft,
                     view.target,
                     at,
                     state.diagonal_first,
-                    (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
+                    sizes,
                     Some(planning::Action::Vertex { finish: contact.is_some() || response.double_clicked() }),
                 );
                 if response.double_clicked() {
@@ -1313,7 +1380,7 @@ pub(super) fn interact(
                     state.committed_ends = std::mem::take(&mut segment.ends);
                     out.command = Some(edit);
                 } else {
-                    let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
+                    let sizes = state.sizes();
                     let _ = state.preparation.request(edit, active.map(str::to_owned), sizes, false);
                 }
             }
@@ -1584,13 +1651,14 @@ pub(super) fn paint(
         }
     }
     if let Some(committed) = &state.committed {
-        for (layer, a, b) in &committed.segments {
+        for (layer, a, b, width_nm) in &committed.segments {
             if !hidden.contains(layer) {
-                labels.cover_track([camera.screen(*a, rect), camera.screen(*b, rect)], width_px(camera, rect, committed.width_nm));
+                let width = width_px(camera, rect, *width_nm);
+                labels.cover_track([camera.screen(*a, rect), camera.screen(*b, rect)], width);
                 pcbcraft_chrome::board::track(
                     &painter,
                     [camera.screen(*a, rect), camera.screen(*b, rect)],
-                    width_px(camera, rect, committed.width_nm),
+                    width,
                     pcbcraft_chrome::Tokens::get().text_dim,
                     false,
                     true,
@@ -1675,7 +1743,8 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         let (at, contact) = state.snap_target(candidate, pointer, camera, rect, &layer);
         state.preview_target = Some((at, contact.is_some()));
         if let Some(draft) = &state.draft {
-            state.planning.request(draft, view.target, at, state.diagonal_first, (state.width_nm, state.via_diameter_nm, state.via_drill_nm), None);
+            let sizes = state.sizes();
+            state.planning.request(draft, view.target, at, state.diagonal_first, sizes, None);
         }
     } else if !state.planning.committing() {
         return;
@@ -1702,29 +1771,10 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
             && (2..=MAX_PATH_POINTS).contains(&path.len())
             && Some(draft.layer.as_str()) == active
         {
-            let mut params = json!({"board":view.target.board,"layer":draft.start,"width_nm":state.width_nm,"points":path,"expected_revision":draft.source.revision});
-            if draft.mode != Mode::Walkaround {
-                params["replacements"] = json!(plan.replacements);
-                if !plan.via_moves.is_empty() {
-                    params["via_moves"] = json!(plan.via_moves);
-                }
-                params["merge_same_net"] = json!(draft.merge_same_net);
-            }
-            if !changes.is_empty() {
-                params["layer_changes"] = json!(changes.iter().map(|(at, layer)| json!({"at":at,"layer":layer})).collect::<Vec<_>>());
-                params["via_diameter_nm"] = json!(state.via_diameter_nm);
-                params["via_drill_nm"] = json!(state.via_drill_nm);
-            }
-            if state
-                .preparation
-                .request(
-                    Command::new(draft.source, pcbcraft_engine::ADD_TRACKS, params),
-                    active.map(str::to_owned),
-                    (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-                    false,
-                )
-                .is_ok()
-            {
+            let sizes = state.sizes();
+            let mut command = route_command(draft, &path, &changes, &plan.replacements, &plan.via_moves, sizes);
+            command.params["board"] = json!(view.target.board);
+            if state.preparation.request(command, active.map(str::to_owned), sizes, false).is_ok() {
                 state.planning.mark_preparation_requested();
             }
         } else if !state.preparation.committing() {
@@ -1775,7 +1825,8 @@ pub(super) fn paint_draft(
         (at, contact.is_some())
     });
     if let Some(draft) = &state.draft {
-        let path = state.planning.preview(draft, state.width_nm);
+        let sizes = state.sizes();
+        let path = state.planning.preview(draft, sizes);
         let mut changes = draft.changes.clone();
         if let Some(next) = state.planning.via_layer()
             && path.len() > 1
@@ -1785,19 +1836,26 @@ pub(super) fn paint_draft(
                 changes.push((at, next.to_owned()));
             }
         }
-        let layers = segment_layers(&draft.start, &changes, path.len());
         let path: Vec<_> = path.into_iter().map(|point| camera.screen(point, rect)).collect();
-        let width = width_px(camera, rect, state.width_nm);
         let clearance = width_px(camera, rect, draft.clearance_nm);
         let via_width = width_px(camera, rect, state.via_diameter_nm);
-        for pair in path.windows(2) {
-            pcbcraft_chrome::board::routing_clearance(painter, [pair[0], pair[1]], width, clearance);
+        let segments = path
+            .windows(2)
+            .zip(draft.segment_widths(&changes, path.len(), sizes))
+            .map(|(pair, layer)| {
+                let (name, _, width) = layer.ok()?;
+                Some(([pair[0], pair[1]], name, width_px(camera, rect, width)))
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        for (ends, _, width) in &segments {
+            pcbcraft_chrome::board::routing_clearance(painter, *ends, *width, clearance);
         }
         for (index, _) in &changes {
             pcbcraft_chrome::board::routing_clearance(painter, [path[*index]; 2], via_width.max(4.0), clearance);
         }
-        for (pair, layer) in path.windows(2).zip(layers) {
-            pcbcraft_chrome::board::track(painter, [pair[0], pair[1]], width, layer_color(view, appearance, layer), false, true);
+        for (ends, layer, width) in segments {
+            pcbcraft_chrome::board::track(painter, ends, width, layer_color(view, appearance, layer), false, true);
         }
         for (index, _) in &changes {
             pcbcraft_chrome::board::via(painter, path[*index], via_width / 2., width_px(camera, rect, state.via_drill_nm) / 2., false, true, None);
@@ -1965,7 +2023,7 @@ mod tests {
     #[test]
     fn segments_follow_their_layer_changes() {
         let changes = vec![(1, "bottom".to_owned()), (3, "top".to_owned())];
-        assert_eq!(segment_layers("top", &changes, 5), vec!["top", "bottom", "bottom", "top"]);
-        assert_eq!(segment_layers("top", &changes, 1), Vec::<&str>::new());
+        assert!(segment_layers("top", &changes, 5).eq(["top", "bottom", "bottom", "top"]));
+        assert_eq!(segment_layers("top", &changes, 1).count(), 0);
     }
 }

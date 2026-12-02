@@ -1,4 +1,5 @@
 //! Board-owned impedance targets and declared layer dimensions. No solver or verification.
+//! Net classes bound to a profile take its declared width (and pair gap) on each layer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -88,6 +89,10 @@ pub struct Profile {
     pub name: String,
     pub target: Target,
     pub layers: Vec<Layer>,
+    /// Project net classes whose routes on this board default to this profile's layer
+    /// dimensions. The binding lives with the board because each board has its own stack.
+    #[serde(default, deserialize_with = "optional_profile_ids", skip_serializing_if = "Option::is_none")]
+    pub classes: Option<Vec<Uuid>>,
 }
 
 impl Profile {
@@ -99,8 +104,50 @@ impl Profile {
 
     /// Start a target-only draft with a fresh stable identity and no layer declarations.
     pub fn new_target(name: String, target: Target) -> Result<Self, CommandError> {
-        Ok(Self { id: crate::fresh_id()?, name, target, layers: Vec::new() })
+        Ok(Self { id: crate::fresh_id()?, name, target, layers: Vec::new(), classes: None })
     }
+
+    /// Bound class identities; an unbound profile has none.
+    pub fn bound_classes(&self) -> &[Uuid] {
+        self.classes.as_deref().unwrap_or_default()
+    }
+}
+
+/// The layer dimensions one bound profile contributes to classified copper, keyed by signal
+/// layer. Layers without declared dimensions are absent and keep the class or board default.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Binding {
+    pub profile: Uuid,
+    pub name: String,
+    pub layers: BTreeMap<Uuid, Dimensions>,
+}
+
+/// Profiles bound to any of the given classes, in profile identity order. Classes that are
+/// bound to no profile contribute nothing.
+pub(crate) fn bindings_for(profiles: &[Profile], classes: &[Uuid]) -> Vec<Binding> {
+    profiles
+        .iter()
+        .filter(|profile| profile.bound_classes().iter().any(|class| classes.contains(class)))
+        .map(|profile| Binding {
+            profile: profile.id,
+            name: profile.name.clone(),
+            layers: profile.layers.iter().filter_map(|row| Some((row.signal, row.dimensions.clone()?))).collect(),
+        })
+        .collect()
+}
+
+/// Refuse class bindings that name no class in the project catalog. Kept apart from `validate`
+/// because board documents decode before the project catalog is installed.
+pub(crate) fn validate_bindings(profiles: &[Profile], catalog: &crate::net_classes::Catalog) -> Result<(), String> {
+    match profiles.iter().find(|profile| profile.bound_classes().iter().any(|class| catalog.get(*class).is_none())) {
+        Some(profile) => Err(format!("impedance profile {}: bound net classes must exist in this project", profile.name)),
+        None => Ok(()),
+    }
+}
+
+/// Whether any profile carries a class binding, which needs the binding board header.
+pub(crate) fn has_bindings(profiles: &[Profile]) -> bool {
+    profiles.iter().any(|profile| profile.classes.is_some())
 }
 
 /// Require the same hyphenated, non-nil UUID representation as the public schema.
@@ -118,6 +165,17 @@ fn profile_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Uuid,
 /// Optional fields may be omitted but never explicitly null.
 fn optional_profile_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Uuid>, D::Error> {
     profile_id(deserializer).map(Some)
+}
+
+/// Optional list of non-nil hyphenated UUIDs; may be omitted but never explicitly null.
+fn optional_profile_ids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<Uuid>>, D::Error> {
+    struct ProfileId(Uuid);
+    impl<'de> Deserialize<'de> for ProfileId {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            profile_id(deserializer).map(Self)
+        }
+    }
+    Vec::<ProfileId>::deserialize(deserializer).map(|ids| Some(ids.into_iter().map(|id| id.0).collect()))
 }
 
 /// Describe the integer token rule JSON Schema's numeric model cannot enforce itself.
@@ -151,7 +209,8 @@ pub(crate) fn schema() -> Value {
                         "signal":uuid,"reference_above":uuid,"reference_below":uuid,
                         "dimensions":dimensions
                     }
-                }}
+                }},
+                "classes":{"type":"array","minItems":1,"maxItems":crate::net_classes::MAX_CLASSES,"uniqueItems":true,"items":uuid}
             }
         })
     };
@@ -179,6 +238,7 @@ pub(crate) fn validate(profiles: &[Profile], setup: Option<&BoardSetup>) -> Resu
         .collect();
     let mut ids = BTreeSet::new();
     let mut names = BTreeSet::new();
+    let mut bound = BTreeSet::new();
     for profile in profiles {
         if profile.id.is_nil() || !ids.insert(profile.id) {
             return Err("impedance profile IDs must be non-nil and unique".into());
@@ -221,6 +281,18 @@ pub(crate) fn validate(profiles: &[Profile], setup: Option<&BoardSetup>) -> Resu
                 return Err(format!("impedance profile {name}: dimensions need a bounded positive width and a gap only for a differential pair"));
             }
         }
+        if let Some(classes) = &profile.classes
+            && (classes.is_empty() || classes.len() > crate::net_classes::MAX_CLASSES)
+        {
+            return Err(format!(
+                "impedance profile {name}: bound classes must list 1 to {} classes; omit them to leave the profile unbound",
+                crate::net_classes::MAX_CLASSES
+            ));
+        }
+        // A class bound to two profiles would leave its routing width on a layer ambiguous.
+        if profile.bound_classes().iter().any(|class| class.is_nil() || !bound.insert(*class)) {
+            return Err(format!("impedance profile {name}: bound net classes must be non-nil and bound to only one profile"));
+        }
     }
     Ok(())
 }
@@ -230,6 +302,9 @@ pub(crate) fn canonicalize(profiles: &mut [Profile], setup: Option<&BoardSetup>)
     validate(profiles, setup)?;
     for profile in profiles.iter_mut() {
         profile.layers.sort_by_key(|layer| layer.signal);
+        if let Some(classes) = &mut profile.classes {
+            classes.sort();
+        }
     }
     profiles.sort_by_key(|profile| profile.id);
     Ok(())
@@ -366,9 +441,18 @@ async fn prepare(source: Source, params: Value) -> Result<PreparedProfiles, Comm
         if row["layers"].as_array().is_none_or(|layers| layers.len() > MAX_LAYERS) {
             return Err(CommandError::InvalidParams(format!("each profile must list no more than {MAX_LAYERS} signal layers")));
         }
+        if let Some(classes) = row.get("classes")
+            && classes.as_array().is_none_or(|classes| classes.is_empty() || classes.len() > crate::net_classes::MAX_CLASSES)
+        {
+            return Err(CommandError::InvalidParams(format!(
+                "bound classes must list 1 to {} classes; omit them to leave the profile unbound",
+                crate::net_classes::MAX_CLASSES
+            )));
+        }
         profiles.push(Profile::deserialize(row).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
     }
     canonicalize(&mut profiles, project.board.setup.as_ref()).map_err(CommandError::InvalidParams)?;
+    validate_bindings(&profiles, &project.net_classes).map_err(CommandError::InvalidParams)?;
     let changed = profiles != project.board.impedance_profiles;
     let preview = params["dry_run"].as_bool() == Some(true);
     let report = if preview {

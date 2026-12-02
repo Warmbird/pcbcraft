@@ -28,6 +28,7 @@ pub(super) struct Draft {
     opening: u64,
     revision: u64,
     copper: CopperLayers,
+    classes: Vec<(Uuid, String)>,
     profiles: Vec<Profile>,
     selected: usize,
     pending: Queue<ProfileJob>,
@@ -76,6 +77,11 @@ impl Draft {
                     })
                     .collect(),
             ),
+            classes: {
+                let mut classes: Vec<_> = project.net_classes().definitions.iter().map(|class| (class.id, class.name.clone())).collect();
+                classes.sort_by_cached_key(|(id, name)| (name.to_lowercase(), *id));
+                classes
+            },
             profiles: project.impedance_profiles().to_vec(),
             selected: 0,
             pending: Queue::default(),
@@ -136,7 +142,38 @@ impl Draft {
                 self.selected = self.selected.min(self.profiles.len().saturating_sub(1));
             }
         });
-        let Some(profile) = self.profiles.get_mut(self.selected) else { return changed };
+        let (before, rest) = self.profiles.split_at_mut(self.selected);
+        let Some((profile, after)) = rest.split_first_mut() else { return changed };
+        if !self.classes.is_empty() {
+            let owners: HashMap<_, _> =
+                before.iter().chain(after.iter()).flat_map(|p| p.bound_classes().iter().map(move |&id| (id, p.name.as_str()))).collect();
+            let bound_classes: HashSet<_> = profile.bound_classes().iter().copied().collect();
+            ui.label("Bound net classes");
+            ui.horizontal_wrapped(|ui| {
+                for (id, name) in &self.classes {
+                    let mut bound = bound_classes.contains(id);
+                    let response = ui.checkbox(&mut bound, name).on_hover_ui(|ui| {
+                        if let Some(owner) = owners.get(id) {
+                            ui.label(format!("{name} (bound to {owner})"));
+                        } else {
+                            ui.label(name);
+                        }
+                    });
+                    if response.changed() {
+                        changed = true;
+                        let classes = profile.classes.get_or_insert_with(Vec::new);
+                        if bound {
+                            classes.push(*id);
+                        } else {
+                            classes.retain(|existing| existing != id);
+                        }
+                        if classes.is_empty() {
+                            profile.classes = None;
+                        }
+                    }
+                }
+            });
+        }
         ui.horizontal(|ui| {
             let label = ui.label("Profile name");
             changed |= ui.text_edit_singleline(&mut profile.name).labelled_by(label.id).changed();
