@@ -294,6 +294,7 @@ enum PreparedRemoteEdit {
 
 impl crate::board_drc::jobs::Work for RemoteEditJob {
     type Output = Result<PreparedRemoteEdit, CommandError>;
+    type Source = Source;
 
     fn source(&self) -> &Source {
         match self {

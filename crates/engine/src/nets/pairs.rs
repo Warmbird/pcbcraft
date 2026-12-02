@@ -138,7 +138,7 @@ impl Registry {
 
     /// Validate relationships within this registry; ownership comes from its single instance home.
     /// Historical members stay addressable without claiming a current routing/evaluation result.
-    pub(super) fn validate_pairs(&self) -> Result<(), String> {
+    pub(crate) fn validate_pairs(&self) -> Result<(), String> {
         if self.pairs.is_empty() {
             return Ok(());
         }
@@ -176,4 +176,134 @@ pub(super) fn validate_pair(pair: &Pair, nets: &BTreeSet<Uuid>, members: &mut BT
     }
     *previous = Some(pair.id);
     Ok(())
+}
+
+/// Current schematic resolution of one persistent net referenced by a differential pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PairMemberStatus {
+    /// The net is active and resolves to a current meaningful network.
+    Active { network: usize, generated_number: Option<u32> },
+    /// The net was removed from the schematic and retired.
+    RetiredRemoved,
+    /// The net was merged into another network and retired.
+    RetiredMerged,
+    /// The net was retired by explicit ambiguity resolution.
+    RetiredResolution,
+    /// The net split without a unique continuation and awaits resolution.
+    Ambiguous,
+    /// The net identity is absent or does not resolve to a current meaningful network.
+    Missing,
+}
+
+/// Lazy, resumable graph state shared by synchronous and incremental differential-pair checks.
+enum GraphState {
+    Unstarted,
+    Building(Box<super::graph::GraphBuilder>),
+    Ready(Option<super::graph::Graph>),
+}
+
+/// Reusable, read-only differential-pair member resolver over one immutable project snapshot.
+/// Builds the indexed anchor graph incrementally at most once (lazily, only when an active member
+/// is checked) and borrows cached connectivity without deep-cloning or linear interface/record scans.
+pub(crate) struct PairMemberResolver {
+    graph: GraphState,
+}
+
+impl PairMemberResolver {
+    /// Prepare a resolver without touching the schematic graph until an active member requires it.
+    pub(crate) fn new() -> Self {
+        Self { graph: GraphState::Unstarted }
+    }
+
+    /// Whether any declared pair references a currently active registry record that needs graph
+    /// verification; retired/ambiguous/missing records resolve directly from `net_registry`.
+    pub(crate) fn has_active_pair_member(project: &crate::Project) -> bool {
+        project.net_registry.pairs.iter().any(|pair| {
+            [pair.positive, pair.negative]
+                .into_iter()
+                .any(|member| matches!(project.net_registry.record(member).map(|record| &record.state), Some(super::State::Active {})))
+        })
+    }
+
+    /// Advance bounded graph construction by up to `budget` builder steps; returns `true` once ready.
+    pub(crate) fn step_graph(&mut self, project: &crate::Project, budget: usize) -> bool {
+        if matches!(self.graph, GraphState::Ready(_)) {
+            return true;
+        }
+        if matches!(self.graph, GraphState::Unstarted) {
+            self.graph = GraphState::Building(Box::default());
+        }
+        if let GraphState::Building(builder) = &mut self.graph {
+            for _ in 0..budget.max(1) {
+                match builder.step(project) {
+                    Ok(Some(graph)) => {
+                        self.graph = GraphState::Ready(Some(graph));
+                        return true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.graph = GraphState::Ready(None);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Build the indexed anchor graph once, if not yet prepared.
+    pub(crate) fn ensure_graph(&mut self, project: &crate::Project) {
+        match self.graph {
+            GraphState::Ready(_) => {}
+            GraphState::Unstarted => self.graph = GraphState::Ready(super::graph::Graph::build(project).ok()),
+            GraphState::Building(_) => {
+                while !self.step_graph(project, 1024) {}
+            }
+        }
+    }
+
+    /// Resolve one persistent net identity without promoting nets, mutating project state, or
+    /// allocating display names.
+    pub(crate) fn resolve(&mut self, project: &crate::Project, member: Uuid) -> PairMemberStatus {
+        match project.net_registry.record(member) {
+            None => PairMemberStatus::Missing,
+            Some(record) => match &record.state {
+                super::State::Retired { reason: super::Retirement::Removed, .. } => PairMemberStatus::RetiredRemoved,
+                super::State::Retired { reason: super::Retirement::Merged, .. } => PairMemberStatus::RetiredMerged,
+                super::State::Retired { reason: super::Retirement::Resolution, .. } => PairMemberStatus::RetiredResolution,
+                super::State::Ambiguous { .. } => PairMemberStatus::Ambiguous,
+                super::State::Active {} => {
+                    self.ensure_graph(project);
+                    if let GraphState::Ready(Some(graph)) = &self.graph
+                        && let Some(index) = graph.network(&record.primary)
+                        && graph.networks[index].meaningful()
+                    {
+                        PairMemberStatus::Active { network: index, generated_number: record.generated_number }
+                    } else {
+                        PairMemberStatus::Missing
+                    }
+                }
+            },
+        }
+    }
+
+    /// Resolve the display name of an active network only when a detailed finding needs it.
+    pub(crate) fn active_name(&self, project: &crate::Project, network_index: usize, generated_number: Option<u32>) -> String {
+        let GraphState::Ready(Some(graph)) = &self.graph else {
+            return generated_number.map(|number| format!("Net-{number}")).unwrap_or_else(|| "Unresolved net".into());
+        };
+        let electrical = project.borrowed_electrical_connectivity();
+        let network = &graph.networks[network_index];
+        network
+            .anchors
+            .iter()
+            .find_map(|anchor| {
+                let endpoint = project.anchor_endpoint(anchor)?;
+                let row = electrical.overview_net_index(endpoint)?;
+                electrical.borrowed_net_name(row).map(str::to_owned)
+            })
+            .or_else(|| network.names.iter().next().cloned())
+            .or_else(|| generated_number.map(|number| format!("Net-{number}")))
+            .unwrap_or_else(|| "Unresolved net".into())
+    }
 }

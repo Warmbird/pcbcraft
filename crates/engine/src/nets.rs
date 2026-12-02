@@ -16,6 +16,7 @@ mod overview;
 pub use overview::{CrossSheetNet, SHEET_OVERVIEW, SheetOverview, SheetOverviewBasis, SheetReach, Via};
 mod pairs;
 pub use pairs::{MAX_PAIR_NAME_CHARS, MAX_PAIRS, Pair, PairState};
+pub(crate) use pairs::{PairMemberResolver, PairMemberStatus};
 mod properties;
 mod reconcile;
 mod record_encoding;
@@ -171,9 +172,32 @@ impl Registry {
     }
 
     /// Resolve an exact identity, including historical reservations, without promoting a net.
+    /// `records` is maintained in canonical UUID order, so lookup is O(log N).
     pub fn record(&self, id: Uuid) -> Option<&Record> {
-        self.records.iter().find(|record| record.id == id)
+        self.records
+            .binary_search_by(|record| {
+                #[cfg(test)]
+                RECORD_LOOKUP_COMPARISONS.with(|count| count.set(count.get() + 1));
+                record.id.cmp(&id)
+            })
+            .ok()
+            .map(|index| &self.records[index])
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORD_LOOKUP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_record_lookup_comparisons() {
+    RECORD_LOOKUP_COMPARISONS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn record_lookup_comparisons() -> usize {
+    RECORD_LOOKUP_COMPARISONS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

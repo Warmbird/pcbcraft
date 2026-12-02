@@ -489,8 +489,70 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert!(std::sync::Arc::ptr_eq(&report, &s.erc_report().unwrap().0));
     assert_eq!(ran["erc_report"]["rules"][0]["rule"], "no_connect");
     assert_eq!(ran["erc_report"]["rules"][0]["result"]["no_connect_check"], call(&mut s, no_connect::CHECK)["no_connect_check"]);
+    assert_eq!(ran["erc_report"]["rules"][1]["rule"], "differential_pair");
+    assert_eq!(ran["erc_report"]["rules"][1]["total_findings"], 0);
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
+}
+
+/// MCP's `schematic.run_erc` and `schematic.erc_report` report a missing differential-pair member
+/// from explicit net-registry pairs without mutating the project or its revision.
+#[test]
+fn erc_differential_pair_missing_member_is_reported_through_mcp() {
+    use pcbcraft_engine::{
+        erc, net_labels,
+        persistence::{ENTRY_POINT, decode_documents, encode_documents},
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for (index, name) in ["USB_P", "USB_N"].iter().enumerate() {
+        s.apply(net_labels::ADD, &json!({"name":name,"style":"local","x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":s.revision()}))
+            .unwrap();
+    }
+    let inspected = s.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let pos_id = net_id("USB_P");
+    let neg_id = net_id("USB_N");
+    let neg_label = s.project().unwrap().net_labels()[1].object_id();
+    let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    entry["format"] = json!("pcbcraft-project/45");
+    entry["schematic_instances"]["net_registry"]["pairs"] = json!([{
+        "id": "00000000-0000-0000-0000-000000009000",
+        "positive": pos_id,
+        "negative": neg_id,
+        "name": "USB"
+    }]);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    s.open_snapshot(decode_documents(&docs).unwrap());
+    s.apply(net_labels::DELETE, &json!({"id":neg_label,"expected_revision":s.revision()})).unwrap();
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["total_findings"], 1);
+    let dp_rule = &ran["erc_report"]["rules"][1];
+    assert_eq!(dp_rule["rule"], "differential_pair");
+    assert_eq!(dp_rule["total_findings"], 1);
+    let finding = &dp_rule["result"]["differential_pair_check"]["findings"][0];
+    assert_eq!(finding["rule"], "missing_negative_net");
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["target"]["pair_name"], "USB");
+    assert_eq!(finding["target"]["present_net_name"], "USB_P");
+    assert_eq!(crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::REPORT,"params":{},"inspect":false})).unwrap(), ran);
 }
 
 /// The same public command accepts wire-end identity and returns termination findings even

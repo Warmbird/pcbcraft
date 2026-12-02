@@ -1,5 +1,12 @@
 use super::*;
-use crate::{DRAW_WIRE, PLACE_SYMBOL, no_connect::CHECK, persistence::encode_documents};
+use crate::{
+    DRAW_WIRE, PLACE_SYMBOL,
+    erc::differential_pair::{MAX_FINDINGS, MemberPolarity, MemberState},
+    nets::{Pair, PairState, Record, Retirement, State},
+    no_connect::CHECK,
+    persistence::encode_documents,
+};
+use uuid::Uuid;
 
 /// A resistor with one pin wired to an open end: one unconnected pin and one dangling wire end.
 fn stub() -> Session {
@@ -11,19 +18,23 @@ fn stub() -> Session {
     s
 }
 
-/// The registry has one rule today, with a stable id and title, and a run reports the rules in
-/// registry order with exact per-rule and overall totals.
+/// The registry has a fixed rule order, with stable ids and titles, and a run reports the rules
+/// in registry order with exact per-rule and overall totals.
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect"]);
+    assert_eq!(ids, ["no_connect", "differential_pair"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
+    assert_eq!(rules()[1].title, "Differential pairs");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
     assert_eq!(report.rules[0].title, rules()[0].title);
     assert_eq!(report.rules[0].total_findings, 2);
     assert!(!report.rules[0].truncated);
+    assert_eq!(report.rules[1].title, rules()[1].title);
+    assert_eq!(report.rules[1].total_findings, 0);
+    assert!(!report.rules[1].truncated);
     assert_eq!(report.total_findings, 2);
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -308,4 +319,510 @@ fn a_run_over_three_sheets_changes_no_revision_bytes_or_history() {
     }
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().check_no_connects(s.revision()).total_findings, 8, "Undo reverted the last placement, not the run");
+}
+
+/// Resolve the active persistent net UUID for a named net via read-only registry inspection.
+fn net_id_named(project: &Project, name: &str) -> Uuid {
+    let inspected = project.inspect_net_registry().unwrap();
+    let id = inspected["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    Uuid::parse_str(id).unwrap()
+}
+
+/// Build a synthetic project with two named nets through shared commands and declare one
+/// differential pair linking their persistent net identities.
+fn usb_pair_fixture() -> (Session, Pair, String, String) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for (index, name) in ["USB_P", "USB_N"].iter().enumerate() {
+        s.apply(
+            crate::net_labels::ADD,
+            &json!({"name":name,"style":"local","x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let project = s.project().unwrap();
+    let labels = project.net_labels();
+    let pos_label = labels[0].object_id();
+    let neg_label = labels[1].object_id();
+    let positive = net_id_named(project, "USB_P");
+    let negative = net_id_named(project, "USB_N");
+    let pair = Pair { id: Uuid::from_u128(9000), positive, negative, name: "USB".into(), state: PairState::Active {} };
+    let mut next = project.clone();
+    Arc::make_mut(&mut next.net_registry).pairs = Arc::new(vec![Arc::new(pair.clone())]);
+    s.change(next).unwrap();
+    (s, pair, pos_label, neg_label)
+}
+
+/// Done test: a declared pair USB with only USB_P present reports one missing-negative-net error
+/// naming the pair and the surviving positive net, without mutating project state or history.
+#[test]
+fn usb_pair_with_only_usb_p_declared_reports_one_error() {
+    let (mut s, pair, _, neg_label) = usb_pair_fixture();
+    s.apply(crate::net_labels::DELETE, &json!({"id":neg_label,"expected_revision":s.revision()})).unwrap();
+    let before = s.snapshot().unwrap();
+    let bytes = encode_documents(before.clone()).unwrap();
+    let inspected = s.inspect();
+    let revision = s.revision();
+
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    assert_eq!(s.inspect(), inspected);
+
+    let (report, status) = s.erc_report().unwrap();
+    assert_eq!(status, Status::Current);
+    assert_eq!(report.total_findings, 1);
+    let dp = report.differential_pair().unwrap();
+    assert_eq!(dp.project, before.id());
+    assert_eq!(dp.revision, revision);
+    assert_eq!(dp.total_pairs, 1);
+    assert_eq!(dp.total_findings, 1);
+    assert!(!dp.truncated);
+    assert_eq!(dp.findings.len(), 1);
+    let finding = &dp.findings[0];
+    assert_eq!(finding.key, format!("missing_negative_net/{}", pair.id));
+    assert_eq!(finding.rule, "missing_negative_net");
+    assert_eq!(finding.severity, "error");
+    assert_eq!(finding.target.pair, pair.id);
+    assert_eq!(finding.target.pair_name, "USB");
+    assert_eq!(finding.target.missing_polarity, MemberPolarity::Negative);
+    assert_eq!(finding.target.missing_net, pair.negative);
+    assert_eq!(finding.target.present_net, Some(pair.positive));
+    assert_eq!(finding.target.present_net_name.as_deref(), Some("USB_P"));
+    assert_eq!(finding.member_state, MemberState::RetiredRemoved);
+    assert_eq!(finding.message, "Missing negative net for differential pair USB (positive net USB_P).");
+    assert_eq!(ran["erc_report"]["total_findings"], 1);
+    assert_eq!(ran["erc_report"]["rules"][1]["rule"], "differential_pair");
+    assert_eq!(ran["erc_report"]["rules"][1]["total_findings"], 1);
+
+    // Restoring USB_N through Undo clears the finding on the next run.
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
+    s.execute(RUN, &json!({})).unwrap();
+    let (restored, _) = s.erc_report().unwrap();
+    assert_eq!(restored.total_findings, 0);
+    assert_eq!(restored.differential_pair().unwrap().total_findings, 0);
+}
+
+/// Deleting the positive member reports a missing-positive-net error; deleting both reports both.
+#[test]
+fn missing_positive_net_and_both_members_missing_report_exact_errors() {
+    let (mut s, pair, pos_label, neg_label) = usb_pair_fixture();
+    s.apply(crate::net_labels::DELETE, &json!({"id":pos_label,"expected_revision":s.revision()})).unwrap();
+    let report = run(s.project().unwrap(), s.revision());
+    let dp = report.differential_pair().unwrap();
+    assert_eq!(dp.total_findings, 1);
+    let finding = &dp.findings[0];
+    assert_eq!(finding.key, format!("missing_positive_net/{}", pair.id));
+    assert_eq!(finding.rule, "missing_positive_net");
+    assert_eq!(finding.severity, "error");
+    assert_eq!(finding.target.missing_polarity, MemberPolarity::Positive);
+    assert_eq!(finding.target.missing_net, pair.positive);
+    assert_eq!(finding.target.present_net, Some(pair.negative));
+    assert_eq!(finding.target.present_net_name.as_deref(), Some("USB_N"));
+    assert_eq!(finding.message, "Missing positive net for differential pair USB (negative net USB_N).");
+
+    s.apply(crate::net_labels::DELETE, &json!({"id":neg_label,"expected_revision":s.revision()})).unwrap();
+    let report = run(s.project().unwrap(), s.revision());
+    let dp = report.differential_pair().unwrap();
+    assert_eq!(dp.total_findings, 2);
+    assert_eq!(dp.findings[0].rule, "missing_positive_net");
+    assert_eq!(dp.findings[0].target.present_net, None);
+    assert_eq!(dp.findings[0].target.present_net_name, None);
+    assert_eq!(dp.findings[0].message, "Missing positive net for differential pair USB.");
+    assert_eq!(dp.findings[1].rule, "missing_negative_net");
+    assert_eq!(dp.findings[1].target.present_net, None);
+    assert_eq!(dp.findings[1].target.present_net_name, None);
+    assert_eq!(dp.findings[1].message, "Missing negative net for differential pair USB.");
+}
+
+/// Pairs come strictly from the explicit net-registry pair record, never from _P/_N suffixes.
+#[test]
+fn complete_pair_and_suffix_only_nets_report_no_errors() {
+    let (mut s, _, pos_label, neg_label) = usb_pair_fixture();
+    assert_eq!(run(s.project().unwrap(), s.revision()).differential_pair().unwrap().total_findings, 0);
+
+    // Renaming both members away from _P/_N preserves the valid pair by persistent net identity.
+    s.apply(crate::net_labels::SET, &json!({"id":pos_label,"name":"DATA_A","style":"local","x_nm":0,"y_nm":0,"expected_revision":s.revision()}))
+        .unwrap();
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id":neg_label,"name":"DATA_B","style":"local","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    assert_eq!(run(s.project().unwrap(), s.revision()).differential_pair().unwrap().total_findings, 0);
+
+    // An unpaired _P-suffixed net does not synthesize a pair or produce an error.
+    s.apply(crate::net_labels::ADD, &json!({"name":"SPI_P","style":"local","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let dp = run(s.project().unwrap(), s.revision()).differential_pair().unwrap().clone();
+    assert_eq!(dp.total_pairs, 1);
+    assert_eq!(dp.total_findings, 0);
+}
+
+/// Merged and ambiguous pair members have no unique current network and report missing-member errors.
+#[test]
+fn ambiguous_and_merged_pair_members_report_missing_member_errors() {
+    let (mut s, pair, _, _) = usb_pair_fixture();
+    s.apply(crate::net_labels::ADD, &json!({"name":"BRANCH_A","style":"local","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let branch_id = net_id_named(s.project().unwrap(), "BRANCH_A");
+    let snapshot = crate::board::update::capture_source(s.project().unwrap()).unwrap();
+
+    let mut merged = s.project().unwrap().clone();
+    let neg_rec = Arc::make_mut(&mut merged.net_registry).records.iter_mut().find(|r| r.id == pair.negative).unwrap();
+    neg_rec.state = State::Retired { snapshot: snapshot.clone(), reason: Retirement::Merged, successors: vec![branch_id] };
+    let dp = run(&merged, s.revision()).differential_pair().unwrap().clone();
+    assert_eq!(dp.total_findings, 1);
+    assert_eq!(dp.findings[0].member_state, MemberState::RetiredMerged);
+
+    let mut ambiguous = s.project().unwrap().clone();
+    let neg_rec = Arc::make_mut(&mut ambiguous.net_registry).records.iter_mut().find(|r| r.id == pair.negative).unwrap();
+    neg_rec.state = State::Ambiguous { snapshot, branches: vec![branch_id] };
+    let dp = run(&ambiguous, s.revision()).differential_pair().unwrap().clone();
+    assert_eq!(dp.total_findings, 1);
+    assert_eq!(dp.findings[0].member_state, MemberState::Ambiguous);
+}
+
+/// Findings follow canonical pair-UUID order, serialize identically across runs, and bound detail
+/// records at MAX_FINDINGS while reporting exact total_findings and truncated.
+#[test]
+fn differential_pair_erc_is_deterministic_and_bounded_at_max_findings() {
+    let (s, pair, _, _) = usb_pair_fixture();
+    let mut project = s.project().unwrap().clone();
+    let snapshot = crate::board::update::capture_source(&project).unwrap();
+    let template = project.net_registry.record(pair.positive).unwrap().clone();
+    let pair_count = MAX_FINDINGS / 2 + 2;
+    let expected_findings = pair_count * 2;
+    let registry = Arc::make_mut(&mut project.net_registry);
+    registry.records.clear();
+    let mut pairs = Vec::with_capacity(pair_count);
+    for index in 0..pair_count {
+        let positive = Uuid::from_u128(50_000 + (index * 2) as u128);
+        let negative = Uuid::from_u128(50_001 + (index * 2) as u128);
+        for (offset, id) in [(0u32, positive), (1u32, negative)] {
+            registry.records.push(Record {
+                id,
+                generated_number: Some(100 + (index * 2) as u32 + offset),
+                state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
+                ..template.clone()
+            });
+        }
+        pairs.push(Arc::new(Pair {
+            id: Uuid::from_u128(90_000 + index as u128),
+            positive,
+            negative,
+            name: format!("PAIR_{index:03}"),
+            state: PairState::Active {},
+        }));
+    }
+    registry.records.sort_by_key(|r| r.id);
+    registry.pairs = Arc::new(pairs);
+    project.net_registry.validate_pairs().unwrap();
+
+    let first = run(&project, s.revision());
+    let second = run(&project, s.revision());
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    let dp = first.differential_pair().unwrap();
+    assert_eq!(dp.total_pairs, pair_count);
+    assert_eq!(dp.total_findings, expected_findings);
+    assert_eq!(dp.findings.len(), MAX_FINDINGS);
+    assert!(dp.truncated);
+    assert!(dp.findings.windows(2).all(|w| w[0].target.pair <= w[1].target.pair));
+}
+
+/// Exact boundary around MAX_FINDINGS: 256 findings stays untruncated, 257 truncates to 256.
+#[test]
+fn differential_pair_erc_exact_cap_256_untruncated_and_257_truncated() {
+    let (s, pair, _, _) = usb_pair_fixture();
+    let mut project = s.project().unwrap().clone();
+    let snapshot = crate::board::update::capture_source(&project).unwrap();
+    let active_pos = project.net_registry.record(pair.positive).unwrap().clone();
+    let retired_template = project.net_registry.record(pair.negative).unwrap().clone();
+
+    let build_pairs = |project: &mut Project, both_missing_pairs: usize, extra_one_missing: bool| {
+        let registry = Arc::make_mut(&mut project.net_registry);
+        registry.records.clear();
+        let mut pairs = Vec::with_capacity(both_missing_pairs + usize::from(extra_one_missing));
+        for index in 0..both_missing_pairs {
+            let positive = Uuid::from_u128(60_000 + (index * 2) as u128);
+            let negative = Uuid::from_u128(60_001 + (index * 2) as u128);
+            for (offset, id) in [(0u32, positive), (1u32, negative)] {
+                registry.records.push(Record {
+                    id,
+                    generated_number: Some(200 + (index * 2) as u32 + offset),
+                    state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
+                    ..retired_template.clone()
+                });
+            }
+            pairs.push(Arc::new(Pair {
+                id: Uuid::from_u128(95_000 + index as u128),
+                positive,
+                negative,
+                name: format!("CAP_{index:03}"),
+                state: PairState::Active {},
+            }));
+        }
+        if extra_one_missing {
+            let missing_neg = Uuid::from_u128(70_001);
+            registry.records.push(active_pos.clone());
+            registry.records.push(Record {
+                id: missing_neg,
+                generated_number: Some(9_999),
+                state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
+                ..retired_template.clone()
+            });
+            pairs.push(Arc::new(Pair {
+                id: Uuid::from_u128(99_999),
+                positive: active_pos.id,
+                negative: missing_neg,
+                name: "CAP_EXTRA".into(),
+                state: PairState::Active {},
+            }));
+        }
+        registry.records.sort_by_key(|r| r.id);
+        registry.pairs = Arc::new(pairs);
+        project.net_registry.validate_pairs().unwrap();
+    };
+
+    build_pairs(&mut project, MAX_FINDINGS / 2, false);
+    let exact = run(&project, s.revision());
+    let dp_exact = exact.differential_pair().unwrap();
+    assert_eq!(dp_exact.total_pairs, MAX_FINDINGS / 2);
+    assert_eq!(dp_exact.total_findings, MAX_FINDINGS);
+    assert_eq!(dp_exact.findings.len(), MAX_FINDINGS);
+    assert!(!dp_exact.truncated, "exact MAX_FINDINGS must not report truncated");
+
+    build_pairs(&mut project, MAX_FINDINGS / 2, true);
+    let over = run(&project, s.revision());
+    let dp_over = over.differential_pair().unwrap();
+    assert_eq!(dp_over.total_pairs, MAX_FINDINGS / 2 + 1);
+    assert_eq!(dp_over.total_findings, MAX_FINDINGS + 1);
+    assert_eq!(dp_over.findings.len(), MAX_FINDINGS);
+    assert!(dp_over.truncated, "MAX_FINDINGS + 1 must report truncated");
+}
+
+/// Regression for scan-freedom and bounded stepping: differential-pair ERC never runs the O(N^2)
+/// linear interface scan on 1,000+ distinct labels across sheets or linear registry scans on a
+/// full 2,048-pair / 4,096-record registry, and bounded CheckJob stepping matches `erc::run`
+/// byte-for-byte.
+#[test]
+fn differential_pair_erc_large_interfaces_and_full_registry_avoid_nested_scans() {
+    // Part A: 1,000 distinct local labels (one interface row each) on four created sheets, plus
+    // the declared USB pair with USB_P active and USB_N removed. The labels are placed directly
+    // in the sheet geometry (MAX_LABELS = 256 per sheet) instead of 1,000 edit commands.
+    let (mut s, _, _, neg_label) = usb_pair_fixture();
+    s.apply(crate::net_labels::DELETE, &json!({"id":neg_label,"expected_revision":s.revision()})).unwrap();
+    for index in 0..4 {
+        s.apply(crate::sheets::CREATE_SHEET, &json!({"name":format!("Interfaces {index}"),"expected_revision":s.revision()})).unwrap();
+    }
+    let mut project = s.project().unwrap().clone();
+    let template = project.net_labels()[0].clone();
+    const LABELS: usize = 1_000;
+    let per_sheet = LABELS / 4;
+    let sheets = Arc::make_mut(&mut project.sheets);
+    assert_eq!(sheets.len(), 5);
+    for (sheet_index, sheet) in sheets.iter_mut().skip(1).enumerate() {
+        sheet.net_labels = Arc::new(
+            (0..per_sheet)
+                .map(|offset| {
+                    let index = sheet_index * per_sheet + offset;
+                    crate::net_labels::Label {
+                        id: 5_000_000 + index as u64,
+                        name: format!("SIG_{index:04}"),
+                        at: crate::Point { x_nm: (offset as i64 % 16) * 10_000_000, y_nm: (offset as i64 / 16) * 10_000_000 },
+                        ..template.clone()
+                    }
+                })
+                .collect(),
+        );
+        sheet.connectivity = Arc::default();
+    }
+    project.named_graph = Arc::default();
+    let label_ids: Vec<u64> = (0..LABELS).map(|index| 5_000_000 + index as u64).collect();
+    // Cold-cache RUN (connectivity and named graph rebuilt) on a separate session, timed.
+    let mut cold = Session::default();
+    cold.open_snapshot(Arc::new(project.clone()));
+    crate::schematic::wiring::reset_linear_interface_visits();
+    let started = std::time::Instant::now();
+    cold.execute(RUN, &json!({})).unwrap();
+    eprintln!("ERC_TIMING run_1000_labels_1_pair_cold_ms={:.3}", started.elapsed().as_secs_f64() * 1e3);
+    assert_eq!(crate::schematic::wiring::linear_interface_visits(), 0, "cold RUN must not fall back to linear endpoint lookup");
+    s.open_snapshot(Arc::new(project));
+
+    // Scale proof: the pre-fix linear endpoint lookup costs >= 1 + ... + 1,000 row visits here.
+    {
+        let project = s.project().unwrap();
+        let connectivity = project.borrowed_electrical_connectivity();
+        crate::schematic::wiring::reset_linear_interface_visits();
+        for id in &label_ids {
+            assert!(connectivity.net_index_for_endpoint(crate::WireEndpoint::NetLabel(*id)).is_some());
+        }
+        let linear = crate::schematic::wiring::linear_interface_visits();
+        assert!(linear >= LABELS * (LABELS + 1) / 2, "fixture must hold 1,000 distinct interface rows; linear lookup visited {linear}");
+    }
+
+    crate::schematic::wiring::reset_linear_interface_visits();
+    crate::nets::reset_record_lookup_comparisons();
+    let started = std::time::Instant::now();
+    s.execute(RUN, &json!({})).unwrap();
+    eprintln!("ERC_TIMING run_1000_labels_1_pair_ms={:.3}", started.elapsed().as_secs_f64() * 1e3);
+    assert_eq!(
+        crate::schematic::wiring::linear_interface_visits(),
+        0,
+        "differential-pair ERC must use indexed overview lookup rather than linear net_index_for_endpoint"
+    );
+    assert!(
+        crate::nets::record_lookup_comparisons() <= 64,
+        "expected O(log N) registry lookups for 1 pair, got {}",
+        crate::nets::record_lookup_comparisons()
+    );
+    let (large_report, _) = s.erc_report().unwrap();
+    let dp = large_report.differential_pair().unwrap();
+    assert_eq!(dp.total_pairs, 1);
+    assert_eq!(dp.total_findings, 1);
+    assert_eq!(dp.findings[0].target.present_net_name.as_deref(), Some("USB_P"));
+
+    // Part B: full native-limit 2,048 pairs / 4,096 records (mix of active and retired members).
+    let (base, pair, _, _) = usb_pair_fixture();
+    let mut full_project = base.project().unwrap().clone();
+    let snapshot = crate::board::update::capture_source(&full_project).unwrap();
+    let active_template = full_project.net_registry.record(pair.positive).unwrap().clone();
+    let retired_template = full_project.net_registry.record(pair.negative).unwrap().clone();
+    let registry = Arc::make_mut(&mut full_project.net_registry);
+    registry.records.clear();
+    let mut pairs = Vec::with_capacity(crate::nets::MAX_PAIRS);
+    for index in 0..crate::nets::MAX_PAIRS {
+        let positive = Uuid::from_u128(100_000 + (index * 2) as u128);
+        let negative = Uuid::from_u128(100_001 + (index * 2) as u128);
+        let pos_state = if index == 0 {
+            State::Active {}
+        } else {
+            State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() }
+        };
+        registry.records.push(Record {
+            id: positive,
+            generated_number: Some(1 + (index * 2) as u32),
+            state: pos_state,
+            ..(if index == 0 { active_template.clone() } else { retired_template.clone() })
+        });
+        registry.records.push(Record {
+            id: negative,
+            generated_number: Some(2 + (index * 2) as u32),
+            state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
+            ..retired_template.clone()
+        });
+        pairs.push(Arc::new(Pair {
+            id: Uuid::from_u128(200_000 + index as u128),
+            positive,
+            negative,
+            name: format!("FULL_{index:04}"),
+            state: PairState::Active {},
+        }));
+    }
+    registry.records.sort_by_key(|r| r.id);
+    registry.pairs = Arc::new(pairs);
+    assert_eq!(full_project.net_registry.records.len(), crate::nets::MAX_RECORDS);
+    assert_eq!(full_project.net_registry.pairs.len(), crate::nets::MAX_PAIRS);
+    full_project.net_registry.validate_pairs().unwrap();
+
+    crate::schematic::wiring::reset_linear_interface_visits();
+    crate::nets::reset_record_lookup_comparisons();
+    let started = std::time::Instant::now();
+    let sync_report = run(&full_project, 7);
+    eprintln!("ERC_TIMING run_2048_pairs_4096_records_ms={:.3}", started.elapsed().as_secs_f64() * 1e3);
+    assert_eq!(crate::schematic::wiring::linear_interface_visits(), 0);
+    // 4,096 lookups with binary search over 4,096 records take <= 13 comparisons each (<= 53,248),
+    // versus ~8.39M comparisons for a linear scan.
+    let comparisons = crate::nets::record_lookup_comparisons();
+    assert!(comparisons > 0 && comparisons <= 64_000, "expected O(P log R) record lookups, got {comparisons}");
+    let dp_full = sync_report.differential_pair().unwrap();
+    assert_eq!(dp_full.total_pairs, crate::nets::MAX_PAIRS);
+    assert_eq!(dp_full.total_findings, crate::nets::MAX_PAIRS * 2 - 1);
+    assert_eq!(dp_full.findings.len(), MAX_FINDINGS);
+    assert!(dp_full.truncated);
+    assert_eq!(dp_full.findings[0].target.present_net_name.as_deref(), Some("USB_P"));
+
+    // Verify bounded CheckJob stepping matches `erc::run` byte-for-byte with zero linear interface scans.
+    let mut full_session = Session::default();
+    full_session.open_snapshot(Arc::new(full_project));
+    crate::schematic::wiring::reset_linear_interface_visits();
+    let mut job = full_session.prepare_erc_job(&json!({})).unwrap();
+    let mut steps = 0usize;
+    let mut longest = std::time::Duration::ZERO;
+    loop {
+        let started = std::time::Instant::now();
+        let finished = job.step(64);
+        longest = longest.max(started.elapsed());
+        if finished {
+            break;
+        }
+        steps += 1;
+        assert!(steps < 256);
+    }
+    eprintln!("ERC_TIMING job_2048_pairs_longest_step_ms={:.3} steps={steps}", longest.as_secs_f64() * 1e3);
+    assert!(steps >= 32, "expected multiple bounded batches for 2,048 pairs, got {steps}");
+    assert_eq!(crate::schematic::wiring::linear_interface_visits(), 0);
+    let job_report = job.take_report().unwrap();
+    let expected = run(full_session.project().unwrap(), full_session.revision());
+    assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&expected).unwrap());
+}
+
+/// CheckJob matches `erc::run` byte-for-byte and atomic snapshot-qualified publication rejects
+/// edited, undone, reopened (even on the same Arc snapshot), and foreign-session results.
+#[test]
+fn erc_check_job_matches_run_and_refuses_stale_reopened_publication() {
+    let (mut s, _, _, neg_label) = usb_pair_fixture();
+    s.apply(crate::net_labels::DELETE, &json!({"id":neg_label,"expected_revision":s.revision()})).unwrap();
+
+    let mut job = s.prepare_erc_job(&json!({})).unwrap();
+    let source = job.source().clone();
+    assert!(source.is_current(&s));
+    let mut steps = 0usize;
+    while !job.step(1) {
+        steps += 1;
+        assert!(steps < 64);
+    }
+    let report = job.take_report().unwrap();
+    let direct = run(s.project().unwrap(), s.revision());
+    assert_eq!(serde_json::to_vec(&report).unwrap(), serde_json::to_vec(&direct).unwrap());
+
+    // Current snapshot publishes cleanly.
+    assert!(s.publish_erc_report(&source, report.clone()));
+    assert_eq!(s.erc_report().unwrap().1, Status::Current);
+
+    // Edit invalidates the captured source.
+    s.apply("project.rename", &json!({"name":"Edited","expected_revision":s.revision()})).unwrap();
+    assert!(!source.is_current(&s));
+    assert!(!s.publish_erc_report(&source, report.clone()));
+    assert_eq!(s.erc_report().unwrap().1, Status::Stale);
+
+    // Undo allocates a new revision, so the original source remains rejected.
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert!(!source.is_current(&s));
+    assert!(!s.publish_erc_report(&source, report.clone()));
+
+    // Reopening the exact same Arc<Project> snapshot creates a new opening and rejects pre-reopen jobs.
+    let same_snapshot = s.snapshot().unwrap();
+    let mut pre_reopen = s.prepare_erc_job(&json!({})).unwrap();
+    let pre_source = pre_reopen.source().clone();
+    while !pre_reopen.step(64) {}
+    let pre_report = pre_reopen.take_report().unwrap();
+    s.open_snapshot(same_snapshot.clone());
+    assert!(!pre_source.is_current(&s));
+    assert!(!s.publish_erc_report(&pre_source, pre_report.clone()));
+    assert!(s.erc_report().is_none(), "reopened session must not inherit or publish pre-reopen ERC");
+
+    // A separate Session opened on the same snapshot also rejects another session's CheckSource.
+    let mut other = Session::default();
+    other.open_snapshot(same_snapshot);
+    assert!(!pre_source.is_current(&other));
+    assert!(!other.publish_erc_report(&pre_source, pre_report));
+    assert!(other.erc_report().is_none());
 }

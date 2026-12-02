@@ -389,7 +389,11 @@ impl Connectivity {
         match endpoint {
             WireEndpoint::Terminal(pin) => self.net_index_for(pin),
             WireEndpoint::Junction(id) => self.junctions.iter().position(|group| group.contains(&id)),
-            _ => self.interfaces.iter().position(|group| group.contains(&endpoint)),
+            _ => self.interfaces.iter().position(|group| {
+                #[cfg(test)]
+                LINEAR_INTERFACE_VISITS.with(|count| count.set(count.get() + 1));
+                group.contains(&endpoint)
+            }),
         }
     }
     /// Look up the overview's terminals, labels and sheet pins. Build the interface index once
@@ -452,4 +456,19 @@ impl Connectivity {
         self.interfaces = interfaces;
         self.overview_interfaces = OnceLock::new();
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LINEAR_INTERFACE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_linear_interface_visits() {
+    LINEAR_INTERFACE_VISITS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn linear_interface_visits() -> usize {
+    LINEAR_INTERFACE_VISITS.with(std::cell::Cell::get)
 }

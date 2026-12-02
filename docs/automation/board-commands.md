@@ -158,9 +158,12 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The only rule so far is `no_connect`; its `result.no_connect_check` matches
-what `schematic.check_no_connects` returns under that key. Two runs on one
-revision return identical bytes.
+The `no_connect` rule's `result.no_connect_check` matches what
+`schematic.check_no_connects` returns under that key. The `differential_pair`
+rule returns `result.differential_pair_check` with `missing_positive_net` or
+`missing_negative_net` errors when a member of an explicit net-registry pair
+does not resolve to an active net. This rule does not infer pairs from net-name
+suffixes. Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
@@ -169,6 +172,10 @@ In both cases `rerun` names the command to run next. Closing, opening,
 creating, importing or stepping to another project discards the report. The ERC
 dialog shows the same report and allows live MCP to read it while the dialog is
 open; edits remain blocked by the dialog.
+The editor computes that report on a background snapshot of the current revision
+in cancellable steps, and keeps it only if the session, opening and revision are
+unchanged when it finishes; it is byte-identical to `schematic.run_erc` on that
+revision.
 
 ## Explicit net-class rules
 

@@ -381,6 +381,7 @@ pub struct PcbApp {
     routing_presets: board_presets::Presets,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
+    erc: no_connect::ErcRunner,
     net_inspector: net_inspector::NetInspector,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
@@ -3092,6 +3093,7 @@ impl PcbApp {
         self.finish_view_actions(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
+        self.poll_erc(&ctx);
         for view in self.views.all_mut() {
             if view.board.drc.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));

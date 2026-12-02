@@ -1205,3 +1205,129 @@ fn erc_dialog_not_run_state_offers_run_again() {
     assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
     h.get_by_label("No-connect markers: 1 · Findings: 3");
 }
+
+/// The ERC dialog and live MCP report the same missing differential-pair member error for a
+/// declared USB pair when only USB_P remains in the schematic.
+#[test]
+fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
+    use pcbcraft_engine::{
+        erc, net_labels,
+        persistence::{ENTRY_POINT, decode_documents, encode_documents},
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for (index, name) in ["USB_P", "USB_N"].iter().enumerate() {
+        let rev = app.session.revision();
+        app.run(net_labels::ADD, &json!({"name":name,"style":"local","x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":rev}));
+    }
+    let inspected = app.session.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let pos_id = net_id("USB_P");
+    let neg_id = net_id("USB_N");
+    let neg_label = app.session.project().unwrap().net_labels()[1].object_id();
+    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    entry["format"] = json!("pcbcraft-project/45");
+    entry["schematic_instances"]["net_registry"]["pairs"] = json!([{
+        "id": "00000000-0000-0000-0000-000000009000",
+        "positive": pos_id,
+        "negative": neg_id,
+        "name": "USB"
+    }]);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    app.session.open_snapshot(decode_documents(&docs).unwrap());
+    let rev = app.session.revision();
+    app.run(net_labels::DELETE, &json!({"id":neg_label,"expected_revision":rev}));
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let revision = h.state().session.revision();
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins, Differential pairs"));
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    assert!(h.query_by_label("No problems found.").is_none());
+    h.get_by_label("Differential pair USB · Error");
+    h.get_by_label("Missing negative net for differential pair USB (positive net USB_P).");
+
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    let ctx = egui::Context::default();
+    let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
+}
+
+/// Editor ERC runs asynchronously in bounded steps without blocking frame 1; explicit cancel,
+/// dialog Escape/Close, Run again supersession, schematic edits, and snapshot reopen never
+/// publish a cancelled or stale report to `Session::erc_report()`.
+#[test]
+fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_reopened_runs() {
+    let mut h = marked_editor();
+
+    // 1. Starting ERC does not publish synchronously on frame 1; Cancel check discards cleanly.
+    h.state_mut().run_erc();
+    h.step();
+    assert!(h.state().erc_pending(), "ERC must remain in flight after the first bounded step");
+    assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish early");
+    h.get_by_label("Cancel check").click();
+    h.run();
+    assert!(!h.state().erc_pending());
+    assert!(h.state().session.erc_report().is_none(), "cancelled ERC must never publish");
+    h.get_by_label("Check canceled.");
+
+    // 2. Closing the dialog via Escape mid-run cancels the active check and never publishes.
+    h.state_mut().run_erc();
+    h.step();
+    assert!(h.state().erc_pending());
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!h.state().erc_pending());
+    assert!(h.state().session.erc_report().is_none(), "Escape-cancelled ERC must never publish");
+
+    // 3. Superseding an in-flight run with Run again completes with one current report.
+    h.state_mut().run_erc();
+    h.step();
+    assert!(h.state().erc_pending());
+    h.get_by_label("Run again").click();
+    h.run();
+    assert!(!h.state().erc_pending());
+    let (published, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    let published_rev = published.revision;
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+
+    // 4. Editing the project while a rerun is in flight discards the stale job instead of publishing.
+    h.state_mut().run_erc();
+    h.step();
+    assert!(h.state().erc_pending());
+    let before_edit = h.state().session.revision();
+    h.state_mut().run("project.rename", &json!({"name":"Edited mid-ERC","expected_revision":before_edit}));
+    h.run();
+    assert!(!h.state().erc_pending());
+    let (after_edit, after_edit_status) = h.state().session.erc_report().unwrap();
+    assert_eq!(after_edit_status, pcbcraft_engine::erc::Status::Stale);
+    assert_eq!(after_edit.revision, published_rev, "edit-invalidated ERC must not overwrite session report");
+
+    // 5. Reopening the exact same snapshot mid-run discards the pre-reopen job cleanly.
+    let same_snapshot = h.state().session.snapshot().unwrap();
+    h.state_mut().run_erc();
+    h.step();
+    assert!(h.state().erc_pending());
+    h.state_mut().session.open_snapshot(same_snapshot);
+    h.run();
+    assert!(!h.state().erc_pending());
+    assert!(h.state().session.erc_report().is_none(), "reopened session must never publish pre-reopen ERC");
+}

@@ -297,8 +297,14 @@ including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
-MCP reads the same report. The no-connect rule is the only ERC rule so far; it
-does not implement type-conflict or power-driver checks.
+The check runs in the background on a snapshot of the current revision, so the editor stays
+responsive; the dialog shows its stage and progress, and **Cancel check** (or closing the
+dialog) stops it. A check whose schematic changed, was closed or reopened, or that a newer
+**Run again** replaced, is discarded instead of shown.
+MCP can read the same report while the dialog is open. Registered rules cover
+intentional no-connects and missing-member checks on explicit differential pairs
+from the net registry. The check does not yet cover differential-pair pin
+polarity, type conflicts or power drivers.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
