@@ -364,7 +364,7 @@ pub(super) async fn same_part_cooperative(a: &PartDefinition, b: &PartDefinition
 }
 
 /// Cooperative exact-content comparison across all native item kinds without allocating JSON trees.
-pub(super) async fn same_definition_cooperative(a: &Definition, b: &Definition, legacy_symbol_provenance: bool, meter: &WorkMeter) -> bool {
+async fn same_definition_cooperative(a: &Definition, b: &Definition, legacy_symbol_provenance: bool, meter: &WorkMeter) -> bool {
     match (a, b) {
         (Definition::Symbol(x), Definition::Symbol(y)) => {
             let compare_provenance = !legacy_symbol_provenance || x.provenance.is_some();
@@ -740,7 +740,7 @@ impl Item {
         }
     }
     /// Construct a project-inventory item whose canonical JSON and digest are computed on demand.
-    pub(super) fn lazy(key: Key, name: String, license: String, definition: Definition) -> Self {
+    fn lazy(key: Key, name: String, license: String, definition: Definition) -> Self {
         Self {
             key,
             name,

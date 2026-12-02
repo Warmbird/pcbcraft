@@ -1300,7 +1300,7 @@ fn adoption_enforces_native_total_byte_limit_in_preview_and_apply() {
     place(&mut session, &key);
     place(&mut session, &key);
 
-    let mut project = (*session.snapshot().unwrap()).clone();
+    let project = (*session.snapshot().unwrap()).clone();
     let template = Arc::clone(&project.components.values().next().unwrap().definition);
     let base_saved = encode_documents(Arc::new(project.clone())).unwrap();
     let base_bytes: usize = base_saved.values().map(Vec::len).sum();
