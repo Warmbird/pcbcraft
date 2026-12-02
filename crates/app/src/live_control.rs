@@ -2604,6 +2604,7 @@ mod package_completion_tests {
                 assert_eq!(answer["result"]["status"], "current", "mode={mode}: {answer}");
                 assert_eq!(answer["result"]["revision"], expected_revision);
                 assert_eq!(answer["result"]["erc_report"]["rules"][2]["rule"], erc::NET_NAMES.id);
+                assert_eq!(answer["result"]["erc_report"]["rules"][3]["rule"], erc::LABEL_NAMES.id);
                 assert_eq!(app.session.revision(), expected_revision);
                 assert!(Arc::ptr_eq(&expected_snapshot, &app.session.snapshot().unwrap()));
                 assert_eq!(app.session.inspect(), expected_inspected);

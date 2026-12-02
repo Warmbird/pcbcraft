@@ -103,8 +103,8 @@ terminal/sheet positions. It distinguishes valid intentional disconnection,
 unmarked unconnected terminals and dangling wire ends, connected marked targets,
 missing targets and incompatible electrical types. The **Analyze → ERC** dialog shows
 the session's ERC report, the same one MCP reads (covering no-connect markers,
-connected library `no_connect` pins and multiple authored net names), and hides
-its rows once the schematic changes until it is rerun. It does not claim the
+connected library `no_connect` pins, multiple authored net names and label name
+conflicts), and hides its rows once the schematic changes until it is rerun. It does not claim the
 complete type-conflict or power-driver checks tracked by #47, or incremental
 scheduling under #245/#243.
 Marking a wire end suppresses only that endpoint's `dangling_wire` warning;

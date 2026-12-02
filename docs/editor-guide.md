@@ -313,12 +313,15 @@ to 256 schematic records, counting individual pins, wire endpoints and junctions
 Child sheet lookups use a sheet index. Cancel or restart detaches the old run immediately;
 subsequent polls release its partial indexes in batches before evaluating a replacement.
 This limits records per poll, not elapsed time.
-MCP reads the same report. ERC runs three rules: no-connect markers and
-unconnected pins or wire ends, connected library no-connect pins, and nets
-carrying more than one authored local label, global label or power name. Each
-net-name warning shows the resolved name, the bytewise-smallest rule and
-navigable **Show** links to the listed placements in the active display unit,
-without changing connectivity or offering **Remove marker**.
+MCP reads the same report. ERC runs four rules: no-connect markers and
+unconnected pins or wire ends, connected library no-connect pins, nets
+carrying more than one authored local label, global label or power name, and
+label name conflicts for names that differ only in case or are used by both a
+local and a global label. Each net-name warning shows the resolved name, the
+bytewise-smallest rule and navigable **Show** links to the listed placements in
+the active display unit, without changing connectivity or offering **Remove
+marker**; each label-name warning shows the names involved and a read-only
+**Show** link to the first listed placement.
 It does not implement general type-conflict or power-driver checks.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 

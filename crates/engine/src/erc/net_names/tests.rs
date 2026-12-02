@@ -108,7 +108,10 @@ fn the_erc_run_reports_the_rule_and_leaves_the_resolved_name_alone() {
     assert!(before.iter().any(|(name, all)| name == "I2C_DATA" && all.len() == 2), "{before:?}");
     let ran = s.execute(RUN, &json!({})).unwrap();
     let rules = ran["erc_report"]["rules"].as_array().unwrap();
-    assert_eq!(rules.iter().map(|rule| rule["rule"].as_str().unwrap()).collect::<Vec<_>>(), ["no_connect", "no_connect_pin_connected", "net_names"]);
+    assert_eq!(
+        rules.iter().map(|rule| rule["rule"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["no_connect", "no_connect_pin_connected", "net_names", "label_names"]
+    );
     assert_eq!(rules[2]["title"], erc::NET_NAMES.title);
     assert_eq!(rules[2]["total_findings"], 1);
     assert_eq!(rules[2]["result"]["net_names"], serde_json::to_value(s.project().unwrap().check_net_names()).unwrap());

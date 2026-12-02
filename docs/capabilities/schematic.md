@@ -174,8 +174,9 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 covering intentional no-connect and unconnected pins (`no_connect`), connected pins
 whose effective electrical type is `no_connect` (`no_connect_pin_connected`), and nets
 carrying more than one authored label or power name (`net_names`), showing the resolved
-name and rule with jump links to each listed location. Type-conflict and power-driver
-rules and incremental scheduling remain with #47/#245/#243.
+name and rule with jump links to each listed location, and authored label or power names
+that differ only in case or reuse one name across local and global labels (`label_names`).
+Type-conflict and power-driver rules and incremental scheduling remain with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.

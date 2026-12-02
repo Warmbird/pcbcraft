@@ -16,6 +16,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+pub mod label_names;
 pub mod net_names;
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -37,6 +38,7 @@ enum RuleKind {
     NoConnect,
     ConnectedPin,
     NetNames,
+    LabelNames,
 }
 
 impl RuleKind {
@@ -45,6 +47,7 @@ impl RuleKind {
             Self::NoConnect => no_connect_rule(project, revision, connectivity),
             Self::ConnectedPin => no_connect_pin_connected_rule(project, revision, connectivity),
             Self::NetNames => RuleResult::NetNames(net_names::evaluate(project)),
+            Self::LabelNames => RuleResult::LabelNames(label_names::evaluate(project)),
         }
     }
 }
@@ -65,8 +68,11 @@ pub const NO_CONNECT_PIN_CONNECTED: Rule = Rule { id: "no_connect_pin_connected"
 /// Net carrying more than one distinct authored label or power symbol name.
 pub const NET_NAMES: Rule = Rule { id: "net_names", title: "Net name conflicts", kind: RuleKind::NetNames };
 
+/// Label names that differ only in case, or are used by both a local and a global label.
+pub const LABEL_NAMES: Rule = Rule { id: "label_names", title: "Label name conflicts", kind: RuleKind::LabelNames };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, NO_CONNECT_PIN_CONNECTED, NET_NAMES];
+static RULES: &[Rule] = &[NO_CONNECT, NO_CONNECT_PIN_CONNECTED, NET_NAMES, LABEL_NAMES];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -149,6 +155,8 @@ pub enum RuleResult {
     PinFindings(PinFindingsReport),
     /// Net-name conflict findings, listing every conflicting authored name and its placements.
     NetNames(net_names::Report),
+    /// Label-name conflict findings for case-only differences and local/global reuse.
+    LabelNames(label_names::Report),
 }
 
 impl RuleResult {
@@ -158,6 +166,7 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::PinFindings(report) => report.total_findings,
             Self::NetNames(report) => report.total_findings,
+            Self::LabelNames(report) => report.total_findings,
         }
     }
 
@@ -167,6 +176,7 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.truncated,
             Self::PinFindings(report) => report.truncated,
             Self::NetNames(report) => report.truncated,
+            Self::LabelNames(report) => report.truncated,
         }
     }
 
@@ -174,7 +184,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::PinFindings(_) | Self::NetNames(_) => None,
+            Self::PinFindings(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
         }
     }
 
@@ -182,7 +192,7 @@ impl RuleResult {
     pub fn pin_findings(&self) -> Option<&PinFindingsReport> {
         match self {
             Self::PinFindings(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::NetNames(_) => None,
+            Self::NoConnectCheck(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
         }
     }
 
@@ -190,7 +200,15 @@ impl RuleResult {
     pub fn net_names(&self) -> Option<&net_names::Report> {
         match self {
             Self::NetNames(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::PinFindings(_) => None,
+            Self::NoConnectCheck(_) | Self::PinFindings(_) | Self::LabelNames(_) => None,
+        }
+    }
+
+    /// This result as a label-name conflict report, when it comes from the label-names rule.
+    pub fn label_names(&self) -> Option<&label_names::Report> {
+        match self {
+            Self::LabelNames(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::PinFindings(_) | Self::NetNames(_) => None,
         }
     }
 }
@@ -250,6 +268,11 @@ impl Report {
     /// The net-name conflict rule's report, if present in this run.
     pub fn net_names(&self) -> Option<&net_names::Report> {
         self.rules.iter().find_map(|run| run.result.net_names())
+    }
+
+    /// The label-name conflict rule's report, if present in this run.
+    pub fn label_names(&self) -> Option<&label_names::Report> {
+        self.rules.iter().find_map(|run| run.result.label_names())
     }
 
     /// Whether any rule in this report omitted detailed items that its totals count.

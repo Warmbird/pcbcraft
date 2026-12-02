@@ -86,7 +86,7 @@ fn pin_position(symbol: &crate::schematic::SymbolPlacement, offset: Point) -> Po
 
 /// Every authored name anchor in the project, keyed by its graph endpoint. Labels and power
 /// terminals are read sheet by sheet so each placement keeps its own sheet address.
-fn authored_names(project: &Project) -> (BTreeMap<WireEndpoint, (String, Placement)>, bool) {
+pub(super) fn authored_names(project: &Project) -> (BTreeMap<WireEndpoint, (String, Placement)>, bool) {
     let mut names = BTreeMap::new();
     let mut first: Option<String> = None;
     let mut multiple = false;
@@ -167,13 +167,7 @@ pub(super) fn evaluate(project: &Project) -> Report {
         for end in graph.endpoints(index) {
             let Some((name, placement)) = anchors.get(&end) else { continue };
             let Some((_, placements)) = uses.get_mut(name.as_str()) else { continue };
-            let pos = placements.partition_point(|other| placement_key(other) <= placement_key(placement));
-            if pos < MAX_PLACEMENTS {
-                if placements.len() == MAX_PLACEMENTS {
-                    placements.pop();
-                }
-                placements.insert(pos, placement);
-            }
+            push_bounded_placement(placements, placement);
         }
         let names = uses
             .into_iter()
@@ -202,6 +196,17 @@ fn names_for(graph: &Connectivity, index: usize) -> (&str, &str) {
     let resolved = graph.net_names(index).first().map_or("", String::as_str);
     let net = graph.display_names.get(index).and_then(Option::as_deref).unwrap_or(resolved);
     (resolved, net)
+}
+
+/// Insert one placement in fixed order (source, sheet, y, x, object), keeping at most `MAX_PLACEMENTS`.
+pub(super) fn push_bounded_placement<'a>(placements: &mut Vec<&'a Placement>, placement: &'a Placement) {
+    let pos = placements.partition_point(|other| placement_key(other) <= placement_key(placement));
+    if pos < MAX_PLACEMENTS {
+        if placements.len() == MAX_PLACEMENTS {
+            placements.pop();
+        }
+        placements.insert(pos, placement);
+    }
 }
 
 /// Preserve placement order when keeping only the first few details.

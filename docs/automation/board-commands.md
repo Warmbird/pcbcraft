@@ -185,6 +185,18 @@ registered rules are:
   most 256 findings, 64 names per finding and 16 placements per name; totals
   include omitted entries and `truncated` flags omitted details. Running the
   rule does not change the resolved name or connectivity.
+- `label_names`: result `{"label_names": {"findings", "total_findings",
+  "truncated"}}`. The project-wide `case_only_names` warning groups distinct
+  authored names (local labels, global labels or power symbols) with the same
+  Unicode-lowercased spelling, such as `CLK` and `clk`. `local_global_same_name`
+  reports an exact spelling used by both local and global labels; it lists those
+  labels, not power symbols. Bus labels and hierarchical interface labels do not
+  participate, and neither warning requires a wired connection. The `key` is the
+  rule ID followed by `/` and the escaped lowercase spelling (case-only) or exact
+  spelling (local/global), using the same escaping as `net_names`. The names,
+  placements, totals and detail limits (256 findings, 64 names, 16 placements)
+  use the same conventions as `net_names`. Running the rule does not change
+  resolved names or connectivity.
 
 Two runs on one revision return identical bytes.
 

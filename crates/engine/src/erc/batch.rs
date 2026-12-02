@@ -1,5 +1,6 @@
 //! Cooperative evaluation. The future retains loop cursors across editor polls; only `step`
 //! drives it. Every visit to a project-sized collection first acquires one allowance.
+mod label_names;
 mod net_names;
 
 use super::*;
@@ -18,6 +19,7 @@ struct Meter {
     stage: AtomicUsize,
     pins: AtomicUsize,
     name_details: AtomicUsize,
+    label_details: AtomicUsize,
     discard: AtomicBool,
 }
 impl Meter {
@@ -39,6 +41,9 @@ impl Meter {
     }
     fn note_name_detail(&self) {
         self.name_details.fetch_add(1, Ordering::Relaxed);
+    }
+    fn note_label_detail(&self) {
+        self.label_details.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -68,6 +73,10 @@ impl ErcJob {
     /// Retained net-name conflict findings whose detail payloads were constructed.
     pub fn name_details_built(&self) -> usize {
         self.meter.name_details.load(Ordering::Relaxed)
+    }
+    /// Retained label-name conflict findings whose detail payloads were constructed.
+    pub fn label_details_built(&self) -> usize {
+        self.meter.label_details.load(Ordering::Relaxed)
     }
     pub fn progress(&self) -> ErcProgress {
         let completed = self.meter.stage.load(Ordering::Relaxed);
@@ -151,6 +160,8 @@ struct Contacts<'a> {
     wire_ends: BTreeMap<(usize, u64), (usize, u64)>,
     first_authored: Option<&'a str>,
     multiple_authored: bool,
+    has_local_label: bool,
+    has_global_label: bool,
 }
 impl<'a> Contacts<'a> {
     fn note_authored(&mut self, name: &'a str) {
@@ -190,6 +201,11 @@ impl<'a> Contacts<'a> {
                 if label.style.contact() {
                     self.named.insert(position(si, label.at));
                     self.note_authored(&label.name);
+                    if label.style.global() {
+                        self.has_global_label = true;
+                    } else {
+                        self.has_local_label = true;
+                    }
                 }
             }
             for (i, symbol) in sheet.symbols.iter().enumerate() {
@@ -311,6 +327,7 @@ async fn collect<'a>(
     contacts: &mut Contacts<'a>,
     index: &mut no_connect::PinConnectivity,
     net_names_work: &mut net_names::NetNamesWork,
+    label_names_work: &mut label_names::LabelNamesWork,
 ) -> Report {
     contacts.build(project, index, meter).await;
     let mut rules = Vec::new();
@@ -363,6 +380,7 @@ async fn collect<'a>(
                 })
             }
             RuleKind::NetNames => RuleResult::NetNames(net_names_work.evaluate(project, contacts, meter).await),
+            RuleKind::LabelNames => RuleResult::LabelNames(label_names_work.evaluate(project, contacts, meter).await),
         };
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
@@ -376,8 +394,9 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
     let mut index = no_connect::PinConnectivity::default();
     let mut contacts = Contacts::default();
     let mut net_names_work = net_names::NetNamesWork::default();
+    let mut label_names_work = label_names::LabelNamesWork::default();
     let report = {
-        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut contacts, &mut index, &mut net_names_work));
+        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut contacts, &mut index, &mut net_names_work, &mut label_names_work));
         poll_fn(|cx| if meter.discard.load(Ordering::Relaxed) { Poll::Ready(None) } else { work.as_mut().poll(cx).map(Some) }).await
     };
     meter.stage.store(2 + RULES.len(), Ordering::Relaxed);
@@ -393,7 +412,8 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
             || contacts.wired.pop_first().is_some()
             || contacts.named.pop_first().is_some()
             || contacts.wire_ends.pop_first().is_some()
-            || net_names_work.retire_one())
+            || net_names_work.retire_one()
+            || label_names_work.retire_one())
         {
             break;
         }

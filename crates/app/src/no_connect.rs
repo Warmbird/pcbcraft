@@ -1,10 +1,10 @@
 //! Pin- and wire-attached original schematic marks and the read-only ERC report dialog.
 use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::DocumentTarget, schematic_canvas::Camera};
 use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
-use pcbcraft_chrome::{Tokens, controls, shell, units};
+use pcbcraft_chrome::{Tokens, automation, controls, shell, units};
 use pcbcraft_engine::{
     CommandError, Project, Session, SheetTarget,
-    erc::{self, net_names},
+    erc::{self, label_names, net_names},
     no_connect::{Appearance, Attachment, Report, WireAppearance},
     schematic::{PartInstance, Point, Shape, Terminal},
 };
@@ -587,6 +587,8 @@ fn rule_label(rule: &str) -> &'static str {
         "dangling_wire" => "Unterminated wire end",
         "no_connect_not_dangling" => "Marked wire end is connected",
         net_names::MULTIPLE_NAMES => "Net has more than one name",
+        label_names::CASE_ONLY => "Names differ only in case",
+        label_names::LOCAL_GLOBAL => "Same name used by local and global labels",
         _ => "Unconnected pin",
     }
 }
@@ -678,6 +680,29 @@ impl PcbApp {
                     .then(|| Navigation::from(at))
             }
         }
+    }
+
+    /// Draw one visible label-name finding. Show selects its first listed placement without editing it.
+    fn show_label_name_row(ui: &mut Ui, revision: u64, label_index: usize, finding: &label_names::Finding, can_navigate: bool) -> Option<Navigation> {
+        let names = finding.names.iter().map(|usage| usage.name.as_str()).collect::<Vec<_>>().join(", ");
+        let label = format!("{} {names}", if finding.names.len() > 1 { "names" } else { "name" });
+        let description = format!("{label} · {}", rule_label(finding.rule));
+        ui.add(egui::Label::new(&description).truncate().show_tooltip_when_elided(false)).on_hover_text(description);
+        let target = finding.names.iter().find_map(|usage| usage.placements.first().map(|at| (usage.name.as_str(), at)));
+        let button_label = match target {
+            Some((name, _)) => format!("Show {name}"),
+            None => "Show".into(),
+        };
+        let width = egui::WidgetText::from(button_label.as_str())
+            .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
+            .size()
+            .x
+            + ui.spacing().button_padding.x.max(Tokens::get().space_12) * 2.0;
+        let show = controls::bounded_button(ui, "show", &button_label, width, can_navigate && target.is_some())
+            .on_hover_text(&button_label)
+            .on_disabled_hover_text(&button_label);
+        automation::publish(ui, &show, format!("erc_report:report:{revision}:label:{label_index}:show"));
+        if show.clicked() { target.map(|(_, at)| Navigation::from(at)) } else { None }
     }
 
     /// Arm repeated marking at current view authority, releasing prior selection and highlights.
@@ -792,6 +817,7 @@ impl PcbApp {
         let current_report = current_arc.map(Arc::as_ref);
         let report = current_report.and_then(|report| report.no_connect());
         let names = current_report.and_then(|report| report.net_names());
+        let labels = current_report.and_then(|report| report.label_names());
         let cached = inspection.rows(current_arc, self.session.project());
         let name_index = cached.and_then(|rows| rows.names.as_ref());
         let rows: &[Row] = cached.map_or(&[][..], |rows| rows.pins.as_slice());
@@ -812,6 +838,9 @@ impl PcbApp {
                         if let Some(names) = names {
                             ui.label(format!("{}: {}", erc::NET_NAMES.title, names.total_findings));
                         }
+                        if let Some(labels) = labels {
+                            ui.label(format!("{}: {}", erc::LABEL_NAMES.title, labels.total_findings));
+                        }
                         if ran.total_findings == 0 && report.total_markers == 0 {
                             ui.label("No problems found.");
                         }
@@ -831,7 +860,8 @@ impl PcbApp {
                     ui.label(shell::dim("Open a schematic view to navigate."));
                 }
                 if let (Some(erc_report), Some(report)) = (current_report, report)
-                    && (report.truncated || erc_report.rules.iter().any(|rule| rule.rule != erc::NET_NAMES.id && rule.truncated))
+                    && (report.truncated
+                        || erc_report.rules.iter().any(|rule| rule.rule != erc::NET_NAMES.id && rule.rule != erc::LABEL_NAMES.id && rule.truncated))
                 {
                     let shown_findings = report.findings.len() + report.wire_findings.len() + erc_report.pin_findings().count();
                     ui.label(format!("Showing {} marker records and {} findings.", report.markers.len() + report.wire_markers.len(), shown_findings));
@@ -845,7 +875,17 @@ impl PcbApp {
                         names.total_findings
                     ));
                 }
-                let count = rows.len() + name_index.map_or(0, |index| index.len);
+                if let Some(labels) = labels
+                    && labels.truncated
+                {
+                    ui.label(format!(
+                        "Showing {} of {} label name findings; some names or placements are omitted.",
+                        labels.findings.len(),
+                        labels.total_findings
+                    ));
+                }
+                let label_start = rows.len() + name_index.map_or(0, |index| index.len);
+                let count = label_start + labels.map_or(0, |report| report.findings.len());
                 let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
                 egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                     let revision = report_revision.unwrap_or_default();
@@ -878,11 +918,23 @@ impl PcbApp {
                         });
                     }
                     if let (Some(names), Some(name_index), Some(cached)) = (names, name_index, cached) {
-                        for index in range.start.max(rows.len())..range.end {
+                        for index in range.start.max(rows.len())..range.end.min(label_start) {
                             let Some(row) = name_index.row(names, index - rows.len()) else { continue };
                             ui.push_id(index, |ui| {
                                 ui.set_min_height(row_height);
                                 if let Some(at) = self.show_net_name_row(ui, cached, row, input.is_some(), revision, index) {
+                                    navigate = Some(at);
+                                }
+                            });
+                        }
+                    }
+                    if let Some(labels) = labels {
+                        for index in range.start.max(label_start)..range.end {
+                            let label_index = index - label_start;
+                            let Some(finding) = labels.findings.get(label_index) else { continue };
+                            ui.push_id(index, |ui| {
+                                ui.set_min_height(row_height);
+                                if let Some(at) = Self::show_label_name_row(ui, revision, label_index, finding, input.is_some()) {
                                     navigate = Some(at);
                                 }
                             });
