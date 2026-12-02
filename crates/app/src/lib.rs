@@ -42,6 +42,7 @@ mod editor_layout;
 mod editor_view;
 mod editor_windows;
 mod editor_workspace;
+mod erc_job;
 mod external_clipboard;
 mod field_actions;
 mod footprint_assignment;
@@ -383,6 +384,8 @@ pub struct PcbApp {
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
     net_inspector: net_inspector::NetInspector,
+    /// The schematic ERC run in flight, if any.
+    erc: erc_job::ErcCheck,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
     browser: project_browser::ProjectBrowser,
@@ -3100,6 +3103,9 @@ impl PcbApp {
             if view.board.drc.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }
+        }
+        if self.erc.poll(&mut self.session) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
         }
         self.finish_arrangement_action(&ctx);
         self.checkpoint_arrangements();

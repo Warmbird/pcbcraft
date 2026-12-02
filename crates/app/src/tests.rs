@@ -36,6 +36,7 @@ mod designator_locks;
 mod detached_editors;
 mod display_units;
 mod editor_views;
+mod erc_job;
 mod footprint_assignment;
 mod grab;
 mod grid_snap;
@@ -174,6 +175,19 @@ pub(super) fn queue_click(harness: &mut Harness<'_, PcbApp>, label: &str) {
         harness.run();
     }
     harness.get_by_label(label).click();
+}
+
+/// Run frames until the background ERC run has finished or been discarded, then settle the UI.
+/// Tests run one batch of snapshot work per frame, so a run takes a few frames, never a wait.
+pub(crate) fn settle_erc(harness: &mut Harness<'_, PcbApp>) {
+    for _ in 0..64 {
+        if harness.state().erc.pending().is_none() {
+            break;
+        }
+        harness.step();
+    }
+    assert!(harness.state().erc.pending().is_none(), "the ERC run finishes within 64 frames");
+    harness.run();
 }
 
 /// Select an actual ribbon tab when a Browser row has the same visible label.

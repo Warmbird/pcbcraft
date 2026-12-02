@@ -2081,6 +2081,7 @@ fn named_erc_ribbon_and_dialog_workflow() {
     );
     click_handle(&mut h, "toolbar:Electrical:ERC");
     assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    crate::tests::settle_erc(&mut h);
 
     let live_read = command(&mut h, erc::REPORT, json!({})).unwrap();
     assert_eq!(live_read["status"], "current");
@@ -2108,6 +2109,7 @@ fn named_erc_ribbon_and_dialog_workflow() {
 
     click_handle(&mut h, "toolbar:Electrical:ERC");
     assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    crate::tests::settle_erc(&mut h);
     click_handle(&mut h, &format!("erc_report:report:{rev0}:row:2:remove"));
     assert!(matches!(h.state().dialog, crate::Dialog::None));
     let rev1 = h.state().session.revision();
@@ -2121,6 +2123,7 @@ fn named_erc_ribbon_and_dialog_workflow() {
     assert!(stale_rows["handles"].as_array().unwrap().is_empty(), "{stale_rows}");
     click_handle(&mut h, "erc_report:run_again");
     assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    crate::tests::settle_erc(&mut h);
     assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "current");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev0}:row:0:show")})).is_err());
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev1}:row:0:show")})).is_ok());

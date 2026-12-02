@@ -1,10 +1,34 @@
 //! Bounded per-view scheduling: one running snapshot and one replaceable pending snapshot.
 use pcbcraft_engine::board::drc::{CheckJob, CheckProgress, CheckSource, Report};
 
-/// Engine work shared by checker and routing queues; hosts retain publication authority.
+/// What a job captured: whether its snapshot is still the session's, and the board it reads.
+/// Schematic work reads no board, so the queue checks it against `None`.
+pub(crate) trait Authority: Clone + Send + 'static {
+    fn is_current(&self, session: &pcbcraft_engine::Session) -> bool;
+    fn board(&self) -> Option<pcbcraft_engine::board::view::BoardTarget>;
+}
+impl Authority for CheckSource {
+    fn is_current(&self, session: &pcbcraft_engine::Session) -> bool {
+        CheckSource::is_current(self, session)
+    }
+    fn board(&self) -> Option<pcbcraft_engine::board::view::BoardTarget> {
+        Some(self.target())
+    }
+}
+impl Authority for pcbcraft_engine::erc::Source {
+    fn is_current(&self, session: &pcbcraft_engine::Session) -> bool {
+        pcbcraft_engine::erc::Source::is_current(self, session)
+    }
+    fn board(&self) -> Option<pcbcraft_engine::board::view::BoardTarget> {
+        None
+    }
+}
+
+/// Engine work shared by checker, routing and schematic queues; hosts retain publication authority.
 pub(crate) trait Work: Send + 'static {
     type Output: Send + 'static;
-    fn source(&self) -> &CheckSource;
+    type Source: Authority;
+    fn source(&self) -> &Self::Source;
     fn progress(&self) -> CheckProgress;
     fn step(&mut self, budget: usize) -> bool;
     /// Report after a batch by default. Indivisible batches may also report within the step.
@@ -41,6 +65,7 @@ pub(crate) trait Work: Send + 'static {
 }
 impl Work for pcbcraft_engine::board::fill::FillJob {
     type Output = std::sync::Arc<pcbcraft_engine::board::fill::Fill>;
+    type Source = CheckSource;
     fn source(&self) -> &CheckSource {
         self.source()
     }
@@ -75,6 +100,7 @@ impl Work for pcbcraft_engine::board::fill::FillJob {
 }
 impl Work for CheckJob {
     type Output = Report;
+    type Source = CheckSource;
     #[cfg(target_arch = "wasm32")]
     fn browser_request(&mut self) -> Option<Result<String, String>> {
         self.browser_zone_request()
@@ -103,6 +129,7 @@ impl Work for CheckJob {
 }
 impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     type Output = Result<pcbcraft_engine::board::track::preparation::PreparedCopperEdit, pcbcraft_engine::CommandError>;
+    type Source = CheckSource;
     fn source(&self) -> &CheckSource {
         self.source()
     }
@@ -118,8 +145,26 @@ impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     }
 }
 
+impl Work for pcbcraft_engine::erc::Job {
+    type Output = pcbcraft_engine::erc::Report;
+    type Source = pcbcraft_engine::erc::Source;
+    fn source(&self) -> &Self::Source {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_report())
+    }
+}
+
 impl Work for pcbcraft_engine::board::route::PlanningJob {
     type Output = pcbcraft_engine::board::route::Plan;
+    type Source = CheckSource;
     fn source(&self) -> &CheckSource {
         self.source()
     }
@@ -148,13 +193,13 @@ pub(crate) enum ScheduleFailure {
 }
 
 /// A terminal completion carries its source; canceled work contains no report.
-pub(crate) struct Completion<T = Report> {
+pub(crate) struct Completion<T = Report, S = CheckSource> {
     pub id: u64,
-    pub source: CheckSource,
+    pub source: S,
     pub report: Result<Option<T>, String>,
     pub schedule_failure: Option<ScheduleFailure>,
 }
-impl<T> Completion<T> {
+impl<T, S> Completion<T, S> {
     /// Only scheduling failures may be retried by the owner without changing the command.
     pub fn retryable(&self) -> bool {
         self.schedule_failure.is_some()
@@ -228,7 +273,7 @@ impl<J: Work> Queue<J> {
         }
     }
     /// Return at most one completion, then start the latest queued request.
-    pub fn poll(&mut self) -> Option<Completion<J::Output>> {
+    pub fn poll(&mut self) -> Option<Completion<J::Output, J::Source>> {
         let result = self.active.as_mut().and_then(Running::poll);
         if result.is_some() {
             self.active = None;
@@ -262,7 +307,7 @@ impl<J: Work> Queue<J> {
     /// Only current captured work may continue against the displayed board.
     pub fn current(&self, session: &pcbcraft_engine::Session, target: Option<pcbcraft_engine::board::view::BoardTarget>) -> bool {
         let source = self.pending.as_ref().map(|r| r.job.source()).or_else(|| self.active.as_ref().and_then(Running::source));
-        source.is_some_and(|s| Some(s.target()) == target && s.is_current(session))
+        source.is_some_and(|s| s.board() == target && s.is_current(session))
     }
     /// The retained queue has capacity two, including the executing request.
     pub fn busy(&self) -> bool {
@@ -281,7 +326,8 @@ enum Running<J: Work> {
 }
 #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
 impl<J: Work> Running<J> {
-    fn source(&self) -> Option<&CheckSource> {
+    /// Captured snapshot authority of the active runner.
+    fn source(&self) -> Option<&J::Source> {
         match self {
             Self::Incremental(running) => running.source(),
             Self::Native(running) => running.source(),
@@ -305,7 +351,8 @@ impl<J: Work> Running<J> {
             Self::Native(running) => running.progress(),
         }
     }
-    fn poll(&mut self) -> Option<Completion<J::Output>> {
+    /// Poll the active runner for at most one terminal completion.
+    fn poll(&mut self) -> Option<Completion<J::Output, J::Source>> {
         match self {
             Self::Incremental(running) => running.poll(),
             Self::Native(running) => running.poll(),
@@ -357,7 +404,7 @@ mod incremental {
             }
         }
         /// Captured source, absent after an incremental request has been consumed.
-        pub fn source(&self) -> Option<&CheckSource> {
+        pub fn source(&self) -> Option<&J::Source> {
             self.request.as_ref().map(|r| r.job.source())
         }
         /// Identify the request whose progress can still be copied.
@@ -385,7 +432,7 @@ mod incremental {
             Some(request.job.progress())
         }
         /// Advance one engine batch, publishing only a complete report or cancellation.
-        fn poll_batch(&mut self) -> Option<Completion<J::Output>> {
+        fn poll_batch(&mut self) -> Option<Completion<J::Output, J::Source>> {
             #[cfg(target_arch = "wasm32")]
             if !self.canceled && (self.worker.is_some() || self.failure.is_some()) {
                 let response = if let Some(error) = self.failure.take() {
@@ -419,7 +466,7 @@ mod incremental {
         }
 
         /// Yield after two browser milliseconds; tests use one deterministic batch per poll.
-        pub fn poll(&mut self) -> Option<Completion<J::Output>> {
+        pub fn poll(&mut self) -> Option<Completion<J::Output, J::Source>> {
             #[cfg(target_arch = "wasm32")]
             {
                 let began = checker_now();
@@ -485,7 +532,7 @@ mod native {
     }
     pub(super) struct Running<J: Work> {
         id: u64,
-        source: CheckSource,
+        source: J::Source,
         cancel: Arc<AtomicBool>,
         progress: Arc<Mutex<CheckProgress>>,
         result: Receiver<Result<Option<J::Output>, String>>,
@@ -531,7 +578,7 @@ mod native {
             Self { id, source, cancel, progress, result, schedule_failure }
         }
         /// Captured source, absent after an incremental request has been consumed.
-        pub fn source(&self) -> Option<&CheckSource> {
+        pub fn source(&self) -> Option<&J::Source> {
             Some(&self.source)
         }
         /// Identify the request whose progress this worker owns.
@@ -547,7 +594,7 @@ mod native {
             self.progress.try_lock().ok().map(|p| *p)
         }
         /// A stopped/panicked worker is a terminal failure, never an empty passing report.
-        pub fn poll(&mut self) -> Option<Completion<J::Output>> {
+        pub fn poll(&mut self) -> Option<Completion<J::Output, J::Source>> {
             let report = match self.result.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return None,
@@ -577,6 +624,7 @@ mod native {
             }
             impl Work for Gated {
                 type Output = <CopperEditJob as Work>::Output;
+                type Source = CheckSource;
                 fn source(&self) -> &CheckSource {
                     Work::source(&self.job)
                 }
@@ -856,6 +904,87 @@ mod native {
             drop(reacquired);
             assert_eq!(session.revision(), revision);
             assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+        }
+
+        /// A real native worker evaluates `erc::Job` off the editor thread, cancels cleanly
+        /// when signaled between steps, and releases the shared worker slot on both paths.
+        #[test]
+        fn native_erc_worker_completes_and_cancels_cleanly() {
+            let _lock = TEST_LOCK.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while ACTIVE_WORKERS.load(Ordering::Acquire) > 0 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let mut session = pcbcraft_engine::Session::default();
+            session.apply("project.new", &serde_json::json!({})).unwrap();
+            session
+                .apply(
+                    pcbcraft_engine::PLACE_SYMBOL,
+                    &serde_json::json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let before = session.snapshot().unwrap();
+            let revision = session.revision();
+
+            let mut running = Running::start(Request { id: 1, job: session.erc_job().unwrap() });
+            let completion = loop {
+                if let Some(done) = running.poll() {
+                    break done;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            };
+            assert!(completion.source.is_current(&session));
+            assert_eq!(completion.source.board(), None);
+            let report = completion.report.unwrap().unwrap();
+            assert_eq!(report.total_findings, 2);
+            assert!(session.accept_erc(&completion.source, report));
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!(session.revision(), revision);
+            assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
+
+            struct GatedErc {
+                job: pcbcraft_engine::erc::Job,
+                gate: Option<(mpsc::SyncSender<()>, Receiver<()>)>,
+            }
+            impl Work for GatedErc {
+                type Output = pcbcraft_engine::erc::Report;
+                type Source = pcbcraft_engine::erc::Source;
+                fn source(&self) -> &Self::Source {
+                    Work::source(&self.job)
+                }
+                fn progress(&self) -> CheckProgress {
+                    Work::progress(&self.job)
+                }
+                fn step(&mut self, budget: usize) -> bool {
+                    if let Some((entered, release)) = self.gate.take() {
+                        entered.send(()).unwrap();
+                        release.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                        return false;
+                    }
+                    Work::step(&mut self.job, budget)
+                }
+                fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+                    Work::take_output(&mut self.job)
+                }
+            }
+            let (entered_tx, entered) = mpsc::sync_channel(1);
+            let (release, release_rx) = mpsc::sync_channel(1);
+            let mut canceled =
+                Running::start(Request { id: 2, job: GatedErc { job: session.erc_job().unwrap(), gate: Some((entered_tx, release_rx)) } });
+            entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            canceled.cancel();
+            release.send(()).unwrap();
+            let completion = loop {
+                if let Some(done) = canceled.poll() {
+                    break done;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            };
+            assert!(matches!(completion.report, Ok(None)));
+            assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
         }
     }
 }

@@ -157,7 +157,7 @@ fn no_connect_report_and_stale_actions_keep_revision_authority() {
     h.run();
     let before = h.state().session.snapshot().unwrap();
     h.state_mut().run_erc();
-    h.run();
+    settle_erc(&mut h);
     h.get_by_label("Electrical rules check");
     click(&mut h, "Show J1 pin 1");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
@@ -388,11 +388,11 @@ fn no_connect_wire_end_placement_report_and_removal_work() {
         h.key_press(Key::Escape);
         h.run();
         h.state_mut().run_erc();
-        h.run();
+        settle_erc(&mut h);
         click(&mut h, "Show wire end");
         assert!(h.state().views.active.schematic.selection.single_wire().is_some());
         h.state_mut().run_erc();
-        h.run();
+        settle_erc(&mut h);
         click(&mut h, "Remove marker");
         assert!(h.query_by_label("No connect wire end").is_none());
         let current = h.get_by_label("Schematic canvas").rect();
@@ -924,7 +924,7 @@ fn no_connect_show_on_another_sheet_moves_the_editor_like_the_browser() {
     h.run();
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main)));
     h.state_mut().run_erc();
-    h.run();
+    settle_erc(&mut h);
     click(&mut h, "Show R1 pin 2");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
@@ -951,6 +951,7 @@ fn marked_editor() -> Harness<'static, PcbApp> {
 fn open_erc(h: &mut Harness<'_, PcbApp>) {
     click(h, "Analyze");
     click(h, "Run electrical rules check");
+    settle_erc(h);
 }
 
 /// The ERC button runs the shared read-only check and lists the session's report: findings
@@ -1017,7 +1018,7 @@ fn erc_dialog_rerun_refreshes_the_report_on_the_current_revision() {
     let changed = h.state().session.snapshot().unwrap();
     let revision = h.state().session.revision();
     click(&mut h, "Run again");
-    h.run();
+    settle_erc(&mut h);
     let (report, status) = h.state().session.erc_report().unwrap();
     assert_eq!((report.revision, status), (revision, pcbcraft_engine::erc::Status::Current));
     assert!(Arc::ptr_eq(&changed, &h.state().session.snapshot().unwrap()));
@@ -1201,7 +1202,7 @@ fn erc_dialog_not_run_state_offers_run_again() {
     h.get_by_label("Not run");
     assert!(h.query_by_label_contains("No-connect markers").is_none());
     click(&mut h, "Run again");
-    h.run();
+    settle_erc(&mut h);
     assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
     h.get_by_label("No-connect markers: 1 · Findings: 3");
 }

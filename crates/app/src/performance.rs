@@ -8,6 +8,7 @@ mod browser_capture;
 pub mod budget;
 pub mod checker;
 mod envelope;
+pub mod erc;
 mod fixture;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pointer;
