@@ -1,5 +1,6 @@
 //! Resumable preparation of existing copper commands against one immutable board snapshot.
 use super::*;
+use crate::board::route::{PLAN_EDGE_ROUTE, edge_proposal};
 use crate::board::transform::{ALIGN_FOOTPRINTS, alignment_candidate};
 use crate::board::{
     view::BoardTarget,
@@ -31,7 +32,7 @@ fn is_pitch_edit(command: &str, params: &Value) -> bool {
 
 /// Whether to capture an immutable copper-edit job for these command parameters.
 pub fn can_prepare_copper_edit(command: &str, params: &Value) -> bool {
-    is_copper_edit(command) || is_pitch_edit(command, params)
+    is_copper_edit(command) || is_pitch_edit(command, params) || command == PLAN_EDGE_ROUTE
 }
 
 #[derive(Default)]
@@ -111,6 +112,7 @@ impl PreparedCopperEdit {
 pub struct CopperEditJob {
     context: CopperPreparation,
     defer_net_reconciliation: bool,
+    prepare_publication: bool,
     command: &'static str,
     params: Arc<Value>,
     phase: u8,
@@ -237,16 +239,18 @@ impl Session {
         Ok((command, target))
     }
 
-    /// Check the exact placement that edge planning will return, including compound rules.
-    /// Only the read verdict escapes; even a read-only session may check a private candidate.
-    pub(in crate::board) fn check_edge_route_placement(&self, target: BoardTarget, placement: &Value) -> Result<(), CommandError> {
-        self.validate_copper_admission(ADD_TRACKS, placement)?;
-        self.check_revision(placement)?;
-        let context = self.copper_preparation(target)?;
-        let mut job = self.copper_job(&context, ADD_TRACKS, Arc::new(placement.clone()));
-        while !job.step(usize::MAX) {}
-        job.take_result()?.ok_or_else(|| CommandError::Unavailable("Edge route validation did not finish.".into()))?;
-        Ok(())
+    /// Synchronous headless adapter; the desktop dialog and live API schedule this same job.
+    pub(crate) fn edge_route_query(&self, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.prepare_copper_edit(PLAN_EDGE_ROUTE, params)?;
+        while !job.step(1024) {}
+        job.take_result()?.and_then(|edit| edit.report).ok_or_else(|| CommandError::Unavailable("Edge route validation did not finish.".into()))
+    }
+
+    /// Place an edge preview through normal add-tracks admission, preparing the final snapshot on the worker.
+    pub fn prepare_edge_placement(&self, placement: &Value) -> Result<CopperEditJob, CommandError> {
+        let mut job = self.prepare_copper_edit(ADD_TRACKS, placement)?;
+        job.prepare_publication = true;
+        Ok(job)
     }
 
     /// Construct work only for a validated command with a current preparation context.
@@ -255,6 +259,7 @@ impl Session {
         CopperEditJob {
             context: context.clone(),
             defer_net_reconciliation: self.defer_net_reconciliation,
+            prepare_publication: matches!(command, MERGE_TRACKS | PLAN_EDGE_ROUTE),
             command,
             params,
             phase: 0,
@@ -453,7 +458,7 @@ impl CopperEditJob {
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
         let mut prepared_highest = None;
-        if self.command == MERGE_TRACKS
+        if self.prepare_publication
             && let Some(project) = candidate.take()
         {
             let (prepared, highest) = Session::prepare_change_from_snapshot(
@@ -462,8 +467,12 @@ impl CopperEditJob {
                 (*project).clone(),
                 Project::reconcile_nets,
             )?;
-            candidate = Some(Arc::new(prepared));
-            prepared_highest = Some(highest);
+            // Verify the same native edit for previews, but never export a committable
+            // candidate through a read-only command, even to the live host.
+            if self.command != PLAN_EDGE_ROUTE {
+                candidate = Some(Arc::new(prepared));
+                prepared_highest = Some(highest);
+            }
         }
         self.result = Some(Ok(PreparedCopperEdit {
             displacements: if self.command == RESHAPE_TRACKS { self.displacements.take() } else { None },
@@ -548,15 +557,26 @@ impl CopperEditJob {
                 }
             }
             0 => {
-                if self.command == ADD_TRACKS {
+                let operation = if self.command == PLAN_EDGE_ROUTE {
+                    let report = edge_proposal(&self.context.source, &self.params)?;
+                    self.params = Arc::new(report["edge_route_plan"]["placement"].clone());
+                    self.report = Some(report);
+                    ADD_TRACKS
+                } else {
+                    self.command
+                };
+                if operation == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
                 let CandidateEdit { candidate, added, replacements } =
-                    edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
+                    edit_candidate(&self.context.source.snapshot, operation, &self.params, self.displacements.as_ref())?;
                 self.added = added;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
                 if self.candidate.is_none() || self.added.is_empty() {
+                    if self.command == PLAN_EDGE_ROUTE {
+                        return Err(CommandError::InvalidParams("Edge route produced no track.".into()));
+                    }
                     self.phase = 5;
                     self.result = Some(Ok(PreparedCopperEdit {
                         displacements: None,

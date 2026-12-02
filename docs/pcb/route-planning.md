@@ -122,8 +122,8 @@ editor forwards engine commands to its session like other read-only queries.
 On a visible copper layer, open **Route → Follow Board Edge**. Choose a closed Board
 Outline and one straight edge. The zero-based edge index is its start vertex; the
 last index addresses the closing edge. The dialog lists the edge’s authored endpoints.
-Set the start and end along that edge (in thousandths, snapped to integer points on
-the edge), the width, the side and the copper-to-edge gap. Left/right refer to the
+Set the start and end along that edge (in thousandths, rounded to the nearest
+whole nanometre on each axis), the width, the side and the copper-to-edge gap. Left/right refer to the
 stored vertex order with positive Y, independent of start/end order or a flipped view.
 Preview shows the exact centerline before placement. Cancel leaves no copper behind.
 
@@ -134,14 +134,19 @@ The command `pcb.plan_edge_route` takes a current `board` UUID and
 copper gap follows a horizontal edge with its centerline 600,000 nm away. For
 non-cardinal edges or odd widths the common translation rounds outward to whole
 nanometres; `achieved_offset_nm` is the conservative distance to the selected
-edge’s supporting line, excluding half the track width. The translation keeps the
-track parallel without independently rounding its two endpoints.
+edge’s supporting line at the closer endpoint, excluding half the track width.
+Each integer extent must project inside the segment and its one-nanometre grid cell
+must intersect the line. This allows inset routes even when a diagonal edge has no
+interior integer lattice point. Both extents receive the same outward translation.
 
 A blocked stroke gives an error and no placement; the tool does not silently move,
 shorten or reroute it. The compound copper validator checks clearance to existing
 copper and the **entire** physical outline at the effective rules, including the
 other edges near a corner. A too-small gap, wrong side, unsupported layer, moved
-source or stale revision can refuse the placement. Submit `edge_route_plan.placement`
+source or stale revision can refuse the placement. Boards with placed layer-specific
+plated pads or placed pad overrides are refused: compound clearance validation
+does not yet cover those lands. Preview and Place schedule clearance checks; editing
+the draft or canceling it discards pending work. Submit `edge_route_plan.placement`
 unchanged to `pcb.add_tracks`; it contains the exact width and points, captured
 revision, and empty replacements to request full validation. Placement uses one
 normal undo step and the existing native track format. Open and non-outline

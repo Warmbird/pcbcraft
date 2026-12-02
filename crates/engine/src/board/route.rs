@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod edge;
+pub(in crate::board) use edge::edge_proposal;
 mod hull;
 mod posture;
 mod preparation;

@@ -113,6 +113,28 @@ fn placed_padstack(default: LandGeometry, opposite: LandGeometry) -> crate::Sess
     session
 }
 
+/// Edge routing refuses unsupported placed pad geometry before offering a placement.
+#[test]
+fn edge_route_reports_unsupported_placed_padstack_without_an_edit() {
+    use crate::board::{
+        drc::tests::outline_square,
+        route::PLAN_EDGE_ROUTE,
+        track::tests::{copper_layers, view},
+    };
+    use serde_json::json;
+    let mut s = placed_padstack(FRONT_LAND, OPPOSITE_LAND);
+    let drawing = outline_square(&mut s, -20, -20, 40);
+    let revision = s.revision();
+    let before = s.snapshot().unwrap();
+    let params = json!({"board":view(&s).target.board,"expected_revision":revision,"drawing":drawing,"edge_index":0,
+        "from":{"x_nm":0,"y_nm":-20000000},"to":{"x_nm":1000000,"y_nm":-20000000},"side":"left","layer":copper_layers(&s)[0],
+        "width_nm":200000,"offset_nm":500000});
+    let err = s.execute(PLAN_EDGE_ROUTE, &params).unwrap_err().to_string();
+    assert!(err.contains("Follow Board Edge") && err.contains("plated pads"), "{err}");
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
 #[test]
 fn a_flip_that_would_detach_an_off_center_track_leaves_the_board_unchanged() {
     use crate::board::track::{ADD_TRACKS, tests::view};

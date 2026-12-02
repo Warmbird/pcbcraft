@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    ADD_DRAWING, ADD_TRACKS, SET_DRAWING,
+    ADD_DRAWING, ADD_TRACKS, SET_DRAWING, Session,
     board::{
         drc::tests::outline_square,
         setup::LayerPurpose,
@@ -102,6 +102,40 @@ fn edge_route_refuses_open_moved_or_stale_guide_without_editing() {
     params["expected_revision"] = json!(session.revision());
     assert!(session.execute(PLAN, &params).is_err());
     assert!(view(&session).tracks().is_empty());
+}
+
+/// An inset span on a coprime slope remains placeable; dropping a partial check changes nothing.
+#[test]
+fn coprime_edge_inset_prepares_read_only_and_places() {
+    let (mut s, mut params) = fixture();
+    let drawing = &params["drawing"];
+    s.apply(
+        SET_DRAWING,
+        &json!({"drawing":drawing,"closed":true,"points":[p(0,0),p(10_000_000,5_773_503),p(0,20_000_000)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    params["from"] = json!(p(1_000_000, 577_350));
+    params["to"] = json!(p(9_000_000, 5_196_153));
+    let revision = s.revision();
+    params["expected_revision"] = json!(revision);
+    let snapshot = s.snapshot().unwrap();
+    let mut canceled = s.prepare_copper_edit(PLAN, &params).unwrap();
+    assert!(!canceled.step(1));
+    drop(canceled);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    let mut job = s.prepare_copper_edit(PLAN, &params).unwrap();
+    while !job.step(8) {}
+    let edit = job.take_result().unwrap().unwrap();
+    assert!(!edit.is_effectful());
+    let (actual, report) = s.commit_copper_edit_with_report(edit).unwrap();
+    assert_eq!(actual, revision);
+    let report = report.unwrap();
+    assert_eq!(report, s.execute(PLAN, &params).unwrap());
+    let plan = &report["edge_route_plan"];
+    assert!((500_000. ..500_003.).contains(&plan["achieved_offset_nm"].as_f64().unwrap()));
+    s.apply(ADD_TRACKS, &plan["placement"]).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(view(&s).tracks().len(), 1);
 }
 
 #[test]

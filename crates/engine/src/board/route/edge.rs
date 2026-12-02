@@ -1,6 +1,6 @@
 //! A straight interval of a physical board outline, translated as one rigid track.
 use super::field;
-use crate::{CommandError, Session, schematic::Point};
+use crate::{CommandError, board::work::Source, schematic::Point};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -28,7 +28,9 @@ fn parallel_points(edge: [Point; 2], span: [Point; 2], left: bool, width: i64, o
         || !span.iter().all(|&p| {
             let (x, y) = delta(a, p);
             let travel = x * dx + y * dy;
-            x * dy == y * dx && (0..=len2).contains(&travel)
+            // A whole-nm extent represents a grid cell. Its supporting line must
+            // intersect that cell, and its center must project inside the finite edge.
+            2 * (x * dy - y * dx).abs() <= dx.abs() + dy.abs() && (0..=len2).contains(&travel)
         })
     {
         return Err(invalid("Both distinct route extents must lie on the selected straight edge."));
@@ -45,15 +47,20 @@ fn parallel_points(edge: [Point; 2], span: [Point; 2], left: bool, width: i64, o
     // under the board coordinate, width and offset bounds. If the float calculation fell
     // just below an integral coordinate, one outward step on the dominant axis is enough.
     let projection = |x, y| nx * i128::from(x) + ny * i128::from(y);
-    let enough = |d: i128| 4 * d * d >= diameter * diameter * len2;
-    if !enough(projection(x, y)) {
+    let residual = span.map(|p| {
+        let (u, v) = delta(a, p);
+        nx * u + ny * v
+    });
+    let least = residual[0].min(residual[1]);
+    let enough = |d: i128| d >= 0 && 4 * d * d >= diameter * diameter * len2;
+    if !enough(projection(x, y) + least) {
         if nx.abs() >= ny.abs() {
             x += nx.signum() as i64;
         } else {
             y += ny.signum() as i64;
         }
     }
-    let projected = projection(x, y);
+    let projected = projection(x, y) + least;
     if !enough(projected) {
         return Err(invalid("Could not represent the requested offset in whole nanometres."));
     }
@@ -66,43 +73,41 @@ fn parallel_points(edge: [Point; 2], span: [Point; 2], left: bool, width: i64, o
     Ok((points, (projected as f64 / len - width as f64 / 2.).max(offset as f64)))
 }
 
-impl Session {
-    /// Plan one straight track parallel to a closed Board Outline edge without mutating session
-    /// state, returning an exact validated `pcb.add_tracks` placement bound to the current revision.
-    pub(crate) fn edge_route_query(&self, params: &Value) -> Result<Value, CommandError> {
-        self.check_revision(params)?;
-        let project = self.open_project()?;
-        let target = project.resolve_board(params["board"].as_str())?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-        let drawing_id: Uuid = field(params, "drawing")?;
-        let drawing = view
-            .drawings()
-            .into_iter()
-            .find(|drawing| drawing.id == drawing_id)
-            .filter(|drawing| {
-                drawing.closed
-                    && view.layers().iter().any(|layer| layer.id == drawing.layer && layer.purpose == crate::board::setup::LayerPurpose::Outline)
-            })
-            .ok_or_else(|| invalid("Select a closed drawing on the Board Outline layer."))?;
-        let index: usize = field(params, "edge_index")?;
-        let start = *drawing.points.get(index).ok_or_else(|| invalid("The selected outline edge does not exist."))?;
-        let end = drawing.points[(index + 1) % drawing.points.len()];
-        let layer: Uuid = field(params, "layer")?;
-        let width: i64 = field(params, "width_nm")?;
-        let offset: i64 = field(params, "offset_nm")?;
-        let span = [field(params, "from")?, field(params, "to")?];
-        let (points, achieved) = parallel_points([start, end], span, params["side"] == "left", width, offset)?;
-
-        // An explicit empty replacement list requests the real compound copper validator,
-        // even though this route never displaces anything. Return the exact validated input
-        // so the caller can place it under the same rules and revision, in one undo step.
-        let placement =
-            json!({"board":target.board,"expected_revision":self.revision(),"layer":layer,"points":points,"width_nm":width,"replacements":[]});
-        self.check_edge_route_placement(target, &placement)?;
-        Ok(json!({"revision":self.revision(),"edge_route_plan":{
-            "drawing":drawing_id,"edge_index":index,"offset_nm":offset,"achieved_offset_nm":achieved,"placement":placement
-        }}))
+/// Compute the proposed placement on the worker snapshot; the caller must still run compound validation.
+pub(in crate::board) fn edge_proposal(source: &Source, params: &Value) -> Result<Value, CommandError> {
+    let project = &source.snapshot;
+    let target = source.target();
+    if project.board.has_padstacks() {
+        return Err(invalid("Follow Board Edge cannot yet validate layer-specific plated pads or placed pad overrides."));
     }
+    let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let drawing_id: Uuid = field(params, "drawing")?;
+    let drawing = view
+        .drawings_for_ids(&[drawing_id].into_iter().collect())
+        .into_iter()
+        .next()
+        .filter(|drawing| {
+            drawing.closed
+                && view.layers().iter().any(|layer| layer.id == drawing.layer && layer.purpose == crate::board::setup::LayerPurpose::Outline)
+        })
+        .ok_or_else(|| invalid("Select a closed drawing on the Board Outline layer."))?;
+    let index: usize = field(params, "edge_index")?;
+    let start = *drawing.points.get(index).ok_or_else(|| invalid("The selected outline edge does not exist."))?;
+    let end = drawing.points[(index + 1) % drawing.points.len()];
+    let layer: Uuid = field(params, "layer")?;
+    let width: i64 = field(params, "width_nm")?;
+    let offset: i64 = field(params, "offset_nm")?;
+    let span = [field(params, "from")?, field(params, "to")?];
+    let (points, achieved) = parallel_points([start, end], span, params["side"] == "left", width, offset)?;
+
+    // An explicit empty replacement list requests the real compound copper validator,
+    // even though this route never displaces anything. Return the exact validated input
+    // so the caller can place it under the same rules and revision, in one undo step.
+    let placement =
+        json!({"board":target.board,"expected_revision":source.revision(),"layer":layer,"points":points,"width_nm":width,"replacements":[]});
+    Ok(json!({"revision":source.revision(),"edge_route_plan":{
+        "drawing":drawing_id,"edge_index":index,"offset_nm":offset,"achieved_offset_nm":achieved,"placement":placement
+    }}))
 }
 
 #[cfg(test)]

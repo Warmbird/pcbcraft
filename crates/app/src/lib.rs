@@ -3242,6 +3242,7 @@ impl PcbApp {
             .or_else(|| self.rule_dialog_host())
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
+                Dialog::BoardEdgeRoute(draft) => self.views.owner(draft.source.view()),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())

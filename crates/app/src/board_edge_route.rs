@@ -1,13 +1,16 @@
 //! Explicit straight-edge placement; all coordinates and clearance authority come from the engine.
-use crate::{Dialog, PcbApp, editor_view::ViewInput};
+use crate::{
+    Dialog, PcbApp,
+    board_drc::jobs::{Queue, Request},
+    editor_view::ViewInput,
+};
 use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::{
-    ADD_TRACKS,
     board::{
         drawing::Drawing,
         route::PLAN_EDGE_ROUTE,
         setup::LayerPurpose,
-        track::{MAX_WIDTH_NM, MIN_WIDTH_NM},
+        track::{MAX_WIDTH_NM, MIN_WIDTH_NM, preparation::CopperEditJob},
     },
     schematic::Point,
 };
@@ -17,7 +20,9 @@ use uuid::Uuid;
 /// Revision-bound draft state for previewing and placing one straight edge-parallel track.
 #[derive(Debug)]
 pub(super) struct Draft {
-    source: ViewInput,
+    pub(super) source: ViewInput,
+    queue: Queue<CopperEditJob>,
+    generation: u64,
     board: Uuid,
     layer: Uuid,
     guides: Vec<Drawing>,
@@ -32,18 +37,11 @@ pub(super) struct Draft {
     error: Option<String>,
 }
 
-/// Choose the nearest whole-nm point *on* the straight segment, not independently rounded x/y.
+/// Round the requested fraction to its nearest grid cell, including on coprime-slope edges.
 fn extent(a: Point, b: Point, part: u16) -> Point {
     let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
-    let (mut x, mut y) = (dx.abs(), dy.abs());
-    while y != 0 {
-        (x, y) = (y, x % y);
-    }
-    if x == 0 {
-        return a;
-    }
-    let step = (x * i64::from(part) + 500) / 1000;
-    Point { x_nm: a.x_nm + dx / x * step, y_nm: a.y_nm + dy / x * step }
+    let step = |d: i64| (d.abs() * i64::from(part) + 500) / 1000 * d.signum();
+    Point { x_nm: a.x_nm + step(dx), y_nm: a.y_nm + step(dy) }
 }
 
 impl Draft {
@@ -70,11 +68,8 @@ impl PcbApp {
         if !layers.iter().any(|l| l.id == layer && l.purpose == LayerPurpose::Copper) {
             return;
         }
-        let guides: Vec<_> = board
-            .drawings()
-            .into_iter()
-            .filter(|d| d.closed && d.points.len() >= 3 && layers.iter().any(|l| l.id == d.layer && l.purpose == LayerPurpose::Outline))
-            .collect();
+        let outlines: std::collections::BTreeSet<_> = layers.iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
+        let guides: Vec<_> = board.drawings().into_iter().filter(|d| d.closed && d.points.len() >= 3 && outlines.contains(&d.layer)).collect();
         if guides.is_empty() {
             self.message = Some("Draw a closed Board Outline before following an edge.".into());
             return;
@@ -84,6 +79,8 @@ impl PcbApp {
         let rules = board.effective_rules().values;
         self.dialog = Dialog::BoardEdgeRoute(Box::new(Draft {
             source,
+            queue: Queue::default(),
+            generation: 0,
             board: board.target.board,
             layer,
             guides,
@@ -102,7 +99,13 @@ impl PcbApp {
     /// Render the modal preview/placement dialog with stable live automation targets; changing any
     /// input invalidates the cached preview, and cancellation leaves the project unchanged.
     pub(super) fn board_edge_route_dialog(&mut self, ctx: &egui::Context, mut draft: Box<Draft>) {
-        let current = self.views.active.input(&self.session) == Some(draft.source);
+        let layer = draft.layer.to_string();
+        let current = self.views.active.input(&self.session) == Some(draft.source)
+            && self.views.active.board.active_layer.as_deref() == Some(layer.as_str())
+            && !self.views.active.board.hidden_layers.contains(&layer)
+            && !self.files.busy()
+            && !self.project_action_pending()
+            && !self.parts.is_modal();
         let (mut preview, mut place, mut cancel) = (false, false, false);
         let closing = shell::dialog(ctx, "board_edge_route", "Route Along Board Edge", |ui| {
             ui.label("Select one straight Board Outline edge. Side is relative to the authored edge direction, not the view or the extent order.");
@@ -154,12 +157,16 @@ impl PcbApp {
                     ui.add(egui::DragValue::new(&mut draft.offset).range(0..=pcbcraft_engine::schematic::MAX_CENTER_NM)).labelled_by(label.id);
                 automation::publish(ui, &offset, "board_edge_route:offset");
             });
-            if old != draft.params() {
+            if old != draft.params() || !current {
+                draft.queue.cancel();
+                draft.generation = draft.generation.wrapping_add(1);
                 draft.plan = None;
                 draft.error = None;
             }
             if !current {
                 ui.label(shell::error("The source changed. Close and reopen this tool to plan again."));
+            } else if draft.queue.busy() {
+                ui.label("Checking copper clearance…");
             } else if let Some(error) = &draft.error {
                 ui.label(shell::error(error));
             } else if let Some(plan) = &draft.plan {
@@ -168,36 +175,60 @@ impl PcbApp {
                 ui.label(format!("Centerline: ({}, {}) → ({}, {}) nm", pts[0]["x_nm"], pts[0]["y_nm"], pts[1]["x_nm"], pts[1]["y_nm"]));
             }
             ui.horizontal(|ui| {
-                preview = controls::enabled_button(ui, current, "Preview edge route").clicked();
-                place = controls::enabled_button(ui, current && draft.plan.is_some(), "Place edge route").clicked();
+                preview = controls::enabled_button(ui, current && !draft.queue.busy(), "Preview edge route").clicked();
+                place = controls::enabled_button(ui, current && !draft.queue.busy() && draft.plan.is_some(), "Place edge route").clicked();
                 cancel = controls::button(ui, "Cancel").clicked();
             });
         });
         if closing || cancel {
+            draft.queue.cancel();
             return;
         }
-        if preview && current {
-            match self.session.execute(PLAN_EDGE_ROUTE, &draft.params()) {
-                Ok(res) => {
-                    draft.plan = Some(res["edge_route_plan"].clone());
-                    draft.error = None;
+        // Process Cancel, changed parameters and stale authority before consuming a completion.
+        if let Some(done) = draft.queue.poll()
+            && current
+            && done.id == draft.generation
+            && done.source.is_current(&self.session)
+        {
+            let result = done.report.and_then(|edit| {
+                let edit = edit.ok_or("Edge route canceled")?.map_err(|err| err.to_string())?;
+                self.session.commit_copper_edit_with_report(edit).map_err(|err| err.to_string())
+            });
+            match result {
+                Ok((_, Some(report))) => draft.plan = Some(report["edge_route_plan"].clone()),
+                Ok((_, None)) => {
+                    self.views.sync(&self.session);
+                    self.repaint_editors(ctx);
+                    return;
                 }
                 Err(error) => {
                     draft.plan = None;
-                    draft.error = Some(error.to_string());
+                    draft.error = Some(error);
                 }
             }
+            ctx.request_repaint();
         }
-        if place
-            && current
-            && let Some(plan) = &draft.plan
-        {
-            self.run(ADD_TRACKS, &plan["placement"]);
-            if self.message.is_none() {
-                return;
-            }
-            draft.error = self.message.take();
+        let request = if current && preview {
+            Some(self.session.prepare_copper_edit(PLAN_EDGE_ROUTE, &draft.params()))
+        } else if current && place {
+            draft.plan.as_ref().map(|plan| self.session.prepare_edge_placement(&plan["placement"]))
+        } else {
+            None
+        };
+        if let Some(request) = request {
+            draft.error = None;
             draft.plan = None;
+            match request {
+                Ok(job) => {
+                    draft.generation = draft.generation.wrapping_add(1);
+                    draft.queue.submit(Request { id: draft.generation, job });
+                }
+                Err(error) => draft.error = Some(error.to_string()),
+            }
+            ctx.request_repaint();
+        }
+        if draft.queue.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
         }
         self.dialog = Dialog::BoardEdgeRoute(draft);
     }

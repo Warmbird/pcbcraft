@@ -629,6 +629,13 @@ fn straight_edge_route_has_live_headless_parity() {
     let params = json!({"command":PLAN_EDGE_ROUTE,"inspect":false,"params":{"board":board.board,"drawing":drawing,"edge_index":0,
         "from":p(2_000_000,0),"to":p(12_000_000,0),"side":"left","layer":copper,"width_nm":200_000,"offset_nm":500_000,
         "expected_revision":live.session.revision()}});
+    let before = live.session.snapshot().unwrap();
+    let revision = live.session.revision();
+    live.blocked = true;
+    assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":params})).is_err());
+    assert_eq!(live.session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &live.session.snapshot().unwrap()));
+    live.blocked = false;
     let plan = call_editor(&mut live, &json!({"method":"engine.execute","params":params})).unwrap();
     assert_eq!(plan, headless.call("engine.execute", params.clone()).unwrap());
     let placement = &plan["edge_route_plan"]["placement"];

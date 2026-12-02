@@ -30,8 +30,6 @@ fn at(h: &Harness<'_, PcbApp>, x: i64, y: i64) -> egui::Pos2 {
 fn board_text_is_selectable_and_editable_in_properties() {
     use pcbcraft_engine::board::setup::{LayerPurpose, Side};
 
-fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
-    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
     let mut h = board();
     let revision = h.state().session.revision();
     h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
@@ -78,6 +76,16 @@ fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
     let after = drawings(&h);
     assert_eq!(after[0].points, before[0].points);
     assert_eq!(after[0].text.as_ref().unwrap().content, "Rev 2");
+}
+
+/// The dialog reports only completed clearance checks and places the displayed track atomically.
+#[test]
+fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let mut h = board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    h.run();
     let b = h.state().session.project().unwrap().boards().next().unwrap();
     let layers = b.layers();
     let edge = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
@@ -96,6 +104,12 @@ fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
     h.state_mut().begin_board_edge_route();
     h.run();
     click(&mut h, "Preview edge route");
+    for _ in 0..60 {
+        if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+            break;
+        }
+        h.step();
+    }
     h.get_by_label("Preview gap: 500000.000 nm");
     assert_eq!(h.state().session.revision(), revision);
     click(&mut h, "Cancel");
@@ -103,7 +117,19 @@ fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
     h.state_mut().begin_board_edge_route();
     h.run();
     click(&mut h, "Preview edge route");
+    for _ in 0..60 {
+        if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+            break;
+        }
+        h.step();
+    }
     click(&mut h, "Place edge route");
+    for _ in 0..60 {
+        if h.state().session.revision() != revision {
+            break;
+        }
+        h.step();
+    }
     let b = h.state().session.project().unwrap().boards().next().unwrap();
     let track = &b.tracks()[0];
     let center_y = 500_000 + (track.width_nm + 1) / 2;
