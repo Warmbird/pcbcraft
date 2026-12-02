@@ -1014,3 +1014,122 @@ fn deleting_component_prunes_orphaned_pad_stack_templates_and_clipboard_prunes_c
     let docs = encode_documents(session.snapshot().unwrap()).unwrap();
     decode_documents(&docs).unwrap();
 }
+
+#[test]
+fn assign_footprint_validates_catalog_pad_stacks_when_already_pinned_and_keeps_offline_reuse() {
+    let mut session = new_project_with_two_resistors();
+    let components: Vec<_> = session.snapshot().unwrap().components().map(|c| format!("component-{}", c.ordinal)).collect();
+    assert_eq!(components.len(), 2);
+    let ps_key = ("padstack-demo".to_owned(), "c200h120".to_owned(), 1u32);
+
+    // Pin header-1x02 r1 and c200h120 r1 (MIT OR Apache-2.0, 1.20 mm drill) onto component 1.
+    let source_a = json!({
+        "library.json": pad_stack_manifest(),
+        "pad-stacks/c200h120-r1.json": c200h120_doc(),
+        "footprints/header-1x02-r1.json": linked_footprint_doc("header-1x02", "Header 1x02", 2_540_000, 1_200_000)
+    });
+    session.execute(LOAD, &json!({"source": "source-a", "documents": source_a})).unwrap();
+    let rev = session.revision();
+    session
+        .apply(
+            crate::board::assignment::ASSIGN_FOOTPRINT,
+            &json!({
+                "component": components[0],
+                "library": "padstack-demo",
+                "definition": "header-1x02",
+                "definition_revision": 1,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    assert_eq!(session.project().unwrap().pad_stacks[&ps_key].license, "MIT OR Apache-2.0");
+
+    let before = session.snapshot().unwrap();
+    let before_history = (session.revision(), session.undo.len(), session.redo.len());
+
+    // Build a valid c200h120 r1 with identical 1.20 mm geometry but modified name/license metadata.
+    let mut tampered: Value = serde_json::from_str(&c200h120_doc()).unwrap();
+    tampered["name"] = json!("Tampered 2.00 mm pad, 1.20 mm drill");
+    tampered["license"] = json!("GPL-3.0-only");
+    let tampered_doc = tampered.to_string();
+    assert!(PadStackTemplate::read(&tampered_doc).is_ok());
+
+    let assign_terminal = |s: &mut Session| {
+        s.apply(
+            crate::board::assignment::ASSIGN_FOOTPRINT,
+            &json!({
+                "component": components[1],
+                "library": "padstack-demo",
+                "definition": "terminal-1x02",
+                "definition_revision": 1,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": s.revision()
+            }),
+        )
+    };
+
+    // Case 1: Two loaded sources quarrel over c200h120 r1; assigning unpinned catalog footprint
+    // terminal-1x02 r1 to component 2 must refuse the quarantined catalog template.
+    let source_b = json!({
+        "library.json": pad_stack_manifest(),
+        "pad-stacks/c200h120-r1.json": tampered_doc,
+        "footprints/terminal-1x02-r1.json": linked_footprint_doc("terminal-1x02", "Terminal 1x02", 5_000_000, 1_200_000)
+    });
+    session.execute(LOAD, &json!({"source": "source-b", "documents": source_b})).unwrap();
+    let err = assign_terminal(&mut session).unwrap_err();
+    assert!(err.to_string().contains("Conflicting PadStack"), "unexpected error: {err}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), before_history);
+
+    // Case 2: Removing source-a leaves only source-b (no catalog quarantine, matching 1.20 mm
+    // geometry, different name/license); assigning unpinned terminal-1x02 r1 must reject the
+    // same-address canonical content conflict against the project's pinned c200h120 r1.
+    session.execute(REMOVE, &json!({"source": "source-a"})).unwrap();
+    let err = assign_terminal(&mut session).unwrap_err();
+    assert!(err.to_string().contains("conflicts with the project's pinned content"), "unexpected error: {err}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), before_history);
+
+    // Case 3: A catalog source containing only terminal-1x02 r1 (missing c200h120 r1 in catalog)
+    // must be refused even though component 1 already pinned c200h120 r1.
+    let dangling_source_b = json!({
+        "library.json": pad_stack_manifest(),
+        "footprints/terminal-1x02-r1.json": linked_footprint_doc("terminal-1x02", "Terminal 1x02", 5_000_000, 1_200_000)
+    });
+    session.execute(LOAD, &json!({"source": "source-b", "documents": dangling_source_b})).unwrap();
+    let err = assign_terminal(&mut session).unwrap_err();
+    assert!(err.to_string().contains("Unavailable PadStack"), "unexpected error: {err}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), before_history);
+
+    // Case 4: Removing all catalog sources still permits offline reuse of the already-pinned
+    // header-1x02 r1 footprint on component 2 without re-reading external libraries.
+    session.execute(REMOVE, &json!({"source": "source-b"})).unwrap();
+    let rev = session.revision();
+    session
+        .apply(
+            crate::board::assignment::ASSIGN_FOOTPRINT,
+            &json!({
+                "component": components[1],
+                "library": "padstack-demo",
+                "definition": "header-1x02",
+                "definition_revision": 1,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    assert_eq!(session.project().unwrap().pad_stacks[&ps_key].license, "MIT OR Apache-2.0");
+    let offline_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    decode_documents(&offline_docs).unwrap();
+
+    // Undo offline reuse and verify assigning unpinned terminal-1x02 r1 succeeds once the
+    // catalog provides an identical c200h120 r1 matching the pinned content.
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().pad_stacks[&ps_key].license, "MIT OR Apache-2.0");
+    session.execute(LOAD, &json!({"source": "source-a", "documents": demo_library_documents()})).unwrap();
+    assign_terminal(&mut session).unwrap();
+    let final_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    decode_documents(&final_docs).unwrap();
+}

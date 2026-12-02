@@ -326,13 +326,17 @@ impl Session {
             mapping: super::parse_mapping(&params["mapping"]).ok_or_else(|| CommandError::InvalidParams("invalid terminal-to-pad mapping".into()))?,
         };
         let key = assignment.key();
-        let definition = project
-            .assignment_definition(&key)
-            .cloned()
-            .or_else(|| definition::basic_components(&assignment.definition).filter(|d| d.key() == key))
-            .or_else(|| self.libraries.footprint(&key.0, &key.1, key.2))
-            .ok_or_else(|| CommandError::InvalidParams("unavailable footprint identity/revision".into()))?;
-        self.assign_native_footprint(assignment, definition)
+        let (definition, catalog_pad_stacks) = if let Some(pinned) = project.assignment_definition(&key).cloned() {
+            (pinned, None)
+        } else if let Some(basic) = definition::basic_components(&assignment.definition).filter(|d| d.key() == key) {
+            (basic, None)
+        } else if let Some(loaded) = self.libraries.footprint(&key.0, &key.1, key.2) {
+            let pad_stacks = self.libraries.resolve_footprint_pad_stacks(&loaded).map_err(CommandError::InvalidParams)?;
+            (loaded, Some(pad_stacks))
+        } else {
+            return Err(CommandError::InvalidParams("unavailable footprint identity/revision".into()));
+        };
+        self.assign_native_footprint_with_pad_stacks(assignment, definition, catalog_pad_stacks)
     }
 
     /// Validate a typed native assignment without imposing the public command-array cap.
@@ -342,36 +346,67 @@ impl Session {
         assignment: Assignment,
         definition: Arc<definition::FootprintDefinition>,
     ) -> Result<(), CommandError> {
+        self.assign_native_footprint_with_pad_stacks(assignment, definition, None)
+    }
+
+    /// Validate and pin a footprint assignment, enforcing catalog pad-stack resolution and
+    /// pinned-content equality for freshly loaded catalog definitions while preserving offline
+    /// reuse for already-pinned footprints and native part package selections.
+    fn assign_native_footprint_with_pad_stacks(
+        &mut self,
+        assignment: Assignment,
+        definition: Arc<definition::FootprintDefinition>,
+        catalog_pad_stacks: Option<BTreeMap<definition::Key, Arc<crate::library::parts::PadStackTemplate>>>,
+    ) -> Result<(), CommandError> {
         let project = self.open_project()?;
         let component = assignment.component;
         let key = assignment.key();
         if definition.key() != key || project.assignment_definition(&key).is_some_and(|pinned| pinned != &definition) {
             return Err(CommandError::InvalidParams("Footprint conflicts with the project's pinned content at the same identity/revision.".into()));
         }
-        let mut resolved_pad_stacks = BTreeMap::new();
-        for pad in &definition.pads {
-            let Some(reference) = &pad.pad_stack_template else { continue };
-            let template_key = (reference.library.clone(), reference.id.clone(), reference.revision);
-            let template = if let Some(existing) = resolved_pad_stacks.get(&template_key) {
-                Arc::clone(existing)
-            } else if let Some(pinned) = project.pad_stacks.get(&template_key) {
-                resolved_pad_stacks.insert(template_key, Arc::clone(pinned));
-                Arc::clone(pinned)
-            } else {
-                let loaded = self.libraries.pad_stack(reference).map_err(CommandError::InvalidParams)?;
-                resolved_pad_stacks.insert(template_key, Arc::clone(&loaded));
-                loaded
-            };
-            if !template.matches_pad(pad) {
-                return Err(CommandError::InvalidParams(format!(
-                    "Pad {} does not match referenced pad-stack template {}/{} r{}.",
-                    pad.number, reference.library, reference.id, reference.revision
-                )));
+        let new_pad_stacks = if let Some(catalog_pad_stacks) = catalog_pad_stacks {
+            let mut to_pin = BTreeMap::new();
+            for (template_key, loaded) in catalog_pad_stacks {
+                if let Some(pinned) = project.pad_stacks.get(&template_key) {
+                    if pinned != &loaded {
+                        return Err(CommandError::InvalidParams(
+                            "Pad-stack template conflicts with the project's pinned content at the same identity/revision.".into(),
+                        ));
+                    }
+                } else {
+                    to_pin.insert(template_key, loaded);
+                }
             }
-        }
+            to_pin
+        } else {
+            let mut checked: BTreeMap<&crate::library::parts::Reference, &crate::library::parts::PadStackTemplate> = BTreeMap::new();
+            for pad in &definition.pads {
+                let Some(reference) = &pad.pad_stack_template else { continue };
+                let pinned = if let Some(&cached) = checked.get(reference) {
+                    cached
+                } else {
+                    let template_key = (reference.library.clone(), reference.id.clone(), reference.revision);
+                    let pinned = project.pad_stacks.get(&template_key).ok_or_else(|| {
+                        CommandError::InvalidParams(format!(
+                            "Missing pinned pad-stack template {}/{} r{}.",
+                            reference.library, reference.id, reference.revision
+                        ))
+                    })?;
+                    checked.insert(reference, pinned.as_ref());
+                    pinned.as_ref()
+                };
+                if !pinned.matches_pad(pad) {
+                    return Err(CommandError::InvalidParams(format!(
+                        "Pad {} does not match referenced pad-stack template {}/{} r{}.",
+                        pad.number, reference.library, reference.id, reference.revision
+                    )));
+                }
+            }
+            BTreeMap::new()
+        };
         let mut next = project.clone();
-        for (template_key, template) in resolved_pad_stacks {
-            Arc::make_mut(&mut next.pad_stacks).insert(template_key, template);
+        if !new_pad_stacks.is_empty() {
+            Arc::make_mut(&mut next.pad_stacks).extend(new_pad_stacks);
         }
         if project.board_target().is_some() {
             Arc::make_mut(&mut next.board).definitions.insert(key, definition);

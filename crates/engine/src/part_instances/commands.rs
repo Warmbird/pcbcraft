@@ -111,6 +111,7 @@ fn manufacturer(session: &Session, params: &Value, selection: &mut Selection) ->
     if source.definition != pinned.definition
         || source.category != pinned.category
         || source.footprints != pinned.footprints
+        || source.pad_stacks != pinned.pad_stacks
         || !crate::library::sources::matches_pinned(
             pinned.schematic_symbol().map_err(CommandError::InvalidParams)?,
             source.schematic_symbol().map_err(CommandError::InvalidParams)?,
