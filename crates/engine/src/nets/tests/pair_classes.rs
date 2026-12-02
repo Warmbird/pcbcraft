@@ -512,15 +512,19 @@ fn pair_class_command_schemas_match_runtime_validation() {
     ];
     for mut params in invalid_set_cases {
         params["expected_revision"] = json!(rev);
-        assert!(session.apply(SET_PAIR_CLASS, &params).is_err(), "apply accepted invalid set params: {params}");
+        let apply_err = session.apply(SET_PAIR_CLASS, &params).unwrap_err();
+        assert!(matches!(apply_err, crate::CommandError::InvalidParams(_)), "apply {params}: {apply_err:?}");
         params["dry_run"] = json!(true);
-        assert!(session.execute(SET_PAIR_CLASS, &params).is_err(), "preview accepted invalid set params: {params}");
+        let preview_err = session.execute(SET_PAIR_CLASS, &params).unwrap_err();
+        assert!(matches!(preview_err, crate::CommandError::InvalidParams(_)), "preview {params}: {preview_err:?}");
     }
     for mut params in [json!({"class":Uuid::nil()}), json!({"class":class.simple().to_string()})] {
         params["expected_revision"] = json!(rev);
-        assert!(session.apply(REMOVE_PAIR_CLASS, &params).is_err(), "apply accepted invalid remove params: {params}");
+        let apply_err = session.apply(REMOVE_PAIR_CLASS, &params).unwrap_err();
+        assert!(matches!(apply_err, crate::CommandError::InvalidParams(_)), "apply remove {params}: {apply_err:?}");
         params["dry_run"] = json!(true);
-        assert!(session.execute(REMOVE_PAIR_CLASS, &params).is_err(), "preview accepted invalid remove params: {params}");
+        let preview_err = session.execute(REMOVE_PAIR_CLASS, &params).unwrap_err();
+        assert!(matches!(preview_err, crate::CommandError::InvalidParams(_)), "preview remove {params}: {preview_err:?}");
     }
     for mut params in [
         json!({"pair":Uuid::nil()}),
@@ -529,7 +533,8 @@ fn pair_class_command_schemas_match_runtime_validation() {
         json!({"pair":pair,"layer":layer.simple().to_string()}),
     ] {
         params["expected_revision"] = json!(rev);
-        assert!(session.execute(RESOLVE_PAIR_CLASS, &params).is_err(), "resolve accepted invalid params: {params}");
+        let err = session.execute(RESOLVE_PAIR_CLASS, &params).unwrap_err();
+        assert!(matches!(err, crate::CommandError::InvalidParams(_)), "resolve {params}: {err:?}");
     }
     assert_eq!(session.revision(), rev);
     assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
