@@ -5,19 +5,36 @@ use pcbcraft_chrome::{Tokens, controls, shell};
 use pcbcraft_engine::{
     Project, erc,
     no_connect::{Appearance, Attachment, Report, WireAppearance},
-    schematic::{Point, Shape, Terminal},
+    schematic::{PartInstance, Point, Shape, Terminal},
 };
 use serde_json::json;
+use std::sync::Arc;
 
-/// The ERC dialog remembers only the view that asked for it. Its findings are always the
-/// session's one ERC report, the same results MCP reads, so the two cannot disagree.
+/// Cached row metadata for one immutable ERC report so consecutive frames of the same
+/// report reuse the prepared rows without re-querying components.
+#[derive(Debug)]
+struct CachedRows {
+    report: Arc<erc::Report>,
+    rows: Vec<Row>,
+}
+
+/// The ERC dialog remembers the view that asked for it and the row cache for the current
+/// report. Its findings are always the session's one ERC report, the same results MCP reads,
+/// so the two cannot disagree.
 #[derive(Debug)]
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
+    cached: Option<CachedRows>,
+}
+
+impl Inspection {
+    pub(super) fn new(source: ViewInput) -> Self {
+        Self { source, cached: None }
+    }
 }
 
 /// Report navigation carries a sheet-local selection, independently of which marker kind owns it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Navigation {
     sheet: pcbcraft_engine::SheetTarget,
     selection: Selection,
@@ -37,6 +54,7 @@ impl From<&WireAppearance> for Navigation {
 }
 
 /// One bounded display row uses the same stable target for navigation and removal.
+#[derive(Debug)]
 struct Row {
     target: Attachment,
     label: String,
@@ -223,16 +241,26 @@ fn rule_label(rule: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Count component lookups performed while preparing ERC dialog rows.
+    pub(super) static ERC_ROW_COMPONENT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Resolve a pin target's component reference through the snapshot's keyed component map
+/// rather than linearly scanning all project components.
+fn component_reference<'a>(project: &'a Project, part_id: &str) -> Option<&'a str> {
+    #[cfg(test)]
+    ERC_ROW_COMPONENT_LOOKUPS.set(ERC_ROW_COMPONENT_LOOKUPS.get() + 1);
+    project.component_by_id(part_id).map(PartInstance::reference)
+}
+
 impl PcbApp {
     /// Merge pin and wire-end report records without hiding either kind's addressed findings.
     fn no_connect_rows(&self, report: &Report) -> Vec<Row> {
-        let components: std::collections::HashMap<String, &str> = if report.findings.is_empty() && report.markers.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            self.session.project().into_iter().flat_map(Project::components).map(|part| (part.id(), part.reference())).collect()
-        };
+        let project = self.session.project();
         let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue| {
-            let name = components.get(&target.part).copied().unwrap_or(target.part.as_str());
+            let name = project.and_then(|p| component_reference(p, &target.part)).unwrap_or(target.part.as_str());
             Row {
                 target: Attachment::Pin(target.clone()),
                 label: format!("{name} pin {}", target.terminal),
@@ -292,7 +320,7 @@ impl PcbApp {
         let Some(source) = self.views.active.input(&self.session) else { return };
         self.message = self.erc.start(&self.session).err();
         if self.message.is_none() {
-            self.dialog = Dialog::NoConnects(Box::new(Inspection { source }));
+            self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
         }
     }
 
@@ -315,7 +343,20 @@ impl PcbApp {
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
         let report_revision = ran.as_ref().map(|(ran, _)| ran.revision);
         let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
-        let rows = report.map(|report| self.no_connect_rows(report)).unwrap_or_default();
+        let rows: &[Row] = match (ran.as_ref().filter(|_| current), report) {
+            (Some((ran, _)), Some(report)) => {
+                let reuse = inspection.cached.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.report, ran));
+                if !reuse {
+                    let rows = self.no_connect_rows(report);
+                    inspection.cached = Some(CachedRows { report: Arc::clone(ran), rows });
+                }
+                inspection.cached.as_ref().map_or(&[][..], |cached| cached.rows.as_slice())
+            }
+            _ => {
+                inspection.cached = None;
+                &[]
+            }
+        };
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
         let pending = self.erc.pending();
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {

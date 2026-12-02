@@ -116,7 +116,7 @@ fn close_button_cancels_rerun_keeps_previous_report_and_clears_notice_on_close()
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(h.state().erc.notice().is_none(), "closing clears the one-shot cancel notice");
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
     assert!(h.query_by_label("Check canceled").is_none());
 }

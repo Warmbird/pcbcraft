@@ -3648,6 +3648,12 @@ impl Project {
         self.components.get(&symbol.component)
     }
 
+    /// Resolve a stable logical component ID in this snapshot using the component map.
+    pub fn component_by_id(&self, id: &str) -> Option<&PartInstance> {
+        let id = schematic::wiring::parse_id(id, "component-")?;
+        self.components.get(&id)
+    }
+
     /// Retire live parts through the board's accepted-state policy. Last visible
     /// shared fields become retained display metadata; package/terminal and
     /// connection acceptance remain unchanged until a reviewed update. Refuse
