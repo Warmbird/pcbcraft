@@ -141,14 +141,20 @@ fn headless_and_live_mcp_match_numeric_surface_microstrip() -> Result<(), Box<dy
     value["stackup"]["strata"][1]["construction"] = json!(Construction::Core { material: Some(reference), glass_construction: None });
     session.apply(SET_BOARD_SETUP, &json!({"setup":value,"expected_revision":session.revision()}))?;
     let snapshot = session.snapshot().ok_or("missing snapshot before calculation")?;
+    let live_before = session.inspect();
+    let (live_rev, live_root) = (session.revision(), session.history_root_revision());
     let mut live = OpenEditor(session);
     let args = json!({"command":CALCULATE_IMPEDANCE,"params":params,"inspect":false});
     let live_reply = call_editor(&mut live, &json!({"method":"engine.execute","params":args}))?;
+    assert_eq!(live.0.inspect(), live_before);
+    assert_eq!((live.0.revision(), live.0.history_root_revision()), (live_rev, live_root));
     assert!(std::sync::Arc::ptr_eq(&snapshot, &live.0.snapshot().ok_or("missing snapshot after calculation")?));
     let mut headless = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(snapshot))));
+    let headless_before = body(&call(&mut headless, "inspect_project", json!({})));
     let result = call(&mut headless, "execute", args);
     assert_ne!(result["isError"], true, "{result}");
     let headless_reply = body(&result);
+    assert_eq!(body(&call(&mut headless, "inspect_project", json!({}))), headless_before);
     // A new headless session and the edited live session have different revision counters.
     assert_eq!(headless_reply["impedance"], live_reply["impedance"]);
     let estimate = &headless_reply["impedance"];

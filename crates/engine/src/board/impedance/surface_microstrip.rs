@@ -119,7 +119,7 @@ impl Microstrip {
         Ok(Self { height_nm, t_over_h: thickness as f64 / height_nm as f64, dk: f64::from(inputs.dk_millionths) / 1e6 })
     }
 
-    /// Intersect the physical width limits with the command's `RuleLength` ceiling.
+    /// Intersect the physical width limits with the command's `ImpedanceLength` ceiling.
     fn width_bounds(&self) -> (i64, i64) {
         let h = i128::from(self.height_nm);
         let low = ((h + WIDTH_LIMIT_SCALE - 1) / WIDTH_LIMIT_SCALE) as i64;
@@ -141,6 +141,9 @@ impl Microstrip {
             }
             CalculationMode::InverseWidth => {
                 let target = inputs.target_z0_milliohm.ok_or(Refusal::NotApplicable("missing target impedance"))? as f64 / 1_000.0;
+                if low > high || !corrected_in_range(low) {
+                    return Err(Refusal::OutOfRange("width / height or corrected width / height is outside the model range"));
+                }
                 let high = last_true_width(low, high, corrected_in_range);
                 self.solve_width(low, high, target)
             }
