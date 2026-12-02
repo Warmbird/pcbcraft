@@ -1,6 +1,7 @@
 //! Revision-bound class dialog; it submits the same catalog transactions as MCP.
 
 use super::{choice_label, choices, chooser};
+use crate::board_drc::jobs;
 use pcbcraft_chrome::{automation, catalog, controls, properties, shell};
 use pcbcraft_engine::{Project, Session, net_classes, nets};
 use serde_json::{Value, json};
@@ -32,6 +33,7 @@ pub(super) struct ClassEdit {
     net_classes: Vec<choices::Entry>,
     member_entries_filter: Option<String>,
     filtered_members: Vec<choices::Entry>,
+    preparation: jobs::Queue<net_classes::PairClassEditJob>,
     error: Option<String>,
 }
 
@@ -129,6 +131,11 @@ impl ClassEdit {
         self.member_entries_filter = Some(self.filter.clone());
     }
 
+    /// Whether an off-thread capacity check and candidate preparation job is still running.
+    pub(super) fn busy(&self) -> bool {
+        self.preparation.busy()
+    }
+
     /// Keep unsaved fields until Save or explicit discard, and refuse to write from a stale view.
     pub(super) fn show(
         &mut self,
@@ -144,13 +151,17 @@ impl ClassEdit {
         let mut remove = false;
         let mut back = false;
         let mut discard = false;
+        let preparing = self.preparation.busy();
         let dirty = self.changed(project);
-        let action = catalog::settings_form(ctx, "Differential pair classes", "Save pair class", current && dirty, |ui| {
+        let action = catalog::settings_form(ctx, "Differential pair classes", "Save pair class", current && !preparing && dirty, |ui| {
             if !current {
                 ui.label(shell::error("The project or view changed. Close and reopen Differential pairs."));
             }
             if let Some(error) = &self.error {
                 ui.label(shell::error(error));
+            }
+            if preparing && current {
+                ui.label("Checking native document capacity…");
             }
             egui::ScrollArea::vertical().id_salt("pair_class_form").auto_shrink([false, false]).show(ui, |ui| {
                 pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
@@ -160,11 +171,11 @@ impl ClassEdit {
                     } else {
                         "Discard your changes to leave this stale draft."
                     });
-                    let discard_button = controls::button(ui, "Discard class changes");
+                    let discard_button = ui.add_enabled_ui(!preparing, |ui| controls::button(ui, "Discard class changes")).inner;
                     automation::publish(ui, &discard_button, format!("{scope}:discard"));
                     discard = discard_button.clicked();
                 }
-                ui.add_enabled_ui(current, |ui| {
+                ui.add_enabled_ui(current && !preparing, |ui| {
                     let class_filter = controls::search(
                         ui,
                         ui.scope_id().with("class_filter"),
@@ -177,13 +188,29 @@ impl ClassEdit {
                     let class_label =
                         Self::saved_class(project, self.id).map_or_else(|| "New class".into(), |class| choice_label(&class.name, class.id));
                     ui.add_enabled_ui(!dirty, |ui| {
-                        chooser(ui, "Existing pair class", &format!("{scope}:class"), &class_label, &self.existing_classes, &mut select);
+                        chooser(
+                            ui,
+                            "Existing pair class",
+                            &format!("{scope}:class"),
+                            &class_label,
+                            &self.existing_classes,
+                            &mut select,
+                            "Filter classes",
+                        );
                     });
                     let net_label = self
                         .net_class
                         .and_then(|id| project.net_classes().get(id))
                         .map_or_else(|| "No net-class reference".into(), |class| choice_label(&class.name, class.id));
-                    chooser(ui, "Referenced net class", &format!("{scope}:net_class"), &net_label, &self.net_classes, &mut self.net_class);
+                    chooser(
+                        ui,
+                        "Referenced net class",
+                        &format!("{scope}:net_class"),
+                        &net_label,
+                        &self.net_classes,
+                        &mut self.net_class,
+                        "Filter classes",
+                    );
                     if self.net_class.is_some() {
                         let clear = controls::button(ui, "Clear net-class reference");
                         automation::publish(ui, &clear, format!("{scope}:clear_net_class"));
@@ -216,7 +243,7 @@ impl ClassEdit {
                     ui.label("Leave a dimension empty to give it no value. Classes do not affect routing.");
                     self.show_members(ui, project, scope);
                 });
-                let back_button = ui.add_enabled_ui(!dirty, |ui| controls::button(ui, "Back to pairs")).inner;
+                let back_button = ui.add_enabled_ui(!dirty && !preparing, |ui| controls::button(ui, "Back to pairs")).inner;
                 automation::publish(ui, &back_button, format!("{scope}:back"));
                 back = back_button.clicked();
             });
@@ -224,15 +251,40 @@ impl ClassEdit {
         // Recheck after rendering: a draft field and a navigation action can be delivered
         // in the same frame, before the disabled states reflect the edit.
         let dirty = self.changed(project);
-        if discard {
-            self.select(project, self.id);
-        } else if (action.close || back) && !dirty {
+        if (action.close || back) && !dirty {
+            if preparing {
+                self.preparation.cancel();
+            }
             return Outcome::Back;
+        }
+        if preparing {
+            if !current {
+                self.preparation.cancel();
+            }
+            if let Some(done) = self.preparation.poll() {
+                if current && done.source.is_current(session) {
+                    let result = done.report.and_then(|prepared| {
+                        let prepared = prepared.ok_or_else(|| "Pair-class preparation canceled".to_owned())?.map_err(|error| error.to_string())?;
+                        session.complete_pair_class_edit(prepared, false).map_err(|error| error.to_string())
+                    });
+                    match result {
+                        Ok(_) => return Outcome::Saved,
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                ctx.request_repaint();
+            }
+        } else if discard {
+            self.select(project, self.id);
         } else if current && !dirty && (new || select != self.id) {
             self.select(project, if new { None } else { select });
         } else if current && ((remove && !dirty) || (action.primary && dirty)) {
-            match self.submit(session, revision, remove && !dirty) {
-                Ok(()) => return Outcome::Saved,
+            match self.prepare(session, revision, remove && !dirty) {
+                Ok(job) => {
+                    self.error = None;
+                    self.preparation.submit(jobs::Request { id: 0, job });
+                    ctx.request_repaint();
+                }
                 Err(error) => self.error = Some(error),
             }
         }
@@ -273,7 +325,7 @@ impl ClassEdit {
         let end = (start + MEMBERS_PER_PAGE).min(count);
         for (id, label) in &self.filtered_members[start..end] {
             let mut on = self.members.contains(id);
-            if controls::named_checkbox(ui, &mut on, label.as_ref(), format!("{scope}:member:{id}")).changed() {
+            if controls::named_checkbox(ui, &mut on, label.as_ref(), format!("{scope}:member:{id}")).on_hover_text(label.as_ref()).changed() {
                 if on {
                     self.members.insert(*id);
                 } else {
@@ -283,8 +335,8 @@ impl ClassEdit {
         }
     }
 
-    /// Convert blank optional fields to omission; use typed engine checks for the transaction.
-    fn submit(&self, session: &mut Session, revision: u64, remove: bool) -> Result<(), String> {
+    /// Convert blank optional fields to omission; capture one off-thread engine preparation job.
+    fn prepare(&self, session: &Session, revision: u64, remove: bool) -> Result<net_classes::PairClassEditJob, String> {
         let id = self.id.map_or_else(nets::new_pair_id, Ok).map_err(|error| error.to_string())?;
         let mut params = json!({"class":id,"expected_revision":revision});
         let command = if remove {
@@ -314,7 +366,7 @@ impl ClassEdit {
             }
             net_classes::SET_PAIR_CLASS
         };
-        session.apply(command, &params).map(|_| ()).map_err(|error| error.to_string())
+        session.prepare_pair_class_edit(command, &params).map_err(|error| error.to_string())
     }
 
     /// Use the documented initial priority when entering from the pair dialog.

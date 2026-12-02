@@ -164,6 +164,29 @@ impl Work for pcbcraft_engine::nets::PairEditJob {
     }
 }
 
+impl Work for pcbcraft_engine::net_classes::PairClassEditJob {
+    type Output = Result<pcbcraft_engine::net_classes::PreparedPairClassEdit, pcbcraft_engine::CommandError>;
+    type Source = pcbcraft_engine::nets::PairEditSource;
+    #[cfg(any(target_arch = "wasm32", test))]
+    const BROWSER_BATCH: usize = 8;
+    fn source(&self) -> &Self::Source {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        if let Some(completed) = self.document_work_done() {
+            CheckProgress { stage: "Encoding native pair-class documents", completed, total: completed + 1 }
+        } else {
+            CheckProgress { stage: "Checking pair-class catalog capacity", completed: 0, total: 1 }
+        }
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+}
+
 impl Work for pcbcraft_engine::nets::PairProposalJob {
     type Output = Result<pcbcraft_engine::nets::PairProposal, pcbcraft_engine::CommandError>;
     type Source = pcbcraft_engine::nets::PairEditSource;

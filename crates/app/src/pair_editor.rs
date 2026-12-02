@@ -142,22 +142,23 @@ fn choice_label(name: &str, id: Uuid) -> String {
 }
 
 /// Render only the bounded page prepared outside the editor's popup code.
-fn chooser(ui: &mut egui::Ui, title: &str, handle: &str, label: &str, rows: &[choices::Entry], selected: &mut Option<Uuid>) {
+fn chooser(ui: &mut egui::Ui, title: &str, handle: &str, label: &str, rows: &[choices::Entry], selected: &mut Option<Uuid>, filter_label: &str) {
     let trigger = controls::Choice::from_id_salt(title)
         .width(ui.available_width().min(500.))
         .selected_text(label)
         .show_ui(ui, |ui| {
-            for (id, label) in rows.iter().take(50) {
-                let option = ui.selectable_value(selected, Some(*id), label.as_ref());
+            for (id, row_label) in rows.iter().take(50) {
+                let option = ui.selectable_value(selected, Some(*id), row_label.as_ref()).on_hover_text(row_label.as_ref());
                 automation::publish(ui, &option, format!("{handle}:{id}"));
             }
             if rows.len() > 50 {
-                ui.label("Use Filter choices to narrow this list.");
+                ui.label(format!("Use {filter_label} to narrow this list."));
             }
         })
         .response
         .accessible_name(title);
     automation::publish(ui, &trigger, handle);
+    trigger.on_hover_text(label);
 }
 
 impl PcbApp {
@@ -197,8 +198,18 @@ impl PcbApp {
         if !preparing && let Some(mut classes) = edit.classes.take() {
             let class_scope = format!("{scope}:classes");
             match classes.show(ctx, &edit.project, &mut self.session, edit.source.revision, current, &class_scope) {
-                classes::Outcome::Stay => edit.classes = Some(classes),
-                classes::Outcome::Back => ctx.request_repaint(),
+                classes::Outcome::Stay => {
+                    if edit.choices.busy() || classes.busy() {
+                        ctx.request_repaint_after(Duration::from_millis(8));
+                    }
+                    edit.classes = Some(classes);
+                }
+                classes::Outcome::Back => {
+                    if edit.choices.busy() {
+                        ctx.request_repaint_after(Duration::from_millis(8));
+                    }
+                    ctx.request_repaint();
+                }
                 classes::Outcome::Saved => {
                     self.file_notice = None;
                     self.message = None;
@@ -206,9 +217,6 @@ impl PcbApp {
                     self.repaint_editors(ctx);
                     return;
                 }
-            }
-            if edit.choices.busy() {
-                ctx.request_repaint_after(Duration::from_millis(8));
             }
             self.dialog = Dialog::Pairs(edit);
             return;
@@ -262,6 +270,7 @@ impl PcbApp {
                             &label,
                             pages.map_or(&[], |page| page.pairs.as_slice()),
                             &mut selected,
+                            "Filter choices",
                         );
                         if edit.selected.is_some() {
                             let new_pair = controls::button(ui, "New pair");
@@ -302,7 +311,7 @@ impl PcbApp {
                     ] {
                         ui.label(title);
                         let label = field.and_then(|id| index.as_ref()?.label(id)).unwrap_or("Choose net");
-                        chooser(ui, title, &format!("{scope}:{key}"), label, rows, field);
+                        chooser(ui, title, &format!("{scope}:{key}"), label, rows, field, "Filter choices");
                     }
                     let discard_button = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard pair changes")).inner;
                     automation::publish(ui, &discard_button, format!("{scope}:discard"));

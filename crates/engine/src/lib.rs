@@ -869,10 +869,12 @@ impl ParamKind {
             Self::IntentVersion => Err("requires authored electrical intent version 1"),
             Self::IntentTarget => nets::intent::validate_target(value),
             Self::AuthoredIntent => nets::intent::validate_intent(value),
-            Self::PairMembers => {
-                net_classes::pair_classes::parse_members(value).map(|_| ()).map_err(|_| "must contain a bounded set of unique non-nil pair UUIDs")
-            }
-            Self::PairLayerRows => net_classes::pair_classes::parse_layers(value).map(|_| ()).map_err(|_| "must contain bounded copper-layer rows"),
+            Self::PairMembers => net_classes::pair_classes::parse_members(value)
+                .map(|_| ())
+                .map_err(|_| "must contain a bounded set of unique non-nil lowercase hyphenated pair UUIDs"),
+            Self::PairLayerRows => net_classes::pair_classes::parse_layers(value)
+                .map(|_| ())
+                .map_err(|_| "must use at most 64 distinct non-nil copper layer IDs with valid dimensions"),
             Self::PairDimensions => net_classes::pair_classes::parse_dimensions(value).map(|_| ()).map_err(|_| "must contain valid pair dimensions"),
             Self::ClassPriority if value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()) => Ok(()),
             Self::ClassPriority => Err("must be an unsigned 32-bit priority"),
@@ -3254,11 +3256,16 @@ const CATALOG: &[Command] = &[
         summary: "Create or replace a class and its pair UUID membership, with optional dimensions and a net-class reference.",
         params: &[
             EXPECTED_REVISION,
-            Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "New or existing pair-class UUID" },
-            Param { name: "name", kind: ParamKind::Text, required: true, summary: "Pair-class display name" },
+            Param { name: "class", kind: ParamKind::PairId, required: true, summary: "New or existing pair-class UUID" },
+            Param {
+                name: "name",
+                kind: ParamKind::PairName,
+                required: true,
+                summary: "Trimmed nonempty pair-class display name, up to 200 characters",
+            },
             Param { name: "priority", kind: ParamKind::ClassPriority, required: true, summary: "Higher priority wins at an equal rule level" },
             Param { name: "pairs", kind: ParamKind::PairMembers, required: true, summary: "Complete set of pair UUIDs" },
-            Param { name: "net_class", kind: ParamKind::ClassId, required: false, summary: "Optional reference to an existing ordinary net class" },
+            Param { name: "net_class", kind: ParamKind::PairId, required: false, summary: "Optional reference to an existing ordinary net class" },
             Param { name: "gap_nm", kind: ParamKind::RuleLength, required: false, summary: "Minimum gap in nanometres" },
             Param { name: "width_nm", kind: ParamKind::RuleLength, required: false, summary: "Default width in nanometres" },
             Param { name: "neck_gap_nm", kind: ParamKind::RuleLength, required: false, summary: "Gap in the neck" },
@@ -3281,7 +3288,7 @@ const CATALOG: &[Command] = &[
         summary: "Remove a class without removing its pairs or member nets.",
         params: &[
             EXPECTED_REVISION,
-            Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Existing pair-class UUID" },
+            Param { name: "class", kind: ParamKind::PairId, required: true, summary: "Existing pair-class UUID" },
             PAIR_DRY_RUN,
         ],
     },
@@ -3292,7 +3299,7 @@ const CATALOG: &[Command] = &[
         params: &[
             EXPECTED_REVISION,
             PAIR_ID,
-            Param { name: "layer", kind: ParamKind::DrawingId, required: false, summary: "Current copper-layer UUID" },
+            Param { name: "layer", kind: ParamKind::PairId, required: false, summary: "Current copper-layer UUID" },
             Param {
                 name: "from_endpoint_nm",
                 kind: ParamKind::RuleLength,
@@ -4689,7 +4696,7 @@ impl Session {
         }
         if matches!(id, net_classes::SET_PAIR_CLASS | net_classes::REMOVE_PAIR_CLASS) && params["dry_run"].as_bool() == Some(true) {
             self.validate_project_command(id, params)?;
-            return self.prepare_pair_class(id, params).map(|(_, preview)| preview);
+            return self.preview_pair_class_edit(id, params);
         }
         if matches!(id, net_classes::INSPECT | net_classes::RESOLVE) {
             self.validate_project_command(id, params)?;
@@ -5121,14 +5128,7 @@ impl Session {
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;
             }
-            net_classes::SET_PAIR_CLASS | net_classes::REMOVE_PAIR_CLASS => {
-                let (candidate, _) = self.prepare_pair_class(id, params)?;
-                if params["dry_run"].as_bool() != Some(true)
-                    && let Some(candidate) = candidate
-                {
-                    self.change(candidate)?;
-                }
-            }
+            net_classes::SET_PAIR_CLASS | net_classes::REMOVE_PAIR_CLASS => self.edit_pair_class(id, params)?,
             net_classes::RESOLVE_PAIR_CLASS => {
                 self.resolve_pair_classes(params)?;
             }

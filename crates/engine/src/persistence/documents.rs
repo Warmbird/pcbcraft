@@ -2257,6 +2257,16 @@ impl DocumentsEncoder {
         }
     }
 
+    /// Completed native writer units, including work in a discarded legacy envelope.
+    pub(crate) fn work_done(&self) -> usize {
+        self.work_done
+    }
+
+    /// Whether encoding stopped because a document or the whole folder exceeded its byte cap.
+    pub(crate) fn size_limit_exceeded(&self) -> bool {
+        self.size_limit_exceeded
+    }
+
     /// Number of grouped rows checked before writing the first component.
     #[cfg(test)]
     pub(crate) fn grouped_rows_checked(&self) -> Option<usize> {

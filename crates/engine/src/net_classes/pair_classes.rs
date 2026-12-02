@@ -1,7 +1,11 @@
 //! Classes refer to differential pair records; membership never changes a pair's identity or nets.
 
 use super::{Catalog, MAX_CLASSES, validate_name};
-use crate::{CommandError, Project, Session, nets::MAX_PAIRS};
+use crate::{
+    CommandError, Project, Session,
+    nets::{MAX_PAIRS, PairEditSource},
+    persistence::{Documents, DocumentsEncoder},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -105,9 +109,32 @@ pub(super) fn nonempty_definitions<'de, D: serde::Deserializer<'de>>(de: D) -> R
     Ok(classes)
 }
 
+/// Identify commands that use the shared deferred pair-class preparation path.
+pub fn is_pair_class_edit(command: &str) -> bool {
+    matches!(command, SET_PAIR_CLASS | REMOVE_PAIR_CLASS)
+}
+
+/// Canonical lowercase hyphenated non-nil UUID schema so `uniqueItems` and `propertyNames`
+/// reject differently-cased duplicate spellings identically to runtime validation.
+fn canonical_non_nil_uuid_schema() -> Value {
+    json!({
+        "type": "string",
+        "format": "uuid",
+        "not": { "const": Uuid::nil() },
+        "minLength": 36,
+        "maxLength": 36,
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    })
+}
+
+/// Accept only the canonical lowercase 36-character hyphenated spelling of a non-nil UUID.
+fn parse_canonical_non_nil_uuid(text: &str) -> Option<Uuid> {
+    (text.len() == 36).then(|| Uuid::parse_str(text).ok()).flatten().filter(|id| !id.is_nil() && id.to_string() == text)
+}
+
 /// Independent bounded set of pair UUIDs; a class name never identifies a pair.
 pub(crate) fn members_schema() -> Value {
-    json!({"type":"array","items":{"type":"string","format":"uuid"},"maxItems":MAX_PAIRS,"uniqueItems":true})
+    json!({"type":"array","items":canonical_non_nil_uuid_schema(),"maxItems":MAX_PAIRS,"uniqueItems":true})
 }
 
 impl PairClass {
@@ -133,21 +160,26 @@ pub(crate) fn dimensions_schema() -> Value {
 
 /// Layer keys are stable copper-layer UUIDs, not display names or stack positions.
 pub(crate) fn layers_schema() -> Value {
-    json!({"type":"object","maxProperties":MAX_LAYER_ROWS,"propertyNames":{"format":"uuid"},"additionalProperties":dimensions_schema()})
+    json!({"type":"object","maxProperties":MAX_LAYER_ROWS,"propertyNames":canonical_non_nil_uuid_schema(),"additionalProperties":dimensions_schema()})
 }
 
-/// Parse a complete bounded map of layer overrides, rejecting duplicate keys and invalid rows.
+/// Parse a complete bounded map of layer overrides, rejecting duplicate, uppercase, nil and invalid rows.
 pub(crate) fn parse_layers(value: &Value) -> Result<BTreeMap<Uuid, PairDimensions>, CommandError> {
     let Some(object) = value.as_object() else {
         return Err(CommandError::InvalidParams("Layer overrides must be a JSON object.".into()));
     };
-    let layers: BTreeMap<Uuid, PairDimensions> =
-        serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-    if layers.len() != object.len() || layers.len() > MAX_LAYER_ROWS || layers.keys().any(Uuid::is_nil) {
+    if object.len() > MAX_LAYER_ROWS {
         return Err(CommandError::InvalidParams("Use at most 64 distinct non-nil copper layer IDs.".into()));
     }
-    for row in layers.values() {
-        row.validate().map_err(CommandError::InvalidParams)?;
+    let mut layers = BTreeMap::new();
+    for (key, row_value) in object {
+        let Some(id) = parse_canonical_non_nil_uuid(key) else {
+            return Err(CommandError::InvalidParams("Use at most 64 distinct non-nil copper layer IDs.".into()));
+        };
+        let row = parse_dimensions(row_value)?;
+        if layers.insert(id, row).is_some() {
+            return Err(CommandError::InvalidParams("Use at most 64 distinct non-nil copper layer IDs.".into()));
+        }
     }
     Ok(layers)
 }
@@ -159,14 +191,24 @@ pub(crate) fn parse_dimensions(value: &Value) -> Result<PairDimensions, CommandE
     Ok(dimensions)
 }
 
-/// Reject oversize, repeated or nil members without sorting away duplicates.
+/// Reject oversize, repeated, non-canonical or nil members without sorting away duplicates.
 pub(crate) fn parse_members(value: &Value) -> Result<Vec<Uuid>, CommandError> {
-    let ids: Vec<Uuid> = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-    if ids.len() > MAX_PAIRS {
+    let Some(items) = value.as_array() else {
+        return Err(CommandError::InvalidParams("Pair membership must be a JSON array.".into()));
+    };
+    if items.len() > MAX_PAIRS {
         return Err(CommandError::CapExceeded("Too many pair members.".into()));
     }
-    if ids.iter().any(Uuid::is_nil) || ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
-        return Err(CommandError::InvalidParams("Pair membership requires distinct non-nil UUIDs.".into()));
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.as_str().and_then(parse_canonical_non_nil_uuid) else {
+            return Err(CommandError::InvalidParams("Pair membership requires distinct non-nil lowercase hyphenated UUIDs.".into()));
+        };
+        if !seen.insert(id) {
+            return Err(CommandError::InvalidParams("Pair membership requires distinct non-nil lowercase hyphenated UUIDs.".into()));
+        }
+        ids.push(id);
     }
     Ok(ids)
 }
@@ -333,71 +375,264 @@ pub(crate) fn resolve_dimensions(classes: &[&PairClass], catalog: &Catalog, ctx:
         "effective_width_nm":if neck_applies(&neck_width, &width) { &neck_width } else { &width }})
 }
 
-impl Session {
-    /// Author a complete class replacement or removal. Preview returns the same validated edit
-    /// without publishing; an unchanged replacement does not consume history.
-    pub(crate) fn prepare_pair_class(&self, command: &str, params: &Value) -> Result<(Option<Project>, Value), CommandError> {
-        self.check_revision(params)?;
-        let project = self.open_project()?;
-        let id = optional_id(params, "class")?.ok_or_else(|| CommandError::InvalidParams("Missing pair class ID.".into()))?;
-        let mut catalog = (*project.net_classes).clone();
-        let before = catalog.pair_classes.binary_search_by_key(&id, |class| class.id).ok().and_then(|index| catalog.pair_classes.get(index)).cloned();
-        let after = if command == REMOVE_PAIR_CLASS {
-            if before.is_none() {
-                return Err(CommandError::NotFound("Unknown pair class.".into()));
+/// Owns a validated, size-checked pair-class candidate. Only the session can adopt it,
+/// after rechecking its captured snapshot authority.
+pub struct PreparedPairClassEdit {
+    source: PairEditSource,
+    command: &'static str,
+    params: Value,
+    replacement: Option<(Arc<Project>, u64)>,
+    preview: Value,
+}
+
+impl PreparedPairClassEdit {
+    /// Only an actual publication needs a live request commit grant; previews and no-ops do not.
+    pub fn is_effectful(&self) -> bool {
+        self.params["dry_run"].as_bool() != Some(true) && self.replacement.is_some()
+    }
+}
+
+/// Incremental native document sizing for one prepared pair-class candidate, matching `encode_documents`.
+struct PairClassDocumentProbe {
+    candidate: Arc<Project>,
+    highest: u64,
+    preview: Value,
+    encoder: Box<DocumentsEncoder>,
+    releasing: Option<Documents>,
+}
+
+/// Prepare a pair-class edit on a captured snapshot, running both general candidate preparation
+/// and exact native 16 MiB / 48 MiB document size checks in bounded, cancellable batches.
+pub struct PairClassEditJob {
+    source: PairEditSource,
+    defer_net_reconciliation: bool,
+    previous_watermark: Option<u64>,
+    revision: u64,
+    command: &'static str,
+    params: Value,
+    probe: Option<PairClassDocumentProbe>,
+    result: Option<Result<PreparedPairClassEdit, CommandError>>,
+    done: bool,
+}
+
+impl PairClassEditJob {
+    /// Snapshot authority to check while the job is pending, before dropping obsolete work.
+    pub fn source(&self) -> &PairEditSource {
+        &self.source
+    }
+
+    /// Completed native writer units after the candidate enters document sizing.
+    pub fn document_work_done(&self) -> Option<usize> {
+        self.probe.as_ref().map(|probe| probe.encoder.work_done())
+    }
+
+    /// Advance candidate preparation or one bounded batch of the native Save writer.
+    /// A zero budget performs no work. No session, history or editor state is accessed.
+    pub fn step(&mut self, records: usize) -> bool {
+        if self.done || records == 0 {
+            return self.done;
+        }
+        if let Some(result) = self.advance(records).transpose() {
+            self.done = true;
+            self.result = Some(result);
+        }
+        self.done
+    }
+
+    /// Take the terminal candidate or typed refusal once; a pending job produces no output.
+    ///
+    /// # Errors
+    /// Invalid pair-class data or native document capacity can reject the candidate.
+    pub fn take_result(&mut self) -> Result<Option<PreparedPairClassEdit>, CommandError> {
+        self.result.take().transpose()
+    }
+
+    /// Run candidate construction + `prepare_change` once, then meter native document encoding.
+    fn advance(&mut self, records: usize) -> Result<Option<PreparedPairClassEdit>, CommandError> {
+        if let Some(probe) = &mut self.probe {
+            if let Some(documents) = &mut probe.releasing {
+                for _ in 0..records {
+                    if documents.pop_first().is_none() {
+                        let probe = self.probe.take().ok_or_else(|| CommandError::Unavailable("Pair-class probe lost its candidate.".into()))?;
+                        return Ok(Some(PreparedPairClassEdit {
+                            source: self.source.clone(),
+                            command: self.command,
+                            params: std::mem::take(&mut self.params),
+                            replacement: Some((probe.candidate, probe.highest)),
+                            preview: probe.preview,
+                        }));
+                    }
+                }
+                return Ok(None);
             }
-            None
-        } else {
-            if before.is_none() && catalog.pair_classes.len() == MAX_CLASSES {
-                return Err(CommandError::CapExceeded("Pair-class catalog is full.".into()));
-            }
-            let net_class = optional_id(params, "net_class")?;
-            if net_class.is_some_and(|id| catalog.get(id).is_none()) {
-                return Err(CommandError::NotFound("Unknown referenced net class.".into()));
-            }
-            let mut pairs = parse_members(&params["pairs"])?;
-            pairs.sort_unstable();
-            Some(PairClass {
-                id,
-                name: params["name"].as_str().unwrap_or_default().into(),
-                priority: params["priority"]
-                    .as_u64()
-                    .and_then(|value| u32::try_from(value).ok())
-                    .ok_or_else(|| CommandError::InvalidParams("Priority must fit an unsigned 32-bit integer.".into()))?,
-                net_class,
-                gap_nm: params["gap_nm"].as_i64(),
-                width_nm: params["width_nm"].as_i64(),
-                neck_gap_nm: params["neck_gap_nm"].as_i64(),
-                neck_width_nm: params["neck_width_nm"].as_i64(),
-                neck_max_length_nm: params["neck_max_length_nm"].as_i64(),
-                layers: params.get("layers").map(parse_layers).transpose()?.unwrap_or_default(),
-                max_uncoupled_nm: params["max_uncoupled_nm"].as_i64(),
-                max_skew_nm: params["max_skew_nm"].as_i64(),
-                pairs,
-            })
+            return match probe.encoder.step(records) {
+                Ok(None) => Ok(None),
+                Ok(Some(documents)) => {
+                    probe.releasing = Some(documents);
+                    Ok(None)
+                }
+                Err(error) if probe.encoder.size_limit_exceeded() => Err(CommandError::CapExceeded(error)),
+                Err(error) => Err(CommandError::InvalidParams(error)),
+            };
+        }
+        let (candidate, preview) = build_pair_class_candidate(self.source.project(), self.revision, self.command, &self.params)?;
+        let Some(next) = candidate else {
+            return Ok(Some(PreparedPairClassEdit {
+                source: self.source.clone(),
+                command: self.command,
+                params: std::mem::take(&mut self.params),
+                replacement: None,
+                preview,
+            }));
         };
-        let change = json!({"revision":self.revision(),"pair_class_change":{"before":before,"after":after,"changed":before != after}});
-        if before == after {
-            return Ok((None, change));
+        let (prepared, highest) =
+            Session::prepare_change_from_snapshot(Some(self.source.project()), self.defer_net_reconciliation, next, Project::reconcile_nets)?;
+        let candidate = Project::with_allocation_watermark(Arc::new(prepared), self.previous_watermark);
+        let encoder = Box::new(DocumentsEncoder::new(candidate.clone()));
+        self.probe = Some(PairClassDocumentProbe { candidate, highest, preview, encoder, releasing: None });
+        Ok(None)
+    }
+
+    /// Headless calls have no editor frame budget or request lease to protect.
+    fn finish(mut self) -> Result<PreparedPairClassEdit, CommandError> {
+        while !self.step(256) {}
+        self.take_result()?.ok_or_else(|| CommandError::Unavailable("Pair-class preparation ended without a result.".into()))
+    }
+}
+
+/// Build and validate a pair-class catalog replacement or removal against one immutable snapshot.
+fn build_pair_class_candidate(project: &Project, revision: u64, command: &str, params: &Value) -> Result<(Option<Project>, Value), CommandError> {
+    let id = optional_id(params, "class")?.ok_or_else(|| CommandError::InvalidParams("Missing pair class ID.".into()))?;
+    let mut catalog = (*project.net_classes).clone();
+    let before = catalog.pair_classes.binary_search_by_key(&id, |class| class.id).ok().and_then(|index| catalog.pair_classes.get(index)).cloned();
+    let after = if command == REMOVE_PAIR_CLASS {
+        if before.is_none() {
+            return Err(CommandError::NotFound("Unknown pair class.".into()));
         }
-        // Replace by identity and restore canonical order; the catalog holds at most MAX_CLASSES entries.
-        catalog.pair_classes.retain(|class| class.id != id);
-        if let Some(class) = after {
-            catalog.pair_classes.push(class);
-            catalog.pair_classes.sort_unstable_by_key(|class| class.id);
+        None
+    } else {
+        if before.is_none() && catalog.pair_classes.len() == MAX_CLASSES {
+            return Err(CommandError::CapExceeded("Pair-class catalog is full.".into()));
         }
-        if catalog.pair_classes.iter().map(|class| class.pairs.len()).sum::<usize>() > MAX_MEMBERSHIPS {
-            return Err(CommandError::CapExceeded("Pair-class membership total exceeds 8192 entries.".into()));
+        let name = params["name"].as_str().ok_or_else(|| CommandError::InvalidParams("Missing pair class name.".into()))?;
+        validate_name(name).map_err(CommandError::InvalidParams)?;
+        let net_class = optional_id(params, "net_class")?;
+        if net_class.is_some_and(|id| catalog.get(id).is_none()) {
+            return Err(CommandError::NotFound("Unknown referenced net class.".into()));
         }
-        catalog.select_pair_format();
-        catalog.validate().map_err(CommandError::InvalidParams)?;
-        let mut next = if project.layout.is_none() { project.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { project.clone() };
-        if !next.has_sheet_occurrences() {
-            next = next.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
+        let mut pairs = parse_members(&params["pairs"])?;
+        pairs.sort_unstable();
+        Some(PairClass {
+            id,
+            name: name.into(),
+            priority: params["priority"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| CommandError::InvalidParams("Priority must fit an unsigned 32-bit integer.".into()))?,
+            net_class,
+            gap_nm: params["gap_nm"].as_i64(),
+            width_nm: params["width_nm"].as_i64(),
+            neck_gap_nm: params["neck_gap_nm"].as_i64(),
+            neck_width_nm: params["neck_width_nm"].as_i64(),
+            neck_max_length_nm: params["neck_max_length_nm"].as_i64(),
+            layers: params.get("layers").map(parse_layers).transpose()?.unwrap_or_default(),
+            max_uncoupled_nm: params["max_uncoupled_nm"].as_i64(),
+            max_skew_nm: params["max_skew_nm"].as_i64(),
+            pairs,
+        })
+    };
+    let change = json!({"revision":revision,"pair_class_change":{"before":before,"after":after,"changed":before != after}});
+    if before == after {
+        return Ok((None, change));
+    }
+    // Replace by identity and restore canonical order; the catalog holds at most MAX_CLASSES entries.
+    catalog.pair_classes.retain(|class| class.id != id);
+    if let Some(class) = after {
+        catalog.pair_classes.push(class);
+        catalog.pair_classes.sort_unstable_by_key(|class| class.id);
+    }
+    if catalog.pair_classes.iter().map(|class| class.pairs.len()).sum::<usize>() > MAX_MEMBERSHIPS {
+        return Err(CommandError::CapExceeded("Pair-class membership total exceeds 8192 entries.".into()));
+    }
+    catalog.select_pair_format();
+    catalog.validate().map_err(CommandError::InvalidParams)?;
+    let mut next = if project.layout.is_none() { project.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { project.clone() };
+    if !next.has_sheet_occurrences() {
+        next = next.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
+    }
+    next.net_classes = Arc::new(catalog);
+    next.validate_pair_memberships().map_err(CommandError::NotFound)?;
+    Ok((Some(next), change))
+}
+
+impl Session {
+    /// Validate command admission and retain only a shared snapshot and a small request.
+    /// Neither general edit preparation nor native document encoding runs on admission.
+    ///
+    /// # Errors
+    /// A read-only scope, stale revision, unavailable project or malformed parameters reject admission.
+    pub fn prepare_pair_class_edit(&self, command: &str, params: &Value) -> Result<PairClassEditJob, CommandError> {
+        self.authorize_command(command)?;
+        self.refuse_stale(command, params)?;
+        if !is_pair_class_edit(command) {
+            return Err(CommandError::InvalidParams("Command does not edit a differential pair class.".into()));
         }
-        next.net_classes = Arc::new(catalog);
-        next.validate_pair_memberships().map_err(CommandError::NotFound)?;
-        Ok((Some(next), change))
+        self.validate_project_command(command, params)?;
+        self.check_revision(params)?;
+        let source = PairEditSource::capture(self)?;
+        let previous_watermark = source.project().numeric_id_high_water;
+        let command = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?.id;
+        Ok(PairClassEditJob {
+            source,
+            defer_net_reconciliation: self.defer_net_reconciliation,
+            previous_watermark,
+            revision: self.revision(),
+            command,
+            params: params.clone(),
+            probe: None,
+            result: None,
+            done: false,
+        })
+    }
+
+    /// Recheck one prepared pair-class edit and either return its dry-run preview or publish it.
+    /// A live host must also recheck its request lease and UI policy, and obtain its commit
+    /// grant immediately before calling this method for an effectful edit.
+    ///
+    /// # Errors
+    /// A read-only scope returns `OutOfScope`; an edit prepared from another session or obsolete snapshot returns `StaleRevision`.
+    pub fn complete_pair_class_edit(&mut self, prepared: PreparedPairClassEdit, inspect: bool) -> Result<Value, CommandError> {
+        self.authorize_command(prepared.command)?;
+        if !prepared.source.is_current(self) {
+            return Err(CommandError::StaleRevision { current: self.revision() });
+        }
+        if prepared.params["dry_run"].as_bool() == Some(true) {
+            return Ok(prepared.preview);
+        }
+        let revision = self.revision();
+        if let Some((candidate, highest)) = prepared.replacement {
+            self.publish_validated_snapshot(candidate, highest);
+        }
+        if self.revision() != revision {
+            self.report_committed(prepared.command, &prepared.params);
+        }
+        Ok(if inspect { self.inspect() } else { json!({"revision":self.revision()}) })
+    }
+
+    /// Validate and describe a pair-class edit through the exact same path as apply, without publishing.
+    pub(crate) fn preview_pair_class_edit(&self, command: &str, params: &Value) -> Result<Value, CommandError> {
+        Ok(self.prepare_pair_class_edit(command, params)?.finish()?.preview)
+    }
+
+    /// Preserve the ordinary synchronous headless API and its observer owned by `Session::apply`.
+    pub(crate) fn edit_pair_class(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
+        let prepared = self.prepare_pair_class_edit(command, params)?.finish()?;
+        if prepared.params["dry_run"].as_bool() != Some(true)
+            && let Some((candidate, highest)) = prepared.replacement
+        {
+            self.publish_validated_snapshot(candidate, highest);
+        }
+        Ok(())
     }
 
     /// Resolve the selected relationship only. Members keep their separate net-class rules;

@@ -50,13 +50,13 @@ pub struct PairEditSource {
 
 impl PairEditSource {
     /// Capture the session identity, open snapshot and exact revision once at admission.
-    pub(super) fn capture(session: &Session) -> Result<Self, CommandError> {
+    pub(crate) fn capture(session: &Session) -> Result<Self, CommandError> {
         let project = session.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         Ok(Self { session: session.clearance_identity.clone(), project, revision: session.revision() })
     }
 
     /// Borrow the exact immutable project snapshot captured for this job.
-    pub(super) fn project(&self) -> &Arc<Project> {
+    pub(crate) fn project(&self) -> &Arc<Project> {
         &self.project
     }
 

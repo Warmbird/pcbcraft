@@ -292,11 +292,13 @@ pub(super) struct RemotePair {
 
 enum RemotePairJob {
     Edit(Box<nets::PairEditJob>),
+    ClassEdit(Box<pcbcraft_engine::net_classes::PairClassEditJob>),
     Proposal(Box<nets::PairProposalJob>),
 }
 
 enum PreparedRemotePair {
     Edit(Box<nets::PreparedPairEdit>),
+    ClassEdit(Box<pcbcraft_engine::net_classes::PreparedPairClassEdit>),
     Proposal(Box<nets::PairProposal>),
 }
 
@@ -309,6 +311,7 @@ impl jobs::Work for RemotePairJob {
     fn source(&self) -> &Self::Source {
         match self {
             Self::Edit(job) => job.source(),
+            Self::ClassEdit(job) => job.source(),
             Self::Proposal(job) => job.source(),
         }
     }
@@ -316,6 +319,7 @@ impl jobs::Work for RemotePairJob {
     fn progress(&self) -> Progress {
         match self {
             Self::Edit(job) => job.progress(),
+            Self::ClassEdit(job) => job.progress(),
             Self::Proposal(job) => job.progress(),
         }
     }
@@ -323,6 +327,7 @@ impl jobs::Work for RemotePairJob {
     fn step(&mut self, budget: usize) -> bool {
         match self {
             Self::Edit(job) => job.step(budget),
+            Self::ClassEdit(job) => job.step(budget),
             Self::Proposal(job) => job.step(budget),
         }
     }
@@ -330,6 +335,7 @@ impl jobs::Work for RemotePairJob {
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(match self {
             Self::Edit(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemotePair::Edit(Box::new(edit)))),
+            Self::ClassEdit(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemotePair::ClassEdit(Box::new(edit)))),
             Self::Proposal(job) => job.take_result().map(|proposal| proposal.map(|proposal| PreparedRemotePair::Proposal(Box::new(proposal)))),
         }
         .transpose())
@@ -673,10 +679,12 @@ impl PcbApp {
         }
     }
 
-    /// Pair edits, previews and name-based reviews must not walk graphs or drain Save inline.
+    /// Pair edits, pair-class edits, previews and name-based reviews must not walk graphs or drain Save inline.
     pub(super) fn defer_pair(&self, body: &Value) -> bool {
         body["method"] == "engine.execute"
-            && body["params"]["command"].as_str().is_some_and(|command| nets::is_pair_edit(command) || command == nets::PROPOSE_PAIRS)
+            && body["params"]["command"].as_str().is_some_and(|command| {
+                nets::is_pair_edit(command) || pcbcraft_engine::net_classes::is_pair_class_edit(command) || command == nets::PROPOSE_PAIRS
+            })
     }
 
     /// Capture the same stop flag used for ordinary queued UI input, not just the port number.
@@ -716,6 +724,11 @@ impl PcbApp {
             self.session
                 .prepare_pair_proposal(&request.body()["params"]["params"])
                 .map(|job| RemotePairJob::Proposal(Box::new(job)))
+                .map_err(Failure::from)
+        } else if pcbcraft_engine::net_classes::is_pair_class_edit(command) {
+            self.session
+                .prepare_pair_class_edit(command, &request.body()["params"]["params"])
+                .map(|job| RemotePairJob::ClassEdit(Box::new(job)))
                 .map_err(Failure::from)
         } else {
             self.session
@@ -774,6 +787,15 @@ impl PcbApp {
                                 }
                             }
                             self.session.complete_pair_edit(*edit, inspect).map_err(Failure::from)
+                        }
+                        PreparedRemotePair::ClassEdit(edit) => {
+                            if edit.is_effectful() {
+                                before_commit(&request.authority);
+                                if !request.authority.grant_commit(request.deadline) {
+                                    return Err(Failure::new(ErrorCode::Cancelled, OBSOLETE));
+                                }
+                            }
+                            self.session.complete_pair_class_edit(*edit, inspect).map_err(Failure::from)
                         }
                         PreparedRemotePair::Proposal(proposal) => Ok(json!({"revision":revision, "pair_proposal":*proposal})),
                     }

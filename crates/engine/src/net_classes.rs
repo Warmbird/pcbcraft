@@ -3,7 +3,9 @@
 mod commands;
 pub(crate) mod pair_classes;
 mod resolve;
-pub use pair_classes::{PairClass, PairDimensions, REMOVE_PAIR_CLASS, RESOLVE_PAIR_CLASS, SET_PAIR_CLASS};
+pub use pair_classes::{
+    PairClass, PairClassEditJob, PairDimensions, PreparedPairClassEdit, REMOVE_PAIR_CLASS, RESOLVE_PAIR_CLASS, SET_PAIR_CLASS, is_pair_class_edit,
+};
 #[cfg(test)]
 mod tests;
 

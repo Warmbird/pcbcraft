@@ -378,3 +378,199 @@ fn read_only_session_resolves_pair_classes_without_editing() {
     assert_eq!(reader.revision(), revision);
     assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), saved);
 }
+
+/// Pair-class preview and apply both enforce the 16 MiB native project-document byte limit
+/// through the shared incremental `PairClassEditJob`, leaving snapshot, revision, Undo/Redo
+/// stacks, and encoded bytes untouched on refusal.
+#[test]
+fn pair_class_preview_and_apply_refuse_native_project_overflow() {
+    use crate::{CommandError, persistence::MAX_DOCUMENT_BYTES, schematic::fields::Field};
+
+    let (mut session, pins) = circuit(36, false);
+    connect(&mut session, &pins[0], &pins[1]);
+    connect(&mut session, &pins[2], &pins[3]);
+    let p = promote(&mut session, &pins[0]);
+    let n = promote(&mut session, &pins[2]);
+    let pair = new_pair_id().unwrap();
+    apply(&mut session, CREATE_PAIR, json!({"pair":pair,"name":"Signal","positive":p,"negative":n}));
+    let class = Uuid::from_u128(1);
+    let edit = |name: &str| json!({"class":class,"name":name,"priority":1,"pairs":[pair]});
+    apply(&mut session, SET_PAIR_CLASS, edit("A"));
+
+    let mut project = session.project().unwrap().clone();
+    for component in Arc::make_mut(&mut project.components).values_mut() {
+        component.metadata.fields =
+            (1..=64).map(|i| (Uuid::from_u128(i).to_string(), Field { name: format!("Test field {i}"), value: String::new() })).collect();
+    }
+    let base = encode_documents(Arc::new(project.clone())).unwrap();
+    let mut padding = MAX_DOCUMENT_BYTES - base[ENTRY_POINT].len() - 32;
+    for component in Arc::make_mut(&mut project.components).values_mut() {
+        for field in component.metadata.fields.values_mut() {
+            let chunk = padding.min(2048 * 4);
+            field.value = "😀".repeat(chunk / 4);
+            field.value.push_str(["", "x", "λ", "界"][chunk % 4]);
+            padding -= chunk;
+        }
+        component.metadata.validate().unwrap();
+    }
+    assert_eq!(padding, 0);
+    let docs = encode_documents(Arc::new(project)).unwrap();
+    assert_eq!(MAX_DOCUMENT_BYTES - docs[ENTRY_POINT].len(), 32);
+    session.open_snapshot(decode_documents(&docs).unwrap());
+
+    apply(&mut session, SET_PAIR_CLASS, edit("AB"));
+    apply(&mut session, SET_PAIR_CLASS, edit("ABC"));
+    apply(&mut session, "edit.undo", json!({}));
+    let snapshot = session.snapshot().unwrap();
+    let saved = encode_documents(snapshot.clone()).unwrap();
+    let revision = session.revision();
+    let [undo, redo] = [session.undo.len(), session.redo.len()];
+    assert!(undo > 0 && redo > 0);
+
+    let mut small = edit("ABCD");
+    small["expected_revision"] = json!(revision);
+    small["dry_run"] = json!(true);
+    assert_eq!(session.execute(SET_PAIR_CLASS, &small).unwrap()["pair_class_change"]["changed"], true);
+
+    let mut large = edit(&"😀".repeat(200));
+    large["expected_revision"] = json!(revision);
+    let error = session.apply(SET_PAIR_CLASS, &large).unwrap_err();
+    assert!(matches!(&error, CommandError::CapExceeded(message) if message.contains("size limit")), "{error:?}");
+    large["dry_run"] = json!(true);
+    assert_eq!(session.execute(SET_PAIR_CLASS, &large).unwrap_err(), error);
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
+    assert_eq!([session.undo.len(), session.redo.len()], [undo, redo]);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+
+    // An incremental job prepared at this revision steps across bounded batches and is refused
+    // as stale once redo advances the session.
+    let mut prepared_params = edit("ABD");
+    prepared_params["expected_revision"] = json!(revision);
+    let mut job = session.prepare_pair_class_edit(SET_PAIR_CLASS, &prepared_params).unwrap();
+    assert!(job.document_work_done().is_none());
+    assert!(!job.step(1));
+    assert!(job.document_work_done().is_some());
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    assert!(prepared.is_effectful());
+
+    apply(&mut session, "edit.redo", json!({}));
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].name, "ABC");
+    assert!(matches!(session.complete_pair_class_edit(prepared, false), Err(CommandError::StaleRevision { .. })));
+    assert!(encode_documents(session.snapshot().unwrap()).is_ok());
+}
+
+/// Published pair-class schemas and runtime validation agree on name trimming/length/controls,
+/// non-nil hyphenated UUIDs, and lowercase-canonical unique keys in `pairs` and `layers`.
+#[test]
+fn pair_class_command_schemas_match_runtime_validation() {
+    let described: Vec<Value> = crate::catalog().iter().map(crate::Command::to_json).collect();
+    let schema_of = |id: &str| described.iter().find(|entry| entry["id"] == id).unwrap()["params"]["properties"].clone();
+    let set_props = schema_of(SET_PAIR_CLASS);
+    let remove_props = schema_of(REMOVE_PAIR_CLASS);
+    let resolve_props = schema_of(RESOLVE_PAIR_CLASS);
+
+    let nil = Uuid::nil().to_string();
+    for field in [&set_props["class"], &set_props["net_class"], &remove_props["class"], &resolve_props["pair"], &resolve_props["layer"]] {
+        assert_eq!(field["minLength"], 36);
+        assert_eq!(field["maxLength"], 36);
+        assert_eq!(field["not"]["const"], nil);
+        assert_eq!(field["pattern"], "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$");
+    }
+    assert_eq!(set_props["name"]["minLength"], 1);
+    assert_eq!(set_props["name"]["maxLength"], 200);
+    assert!(set_props["name"]["not"]["pattern"].is_string());
+    for canonical in [&set_props["pairs"]["items"], &set_props["layers"]["propertyNames"]] {
+        assert_eq!(canonical["minLength"], 36);
+        assert_eq!(canonical["maxLength"], 36);
+        assert_eq!(canonical["not"]["const"], nil);
+        assert_eq!(canonical["pattern"], "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
+    }
+
+    let (mut session, pair) = fixture(false);
+    let rev = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    let class = Uuid::from_u128(1);
+    let layer = Uuid::from_u128(0xabc);
+    let invalid_set_cases = vec![
+        json!({"class":class,"name":"","priority":0,"pairs":[pair]}),
+        json!({"class":class,"name":" Leading","priority":0,"pairs":[pair]}),
+        json!({"class":class,"name":"Trailing ","priority":0,"pairs":[pair]}),
+        json!({"class":class,"name":"Tab\tName","priority":0,"pairs":[pair]}),
+        json!({"class":class,"name":"x".repeat(201),"priority":0,"pairs":[pair]}),
+        json!({"class":Uuid::nil(),"name":"Lane","priority":0,"pairs":[pair]}),
+        json!({"class":class.simple().to_string(),"name":"Lane","priority":0,"pairs":[pair]}),
+        json!({"class":class,"name":"Lane","priority":0,"net_class":Uuid::nil(),"pairs":[pair]}),
+        json!({"class":class,"name":"Lane","priority":0,"pairs":[Uuid::nil()]}),
+        json!({"class":class,"name":"Lane","priority":0,"pairs":[pair.simple().to_string()]}),
+        json!({"class":class,"name":"Lane","priority":0,"pairs":[pair.to_string().to_uppercase()]}),
+        json!({"class":class,"name":"Lane","priority":0,"pairs":[pair.to_string(), pair.to_string().to_uppercase()]}),
+        json!({"class":class,"name":"Lane","priority":0,"pairs":[pair],"layers":{(Uuid::nil().to_string()):{"gap_nm":150000}}}),
+        json!({"class":class,"name":"Lane","priority":0,"pairs":[pair],"layers":{(layer.simple().to_string()):{"gap_nm":150000}}}),
+        json!({"class":class,"name":"Lane","priority":0,"pairs":[pair],"layers":{(layer.to_string().to_uppercase()):{"gap_nm":150000}}}),
+    ];
+    for mut params in invalid_set_cases {
+        params["expected_revision"] = json!(rev);
+        assert!(session.apply(SET_PAIR_CLASS, &params).is_err(), "apply accepted invalid set params: {params}");
+        params["dry_run"] = json!(true);
+        assert!(session.execute(SET_PAIR_CLASS, &params).is_err(), "preview accepted invalid set params: {params}");
+    }
+    for mut params in [json!({"class":Uuid::nil()}), json!({"class":class.simple().to_string()})] {
+        params["expected_revision"] = json!(rev);
+        assert!(session.apply(REMOVE_PAIR_CLASS, &params).is_err(), "apply accepted invalid remove params: {params}");
+        params["dry_run"] = json!(true);
+        assert!(session.execute(REMOVE_PAIR_CLASS, &params).is_err(), "preview accepted invalid remove params: {params}");
+    }
+    for mut params in [
+        json!({"pair":Uuid::nil()}),
+        json!({"pair":pair.simple().to_string()}),
+        json!({"pair":pair,"layer":Uuid::nil()}),
+        json!({"pair":pair,"layer":layer.simple().to_string()}),
+    ] {
+        params["expected_revision"] = json!(rev);
+        assert!(session.execute(RESOLVE_PAIR_CLASS, &params).is_err(), "resolve accepted invalid params: {params}");
+    }
+    assert_eq!(session.revision(), rev);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
+}
+
+/// Removing an ordinary net class with explicit `rebind` rewrites referencing pair classes
+/// atomically, updates resolved fallback dimensions, round-trips native docs, and restores
+/// the original reference and bytes on Undo.
+#[test]
+fn net_class_remove_rebind_updates_pair_class_reference_and_undoes() {
+    let (mut session, pair) = fixture(true);
+    apply(&mut session, net_classes::CREATE, json!({"name":"OldClass","rules":{"preferred_track_width_nm":160_000}}));
+    apply(&mut session, net_classes::CREATE, json!({"name":"NewClass","rules":{"preferred_track_width_nm":220_000}}));
+    let defs = &session.project().unwrap().net_classes().definitions;
+    let old_class = defs.iter().find(|class| class.name == "OldClass").unwrap().id;
+    let new_class = defs.iter().find(|class| class.name == "NewClass").unwrap().id;
+    let pair_class = Uuid::from_u128(1);
+    apply(&mut session, SET_PAIR_CLASS, json!({"class":pair_class,"name":"USB","priority":1,"net_class":old_class,"pairs":[pair]}));
+
+    let before_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let before_res = resolve(&mut session, pair, json!({}));
+    assert_eq!(before_res["classes"][0]["net_class"], json!(old_class));
+    assert_eq!(before_res["width_nm"]["value_nm"], 160_000);
+    assert_eq!(before_res["width_nm"]["source"], "net_class");
+    assert_eq!(before_res["width_nm"]["winner"], json!(old_class));
+
+    apply(&mut session, net_classes::REMOVE, json!({"class":old_class,"rebind":new_class}));
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].net_class, Some(new_class));
+    let after_res = resolve(&mut session, pair, json!({}));
+    assert_eq!(after_res["classes"][0]["net_class"], json!(new_class));
+    assert_eq!(after_res["width_nm"]["value_nm"], 220_000);
+    assert_eq!(after_res["width_nm"]["source"], "net_class");
+    assert_eq!(after_res["width_nm"]["winner"], json!(new_class));
+
+    let rebound_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&rebound_docs).unwrap()).unwrap(), rebound_docs);
+
+    apply(&mut session, "edit.undo", json!({}));
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].net_class, Some(old_class));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_docs);
+    let undone_res = resolve(&mut session, pair, json!({}));
+    assert_eq!(undone_res["width_nm"]["value_nm"], 160_000);
+    assert_eq!(undone_res["width_nm"]["winner"], json!(old_class));
+}

@@ -671,7 +671,9 @@ fn pair_class_form_matches_live_mcp_catalog_bytes() {
     h.run();
     h.get_by_role_and_label(egui::Role::CheckBox, &choice_label("Data", pair)).click();
     h.run();
+    let before_save = h.state().session.revision();
     click(&mut h, "Save pair class");
+    wait_for_pair(&mut h, before_save + 1).unwrap();
     let id = h.state().session.project().unwrap().net_classes().pair_classes[0].id;
     mcp(&mut live, pcbcraft_engine::net_classes::SET_PAIR_CLASS, json!({"class":id,"name":"Differential signals","priority":0,"pairs":[pair]}))
         .unwrap();
@@ -728,6 +730,7 @@ fn pair_class_draft_survives_attempts_to_switch_start_or_remove() {
         assert!(h.get_by_role_and_label(role, label).accesskit_node().is_disabled(), "{label}");
     }
     click(&mut h, "Save pair class");
+    wait_for_pair(&mut h, revision + 1).unwrap();
     let classes = &h.state().session.project().unwrap().net_classes().pair_classes;
     assert_eq!(h.state().session.revision(), revision + 1);
     assert_eq!(classes[0].id, a);
@@ -735,6 +738,46 @@ fn pair_class_draft_survives_attempts_to_switch_start_or_remove() {
     assert_eq!(classes[0].gap_nm, None);
     assert_eq!(classes[1].id, b);
     assert_eq!(classes[1].gap_nm, Some(120000));
+}
+
+/// When more than 50 pair classes exist, the chooser truncation hint names `Filter classes`
+/// (the actual filter input on this dialog), and deferred pair-class preparation surfaces
+/// validation refusals off the UI thread without mutating revision.
+#[test]
+fn pair_class_chooser_truncation_names_class_filter_and_deferred_save_reports_errors() {
+    let (mut h, choices) = fixture().unwrap();
+    let _pair = seed_pair(h.state_mut(), &choices).unwrap();
+    for index in 1_u128..=51 {
+        mcp(
+            h.state_mut(),
+            pcbcraft_engine::net_classes::SET_PAIR_CLASS,
+            json!({"class":Uuid::from_u128(index),"name":format!("Class {index:02}"),"priority":0,"pairs":[]}),
+        )
+        .unwrap();
+    }
+    let revision = h.state().session.revision();
+    open(&mut h);
+    click(&mut h, "Pair classes…");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Existing pair class").click();
+    h.run();
+    h.get_by_label("Use Filter classes to narrow this list.");
+    assert!(h.query_by_label("Use Filter choices to narrow this list.").is_none());
+    h.get_by_role_and_label(egui::Role::ComboBox, "Existing pair class").click();
+    h.run();
+
+    h.get_by_role_and_label(egui::Role::TextInput, "Pair-class name").click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Pair-class name").type_text(" leading");
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, "Save pair class").click();
+    for _ in 0..64 {
+        h.step();
+        if h.query_by_label("Class name must contain 1–200 trimmed characters without control characters.").is_some() {
+            break;
+        }
+    }
+    h.get_by_label("Class name must contain 1–200 trimmed characters without control characters.");
+    assert_eq!(h.state().session.revision(), revision);
 }
 
 /// Live MCP respects modal ownership. If the session revision changes independently, the open

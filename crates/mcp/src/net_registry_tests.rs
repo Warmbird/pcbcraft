@@ -817,6 +817,96 @@ fn pair_proposal_shares_live_headless_and_read_only_mcp_behavior() {
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
 }
 
+/// Pair-class commands appear in live and headless catalogs, share dry-run preview, apply,
+/// resolution, modal refusal, ReadOnly out-of-scope refusal, and Undo parity across MCP clients.
+#[test]
+fn pair_class_commands_share_live_headless_and_read_only_mcp_behavior() {
+    use pcbcraft_engine::{SessionScope, net_classes, net_labels, persistence::encode_documents};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({}));
+    for (index, name) in ["SIG_P", "SIG_N"].into_iter().enumerate() {
+        apply(&mut setup, net_labels::ADD, json!({"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":0}));
+        let id = setup.project().unwrap().net_labels().last().unwrap().object_id();
+        apply(&mut setup, nets::PROMOTE, json!({"anchor":{"net_label":id}}));
+    }
+    let ids: Vec<Value> = setup.project().unwrap().inspect_net_registry().unwrap()["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|net| net["id"].is_string().then(|| net["id"].clone()))
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let pair = nets::new_pair_id().unwrap();
+    apply(&mut setup, nets::CREATE_PAIR, json!({"pair":pair,"name":"SIG","positive":ids[0],"negative":ids[1]}));
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut read_only = Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()));
+    let mut live_session = Session::default();
+    live_session.open_snapshot(snapshot.clone());
+    let revision = live_session.revision();
+    let mut editor = OpenEditor { session: live_session, blocked: false };
+
+    let live_commands = call_editor(&mut editor, &json!({"method":"engine.commands","params":{}})).unwrap();
+    let headless_commands = headless.call("engine.commands", json!({})).unwrap();
+    for command in [net_classes::SET_PAIR_CLASS, net_classes::REMOVE_PAIR_CLASS, net_classes::RESOLVE_PAIR_CLASS] {
+        assert!(live_commands.as_array().unwrap().iter().any(|c| c["id"] == command), "live missing {command}");
+        assert!(headless_commands.as_array().unwrap().iter().any(|c| c["id"] == command), "headless missing {command}");
+    }
+
+    let class = nets::new_pair_id().unwrap();
+    let preview = json!({
+        "command": net_classes::SET_PAIR_CLASS,
+        "inspect": false,
+        "params": {"class":class,"name":"Fast","priority":2,"gap_nm":180_000,"pairs":[pair],"expected_revision":revision,"dry_run":true}
+    });
+    let live_preview = call_editor(&mut editor, &json!({"method":"engine.execute","params":preview})).unwrap();
+    assert_eq!(live_preview, headless.call("engine.execute", preview.clone()).unwrap());
+    assert_eq!(live_preview["pair_class_change"]["changed"], true);
+    assert_eq!(editor.session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    assert_eq!(read_only.call("engine.execute", preview).unwrap_err().code(), "out_of_scope");
+
+    let set_edit = json!({
+        "command": net_classes::SET_PAIR_CLASS,
+        "inspect": false,
+        "params": {"class":class,"name":"Fast","priority":2,"gap_nm":180_000,"pairs":[pair],"expected_revision":revision}
+    });
+    editor.blocked = true;
+    assert_eq!(call_editor(&mut editor, &json!({"method":"engine.execute","params":set_edit})).unwrap_err().code(), "unavailable");
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    editor.blocked = false;
+
+    let live_set = call_editor(&mut editor, &json!({"method":"engine.execute","params":set_edit})).unwrap();
+    assert_eq!(live_set, headless.call("engine.execute", set_edit).unwrap());
+    let after_set = editor.session.snapshot().unwrap();
+    let after_set_rev = editor.session.revision();
+    let mut read_only = Headless::with_scope(SessionScope::ReadOnly, Some(after_set.clone()));
+    for inspect in [false, true] {
+        let resolve = json!({
+            "command": net_classes::RESOLVE_PAIR_CLASS,
+            "inspect": inspect,
+            "params": {"pair":pair,"expected_revision":after_set_rev}
+        });
+        let live_res = call_editor(&mut editor, &json!({"method":"engine.execute","params":resolve})).unwrap();
+        assert_eq!(live_res, headless.call("engine.execute", resolve.clone()).unwrap());
+        assert_eq!(live_res, read_only.call("engine.execute", resolve).unwrap());
+        assert_eq!(live_res["pair_class_resolution"]["gap_nm"]["value_nm"], 180_000);
+        assert_eq!(live_res["project"].is_object(), inspect);
+    }
+
+    let remove_edit = json!({
+        "command": net_classes::REMOVE_PAIR_CLASS,
+        "inspect": false,
+        "params": {"class":class,"expected_revision":after_set_rev}
+    });
+    assert_eq!(read_only.call("engine.execute", remove_edit.clone()).unwrap_err().code(), "out_of_scope");
+    let live_remove = call_editor(&mut editor, &json!({"method":"engine.execute","params":remove_edit})).unwrap();
+    assert_eq!(live_remove, headless.call("engine.execute", remove_edit).unwrap());
+    assert_eq!(encode_documents(editor.session.snapshot().unwrap()).unwrap(), encode_documents(snapshot).unwrap());
+    call_editor(&mut editor, &json!({"method":"engine.execute","params":{"command":"edit.undo","params":{}}})).unwrap();
+    assert_eq!(encode_documents(editor.session.snapshot().unwrap()).unwrap(), encode_documents(after_set).unwrap());
+}
+
 /// Track capacity reports the same per-segment result through live and headless
 /// dispatch, including a net whose board presence is an explicit via assignment,
 /// and keeps its report when full inspection is suppressed.
