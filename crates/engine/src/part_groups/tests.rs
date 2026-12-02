@@ -43,7 +43,8 @@ fn parts(count: usize, board: bool) -> (Session, Vec<String>) {
     let mut session = Session::default();
     apply(&mut session, "project.new", json!({"create_board":board}));
     for index in 0..count {
-        apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":index as i64*25_400_000,"y_nm":0}));
+        let (col, row) = (index % 32, index / 32);
+        apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":col as i64*25_400_000,"y_nm":row as i64*25_400_000}));
     }
     let part_instances = session.project().unwrap().part_instance_addresses().collect();
     (session, part_instances)

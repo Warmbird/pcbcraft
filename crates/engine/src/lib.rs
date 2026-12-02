@@ -537,12 +537,18 @@ impl ParamKind {
                 "maxLength": glob::MAX_PATTERN_CHARS,
                 "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
             }),
-            Self::PartFieldName => json!({
-                "type": "string",
-                "minLength": 1,
-                "maxLength": part_groups::MAX_FIELD_NAME_CHARS,
-                "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?$",
-            }),
+            Self::PartFieldName => {
+                // Rust trim uses Unicode White_Space; ECMAScript \s also includes U+FEFF.
+                let controls = r"\u0000-\u001f\u007f-\u009f";
+                let spaces = r"\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000";
+                let edge = format!("[^{controls}{spaces}]");
+                json!({
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": part_groups::MAX_FIELD_NAME_CHARS,
+                    "pattern": format!("^{edge}(?:[^{controls}]*{edge})?$"),
+                })
+            }
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
             Self::PartIds => {

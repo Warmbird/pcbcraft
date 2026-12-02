@@ -172,21 +172,33 @@ fn malformed_filters_and_missing_projects_are_refused() {
 }
 
 /// Edge cases: empty field values, literal whitespace in patterns, Unicode single-char `?`,
-/// non-matching built-in Reference/Value, repeated field names on one part, and deleted parts.
+/// non-matching built-in Reference/Value, rejected duplicate field names and deleted parts.
 #[test]
 fn field_filter_edge_cases_and_deleted_parts() {
     let (mut s, p) = parts(3, false);
     set_fields(&mut s, &p[0], &[("Note", ""), ("Resistance", "10Ω"), ("Space", " HV ")]);
     set_fields(&mut s, &p[1], &[("Note", "ok"), ("Resistance", "100Ω"), ("Space", "HV")]);
-    // Give p[2] two optional fields with the same name ("Tag") in deterministic BTreeMap key order.
+    // A case-folded duplicate cannot reach the preview: the field edit itself must refuse it.
+    set_fields(&mut s, &p[2], &[("Tag", "alpha")]);
     {
         let project = s.project().unwrap();
         let symbol = project.symbols().iter().find(|sym| sym.component_id() == p[2]).unwrap().id();
         let part = project.components().find(|part| part.id() == p[2]).unwrap();
         let (reference, value, mut metadata) = (part.reference().to_owned(), part.value().to_owned(), part.metadata.clone());
-        metadata.fields.insert("a-first".into(), crate::schematic::fields::Field { name: "Tag".into(), value: "alpha".into() });
-        metadata.fields.insert("b-second".into(), crate::schematic::fields::Field { name: "Tag".into(), value: "beta".into() });
-        apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":value,"metadata":metadata}));
+        metadata
+            .fields
+            .insert(crate::schematic::fields::new_id().unwrap(), crate::schematic::fields::Field { name: "tag".into(), value: "beta".into() });
+        let before = s.snapshot().unwrap();
+        let state = (s.revision(), s.undo.len(), s.redo.len());
+        refuse(
+            &mut s,
+            crate::SET_SYMBOL_FIELDS,
+            json!({"symbol":symbol,"reference":reference,"value":value,"metadata":metadata}),
+            InvalidParams,
+            "field names must be unique",
+        );
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!((s.revision(), s.undo.len(), s.redo.len()), state);
     }
 
     // Empty field value matches `*`, not `?`.
@@ -213,11 +225,8 @@ fn field_filter_edge_cases_and_deleted_parts() {
     assert_eq!(s.execute(FIND_GROUP_CANDIDATES, &json!({"field":"Reference","pattern":"*"})).unwrap()["candidates"], json!([]));
     assert_eq!(s.execute(FIND_GROUP_CANDIDATES, &json!({"field":"Value","pattern":"*"})).unwrap()["candidates"], json!([]));
 
-    // Repeated field name: any matching copy matches; when both match, BTreeMap key order wins.
-    let beta = s.execute(FIND_GROUP_CANDIDATES, &json!({"field":"Tag","pattern":"b*"})).unwrap();
-    assert_eq!(beta["candidates"], json!([{"part_instance":p[2],"value":"beta","groups":[]}]));
-    let both = s.execute(FIND_GROUP_CANDIDATES, &json!({"field":"Tag","pattern":"*"})).unwrap();
-    assert_eq!(both["candidates"], json!([{"part_instance":p[2],"value":"alpha","groups":[]}]));
+    let tag = s.execute(FIND_GROUP_CANDIDATES, &json!({"field":"Tag","pattern":"*"})).unwrap();
+    assert_eq!(tag["candidates"], json!([{"part_instance":p[2],"value":"alpha","groups":[]}]));
 
     // Deleting a part instance removes it from subsequent candidate previews.
     let sym0 = s.project().unwrap().symbols().iter().find(|sym| sym.component_id() == p[0]).unwrap().id();
@@ -226,36 +235,33 @@ fn field_filter_edge_cases_and_deleted_parts() {
     assert_eq!(after_delete["candidates"], json!([{"part_instance":p[1],"value":"ok","groups":[]}]));
 }
 
-/// Previewing 1,000 part instances with fields and group memberships stays fast and linear even
-/// on a worst-case 200-character alternating-star pattern.
+/// A prefix selects one hundred of a thousand rows; an alternating-star pattern at the length
+/// limit consumes the full shared suffix on every row and returns the complete selection.
 #[test]
 fn field_filter_preview_scales_on_thousand_parts() {
     let (mut s, p) = parts(1_000, false);
     let grp = create(&mut s, "High voltage");
+    let suffix = "a".repeat(crate::glob::MAX_PATTERN_CHARS / 2);
     for (idx, part_id) in p.iter().enumerate() {
-        set_fields(&mut s, part_id, &[("Rating", &format!("HV_{idx:04}"))]);
+        set_fields(&mut s, part_id, &[("Rating", &format!("HV_{idx:04}{suffix}"))]);
         if idx % 10 == 0 {
             apply(&mut s, SET_GROUPS, json!({"part_instance":part_id,"groups":[grp]}));
         }
     }
     let before = s.snapshot().unwrap();
     let rev = s.revision();
-    let start_prefix = std::time::Instant::now();
     let prefix = s.execute(FIND_GROUP_CANDIDATES, &json!({"field":"Rating","pattern":"HV_05*"})).unwrap();
-    let prefix_us = start_prefix.elapsed().as_micros();
     let rows = prefix["candidates"].as_array().unwrap();
     assert_eq!(rows.len(), 100);
-    assert_eq!(rows[0]["value"], json!("HV_0500"));
+    assert_eq!(rows[0]["value"], json!(format!("HV_0500{suffix}")));
     assert_eq!(rows[0]["groups"], json!([grp]));
-    assert_eq!(rows[99]["value"], json!("HV_0599"));
+    assert_eq!(rows[99]["value"], json!(format!("HV_0599{suffix}")));
     assert_eq!(rows[99]["groups"], json!([]));
 
-    let worst = "a*".repeat(crate::glob::MAX_PATTERN_CHARS / 2);
-    let start_worst = std::time::Instant::now();
-    let empty = s.execute(FIND_GROUP_CANDIDATES, &json!({"field":"Rating","pattern":worst})).unwrap();
-    let worst_us = start_worst.elapsed().as_micros();
-    assert_eq!(empty["candidates"], json!([]));
+    let pattern = "*a".repeat(suffix.len());
+    let all = s.execute(FIND_GROUP_CANDIDATES, &json!({"field":"Rating","pattern":pattern})).unwrap();
+    let ids: Vec<_> = all["candidates"].as_array().unwrap().iter().map(|row| row["part_instance"].as_str().unwrap()).collect();
+    assert_eq!(ids, p);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), rev);
-    eprintln!("bench: part_instances.find_group_candidates 1000_parts prefix_us={prefix_us} worst_200char_stars_us={worst_us}");
 }

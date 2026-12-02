@@ -34,7 +34,7 @@ impl Session {
             .part_instance_map()
             .iter()
             .filter_map(|(key, part)| {
-                // A part instance without the field never matches; with a repeated name, any copy may.
+                // Even `*` requires the named optional field to exist.
                 let value = part.metadata.fields.values().find(|entry| entry.name == field && glob.matches(&entry.value))?;
                 let groups: Vec<_> = project.groups_of_part_instance(*key).collect();
                 Some(json!({"part_instance":part_instance_address(*key),"value":value.value,"groups":groups}))

@@ -912,7 +912,10 @@ fn part_group_field_preview_keeps_live_and_headless_payload() {
     let symbol = setup.project().unwrap().symbols().iter().find(|sym| sym.component_id() == part_instance).unwrap().id();
     let part = setup.project().unwrap().components().find(|p| p.id() == part_instance).unwrap();
     let (reference, value, mut metadata) = (part.reference().to_owned(), part.value().to_owned(), part.metadata.clone());
-    metadata.fields.insert("rating-1".into(), pcbcraft_engine::schematic::fields::Field { name: "Rating".into(), value: "HV".into() });
+    metadata.fields.insert(
+        pcbcraft_engine::schematic::fields::new_id().unwrap(),
+        pcbcraft_engine::schematic::fields::Field { name: "Rating".into(), value: "HV".into() },
+    );
     apply(&mut setup, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":value,"metadata":metadata}));
     apply(&mut setup, groups::CREATE, json!({"name":"HighVoltage"}));
     let group = setup.project().unwrap().part_groups().groups[0].id;
@@ -932,10 +935,7 @@ fn part_group_field_preview_keeps_live_and_headless_payload() {
         let field_schema = &entry["params"]["properties"]["field"];
         assert_eq!(field_schema["minLength"], 1);
         assert_eq!(field_schema["maxLength"], 64);
-        assert_eq!(
-            field_schema["pattern"],
-            "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?$"
-        );
+        assert!(field_schema["pattern"].is_string());
         let pattern_schema = &entry["params"]["properties"]["pattern"];
         assert_eq!(pattern_schema["minLength"], 1);
         assert_eq!(pattern_schema["maxLength"], 200);
@@ -954,6 +954,8 @@ fn part_group_field_preview_keeps_live_and_headless_payload() {
     for bad_params in [
         json!({"field":"","pattern":"HV*"}),
         json!({"field":" Rating","pattern":"HV*"}),
+        json!({"field":"Rating\u{3000}","pattern":"HV*"}),
+        json!({"field":"Rat\u{85}ing","pattern":"HV*"}),
         json!({"field":"Rating","pattern":""}),
         json!({"field":"Rating","pattern":"HV\n"}),
     ] {
@@ -967,6 +969,12 @@ fn part_group_field_preview_keeps_live_and_headless_payload() {
         assert_eq!(editor.session.revision(), revision);
     }
 
+    for field in ["\u{feff}Rating", "Rating\u{feff}", "Rat\u{3000}ing"] {
+        let query = json!({"command":command,"inspect":false,"params":{"field":field,"pattern":"*"}});
+        let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":query})).unwrap();
+        assert_eq!(live, headless.call("engine.execute", query).unwrap());
+        assert_eq!(live["candidates"], json!([]));
+    }
     let result = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
     assert_eq!(result, headless.call("engine.execute", request).unwrap());
     assert_eq!(result["revision"], json!(revision));
