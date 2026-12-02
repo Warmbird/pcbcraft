@@ -115,13 +115,12 @@ fn segment_midpoint(start: Point, end: Point) -> Point {
     Point { x_nm: start.x_nm.midpoint(end.x_nm), y_nm: start.y_nm.midpoint(end.y_nm) }
 }
 
-/// Human-readable finding text in millimeters, independent of the viewer's display units.
+/// Human-readable finding text using the same integer nanometers as the width comparison.
 fn message(kind: FindingKind, profile: Option<&Profile>, measured: i64, required: Option<i64>) -> String {
-    let mm = |nm: i64| format!("{:.3} mm", nm as f64 / 1_000_000.);
     let name = profile.map_or("", |profile| profile.name.as_str());
     match (kind, required) {
         (FindingKind::WidthMismatch, Some(required)) => {
-            format!("Track width {} differs from the {} declared by profile {name}", mm(measured), mm(required))
+            format!("Track width {measured} nm differs from the {required} nm declared by profile {name}")
         }
         (FindingKind::LayerNotInProfile, _) => format!("Profile {name} declares no row for this copper layer"),
         (FindingKind::WidthNotDeclared, _) | (FindingKind::WidthMismatch, None) => format!("Profile {name} declares no width for this copper layer"),
@@ -407,7 +406,7 @@ impl WidthCheckJob {
                     _ => (
                         "geometry_differs",
                         format!(
-                            "{total} of {checked} routed segments differ from or lack a declared profile width. Impedance is not calculated or verified."
+                            "{total} of {checked} routed segments need review. See findings for width or connectivity details. Impedance is not calculated or verified."
                         ),
                     ),
                 };

@@ -170,7 +170,7 @@ fn impedance_profiles_dialog_checks_routed_widths_without_editing() {
                         "id": "00000000-0000-0000-0000-000000000050",
                         "name": "Target 50",
                         "target": {"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
-                        "layers": [{"signal": front, "dimensions": {"width_nm": 300_000}}]
+                        "layers": [{"signal": front, "dimensions": {"width_nm": 250_001}}]
                     }]
                 }),
             )
@@ -189,6 +189,7 @@ fn impedance_profiles_dialog_checks_routed_widths_without_editing() {
         h.run_steps(4);
     }
     h.get_by_label("Checked: 1 | Conforming: 0 | Findings: 1");
+    h.get_by_label("width_mismatch: Track width 250000 nm differs from the 250001 nm declared by profile Target 50");
     assert_eq!(h.state().session.inspect(), before);
     assert!(std::sync::Arc::ptr_eq(&before_snapshot, &h.state().session.snapshot().unwrap()));
 

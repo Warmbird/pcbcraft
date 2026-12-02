@@ -153,8 +153,11 @@ The result's `impedance_width_check` reports `status` (`no_bound_copper`,
 `checked_tracks`, `conforming_tracks`, `total_findings` and up to 1000
 `findings`. Each finding gives `kind` (`width_mismatch`,
 `layer_not_in_profile`, `width_not_declared` or `ambiguous_net`), `track`,
-`layer`, `net`, `profile`, `measured_width_nm`, `required_width_nm` when
-declared, the segment midpoint `at` and a `message`. Unknown profiles or copper
+`layer`, `measured_width_nm`, the segment midpoint `at` and a `message`.
+`net` is present when a display name is available; `profile` is omitted for
+`ambiguous_net`. Only `width_mismatch` includes `required_width_nm`. Ambiguous
+connectivity needs review even if the measured width matches a profile row.
+Unknown profiles or copper
 return `not_found`. Copper with no intended net, malformed bindings, or two
 bindings that give one net different profiles are refused as `invalid_params`.
 Shorted bindings and boards with arc tracks or teardrops return `unavailable`.

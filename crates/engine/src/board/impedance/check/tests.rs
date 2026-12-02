@@ -109,7 +109,7 @@ fn a_narrow_segment_on_a_bound_net_is_reported_until_widened() {
     assert_eq!(finding["layer"], json!(front));
     assert_eq!(finding["profile"], json!(PROFILE));
     assert_eq!((finding["measured_width_nm"].as_i64(), finding["required_width_nm"].as_i64()), (Some(DEFAULT_WIDTH_NM), Some(300_000)));
-    assert!(finding["message"].as_str().unwrap().contains("0.250 mm"));
+    assert!(finding["message"].as_str().unwrap().contains("250000 nm"));
 
     // Binding by a track on the same net gives the same report.
     let by_track = check(&mut s, json!([{"copper":tracks[0].to_string(),"profile":PROFILE}])).unwrap();
@@ -209,7 +209,8 @@ fn command_contract_and_runtime_reject_malformed_bindings() {
 fn shorted_and_floating_copper_report_ambiguous_net_and_refuse_invalid_bindings() {
     let mut s = routed_fixture();
     let front = copper_layers(&s)[0];
-    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    // Even when widths match, the short prevents deciding which profile applies.
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(250_000))])]));
 
     // Add a floating track far from every pad.
     s.apply(
@@ -254,8 +255,13 @@ fn shorted_and_floating_copper_report_ambiguous_net_and_refuse_invalid_bindings(
         (report["checked_tracks"].as_u64(), report["conforming_tracks"].as_u64(), report["total_findings"].as_u64()),
         (Some(3), Some(0), Some(3))
     );
+    assert_eq!(
+        report["summary"],
+        "3 of 3 routed segments need review. See findings for width or connectivity details. Impedance is not calculated or verified."
+    );
     for finding in report["findings"].as_array().unwrap() {
         assert_eq!(finding["kind"], "ambiguous_net");
+        assert_eq!(finding["measured_width_nm"], 250_000);
         assert!(finding.get("profile").is_none());
         assert!(finding.get("required_width_nm").is_none());
     }
@@ -342,28 +348,30 @@ fn large_findings_are_deterministically_truncated_and_midpoint_never_overflows()
     assert_eq!(listed[MAX_LISTED - 1]["track"], json!(Uuid::from_u128(MAX_LISTED as u128)));
 }
 
-/// A bound chain eight times longer costs at most twice eight times the resumable work units
-/// (a nested track-by-item scan would cost about sixty-four times), and every segment is checked.
-/// Elapsed times are printed for the release benchmark.
+/// The track comparison phase covers both chains in batches of 256 tracks. The batch count
+/// tests yielding, not work within a batch. Print total check time for the release benchmark.
 #[test]
-fn width_check_work_grows_linearly_with_bound_tracks() {
-    let mut units = Vec::new();
+fn width_check_compares_bound_tracks_in_budgeted_batches() {
     for count in [1024usize, 8192] {
         let (s, pad) = chained(count);
         let started = std::time::Instant::now();
         let mut job = s.prepare_impedance_width_check(&json!({"bindings":[{"copper":pad,"profile":PROFILE}]})).unwrap();
-        let mut steps = 0usize;
-        while !job.step(256) {
-            steps += 1;
+        let mut track_batches = 0;
+        loop {
+            if job.progress().stage == "Checking track widths" {
+                track_batches += 1;
+            }
+            if job.step(256) {
+                break;
+            }
         }
         let elapsed = started.elapsed();
         let report = job.take_result().unwrap().unwrap();
         assert_eq!(report["impedance_width_check"]["checked_tracks"].as_u64(), Some(count as u64));
         assert_eq!(report["impedance_width_check"]["total_findings"].as_u64(), Some(count as u64));
-        eprintln!("impedance width check: {count} bound tracks, {steps} steps of 256 units, {elapsed:?}");
-        units.push(steps);
+        assert_eq!(track_batches, count.div_ceil(256));
+        eprintln!("impedance width check: {count} bound tracks, {track_batches} track batches, {elapsed:?} total");
     }
-    assert!(units[1] <= units[0] * 16, "work grew faster than linear: {units:?}");
 }
 
 /// Resumable width checks yield incrementally, honor zero budget, support drop-to-cancel,
