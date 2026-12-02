@@ -111,5 +111,5 @@ pub(in crate::board) fn edge_proposal(source: &Source, params: &Value) -> Result
     }}))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests;

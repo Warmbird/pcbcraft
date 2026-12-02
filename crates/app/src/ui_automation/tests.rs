@@ -2054,6 +2054,7 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
 
 /// Follow Board Edge opens from the Route menu, publishes stable control handles, keeps Place
 /// disabled without a valid preview, cancels cleanly, and places one undoable track.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn named_board_edge_route_previews_cancels_and_places_one_track() {
     use pcbcraft_engine::{

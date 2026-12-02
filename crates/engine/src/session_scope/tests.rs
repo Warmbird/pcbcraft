@@ -272,6 +272,14 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
         };
+        if id == board::route::PLAN_EDGE_ROUTE
+            && let Some(reason) = board::route::EDGE_ROUTE_UNAVAILABLE
+        {
+            for result in [control.execute(id, &params), reader.execute(id, &params)] {
+                assert!(matches!(result, Err(CommandError::Unavailable(message)) if message == reason));
+            }
+            continue;
+        }
         let mut expected = control.execute(id, &params).unwrap_or_else(|error| panic!("control {id}: {error}"));
         let mut actual = reader.execute(id, &params).unwrap_or_else(|error| panic!("reader {id}: {error}"));
         if id == annotation::PREVIEW {

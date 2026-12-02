@@ -119,7 +119,12 @@ editor forwards engine commands to its session like other read-only queries.
 
 ## Follow a straight board edge
 
-On a visible copper layer, open **Route → Follow Board Edge**. Choose a closed Board
+Follow Board Edge is available in the desktop editor and through the native headless
+command. The browser (WebAssembly) build does not offer preview or placement for
+this tool: its copper validation requires an isolated worker. Ordinary board
+routing is unchanged.
+
+On a visible copper layer in the desktop editor, open **Route → Follow Board Edge**. Choose a closed Board
 Outline and one straight edge. The zero-based edge index is its start vertex; the
 last index addresses the closing edge. The dialog lists the edge’s authored endpoints.
 Set the start and end along that edge (in thousandths, rounded to the nearest

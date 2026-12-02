@@ -119,8 +119,9 @@ or `field:Via net` for a selection. Use `via_net:search`,
 A net key is its saved UUID or its JSON derived target. Choose
 `button:Use net` to confirm. With no choice selected, the action is disabled.
 
-Follow Board Edge opens from `toolbar:Route:menu` and
-`toolbar:Route:menu:Follow Board Edge`. The dialog exposes
+On desktop, Follow Board Edge opens from `toolbar:Route:menu` and
+`toolbar:Route:menu:Follow Board Edge`. The browser keeps this item disabled;
+`pcb.plan_edge_route` is unavailable there. The desktop dialog exposes
 `board_edge_route:outline` with `board_edge_route:outline:DRAWING_ID`
 choices, `board_edge_route:edge`, `board_edge_route:side:left`,
 `board_edge_route:side:right`, `board_edge_route:from`,

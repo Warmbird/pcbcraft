@@ -102,6 +102,12 @@ fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
     let revision = h.state().session.revision();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     h.state_mut().begin_board_edge_route();
+    if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+        assert!(!matches!(h.state().dialog, crate::Dialog::BoardEdgeRoute(_)));
+        assert!(h.state().message.as_deref().is_some_and(|message| message.contains("unavailable in the browser")));
+        assert_eq!(h.state().session.revision(), revision);
+        return;
+    }
     h.run();
     click(&mut h, "Preview edge route");
     for _ in 0..60 {

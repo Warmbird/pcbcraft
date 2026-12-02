@@ -2973,7 +2973,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::route::PLAN_EDGE_ROUTE,
         title: "Plan Route Along Board Edge",
-        summary: "Plan one straight track parallel to a closed physical board edge with a specified copper-to-edge gap, without editing. Place it by passing the returned placement unchanged to pcb.add_tracks.",
+        summary: "On desktop or native headless hosts, plan one straight track parallel to a closed physical board edge with a specified copper-to-edge gap, without editing. Unavailable in the browser. Place it by passing the returned placement unchanged to pcb.add_tracks.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,

@@ -362,9 +362,14 @@ impl PcbApp {
             RibbonTool {
                 icon: ToolIcon::Track,
                 label: "Follow Board Edge",
-                description: "Preview and place a straight track parallel to one closed Board Outline edge",
+                description: pcbcraft_engine::board::route::EDGE_ROUTE_UNAVAILABLE
+                    .unwrap_or("Preview and place a straight track parallel to one closed Board Outline edge"),
                 shortcut: "",
-                enabled: enabled && self.can_route() && !editing && !self.views.active.board.tracks.tool,
+                enabled: pcbcraft_engine::board::route::EDGE_ROUTE_UNAVAILABLE.is_none()
+                    && enabled
+                    && self.can_route()
+                    && !editing
+                    && !self.views.active.board.tracks.tool,
                 active: false,
                 menu_check: None,
             },

@@ -38,6 +38,13 @@ pub use posture::Posture;
 pub const PLAN_ROUTE: &str = "pcb.plan_route";
 /// Plan one straight track beside a selected physical board edge without editing.
 pub const PLAN_EDGE_ROUTE: &str = "pcb.plan_edge_route";
+/// The browser has no isolated copper-edit worker; never run edge validation on its UI thread.
+/// Native and non-browser headless hosts retain their existing execution paths.
+pub const EDGE_ROUTE_UNAVAILABLE: Option<&str> = if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+    Some("Follow Board Edge is unavailable in the browser. Use the desktop editor or native headless command.")
+} else {
+    None
+};
 pub(crate) use edge::{MAX_EDGE_INDEX, SIDES as EDGE_SIDES};
 /// Exact probes one plan may charge when the caller gives no budget.
 pub const DEFAULT_BUDGET: usize = 4096;

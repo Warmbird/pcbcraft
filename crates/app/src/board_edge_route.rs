@@ -8,7 +8,7 @@ use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::{
     board::{
         drawing::Drawing,
-        route::PLAN_EDGE_ROUTE,
+        route::{EDGE_ROUTE_UNAVAILABLE, PLAN_EDGE_ROUTE},
         setup::LayerPurpose,
         track::{MAX_WIDTH_NM, MIN_WIDTH_NM, preparation::CopperEditJob},
     },
@@ -60,6 +60,10 @@ impl PcbApp {
     /// Capture the active copper layer, closed Board Outline guides, and board revision to open
     /// the straight-edge route dialog without editing the project.
     pub(super) fn begin_board_edge_route(&mut self) {
+        if let Some(reason) = EDGE_ROUTE_UNAVAILABLE {
+            self.message = Some(reason.into());
+            return;
+        }
         let view = &self.views.active;
         let Some(source) = view.input(&self.session) else { return };
         let Some(board) = view.board.target.and_then(|target| self.session.project()?.board_view(target)) else { return };

@@ -1,6 +1,6 @@
 //! Resumable preparation of existing copper commands against one immutable board snapshot.
 use super::*;
-use crate::board::route::{PLAN_EDGE_ROUTE, edge_proposal};
+use crate::board::route::{EDGE_ROUTE_UNAVAILABLE, PLAN_EDGE_ROUTE, edge_proposal};
 use crate::board::transform::{ALIGN_FOOTPRINTS, alignment_candidate};
 use crate::board::{
     view::BoardTarget,
@@ -224,6 +224,11 @@ impl Session {
     fn admit_copper_edit(&self, command: &str, params: &Value) -> Result<(&'static str, BoardTarget), CommandError> {
         self.authorize_command(command)?;
         self.refuse_stale(command, params)?;
+        if command == PLAN_EDGE_ROUTE
+            && let Some(reason) = EDGE_ROUTE_UNAVAILABLE
+        {
+            return Err(CommandError::Unavailable(reason.into()));
+        }
         if !can_prepare_copper_edit(command, params) {
             return Err(CommandError::InvalidParams("command does not prepare copper".into()));
         }
@@ -248,6 +253,10 @@ impl Session {
 
     /// Place an edge preview through normal add-tracks admission, preparing the final snapshot on the worker.
     pub fn prepare_edge_placement(&self, placement: &Value) -> Result<CopperEditJob, CommandError> {
+        self.authorize_command(ADD_TRACKS)?;
+        if let Some(reason) = EDGE_ROUTE_UNAVAILABLE {
+            return Err(CommandError::Unavailable(reason.into()));
+        }
         let mut job = self.prepare_copper_edit(ADD_TRACKS, placement)?;
         job.prepare_publication = true;
         Ok(job)
@@ -808,6 +817,30 @@ mod tests {
         json!({"board":view(s).target.board,"layer":copper_layers(s)[0],"width_nm":250_000,
             "points":[{"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":-10_000_000,"y_nm":-20_000_000}],"expected_revision":s.revision()})
     }
+    /// Both edge entry points stop before creating work on the browser. Ordinary track
+    /// preparation remains available there; the native hosts still admit both edge jobs.
+    #[test]
+    fn edge_jobs_respect_host_support_without_affecting_ordinary_tracks() {
+        let mut s = routed_fixture();
+        let drawing = crate::board::drc::tests::outline_square(&mut s, -20, -20, 40);
+        let placement = params(&s);
+        let query = json!({"board":placement["board"],"expected_revision":s.revision(),"drawing":drawing,"edge_index":0,
+            "from":{"x_nm":-10000000,"y_nm":-20000000},"to":{"x_nm":0,"y_nm":-20000000},"side":"left",
+            "layer":placement["layer"],"width_nm":200000,"offset_nm":500000});
+        let before = s.snapshot().unwrap();
+        let history = (s.revision(), s.undo.len(), s.redo.len());
+        for job in [s.prepare_copper_edit(PLAN_EDGE_ROUTE, &query), s.prepare_edge_placement(&placement)] {
+            if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+                assert!(matches!(job, Err(CommandError::Unavailable(message)) if message.contains("unavailable in the browser")));
+            } else {
+                assert!(job.is_ok());
+            }
+        }
+        assert!(s.prepare_copper_edit(ADD_TRACKS, &placement).is_ok());
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+    }
+
     /// Drain with an intentionally small budget to exercise every yield boundary.
     fn finish(mut job: CopperEditJob) -> PreparedCopperEdit {
         let mut n = 0;

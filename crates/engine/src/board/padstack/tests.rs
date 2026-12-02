@@ -114,6 +114,7 @@ fn placed_padstack(default: LandGeometry, opposite: LandGeometry) -> crate::Sess
 }
 
 /// Edge routing refuses unsupported placed pad geometry before offering a placement.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn edge_route_reports_unsupported_placed_padstack_without_an_edit() {
     use crate::board::{
