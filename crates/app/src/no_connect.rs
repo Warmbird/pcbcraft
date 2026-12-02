@@ -403,8 +403,8 @@ impl PcbApp {
                 let revision = report_revision.unwrap_or_default();
                 for index in range {
                     let Some(Row { target, label, positions, issue }) = rows.get(index) else { continue };
-                    let heading = format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label));
-                    ui.add(egui::Label::new(&heading).truncate().show_tooltip_when_elided(false)).on_hover_text(heading);
+                    let text = format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label));
+                    ui.add(egui::Label::new(&text).truncate().show_tooltip_when_elided(false)).on_hover_text(text);
                     ui.horizontal(|ui| {
                         let show = input.is_some() && pending.is_none() && !positions.is_empty();
                         if controls::named_button(ui, show, format!("Show {label}"), format!("erc_report:report:{revision}:row:{index}:show"))
