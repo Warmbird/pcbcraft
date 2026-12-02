@@ -223,9 +223,10 @@ use the open board geometry, including edits before Save.
 | Named layer groups | [board/59](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
 | Impedance profiles | [board/80](formats/native-project-storage.md#impedance-profile-records) | Targets and declared layer details, not calculated results |
 | Impedance profile class bindings | [board/81](formats/native-project-storage.md#impedance-profile-records) | Net classes whose routes default to a profile's layer width |
+| Stale impedance profiles | [board/83](formats/native-project-storage.md#impedance-profile-records) | Review declared dimensions after a physical stack change; existing copper stays unchanged |
 
-Current saves use the ordinary board format without impedance profiles, board/80 with them and
-board/81 when a profile is bound to net classes, even when no zone uses connection-based island removal. Board/43 and earlier
+Current saves use the ordinary board format without impedance profiles, board/80 with them,
+board/81 when a profile is bound to net classes, or board/83 if any profile is stale, even when no zone uses connection-based island removal. Board/43 and earlier
 supported boards load with that option off and adopt board/59 on Save.
 Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).

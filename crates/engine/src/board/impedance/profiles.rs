@@ -208,10 +208,14 @@ pub(crate) fn affected_profiles(profiles: &[Profile], before: &BoardSetup, after
     if profiles.is_empty() || old == new {
         return BTreeSet::new();
     }
-    let positions: BTreeMap<_, _> = new.iter().enumerate().filter_map(|(i, s)| match s {
-        Stratum::Copper { layer, .. } => Some((*layer, i)),
-        _ => None,
-    }).collect();
+    let positions: BTreeMap<_, _> = new
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match s {
+            Stratum::Copper { layer, .. } => Some((*layer, i)),
+            _ => None,
+        })
+        .collect();
     let mut runs = BTreeMap::new();
     let mut previous: Option<(usize, usize)> = None;
     let mut run = 0;
@@ -221,17 +225,24 @@ pub(crate) fn affected_profiles(profiles: &[Profile], before: &BoardSetup, after
             previous = None;
             continue;
         };
-        if !previous.is_some_and(|(a,b)| j.checked_sub(b) == Some(i-a) && old[a..=i] == new[b..=j]) {
+        if !previous.is_some_and(|(a, b)| j.checked_sub(b) == Some(i - a) && old[a..=i] == new[b..=j]) {
             run += 1;
         }
         runs.insert(*layer, run);
-        previous = Some((i,j));
+        previous = Some((i, j));
     }
-    profiles.iter().filter(|profile| profile.layers.iter().any(|row| {
-        let signal = runs.get(&row.signal);
-        signal.is_none() || (row.reference_above.is_none() && row.reference_below.is_none()) ||
-            [row.reference_above, row.reference_below].into_iter().flatten().any(|layer| runs.get(&layer) != signal)
-    })).map(|profile| profile.id).collect()
+    profiles
+        .iter()
+        .filter(|profile| {
+            profile.layers.iter().any(|row| {
+                let signal = runs.get(&row.signal);
+                signal.is_none()
+                    || (row.reference_above.is_none() && row.reference_below.is_none())
+                    || [row.reference_above, row.reference_below].into_iter().flatten().any(|layer| runs.get(&layer) != signal)
+            })
+        })
+        .map(|profile| profile.id)
+        .collect()
 }
 
 /// Refuse class bindings that name no class in the project catalog. Kept apart from `validate`

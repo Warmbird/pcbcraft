@@ -78,6 +78,35 @@ fn board_ribbon_can_author_preview_and_reopen_impedance_profiles() {
     assert!(h.state().session.project().unwrap().impedance_profiles().is_empty());
 }
 
+/// A stack warning is visible on reopen and stays engine-owned during editor submission.
+#[test]
+fn profile_editor_preserves_stale_warning_when_renaming() {
+    let mut h = harness(1200.0);
+    click(&mut h, "Board setup");
+    click(&mut h, "Apply board setup");
+    click(&mut h, "Impedance Profiles");
+    click(&mut h, "Add profile");
+    click(&mut h, "Add signal layer");
+    click(&mut h, "Apply profiles");
+    h.run();
+    let mut setup = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    setup["stackup"]["strata"][1]["thickness_nm"] = json!(230_000);
+    let revision = h.state().session.revision();
+    h.state_mut().run(SET_BOARD_SETUP, &json!({"expected_revision":revision,"setup":setup}));
+    h.run();
+    click(&mut h, "Impedance Profiles");
+    h.get_by_label("Stale: the physical stack changed. Review this profile's declared dimensions.");
+    replace(&mut h, "Profile name", "Updated target");
+    click(&mut h, "Preview");
+    h.run();
+    h.get_by_label("Preview valid. Apply profiles to save this draft.");
+    click(&mut h, "Apply profiles");
+    h.run();
+    let profile = &h.state().session.project().unwrap().impedance_profiles()[0];
+    assert_eq!(profile.name, "Updated target");
+    assert!(profile.is_stale());
+}
+
 /// Modal entry refuses to overwrite an active dialog or open from a non-board view, and
 /// publishes its captured source view while open.
 #[test]

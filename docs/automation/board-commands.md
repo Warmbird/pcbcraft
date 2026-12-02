@@ -130,7 +130,10 @@ layers are on the declared side of the signal layer.
 `dry_run: true` returns `revision`, `changed`, `before`, and `after` without
 editing. Apply returns `revision` and `changed`, replaces the catalog in one
 undo step when different, and accepts `[]` to clear it. Inspect the addressed
-board's `impedance_profiles` for saved records. See the
+board's `impedance_profiles` for saved records. `pcb.preview_board_setup` lists affected
+profiles by ID and name in `changes.stale_impedance_profiles`. Applying a physical stack
+change marks these profiles `status: "stale"` without resizing copper. Omit `status` from
+catalog replacement requests; edits retaining the same ID keep this warning. See the
 [native storage contract](../formats/native-project-storage.md#impedance-profile-records).
 Profiles do not calculate impedance or qualify a design.
 
@@ -141,7 +144,8 @@ route on that board starts on copper of a bound class and omits `width_nm`,
 on, including after layer changes; layers without declared dimensions keep the
 class or board preference. An explicit width still wins, and every width must
 meet the applicable class minimum. `pcb.route_rules` reports the bound profile
-with each layer's width and, for differential profiles, its `gap_nm`; no pair
+with each layer's width and, for differential profiles, its `gap_nm`. A stale binding
+also reports `status: "stale"`; its declared defaults still apply. No pair
 router consumes the gap yet. Copper whose classes bind two different profiles
 refuses an omitted width. Removing a bound class requires `rebind`, which moves
 the binding to the replacement class.

@@ -410,11 +410,11 @@ contract above. The sections below describe impedance profiles and the historica
 
 ### Impedance profile records
 
-A board with authored impedance profiles and no class bindings uses `pcbcraft-board/80`, a strict
+A board with authored impedance profiles but no stale profiles or class bindings uses `pcbcraft-board/80`, a strict
 extension of the current board vocabulary requiring a nonempty top-level
 `impedance_profiles` array and a board setup. Earlier formats reject that field.
 When a board already retained `pcbcraft-board/60` after resetting its last pad
-override, `pcbcraft-board/80` and `pcbcraft-board/81` write `"pad_override_format": true` (omitted when
+override, `pcbcraft-board/80`, `pcbcraft-board/81`, and `pcbcraft-board/83` write `"pad_override_format": true` (omitted when
 pad overrides remain or on earlier formats) so reopening and clearing the catalog
 restores `pcbcraft-board/60`. Clearing the catalog restores the format selected by
 the remaining board records (59–65). A board may hold up to
@@ -439,11 +439,19 @@ calculation or qualification and never resize existing copper.
 
 A profile may list `classes`: one or more project net-class UUIDs whose new
 routes default to that profile's declared layer dimensions. A board with at
-least one binding uses `pcbcraft-board/81`. Format 80 refuses `classes`, and
-format 81 requires a binding. Removing the last binding returns the board to
+least one binding and no stale profile uses `pcbcraft-board/81`. Format 80 refuses `classes`, and
+format 81 requires a binding. With no stale profile, removing the last binding returns the board to
 format 80. Each class must exist and may be bound to only one profile on the
 board. Bound classes are written in UUID order. Omit `classes` on an unbound
 profile; an empty list is refused.
+
+A board with at least one profile marked `"status": "stale"` uses `pcbcraft-board/83`,
+with or without class bindings. Earlier headers reject this status. Changing physical
+strata within a declared signal-to-reference span marks its profile stale; a signal row
+without references depends on the whole stack. Target-only profiles with no signal rows,
+layer display names, and unreferenced material changes do not trigger this warning.
+Existing targets, widths, gaps, bindings and tracks remain unchanged. Catalog edits
+retaining the same profile ID preserve the warning; clients cannot write `status`.
 
 `pcb.set_impedance_profiles` replaces one board's catalog at the expected
 revision in one undo step. Pass `dry_run: true` to validate and inspect the

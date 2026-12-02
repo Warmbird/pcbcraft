@@ -97,15 +97,15 @@ impl Draft {
     }
 
     fn submit(&mut self, session: &Session, preview: bool) -> Result<(), CommandError> {
-        let mut profiles = json!(self.profiles);
-        if let Some(rows) = profiles.as_array_mut() {
+        let mut params = json!({
+            "board": self.board.board, "expected_revision": self.revision, "profiles": self.profiles, "dry_run": preview
+        });
+        if let Some(rows) = params["profiles"].as_array_mut() {
             for row in rows.iter_mut().filter_map(serde_json::Value::as_object_mut) {
                 row.remove("status"); // Engine-owned; never submit it as an authored field.
             }
         }
-        let job = session.prepare_impedance_profiles(json!({
-            "board": self.board.board, "expected_revision": self.revision, "profiles": profiles, "dry_run": preview
-        }))?;
+        let job = session.prepare_impedance_profiles(params)?;
         self.pending.submit(Request { id: u64::from(preview), job });
         Ok(())
     }
