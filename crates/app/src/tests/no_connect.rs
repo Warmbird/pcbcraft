@@ -1182,7 +1182,9 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Duplicate and unannotated references · Multi-unit consistency"));
+    h.get_by_label(&format!(
+        "Revision {revision} · No-connect and unconnected pins · Duplicate and unannotated references · Multi-unit consistency · Unit placement"
+    ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1297,11 +1299,12 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
     h.get_by_label(&format!(
-        "Revision {} · {} · {} · {}",
+        "Revision {} · {} · {} · {} · {}",
         read["revision"],
         erc::NO_CONNECT.title,
         erc::REFERENCE_DESIGNATORS.title,
-        erc::MULTI_UNIT_CONSISTENCY.title
+        erc::MULTI_UNIT_CONSISTENCY.title,
+        erc::UNIT_PLACEMENT.title
     ));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
@@ -1897,6 +1900,153 @@ fn erc_dialog_lists_and_navigates_multi_unit_consistency_findings() {
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_b.id().as_str()));
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), before);
+}
+
+/// The ERC dialog lists an unplaced unit with its input pins and every placed appearance, lets
+/// Show navigate to the part's placed unit without offering Remove marker, and clears the row
+/// after placing the missing unit through the shared command while leaving the project unchanged.
+#[test]
+fn erc_dialog_lists_and_navigates_unplaced_unit_findings() {
+    use pcbcraft_engine::PLACE_UNIT;
+
+    let mut h = editor(1400., true);
+    h.state_mut().run("project.new", &json!({}));
+    h.state_mut().run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"app-erc-units","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let main = h.state().session.project().unwrap().sheet_target();
+    let revision = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"sheet":main.id(),"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let sym_a = h.state().session.project().unwrap().symbols()[0].clone();
+    let part_id = sym_a.component_id();
+
+    let snapshot = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let before = h.state().session.inspect();
+    open_erc(&mut h);
+    h.get_by_label("U1 unit b (pins 5) · Unit with inputs not placed");
+    h.get_by_label(&format!("Main · unit a · {part_id} / {}", sym_a.id()));
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, &format!("Show {}", sym_a.id()));
+    assert!(matches!(h.state().dialog, Dialog::None), "Show navigates and closes the dialog");
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_a.id().as_str()));
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), before);
+
+    // Place the missing unit on a second sheet: the unplaced-unit warning clears on rerun.
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+    let second = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(PLACE_UNIT, &json!({"sheet":second.id(),"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    open_erc(&mut h);
+    assert_eq!(h.state().session.erc_report().unwrap().0.unit_placement().unwrap().total_findings, 0);
+    assert!(h.query_by_label("U1 unit b (pins 5) · Unit with inputs not placed").is_none());
+}
+
+/// A grouped duplicate-unit finding lists every claimant part and every placed appearance across
+/// sheets, lets Show navigate directly to the second sheet without offering Remove marker, and
+/// leaves the snapshot, revision and inspection state strictly unchanged.
+#[test]
+fn erc_dialog_shows_and_navigates_duplicate_unit_appearances_across_sheets() {
+    use crate::editor_view::DocumentTarget;
+    use pcbcraft_engine::{
+        PLACE_UNIT,
+        erc::{self, unit_placement},
+    };
+
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"app-erc-dup-units","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = app.session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let main = app.session.project().unwrap().sheet_target();
+    let revision = app.session.revision();
+    app.run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+    let second = app.session.project().unwrap().sheets().nth(1).unwrap().target;
+    for sheet in [main, second] {
+        let revision = app.session.revision();
+        app.place_catalog_symbol(&definition, json!({"sheet":sheet.id(),"unit":"a","x_nm":0,"y_nm":0,"expected_revision":revision}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+        let part_id = app.session.project().unwrap().for_sheet(sheet).unwrap().symbols()[0].component_id();
+        let revision = app.session.revision();
+        app.run(PLACE_UNIT, &json!({"sheet":sheet.id(),"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":revision}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    let snapshot = app.session.snapshot().unwrap();
+    let revision = app.session.revision();
+    let before = app.session.inspect();
+    let appearances = [main, second].map(|sheet| {
+        let project = snapshot.for_sheet(sheet).unwrap();
+        let symbol = project.symbols().iter().find(|symbol| symbol.unit_id() == "a").unwrap();
+        unit_placement::Appearance { part: symbol.component_id(), sheet, symbol: symbol.id(), unit: symbol.unit_id().to_owned(), at: symbol.position }
+    });
+    let parts = appearances.iter().map(|at| at.part.clone()).collect::<Vec<_>>();
+    let [first, later] = appearances.clone();
+    assert_ne!(first.part, later.part);
+    assert_ne!(first.symbol, later.symbol);
+    // Native edits and loads refuse duplicate references. Supply the typed duplicate-unit finding
+    // that the engine's duplicate fixture exercises, using real command-created addresses.
+    let mut report = erc::run(&snapshot, revision);
+    let rule = report.rules.iter_mut().find(|rule| rule.rule == erc::UNIT_PLACEMENT.id).unwrap();
+    let erc::RuleResult::UnitPlacement(placement) = &mut rule.result else { panic!("unit placement report expected") };
+    assert_eq!(placement.total_findings, 0);
+    placement.findings.push(unit_placement::Finding {
+        key: format!("duplicate_unit/{}/a", parts.join(",")),
+        rule: unit_placement::DUPLICATE_UNIT,
+        severity: "error",
+        reference: "U1".into(),
+        parts,
+        unit: "a".into(),
+        pins: Vec::new(),
+        appearances: appearances.into(),
+    });
+    placement.total_findings = 1;
+    rule.total_findings = 1;
+    report.total_findings += 1;
+    let expected_total = report.total_findings;
+    let report = Arc::new(report);
+    let source = app.views.active.input(&app.session).unwrap();
+    app.dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(
+        move |ui, app: &mut PcbApp| {
+            if let Dialog::NoConnects(inspection) = std::mem::replace(&mut app.dialog, Dialog::None) {
+                app.show_erc_report(ui.ctx(), inspection, Some((&report, erc::Status::Current)));
+            }
+        },
+        app,
+    );
+    h.run();
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main)));
+    h.get_by_label(&format!("No-connect markers: 0 · Findings: {expected_total}"));
+    h.get_by_label("U1 unit a (2 parts) · Unit placed more than once");
+    for (sheet, at) in [("Main", &first), ("Second", &later)] {
+        h.get_by_label(&format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol));
+        h.get_by_label(&format!("Show {}", at.symbol));
+        h.get_by_label(&format!("Part: {}", at.part));
+    }
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, &format!("Show {}", later.symbol));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(later.symbol.as_str()));
     assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(h.state().session.inspect(), before);

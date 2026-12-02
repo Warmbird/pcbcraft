@@ -16,22 +16,26 @@ fn stub() -> Session {
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "reference_designators", "multi_unit_consistency"]);
+    assert_eq!(ids, ["no_connect", "reference_designators", "multi_unit_consistency", "unit_placement"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Duplicate and unannotated references");
     assert_eq!(rules()[2].title, "Multi-unit consistency");
+    assert_eq!(rules()[3].title, "Unit placement");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
     assert_eq!(report.rules[0].title, rules()[0].title);
     assert_eq!(report.rules[1].title, rules()[1].title);
     assert_eq!(report.rules[2].title, rules()[2].title);
+    assert_eq!(report.rules[3].title, rules()[3].title);
     assert_eq!(report.rules[0].total_findings, 2);
     assert!(!report.rules[0].truncated);
     assert_eq!(report.rules[1].total_findings, 0);
     assert!(!report.rules[1].truncated);
     assert_eq!(report.rules[2].total_findings, 0);
     assert!(!report.rules[2].truncated);
+    assert_eq!(report.rules[3].total_findings, 0);
+    assert!(!report.rules[3].truncated);
     assert_eq!(report.total_findings, 2);
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());

@@ -299,7 +299,8 @@ parts and wires. Normal marks use dedicated blue theme ink; conflicts remain red
 **Analyze → ERC** runs the electrical rules check and lists intentional no-connects,
 unmarked unconnected pins and open wire ends, connected, missing or
 type-changed marker targets, duplicate or unannotated reference designators,
-and multi-unit consistency errors (value, footprint and shared-pin net conflicts). Use **Show** to navigate to a target. Error ink
+multi-unit consistency errors (value, footprint and shared-pin net conflicts),
+units placed more than once, and unplaced units with input or bidirectional pins. Use **Show** to navigate to a target. Error ink
 identifies conflicting intent. A marker suppresses only its own unconnected-pin
 or dangling-end warning; it never removes wires, changes the netlist or clears
 physical DRC violations. New wires and endpoint attachments at an X are blocked,
@@ -307,8 +308,8 @@ including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
-MCP reads the same report. The no-connect, reference designator and multi-unit
-consistency rules are the ERC rules registered so far; type-conflict and
+MCP reads the same report. The no-connect, reference designator, multi-unit
+consistency and unit placement rules are the ERC rules registered so far; type-conflict and
 power-driver checks remain separate work.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 

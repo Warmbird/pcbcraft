@@ -158,7 +158,7 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-Three rules are registered, in order:
+Four rules are registered, in order:
 
 - `no_connect`: `result.no_connect_check` matches what
   `schematic.check_no_connects` returns under that key, with the same finding keys.
@@ -174,6 +174,14 @@ Three rules are registered, in order:
   (`shared_pin_net_conflict/<part_1>,.../<terminal>`). Findings name the affected
   units, values, footprints or nets and each placed sheet, symbol, unit and
   position. At most 256 detailed findings are retained; `total_findings` is exact.
+- `unit_placement`: `result.unit_placement` checks multi-unit parts grouped by
+  reference (and each unannotated part on its own). A unit placed more than once
+  is an error (`duplicate_unit/<part_1>[,<part_2>,...]/<unit>`) naming every
+  drawing of that unit in `appearances`. An unplaced unit whose own terminals
+  include an input or bidirectional pin not already drawn on a placed unit is a
+  warning (`unplaced_unit/<part_1>[,<part_2>,...]/<unit>`) naming those `pins`
+  and the group's placed drawings. Groups with no placed unit are skipped. At
+  most 256 detailed findings are retained; `total_findings` is exact.
 
 Two runs on one revision return identical bytes. The live editor prepares a run
 on a snapshot while other requests can proceed. If the project changes or is

@@ -72,6 +72,13 @@ impl From<&erc::multi_unit::Appearance> for Navigation {
         Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
     }
 }
+
+impl From<&erc::unit_placement::Appearance> for Navigation {
+    fn from(at: &erc::unit_placement::Appearance) -> Self {
+        Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
+    }
+}
+
 /// Borrow the capped marker and finding records in their original display order. Only
 /// visible rows resolve a part name, and their navigation/attachment is built on click.
 enum PinRow<'a> {
@@ -238,9 +245,92 @@ impl<'a> MultiUnitRows<'a> {
     }
 }
 
+/// A virtual row for a unit placement finding. Every placed unit appearance gets its own
+/// navigable Show action; multi-part findings also keep part IDs visible.
+enum UnitPlacementRow<'a> {
+    Finding(&'a erc::unit_placement::Finding),
+    Appearance(&'a erc::unit_placement::Appearance),
+    Part(&'a str),
+}
+
+/// Offsets for each unit placement finding's header, appearances and (for grouped findings) part IDs.
+struct UnitPlacementRows<'a> {
+    findings: &'a [erc::unit_placement::Finding],
+    ends: Vec<usize>,
+}
+
+impl<'a> UnitPlacementRows<'a> {
+    /// Compute exclusive ends in display order for the current unit placement report, if any.
+    fn new(report: Option<&'a erc::unit_placement::Report>) -> Self {
+        let findings = report.map_or(&[][..], |report| report.findings.as_slice());
+        let ends = findings
+            .iter()
+            .scan(0, |end, finding| {
+                let part_rows = if finding.parts.len() > 1 { finding.parts.len() } else { 0 };
+                *end += 1 + finding.appearances.len() + part_rows;
+                Some(*end)
+            })
+            .collect();
+        Self { findings, ends }
+    }
+
+    fn len(&self) -> usize {
+        self.ends.last().copied().unwrap_or_default()
+    }
+
+    /// Address a visible row without walking earlier appearances or formatting hidden text.
+    fn get(&self, index: usize) -> Option<UnitPlacementRow<'a>> {
+        let group = self.ends.partition_point(|&end| end <= index);
+        let start = if group == 0 { 0 } else { self.ends[group - 1] };
+        let finding = self.findings.get(group)?;
+        match index - start {
+            0 => Some(UnitPlacementRow::Finding(finding)),
+            offset if offset <= finding.appearances.len() => Some(UnitPlacementRow::Appearance(&finding.appearances[offset - 1])),
+            offset => finding.parts.get(offset - 1 - finding.appearances.len()).map(|part| UnitPlacementRow::Part(part)),
+        }
+    }
+}
+
 /// Display a single-line report caption without hiding the full text at narrow widths.
 fn report_label(ui: &mut Ui, label: String) {
     ui.add(egui::Label::new(&label).truncate().show_tooltip_when_elided(false)).on_hover_text(label);
+}
+
+/// Render one visible unit placement row. Unit placement findings never remove markers.
+fn show_unit_placement_row(
+    ui: &mut Ui,
+    row: UnitPlacementRow<'_>,
+    sheet_name: impl FnOnce(SheetTarget) -> Option<String>,
+    can_show: bool,
+) -> Option<Navigation> {
+    match row {
+        UnitPlacementRow::Finding(finding) => {
+            let name = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
+            let detail = if finding.pins.is_empty() {
+                match finding.parts.as_slice() {
+                    [part] => format!("{name} unit {} ({part})", finding.unit),
+                    parts => format!("{name} unit {} ({} parts)", finding.unit, parts.len()),
+                }
+            } else {
+                format!("{name} unit {} (pins {})", finding.unit, finding.pins.join(", "))
+            };
+            report_label(ui, format!("{detail} · {}", rule_label(finding.rule)));
+            if finding.appearances.is_empty() {
+                ui.label(shell::dim("No placed appearances"));
+            }
+        }
+        UnitPlacementRow::Appearance(at) => {
+            let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
+            let location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
+            report_label(ui, location.clone());
+            let show = ui.add_enabled_ui(can_show, |ui| controls::button(ui, format!("Show {}", at.symbol)));
+            if show.inner.on_hover_text(location).clicked() {
+                return Some(Navigation::from(at));
+            }
+        }
+        UnitPlacementRow::Part(part) => report_label(ui, format!("Part: {part}")),
+    }
+    None
 }
 
 /// Render one visible multi-unit consistency row. Multi-unit findings never remove markers.
@@ -508,6 +598,8 @@ fn rule_label(rule: &str) -> &'static str {
         erc::multi_unit::UNIT_VALUE_MISMATCH => "Unit value mismatch",
         erc::multi_unit::UNIT_FOOTPRINT_MISMATCH => "Unit footprint mismatch",
         erc::multi_unit::SHARED_PIN_NET_CONFLICT => "Shared pin wired to conflicting nets",
+        erc::unit_placement::DUPLICATE_UNIT => "Unit placed more than once",
+        erc::unit_placement::UNPLACED_UNIT => "Unit with inputs not placed",
         _ => "Unconnected pin",
     }
 }
@@ -627,9 +719,11 @@ impl PcbApp {
         let no_connect = current_report.and_then(|report| report.no_connect());
         let ref_report = current_report.and_then(|report| report.reference_designators());
         let multi_unit_report = current_report.and_then(|report| report.multi_unit_consistency());
+        let unit_placement_report = current_report.and_then(|report| report.unit_placement());
         let rows = no_connect.map(PinRow::for_report).unwrap_or_default();
         let references = ReferenceRows::new(ref_report);
         let multi_unit = MultiUnitRows::new(multi_unit_report);
+        let unit_placement = UnitPlacementRows::new(unit_placement_report);
         match current_arc {
             Some(arc) => {
                 let reuse = inspection.cached.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.report, arc));
@@ -680,10 +774,11 @@ impl PcbApp {
                 let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ref_report.map_or(0, |report| report.findings.len())
-                    + multi_unit_report.map_or(0, |report| report.findings.len());
+                    + multi_unit_report.map_or(0, |report| report.findings.len())
+                    + unit_placement_report.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
-            let count = references.len() + multi_unit.len() + rows.len();
+            let count = references.len() + multi_unit.len() + unit_placement.len() + rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 let revision = report_revision.unwrap_or_default();
@@ -713,7 +808,20 @@ impl PcbApp {
                         }
                         continue;
                     }
-                    if let Some(row) = rows.get(offset - multi_unit.len()) {
+                    let offset = offset - multi_unit.len();
+                    if offset < unit_placement.len() {
+                        if let Some(row) = unit_placement.get(offset) {
+                            let action = ui.push_id(index, |ui| {
+                                ui.set_min_height(row_height);
+                                show_unit_placement_row(ui, row, sheet_name, input.is_some())
+                            });
+                            if let Some(target) = action.inner {
+                                navigate = Some(target);
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(row) = rows.get(offset - unit_placement.len()) {
                         let action = ui.push_id(index, |ui| {
                             ui.set_min_height(row_height);
                             row.show(ui, project, cached_labels, input.is_some(), revision, index)
