@@ -103,7 +103,7 @@ fn diff_reports_saved_versions_and_writes_nothing() {
     for (directory, operand) in [(folder.clone(), "."), (folder.join("sheets"), ".."), (folder.clone(), "sheets/..")] {
         let plain = diff_command(&[project.as_os_str(), OsStr::new(operand)]).current_dir(directory).output().unwrap();
         assert!(plain.status.success(), "{operand}: {}", text(&plain.stderr));
-        assert_eq!(text(&plain.stdout), "No part differences.\n");
+        assert_eq!(text(&plain.stdout), "No differences.\n");
         assert!(plain.stderr.is_empty());
     }
     for args in [
@@ -114,7 +114,7 @@ fn diff_reports_saved_versions_and_writes_nothing() {
     ] {
         let output = diff_command(&args).output().unwrap();
         assert!(output.status.success(), "{}", text(&output.stderr));
-        assert_eq!(text(&output.stdout), "{\"format\":\"pcbcraft-schematic-diff/1\",\"parts\":[]}\n");
+        assert_eq!(text(&output.stdout), "{\"format\":\"pcbcraft-schematic-diff/1\",\"parts\":[],\"connections\":[]}\n");
     }
     assert_eq!(listing(&folder), before);
 
@@ -187,6 +187,7 @@ fn diff_reports_part_edits_and_divergent_same_id_ambiguity() {
     let parsed: Value = serde_json::from_str(text(&json_out.stdout)).unwrap();
     assert_eq!(parsed["format"], "pcbcraft-schematic-diff/1");
     assert_eq!(parsed["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["connections"], json!([]));
     assert_eq!(parsed["parts"][0]["kind"], "changed");
     assert_eq!(parsed["parts"][0]["property"], "value");
     assert_eq!(parsed["parts"][0]["new"], "47k");
@@ -219,6 +220,98 @@ fn diff_reports_part_edits_and_divergent_same_id_ambiguity() {
     assert_eq!(amb_parsed["parts"][0]["reason"], "same component ID, but both reference and symbol differ");
     assert!(amb_parsed["parts"][0]["old"]["symbol"].as_str().unwrap().contains("/resistor@"));
     assert!(amb_parsed["parts"][0]["new"]["symbol"].as_str().unwrap().contains("/capacitor@"));
+    assert_eq!(amb_parsed["connections"], json!([]));
+}
+
+/// Swapping two wires between two saved project versions reports both pins with their old and
+/// new net names through `pcbcraft-cli diff` (text and `--json`, folders and `.pc`), while
+/// leaving both inputs untouched.
+#[test]
+fn diff_reports_swapped_wires_as_pin_to_net_connections() {
+    use pcbcraft_engine::{
+        DELETE_WIRE, DRAW_WIRE, PLACE_SYMBOL, Session, net_labels,
+        schematic::{Point, WireEndpoint},
+    };
+    use serde_json::{Value, json};
+
+    let temp = tempfile::tempdir().unwrap();
+    let old_dir = temp.path().join("old");
+    let new_dir = temp.path().join("new");
+    let new_pc = temp.path().join("new.pc");
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"CliWireSwap","create_board":false})).unwrap();
+    let sheet = session.project().unwrap().sheet_target();
+    for (x_nm, y_nm) in [(0, 0), (-25_400_000, 12_700_000), (-25_400_000, 25_400_000), (25_400_000, 38_100_000), (25_400_000, 50_800_000)] {
+        apply_edit(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x_nm,"y_nm":y_nm}));
+    }
+    let symbols: Vec<String> = session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    let r1_id = session.project().unwrap().symbols()[0].component_id();
+    let pin = |s: &Session, symbol: &str, number: &str| {
+        let projection = s.project().unwrap().for_sheet(sheet).unwrap();
+        let placed = projection.symbols().iter().find(|placed| placed.id() == symbol).unwrap();
+        WireEndpoint::Terminal(placed.terminals()[placed.unit_definition().pin_index(number).unwrap()])
+    };
+    let wire = |s: &mut Session, from: WireEndpoint, to: WireEndpoint| -> String {
+        let projection = s.project().unwrap().for_sheet(sheet).unwrap();
+        let start = projection.endpoint_position(from).unwrap();
+        let end = projection.endpoint_position(to).unwrap();
+        let bends = if start.x_nm != end.x_nm && start.y_nm != end.y_nm { vec![Point { x_nm: start.x_nm, y_nm: end.y_nm }] } else { vec![] };
+        apply_edit(s, DRAW_WIRE, json!({"sheet":sheet.id(),"from":from.inspect(),"to":to.inspect(),"bends":bends,"auto_heal":false}));
+        s.project().unwrap().wires().last().unwrap().id()
+    };
+    let label = |s: &mut Session, at_end: WireEndpoint, name: &str| {
+        let at = s.project().unwrap().for_sheet(sheet).unwrap().endpoint_position(at_end).unwrap();
+        apply_edit(s, net_labels::ADD, json!({"sheet":sheet.id(),"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    };
+
+    let (r1_1, r1_2) = (pin(&session, &symbols[0], "1"), pin(&session, &symbols[0], "2"));
+    let (r2_2, r3_2) = (pin(&session, &symbols[1], "2"), pin(&session, &symbols[2], "2"));
+    let (r4_1, r5_1) = (pin(&session, &symbols[3], "1"), pin(&session, &symbols[4], "1"));
+    wire(&mut session, r2_2, r3_2);
+    wire(&mut session, r4_1, r5_1);
+    let wire_a = wire(&mut session, r1_1, r2_2);
+    let wire_b = wire(&mut session, r1_2, r4_1);
+    label(&mut session, r3_2, "NET_A");
+    label(&mut session, r5_1, "NET_B");
+    save_project(session.snapshot().unwrap(), &old_dir);
+
+    apply_edit(&mut session, DELETE_WIRE, json!({"wire":wire_a}));
+    apply_edit(&mut session, DELETE_WIRE, json!({"wire":wire_b}));
+    wire(&mut session, r1_1, r4_1);
+    wire(&mut session, r1_2, r2_2);
+    let swapped = session.snapshot().unwrap();
+    save_project(std::sync::Arc::clone(&swapped), &new_dir);
+    save_project(swapped, &new_pc);
+
+    let before_old = listing(&old_dir);
+    let before_new = listing(&new_dir);
+
+    let text_out = diff_command(&[old_dir.as_os_str(), new_dir.as_os_str()]).output().unwrap();
+    assert!(text_out.status.success(), "{}", text(&text_out.stderr));
+    assert!(text_out.stderr.is_empty());
+    let report = text(&text_out.stdout);
+    let lines: Vec<&str> = report.lines().collect();
+    assert_eq!(lines.len(), 2, "{report}");
+    assert!(lines[0].starts_with("Connection") && lines[0].ends_with("Pin 1: NET_A -> NET_B"), "{report}");
+    assert!(lines[1].starts_with("Connection") && lines[1].ends_with("Pin 2: NET_B -> NET_A"), "{report}");
+
+    for new_input in [new_dir.as_os_str(), new_pc.as_os_str()] {
+        let json_out = diff_command(&[old_dir.as_os_str(), new_input, OsStr::new("--json")]).output().unwrap();
+        assert!(json_out.status.success(), "{}", text(&json_out.stderr));
+        assert!(json_out.stderr.is_empty());
+        let parsed: Value = serde_json::from_str(text(&json_out.stdout)).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"format":"pcbcraft-schematic-diff/1","parts":[],"connections":[
+                {"component":r1_id,"reference":"R1","terminal":"1","old":"NET_A","new":"NET_B"},
+                {"component":r1_id,"reference":"R1","terminal":"2","old":"NET_B","new":"NET_A"},
+            ]})
+        );
+    }
+
+    assert_eq!(listing(&old_dir), before_old);
+    assert_eq!(listing(&new_dir), before_new);
 }
 
 /// The help text an alias prints is the same usage an error reports.

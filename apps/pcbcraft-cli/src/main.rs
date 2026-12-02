@@ -27,8 +27,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
        pcbcraft-cli diff OLD NEW [--json]
-                        List the parts added, removed or changed between two saved versions of
-                        one project. Reads both and writes nothing.
+                        List the parts and pin-to-net connections added, removed or changed
+                        between two saved versions of one project. Reads both and writes nothing.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
