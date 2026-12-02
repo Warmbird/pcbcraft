@@ -15,6 +15,7 @@ struct Meter {
     left: AtomicUsize,
     stage: AtomicUsize,
     pins: AtomicUsize,
+    discard: AtomicBool,
 }
 impl Meter {
     async fn visit(&self) {
@@ -35,11 +36,14 @@ impl Meter {
     }
 }
 
-/// An explicitly polled computation on one immutable snapshot. Dropping it discards all partial results.
+type Evaluation = Pin<Box<dyn Future<Output = Option<Report>> + Send>>;
+
+/// An explicitly polled computation on one immutable snapshot. On interactive threads use
+/// `discard` followed by `step` to release partial indexes without blocking on their teardown.
 pub struct ErcJob {
     source: ErcSource,
     meter: Arc<Meter>,
-    evaluation: Option<Pin<Box<dyn Future<Output = Report> + Send>>>,
+    evaluation: Option<Evaluation>,
     report: Option<Report>,
 }
 impl ErcJob {
@@ -73,11 +77,17 @@ impl ErcJob {
         match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Pending => false,
             Poll::Ready(report) => {
-                self.report = Some(report);
+                self.report = report;
                 self.evaluation = None;
                 true
             }
         }
+    }
+    /// Stop evaluating immediately. Keep stepping to retire partial indexes in bounded batches;
+    /// a discarded job never yields a report, even if evaluation already reached cleanup.
+    pub fn discard(&mut self) {
+        self.meter.discard.store(true, Ordering::Relaxed);
+        self.report = None;
     }
     pub fn run_cancellable(mut self, cancelled: &AtomicBool) -> Option<Report> {
         while !cancelled.load(Ordering::Relaxed) {
@@ -119,7 +129,10 @@ fn pin_position(symbol: &crate::schematic::SymbolPlacement, offset: Point) -> Po
 /// the two bits across those contacts, keying by logical pin so repeated units are aliases,
 /// not evidence of connection. No full inspector graph, display names or route scans needed.
 #[derive(Default)]
-struct Contacts {
+struct Contacts<'a> {
+    sheets: BTreeMap<uuid::Uuid, usize>,
+    local: BTreeMap<(i64, i64), PinId>,
+    by_number: BTreeMap<&'a str, &'a crate::schematic::PinDefinition>,
     parent: BTreeMap<PinId, PinId>,
     size: BTreeMap<PinId, usize>,
     shared: BTreeSet<PinId>,
@@ -127,7 +140,7 @@ struct Contacts {
     named: BTreeSet<Position>,
     wire_ends: BTreeMap<(usize, u64), (usize, u64)>,
 }
-impl Contacts {
+impl Contacts<'_> {
     fn root(&self, mut pin: PinId) -> PinId {
         while let Some(&next) = self.parent.get(&pin) {
             pin = next;
@@ -150,6 +163,7 @@ impl Contacts {
     async fn build(&mut self, project: &Project, index: &mut no_connect::PinConnectivity, meter: &Meter) {
         for (si, sheet) in project.sheets.iter().enumerate() {
             meter.visit().await;
+            self.sheets.insert(observe(sheet.sheet_id), si);
             for label in sheet.net_labels.iter() {
                 meter.visit().await;
                 if label.style.contact() {
@@ -159,7 +173,6 @@ impl Contacts {
             for (i, symbol) in sheet.symbols.iter().enumerate() {
                 meter.visit().await;
                 index.locate(observe(symbol.ordinal), si, i);
-                let mut local = BTreeMap::new();
                 for pin in symbol.unit_definition().pins() {
                     meter.pin().await;
                     let Some(number) = PinNumber::new(&observe(pin).number) else { continue };
@@ -167,10 +180,14 @@ impl Contacts {
                         self.named.insert(position(si, pin_position(symbol, pin.offset)));
                     }
                     if symbol.definition.format_version >= 7
-                        && let Some(previous) = local.insert((pin.offset.x_nm, pin.offset.y_nm), (symbol.component, number))
+                        && let Some(previous) = self.local.insert((pin.offset.x_nm, pin.offset.y_nm), (symbol.component, number))
                     {
                         self.join(previous, (symbol.component, number));
                     }
+                }
+                while !self.local.is_empty() {
+                    meter.visit().await;
+                    let _ = self.local.pop_first();
                 }
             }
         }
@@ -231,9 +248,9 @@ impl Contacts {
             }
             for block in sheet.subsheets.iter() {
                 meter.visit().await;
-                // Sheet identity lookup is bounded by the native sheet limit. Meter child
-                // labels separately for extent calculation and pin projection.
-                if let Some(child) = project.sheets.iter().find(|child| child.sheet_id == block.child) {
+                if let Some(&ci) = self.sheets.get(&block.child) {
+                    meter.visit().await;
+                    let child = observe(&project.sheets[ci]);
                     use crate::schematic::GRID_NM;
                     let authored = block.size.unwrap_or(Point { x_nm: 16 * GRID_NM, y_nm: 10 * GRID_NM });
                     let mut size = Point { x_nm: authored.x_nm.max(8 * GRID_NM), y_nm: authored.y_nm.max(6 * GRID_NM) };
@@ -262,10 +279,14 @@ impl Contacts {
     }
 }
 
-async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Report {
-    let mut index = no_connect::PinConnectivity::default();
-    let mut contacts = Contacts::default();
-    contacts.build(&project, &mut index, &meter).await;
+async fn collect<'a>(
+    project: &'a Project,
+    revision: u64,
+    meter: &Meter,
+    contacts: &mut Contacts<'a>,
+    index: &mut no_connect::PinConnectivity,
+) -> Report {
+    contacts.build(project, index, meter).await;
     let mut rules = Vec::new();
     for (i, rule) in RULES.iter().enumerate() {
         meter.stage.store(2 + i, Ordering::Relaxed);
@@ -275,22 +296,26 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Re
                 for part in project.components.values() {
                     meter.visit().await;
                     if !part.no_connects.is_empty() {
-                        let mut by_number = BTreeMap::new();
                         for pin in part.definition.pins() {
                             meter.pin().await;
-                            by_number.insert(pin.number.as_str(), observe(pin));
+                            contacts.by_number.insert(pin.number.as_str(), observe(pin));
                         }
                         for (token, &expected) in &part.no_connects {
                             meter.visit().await;
-                            project.check_marker(part, &index, &mut report, observe(token), expected, by_number.get(token.as_str()).copied());
+                            let pin = contacts.by_number.get(token.as_str()).copied();
+                            project.check_marker(part, index, &mut report, observe(token), expected, pin);
+                        }
+                        while !contacts.by_number.is_empty() {
+                            meter.visit().await;
+                            let _ = contacts.by_number.pop_first();
                         }
                     }
                     for pin in part.definition.pins() {
                         meter.pin().await;
-                        project.check_unmarked_pin(part, &index, &mut report, observe(pin));
+                        project.check_unmarked_pin(part, index, &mut report, observe(pin));
                     }
                 }
-                contacts.wire_findings(&project, &mut report, &meter).await;
+                contacts.wire_findings(project, &mut report, meter).await;
                 RuleResult::NoConnectCheck(report)
             }
             RuleKind::ConnectedPin => {
@@ -300,7 +325,7 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Re
                     meter.visit().await;
                     for pin in part.definition.pins() {
                         meter.pin().await;
-                        connected_pin(&project, part, observe(pin), &index, &mut findings, &mut total_findings);
+                        connected_pin(project, part, observe(pin), index, &mut findings, &mut total_findings);
                     }
                 }
                 RuleResult::PinFindings(PinFindingsReport {
@@ -314,10 +339,26 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Re
         };
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
+    let total_findings = rules.iter().map(|r| r.total_findings).sum();
+    Report { project: project.id(), revision, rules, total_findings }
+}
+
+async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Option<Report> {
+    // Keep project-sized indexes outside the interruptible future. Discarding its loop cursors
+    // skips all remaining evaluation, but cannot bypass retirement of the entries already built.
+    let mut index = no_connect::PinConnectivity::default();
+    let mut contacts = Contacts::default();
+    let report = {
+        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut contacts, &mut index));
+        poll_fn(|cx| if meter.discard.load(Ordering::Relaxed) { Poll::Ready(None) } else { work.as_mut().poll(cx).map(Some) }).await
+    };
     meter.stage.store(2 + RULES.len(), Ordering::Relaxed);
     loop {
         meter.visit().await;
         if !(index.retire_one()
+            || contacts.sheets.pop_first().is_some()
+            || contacts.local.pop_first().is_some()
+            || contacts.by_number.pop_first().is_some()
             || contacts.parent.pop_first().is_some()
             || contacts.size.pop_first().is_some()
             || contacts.shared.pop_first().is_some()
@@ -327,8 +368,8 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Re
         {
             break;
         }
+        observe(());
     }
     meter.stage.store(3 + RULES.len(), Ordering::Relaxed);
-    let total_findings = rules.iter().map(|r| r.total_findings).sum();
-    Report { project: project.id(), revision, rules, total_findings }
+    if meter.discard.load(Ordering::Relaxed) { None } else { report }
 }
