@@ -31,6 +31,8 @@ pub(super) struct View {
     report_visits: usize,
     #[cfg(test)]
     adoption_steps: usize,
+    #[cfg(test)]
+    adoption_step_work: Vec<(usize, usize)>,
     assessments: usize,
     warnings: Vec<String>,
     library: String,
@@ -77,6 +79,14 @@ impl Adoption {
             Self::Native(job) => job.poll(),
         }
     }
+
+    /// Lifecycle `(records, policy_states)` serialized during the most recent incremental step.
+    #[cfg(test)]
+    fn last_step_lifecycle_work(&self) -> (usize, usize) {
+        match self {
+            Self::Incremental(job) => job.last_step_lifecycle_work(),
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -106,6 +116,8 @@ impl View {
             report_visits: 0,
             #[cfg(test)]
             adoption_steps: 0,
+            #[cfg(test)]
+            adoption_step_work: Vec::new(),
             library: String::new(),
             assertion: String::new(),
             assertion_revision: "1".into(),
@@ -183,9 +195,20 @@ impl View {
                 {
                     self.adoption_steps += 1;
                 }
-                if let Some(prepared) = job.step()? {
+                let result = job.step();
+                #[cfg(test)]
+                {
+                    self.adoption_step_work.push(job.last_step_lifecycle_work());
+                }
+                if let Some(prepared) = result? {
                     session.commit_lifecycle_adoption(prepared).map_err(|error| error.to_string())?;
+                    #[cfg(test)]
+                    let previous_work = std::mem::take(&mut self.adoption_step_work);
                     *self = Self::start_report(session)?;
+                    #[cfg(test)]
+                    {
+                        self.adoption_step_work = previous_work;
+                    }
                     Ok(true)
                 } else {
                     self.pending = Some(Pending::Adopt(job));
@@ -325,6 +348,8 @@ impl PcbApp {
                 }
             }
         } else if adopt && let Some(params) = view.adopt_params() {
+            #[cfg(test)]
+            view.adoption_step_work.clear();
             view.error =
                 match self.session.prepare_lifecycle_adoption(params).map_err(|error| error.to_string()).and_then(|job| Adoption::start(job, ctx)) {
                     Ok(job) => {
@@ -837,5 +862,120 @@ mod tests {
             h.run();
             assert!(!h.state().files.busy());
         }
+    }
+
+    /// With 32 policy mappings of 64 states bearing 256-byte ASCII labels (2,048 states and
+    /// 524,288 label bytes), every incremental editor adoption frame serializes at most one
+    /// lifecycle record (<= 64 states), never re-encoding all policies inside `DocumentsEncoder`,
+    /// while preserving Close cancellation, canonical bytes and single-step Undo.
+    #[test]
+    fn editor_lifecycle_incremental_adoption_bounds_work_per_step_with_max_policies() {
+        const POLICIES: usize = 32;
+        const STATES: usize = 64;
+        const LABEL_LEN: usize = 256;
+
+        let mut h = harness();
+        click(&mut h, "File");
+        click(&mut h, "New Project");
+        let app = h.state_mut();
+        app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+
+        let manifest = new_library("lifecycle-scale", "Lifecycle scale", "MIT OR Apache-2.0").unwrap();
+        let native = prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+        let symbol = native.item().symbol().unwrap();
+        let mut docs = native.documents().clone();
+        docs.insert("library.json".into(), manifest);
+        let mut assertions = Vec::with_capacity(POLICIES);
+        let mut policies = Vec::with_capacity(POLICIES);
+        for index in 0..POLICIES {
+            let part = PartDefinition::read(
+                &json!({"format":"pcbcraft-part/1","library":symbol.library,"id":format!("part-{index:02}"),"revision":1,
+                "name":format!("Scale part {index:02}"),"license":"MIT OR Apache-2.0",
+                "source":{"kind":"original","reference":"Lifecycle scale","locator":"Synthetic fixture"},
+                "symbol":{"library":symbol.library,"id":symbol.id,"revision":symbol.revision()},"packages":{}})
+                .to_string(),
+            )
+            .unwrap();
+            docs.insert(format!("parts/part-{index:02}.r1.json"), part.encode().unwrap());
+            let scheme = Reference { library: symbol.library.clone(), id: format!("scheme-{index:02}"), revision: 1 };
+            let assertion = Assertion {
+                format: lifecycle::FORMAT.into(),
+                address: Reference { library: symbol.library.clone(), id: format!("assessment-{index:02}"), revision: 1 },
+                target: Key { library: symbol.library.clone(), kind: NativeKind::Part, id: part.id, revision: part.revision },
+                scheme: scheme.clone(),
+                state: "state-63".into(),
+                reason: format!("Scale assessment {index:02}"),
+                provenance: Provenance { publisher: "Lifecycle scale".into() },
+            };
+            docs.insert(format!("lifecycle-assertions/assessment-{index:02}.r1.json"), assertion.encode().unwrap());
+            let states = (0..STATES)
+                .map(|s| {
+                    let prefix = format!("P{index:02}-S{s:02}-");
+                    let label = format!("{prefix}{}", "a".repeat(LABEL_LEN - prefix.len()));
+                    assert_eq!(label.len(), LABEL_LEN);
+                    State { id: format!("state-{s:02}"), label, disposition: lifecycle::Disposition::Obsolete, on_place: OnPlace::Allow }
+                })
+                .collect();
+            assertions.push(assertion);
+            policies.push(Policy { scheme, states });
+        }
+        app.session.execute(LOAD, &json!({"source":"lifecycle-scale","documents":docs})).unwrap();
+        let mut seed_docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
+        seed_docs.insert("library/lifecycle.json".into(), serde_json::to_vec_pretty(&json!({"assertions":assertions,"policies":policies})).unwrap());
+        app.session.open_snapshot(decode_documents(&seed_docs).unwrap());
+        h.run();
+
+        let start_adoption = |h: &mut egui_kittest::Harness<'_, PcbApp>| {
+            open(h);
+            finish(h);
+            let Dialog::ProjectLifecycle(open_view) = &mut h.state_mut().dialog else { panic!("lifecycle dialog did not open") };
+            open_view.library = "lifecycle-scale".into();
+            open_view.assertion = "assessment-00".into();
+            open_view.assertion_revision = "1".into();
+            h.run();
+            click(h, "Inspect");
+            let Dialog::ProjectLifecycle(open_view) = &mut h.state_mut().dialog else { panic!("lifecycle dialog did not open") };
+            open_view.draft.as_mut().unwrap().policy.as_mut().unwrap().states[63].on_place = OnPlace::Warn;
+            click(h, "Adopt assertion and placement policy");
+            assert!(matches!(&view(h).pending, Some(Pending::Adopt(_))));
+        };
+
+        // Canceling mid-flight via Close discards the unfinished job without mutating state,
+        // including right in the middle of encoding the 32 policies.
+        let before_snapshot = h.state().session.snapshot().unwrap();
+        let before_revision = h.state().session.revision();
+        start_adoption(&mut h);
+        for _ in 0..POLICIES + 5 {
+            h.step();
+        }
+        assert!(matches!(&view(&h).pending, Some(Pending::Adopt(_))));
+        assert!(view(&h).adoption_step_work.iter().any(|&(_, states)| states == STATES));
+        assert!(view(&h).adoption_step_work.iter().all(|&(records, states)| records <= 1 && states <= STATES));
+        click(&mut h, "Close");
+        h.run();
+        assert!(Arc::ptr_eq(&before_snapshot, &h.state().session.snapshot().unwrap()));
+        assert_eq!(h.state().session.revision(), before_revision);
+        assert!(!h.state().session.available("edit.undo"));
+
+        // Completing the adoption records exact per-step lifecycle work across every UI frame.
+        start_adoption(&mut h);
+        finish(&mut h);
+        let work = &view(&h).adoption_step_work;
+        assert!(!work.is_empty());
+        assert!(work.iter().all(|&(records, states)| records <= 1 && states <= STATES), "per-step lifecycle work exceeded bound: {work:?}");
+        assert_eq!(work.iter().map(|&(records, _)| records).max(), Some(1));
+        assert_eq!(work.iter().map(|&(_, states)| states).max(), Some(STATES));
+        let total_records: usize = work.iter().map(|&(records, _)| records).sum();
+        let total_states: usize = work.iter().map(|&(_, states)| states).sum();
+        assert_eq!(total_records, POLICIES + POLICIES, "each assertion and policy must serialize once");
+        assert_eq!(total_states, POLICIES * STATES, "all 2,048 states must serialize once across separate frames");
+
+        assert_eq!(h.state().session.revision(), before_revision + 1);
+        let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let reopened = decode_documents(&saved).unwrap();
+        assert_eq!(encode_documents(reopened).unwrap(), saved);
+        click(&mut h, "Close");
+        h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before_snapshot, &h.state().session.snapshot().unwrap()));
     }
 }

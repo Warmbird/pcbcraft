@@ -168,8 +168,11 @@ assessment works offline. A project policy can map a state to `warn`: placing
 such a revision with `schematic.place_symbol`, `schematic.place_part` or
 `schematic.place_resistor` succeeds with a `placed_revision_state` finding.
 `schematic.paste` and `part.set_selection` report no finding; parts they add or
-change, like parts already placed, appear in `project.lifecycle_findings`. There
-is no lifecycle-specific editor and no placement gate.
+change, like parts already placed, appear in `project.lifecycle_findings`.
+**File → Project Lifecycle…** inspects assertions, edits project policy
+placement actions on an existing or standard mapping, adopts assessments and
+lists warnings offline; there is no editor for authoring publisher assertions or
+custom schemes and no placement gate.
 
 Generic-part authoring supports independently optional symbols and footprints in
 `pcbcraft-part/2`, or `pcbcraft-part/5` when the definition carries a

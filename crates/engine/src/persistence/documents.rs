@@ -2087,6 +2087,9 @@ pub struct DocumentsEncoder {
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
+    preencoded_lifecycle: Option<Vec<u8>>,
+    lifecycle_encode_records: usize,
+    lifecycle_encode_states: usize,
 }
 
 /// Identical shared pins are reusable, but one immutable address cannot discard a different body.
@@ -2138,7 +2141,25 @@ impl DocumentsEncoder {
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
+            preencoded_lifecycle: None,
+            lifecycle_encode_records: 0,
+            lifecycle_encode_states: 0,
         }
+    }
+
+    /// Retain the save snapshot along with pre-validated canonical `library/lifecycle.json`
+    /// bytes so incremental adoption checks aggregate project limits without re-encoding every
+    /// lifecycle record in a single encoder unit.
+    pub(crate) fn with_preencoded_lifecycle(project: Arc<Project>, bytes: Vec<u8>) -> Self {
+        let mut encoder = Self::new(project);
+        encoder.preencoded_lifecycle = Some(bytes);
+        encoder
+    }
+
+    /// Lifecycle `(records, policy_states)` serialized directly by this encoder (zero when
+    /// constructed with pre-encoded lifecycle bytes).
+    pub(crate) fn lifecycle_encode_work(&self) -> (usize, usize) {
+        (self.lifecycle_encode_records, self.lifecycle_encode_states)
     }
 
     /// Advance at most `records` row, nested-row or phase-transition units. The board header
@@ -2150,8 +2171,13 @@ impl DocumentsEncoder {
     pub fn step(&mut self, records: usize) -> Result<Option<Documents>, String> {
         match self.step_records(records, MAX_DOCUMENT_BYTES) {
             Err(_) if self.size_limit_exceeded && !self.use_compact_memberships && !self.project.part_group_memberships.is_empty() => {
+                let preencoded_lifecycle = self.preencoded_lifecycle.take().or_else(|| self.documents.remove(LIFECYCLE_PATH));
+                let (encoded_records, encoded_states) = (self.lifecycle_encode_records, self.lifecycle_encode_states);
                 let project = self.project.clone();
                 *self = Self::new(project);
+                self.preencoded_lifecycle = preencoded_lifecycle;
+                self.lifecycle_encode_records = encoded_records;
+                self.lifecycle_encode_states = encoded_states;
                 self.use_compact_memberships = true;
                 Ok(None)
             }
@@ -2329,7 +2355,16 @@ impl DocumentsEncoder {
                         })
                         .collect::<Result<Vec<_>, String>>()?;
                     if !p.lifecycle.is_empty() {
-                        self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
+                        let bytes = match self.preencoded_lifecycle.take() {
+                            Some(bytes) => bytes,
+                            None => {
+                                let (records, states) = p.lifecycle.work_counts();
+                                self.lifecycle_encode_records += records;
+                                self.lifecycle_encode_states += states;
+                                p.lifecycle.encode()?
+                            }
+                        };
+                        self.documents.insert(LIFECYCLE_PATH.into(), bytes);
                     }
                     write!(self.bytes, "{{\n  \"format\": \"{CURRENT_PROJECT_FORMAT}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
