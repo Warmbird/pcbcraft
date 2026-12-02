@@ -58,6 +58,58 @@ fn edge_route_admission_matches_discovery() {
 }
 
 #[test]
+fn edge_route_numeric_inputs_match_integer_plan() {
+    let (mut session, params) = fixture();
+    let before = session.snapshot().unwrap();
+    let state = (session.revision(), session.undo.len(), session.redo.len());
+    let description = crate::command(PLAN).unwrap().to_json();
+    assert_eq!(description["params"]["properties"]["expected_revision"]["maximum"], u64::MAX);
+    let expected = session.execute(PLAN, &params).unwrap();
+    for path in ["/width_nm", "/offset_nm", "/from/x_nm", "/from/y_nm", "/to/x_nm", "/to/y_nm", "/expected_revision"] {
+        let mut request = params.clone();
+        let slot = request.pointer_mut(path).unwrap();
+        let decimal = slot.as_f64().unwrap();
+        *slot = json!(decimal);
+        assert_eq!(session.execute(PLAN, &request).unwrap(), expected, "{path}");
+        *request.pointer_mut(path).unwrap() = json!(decimal + 0.5);
+        assert!(matches!(session.execute(PLAN, &request), Err(CommandError::InvalidParams(_))), "{path}");
+    }
+    for (path, value) in [
+        ("/width_nm", json!(10_000_001.0)),
+        ("/offset_nm", json!(-1.0)),
+        ("/from/x_nm", json!(1e30)),
+        ("/to/y_nm", json!("-20000000")),
+        ("/expected_revision", json!(-1.0)),
+        ("/expected_revision", json!(18_446_744_073_709_551_616.0)),
+    ] {
+        let mut request = params.clone();
+        *request.pointer_mut(path).unwrap() = value;
+        assert!(matches!(session.execute(PLAN, &request), Err(CommandError::InvalidParams(_))), "{path}");
+    }
+    let mut stale = params;
+    stale["expected_revision"] = json!((state.0 + 1) as f64);
+    stale["width_nm"] = Value::Null;
+    assert!(matches!(session.execute(PLAN, &stale), Err(CommandError::StaleRevision { current }) if current == state.0));
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
+}
+
+#[test]
+fn edge_route_keeps_adjacent_large_revisions_distinct() {
+    let (mut session, mut params) = fixture();
+    let exact = (1_u64 << 53) + 1;
+    session.revision = exact;
+    let before = session.snapshot().unwrap();
+    let history = (session.undo.len(), session.redo.len());
+    params["expected_revision"] = json!(9_007_199_254_740_992.0);
+    assert!(matches!(session.execute(PLAN, &params), Err(CommandError::StaleRevision { current }) if current == exact));
+    params["expected_revision"] = json!(exact);
+    assert_eq!(session.execute(PLAN, &params).unwrap()["revision"], exact);
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (exact, history.0, history.1));
+}
+
+#[test]
 fn straight_edge_route_preserves_gap_with_drc_and_one_undo() {
     let (mut session, params) = fixture();
     let before = encode_documents(session.snapshot().unwrap()).unwrap();

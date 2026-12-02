@@ -299,6 +299,10 @@ enum ParamKind {
     /// A route posture spelling, such as `diagonal`.
     RoutePosture,
     OutlineEdgeIndex,
+    EdgePoint,
+    EdgeWidth,
+    EdgeOffset,
+    EdgeRevision,
     OutlineEdgeSide,
     RouteMode,
     DragMode,
@@ -474,15 +478,16 @@ impl ParamKind {
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
-            Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
+            Self::RuleLength | Self::EdgeOffset => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
-            Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
+            Self::TrackWidth | Self::EdgeWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
             Self::Closed | Self::Locked => json!({"type":"boolean"}),
             Self::RoutePosture => board::route::posture_schema(),
+            Self::EdgeRevision => json!({"type":"integer","minimum":0,"maximum":u64::MAX}),
             Self::OutlineEdgeIndex => json!({"type":"integer","minimum":0,"maximum":board::route::MAX_EDGE_INDEX}),
             Self::OutlineEdgeSide => json!({"type":"string","enum":board::route::EDGE_SIDES}),
             Self::DragMode => json!({"type":"string","enum":["shove","shove_vias","walkaround","highlight"]}),
@@ -562,7 +567,7 @@ impl ParamKind {
             }, {"type":"object","properties":{"wire":ParamKind::WireId.schema(),"at":point_schema()},"required":["wire","at"],"additionalProperties":false}, hierarchy_endpoint_schema("label"), hierarchy_endpoint_schema("sheet_pin"), hierarchy_endpoint_schema("net_label")]})
             }
             Self::WireBends => json!({"type": "array", "maxItems": wire::MAX_BENDS, "items": point_schema()}),
-            Self::Point => point_schema(),
+            Self::Point | Self::EdgePoint => point_schema(),
             Self::Rotation => json!({"type": "integer", "enum": [0, 90, 180, 270]}),
             Self::MirrorAxis => json!({"type": "string", "enum": ["horizontal", "vertical"]}),
             Self::Revision => json!({"type": "integer", "minimum": 0}),
@@ -791,6 +796,12 @@ impl ParamKind {
                 }
             }
             Self::RoutePosture if value.as_str().is_some_and(|name| board::route::Posture::NAMES.contains(&name)) => Ok(()),
+            Self::EdgeRevision => board::route::edge_revision(value).map(|_| ()).ok_or("must be a nonnegative integer revision within u64 range"),
+            Self::EdgePoint => board::route::edge_point(value).map(|_| ()).ok_or("must be a point with bounded whole-nanometer coordinates"),
+            Self::EdgeOffset | Self::EdgeWidth => {
+                let kind = if matches!(self, Self::EdgeWidth) { Self::TrackWidth } else { Self::RuleLength };
+                kind.validate(&board::route::edge_length(value).map_or(Value::Null, Value::from))
+            }
             Self::OutlineEdgeIndex if board::route::outline_edge_index(value).is_some() => Ok(()),
             Self::OutlineEdgeSide if value.as_str().is_some_and(|side| board::route::EDGE_SIDES.contains(&side)) => Ok(()),
             Self::RouteBudget if value.as_u64().is_some_and(|n| (1..=board::route::MAX_BUDGET as u64).contains(&n)) => Ok(()),
@@ -2976,7 +2987,7 @@ const CATALOG: &[Command] = &[
         summary: "On desktop or native headless hosts, plan one straight track parallel to a closed physical board edge with a specified copper-to-edge gap, without editing. Unavailable in the browser. Place it by passing the returned placement unchanged to pcb.add_tracks.",
         params: &[
             Param { required: true, summary: "Required physical board UUID from inspection, even for a single-board project", ..BOARD },
-            EXPECTED_REVISION,
+            Param { kind: ParamKind::EdgeRevision, ..EXPECTED_REVISION },
             Param { name: "drawing", required: true, summary: "Closed Board Outline drawing UUID", kind: ParamKind::DrawingId },
             Param {
                 name: "edge_index",
@@ -2984,8 +2995,8 @@ const CATALOG: &[Command] = &[
                 summary: "Index of the edge's start vertex (zero based, including the closing edge)",
                 kind: ParamKind::OutlineEdgeIndex,
             },
-            Param { name: "from", required: true, summary: "First extent on the selected edge in integer nanometres", kind: ParamKind::Point },
-            Param { name: "to", required: true, summary: "Second extent on the selected edge in integer nanometres", kind: ParamKind::Point },
+            Param { name: "from", required: true, summary: "First extent on the selected edge in integer nanometres", kind: ParamKind::EdgePoint },
+            Param { name: "to", required: true, summary: "Second extent on the selected edge in integer nanometres", kind: ParamKind::EdgePoint },
             Param {
                 name: "side",
                 required: true,
@@ -2993,12 +3004,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::OutlineEdgeSide,
             },
             Param { name: "layer", required: true, summary: "Copper layer UUID of the addressed board", kind: ParamKind::DrawingId },
-            Param { name: "width_nm", required: true, summary: "Track width in integer nanometres", kind: ParamKind::TrackWidth },
+            Param { name: "width_nm", required: true, summary: "Track width in integer nanometres", kind: ParamKind::EdgeWidth },
             Param {
                 name: "offset_nm",
                 required: true,
                 summary: "Minimum gap from the track copper to the selected edge in nanometres",
-                kind: ParamKind::RuleLength,
+                kind: ParamKind::EdgeOffset,
             },
         ],
     },
@@ -5679,10 +5690,19 @@ impl Session {
 
     /// Reject an edit prepared against a project state that has since changed.
     fn check_revision(&self, params: &Value) -> Result<(), CommandError> {
-        if params["expected_revision"].as_u64() != Some(self.revision) {
+        self.require_revision(params["expected_revision"].as_u64())
+    }
+
+    fn require_revision(&self, expected: Option<u64>) -> Result<(), CommandError> {
+        if expected != Some(self.revision) {
             return Err(CommandError::StaleRevision { current: self.revision });
         }
         Ok(())
+    }
+
+    fn command_revision(id: &str, params: &Value) -> Option<u64> {
+        let value = params.get(EXPECTED_REVISION.name)?;
+        if id == board::route::PLAN_EDGE_ROUTE { board::route::edge_revision(value) } else { value.as_u64() }
     }
 
     /// Report a stale `expected_revision` before any other check of a command that takes one:
@@ -5694,7 +5714,7 @@ impl Session {
             return Ok(());
         }
         let takes_revision = command(id).is_some_and(|command| command.params.iter().any(|param| param.name == EXPECTED_REVISION.name));
-        match params.get(EXPECTED_REVISION.name).and_then(Value::as_u64) {
+        match Self::command_revision(id, params) {
             Some(expected) if takes_revision && expected != self.revision => Err(CommandError::StaleRevision { current: self.revision }),
             _ => Ok(()),
         }

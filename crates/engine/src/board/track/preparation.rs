@@ -233,7 +233,7 @@ impl Session {
             return Err(CommandError::InvalidParams("command does not prepare copper".into()));
         }
         self.validate_copper_admission(command, params)?;
-        self.check_revision(params)?;
+        self.require_revision(Self::command_revision(command, params))?;
         if (command == RESHAPE_TRACKS && params.get("mode").is_some() || params["via_moves"].as_array().is_some_and(|moves| !moves.is_empty()))
             && params.get("expected_revision").is_none()
         {

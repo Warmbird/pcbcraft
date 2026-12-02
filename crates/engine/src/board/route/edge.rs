@@ -6,12 +6,45 @@ use uuid::Uuid;
 
 pub(crate) const MAX_EDGE_INDEX: u8 = u8::MAX;
 
-/// Decode a JSON Schema integer regardless of whether the client sent `0` or `0.0`.
-/// All admitted indices are exactly representable as both an f64 and a u8.
-pub(crate) fn outline_edge_index(value: &Value) -> Option<u8> {
-    let n = value.as_f64()?;
-    (n.fract() == 0.0 && (0.0..=f64::from(MAX_EDGE_INDEX)).contains(&n)).then_some(n as u8)
+/// Read the integer represented by the JSON value. Never round an integer token through f64:
+/// adjacent revision IDs above 2^53 must still compare unequal. The wider intermediate keeps
+/// float-to-integer saturation outside every destination type's range.
+fn integer<T: TryFrom<i128>>(value: &Value) -> Option<T> {
+    let n = if let Some(n) = value.as_u64() {
+        i128::from(n)
+    } else if let Some(n) = value.as_i64() {
+        i128::from(n)
+    } else {
+        let n = value.as_f64()?;
+        if n.fract() != 0.0 {
+            return None;
+        }
+        n as i128
+    };
+    T::try_from(n).ok()
 }
+
+pub(crate) fn outline_edge_index(value: &Value) -> Option<u8> {
+    integer(value)
+}
+
+pub(crate) fn edge_revision(value: &Value) -> Option<u64> {
+    integer(value)
+}
+
+pub(crate) fn edge_point(value: &Value) -> Option<Point> {
+    let obj = value.as_object()?;
+    if obj.len() != 2 {
+        return None;
+    }
+    let point = Point { x_nm: integer(obj.get("x_nm")?)?, y_nm: integer(obj.get("y_nm")?)? };
+    crate::wire::valid_point(&point).then_some(point)
+}
+
+pub(crate) fn edge_length(value: &Value) -> Option<i64> {
+    integer(value)
+}
+
 pub(crate) const SIDES: &[&str] = &["left", "right"];
 
 /// Construct a parameter-validation error for straight-edge route planning.
@@ -103,9 +136,10 @@ pub(in crate::board) fn edge_proposal(source: &Source, params: &Value) -> Result
     let start = *drawing.points.get(index).ok_or_else(|| invalid("The selected outline edge does not exist."))?;
     let end = drawing.points[(index + 1) % drawing.points.len()];
     let layer: Uuid = field(params, "layer")?;
-    let width: i64 = field(params, "width_nm")?;
-    let offset: i64 = field(params, "offset_nm")?;
-    let span = [field(params, "from")?, field(params, "to")?];
+    let width = edge_length(&params["width_nm"]).ok_or_else(|| invalid("Expected a whole-nanometer width."))?;
+    let offset = edge_length(&params["offset_nm"]).ok_or_else(|| invalid("Expected a whole-nanometer gap."))?;
+    let point = |key: &str| edge_point(&params[key]).ok_or_else(|| invalid("Expected a bounded point."));
+    let span = [point("from")?, point("to")?];
     let (points, achieved) = parallel_points([start, end], span, params["side"] == "left", width, offset)?;
 
     // An explicit empty replacement list requests the real compound copper validator,
