@@ -1963,6 +1963,7 @@ impl PcbApp {
                         let highlight = self.views.schematic_paint_highlight(self.views.active.id(), &self.session);
                         let net = self.views.net_probe_for(self.views.active.id(), &self.session).and_then(|probe| probe.schematic.clone());
                         let edited = self.views.active.schematic.text_edit.as_ref().map(|edit| edit.target.clone());
+                        let erc_report = self.erc_canvas_report();
                         let click = schematic_canvas::show(
                             ui,
                             project,
@@ -1989,6 +1990,7 @@ impl PcbApp {
                             &self.views.active.schematic.wire_draft,
                             &label,
                             edited.as_ref(),
+                            erc_report.as_deref(),
                         );
                         self.show_inline_text(ui, project);
                         return click;
@@ -3122,8 +3124,15 @@ impl PcbApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }
         }
-        if self.erc.poll(&mut self.session) {
+        let schematic_visible = !self.home && (matches!(self.dialog, Dialog::NoConnects(_)) || self.views.has_schematic_view());
+        let erc_poll = self.erc.poll(&mut self.session, self.preferences.live_erc, schematic_visible);
+        if erc_poll.repaint {
             ctx.request_repaint_after(std::time::Duration::from_millis(8));
+        } else if erc_poll.backoff {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if erc_poll.changed {
+            self.repaint_editors(&ctx);
         }
         self.finish_arrangement_action(&ctx);
         self.checkpoint_arrangements();

@@ -233,6 +233,12 @@ impl EditorViews {
         std::iter::once(&mut self.active).chain(self.rest.values_mut())
     }
 
+    /// Whether any visible editor pane across all open hosts currently displays a schematic sheet.
+    pub(super) fn has_schematic_view(&self) -> bool {
+        let is_schematic = |id| self.view(id).is_some_and(|v| !v.auxiliary() && !v.unavailable() && v.workspace == Workspace::Schematic);
+        self.hosts.values().flat_map(|host| host.layout.visible_views()).any(is_schematic)
+    }
+
     /// Bind only the render slot. Unknown IDs leave it unchanged and cannot authorize input.
     pub(super) fn bind(&mut self, id: ViewId) {
         if let Some(view) = self.rest.remove(&id) {
@@ -1785,6 +1791,7 @@ impl PcbApp {
                         && !egui::Popup::is_any_open(ui.ctx());
                     let highlight = self.views.schematic_paint_highlight(id, &self.session);
                     let net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.schematic.clone());
+                    let erc_report = self.erc_canvas_report();
                     let label = format!("Schematic canvas {}", id.0 + 1);
                     let Some(view) = self.views.view_mut(id) else {
                         return;
@@ -1822,6 +1829,7 @@ impl PcbApp {
                                     &view.schematic.wire_draft,
                                     &label,
                                     None,
+                                    erc_report.as_deref(),
                                 );
                             }
                         });

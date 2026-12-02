@@ -138,8 +138,8 @@ fn capturing_needs_a_project() {
     assert!(matches!(err, CommandError::Unavailable(ref m) if m.contains("no project is open")), "{err:?}");
 }
 
-/// Read-only sessions admit `erc_job` and `accept_erc`, matching `schematic.run_erc`, without
-/// mutating project data, revision or undo history.
+/// Read-only sessions admit `erc_job`, `erc_live_job` and `accept_erc`, matching
+/// `schematic.run_erc`, without mutating project data, revision or undo history.
 #[test]
 fn read_only_session_captures_and_accepts_without_mutating() {
     let source = grid(4).snapshot().unwrap();
@@ -153,6 +153,59 @@ fn read_only_session_captures_and_accepts_without_mutating() {
     let reply = reader.execute(super::super::REPORT, &json!({})).unwrap();
     assert_eq!(reply["status"], "current");
     assert_eq!(serde_json::to_vec(&reply["erc_report"]).unwrap(), serde_json::to_vec(&serde_json::from_slice::<Value>(&expected).unwrap()).unwrap());
+
+    let mut live_job = reader.erc_live_job(Live::default()).unwrap();
+    let (live_report, _) = finish(&mut live_job);
+    let live = live_job.take_live().expect("finished read-only live job yields updated cache");
+    assert_eq!((live.no_connect_runs().full, live.no_connect_runs().incremental), (1, 0));
+    assert_eq!(serde_json::to_vec(&live_report).unwrap(), expected);
+    assert!(reader.accept_erc(live_job.source(), live_report));
     assert!(Arc::ptr_eq(&source, &reader.snapshot().unwrap()));
     assert_eq!((reader.revision(), reader.history_root_revision(), reader.inspect()), (revision, root, inspected));
+}
+
+/// A live job runs incrementally across sheet-local edits, falls back to a full run when
+/// cross-sheet connectivity enters, matches `erc::run` byte-for-byte on every revision, and
+/// never exposes its incremental state before completion.
+#[test]
+fn live_job_runs_incrementally_falls_back_cleanly_and_matches_full_run() {
+    let mut s = grid(4);
+    let mut job = s.erc_live_job(Live::default()).unwrap();
+    assert!(job.take_live().is_none(), "an unfinished job keeps its live state");
+    let (first, _) = finish(&mut job);
+    let live = job.take_live().expect("a finished live job returns its updated cache");
+    assert!(job.take_live().is_none());
+    assert_eq!((live.no_connect_runs().full, live.no_connect_runs().incremental), (1, 0));
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&run(s.project().unwrap(), s.revision())).unwrap());
+    assert!(s.accept_erc(job.source(), first));
+
+    // Sheet-local edit: connect a second pin to a new wire -> incremental run.
+    let pin = s.project().unwrap().symbols()[0].terminals()[1];
+    let at = s.project().unwrap().terminal_position(pin).unwrap();
+    s.apply(DRAW_WIRE, &json!({"from":pin.inspect(),"to":{"x_nm":at.x_nm + 5_080_000,"y_nm":at.y_nm},"bends":[],"expected_revision":s.revision()}))
+        .unwrap();
+    let mut job = s.erc_live_job(live).unwrap();
+    let (second, _) = finish(&mut job);
+    let live = job.take_live().unwrap();
+    assert_eq!((live.no_connect_runs().full, live.no_connect_runs().incremental), (1, 1));
+    assert_eq!(serde_json::to_vec(&second).unwrap(), serde_json::to_vec(&run(s.project().unwrap(), s.revision())).unwrap());
+    assert!(s.accept_erc(job.source(), second));
+
+    // Undo stays sheet-local -> still incremental and matches full run.
+    s.apply("edit.undo", &json!({})).unwrap();
+    let mut job = s.erc_live_job(live).unwrap();
+    let (undone, _) = finish(&mut job);
+    let live = job.take_live().unwrap();
+    assert_eq!((live.no_connect_runs().full, live.no_connect_runs().incremental), (1, 2));
+    assert_eq!(serde_json::to_vec(&undone).unwrap(), serde_json::to_vec(&run(s.project().unwrap(), s.revision())).unwrap());
+
+    // Add a global net label -> cross-sheet reach is not sheet-local -> falls back to full.
+    s.apply(crate::net_labels::ADD, &json!({"name":"NET_A","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    let mut job = s.erc_live_job(live).unwrap();
+    let (fallback, _) = finish(&mut job);
+    let live = job.take_live().unwrap();
+    assert_eq!((live.no_connect_runs().full, live.no_connect_runs().incremental), (2, 2));
+    assert_eq!(serde_json::to_vec(&fallback).unwrap(), serde_json::to_vec(&run(s.project().unwrap(), s.revision())).unwrap());
+    assert!(s.accept_erc(job.source(), fallback));
 }

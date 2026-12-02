@@ -81,7 +81,9 @@ parts, plus any part whose definition, units or markers changed, are recomputed.
 This applies only when every terminal's connection is decided on its own sheet by
 wires: a project with net labels, hierarchical labels, sheet symbols, power symbols
 or multi-unit parts, a changed sheet list, changed pin-function choices or another
-project runs the full check instead. Nothing in the editor or MCP uses it yet.
+project runs the full check instead. The editor's **Live ERC** runs this incremental
+check in the background via `Session::erc_live_job`; manual **Analyze → ERC** and
+MCP `schematic.run_erc` still run the full check.
 
 ## Native format review
 
@@ -111,12 +113,17 @@ projects without markers omit the field and keep the current project format.
 The intent check returns source revision, stable rule/address keys and navigable
 terminal/sheet positions. It distinguishes valid intentional disconnection,
 unmarked unconnected terminals and dangling wire ends, connected marked targets,
-missing targets and incompatible electrical types. The **Analyze → ERC** dialog runs
-the shared rule registry as a background snapshot job, shows the session's ERC
-report (the same one MCP reads), cancels on Escape or **Close**, discards an
-overtaken run on edit, and hides its rows once the schematic changes until it is
-rerun. It does not claim the complete type-conflict or
-power-driver checks tracked by #47, or incremental per-edit scheduling under #245/#243.
+missing targets and incompatible electrical types. **Live ERC** (enabled by default in
+**Preferences → Schematic** and the **Analyze → Electrical** menu) runs the shared rule registry
+incrementally in the background after edits (falling back to a full background run when cross-sheet
+reach is not proven), draws non-blocking diamond finding markers on the active sheet, and keeps an
+open **Analyze → ERC** dialog updated with the session's ERC report (the same one MCP reads).
+Stale revisions never paint as current, and turning Live ERC off hides canvas markers when the
+dialog is closed without changing manual **Analyze → ERC** or `schematic.run_erc` runs. Escape or
+**Close** cancels an in-flight check (suppressing automatic restarts on that revision until the
+next edit), and manual mode discards an overtaken run on edit and hides rows until rerun. It does
+not claim the complete type-conflict or power-driver checks tracked by #47, or shared cross-domain
+navigator integration under #52.
 Marking a wire end suppresses only that endpoint's `dangling_wire` warning;
 `no_connect_not_dangling` reports retained connected ends from older projects. Normal netlist inspection
 and physical board DRC continue to describe the actual connectivity.

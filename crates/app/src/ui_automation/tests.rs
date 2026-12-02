@@ -2059,6 +2059,7 @@ fn named_erc_ribbon_and_dialog_workflow() {
     use pcbcraft_engine::{PLACE_SYMBOL, erc, no_connect};
 
     let mut h = ready();
+    h.state_mut().preferences.live_erc = false;
     let revision = h.state().session.revision();
     h.state_mut().session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_160_000,"y_nm":0,"expected_revision":revision})).unwrap();
     let parts: Vec<String> = h.state().session.project().unwrap().components().map(|part| part.id().to_owned()).collect();

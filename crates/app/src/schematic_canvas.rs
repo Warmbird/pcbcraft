@@ -344,6 +344,7 @@ pub(crate) fn show(
     draft: &Draft,
     label: &str,
     editing: Option<&crate::inline_text::Target>,
+    erc_report: Option<&pcbcraft_engine::erc::Report>,
 ) -> Option<Click> {
     let rect = ui.available_rect_before_wrap();
     // Remember the committed snapshot before previews can shadow `project`, so a transient
@@ -551,6 +552,11 @@ pub(crate) fn show(
     }
     overlap_index.paint(ui, response.id, project, camera, rect);
     crate::no_connect::paint(ui, &painter, project, camera, rect, selected, highlighted);
+    let previewing = !std::ptr::eq(project, base_project) || moved.is_some();
+    if !previewing && let Some(report) = erc_report {
+        let show_tooltips = input_enabled && tool.is_none() && response.hovered();
+        crate::no_connect::paint_erc_markers(ui, &painter, &response, project, revision, camera, rect, report, show_tooltips);
+    }
     crate::net_labels::paint(ui, rect, camera, project, tool.as_ref(), label_placement, selected, net, editing);
     crate::sheet_text::paint(ui, rect, camera, project, tool.as_ref(), text_pointer, selected);
     crate::hierarchy::paint(&painter, rect, camera, project, tool.as_ref(), response.hover_pos().filter(|_| filters.sheets), selected_hierarchy);

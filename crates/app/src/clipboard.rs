@@ -511,6 +511,7 @@ impl PcbApp {
             &Default::default(),
             label,
             None,
+            None,
         );
         if input_enabled && pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);

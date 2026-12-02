@@ -166,6 +166,116 @@ fn selection_outline(painter: &Painter, center: Pos2, step: f32, ink: egui::Colo
     );
 }
 
+/// Draw one non-interactive diamond indicator for a current ERC finding, distinct from authored
+/// no-connect X crosses and junction dots while leaving pin tips visible.
+fn erc_diamond(painter: &Painter, center: Pos2, radius: f32, fill: egui::Color32, ink: egui::Color32) {
+    let points = vec![center + vec2(0., -radius), center + vec2(radius, 0.), center + vec2(0., radius), center + vec2(-radius, 0.)];
+    painter.add(egui::Shape::convex_polygon(points, fill, Stroke::new(1.75, ink)));
+}
+
+/// Register an accessible canvas label without placing a hit-testable widget over the pin or wire
+/// end, so canvas hover, picking, and ERC tooltips stay completely unobstructed.
+fn register_marker_label(ui: &mut Ui, marker_rect: Rect, id: egui::Id, label: impl Fn() -> String) {
+    let previous_clip = ui.clip_rect();
+    ui.set_clip_rect(Rect::NOTHING);
+    let response = ui.interact(marker_rect, id, egui::Sense::hover());
+    ui.set_clip_rect(previous_clip);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label()));
+}
+
+/// Paint canvas markers for findings in a current ERC report on the displayed sheet.
+/// Never draws stale findings, scans only the bounded report list with keyed component lookups,
+/// keeps pointer hit-testing clear of pins and wire ends, and shows a non-blocking tooltip only
+/// on idle canvas hover.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_erc_markers(
+    ui: &mut Ui,
+    painter: &Painter,
+    canvas: &egui::Response,
+    project: &Project,
+    revision: u64,
+    camera: &Camera,
+    rect: Rect,
+    report: &erc::Report,
+    show_tooltips: bool,
+) {
+    if report.status(project.id(), revision) != erc::Status::Current {
+        return;
+    }
+    let Some(check) = report.no_connect() else {
+        return;
+    };
+    let sheet = project.sheet_target();
+    let ink = Tokens::get().error;
+    let fill = ink.gamma_multiply(0.18);
+    let r = (camera.unit_step() * 0.42).clamp(4.5, 9.0);
+    let hover_pos = if show_tooltips { canvas.hover_pos() } else { None };
+    let mut hovered_tip: Option<(f32, Rect, String)> = None;
+    let mut consider_tip = |center: Pos2, marker_rect: Rect, label: String| {
+        if let Some(pointer) = hover_pos
+            && marker_rect.contains(pointer)
+        {
+            let dist_sq = center.distance_sq(pointer);
+            if hovered_tip.as_ref().is_none_or(|(best, _, _)| dist_sq < *best) {
+                hovered_tip = Some((dist_sq, marker_rect, label));
+            }
+        }
+    };
+    for finding in &check.findings {
+        let name = project.component_by_id(&finding.target.part).map(PartInstance::reference).unwrap_or(finding.target.part.as_str());
+        let rule = rule_label(finding.rule);
+        for appearance in &finding.appearances {
+            if appearance.sheet != sheet {
+                continue;
+            }
+            let center = camera.screen(appearance.at, rect);
+            if !rect.contains(center) {
+                continue;
+            }
+            erc_diamond(painter, center, r, fill, ink);
+            let marker_rect = Rect::from_center_size(center, vec2(16., 16.));
+            let label = format!("ERC: {name} pin {} · {rule}", finding.target.terminal);
+            let id = ui.scope_id().with((
+                "erc_finding_pin",
+                finding.rule,
+                &finding.target.part,
+                &finding.target.terminal,
+                &appearance.symbol,
+                appearance.at.x_nm,
+                appearance.at.y_nm,
+            ));
+            register_marker_label(ui, marker_rect, id, || label.clone());
+            consider_tip(center, marker_rect, label);
+        }
+    }
+    for finding in &check.wire_findings {
+        if finding.appearance.sheet != sheet {
+            continue;
+        }
+        let center = camera.screen(finding.appearance.at, rect);
+        if !rect.contains(center) {
+            continue;
+        }
+        erc_diamond(painter, center, r, fill, ink);
+        let marker_rect = Rect::from_center_size(center, vec2(16., 16.));
+        let label = format!("ERC: wire end · {}", rule_label(finding.rule));
+        let id = ui.scope_id().with(("erc_finding_wire", finding.rule, &finding.target.junction));
+        register_marker_label(ui, marker_rect, id, || label.clone());
+        consider_tip(center, marker_rect, label);
+    }
+    if let Some((_, mut tip_rect, tip_label)) = hovered_tip
+        && egui::Tooltip::should_show_tooltip(canvas, false)
+    {
+        if let Some(to_global) = ui.ctx().layer_transform_to_global(canvas.layer_id) {
+            tip_rect = to_global * tip_rect;
+        }
+        egui::Tooltip::always_open(ui.ctx().clone(), canvas.layer_id, canvas.id, egui::PopupAnchor::ParentRect(tip_rect)).show(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.add(egui::Label::new(tip_label));
+        });
+    }
+}
+
 /// Paint only authored markers on this projection, resolving coordinates from current
 /// terminal and endpoint geometry. Connected flags stay visible in error ink instead of hiding the wire.
 /// The connectivity projection retains logical aliases wired on another sheet, so repeated
@@ -193,14 +303,12 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
             } else if highlighted.no_connects.contains(&target) {
                 selection_outline(painter, center, camera.unit_step(), Tokens::get().schematic_highlight);
             }
-            ui.interact(
+            register_marker_label(
+                ui,
                 Rect::from_center_size(center, vec2(12., 12.)),
                 ui.scope_id().with(("no_connect", symbol.id(), terminal.number())),
-                egui::Sense::hover(),
-            )
-            .widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Label, true, format!("No connect {} pin {}", project.reference(symbol), terminal.number()))
-            });
+                || format!("No connect {} pin {}", project.reference(symbol), terminal.number()),
+            );
         }
     }
     for (target, at, conflict) in project.wire_end_marks() {
@@ -214,8 +322,9 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
         } else if highlighted.no_connects.contains(&Attachment::WireEnd(target.clone())) {
             selection_outline(painter, center, camera.unit_step(), Tokens::get().schematic_highlight);
         }
-        ui.interact(Rect::from_center_size(center, vec2(20., 20.)), ui.scope_id().with(("no_connect_end", &target.junction)), egui::Sense::hover())
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "No connect wire end"));
+        register_marker_label(ui, Rect::from_center_size(center, vec2(20., 20.)), ui.scope_id().with(("no_connect_end", &target.junction)), || {
+            "No connect wire end".to_owned()
+        });
     }
 }
 
@@ -313,6 +422,16 @@ impl PcbApp {
         }
     }
 
+    /// Current ERC report to show as canvas markers. Returns `None` while stale or when
+    /// Live ERC is off and the ERC dialog is closed, so old findings never appear as current.
+    pub(crate) fn erc_canvas_report(&self) -> Option<Arc<erc::Report>> {
+        if !self.preferences.live_erc && !matches!(self.dialog, Dialog::NoConnects(_)) {
+            return None;
+        }
+        let (report, status) = self.session.erc_report()?;
+        (status == erc::Status::Current).then_some(report)
+    }
+
     /// Start ERC as a background snapshot run and show the dialog at once. The run changes no
     /// project data, history or revision; when it finishes on an unchanged schematic its report
     /// is the session's, the one MCP's `schematic.erc_report` returns.
@@ -378,7 +497,11 @@ impl PcbApp {
                     }
                 }
                 (Some((ran, _)), None) => {
-                    ui.label(shell::dim("The schematic changed since this check. Run again to refresh."));
+                    if pending.is_none() {
+                        ui.label(shell::dim("The schematic changed since this check. Run again to refresh."));
+                    } else {
+                        ui.label(shell::dim("The schematic changed since this check."));
+                    }
                     ui.label(shell::dim(format!("Checked revision {} · current revision {}", ran.revision, self.session.revision())));
                 }
                 (None, _) => {

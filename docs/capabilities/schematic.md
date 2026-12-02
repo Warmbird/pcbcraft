@@ -169,11 +169,15 @@ read-only check with navigable missing, incompatible and connected-target
 findings, including unmarked dangling wire ends. Marker edits preserve the actual
 netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
-hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
+hover/start is suppressed throughout their magnetic target area. The ERC report
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry whose
-only rule so far is this no-connect check. The dialog runs it as a background snapshot job that
-Escape or **Close** cancels and an edit discards. Type-conflict/power-driver rules and incremental
-(per-edit) checking remain with #47/#245/#243.
+only rule so far is this no-connect check. **Live ERC** (enabled by default in **Preferences →
+Schematic** and the **Analyze → Electrical** menu) runs the registry incrementally in the
+background after each edit, drawing canvas markers on the displayed sheet and keeping an open
+**Analyze → ERC** dialog updated without blocking input; stale revisions never paint as current,
+and turning Live ERC off leaves manual full runs unchanged. Escape or **Close** cancels an
+in-flight run. Type-conflict/power-driver rules (#47) and shared cross-domain navigator integration
+(#52) remain separate work.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.

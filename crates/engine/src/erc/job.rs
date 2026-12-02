@@ -5,7 +5,7 @@
 //! revision. It never touches the session: publication goes through [`Session::accept_erc`],
 //! which keeps the report only while the session still holds the captured snapshot.
 
-use super::{RULES, Report, RuleRun, report, rule_run};
+use super::{Live, RULES, Report, RuleRun, report, rule_run};
 use crate::{CommandError, Project, Session, board::work::Progress};
 use serde_json::json;
 use std::sync::Arc;
@@ -35,10 +35,11 @@ impl Source {
     }
 }
 
-/// One captured full ERC run. Dropping it abandons the run; unfinished work never yields a
-/// partial report.
+/// One captured ERC run (full, or incremental when created with [`Session::erc_live_job`]).
+/// Dropping it abandons the run; unfinished work never yields a partial report or cache.
 pub struct Job {
     source: Source,
+    live: Option<Live>,
     next: usize,
     rules: Vec<RuleRun>,
     report: Option<Report>,
@@ -46,20 +47,34 @@ pub struct Job {
 }
 
 impl Session {
-    /// Capture a full ERC run of the open project with the same checks as `schematic.run_erc`,
+    /// Capture an ERC run of the open project with the same checks as `schematic.run_erc`,
     /// without evaluating any rule, changing the project or adding an undo step.
-    pub fn erc_job(&self) -> Result<Job, CommandError> {
+    fn capture_erc_job(&self, live: Option<Live>) -> Result<Job, CommandError> {
         self.authorize_command(super::RUN)?;
         self.validate_project_command(super::RUN, &json!({}))?;
         self.open_project()?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         Ok(Job {
             source: Source { snapshot, session: self.clearance_identity.clone(), opening: self.history_root_revision(), revision: self.revision() },
+            live,
             next: 0,
             rules: Vec::with_capacity(RULES.len()),
             report: None,
             finished: false,
         })
+    }
+
+    /// Capture a full ERC run of the open project with the same checks as `schematic.run_erc`,
+    /// without evaluating any rule, changing the project or adding an undo step.
+    pub fn erc_job(&self) -> Result<Job, CommandError> {
+        self.capture_erc_job(None)
+    }
+
+    /// Capture an incremental ERC run of the open project backed by `live`. Its report is
+    /// byte-for-byte identical to [`Self::erc_job`], and [`Job::take_live`] returns the updated
+    /// incremental state once the run completes.
+    pub fn erc_live_job(&self, live: Live) -> Result<Job, CommandError> {
+        self.capture_erc_job(Some(live))
     }
 
     /// Keep a finished background run as the session's ERC report, exactly as `schematic.run_erc`
@@ -97,7 +112,11 @@ impl Job {
             return false;
         }
         if let Some(rule) = RULES.get(self.next) {
-            self.rules.push(rule_run(rule, &self.source.snapshot, self.source.revision));
+            let entry = match self.live.as_mut() {
+                Some(live) => live.evaluate_rule(rule, &self.source.snapshot, self.source.revision),
+                None => rule_run(rule, &self.source.snapshot, self.source.revision),
+            };
+            self.rules.push(entry);
             self.next += 1;
             return false;
         }
@@ -109,6 +128,12 @@ impl Job {
     /// Take the finished report once; an unfinished job has none.
     pub fn take_report(&mut self) -> Option<Report> {
         self.report.take()
+    }
+
+    /// Take the updated incremental state once a live job finishes; an unfinished or full job
+    /// yields `None`.
+    pub fn take_live(&mut self) -> Option<Live> {
+        self.finished.then(|| self.live.take()).flatten()
     }
 }
 

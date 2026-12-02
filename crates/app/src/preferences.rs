@@ -161,6 +161,10 @@ pub struct Preferences {
     /// Clean up touched wire routes after editing. Explicit Heal is available in either mode.
     /// This is a user preference, never part of a project or its undo history.
     pub auto_heal_wires: bool,
+    /// Keep schematic ERC findings and canvas markers updated automatically while editing.
+    /// Turning this off never changes manual Analyze → ERC or `schematic.run_erc` runs.
+    /// This is a user preference, never part of a project or its undo history.
+    pub live_erc: bool,
     /// Automatic counterpart navigation; highlighting remains enabled when this is Off.
     pub selection_follow: SelectionFollow,
     /// The unit lengths and coordinates are shown in, and that numbers typed without a unit are
@@ -206,6 +210,7 @@ impl Default for Preferences {
             schematic_grid_snap: true,
             board_grid_snap: true,
             auto_heal_wires: true,
+            live_erc: true,
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
             panel_style: PanelStyle::default(),
@@ -571,7 +576,10 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
         }
         NAVIGATION => preferences.navigation = defaults.navigation,
         VIEWS => preferences.selection_follow = defaults.selection_follow,
-        SCHEMATIC => preferences.auto_heal_wires = defaults.auto_heal_wires,
+        SCHEMATIC => {
+            preferences.auto_heal_wires = defaults.auto_heal_wires;
+            preferences.live_erc = defaults.live_erc;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         SAVING => {
             preferences.autosave_minutes = defaults.autosave_minutes;
@@ -612,8 +620,8 @@ fn saving(ui: &mut Ui, data: &mut PageData<'_>) {
     *data.saving = (draft != effective).then_some(draft);
 }
 
-/// Automatic wire cleanup shares the Modify menu's saved preference. Disabling it preserves
-/// authored detours and loops; explicit Heal remains available without changing this setting.
+/// Schematic editing preferences shared with the ribbon menus. Turning either off leaves the
+/// corresponding manual command (`Heal` or `Analyze → ERC`) unchanged.
 fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::section(ui, "Wiring", |ui| {
         settings::row_with_keywords(ui, "Auto-heal wires", &["smart routing", "cleanup", "detours", "loops", "overlaps"], |ui| {
@@ -622,6 +630,15 @@ fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
         settings::hint(
             ui,
             "Simplifies overlapping routes, detours and loops while drawing or moving. Turn off to preserve their shape; use Heal for manual cleanup.",
+        );
+    });
+    settings::section(ui, "Checking", |ui| {
+        settings::row_with_keywords(ui, "Live ERC", &["erc", "electrical", "check", "markers", "background", "live"], |ui| {
+            settings::checkbox(ui, "Enabled", "Live ERC", &mut data.preferences.live_erc);
+        });
+        settings::hint(
+            ui,
+            "Updates electrical rule findings and canvas markers automatically while editing. Turn off to run checks only on demand; full runs are unaffected.",
         );
     });
 }
@@ -910,6 +927,7 @@ mod tests {
             schematic_grid_snap: false,
             board_grid_snap: false,
             auto_heal_wires: false,
+            live_erc: false,
             selection_follow: SelectionFollow::SecondaryFollowsPrimary,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
@@ -922,6 +940,7 @@ mod tests {
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
         assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::WindowEdges);
+        assert!(Preferences::parse("{}").live_erc);
         // Settings saved before units existed show mils, as the grid did then.
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").units, Unit::Mil);
         // Settings saved before paper keep the grid outside it, as the canvas did then.
@@ -1078,6 +1097,7 @@ mod tests {
             schematic_grid_snap: true,
             board_grid_snap: true,
             auto_heal_wires: false,
+            live_erc: false,
             selection_follow: SelectionFollow::Both,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
@@ -1111,6 +1131,7 @@ mod tests {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
                 auto_heal_wires: false,
+                live_erc: false,
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
                 ..Preferences::default()

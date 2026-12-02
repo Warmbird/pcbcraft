@@ -1048,9 +1048,8 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     assert!(h.state().preferences.auto_heal_wires);
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().label().as_deref(), Some("Auto-heal wires"));
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    assert_eq!(h.get_by_label("Auto-heal wires").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    h.get_by_label("Auto-heal wires").click();
     h.run();
     assert!(!h.state().preferences.auto_heal_wires);
     click(&mut h, "Cancel");
@@ -1058,7 +1057,7 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
 
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    h.get_by_label("Auto-heal wires").click();
     h.run();
     click(&mut h, "Apply");
     click(&mut h, "Restore page defaults");
@@ -1080,6 +1079,53 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     h.run();
     click(&mut h, "OK");
     assert!(!h.state().preferences.auto_heal_wires);
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Live ERC is discoverable in Preferences → Schematic and shares the Analyze → Electrical menu
+/// toggle. Cancel restores it, Apply keeps it, and toggling never mutates the project.
+#[test]
+fn schematic_live_erc_preferences_share_the_menu_setting() {
+    let mut h = harness();
+    new_project(&mut h);
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    assert!(h.state().preferences.live_erc);
+    click(&mut h, "Preferences");
+    click(&mut h, "Schematic");
+    assert_eq!(h.get_by_label("Live ERC").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    h.get_by_label("Live ERC").click();
+    h.run();
+    assert!(!h.state().preferences.live_erc);
+    click(&mut h, "Cancel");
+    assert!(h.state().preferences.live_erc);
+
+    click(&mut h, "Preferences");
+    click(&mut h, "Schematic");
+    h.get_by_label("Live ERC").click();
+    h.run();
+    click(&mut h, "Apply");
+    click(&mut h, "Restore page defaults");
+    assert!(h.state().preferences.live_erc);
+    click(&mut h, "Cancel");
+    assert!(!h.state().preferences.live_erc);
+    assert!(!crate::preferences::Preferences::parse(&h.state().preferences.to_text()).live_erc);
+    click(&mut h, "Analyze");
+    choose(&mut h, "Electrical menu", "Live ERC");
+    assert!(h.state().preferences.live_erc);
+
+    click(&mut h, "Preferences");
+    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.run();
+    h.get_by_role(egui::accesskit::Role::TextInput).type_text("live erc");
+    h.run();
+    h.run();
+    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().label().as_deref(), Some("Live ERC"));
+    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    h.run();
+    click(&mut h, "OK");
+    assert!(!h.state().preferences.live_erc);
     assert_eq!(h.state().session.revision(), revision);
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }

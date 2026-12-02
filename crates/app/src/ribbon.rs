@@ -82,6 +82,7 @@ enum Action {
     Heal,
     CleanUp,
     AutoHeal,
+    LiveErc,
     OpenLibraryItem,
     ResumeLibraryEditors,
     EditDefinitionCopy,
@@ -171,7 +172,7 @@ const ANALYZE: &[Group] = &[
             tool(Action::Rules, "Rules", Icon::Rules, "Edit net classes, assignments and board defaults.", ""),
             tool(Action::Annotate, "Annotate", Icon::Annotate, "Annotate schematic references", ""),
         ],
-        extras: &[],
+        extras: &[tool(Action::LiveErc, "Live ERC", Icon::Erc, "Check electrical rules automatically while editing", "")],
     },
     Group {
         title: "Reports",
@@ -241,6 +242,7 @@ impl Action {
                 | Self::Heal
                 | Self::CleanUp
                 | Self::AutoHeal
+                | Self::LiveErc
                 | Self::Sync
                 | Self::Annotate
                 | Self::Copy
@@ -341,6 +343,7 @@ impl Action {
             Self::NoConnect => matches!(app.views.active.schematic.tool, Some(Tool::NoConnect { .. })),
             Self::Text => matches!(app.views.active.schematic.tool, Some(Tool::Text { .. })),
             Self::AutoHeal => app.preferences.auto_heal_wires,
+            Self::LiveErc => app.preferences.live_erc,
             _ => false,
         }
     }
@@ -371,7 +374,7 @@ impl PcbApp {
                 shortcut: t.key,
                 enabled: t.action.enabled(self),
                 active: t.action.active(self),
-                menu_check: (t.action == Action::AutoHeal).then_some(CheckKind::Toggle),
+                menu_check: matches!(t.action, Action::AutoHeal | Action::LiveErc).then_some(CheckKind::Toggle),
             };
             let tools: Vec<_> = promoted.iter().map(render).collect();
             let menu: Vec<_> = extra.iter().map(render).collect();
@@ -496,6 +499,12 @@ impl PcbApp {
             }
             Action::CleanUp => self.begin_wire_cleanup(),
             Action::AutoHeal => self.preferences.auto_heal_wires = !self.preferences.auto_heal_wires,
+            Action::LiveErc => {
+                self.preferences.live_erc = !self.preferences.live_erc;
+                if !self.preferences.live_erc {
+                    self.erc.disable_live();
+                }
+            }
             _ => {}
         }
     }

@@ -295,15 +295,22 @@ or dangling-end warning; it never removes wires, changes the netlist or clears
 physical DRC violations. New wires and endpoint attachments at an X are blocked,
 including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
-The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
-dialog hides its rows and says the schematic changed until you choose **Run again**.
-On desktop, the editor starts the check on a snapshot instead of waiting for
-all rules to finish. While it runs, the dialog shows the revision it is checking and
+The check is a snapshot of one revision. With **Live ERC** on (default, in
+**Preferences → Schematic → Live ERC** and the **Analyze → Electrical** menu), edits, Undo and
+Redo trigger an incremental background check that updates canvas finding markers on the displayed
+sheet and refreshes an open **Analyze → ERC** dialog automatically; while an edit is being checked,
+older markers and rows stay hidden so stale findings never appear as current. Turning **Live ERC**
+off stops automatic checks and hides canvas markers when the dialog is closed, without changing
+manual **Analyze → ERC** or `schematic.run_erc` runs: in manual mode, after a project edit, Undo or
+Redo, the dialog hides its rows and says the schematic changed until you choose **Run again**.
+On desktop, checks run on a snapshot off the input path instead of waiting for
+all rules to finish. While a check runs, the dialog shows the revision it is checking and
 disables **Run again** and row actions. Escape or **Close** cancels the run and
-keeps the dialog open; press it again to close. If you edit while it runs, the
+keeps the dialog open (suppressing automatic restarts on that revision until the next edit); press
+it again to close. In manual mode, if you edit while it runs, the
 dialog says the schematic changed and keeps no result from that run.
-MCP reads the same report. The no-connect rule is the only ERC rule so far; it
-does not implement type-conflict or power-driver checks.
+MCP reads the same report. The no-connect rule is the only ERC rule so far; type-conflict and
+power-driver checks remain with #47, and shared cross-domain navigator integration remains with #52.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires

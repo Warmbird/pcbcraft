@@ -2,9 +2,10 @@ use super::*;
 use pcbcraft_engine::{PLACE_SYMBOL, no_connect, persistence::encode_documents};
 
 /// Original multi-pin connector exercises several unused terminals at desktop and compact sizes.
-fn editor(width: f32, dark: bool) -> Harness<'static, PcbApp> {
+fn editor_with_live(width: f32, dark: bool, live_erc: bool) -> Harness<'static, PcbApp> {
     let mut app = PcbApp::default();
     app.preferences.theme = if dark { crate::ThemeChoice::Dark } else { crate::ThemeChoice::Light };
+    app.preferences.live_erc = live_erc;
     app.parts.open = false;
     app.properties_open = false;
     app.run("project.new", &json!({}));
@@ -15,6 +16,11 @@ fn editor(width: f32, dark: bool) -> Harness<'static, PcbApp> {
     let mut h = Harness::builder().with_size(egui::vec2(width, 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     h
+}
+
+/// Original multi-pin connector exercises several unused terminals at desktop and compact sizes.
+fn editor(width: f32, dark: bool) -> Harness<'static, PcbApp> {
+    editor_with_live(width, dark, true)
 }
 
 /// Resolve each click from the current real canvas camera rather than assuming screen geometry.
@@ -935,9 +941,10 @@ fn no_connect_show_on_another_sheet_moves_the_editor_like_the_browser() {
     assert!(painted(&h, "Untitled › Main") && painted(&h, "1 / 2"));
 }
 
-/// Mark J1 pin 1 with Q, leaving pins 2-4 as unconnected-pin findings.
+/// Mark J1 pin 1 with Q, leaving pins 2-4 as unconnected-pin findings. Starts with manual
+/// checking (`live_erc = false`) so the dialog tests exercise Not-run, Stale and Run again.
 fn marked_editor() -> Harness<'static, PcbApp> {
-    let mut h = editor(1400., true);
+    let mut h = editor_with_live(1400., true, false);
     let at = pin(&h, 0);
     h.hover_at(at);
     h.key_press(Key::Q);
@@ -1309,6 +1316,7 @@ fn erc_dialog_uses_keyed_component_lookups_once_per_report_for_late_targets() {
     let project = late_target_erc_project(1000, 256);
     assert_eq!(project.components().count(), 1000);
     let mut app = PcbApp::default();
+    app.preferences.live_erc = false;
     app.parts.open = false;
     app.properties_open = false;
     app.browser.open = false;
