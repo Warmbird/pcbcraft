@@ -697,8 +697,13 @@ mod tests {
         let mut state = State::default();
         let draft = build_draft(&s, &view, &mut state);
         assert!(draft.width_on_named_layer(&l3, state.sizes()).unwrap_err().to_string().contains("minimum"));
-        assert!(add(&mut state, draft).unwrap_err().to_string().contains("minimum"));
+        let error = match add(&mut state, draft) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("add() should have failed when L3 profile width violates the class minimum"),
+        };
+        assert!(error.contains("minimum"), "{error}");
         assert!(state.draft.is_some());
+        assert!(state.committed.is_none());
         assert!(s.project().unwrap().board_view(target).unwrap().tracks().is_empty());
     }
 }
