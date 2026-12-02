@@ -1,4 +1,4 @@
-//! Revision-local options and stable schematic ordering for annotation previews.
+//! Revision-local options and stable spatial ordering for annotation previews.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,9 +37,28 @@ pub(super) struct Numbering {
     pub(super) suffix: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Source {
+    #[default]
+    Schematic,
+    Board,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Side {
+    Top,
+    Bottom,
+    TopThenBottom,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Options {
+    pub(super) source: Source,
+    pub(super) side: Option<Side>,
+    pub(super) prefix_starts: BTreeMap<String, usize>,
     order: Order,
     origin: Origin,
     pub(super) renumber_unlocked: bool,
@@ -49,9 +68,24 @@ pub(crate) struct Options {
 /// Contract for disposable settings. Only the preview token, not a second copy of these values,
 /// is sent to Apply.
 pub(crate) fn schema() -> Value {
-    json!({"type":"object", "additionalProperties":false, "properties":{
+    json!({"type":"object", "additionalProperties":false,
+        "description":"Omitting source selects schematic ordering. Side and prefix_starts require source: board; origin is accepted only for schematic ordering.",
+        "examples":[{}, {"source":"schematic","origin":"designator"}, {"source":"board","side":"top","prefix_starts":{"R":100}}],
+        "if":{"required":["source"]},
+        "then":{
+            "if":{"properties":{"source":{"const":"board"}}},
+            "then":{"not":{"required":["origin"]}},
+            "else":{"not":{"anyOf":[{"required":["side"]},{"required":["prefix_starts"]}]}}
+        },
+        "properties":{
+        "source":{"type":"string","enum":["schematic","board"],"default":"schematic"},
+        "side":{"type":"string","enum":["top","bottom","top_then_bottom"],"description":"Requires source: board."},
+        "prefix_starts":{"type":"object","maxProperties":64,
+            "propertyNames":{"minLength":1,"maxLength":4,"not":{"pattern":"[^A-Z]"}},
+            "description":"Requires source: board. Starts apply only to the default numbering pool.",
+            "additionalProperties":{"type":"integer","minimum":1,"maximum":MAX_REFERENCE_NUMBER}},
         "order":{"type":"string", "enum":["across_then_down","across_then_up","up_then_across","down_then_across"],"default":"across_then_down"},
-        "origin":{"type":"string", "enum":["part_center","designator"],"default":"part_center"},
+        "origin":{"type":"string", "enum":["part_center","designator"],"default":"part_center","description":"Omit when source is board."},
         "renumber_unlocked":{"type":"boolean","default":false},
         "sheets":{"type":"object","maxProperties":crate::sheets::MAX_SHEETS,"propertyNames":{"format":"uuid"},"additionalProperties":{
             "type":"object","additionalProperties":false,"properties":{
@@ -62,28 +96,69 @@ pub(crate) fn schema() -> Value {
     }})
 }
 
-/// Parse bounded options and reject null starts, duplicate sheet IDs and invalid suffix text.
-/// Final length is also checked after the suffix is joined to an actual prefix and number.
+/// Normalize JSON Schema integral decimals/exponents (for example `1e2` or `100.0`) in the
+/// allowed reference-number range before typed deserialization.
+fn normalize_start(value: &mut Value) -> Result<(), String> {
+    if value.as_u64().is_none()
+        && let Some(number) = value.as_f64().filter(|n| n.fract() == 0.0 && (1.0..=1_000_000.0).contains(n))
+    {
+        *value = json!(number.to_string().parse::<u64>().map_err(|error| error.to_string())?);
+    }
+    Ok(())
+}
+
+/// Parse bounded schematic or board annotation options and reject invalid source-specific
+/// fields (`side`, `prefix_starts`, `origin`), null starts/sides, duplicate sheet IDs, and
+/// invalid suffix text. Final length is also checked after the suffix is joined to an actual
+/// prefix and number.
 pub(crate) fn parse(value: &Value) -> Result<Options, String> {
-    let object = value.as_object().ok_or("annotation options must be an object")?;
-    if let Some(sheets) = object.get("sheets") {
-        let sheets = sheets.as_object().ok_or("annotation sheet overrides must be an object")?;
+    if !value.is_object() {
+        return Err("annotation options must be an object".into());
+    }
+    let mut normalized = value.clone();
+    if let Some(sheets) = normalized.get_mut("sheets") {
+        let sheets = sheets.as_object_mut().ok_or("annotation sheet overrides must be an object")?;
         if sheets.len() > crate::sheets::MAX_SHEETS {
             return Err("too many sheet numbering overrides".into());
         }
         let mut ids = BTreeSet::new();
-        for (key, numbering) in sheets {
+        for (key, numbering) in sheets.iter_mut() {
             let id = Uuid::parse_str(key).map_err(|error| format!("invalid annotation sheet UUID `{key}`: {error}"))?;
             // Validate the original keys before deserialization can overwrite an equal UUID.
             if !ids.insert(id) {
                 return Err(format!("duplicate annotation sheet UUID `{id}`"));
             }
-            if numbering.as_object().is_none_or(|numbering| numbering.get("start").is_some_and(Value::is_null)) {
+            let Some(numbering) = numbering.as_object_mut() else {
                 return Err("invalid sheet numbering override".into());
+            };
+            if let Some(start) = numbering.get_mut("start") {
+                if start.is_null() {
+                    return Err("invalid sheet numbering override".into());
+                }
+                normalize_start(start)?;
             }
         }
     }
-    let options: Options = serde_json::from_value(value.clone()).map_err(|error| format!("invalid annotation options: {error}"))?;
+    if let Some(starts) = normalized.get_mut("prefix_starts") {
+        let starts = starts.as_object_mut().ok_or("invalid board annotation options")?;
+        if starts.len() > 64 {
+            return Err("invalid board annotation options".into());
+        }
+        for start in starts.values_mut() {
+            normalize_start(start)?;
+        }
+    }
+    let options: Options = serde_json::from_value(normalized).map_err(|error| format!("invalid annotation options: {error}"))?;
+    if value.get("side").is_some_and(Value::is_null)
+        || options.source == Source::Schematic && (value.get("side").is_some() || value.get("prefix_starts").is_some())
+        || options.source == Source::Board && value.get("origin").is_some()
+        || options.prefix_starts.len() > 64
+        || options.prefix_starts.iter().any(|(prefix, start)| {
+            !(1..=4).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_uppercase()) || !(1..=MAX_REFERENCE_NUMBER).contains(start)
+        })
+    {
+        return Err("invalid board annotation options".into());
+    }
     for numbering in options.sheets.values() {
         if numbering.start.is_some_and(|start| !(1..=MAX_REFERENCE_NUMBER).contains(&start)) {
             return Err(format!("annotation start must be between 1 and {MAX_REFERENCE_NUMBER}"));
@@ -96,8 +171,12 @@ pub(crate) fn parse(value: &Value) -> Result<Options, String> {
 }
 
 impl Options {
-    /// Refuse mistyped or out-of-scope UUIDs instead of silently ignoring sheet overrides.
+    /// Require a physical board for board-ordered previews and refuse mistyped or out-of-scope
+    /// sheet UUIDs instead of silently ignoring overrides.
     pub(super) fn check_scope(&self, project: &Project, scope: Option<SheetTarget>) -> Result<(), CommandError> {
+        if self.source == Source::Board && project.board_target().is_none() {
+            return Err(CommandError::Unavailable("no physical board is available for annotation".into()));
+        }
         for id in self.sheets.keys() {
             if !project.sheets().any(|sheet| sheet.target.sheet == *id) {
                 return Err(CommandError::NotFound(format!("unknown annotation sheet `{id}`")));

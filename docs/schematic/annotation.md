@@ -1,9 +1,9 @@
-# Preview and apply schematic annotation
+# Preview and apply reference designator annotation
 
 Use `annotate.preview` to review reference designators without editing the
 schematic. It is a shared project command available in headless and live MCP,
 including a read-only headless session, where `annotate.apply` is refused.
-The command does not need a PCB. Its query result is returned even with
+Schematic ordering does not need a PCB. Its query result is returned even with
 `inspect: false`:
 
 ```json
@@ -108,8 +108,8 @@ All proposed renames publish as one edit and one undo step; empty proposals do
 not change the revision or history. Part instance IDs, placements and native
 file formats are unchanged by Apply. Apply writes only display names, leaving the
 internal numbers used to allocate new parts unchanged. There is no automatic
-save. Selection and sheet-set scope, duplicate repair, repeated block
-occurrences and board-position annotation are not covered here.
+save. Selection and sheet-set scope, duplicate repair and repeated block
+occurrences are not covered here.
 
 ## Review in the editor
 
@@ -208,6 +208,57 @@ put a name outside its pool. Copying a complete child tree carries the child
 sheets' own rules, but a fragment of the current sheet does not carry that
 sheet's rules. A copied tree can introduce overlaps; review its rules before
 applying another annotation.
+
+## Order by board position
+
+In a PCB pane, choose **Analyze → Annotate** or open the context menu and
+choose **Annotate by Board Position…**. The Analyze action can be focused and
+activated with Enter. Opening the board review runs `annotate.preview` at once
+with **Renumber all unlocked part instances** on; changing order, board side,
+or renumbering previews again at once, while editing **Prefix starts** or
+**Sheet numbering** text clears the preview and disables **Annotate** until
+you choose **Preview again**. Closing an unapplied board review after changing
+its settings asks whether to keep editing or discard the annotation without
+changing the project. For MCP, choose `options.source: "board"` and set
+`renumber_unlocked` explicitly if you want to renumber existing references:
+
+```json
+{"command":"annotate.preview","params":{"options":{"source":"board","side":"top_then_bottom","order":"across_then_down","renumber_unlocked":true,"prefix_starts":{"R":100,"C":200}}},"inspect":false}
+```
+
+This uses the project's one physical board. Choose `top`, `bottom`, or
+`top_then_bottom` (the default). The chosen order runs independently on
+each side, in the same top-view coordinates even for bottom footprints.
+It uses footprint origins, not pad or text positions. Rows or columns group
+by the nearest 1.27 mm line on the first sort axis, as in schematic order.
+Stable part ID breaks ties. `origin` is schematic-only. An optional `sheet`
+still limits which schematic parts can be included. In board mode `at` is
+the footprint origin in board nanometers, and each row reports `side`.
+
+Parts without a live placed footprint appear in `not_on_board` and are not
+renamed. Footprints pending removal do not participate. Opposite-side parts
+in a one-side review, unplaced parts, and locked designators keep and reserve
+their names. `prefix_starts` sets the first number of each specified prefix
+in the default numbering pool; saved ranges and explicit per-sheet overrides
+are unaffected. Explicit sheet starts claim first. After that, allocation
+follows board order. When a saved range is involved, different suffixes do
+not let two parts share the same displayed prefix and number. If a strict
+board start is already claimed, preview reports `start_collision`; if an
+earlier claim leaves no free number in a saved range, it reports `range_full`.
+Either finding blocks Apply. Top and bottom share the same numbering pools.
+Changes to a footprint origin or side are included in stale-token details.
+
+A multi-unit part still uses one footprint and one saved numbering policy,
+even in sheet scope. If the board review lists overlapping saved ranges,
+open the named sheets in **Schematic → Analyze → Annotate** to edit their
+ranges. The board review shows the same bounded diagnostics as schematic
+review, labels each proposed change with its side and sheets, and lists
+unplaced parts as unchanged. With `inspect: false`, live MCP still returns
+those diagnostics, row sides, and the list of unplaced parts.
+
+Board ordering changes the same schematic designators as schematic ordering.
+It does not move footprints or support assigning names back from a separate
+board file or across multiple boards.
 
 ## What changes on an existing PCB
 

@@ -1,4 +1,4 @@
-//! Review proposed schematic designators and apply exactly the reviewed proposal.
+//! Review proposed schematic or board-ordered designators and apply exactly the reviewed proposal.
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Dialog, PcbApp, ViewId, editor_view::DocumentTarget};
@@ -20,6 +20,23 @@ const ORDERS: &[(&str, &str)] = &[
     ("down_then_across", "Down, then across"),
 ];
 const ORIGINS: &[(&str, &str)] = &[("part_center", "Part center"), ("designator", "Designator anchor")];
+const SIDES: &[(&str, &str)] = &[("top_then_bottom", "Top, then bottom"), ("top", "Top only"), ("bottom", "Bottom only")];
+
+/// Parse comma-separated `PREFIX=START` entries for the board default pool; invalid prefixes
+/// and out-of-range starts are checked by the shared command contract.
+fn prefix_starts(text: &str) -> Result<Map<String, Value>, String> {
+    let mut starts = Map::new();
+    if !text.trim().is_empty() {
+        for item in text.split(',') {
+            let (prefix, number) = item.split_once('=').ok_or("Use prefix=number, for example R=100, C=200.")?;
+            let number = number.trim().parse::<u64>().map_err(|_| "Enter a whole number for each prefix.")?;
+            if starts.insert(prefix.trim().into(), json!(number)).is_some() {
+                return Err("Set only one start per prefix.".into());
+            }
+        }
+    }
+    Ok(starts)
+}
 
 #[derive(Debug)]
 struct SheetOptions {
@@ -92,11 +109,14 @@ fn authored_ranges(rows: &[RangeDraft]) -> Result<Vec<Range>, String> {
 pub(super) struct Edit {
     project: Uuid,
     opening: u64,
+    board: bool,
     /// The sheet shown when the review opened, offered as the narrower scope.
     sheet: Option<(SheetTarget, String)>,
     sheet_scope: bool,
     order: usize,
     origin: usize,
+    side: usize,
+    prefix_starts: String,
     renumber: bool,
     sheets: Vec<SheetOptions>,
     ranges: Vec<RangeDraft>,
@@ -114,6 +134,17 @@ impl Edit {
     /// Whether the current sheet's saved-range editor has no unsaved local edits.
     fn ranges_saved(&self) -> bool {
         self.sheet.is_none() || self.ranges == self.saved_ranges
+    }
+
+    /// Whether disposable board options were changed in an unapplied board review.
+    fn board_options_edited(&self) -> bool {
+        self.board
+            && self.applied.is_none()
+            && (self.order != 0
+                || self.side != 0
+                || !self.prefix_starts.is_empty()
+                || !self.renumber
+                || self.sheets.iter().any(|sheet| !sheet.start.is_empty() || !sheet.suffix.is_empty()))
     }
 
     /// Refresh sheet names and order from `project`, preserving any entered starts and suffixes.
@@ -165,15 +196,23 @@ impl Edit {
             }
         }
         let &(order, _) = ORDERS.get(self.order).ok_or_else(|| "Choose an annotation order.".to_owned())?;
-        let &(origin, _) = ORIGINS.get(self.origin).ok_or_else(|| "Choose an annotation anchor.".to_owned())?;
+        let mut options = Map::from_iter([
+            ("order".into(), json!(order)),
+            ("renumber_unlocked".into(), json!(self.renumber)),
+            ("sheets".into(), Value::Object(sheets)),
+        ]);
+        if self.board {
+            let &(side, _) = SIDES.get(self.side).ok_or_else(|| "Choose a board side.".to_owned())?;
+            options.insert("source".into(), json!("board"));
+            options.insert("side".into(), json!(side));
+            options.insert("prefix_starts".into(), Value::Object(prefix_starts(&self.prefix_starts)?));
+        } else {
+            let &(origin, _) = ORIGINS.get(self.origin).ok_or_else(|| "Choose an annotation anchor.".to_owned())?;
+            options.insert("origin".into(), json!(origin));
+        }
         let mut params = json!({
             "expected_revision": revision,
-            "options": {
-                "order": order,
-                "origin": origin,
-                "renumber_unlocked": self.renumber,
-                "sheets": sheets,
-            },
+            "options": Value::Object(options),
         });
         if let Some(id) = scope_sheet {
             params["sheet"] = json!(id);
@@ -203,6 +242,8 @@ struct Review {
     renames: usize,
     errors: usize,
     report: Vec<form::Message>,
+    /// Show where to edit saved ranges when a board review finds overlapping sheet ranges.
+    fix_ranges_in_schematic: bool,
     /// The engine refused this token; only a new preview can authorize Apply again.
     refused: bool,
 }
@@ -215,18 +256,29 @@ impl PcbApp {
             return Err("Finish the current dialog or project operation before annotating.".into());
         }
         let project = self.session.project().ok_or("No project is open.")?;
-        let sheet = match self.views.view(view).and_then(|view| view.target()) {
-            Some(DocumentTarget::Sheet(target)) => project.sheets().find(|sheet| sheet.target == target).map(|sheet| (target, sheet.name.to_owned())),
-            _ => None,
+        let (sheet, board) = match self.views.view(view).and_then(|view| view.target()) {
+            Some(DocumentTarget::Sheet(target)) => {
+                (project.sheets().find(|sheet| sheet.target == target).map(|sheet| (target, sheet.name.to_owned())), false)
+            }
+            Some(DocumentTarget::Board(target)) => {
+                if project.board_target() != Some(target) {
+                    return Err("No physical board is available for annotation.".into());
+                }
+                (None, true)
+            }
+            _ => (None, false),
         };
         let mut edit = Edit {
             project: project.id(),
             opening: self.session.history_root_revision(),
+            board,
             sheet,
             sheet_scope: false,
             order: 0,
             origin: 0,
-            renumber: false,
+            side: 0,
+            prefix_starts: String::new(),
+            renumber: board,
             sheets: Vec::new(),
             ranges: Vec::new(),
             saved_ranges: Vec::new(),
@@ -309,6 +361,7 @@ impl PcbApp {
         let mut sheet_scope = edit.sheet_scope;
         let mut order = edit.order;
         let mut origin = edit.origin;
+        let mut side = edit.side;
         let mut renumber = edit.renumber;
         let mut text_changed = false;
         let mut ranges_changed = false;
@@ -316,33 +369,47 @@ impl PcbApp {
         let mut keep = false;
         let mut discard = false;
         let mut again = false;
-        let response = form::review_form(ctx, "annotation_review", "Annotate Schematic", "Annotate", can_apply, true, |ui| {
+        let title = if edit.board { "Annotate by Board Position" } else { "Annotate Schematic" };
+        let response = form::review_form(ctx, "annotation_review", title, "Annotate", can_apply, true, |ui| {
             if !context {
                 ui.label("The project changed. Close this review and open Annotate again.");
                 return;
             }
             let space = pcbcraft_chrome::Tokens::get().space_8;
             if edit.confirm_discard {
-                ui.label("Discard unsaved sheet range edits? Saved ranges will not be changed.");
+                let (prompt, confirm) = if edit.board {
+                    ("Discard the annotation review and unsaved settings? Saved ranges will not be changed.", "Discard annotation")
+                } else {
+                    ("Discard unsaved sheet range edits? Saved ranges will not be changed.", "Discard unsaved ranges")
+                };
+                ui.label(prompt);
                 ui.horizontal(|ui| {
                     keep = controls::button(ui, "Keep editing").clicked();
-                    discard = controls::button(ui, "Discard unsaved ranges").clicked();
+                    discard = controls::button(ui, confirm).clicked();
                 });
                 ui.add_space(space);
             }
-            ui.strong("Scope");
-            let sheet_label = edit.sheet.as_ref().map(|(_, name)| format!("Current sheet: {name}"));
-            let mut options = vec![(false, "project", "Entire project")];
-            if let Some(label) = &sheet_label {
-                options.push((true, "sheet", label.as_str()));
+            if !edit.board {
+                ui.strong("Scope");
+                let sheet_label = edit.sheet.as_ref().map(|(_, name)| format!("Current sheet: {name}"));
+                let mut options = vec![(false, "project", "Entire project")];
+                if let Some(label) = &sheet_label {
+                    options.push((true, "sheet", label.as_str()));
+                }
+                properties::named_tabs(ui, &mut sheet_scope, &options, "annotation_review:scope");
+                ui.add_space(space);
             }
-            properties::named_tabs(ui, &mut sheet_scope, &options, "annotation_review:scope");
-            ui.add_space(space);
             choose(ui, "Order", &mut order, ORDERS);
-            choose(ui, "Reference point", &mut origin, ORIGINS);
+            if edit.board {
+                choose(ui, "Board side", &mut side, SIDES);
+                let label = ui.label("Prefix starts (e.g. R=100, C=200)");
+                text_changed |= controls::text(ui, &mut edit.prefix_starts).labelled_by(label.id).changed();
+            } else {
+                choose(ui, "Reference point", &mut origin, ORIGINS);
+            }
             controls::checkbox(ui, &mut renumber, "Renumber all unlocked part instances");
             let scope_sheet = edit.sheet.as_ref().filter(|_| sheet_scope).map(|(target, _)| target.id());
-            text_changed = controls::collapsing(ui, "annotation_sheet_options", "Sheet numbering", false, None, |ui| {
+            text_changed |= controls::collapsing(ui, "annotation_sheet_options", "Sheet numbering", false, None, |ui| {
                 let mut changed = false;
                 for sheet in edit.sheets.iter_mut().filter(|sheet| scope_sheet.is_none_or(|id| id == sheet.id)) {
                     ui.push_id(sheet.id, |ui| {
@@ -389,6 +456,9 @@ impl PcbApp {
             });
             ui.add_space(space);
             if let Some(review) = &edit.review {
+                if review.fix_ranges_in_schematic {
+                    ui.label("Edit the listed sheets’ saved ranges in Schematic → Analyze → Annotate.");
+                }
                 let messages: Vec<_> = review.report.iter().collect();
                 if form::report(ui, &messages, &mut edit.filters, false, true, "annotation_review:report").copy {
                     ui.ctx().copy_text(review.report.iter().map(|message| message.text.as_str()).collect::<Vec<_>>().join("\n"));
@@ -402,7 +472,7 @@ impl PcbApp {
         if keep {
             edit.confirm_discard = false;
         } else if response.close {
-            if !context || edit.ranges_saved() {
+            if !context || (edit.ranges_saved() && !edit.board_options_edited()) {
                 self.repaint_editors(ctx);
                 return;
             }
@@ -439,11 +509,13 @@ impl PcbApp {
             self.dialog = Dialog::Annotate(edit);
             return;
         }
-        if sheet_scope != edit.sheet_scope || order != edit.order || origin != edit.origin || renumber != edit.renumber {
+        if sheet_scope != edit.sheet_scope || order != edit.order || origin != edit.origin || side != edit.side || renumber != edit.renumber {
             edit.sheet_scope = sheet_scope;
             edit.order = order;
             edit.origin = origin;
+            edit.side = side;
             edit.renumber = renumber;
+            edit.confirm_discard = false;
             if edit.ranges_saved() {
                 again = true;
             } else {
@@ -455,9 +527,7 @@ impl PcbApp {
             edit.review = None;
             edit.applied = None;
             edit.error = None;
-            if ranges_changed {
-                edit.confirm_discard = false;
-            }
+            edit.confirm_discard = false;
         }
         if context && again && edit.ranges_saved() {
             self.preview_annotation(&mut edit);
@@ -537,6 +607,7 @@ fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
         tests::count_lookup();
         rows_by_part.get(id).copied()
     };
+    let mut has_overlap = false;
     for error in errors {
         let sheet_name = |id: &Value| id.as_str().and_then(|id| names.get(id).copied()).unwrap_or("Schematic");
         let sheet_label = sheet_name(&error["sheet"]);
@@ -548,6 +619,7 @@ fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
             form::Kind::Error,
             match error["code"].as_str() {
                 Some("range_overlap") => {
+                    has_overlap = true;
                     let describe = |i: usize| {
                         let name = sheet_name(&error["sheets"][i]);
                         let prefix = error["prefixes"][i].as_str().unwrap_or("fallback");
@@ -605,18 +677,29 @@ fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
             },
         ));
     }
-    let (mut renames, mut held) = (0, 0);
+    let (mut renames, mut held, mut unplaced) = (0, 0, 0);
     for row in rows {
         let (current, proposed) = (text(row, "current"), text(row, "proposed"));
+        let side = match row.get("side").and_then(Value::as_str) {
+            Some("top") => "Top · ",
+            Some("bottom") => "Bottom · ",
+            _ => "",
+        };
         if current != proposed {
             renames += 1;
-            report.push(message(form::Kind::Action, format!("{current} → {proposed}{}", sheet(row))));
+            report.push(message(form::Kind::Action, format!("{side}{current} → {proposed}{}", sheet(row))));
         } else if row["locked"] == true && current.ends_with('?') {
             held += 1;
-            report.push(message(form::Kind::Info, format!("{current}{} is locked and stays unnumbered.", sheet(row))));
+            report.push(message(form::Kind::Info, format!("{side}{current}{} is locked and stays unnumbered.", sheet(row))));
         }
     }
-    if renames == 0 && errors.is_empty() {
+    for row in preview.get("not_on_board").and_then(Value::as_array).into_iter().flatten() {
+        unplaced += 1;
+        let sheet = row.get("sheet").and_then(Value::as_str).and_then(|id| names.get(id)).copied().unwrap_or("Schematic");
+        let reference = row.get("current").and_then(Value::as_str).unwrap_or_default();
+        report.push(message(form::Kind::Info, format!("{sheet}: {reference} is not on the board (unchanged).")));
+    }
+    if renames == 0 && errors.is_empty() && unplaced == 0 {
         // A locked placeholder still lacks a number, so the design is not complete.
         let text = if held > 0 {
             "No unlocked placeholder can be annotated."
@@ -627,7 +710,15 @@ fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
         };
         report.push(message(form::Kind::Info, text.into()));
     }
-    Some(Review { token, revision, renames, errors: errors.len(), report, refused: false })
+    Some(Review {
+        token,
+        revision,
+        renames,
+        errors: errors.len(),
+        report,
+        fix_ranges_in_schematic: has_overlap && preview.get("not_on_board").is_some(),
+        refused: false,
+    })
 }
 
 #[cfg(test)]

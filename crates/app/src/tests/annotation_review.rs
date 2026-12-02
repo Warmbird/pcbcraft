@@ -1,7 +1,7 @@
 //! The Annotate review previews through the shared commands, applies one undo step and never
 //! applies a proposal for a design that changed after it was reviewed.
 use super::*;
-use pcbcraft_engine::{PLACE_SYMBOL, SET_SYMBOL_FIELDS, SessionScope, sheets::CREATE_SHEET};
+use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL, SET_SYMBOL_FIELDS, SessionScope, sheets::CREATE_SHEET};
 
 /// Place a symbol on `sheet` through the shared command, then set its displayed reference.
 fn part(h: &mut Harness<'_, PcbApp>, sheet: uuid::Uuid, definition: &str, x_mm: i64, reference: &str) {
@@ -465,4 +465,168 @@ fn annotation_dialog_closes_unsaved_range_draft_after_project_change() {
         assert_eq!(h.state().session.revision(), revision);
         assert!(Arc::ptr_eq(&after_change, &h.state().session.snapshot().unwrap()));
     }
+}
+
+/// Open PCB Analyze, focus the annotation action and activate it with Enter.
+fn open_board_annotation(h: &mut Harness<'_, PcbApp>) {
+    click_tab(h, "Analyze");
+    h.get_by_label("Annotate by Board Position").focus();
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Annotate(_)));
+}
+
+/// Close an untouched board review directly, but protect each independently edited board option.
+#[test]
+fn board_annotation_cancel_protects_board_options() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1000., 700.));
+    h.state_mut().start_new_project_in(Workspace::Board);
+    h.run();
+    let revision = h.state().session.revision();
+    open_board_annotation(&mut h);
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    for option in ["side", "prefix", "renumber"] {
+        open_board_annotation(&mut h);
+        match option {
+            "side" => {
+                h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Board side").click();
+                h.run();
+                click(&mut h, "Bottom only");
+            }
+            "prefix" => {
+                h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Prefix starts (e.g. R=100, C=200)").type_text("R=100");
+                h.run();
+            }
+            _ => click(&mut h, "Renumber all unlocked part instances"),
+        }
+        click(&mut h, "Close");
+        click(&mut h, "Keep editing");
+        click(&mut h, "Close");
+        click(&mut h, "Discard annotation");
+        assert!(matches!(h.state().dialog, Dialog::None));
+    }
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// Closing an edited board annotation dialog after the project opening changes must close
+/// immediately rather than trapping the modal open without a discard button.
+#[test]
+fn board_annotation_dialog_closes_edited_options_after_project_change() {
+    for (trigger_confirm, use_escape) in [(false, false), (false, true), (true, false)] {
+        let mut h = harness();
+        h.set_size(egui::vec2(1000., 700.));
+        h.state_mut().start_new_project_in(Workspace::Board);
+        h.run();
+        open_board_annotation(&mut h);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Prefix starts (e.g. R=100, C=200)").type_text("R=100");
+        h.run();
+        if trigger_confirm {
+            click(&mut h, "Close");
+            h.get_by_label("Discard annotation");
+        }
+        let app = h.state_mut();
+        app.session.apply("project.new", &json!({})).unwrap();
+        app.views.sync(&app.session);
+        h.run();
+        let after_change = h.state().session.snapshot().unwrap();
+        let revision = h.state().session.revision();
+        h.get_by_label("The project changed. Close this review and open Annotate again.");
+        assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+        if use_escape {
+            h.key_press(Key::Escape);
+            h.run();
+        } else {
+            click(&mut h, "Close");
+        }
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert_eq!(h.state().session.revision(), revision);
+        assert!(Arc::ptr_eq(&after_change, &h.state().session.snapshot().unwrap()));
+    }
+}
+
+/// Put the existing resistor on the PCB with a name board numbering will change.
+fn place_resistor_on_board(h: &mut Harness<'_, PcbApp>) {
+    {
+        let app = h.state_mut();
+        let project = app.session.project().unwrap();
+        let component = project.components().next().unwrap().id();
+        let symbol = project.symbols()[0].id();
+        let package = project.footprint_catalog().into_iter().find(|package| package.id == "resistor-0603").unwrap();
+        for (command, mut params) in [
+            (SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R42","value":"fixture"})),
+            (
+                ASSIGN_FOOTPRINT,
+                json!({"component":component,"library":package.library,"definition":package.id,
+                "definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+            ),
+            (PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0})),
+        ] {
+            params["expected_revision"] = json!(app.session.revision());
+            app.session.apply(command, &params).unwrap();
+        }
+        app.views.active.switch(Workspace::Board, &app.session);
+    }
+    h.run();
+}
+
+/// A short PCB host can reach the keyboard entry, review a placed part and publish its rename.
+#[test]
+fn board_analyze_keyboard_annotation_previews_and_applies_in_a_short_host() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1100., 350.));
+    resistor_with_board_at_origin(&mut h);
+    place_resistor_on_board(&mut h);
+    let revision = h.state().session.revision();
+    open_board_annotation(&mut h);
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(!h.get_by_label("Annotate").accesskit_node().is_disabled());
+    click(&mut h, "Annotate");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().reference(), "R1");
+    h.get_by_label("Annotated 1 part. Undo restores the previous designators.");
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().reference(), "R42");
+}
+
+/// The PCB review explains capped overlaps, where to edit saved ranges, and both board line kinds.
+#[test]
+fn board_annotation_review_shows_bounded_overlaps_and_where_to_fix_them() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1320., 900.));
+    resistor_with_board_at_origin(&mut h);
+    place_resistor_on_board(&mut h);
+    let session = &mut h.state_mut().session;
+    let root = session.project().unwrap().sheet_target().id();
+    session.apply("sheet.rename", &json!({"sheet":root,"name":"First","expected_revision":session.revision()})).unwrap();
+    session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"sheet":root,"x_nm":20_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    for i in 1..17 {
+        session.apply("sheet.create", &json!({"name":format!("Peer {i}"),"expected_revision":session.revision()})).unwrap();
+    }
+    let sheets: Vec<_> = session.project().unwrap().sheets().map(|sheet| sheet.target.id()).collect();
+    for sheet in sheets {
+        session
+            .apply(
+                "annotate.set_sheet_ranges",
+                &json!({"sheet":sheet,"expected_revision":session.revision(),
+            "ranges":[{"prefix":"C","start":100,"end":110}]}),
+            )
+            .unwrap();
+    }
+    let revision = session.revision();
+    h.run();
+    open_board_annotation(&mut h);
+    h.get_by_label("Edit the listed sheets’ saved ranges in Schematic → Analyze → Annotate.");
+    h.get_by_label("More range overlaps are not shown. Fix the listed ranges and preview again.");
+    h.get_by_label("Saved ranges overlap: First (C 100–110) and Peer 1 (C 100–110).");
+    h.get_by_label("Total warnings: 0, errors: 129.");
+    h.get_by_label("Top · R42 → R1 · First");
+    h.get_by_label("First: R2 is not on the board (unchanged).");
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
 }

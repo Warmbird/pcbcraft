@@ -25,6 +25,25 @@
           },
           "options": {
             "additionalProperties": false,
+            "examples": [
+              {},
+              {
+                "origin": "designator",
+                "source": "schematic"
+              },
+              {
+                "prefix_starts": {
+                  "R": 100
+                },
+                "side": "top",
+                "source": "board"
+              }
+            ],
+            "if": {
+              "required": [
+                "source"
+              ]
+            },
             "properties": {
               "order": {
                 "default": "across_then_down",
@@ -43,6 +62,22 @@
                   "designator"
                 ],
                 "type": "string"
+              },
+              "prefix_starts": {
+                "additionalProperties": {
+                  "maximum": 1000000,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxProperties": 64,
+                "propertyNames": {
+                  "maxLength": 4,
+                  "minLength": 1,
+                  "not": {
+                    "pattern": "[^A-Z]"
+                  }
+                },
+                "type": "object"
               },
               "renumber_unlocked": {
                 "default": false,
@@ -69,6 +104,54 @@
                   "format": "uuid"
                 },
                 "type": "object"
+              },
+              "side": {
+                "enum": [
+                  "top",
+                  "bottom",
+                  "top_then_bottom"
+                ],
+                "type": "string"
+              },
+              "source": {
+                "default": "schematic",
+                "enum": [
+                  "schematic",
+                  "board"
+                ],
+                "type": "string"
+              }
+            },
+            "then": {
+              "else": {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "side"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "prefix_starts"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "if": {
+                "properties": {
+                  "source": {
+                    "const": "board"
+                  }
+                }
+              },
+              "then": {
+                "not": {
+                  "required": [
+                    "origin"
+                  ]
+                }
               }
             },
             "type": "object"

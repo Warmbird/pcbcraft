@@ -439,6 +439,105 @@ fn sheet_text_commands_are_shared_with_mcp() {
     assert_eq!(session.project().unwrap().texts()[0].text, "TP1");
 }
 
+/// At the saved-range caps, live board preview fits a compact envelope with inspection off.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_annotation_live_preview_keeps_bounded_overlaps_side_and_unplaced_parts() {
+    use crate::{
+        Backend, Failure,
+        live::{Editor, call_editor},
+    };
+    use pcbcraft_engine::{
+        ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT,
+        annotation::{APPLY, PREVIEW, ranges::SET},
+    };
+
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn inspect(&self) -> Value {
+            panic!("inspect:false must not request editor inspection")
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
+            Err("not a window command".into())
+        }
+    }
+
+    let mut editor = OpenEditor(Session::default());
+    let s = &mut editor.0;
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let edit = |s: &mut Session, command, mut params: Value| {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+    };
+    let root = s.project().unwrap().sheet_target().id();
+    edit(s, PLACE_RESISTOR, json!({"sheet":root,"x_nm":0,"y_nm":0}));
+    let project = s.project().unwrap();
+    let component = project.components().next().unwrap().id();
+    let package = project.footprint_catalog().into_iter().find(|p| p.id == "resistor-0603").unwrap();
+    edit(
+        s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":component,"library":package.library,"definition":package.id,
+        "definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+    );
+    edit(s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":20_000_000,"y_nm":0}));
+    edit(s, PLACE_RESISTOR, json!({"sheet":root,"x_nm":20_000_000,"y_nm":0}));
+    for i in 1..64 {
+        edit(s, "sheet.create", json!({"name":format!("Range {i}")}));
+    }
+    let sheets: Vec<_> = s.project().unwrap().sheets().map(|s| s.target.id()).collect();
+    let rules: Vec<_> = (0..64u8)
+        .map(|i| {
+            let prefix = format!("{}{}", char::from(b'A' + i / 26), char::from(b'A' + i % 26));
+            json!({"prefix":prefix,"start":100,"end":200})
+        })
+        .collect();
+    for &sheet in &sheets {
+        edit(s, SET, json!({"sheet":sheet,"ranges":rules}));
+    }
+    let revision = s.revision();
+    let before = s.snapshot().unwrap();
+    let request = json!({"command":PREVIEW,"params":{"options":{"source":"board","side":"top","renumber_unlocked":true,
+        "prefix_starts":{"R":300}}},"inspect":false});
+    let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    let mut headless = Headless::with_project(before.clone());
+    let headless = headless.call("engine.execute", request).unwrap();
+    let report = &live["annotation_preview"];
+    assert_eq!(*report, headless["annotation_preview"]);
+    assert!(serde_json::to_vec(&json!({"result":live})).unwrap().len() < 64 * 1024);
+    assert!(live.get("project").is_none());
+    assert_eq!(live["revision"], revision);
+    assert_eq!(report["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(report["rows"][0]["part_instance"], component);
+    assert_eq!(report["rows"][0]["side"], "top");
+    assert_eq!(report["rows"][0]["proposed"], "R300");
+    assert_eq!(report["not_on_board"].as_array().unwrap().len(), 1);
+    assert_eq!(report["not_on_board"][0]["current"], "R2");
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 129);
+    assert_eq!(
+        errors[0],
+        json!({"code":"range_overlap","sheets":[sheets[0],sheets[1]],"prefixes":["AA","AA"],
+        "bounds":[[100,200],[100,200]],"relation":"unrelated"})
+    );
+    assert_eq!(errors[128], json!({"code":"more_range_overlaps"}));
+    let apply = json!({"command":APPLY,"params":{"token":live["token"]},"inspect":false});
+    let error = call_editor(&mut editor, &json!({"method":"engine.execute","params":apply})).unwrap_err();
+    assert_eq!(error.code(), "unavailable");
+    assert!(error.message().contains("preview errors"));
+    assert_eq!(editor.0.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+}
+
 /// A ranged review through shared MCP dispatch is read-only and bound to the policy revision.
 #[test]
 fn annotation_sheet_ranges_are_discoverable_and_revision_bound_in_mcp() {

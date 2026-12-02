@@ -160,6 +160,12 @@
 
 - Exact cross-view highlighting/Reveal #398.
 
+## Reference designator annotation
+
+[Preview and apply annotation by placed-footprint order](../schematic/annotation.md#order-by-board-position),
+with side selection and temporary prefix starts. Unplaced parts are not renumbered;
+accepted board connectivity stays unchanged.
+
 ## Test-point marks
 
 ### Available

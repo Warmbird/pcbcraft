@@ -123,6 +123,7 @@ impl PropertiesTarget {
 #[derive(Default)]
 pub(super) struct Interaction {
     pub(super) error: Option<(ViewInput, String)>,
+    pub(super) annotate: bool,
     pub(super) clipboard: Option<crate::board_clipboard::Action>,
     pub(super) properties: Option<PropertiesTarget>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
@@ -948,6 +949,8 @@ pub(super) fn show(
             ]
             .into_iter()
             .find_map(|(label, key, action, available)| MenuItem::new(label).shortcut(key).enabled(available).show(ui).then_some(action));
+            pcbcraft_chrome::menu::separator(ui);
+            out.annotate = MenuItem::new("Annotate by Board Position…").show(ui);
         });
     }
     if state.draft.is_some() || state.placement.is_some() || state.reference_drag.is_some() {

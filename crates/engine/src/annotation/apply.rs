@@ -20,8 +20,8 @@ pub(crate) struct ReviewedPreview {
 
 /// Identify authored designator, lock, and placement changes since the preview. Include every
 /// placement of a shared part, not only its representative; outside-sheet references can also
-/// change the proposals. Values, wiring and board-only edits need a fresh preview but do not
-/// falsely identify a changed designator or placement.
+/// change the proposals. For board ordering also compare live footprint origins and sides.
+/// Unrelated edits still need a fresh preview, but do not falsely identify a changed part.
 fn changed_parts(before: &Project, after: &Project, options: &Options) -> Vec<String> {
     let units = |project: &Project| {
         let mut by_part: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -37,6 +37,9 @@ fn changed_parts(before: &Project, after: &Project, options: &Options) -> Vec<St
     };
     let old_units = units(before);
     let new_units = units(after);
+    let board = options.source == Source::Board;
+    let old_board = board.then(|| board_positions(before));
+    let new_board = board.then(|| board_positions(after));
     let ids = before.components.keys().chain(after.components.keys());
     #[cfg(test)]
     let ids = ids.inspect(|_| super::tests::count_work(|work| work.stale_part_keys += 1));
@@ -48,7 +51,10 @@ fn changed_parts(before: &Project, after: &Project, options: &Options) -> Vec<St
             super::tests::count_work(|work| work.stale_parts += 1);
             match (before.components.get(id), after.components.get(id)) {
                 (Some(old), Some(new)) => {
-                    old.reference() != new.reference() || old.designator_locked() != new.designator_locked() || old_units.get(id) != new_units.get(id)
+                    old.reference() != new.reference()
+                        || old.designator_locked() != new.designator_locked()
+                        || old_units.get(id) != new_units.get(id)
+                        || old_board.as_ref().and_then(|positions| positions.get(id)) != new_board.as_ref().and_then(|positions| positions.get(id))
                 }
                 _ => true,
             }

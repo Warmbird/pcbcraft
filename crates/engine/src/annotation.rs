@@ -1,4 +1,4 @@
-//! Reference designator proposals for existing schematic part instances.
+//! Reference designator proposals for existing part instances, in schematic or board order.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +11,7 @@ use crate::{
     schematic::{SymbolPlacement, check_reference},
 };
 
-/// Preview schematic reference designators without publishing any edit.
+/// Preview schematic or board-ordered reference designators without publishing any edit.
 pub const PREVIEW: &str = "annotate.preview";
 
 mod apply;
@@ -19,8 +19,10 @@ pub use apply::APPLY;
 pub(crate) use apply::ReviewedPreview;
 pub(crate) mod options;
 pub mod ranges;
-use options::Options;
+use options::{Options, Side, Source};
 
+#[cfg(test)]
+mod board_tests;
 #[cfg(test)]
 mod order_tests;
 #[cfg(test)]
@@ -38,6 +40,14 @@ struct Target<'a> {
     /// Every sheet holding a unit of the part, in project order; its shared designator changes on all.
     sheets: Vec<Uuid>,
     occurrence: Uuid,
+    board: Option<BoardPosition>,
+}
+
+/// The placement origin in the board's shared top-view coordinate system.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BoardPosition {
+    at: Point,
+    bottom: bool,
 }
 
 #[derive(Serialize)]
@@ -50,6 +60,8 @@ struct Row<'a> {
     sheets: Vec<Uuid>,
     occurrence: Uuid,
     at: Point,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    side: Option<&'static str>,
     locked: bool,
     current: &'a str,
     proposed: String,
@@ -75,6 +87,27 @@ enum Finding<'a> {
 struct Preview<'a> {
     rows: Vec<Row<'a>>,
     errors: Vec<Finding<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_on_board: Option<Vec<Unplaced<'a>>>,
+}
+
+#[derive(Serialize)]
+struct Unplaced<'a> {
+    part_instance: String,
+    sheet: Uuid,
+    current: &'a str,
+}
+
+/// Only live, board-eligible parts with placed footprints participate. A footprint pending
+/// removal is presentation history, not a source of annotation authority.
+fn board_positions(project: &Project) -> BTreeMap<u64, BoardPosition> {
+    project
+        .board
+        .footprints()
+        .iter()
+        .filter(|footprint| project.component_is_board_eligible(footprint.component))
+        .map(|footprint| (footprint.component, BoardPosition { at: Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm }, bottom: footprint.bottom }))
+        .collect()
 }
 
 /// List, in project order, every sheet holding a unit of `part`, including sheets outside a
@@ -91,13 +124,15 @@ fn part_sheets(project: &Project, part: u64) -> Vec<Uuid> {
         .collect()
 }
 
-/// Choose the lowest-ID in-scope unit, then sort by Browser page, spatial key and stable part ID.
+/// Choose the lowest-ID unit in scope, then order by Browser page and schematic position
+/// or by board side and footprint origin. Break spatial ties by stable part ID.
 fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Options) -> Vec<Target<'a>> {
     let occurrences: BTreeMap<_, _> =
         project.occurrence_instances().sheet_occurrences.into_iter().map(|occurrence| (occurrence.definition, occurrence.id)).collect();
     #[cfg(test)]
     tests::count_work(|work| work.occurrences += occurrences.len());
     let sheets: BTreeMap<_, _> = project.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
+    let board = (options.source == Source::Board).then(|| board_positions(project));
     let mut representatives: BTreeMap<u64, Target<'_>> = BTreeMap::new();
     for (page, address) in project.page_order().into_iter().enumerate().filter(|(_, address)| scope.is_none_or(|scope| scope == *address)) {
         let (Some(sheet), Some(&occurrence)) = (sheets.get(&address.sheet), occurrences.get(&address.sheet)) else { continue };
@@ -107,8 +142,11 @@ fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Optio
             if representatives.get(&unit.component).is_none_or(|target| (unit.unit_id(), unit.ordinal) < (target.unit.unit_id(), target.unit.ordinal))
                 && let Some(part) = project.components.get(&unit.component)
             {
-                representatives
-                    .insert(unit.component, Target { part, unit, page, at: unit.position, sheet: sheet.sheet_id, sheets: Vec::new(), occurrence });
+                let board = board.as_ref().and_then(|positions| positions.get(&unit.component).copied());
+                representatives.insert(
+                    unit.component,
+                    Target { part, unit, page, at: unit.position, sheet: sheet.sheet_id, sheets: Vec::new(), occurrence, board },
+                );
             }
         }
     }
@@ -133,14 +171,29 @@ fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Optio
     }
     let mut targets: Vec<_> = representatives.into_values().collect();
     for target in &mut targets {
-        target.at = options.point(target.unit);
+        target.at = target.board.map_or_else(|| options.point(target.unit), |position| position.at);
     }
     targets.sort_unstable_by_key(|target| {
         #[cfg(test)]
         tests::count_work(|work| work.sort_keys += 1);
-        (target.page, options.key(target.at), target.part.ordinal)
+        let (group, spatial) = match (options.source, target.board) {
+            (Source::Schematic, _) => (target.page, options.key(target.at)),
+            (Source::Board, Some(board)) => (if board.bottom { 1 } else { 0 }, options.key(target.at)),
+            (Source::Board, None) => (usize::MAX, (0, 0)),
+        };
+        (group, spatial, target.part.ordinal)
     });
     targets
+}
+
+/// A schematic row is always in scope; a board row also needs a placement on the requested side.
+fn selected(target: &Target<'_>, options: &Options) -> bool {
+    options.source == Source::Schematic
+        || target.board.is_some_and(|position| match options.side.unwrap_or(Side::TopThenBottom) {
+            Side::Top => !position.bottom,
+            Side::Bottom => position.bottom,
+            Side::TopThenBottom => true,
+        })
 }
 
 /// Reserve all visible names that won't be edited. Duplicate originals involving the scope
@@ -152,7 +205,7 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
         tests::count_work(|work| work.references += 1);
         occupied.entry(part.reference()).or_default().push(part);
     }
-    let scoped: BTreeSet<_> = targets.iter().map(|target| target.part.ordinal).collect();
+    let scoped: BTreeSet<_> = targets.iter().filter(|target| selected(target, options)).map(|target| target.part.ordinal).collect();
     let mut errors: Vec<_> = occupied
         .iter()
         .filter(|(_, parts)| parts.len() > 1 && parts.iter().any(|part| scoped.contains(&part.ordinal)))
@@ -173,8 +226,9 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
     if let Some(index) = &range_index {
         errors.extend(ranges::conflicts(project, index));
     }
-    // Kept parts outside the scope can already own a ranged slot. Resolve their pools as
-    // well as the pools of proposed edits, but only report policy conflicts in the scope.
+    // Resolve saved policy from all units, not from the representative row or footprint.
+    // Kept parts outside the scope can already own a ranged slot, but only report policy
+    // conflicts in the scope.
     let policies = ranges::part_ranges(
         project,
         project.sheets.iter().flat_map(|sheet| sheet.symbols.iter().map(|unit| (sheet.sheet_id, unit.component))),
@@ -219,7 +273,7 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
     // Claim each valid explicit first reference before automatic allocation, including when
     // the start belongs to an inherited pool shared with an earlier automatic sheet.
     if !options.sheets.is_empty() {
-        for target in targets {
+        for target in targets.iter().filter(|target| selected(target, options)) {
             let part = target.part;
             if !eligible(part) || matches!(policies.get(&part.ordinal), Some(ranges::PartRange::Conflict(_))) {
                 continue;
@@ -247,8 +301,8 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
             }
         }
     }
-    let mut rows = Vec::with_capacity(targets.len());
-    for target in targets {
+    let mut rows = Vec::with_capacity(scoped.len());
+    for target in targets.iter().filter(|target| selected(target, options)) {
         #[cfg(test)]
         tests::count_work(|work| work.rows += 1);
         let part = target.part;
@@ -270,7 +324,17 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
                 let result = explicit.remove(&part.ordinal).unwrap_or_else(|| {
                     let slots = has_ranges.then_some((&mut numeric, rule.is_some()));
                     let pool = Pool { limit: max, children, slots };
-                    reserve_reference(prefix, suffix, cursors.entry(key).or_insert(min), false, pool, &mut reserved)
+                    // Explicit sheet starts were claimed above. A board prefix start applies only
+                    // to the default pool and is strict on its first allocation. It uses the same
+                    // slot claims as saved ranges, regardless of which target comes first on the PCB.
+                    let (cursor, strict_start) = match cursors.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(entry) => (entry.into_mut(), false),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let start = if settings.is_none() && rule.is_none() { options.prefix_starts.get(prefix).copied() } else { None };
+                            (entry.insert(start.unwrap_or(min)), start.is_some())
+                        }
+                    };
+                    reserve_reference(prefix, suffix, cursor, strict_start, pool, &mut reserved)
                 });
                 match result {
                     Ok(Some((_, reference))) => proposed = reference,
@@ -300,12 +364,20 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
             sheets: target.sheets.clone(),
             occurrence: target.occurrence,
             at: target.at,
+            side: target.board.map(|board| if board.bottom { "bottom" } else { "top" }),
             locked: part.designator_locked(),
             current: part.reference(),
             proposed,
         });
     }
-    Preview { rows, errors }
+    let not_on_board = (options.source == Source::Board).then(|| {
+        targets
+            .iter()
+            .filter(|target| target.board.is_none())
+            .map(|target| Unplaced { part_instance: target.part.id(), sheet: target.sheet, current: target.part.reference() })
+            .collect()
+    });
+    Preview { rows, errors, not_on_board }
 }
 
 /// Bounded numbering pool, with slot tracking enabled only in projects with saved ranges.

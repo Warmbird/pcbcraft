@@ -551,6 +551,19 @@ impl PcbApp {
             self.start_measure();
         }
         workspace::ribbon_separator(ui);
+        let annotate = [RibbonTool {
+            icon: ToolIcon::Annotate,
+            label: "Annotate",
+            description: "Annotate by Board Position",
+            shortcut: "",
+            enabled,
+            active: false,
+            menu_check: None,
+        }];
+        if workspace::ribbon_group(ui, "Designators", &annotate).is_some() {
+            self.message = self.begin_annotation(self.views.active.id()).err();
+        }
+        workspace::ribbon_separator(ui);
         let reveal = [RibbonTool {
             icon: ToolIcon::Symbol,
             label: "Reveal schematic",
@@ -773,7 +786,8 @@ impl PcbApp {
                 self.views.set_net_probe(id, &self.session, net.map(crate::net_highlight::Source::Board), self.preferences.selection_follow).err();
             self.repaint_editors(ui.ctx());
         }
-        if (pick.properties.is_some()
+        if (pick.annotate
+            || pick.properties.is_some()
             || pick.inspection.is_some()
             || pick.clipboard.is_some()
             || pick.error.is_some()
@@ -787,13 +801,17 @@ impl PcbApp {
             || pick.track_edit.is_some()
             || pick.placement.is_some())
             && (enabled
-                || owner_enabled && (pick.properties.is_some() || pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
+                || owner_enabled
+                    && (pick.annotate || pick.properties.is_some() || pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
             if let Some((source, error)) = pick.error
                 && self.views.active.accepts(source, &self.session)
             {
                 self.message = Some(error);
+            }
+            if pick.annotate {
+                self.message = self.begin_annotation(id).err();
             }
             if let Some(target) = pick.properties {
                 self.open_board_properties(target);

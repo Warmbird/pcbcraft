@@ -2062,7 +2062,7 @@ const CATALOG: &[Command] = &[
     },
     Command {
         id: annotation::APPLY,
-        title: "Apply schematic annotation",
+        title: "Apply reference designator annotation",
         summary: "Apply the latest reviewed annotation in one undo step. Refuses a stale or replaced token.",
         params: &[Param { required: true, name: "token", summary: "Token returned by annotate.preview in this session", kind: ParamKind::Text }],
     },
@@ -2080,8 +2080,8 @@ const CATALOG: &[Command] = &[
     },
     Command {
         id: annotation::PREVIEW,
-        title: "Preview schematic annotation",
-        summary: "Review reference designators without editing. Choose drawing order, anchor and sheet numbering; fill placeholders or renumber unlocked parts.",
+        title: "Preview reference designator annotation",
+        summary: "Review reference designators without editing. Order by schematic anchor or placed footprint origins on the project's board; fill placeholders or renumber unlocked parts.",
         params: &[
             Param {
                 required: false,
@@ -2092,7 +2092,7 @@ const CATALOG: &[Command] = &[
             Param {
                 required: false,
                 name: "options",
-                summary: "Ordering, reference anchor, renumber mode and sheet numbering for this preview",
+                summary: "Source, ordering, schematic anchor or board side, renumber mode and numbering for this preview",
                 kind: ParamKind::AnnotationOptions,
             },
             Param { required: false, ..EXPECTED_REVISION },
