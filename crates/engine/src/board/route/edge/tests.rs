@@ -97,16 +97,22 @@ fn edge_route_numeric_inputs_match_integer_plan() {
 #[test]
 fn edge_route_keeps_adjacent_large_revisions_distinct() {
     let (mut session, mut params) = fixture();
-    let exact = (1_u64 << 53) + 1;
-    session.revision = exact;
+    let current = 9_007_199_254_740_996;
+    session.revision = current;
     let before = session.snapshot().unwrap();
     let history = (session.undo.len(), session.redo.len());
-    params["expected_revision"] = json!(9_007_199_254_740_992.0);
-    assert!(matches!(session.execute(PLAN, &params), Err(CommandError::StaleRevision { current }) if current == exact));
-    params["expected_revision"] = json!(exact);
-    assert_eq!(session.execute(PLAN, &params).unwrap()["revision"], exact);
+    for token in ["9007199254740995e0", "9007199254740995.0", "9007199254740996e0", "9007199254740992.0"] {
+        params["expected_revision"] = serde_json::from_str(token).unwrap();
+        assert!(matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(_))), "{token}");
+    }
+    for token in ["9007199254740995", "9007199254740991e0"] {
+        params["expected_revision"] = serde_json::from_str(token).unwrap();
+        assert!(matches!(session.execute(PLAN, &params), Err(CommandError::StaleRevision { current: r }) if r == current), "{token}");
+    }
+    params["expected_revision"] = serde_json::from_str("9007199254740996").unwrap();
+    assert_eq!(session.execute(PLAN, &params).unwrap()["revision"], current);
     assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (exact, history.0, history.1));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (current, history.0, history.1));
 }
 
 #[test]

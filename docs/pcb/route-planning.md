@@ -139,7 +139,9 @@ The command `pcb.plan_edge_route` takes a current `board` UUID and
 index must be an integer from 0 through 255 that identifies an existing edge;
 JSON numbers `0` and `0.0` both select the first edge. Width, gap, extent coordinates and
 revision likewise accept integer-valued JSON numbers, not numeric strings or fractional values.
-Send large revisions as integer tokens to avoid decimal floating-point rounding in transit.
+At or above 2^53 (9,007,199,254,740,992), send the revision as an integer token without a
+decimal point or exponent. Decimal and exponent forms in that range are refused even when
+their parsed value matches the current revision, because neighboring integers can round to it.
 For example, a 200,000 nm wide track at a 500,000 nm
 copper gap follows a horizontal edge with its centerline 600,000 nm away. For
 non-cardinal edges or odd widths the common translation rounds outward to whole

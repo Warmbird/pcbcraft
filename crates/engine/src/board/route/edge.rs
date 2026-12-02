@@ -29,7 +29,10 @@ pub(crate) fn outline_edge_index(value: &Value) -> Option<u8> {
 }
 
 pub(crate) fn edge_revision(value: &Value) -> Option<u64> {
-    integer(value)
+    let revision = integer(value)?;
+    // At 2^53 and above, a parsed float can stand for a different integer token's value.
+    // Only trust exact integer representations there, even if the float happens to be current.
+    (!value.is_f64() || revision < (1_u64 << 53)).then_some(revision)
 }
 
 pub(crate) fn edge_point(value: &Value) -> Option<Point> {

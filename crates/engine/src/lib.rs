@@ -796,7 +796,9 @@ impl ParamKind {
                 }
             }
             Self::RoutePosture if value.as_str().is_some_and(|name| board::route::Posture::NAMES.contains(&name)) => Ok(()),
-            Self::EdgeRevision => board::route::edge_revision(value).map(|_| ()).ok_or("must be a nonnegative integer revision within u64 range"),
+            Self::EdgeRevision => {
+                board::route::edge_revision(value).map(|_| ()).ok_or("must be a nonnegative u64 revision; use an integer token at or above 2^53")
+            }
             Self::EdgePoint => board::route::edge_point(value).map(|_| ()).ok_or("must be a point with bounded whole-nanometer coordinates"),
             Self::EdgeOffset | Self::EdgeWidth => {
                 let kind = if matches!(self, Self::EdgeWidth) { Self::TrackWidth } else { Self::RuleLength };
@@ -2987,7 +2989,11 @@ const CATALOG: &[Command] = &[
         summary: "On desktop or native headless hosts, plan one straight track parallel to a closed physical board edge with a specified copper-to-edge gap, without editing. Unavailable in the browser. Place it by passing the returned placement unchanged to pcb.add_tracks.",
         params: &[
             Param { required: true, summary: "Required physical board UUID from inspection, even for a single-board project", ..BOARD },
-            Param { kind: ParamKind::EdgeRevision, ..EXPECTED_REVISION },
+            Param {
+                kind: ParamKind::EdgeRevision,
+                summary: "Revision returned by inspect_project; at or above 2^53 use an integer token without a decimal point or exponent",
+                ..EXPECTED_REVISION
+            },
             Param { name: "drawing", required: true, summary: "Closed Board Outline drawing UUID", kind: ParamKind::DrawingId },
             Param {
                 name: "edge_index",
