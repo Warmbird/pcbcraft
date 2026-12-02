@@ -1108,7 +1108,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(rerun["erc_report"], serde_json::to_value(&*latest).unwrap());
     assert_eq!(rerun["erc_report"], read["erc_report"], "same revision, same bytes");
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(Arc::ptr_eq(&latest, &h.state().session.erc_report().unwrap().0), "showing the dialog reads, it does not rerun");
@@ -1119,7 +1119,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     let stale = call(&mut h, erc::REPORT, json!({})).unwrap();
     assert_eq!(stale, json!({"revision":h.state().session.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
     h.get_by_label("Run again");
@@ -1206,7 +1206,7 @@ fn erc_dialog_not_run_state_offers_run_again() {
     let mut h = marked_editor();
     assert!(h.state().session.erc_report().is_none());
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
     h.get_by_label("Not run");
     assert!(h.query_by_label_contains("No-connect markers").is_none());
@@ -1445,4 +1445,134 @@ fn erc_dialog_cancels_in_flight_check_and_discards_stale_edit_before_publish() {
     let (report, status) = h.state().session.erc_report().unwrap();
     assert_eq!((report.revision, status, report.total_findings), (edit_rev, erc::Status::Current, 0));
     h.get_by_label("No problems found.");
+}
+
+/// Build a 1,000-component schematic whose first 744 parts are clean (NoConnect pins) and
+/// whose last 256 parts each carry one unconnected pin finding.
+fn late_target_erc_project(total_components: usize, late_findings: usize) -> Arc<pcbcraft_engine::Project> {
+    use pcbcraft_engine::{
+        Session,
+        authoring::{Action, Item, Kind, Primitive, publishing},
+        persistence::{ENTRY_POINT, decode_documents},
+        schematic::{ElectricalType, GRID_NM, MAX_CENTER_NM},
+    };
+    const SIDE: usize = 32;
+    let publish_one = |lib_name: &str, electrical: ElectricalType| {
+        let item = Item::new(Kind::Symbol).unwrap();
+        let mut primitive = item.objects[&1].clone();
+        let Primitive::Pin { electrical_type, .. } = &mut primitive else { panic!("expected starter pin") };
+        *electrical_type = electrical;
+        let mut editor = pcbcraft_engine::authoring::Session::new(item, false).unwrap();
+        editor.execute(0, Action::Replace { object: 1, primitive }).unwrap();
+        let manifest = publishing::new_library(lib_name, "Synthetic ERC fixture", "MIT OR Apache-2.0").unwrap();
+        let published = publishing::prepare_copy(editor.snapshot(), &manifest).unwrap();
+        let item = published.item().clone();
+        let mut library = published.documents().clone();
+        library.insert("library.json".into(), manifest);
+        (item, library)
+    };
+    let (clean_item, clean_lib) = publish_one("erc-fixture-clean", ElectricalType::NoConnect);
+    let (open_item, open_lib) = publish_one("erc-fixture-open", ElectricalType::Passive);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    for (source, library, item, x_nm) in [("erc-fixture-clean", clean_lib, &clean_item, 0), ("erc-fixture-open", open_lib, &open_item, 10 * GRID_NM)]
+    {
+        session.execute("library.load_source", &json!({"source":source,"documents":library})).unwrap();
+        let symbol = session.libraries().symbol(&item.library, &item.id, item.revision).unwrap();
+        let digest = pcbcraft_engine::library::sources::symbol_digest(&symbol).unwrap();
+        session
+            .apply(
+                PLACE_SYMBOL,
+                &json!({"library":item.library,"definition":item.id,"definition_revision":item.revision,"definition_digest":digest,"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    let path = entry["sheets"][0]["file"].as_str().unwrap().to_owned();
+    let mut sheet: Value = serde_json::from_slice(&docs[&path]).unwrap();
+    let clean_comp = entry["components"][0].clone();
+    let open_comp = entry["components"][1].clone();
+    let clean_sym = sheet["symbols"][0].clone();
+    let open_sym = sheet["symbols"][1].clone();
+    let prefix = clean_comp["reference"].as_str().unwrap().trim_end_matches(|c: char| c.is_ascii_digit()).to_owned();
+    let clean_count = total_components - late_findings;
+    let mut components = Vec::with_capacity(total_components);
+    let mut symbols = Vec::with_capacity(total_components);
+    for index in 0..total_components {
+        let component_id = 2 * index + 1;
+        let (base_comp, base_sym) = if index < clean_count { (&clean_comp, &clean_sym) } else { (&open_comp, &open_sym) };
+        let mut part = base_comp.clone();
+        part["id"] = json!(component_id);
+        part["reference_number"] = json!(index + 1);
+        part["reference"] = json!(format!("{prefix}{}", index + 1));
+        components.push(part);
+        let mut placement = base_sym.clone();
+        placement["id"] = json!(component_id + 1);
+        placement["component"] = json!(component_id);
+        let x = (index % SIDE) as i64 * 10 * GRID_NM;
+        let y = (index / SIDE) as i64 * 10 * GRID_NM;
+        assert!(x.max(y) <= MAX_CENTER_NM);
+        placement["x_nm"] = json!(x);
+        placement["y_nm"] = json!(y);
+        symbols.push(placement);
+    }
+    entry["components"] = Value::Array(components);
+    sheet["symbols"] = Value::Array(symbols);
+    entry["numeric_id_high_water"] = json!(2 * total_components);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    docs.insert(path, serde_json::to_vec(&sheet).unwrap());
+    decode_documents(&docs).unwrap()
+}
+
+/// With 1,000 components and 256 findings on the last 256 components, the ERC dialog resolves
+/// each finding's label once via keyed lookup and performs zero component lookups on a second
+/// unchanged frame, rebuilding once on Run again and clearing its cache when stale.
+#[test]
+fn erc_dialog_uses_keyed_component_lookups_once_per_report_for_late_targets() {
+    let project = late_target_erc_project(1000, 256);
+    assert_eq!(project.components().count(), 1000);
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.browser.open = false;
+    app.home = false;
+    app.session.open_snapshot(project);
+    let sheet = app.session.project().unwrap().sheet_target();
+    app.views.active.open_document(crate::editor_view::DocumentTarget::Sheet(sheet), &app.session);
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    open_erc(&mut h);
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    let check = report.no_connect().unwrap();
+    assert_eq!((check.total_markers, check.total_findings, check.findings.len()), (0, 256, 256));
+    assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 256, "first report resolves each finding once via keyed lookup");
+    h.get_by_label("No-connect markers: 0 · Findings: 256");
+    h.get_by_label("Show U745 pin 1");
+
+    crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    h.step();
+    assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 0, "an unchanged frame reuses cached rows with zero component lookups");
+    h.get_by_label("Show U745 pin 1");
+
+    crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    click(&mut h, "Run again");
+    assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 256, "Run again rebuilds rows once for the fresh report");
+
+    crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    h.step();
+    assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 0, "unchanged frame after Run again reuses cached rows");
+
+    crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 0, "stale report drops cached rows without querying components");
+    h.get_by_label("The schematic changed since this check. Run again to refresh.");
+    assert!(h.query_by_label("Show U745 pin 1").is_none());
 }
