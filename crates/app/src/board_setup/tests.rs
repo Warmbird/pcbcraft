@@ -39,6 +39,73 @@ fn harness(width: f32) -> Harness<'static, PcbApp> {
     h
 }
 
+/// The designer reaches profile authoring from the Board ribbon, previews and applies through
+/// the shared transaction, then reopens the editor to inspect the saved target and undoes it.
+#[test]
+fn board_ribbon_can_author_preview_and_reopen_impedance_profiles() {
+    let mut h = harness(1200.0);
+    click(&mut h, "Board setup");
+    click(&mut h, "Apply board setup");
+    let before = h.state().session.inspect();
+    click(&mut h, "Impedance Profiles");
+    assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
+    click(&mut h, "Add profile");
+    replace(&mut h, "Profile name", " Target 50 ");
+    click(&mut h, "Preview");
+    h.run();
+    assert_eq!(h.state().session.inspect(), before);
+    h.get_by_label("impedance profile names must be unique, with 1 to 80 characters and no padding or controls");
+    replace(&mut h, "Profile name", "Target 50");
+    click(&mut h, "Preview");
+    h.run();
+    h.get_by_label("Preview valid. Apply profiles to save this draft.");
+    assert_eq!(h.state().session.inspect(), before);
+    click(&mut h, "Apply profiles");
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().impedance_profiles()[0].name, "Target 50");
+    assert_eq!(h.state().session.revision(), before["revision"].as_u64().unwrap() + 1);
+    click(&mut h, "Impedance Profiles");
+    h.get_by_label("Target 50");
+    click(&mut h, "Close");
+    click(&mut h, "Undo");
+    assert!(h.state().session.project().unwrap().impedance_profiles().is_empty());
+}
+
+/// Modal entry refuses to overwrite an active dialog or open from a non-board view, and
+/// publishes its captured source view while open.
+#[test]
+fn impedance_profiles_modal_guard_preserves_active_dialog_and_requires_board_view() {
+    let mut h = harness(1200.0);
+    click(&mut h, "Board setup");
+    click(&mut h, "Apply board setup");
+    let view = h.state().views.active.id();
+
+    click(&mut h, "Board setup");
+    assert!(matches!(h.state().dialog, Dialog::BoardSetup(_)));
+    h.state_mut().begin_impedance_profiles(view);
+    assert!(matches!(h.state().dialog, Dialog::BoardSetup(_)));
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    h.state_mut().apply_workspace(view, Workspace::Schematic, pcbcraft_chrome::workspace::Placement::Here);
+    h.run();
+    h.state_mut().begin_impedance_profiles(view);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().rule_dialog_source(), None);
+
+    h.state_mut().apply_workspace(view, Workspace::Board, pcbcraft_chrome::workspace::Placement::Here);
+    h.run();
+    let expected = h.state().views.view(view).unwrap().input(&h.state().session).unwrap();
+    click(&mut h, "Impedance Profiles");
+    assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
+    assert_eq!(h.state().rule_dialog_source(), Some(expected));
+    h.state_mut().begin_board_setup(view);
+    assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().rule_dialog_source(), None);
+}
+
 /// Replace or clear one real field through ordinary editing keys, retaining its accessible name.
 fn replace(h: &mut Harness<'_, PcbApp>, label: &str, text: &str) {
     h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).scroll_to_me();

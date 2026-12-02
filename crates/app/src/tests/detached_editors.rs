@@ -2464,6 +2464,34 @@ fn standalone_rule_modal_stays_in_its_detached_source_host() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Impedance profile editing follows the same captured source-host routing as Board Setup.
+#[test]
+fn impedance_profiles_modal_stays_in_its_detached_board_host() {
+    let (mut h, peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":revision})).unwrap();
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    let expected_source = h.state().views.view(child).unwrap().input(&h.state().session).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().begin_impedance_profiles(child);
+    h.run_steps(5);
+    assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
+    assert_eq!(h.state().rule_dialog_source(), Some(expected_source));
+    assert_eq!(h.state().rule_dialog_host(), Some(HostId(1)));
+    child_rect(&peer, "Add profile");
+    assert!(h.query_by_label("Add profile").is_none(), "impedance dialog must not appear in the main window");
+    h.state_mut().begin_board_setup(child);
+    assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
+    let at = child_rect(&peer, "Close").center();
+    child_click_at(&mut h, &peer, at);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().rule_dialog_source(), None);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Auxiliary main workspaces cannot claim a setup dialog owned by a detached project view.
 #[test]
 fn library_main_does_not_claim_detached_rule_pages() {

@@ -15,6 +15,7 @@ use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
     APPLY_FOOTPRINT_REVISION, CommandError, Session,
     board::{
+        impedance::{self, PreparedProfiles, ProfileJob},
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -285,11 +286,13 @@ pub(super) struct RemoteCopper {
 enum RemoteEditJob {
     Copper(Box<CopperEditJob>),
     Footprint(Box<FootprintRevisionJob>),
+    Impedance(Box<ProfileJob>),
 }
 
 enum PreparedRemoteEdit {
     Copper(Box<PreparedCopperEdit>),
     Footprint(Box<PreparedFootprintRevision>),
+    Impedance(Box<PreparedProfiles>),
 }
 
 impl crate::board_drc::jobs::Work for RemoteEditJob {
@@ -299,6 +302,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         match self {
             Self::Copper(job) => job.source(),
             Self::Footprint(job) => job.source(),
+            Self::Impedance(job) => job.source(),
         }
     }
 
@@ -306,6 +310,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         match self {
             Self::Copper(job) => job.progress(),
             Self::Footprint(job) => job.progress(),
+            Self::Impedance(job) => job.progress(),
         }
     }
 
@@ -313,6 +318,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         match self {
             Self::Copper(job) => job.step(budget),
             Self::Footprint(job) => job.step(budget),
+            Self::Impedance(job) => job.step(budget),
         }
     }
 
@@ -320,6 +326,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         Ok(match self {
             Self::Copper(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Copper(Box::new(edit)))),
             Self::Footprint(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Footprint(Box::new(edit)))),
+            Self::Impedance(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Impedance(Box::new(edit)))),
         }
         .transpose())
     }
@@ -331,21 +338,39 @@ impl PreparedRemoteEdit {
         match self {
             Self::Copper(edit) => edit.is_effectful(),
             Self::Footprint(_) => true,
+            Self::Impedance(edit) => edit.is_effectful(),
         }
     }
 
     /// Consume the opaque engine edit; no project reconstruction happens on the editor here.
-    fn commit(self, session: &mut Session) -> Result<(u64, Option<Value>), CommandError> {
+    fn commit(self, session: &mut Session, grant: impl FnOnce() -> Result<(), Failure>) -> Result<(u64, Option<Value>), Failure> {
+        let effectful = self.is_effectful();
         match self {
-            Self::Copper(edit) => session.commit_copper_edit_with_report(*edit),
-            Self::Footprint(edit) => session.commit_footprint_revision(*edit).map(|revision| (revision, None)),
+            Self::Impedance(edit) => {
+                let report = session.commit_impedance_profiles(*edit, grant)?;
+                Ok((session.revision(), Some(report)))
+            }
+            Self::Copper(edit) => {
+                if effectful {
+                    grant()?;
+                }
+                Ok(session.commit_copper_edit_with_report(*edit)?)
+            }
+            Self::Footprint(edit) => {
+                grant()?;
+                Ok((session.commit_footprint_revision(*edit)?, None))
+            }
         }
     }
 }
 
 /// Preserve the existing copper diagnostics and distinguish footprint preparation.
 fn edit_subject(command: &str) -> &'static str {
-    if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper preparation" }
+    match command {
+        APPLY_FOOTPRINT_REVISION => "Footprint revision",
+        impedance::SET => "Impedance profiles",
+        _ => "Copper preparation",
+    }
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -502,21 +527,28 @@ impl PcbApp {
     pub(super) fn defer_copper(&self, body: &Value) -> bool {
         let call = &body["params"];
         body["method"] == "engine.execute"
-            && call["command"]
-                .as_str()
-                .is_some_and(|command| command == APPLY_FOOTPRINT_REVISION || can_prepare_copper_edit(command, &call["params"]))
+            && call["command"].as_str().is_some_and(|command| {
+                matches!(command, APPLY_FOOTPRINT_REVISION | impedance::SET) || can_prepare_copper_edit(command, &call["params"])
+            })
     }
 
     /// Capture a read-only preparation job after policy checks, without executing a mutation.
     pub(super) fn start_remote_copper(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
         let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
         if request.expired() {
-            let subject = if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper edit" };
+            let subject = match command.as_str() {
+                APPLY_FOOTPRINT_REVISION => "Footprint revision",
+                impedance::SET => "Impedance profiles",
+                _ => "Copper edit",
+            };
             request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected"))));
             return;
         }
         if self.remote_copper.queue.busy() {
-            let subject = if command == APPLY_FOOTPRINT_REVISION { "An edit" } else { "A copper edit" };
+            let subject = match command.as_str() {
+                APPLY_FOOTPRINT_REVISION | impedance::SET => "An edit",
+                _ => "A copper edit",
+            };
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
@@ -530,6 +562,8 @@ impl PcbApp {
         }
         let job = if command == APPLY_FOOTPRINT_REVISION {
             self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
+        } else if command == impedance::SET {
+            self.session.prepare_impedance_profiles(request.take_command_params()).map(|job| RemoteEditJob::Impedance(Box::new(job)))
         } else {
             let prepared = if command == pcbcraft_engine::MERGE_TRACKS {
                 let params = request.take_command_params();
@@ -587,11 +621,13 @@ impl PcbApp {
             } else {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|edit| {
                     let edit = edit.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))??;
-                    if edit.is_effectful() && !request.authority.grant_commit(request.deadline) {
-                        let subject = if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper edit" };
-                        return Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")));
-                    }
-                    let (revision, report) = edit.commit(&mut self.session)?;
+                    let (revision, report) = edit.commit(&mut self.session, || {
+                        if request.authority.grant_commit(request.deadline) {
+                            Ok(())
+                        } else {
+                            Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")))
+                        }
+                    })?;
                     Ok(if let Some(report) = report {
                         report
                     } else if request.body()["params"]["inspect"].as_bool() == Some(false) {
@@ -2026,6 +2062,92 @@ mod copper_tests {
         assert!(Arc::ptr_eq(&cur_snapshot, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 65_536);
         assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// Desktop admission runs no board preparation. The incremental test scheduler exercises the
+    /// same record batches that the native worker runs; revocation and a lost grant are distinct.
+    #[test]
+    fn live_impedance_profiles_batch_large_board_and_require_final_grant() {
+        use pcbcraft_engine::persistence::{decode_documents, encode_documents};
+        let (mut app, ctx, seed_call) = fixture();
+        app.session.execute(pcbcraft_engine::ADD_TRACKS, &seed_call["params"]["params"]).unwrap();
+        let snapshot = app.session.snapshot().unwrap();
+        let path = snapshot.board_document_path().unwrap();
+        let mut docs = encode_documents(snapshot).unwrap();
+        let mut native: Value = serde_json::from_slice(&docs[&path]).unwrap();
+        let seed: pcbcraft_engine::board::track::Track = serde_json::from_value(native["tracks"][0].clone()).unwrap();
+        native["tracks"] = json!(
+            (1..=10_000)
+                .map(|i| {
+                    let mut track = seed.clone();
+                    track.id = uuid::Uuid::from_u128(i as u128);
+                    track.start.y_nm += i * 180_000;
+                    track.end.y_nm += i * 180_000;
+                    track
+                })
+                .collect::<Vec<_>>()
+        );
+        docs.insert(path, serde_json::to_vec(&native).unwrap());
+        app.session.open_snapshot(decode_documents(&docs).unwrap());
+        let before = app.session.snapshot().unwrap();
+        let before_inspect = app.session.inspect();
+        let target = before.board_target().unwrap();
+        let revision = app.session.revision();
+        let call = |dry_run| {
+            json!({"method":"engine.execute","params":{"command":impedance::SET,"inspect":false,"params":{
+            "board":target.board,"expected_revision":revision,"dry_run":dry_run,
+            "profiles":[{"id":uuid::Uuid::from_u128(1), "name":"50 ohms", "layers":[],
+            "target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500}}]}}})
+        };
+        let drain = |app: &mut PcbApp, reply: Receiver<Value>| {
+            (1..=500)
+                .find_map(|polls| {
+                    app.poll_remote_copper(&ctx);
+                    reply.try_recv().ok().map(|value| (polls, value))
+                })
+                .expect("profile job completed")
+        };
+        assert!(app.defer_copper(&call(true)));
+        let start = Instant::now();
+        let (req, reply, authority) = request(&app, call(true));
+        app.start_remote_copper(&ctx, req, false);
+        let admitted = start.elapsed();
+        assert!(reply.try_recv().is_err());
+        let (polls, preview) = drain(&mut app, reply);
+        assert!(polls >= 78, "copy and native count each visit 10,000 tracks in batches, got {polls}");
+        eprintln!("10,000-track profile preview: admission={admitted:?}; {polls} incremental polls; elapsed={:?}", start.elapsed());
+        assert_eq!(preview["result"]["changed"], true);
+        assert_eq!(*authority.0.lock().unwrap(), RequestDecision::Pending);
+        for lost_grant in [false, true] {
+            let (req, reply, authority) = request(&app, call(false));
+            app.start_remote_copper(&ctx, req, false);
+            app.poll_remote_copper(&ctx);
+            assert!(reply.try_recv().is_err());
+            if lost_grant {
+                *authority.0.lock().unwrap() = RequestDecision::Committing;
+            } else {
+                authority.cancel();
+            }
+            let (_, refusal) = drain(&mut app, reply);
+            assert_eq!(refusal["code"], "cancelled", "{refusal}");
+            assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            assert_eq!(app.session.inspect(), before_inspect);
+            for _ in 0..500 {
+                if !app.remote_copper.queue.busy() {
+                    break;
+                }
+                app.poll_remote_copper(&ctx);
+            }
+        }
+        let (req, reply, authority) = request(&app, call(false));
+        app.start_remote_copper(&ctx, req, false);
+        let (_, result) = drain(&mut app, reply);
+        assert_eq!(result["result"]["revision"], revision + 1);
+        assert_eq!(*authority.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(app.session.project().unwrap().impedance_profiles().len(), 1);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 10_000);
     }
 
     /// An effectful deferred `pcb.merge_tracks` apply must acquire `RequestAuthority::grant_commit`

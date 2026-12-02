@@ -118,6 +118,22 @@ impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     }
 }
 
+impl Work for pcbcraft_engine::board::impedance::ProfileJob {
+    type Output = Result<pcbcraft_engine::board::impedance::PreparedProfiles, pcbcraft_engine::CommandError>;
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+}
+
 impl Work for pcbcraft_engine::board::route::PlanningJob {
     type Output = pcbcraft_engine::board::route::Plan;
     fn source(&self) -> &CheckSource {

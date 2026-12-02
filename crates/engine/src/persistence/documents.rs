@@ -127,6 +127,8 @@ pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
+/// Current board header when a nonempty impedance profile catalog is present.
+pub const IMPEDANCE_BOARD_FORMAT: &str = "pcbcraft-board/80";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -412,6 +414,10 @@ struct BoardDocument {
     placement_origin: Option<crate::board::origin::Origin>,
     #[serde(default, deserialize_with = "present")]
     assembly_profiles: Option<Vec<crate::board::assembly_profile::Adoption>>,
+    #[serde(default, deserialize_with = "present")]
+    impedance_profiles: Option<Vec<crate::board::impedance::Profile>>,
+    #[serde(default, deserialize_with = "present")]
+    pad_override_format: Option<bool>,
     #[serde(default, deserialize_with = "present")]
     baseline: Option<crate::board::update::Baseline>,
     #[serde(default, deserialize_with = "present")]
@@ -1097,7 +1103,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let ownership = crate::board::identity::Ownership::decode(registrations.clone(), &metadata)?;
     let has_board = !matches!(ownership, crate::board::identity::Ownership::Explicit(None));
-    let board: BoardDocument = if has_board {
+    let mut board: BoardDocument = if has_board {
         let path = board_path.as_deref().ok_or("missing registered board document path")?;
         used.insert(path.to_owned());
         parse_versioned(documents, path)?
@@ -1109,6 +1115,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             rules: None,
             placement_origin: None,
             assembly_profiles: None,
+            impedance_profiles: None,
+            pad_override_format: None,
             setup: None,
             silkscreen: None,
             assignments: None,
@@ -1124,15 +1132,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     };
 
+    let impedance_format = board.format == IMPEDANCE_BOARD_FORMAT;
+    if impedance_format != board.impedance_profiles.is_some() || board.impedance_profiles.as_ref().is_some_and(Vec::is_empty) {
+        return Err(format!("board.json: impedance profiles require {IMPEDANCE_BOARD_FORMAT} and a nonempty array."));
+    }
+    let mut impedance_profiles = board.impedance_profiles.take().unwrap_or_default();
+    // The impedance header is a strict extension of the ordinary current board envelope.
+
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_text = board.format == BOARD_TEXT_FORMAT;
-    if supports_text != board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
-        return Err("board.json: text requires board format 65, and format 65 requires a text drawing".into());
+    let supports_text = impedance_format || board.format == BOARD_TEXT_FORMAT;
+    let has_text = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some()));
+    if (has_text && !supports_text) || (board.format == BOARD_TEXT_FORMAT && !has_text) {
+        return Err("board.json: text requires board format 65 or later, and format 65 requires a text drawing".into());
     }
     let supports_pour_keepouts = supports_text || board.format == POUR_KEEPOUT_BOARD_FORMAT;
-    if (!supports_pour_keepouts && board.pour_keepouts.is_some())
-        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && board.pour_keepouts.is_none())
+    let has_pour_keepouts = board.pour_keepouts.as_ref().is_some_and(|areas| !areas.is_empty());
+    if (has_pour_keepouts && !supports_pour_keepouts)
+        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && !has_pour_keepouts)
         || board.pour_keepouts.as_ref().is_some_and(Vec::is_empty)
     {
         return Err("board.json: a nonempty pour_keepouts array requires board format 64 or later, and format 64 requires a pour keepout".into());
@@ -1148,9 +1165,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err("board.json: board-only footprints require board format 61".into());
     }
     let supports_pad_overrides = supports_board_only || board.format == PAD_OVERRIDE_BOARD_FORMAT;
-    if !supports_pad_overrides && board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
+    let has_pad_overrides = board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty());
+    if !supports_pad_overrides && has_pad_overrides {
         return Err("board.json: pad overrides require board format 60".into());
     }
+    let retained_pad_override_format = match board.pad_override_format {
+        None => false,
+        Some(true) if impedance_format && !has_pad_overrides => true,
+        Some(_) => {
+            return Err(format!(
+                "board.json: pad_override_format requires {IMPEDANCE_BOARD_FORMAT}, must be true, and is omitted when pad overrides are present."
+            ));
+        }
+    };
     let has_island_policy = board.format == CURRENT_BOARD_FORMAT || supports_pad_overrides;
     let supports_test_points = has_island_policy || board.format == MARKED_BOARD_FORMAT;
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
@@ -1464,7 +1491,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            BOARD_TEXT_FORMAT
+            IMPEDANCE_BOARD_FORMAT
+            | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
@@ -1477,7 +1505,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            BOARD_TEXT_FORMAT
+            IMPEDANCE_BOARD_FORMAT
+            | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
@@ -1548,6 +1577,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
+    crate::board::impedance::canonicalize(&mut impedance_profiles, setup.as_ref()).map_err(|error| format!("board.json: {error}"))?;
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
@@ -1749,12 +1779,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         baseline.validate_assets(project_data)?;
     }
     Arc::make_mut(&mut project_data.board).setup = setup;
+    Arc::make_mut(&mut project_data.board).impedance_profiles = impedance_profiles;
     Arc::make_mut(&mut project_data.board).silkscreen = board.silkscreen;
     Arc::make_mut(&mut project_data.board).rules = board.rules;
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
     Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
+        || retained_pad_override_format
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
         if !assignment.valid(project_data) || project_data.board.assignments.contains_key(&assignment.component) {
@@ -1961,7 +1993,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = BOARD_TEXT_FORMAT;
+    const NEWEST: &'static str = IMPEDANCE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2738,8 +2770,7 @@ impl DocumentsEncoder {
                 }
                 31 => {
                     if self.board_checks.step(&self.project)? {
-                        let format = self.board_checks.board_format(&self.project.board);
-                        board_metadata_header(&mut self.bytes, &self.project, format)?;
+                        board_metadata_header(&mut self.bytes, &self.project, &self.board_checks)?;
                         if self.project.board.baseline.is_some() {
                             self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
                         }
@@ -3067,17 +3098,55 @@ impl Write for BoardByteCounter {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Counts synchronous whole-board size checks on the current test thread.
+    pub(crate) static BOARD_SIZE_CHECK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Check the native board document before adopting an edited board with copper, package maps
 /// or test-point marks. Use the native writer's header, record framing, serialized fields and closing bytes.
 pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String> {
+    #[cfg(test)]
+    BOARD_SIZE_CHECK_CALLS.with(|calls| calls.set(calls.get() + 1));
+    let mut count = std::pin::pin!(count_board_document(project, false, true));
+    let context = &mut std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(result) = std::future::Future::poll(count.as_mut(), context) {
+            return result;
+        }
+    }
+}
+
+/// Same byte count as the synchronous size guard, allowing the caller to stop between records.
+/// Set `validate_unchanged` to `false` when the caller only edits impedance profiles on a
+/// snapshot whose existing zones, arcs and teardrops were already validated at commit.
+pub(crate) async fn count_board_document(project: &Project, batched: bool, validate_unchanged: bool) -> Result<(), String> {
+    async fn unit(batched: bool) {
+        if batched {
+            crate::board::work::yield_unit().await;
+        }
+    }
     let mut bytes = BoardByteCounter::default();
     let mut checks = BoardChecks::default();
-    while !checks.step(project)? {}
-    board_metadata_header(&mut bytes, project, checks.board_format(&project.board))?;
+    if validate_unchanged {
+        while !checks.step(project)? {
+            unit(batched).await;
+        }
+    } else if project.board.impedance_profiles.is_empty() || project.board.pad_override_format {
+        for placement in project.board.footprints() {
+            unit(batched).await;
+            checks.has_board_only |= placement.board_reference.is_some();
+            checks.has_pad_overrides |= !placement.pad_overrides.is_empty();
+        }
+    }
+    board_metadata_header(&mut bytes, project, &checks)?;
     if let Some(baseline) = &project.board.baseline {
         bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
         let mut encoding = crate::board::update::BaselineEncoding::default();
-        while !encoding.step(baseline, &mut bytes, true)? {}
+        while !encoding.step(baseline, &mut bytes, true)? {
+            unit(batched).await;
+        }
         bytes.write_all(b",\n").map_err(|error| error.to_string())?;
     }
     if !project.board.assembly_profiles.is_empty() {
@@ -3085,9 +3154,12 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
     }
     board_metadata_tail(&mut bytes, project)?;
     let mut rows = BoardRows::default();
-    while !rows.step(&mut bytes, &project.board)? {}
+    while !rows.step(&mut bytes, &project.board)? {
+        unit(batched).await;
+    }
     let mut first = true;
     for assignment in project.board.assignments.values() {
+        unit(batched).await;
         record(&mut bytes, &mut first, assignment)?;
     }
     if !project.board.assignments.is_empty() {
@@ -3095,6 +3167,7 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
         first = true;
     }
     for footprint in project.board.footprints() {
+        unit(batched).await;
         record(&mut bytes, &mut first, footprint)?;
     }
     bytes.write_all(DOCUMENT_END).map_err(|error| error.to_string())
@@ -3102,9 +3175,22 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
 
 /// Emit the current header for folder saves, packed saves and board size preflight. Zone, arc,
 /// teardrop, pad-stack and write-format checks ran in the preceding metered passes; optional records are omitted when absent.
-fn board_metadata_header(bytes: &mut impl Write, project: &Project, format: &str) -> Result<(), String> {
+fn board_metadata_header(bytes: &mut impl Write, project: &Project, checks: &BoardChecks) -> Result<(), String> {
     let board = &project.board;
+    let format = checks.board_format(board);
     write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(|error| error.to_string())?;
+    if format == IMPEDANCE_BOARD_FORMAT && board.pad_override_format && !checks.has_pad_overrides {
+        bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|error| error.to_string())?;
+    }
+    crate::board::impedance::validate(&board.impedance_profiles, board.setup.as_ref())?;
+    if !board.impedance_profiles.is_empty() {
+        bytes.write_all(b"  \"impedance_profiles\": [\n").map_err(|e| e.to_string())?;
+        let mut first = true;
+        for profile in &board.impedance_profiles {
+            record(bytes, &mut first, profile)?;
+        }
+        bytes.write_all(b"  ],\n").map_err(|e| e.to_string())?;
+    }
     if let Some(setup) = &board.setup {
         bytes.write_all(b"  \"setup\": {\n").map_err(|error| error.to_string())?;
         if !setup.materials().is_empty() {
@@ -3246,6 +3332,8 @@ impl BoardChecks {
             5 => {
                 if let Some(intent) = board.teardrops.get(self.index) {
                     if self.index == 0 {
+                        #[cfg(test)]
+                        crate::board::teardrop::VALIDATE_CALLS.with(|calls| calls.set(calls.get() + 1));
                         if board.teardrops.len() > crate::board::teardrop::edit::MAX_INTENTS {
                             return Err("too many or non-unique teardrop identities".into());
                         }
@@ -3314,7 +3402,9 @@ impl BoardChecks {
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
+        if !board.impedance_profiles.is_empty() {
+            IMPEDANCE_BOARD_FORMAT
+        } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
             BOARD_TEXT_FORMAT
         } else if !board.pour_keepouts.is_empty() {
             POUR_KEEPOUT_BOARD_FORMAT

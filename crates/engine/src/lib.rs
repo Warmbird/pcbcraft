@@ -216,6 +216,7 @@ enum ParamKind {
     Point,
     Selection,
     BoardSetup,
+    ImpedanceProfiles,
     SilkscreenSettings,
     ZoneOptions,
     ZonePoints,
@@ -499,6 +500,7 @@ impl ParamKind {
             Self::ParameterValue => json!({"type":["string","null"], "maxLength":parameters::MAX_VALUE_LEN}),
             Self::ParameterText => json!({"type":"string", "maxLength":parameters::MAX_TEXT_LEN}),
             Self::BoardSetup => board::setup::BoardSetup::schema(),
+            Self::ImpedanceProfiles => board::impedance::schema(),
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
                 "stroke_width_nm":{"type":"integer","minimum":1,"maximum":5_000_000},
@@ -986,6 +988,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::BoardSetup | Self::SilkscreenSettings if value.is_object() => Ok(()),
+            Self::ImpedanceProfiles if value.is_array() => Ok(()),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected if value.is_boolean() => Ok(()),
             Self::Junctions
@@ -1056,6 +1059,7 @@ impl ParamKind {
             Self::NetId => Err("must identify a persistent net by UUID"),
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
             Self::BoardSetup | Self::SilkscreenSettings => Err("must contain a settings object"),
+            Self::ImpedanceProfiles => Err("must contain an impedance profile array"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected => Err("must be a boolean"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
@@ -2386,6 +2390,22 @@ const CATALOG: &[Command] = &[
                 summary: "Current session's setup preview token; candidate and consent must match",
                 kind: ParamKind::Text,
             },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: board::impedance::SET,
+        title: "Set Impedance Profiles",
+        summary: "Replace this board's declared impedance profile catalog. A dry run validates and reports the candidate without changing history.",
+        params: &[
+            BOARD,
+            Param {
+                required: true,
+                name: "profiles",
+                summary: "Complete profile catalog; an empty array clears it",
+                kind: ParamKind::ImpedanceProfiles,
+            },
+            Param { required: false, name: "dry_run", summary: "Validate and report changes without applying them", kind: ParamKind::Flag },
             EXPECTED_REVISION,
         ],
     },
@@ -4261,7 +4281,9 @@ impl Session {
             | board::clipboard::DELETE
             | DELETE_ITEMS => self.project.is_some(),
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
-            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
+            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS | board::impedance::SET => {
+                self.project.as_ref().is_some_and(|p| p.board.setup.is_some())
+            }
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
             "edit.undo" => !self.undo.is_empty(),
             "edit.redo" => !self.redo.is_empty(),
@@ -4294,7 +4316,8 @@ impl Session {
     /// Each board's `placement_origin` reports the saved origin and the resolved one outputs
     /// use, or null when an outline-attached origin has no outline to attach to.
     /// Project inspection includes its UUID for qualified queries and pinned profiles;
-    /// each board lists its exact adopted revisions. Authored recipes appear only when present.
+    /// each board lists its exact adopted revisions. Authored recipes and impedance profiles
+    /// appear only when present. Impedance profiles are declarations, not electrical results.
     pub fn inspect(&self) -> Value {
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({
@@ -4316,6 +4339,11 @@ impl Session {
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
+            if !p.board.impedance_profiles.is_empty()
+                && let Some(board) = inspected["boards"].as_array_mut().and_then(|boards| boards.first_mut())
+            {
+                board["impedance_profiles"] = json!(p.board.impedance_profiles);
+            }
             if !p.net_registry.records.is_empty() {
                 inspected["net_registry"]=match p.inspect_net_registry() {
                     Ok(registry)=>registry,
@@ -4468,6 +4496,9 @@ impl Session {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"fabrication":self.fabrication_report(params)?}));
         }
+        if id == board::impedance::SET {
+            return self.set_impedance_profiles(params);
+        }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
@@ -4609,6 +4640,10 @@ impl Session {
             self.join_wires(params)?;
             return Ok(self.revision);
         }
+        if id == board::impedance::SET {
+            self.set_impedance_profiles(params)?;
+            return Ok(self.revision);
+        }
         let before = self.revision;
         let revision = self.apply_command(id, params)?;
         if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
@@ -4684,7 +4719,7 @@ impl Session {
     }
 
     /// Check catalog parameters, board identity and availability without generating query data
-    /// or changing the session. Layer-group inspection and output-recipe edits read or store only
+    /// or changing the session. Layer-group inspection, impedance profiles and output-recipe edits read or store only
     /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
     /// settings, and placements with their references and positions). Track capacity reads the
@@ -4695,8 +4730,8 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | board::impedance::SET);
         if check_copper_geometry
             && !matches!(
                 id,
@@ -4736,6 +4771,7 @@ impl Session {
                 | PREVIEW_BOARD_SETUP
                 | CANCEL_BOARD_SETUP_PREVIEW
                 | INSPECT_LAYER_GROUPS
+                | board::impedance::SET
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE

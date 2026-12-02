@@ -364,6 +364,11 @@ fn call_editor_with_commit_limit(
                 }
                 return editor.session().commit_package_completion(prepared).map_err(Failure::from);
             }
+            if id == pcbcraft_engine::board::impedance::SET {
+                check_deferred_version(id, params)?;
+                let prepared = editor.session().prepare_impedance_profiles(params["params"].clone())?.finish()?;
+                return editor.session().commit_impedance_profiles(prepared, authorize);
+            }
             if id == pcbcraft_engine::part_instances::SET_FIELDS {
                 check_deferred_version(id, params)?;
                 return editor.session().set_part_fields_with_commit(&params["params"], |reply, effectful| {

@@ -18,15 +18,15 @@ use crate::{
 mod archive;
 pub use archive::ArchiveEncoder;
 mod documents;
-pub(crate) use documents::check_board_document_size;
 #[cfg(test)]
-pub(crate) use documents::historical_documents;
+pub(crate) use documents::{BOARD_SIZE_CHECK_CALLS, historical_documents};
+pub(crate) use documents::{check_board_document_size, count_board_document};
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, OLDEST_READABLE_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
-    encode_documents, is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root,
+    IMPEDANCE_BOARD_FORMAT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, OLDEST_READABLE_PROJECT_FORMAT, convert_legacy_documents,
+    decode_documents, encode_documents, is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root,
     project_registered_board_id,
 };
 mod packed;

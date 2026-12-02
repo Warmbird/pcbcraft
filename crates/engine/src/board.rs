@@ -23,6 +23,7 @@ pub mod fill;
 pub(crate) mod footprint_delta;
 pub mod geometry;
 pub mod identity;
+pub mod impedance;
 pub mod land_pattern;
 mod library_migration;
 #[cfg(test)]
@@ -453,6 +454,8 @@ pub(crate) struct Board {
     pub(crate) outline: Option<outline::Outline>,
     pub(crate) drawings: Option<drawing::Drawings>,
     pub(crate) setup: Option<setup::BoardSetup>,
+    /// Authored targets and layer geometry, sorted by profile ID.
+    pub(crate) impedance_profiles: Vec<impedance::Profile>,
     pub(crate) silkscreen: Option<silkscreen::Settings>,
     pub(crate) rules: Option<rules::Settings>,
     /// The named origin outputs are measured from; absent boards use board zero.

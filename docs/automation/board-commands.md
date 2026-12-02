@@ -109,6 +109,29 @@ it. To relocate a marked object, use Move, not Cut. This records intent only: it
 or generate a fixture report. [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
 
+## Impedance profiles
+
+In the PCB editor, choose **Board → Impedance Profiles** after configuring Board
+Setup. Inspect or edit targets, signal/reference layers and declared dimensions,
+then Preview or Apply profiles. Closing the editor discards an unapplied draft.
+
+Automation uses the same `pcb.set_impedance_profiles` command with the `board`
+UUID, `expected_revision` from project inspection and a complete `profiles`
+array. Limits: 64 profiles per board, 64 signal rows per profile, 1–80 Unicode
+characters per name (trimmed, no control characters), and 1–100,000,000 nm for
+declared width and gap. Use non-nil hyphenated UUIDs for profiles and layers.
+Targets and dimensions require integer JSON tokens: write `50000`, not `50000.0`
+or `5e4`, even though JSON Schema classifies those values as integers. The
+engine also checks case-insensitive name and UUID uniqueness, the positive
+nonoverflowing target range and physical layer order.
+
+`dry_run: true` returns `revision`, `changed`, `before`, and `after` without
+editing. Apply returns `revision` and `changed`, replaces the catalog in one
+undo step when different, and accepts `[]` to clear it. Inspect the addressed
+board's `impedance_profiles` for saved records. See the
+[native storage contract](../formats/native-project-storage.md#impedance-profile-records).
+Profiles do not calculate impedance, apply routing rules, or qualify a design.
+
 ## Saved board defaults
 
 `pcb.set_rules` requires an explicit `board`, `expected_revision` and complete

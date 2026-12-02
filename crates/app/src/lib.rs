@@ -47,6 +47,7 @@ mod field_actions;
 mod footprint_assignment;
 mod hierarchy;
 mod home;
+mod impedance_profiles;
 mod inline_text;
 mod inspection_selection;
 mod issue_report;
@@ -301,6 +302,7 @@ enum Dialog {
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
     BoardProperties(Box<board_properties::Edit>),
+    ImpedanceProfiles(Box<impedance_profiles::Draft>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
@@ -2743,6 +2745,7 @@ impl PcbApp {
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
+            Dialog::ImpedanceProfiles(edit) => self.impedance_profiles_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),

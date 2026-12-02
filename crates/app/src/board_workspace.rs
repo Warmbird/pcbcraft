@@ -310,6 +310,15 @@ impl PcbApp {
                 menu_check: None,
             },
             self.output_setup_tool(),
+            RibbonTool {
+                icon: ToolIcon::Settings,
+                label: "Impedance Profiles",
+                description: "Impedance Profiles",
+                shortcut: "",
+                enabled: board.is_some_and(|board| board.setup().is_some()),
+                active: false,
+                menu_check: None,
+            },
         ];
         match workspace::ribbon_group(ui, "Board", &tools) {
             Some(0) => self.message = self.begin_board_update(self.views.active.id()).err(),
@@ -317,6 +326,7 @@ impl PcbApp {
             Some(2) => self.refill_zones(ui.ctx()),
             Some(3) => self.unfill_zones(ui.ctx()),
             Some(4) => self.begin_output_setup(),
+            Some(5) => self.begin_impedance_profiles(self.views.active.id()),
             _ => {}
         }
     }

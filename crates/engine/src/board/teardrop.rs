@@ -106,12 +106,20 @@ impl<'a> BoardView<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Counts non-empty board teardrop validations on the current test thread.
+    pub(crate) static VALIDATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Require a configured board and refuse over-cap, unsorted, duplicate, dangling or unrepresentable records.
 pub(crate) fn validate(project: &Project) -> Result<(), String> {
     let records = &project.board.teardrops;
     if records.is_empty() {
         return Ok(());
     }
+    #[cfg(test)]
+    VALIDATE_CALLS.with(|calls| calls.set(calls.get() + 1));
     if records.len() > edit::MAX_INTENTS || records.windows(2).any(|pair| pair[0].id >= pair[1].id) {
         return Err("too many or non-unique teardrop identities".into());
     }

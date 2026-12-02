@@ -6,12 +6,13 @@ use crate::{
     SET_FOOTPRINT_TRANSFORM,
     board::{
         drawing::{Drawing, Drawings},
+        impedance,
         ratsnest::TERMINALS_BUILT,
         setup::{Layer, LayerPurpose},
         update::{NetState, TerminalKey},
         via_nets::SET_VIA_NET,
     },
-    persistence::{decode_documents, encode_documents},
+    persistence::{IMPEDANCE_BOARD_FORMAT, decode_documents, encode_documents, test_board_path},
 };
 use std::{cell::Cell, sync::Arc};
 
@@ -122,6 +123,27 @@ fn unroute_tee_preserves_shared_trunk() {
     args["expected_revision"] = json!(session.revision());
     session.apply(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), after);
+}
+
+#[test]
+fn unroute_keeps_impedance_profiles_in_the_saved_board() {
+    let Tee { mut session, mut args, front, arm, orphan, .. } = tee();
+    let copper = copper_layers(&session);
+    let profiles = json!([{
+        "id": Uuid::from_u128(1), "name": "Single-ended 50",
+        "target": {"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
+        "layers": [{"signal":front,"reference_below":copper[1],"dimensions":{"width_nm":150000}}]
+    }]);
+    session.apply(impedance::SET, &json!({"board":args["board"],"profiles":profiles,"expected_revision":session.revision()})).unwrap();
+    args["expected_revision"] = json!(session.revision());
+    let applied = session.execute(UNROUTE_CONNECTION, &args).unwrap();
+    assert_eq!(applied["removed"], json!({"tracks":[arm],"vias":[orphan]}));
+    assert_eq!(session.inspect()["project"]["boards"][0]["impedance_profiles"], profiles);
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let board: Value = serde_json::from_slice(&saved[&test_board_path(&saved)]).unwrap();
+    assert_eq!(board["format"], IMPEDANCE_BOARD_FORMAT);
+    assert_eq!(board["impedance_profiles"], profiles);
 }
 
 /// Tiny budgets make monotonic progress without exposing a partial edit. Dropping an apply
