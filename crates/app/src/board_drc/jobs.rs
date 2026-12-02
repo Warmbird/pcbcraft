@@ -176,7 +176,8 @@ impl Work for pcbcraft_engine::net_classes::PairClassEditJob {
         if let Some(completed) = self.document_work_done() {
             CheckProgress { stage: "Encoding native pair-class documents", completed, total: completed + 1 }
         } else {
-            CheckProgress { stage: "Checking pair-class catalog capacity", completed: 0, total: 1 }
+            let completed = self.occurrence_work_done();
+            CheckProgress { stage: "Checking pair-class catalog capacity", completed, total: completed + 1 }
         }
     }
     fn step(&mut self, budget: usize) -> bool {

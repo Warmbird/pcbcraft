@@ -9,7 +9,7 @@ use crate::{
     nets::{MAX_PAIRS, PairEditSource},
     persistence::{Documents, DocumentsEncoder, present},
 };
-use adoption::LegacyAdoption;
+use adoption::OccurrencePreparation;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -448,11 +448,13 @@ struct PairClassDocumentProbe {
     releasing: Option<Documents>,
 }
 
-/// Prepare a catalog on its captured snapshot. Legacy occurrence adoption yields between
-/// records; exact document sizing uses the native Save encoder. Dropping the job publishes nothing.
+/// Prepare a catalog on its captured snapshot. Occurrence validation (and first-use legacy
+/// adoption) yields between records; exact document sizing uses the native Save encoder.
+/// Dropping the job publishes nothing.
 pub struct PairClassEditJob {
     source: PairEditSource,
-    adoption: Option<Box<LegacyAdoption>>,
+    occurrences: Option<Box<OccurrencePreparation>>,
+    occurrence_work: usize,
     revision: u64,
     command: &'static str,
     params: Value,
@@ -465,6 +467,11 @@ impl PairClassEditJob {
     /// Snapshot authority to check while the job is pending, before dropping obsolete work.
     pub fn source(&self) -> &PairEditSource {
         &self.source
+    }
+
+    /// Completed metered occurrence-preparation units before entering native document sizing.
+    pub fn occurrence_work_done(&self) -> usize {
+        self.occurrence_work
     }
 
     /// Completed native writer units after the candidate enters document sizing.
@@ -495,12 +502,14 @@ impl PairClassEditJob {
 
     /// Change only the catalog and (on first use) storage metadata, never electrical topology.
     fn advance(&mut self, records: usize) -> Result<Option<PreparedPairClassEdit>, CommandError> {
-        if let Some(adoption) = &mut self.adoption {
-            if !adoption.step(records).map_err(CommandError::InvalidParams)? {
+        if let Some(occurrences) = &mut self.occurrences {
+            let done = occurrences.step(records).map_err(CommandError::InvalidParams)?;
+            self.occurrence_work = occurrences.work_done();
+            if !done {
                 return Ok(None);
             }
-            let adoption = self.adoption.take().ok_or_else(|| CommandError::Unavailable("Missing legacy adoption.".into()))?;
-            let (candidate, preview, instances) = adoption.finish();
+            let occurrences = self.occurrences.take().ok_or_else(|| CommandError::Unavailable("Missing occurrence preparation.".into()))?;
+            let (candidate, preview, instances) = occurrences.finish();
             let encoder = Box::new(DocumentsEncoder::with_adopted_instances(candidate.clone(), instances));
             self.probe = Some(PairClassDocumentProbe { candidate, highest: self.revision, preview, encoder, releasing: None });
             return Ok(None);
@@ -542,15 +551,13 @@ impl PairClassEditJob {
             }));
         };
         let original = self.source.project();
-        if !original.has_sheet_occurrences() {
-            self.adoption = Some(Box::new(LegacyAdoption::new(next, preview).map_err(CommandError::InvalidParams)?));
-            return Ok(None);
-        }
-        next.carry_net_proof_after_pair_class_edit(original);
-        let candidate = Arc::new(next);
-        let highest = self.revision;
-        let encoder = Box::new(DocumentsEncoder::new(candidate.clone()));
-        self.probe = Some(PairClassDocumentProbe { candidate, highest, preview, encoder, releasing: None });
+        let preparation = if !original.has_sheet_occurrences() {
+            OccurrencePreparation::for_legacy(next, preview)
+        } else {
+            next.carry_net_proof_after_pair_class_edit(original);
+            OccurrencePreparation::for_adopted(next, preview)
+        };
+        self.occurrences = Some(Box::new(preparation.map_err(CommandError::InvalidParams)?));
         Ok(None)
     }
 
@@ -654,7 +661,8 @@ impl Session {
         let command = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?.id;
         Ok(PairClassEditJob {
             source,
-            adoption: None,
+            occurrences: None,
+            occurrence_work: 0,
             revision: self.revision(),
             command,
             params: params.clone(),

@@ -2243,8 +2243,8 @@ impl DocumentsEncoder {
         }
     }
 
-    /// Start the first-class size probe with the occurrence rows its migration just validated.
-    /// These rows belong to this exact candidate; legacy migration refuses nonempty registries.
+    /// Start a pair-class size probe with prevalidated occurrence rows from metered preparation.
+    /// These rows belong to this exact candidate; any present net registry still enters phase 39.
     pub(crate) fn with_adopted_instances(project: Arc<Project>, instances: crate::instances::Instances) -> Self {
         let mut encoder = Self::new(project);
         encoder.instance_records = Some(instances);
@@ -2263,9 +2263,11 @@ impl DocumentsEncoder {
                 let project = self.project.clone();
                 let pair_capacity_only = self.pair_capacity_only;
                 let work_done = self.work_done;
+                let instance_records = self.instance_records.take();
                 *self = Self::new(project);
                 self.work_done = work_done;
                 self.pair_capacity_only = pair_capacity_only;
+                self.instance_records = instance_records;
                 self.use_compact_memberships = true;
                 Ok(None)
             }
@@ -2385,10 +2387,13 @@ impl DocumentsEncoder {
                 36 => {
                     let p = &self.project;
                     if self.profile_validation.step(&p.assembly_profiles, &p.board.assembly_profiles)? {
-                        if !self.pair_capacity_only && p.has_sheet_occurrences() && !p.net_registry.records.is_empty() {
-                            let records = p.occurrence_instances();
-                            Project::clone(p).install_sheet_instances(records.clone())?;
-                            self.instance_records = Some(records);
+                        if !self.pair_capacity_only && p.has_sheet_occurrences() && (!p.net_registry.records.is_empty() || p.net_registry.has_pairs())
+                        {
+                            if self.instance_records.is_none() {
+                                let records = p.occurrence_instances();
+                                Project::clone(p).install_sheet_instances(records.clone())?;
+                                self.instance_records = Some(records);
+                            }
                             self.phase = 39;
                         } else {
                             self.phase = 0;

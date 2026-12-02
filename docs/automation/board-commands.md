@@ -222,15 +222,20 @@ An optional `net_class` supplies a preferred width when neither pair-class row
 provides one. `pair_classes.remove` keeps every pair intact. Both edits can be
 previewed with `dry_run` without changing the revision; the applied edit uses
 one Undo step. On legacy projects, first use adopts storage metadata in that same
-edit; cancelling preparation adopts nothing. Command dimensions are integer-valued
-JSON numbers (`1.0` and `1` both mean one nanometre); native rows store integer
-tokens. Removing a pair clears only that pair's memberships.
+edit; cancelling preparation adopts nothing. Encode `expected_revision` and
+`result_revision` as unsigned 64-bit JSON integer tokens without a fraction or
+exponent (`0` through `18446744073709551615`: for instance, `1`, not `1.0` or
+`1e0`; JSON Schema's `integer` type checks the numeric value, not its original
+token). Command dimensions are integer-valued JSON numbers (`1.0` and `1` both
+mean one nanometre); native rows store integer tokens. Removing a pair clears
+only that pair's memberships.
 
 `pair_classes.resolve` reads a pair at `expected_revision`, optionally on a
 copper `layer`, at `from_endpoint_nm` from the nearer endpoint, and with a
 sparse query-only `pair_override`. Results retain winning and losing values;
-`result_revision` compares a cached result with the current rule revision and
-sets `stale` when they differ. The query does not apply rules or alter routing.
+`result_revision` (same unsigned 64-bit JSON integer token convention) compares
+a cached result with the current rule revision and sets `stale` when they
+differ. The query does not apply rules or alter routing.
 
 ## Explicit net-class rules
 

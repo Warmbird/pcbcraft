@@ -3288,7 +3288,7 @@ const CATALOG: &[Command] = &[
         title: "Set Differential Pair Class",
         summary: "Create or replace a class and its pair UUID membership, with optional dimensions and a net-class reference.",
         params: &[
-            EXPECTED_REVISION,
+            PAIR_REVISION,
             Param { name: "class", kind: ParamKind::PairId, required: true, summary: "New or existing pair-class UUID" },
             Param {
                 name: "name",
@@ -3319,18 +3319,14 @@ const CATALOG: &[Command] = &[
         id: net_classes::REMOVE_PAIR_CLASS,
         title: "Remove Differential Pair Class",
         summary: "Remove a class without removing its pairs or member nets.",
-        params: &[
-            EXPECTED_REVISION,
-            Param { name: "class", kind: ParamKind::PairId, required: true, summary: "Existing pair-class UUID" },
-            PAIR_DRY_RUN,
-        ],
+        params: &[PAIR_REVISION, Param { name: "class", kind: ParamKind::PairId, required: true, summary: "Existing pair-class UUID" }, PAIR_DRY_RUN],
     },
     Command {
         id: net_classes::RESOLVE_PAIR_CLASS,
         title: "Resolve Differential Pair Classes",
         summary: "Return contributing pair classes, winning dimensions and conflicts without applying rules.",
         params: &[
-            EXPECTED_REVISION,
+            PAIR_REVISION,
             PAIR_ID,
             Param { name: "layer", kind: ParamKind::PairId, required: false, summary: "Current copper-layer UUID" },
             Param {
@@ -3347,9 +3343,9 @@ const CATALOG: &[Command] = &[
             },
             Param {
                 name: "result_revision",
-                kind: ParamKind::Revision,
+                kind: ParamKind::PairRevision,
                 required: false,
-                summary: "Earlier resolution revision to check for staleness",
+                summary: "Earlier resolution revision to check for staleness; encode as an unsigned 64-bit JSON integer token without a fraction or exponent",
             },
         ],
     },

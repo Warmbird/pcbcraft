@@ -216,6 +216,128 @@ fn legacy_pair_class_adoption_yields_before_document_sizing() {
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
 }
 
+/// Routine pair-class edits on an already-adopted 64-sheet project (with or without a net
+/// registry) meter hierarchy validation in bounded slices without invoking synchronous
+/// `install_sheet_instances`, cancel cleanly without mutating history, and persist equivalently.
+#[test]
+fn adopted_pair_class_second_edit_meters_hierarchy_without_reinstalling() {
+    let class = Uuid::from_u128(200);
+
+    // Case 1: 64-sheet project adopted from legacy (no net registry, phase 0 encoder path).
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut old = session.project().unwrap().clone();
+    old.layout = None;
+    old.circuit_use = None;
+    old.numeric_id_high_water = None;
+    for i in 1..64 {
+        let child = old.new_sheet_record(Uuid::from_u128(i), format!("Child {i}")).unwrap();
+        Arc::make_mut(&mut old.sheets).push(child);
+    }
+    let root = &mut Arc::make_mut(&mut old.sheets)[0];
+    root.occurrence_id = None;
+    Arc::make_mut(&mut root.subsheets).push(crate::hierarchy::SheetSymbol {
+        id: 123,
+        child: Uuid::from_u128(63),
+        at: crate::Point { x_nm: 0, y_nm: 0 },
+        size: None,
+    });
+    let mut session = Session::default();
+    session.open_snapshot(Arc::new(old));
+    let first = json!({"class":class,"name":"First","priority":0,"pairs":[],"expected_revision":session.revision()});
+    session.apply(SET_PAIR_CLASS, &first).unwrap();
+
+    let adopted = session.snapshot().unwrap();
+    assert!(adopted.has_sheet_occurrences());
+    assert!(adopted.net_registry.records.is_empty());
+    let rev = session.revision();
+    let history = [session.undo.len(), session.redo.len()];
+    let rename = json!({"class":class,"name":"Second","priority":0,"pairs":[],"expected_revision":rev});
+
+    crate::pin_functions::FULL_PREPARATIONS.set(0);
+    crate::instances::SHEET_INSTANCE_INSTALLS.set(0);
+    let mut job = session.prepare_pair_class_edit(SET_PAIR_CLASS, &rename).unwrap();
+    assert!(!job.step(8));
+    assert_eq!(job.occurrence_work_done(), 0);
+    assert!(job.document_work_done().is_none());
+    let mut prev_occ = 0;
+    for _ in 0..10 {
+        assert!(!job.step(8));
+        assert!(job.document_work_done().is_none(), "64-sheet adopted check drained in too few slices");
+        let work = job.occurrence_work_done();
+        assert!(work > prev_occ && work - prev_occ <= 8, "occurrence step exceeded budget: {prev_occ} -> {work}");
+        prev_occ = work;
+    }
+    // Cancel mid-flight: revision, snapshot, and Undo/Redo history stay untouched.
+    drop(job);
+    assert_eq!(session.revision(), rev);
+    assert!(Arc::ptr_eq(&adopted, &session.snapshot().unwrap()));
+    assert_eq!(history, [session.undo.len(), session.redo.len()]);
+    assert_eq!(crate::instances::SHEET_INSTANCE_INSTALLS.get(), 0);
+
+    // Resubmit and drive to completion with the browser batch size of 8.
+    let mut job = session.prepare_pair_class_edit(SET_PAIR_CLASS, &rename).unwrap();
+    let mut occ_prev = 0;
+    let mut doc_prev = 0;
+    let mut slices = 0;
+    while !job.step(8) {
+        slices += 1;
+        let occ = job.occurrence_work_done();
+        assert!(occ - occ_prev <= 8, "occurrence budget exceeded: {occ_prev} -> {occ}");
+        occ_prev = occ;
+        if let Some(doc) = job.document_work_done() {
+            assert!(doc - doc_prev <= 8, "document budget exceeded: {doc_prev} -> {doc}");
+            doc_prev = doc;
+        }
+        assert!(slices < 5000, "second adopted pair-class edit did not converge");
+    }
+    assert!(job.occurrence_work_done() >= 128, "expected metered work across 64 sheets: {}", job.occurrence_work_done());
+    assert!(doc_prev > 0, "expected native document sizing work");
+    let prepared = job.take_result().unwrap().unwrap();
+    assert!(prepared.is_effectful());
+    session.complete_pair_class_edit(prepared, false).unwrap();
+    let renamed = session.snapshot().unwrap();
+    assert_eq!(crate::instances::SHEET_INSTANCE_INSTALLS.get(), 0);
+    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), 0);
+    assert_eq!(renamed.net_classes().pair_classes[0].name, "Second");
+    assert!(Arc::ptr_eq(&adopted.sheets, &renamed.sheets));
+    assert_eq!(renamed.sheet_instances(), adopted.sheet_instances());
+    let docs = encode_documents(renamed.clone()).unwrap();
+    let decoded = decode_documents(&docs).unwrap();
+    assert_eq!(encode_documents(decoded.clone()).unwrap(), docs);
+    assert_eq!(decoded.net_classes().pair_classes[0].name, "Second");
+
+    // Case 2: 64-sheet adopted project WITH a net registry and pair (phase 36 -> 39 path).
+    let (mut reg_session, pair) = fixture(true);
+    for i in 1..64 {
+        apply(&mut reg_session, crate::sheets::CREATE_SHEET, json!({"name":format!("Extra {i}")}));
+    }
+    apply(&mut reg_session, SET_PAIR_CLASS, json!({"class":class,"name":"RegFirst","priority":0,"pairs":[pair]}));
+    let reg_before = reg_session.snapshot().unwrap();
+    assert!(reg_before.has_sheet_occurrences() && !reg_before.net_registry.records.is_empty());
+    let reg_rev = reg_session.revision();
+    let reg_rename = json!({"class":class,"name":"RegSecond","priority":0,"pairs":[pair],"expected_revision":reg_rev});
+    crate::pin_functions::FULL_PREPARATIONS.set(0);
+    crate::instances::SHEET_INSTANCE_INSTALLS.set(0);
+    let mut reg_job = reg_session.prepare_pair_class_edit(SET_PAIR_CLASS, &reg_rename).unwrap();
+    let mut reg_occ = 0;
+    while !reg_job.step(8) {
+        let work = reg_job.occurrence_work_done();
+        assert!(work - reg_occ <= 8, "registry occurrence budget exceeded: {reg_occ} -> {work}");
+        reg_occ = work;
+    }
+    assert!(reg_job.occurrence_work_done() >= 128);
+    let reg_prepared = reg_job.take_result().unwrap().unwrap();
+    reg_session.complete_pair_class_edit(reg_prepared, false).unwrap();
+    let reg_after = reg_session.snapshot().unwrap();
+    assert_eq!(crate::instances::SHEET_INSTANCE_INSTALLS.get(), 0);
+    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), 0);
+    assert!(Arc::ptr_eq(&reg_before.sheets, &reg_after.sheets));
+    assert_eq!(reg_after.net_classes().pair_classes[0].name, "RegSecond");
+    let reg_docs = encode_documents(reg_after).unwrap();
+    assert_eq!(encode_documents(decode_documents(&reg_docs).unwrap()).unwrap(), reg_docs);
+}
+
 /// Neck gap and width apply up to the inclusive endpoint distance limit and fall back outside it.
 #[test]
 fn pair_neck_gap_resolved() {
@@ -621,6 +743,13 @@ fn pair_class_preview_and_apply_refuse_native_project_overflow() {
     let mut job = session.prepare_pair_class_edit(SET_PAIR_CLASS, &prepared_params).unwrap();
     assert!(job.document_work_done().is_none());
     assert!(!job.step(1));
+    for _ in 0..8 {
+        if job.document_work_done().is_some() {
+            break;
+        }
+        assert!(!job.step(1));
+    }
+    assert!(job.occurrence_work_done() > 0);
     assert!(job.document_work_done().is_some());
     while !job.step(64) {}
     let prepared = job.take_result().unwrap().unwrap();
@@ -712,6 +841,75 @@ fn pair_class_command_schemas_match_runtime_validation() {
         params["expected_revision"] = json!(rev);
         let err = session.execute(RESOLVE_PAIR_CLASS, &params).unwrap_err();
         assert!(matches!(err, crate::CommandError::InvalidParams(_)), "resolve {params}: {err:?}");
+    }
+    assert_eq!(session.revision(), rev);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
+    assert_eq!([session.undo.len(), session.redo.len()], history);
+}
+
+/// Published pair-class schemas and runtime command admission agree on the unsigned 64-bit
+/// revision ceiling (`u64::MAX`), reject `2^64`, and enforce the integer-token convention on
+/// `expected_revision` (set/remove/resolve) and `result_revision` (resolve) without mutating state.
+#[test]
+fn pair_class_revision_bounds_match_schema_and_admission() {
+    use crate::CommandError;
+
+    let described: Vec<Value> = crate::catalog().iter().map(crate::Command::to_json).collect();
+    let published: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
+    for (command, field) in [
+        (SET_PAIR_CLASS, "expected_revision"),
+        (REMOVE_PAIR_CLASS, "expected_revision"),
+        (RESOLVE_PAIR_CLASS, "expected_revision"),
+        (RESOLVE_PAIR_CLASS, "result_revision"),
+    ] {
+        let live = &described.iter().find(|entry| entry["id"] == command).unwrap()["params"]["properties"][field];
+        let snap = &published["commands"][command]["params"]["properties"][field];
+        for schema in [live, snap] {
+            assert_eq!(schema["type"], "integer", "{command}.{field}");
+            assert_eq!(schema["minimum"], json!(0), "{command}.{field}");
+            assert_eq!(schema["maximum"], json!(u64::MAX), "{command}.{field}");
+        }
+    }
+
+    let (mut session, pair) = fixture(false);
+    let class = Uuid::from_u128(1);
+    apply(&mut session, SET_PAIR_CLASS, json!({"class":class,"name":"Lane","priority":0,"pairs":[pair]}));
+    let rev = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    let history = [session.undo.len(), session.redo.len()];
+
+    // Boundary u64::MAX passes schema/admission: expected_revision triggers StaleRevision, and
+    // result_revision succeeds with stale: true.
+    let max_u64 = serde_json::from_str::<Value>("18446744073709551615").unwrap();
+    let stale_set = json!({"class":class,"name":"Next","priority":0,"pairs":[pair],"expected_revision":max_u64});
+    let stale_set_dry = json!({"class":class,"name":"Next","priority":0,"pairs":[pair],"expected_revision":max_u64,"dry_run":true});
+    let stale_remove = json!({"class":class,"expected_revision":max_u64});
+    let stale_remove_dry = json!({"class":class,"expected_revision":max_u64,"dry_run":true});
+    let stale_resolve = json!({"pair":pair,"expected_revision":max_u64});
+    assert_eq!(session.apply(SET_PAIR_CLASS, &stale_set).unwrap_err(), CommandError::StaleRevision { current: rev });
+    assert_eq!(session.execute(SET_PAIR_CLASS, &stale_set_dry).unwrap_err(), CommandError::StaleRevision { current: rev });
+    assert_eq!(session.apply(REMOVE_PAIR_CLASS, &stale_remove).unwrap_err(), CommandError::StaleRevision { current: rev });
+    assert_eq!(session.execute(REMOVE_PAIR_CLASS, &stale_remove_dry).unwrap_err(), CommandError::StaleRevision { current: rev });
+    assert_eq!(session.execute(RESOLVE_PAIR_CLASS, &stale_resolve).unwrap_err(), CommandError::StaleRevision { current: rev });
+    let resolved = session.execute(RESOLVE_PAIR_CLASS, &json!({"pair":pair,"expected_revision":rev,"result_revision":max_u64})).unwrap();
+    assert_eq!(resolved["pair_class_resolution"]["stale"], true);
+
+    // 2^64, fractional/exponent tokens, negative, null, and strings are refused as InvalidParams
+    // across apply, preview (dry_run), and resolve (both expected_revision and result_revision).
+    for raw in ["18446744073709551616", "1.0", "1e0", "1.5", "-1", "null", "\"1\"", "true"] {
+        let bad: Value = serde_json::from_str(raw).unwrap();
+        let set_args = json!({"class":class,"name":"Next","priority":0,"pairs":[pair],"expected_revision":bad});
+        let set_dry = json!({"class":class,"name":"Next","priority":0,"pairs":[pair],"expected_revision":bad,"dry_run":true});
+        let rem_args = json!({"class":class,"expected_revision":bad});
+        let rem_dry = json!({"class":class,"expected_revision":bad,"dry_run":true});
+        let res_exp = json!({"pair":pair,"expected_revision":bad});
+        let res_prior = json!({"pair":pair,"expected_revision":rev,"result_revision":bad});
+        assert!(matches!(session.apply(SET_PAIR_CLASS, &set_args), Err(CommandError::InvalidParams(_))), "set {raw}");
+        assert!(matches!(session.execute(SET_PAIR_CLASS, &set_dry), Err(CommandError::InvalidParams(_))), "set dry {raw}");
+        assert!(matches!(session.apply(REMOVE_PAIR_CLASS, &rem_args), Err(CommandError::InvalidParams(_))), "remove {raw}");
+        assert!(matches!(session.execute(REMOVE_PAIR_CLASS, &rem_dry), Err(CommandError::InvalidParams(_))), "remove dry {raw}");
+        assert!(matches!(session.execute(RESOLVE_PAIR_CLASS, &res_exp), Err(CommandError::InvalidParams(_))), "resolve exp {raw}");
+        assert!(matches!(session.execute(RESOLVE_PAIR_CLASS, &res_prior), Err(CommandError::InvalidParams(_))), "resolve prior {raw}");
     }
     assert_eq!(session.revision(), rev);
     assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));

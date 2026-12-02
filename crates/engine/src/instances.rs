@@ -76,6 +76,11 @@ fn legacy_id(role: &[u8], project: Uuid, sheet: Option<Uuid>) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SHEET_INSTANCE_INSTALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Project {
     /// Whether occurrence metadata has been adopted for current-format saving.
     /// Legacy inspection derives the same compatibility identities without adopting them.
@@ -154,6 +159,8 @@ impl Project {
     /// An optional net registry is validated against the installed occurrences before adoption,
     /// and optional part-group memberships against the project's part instances and groups.
     pub(crate) fn install_sheet_instances(&mut self, records: Instances) -> Result<(), String> {
+        #[cfg(test)]
+        SHEET_INSTANCE_INSTALLS.with(|count| count.set(count.get() + 1));
         if records.circuit_uses.len() != 1 || records.sheet_occurrences.len() != self.sheets.len() {
             return Err("Instance records require one circuit use and one occurrence per sheet.".into());
         }

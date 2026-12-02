@@ -2572,6 +2572,7 @@
             "type": "boolean"
           },
           "expected_revision": {
+            "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
           }
@@ -2588,6 +2589,7 @@
         "additionalProperties": false,
         "properties": {
           "expected_revision": {
+            "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
           },
@@ -2648,6 +2650,7 @@
             "type": "object"
           },
           "result_revision": {
+            "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
           }
@@ -2677,6 +2680,7 @@
             "type": "boolean"
           },
           "expected_revision": {
+            "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
           },
