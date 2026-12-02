@@ -816,6 +816,7 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
         board.assignments.values().map(super::assignment::Assignment::key).chain(board.footprints.iter().filter_map(Footprint::key)).collect();
     board.definitions.retain(|key, _| used.contains(key));
     board.baseline = Some(Arc::new(proposed.clone()));
+    next.prune_pad_stacks();
     Ok((next, proposed.clone()))
 }
 

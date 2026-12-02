@@ -57,6 +57,7 @@ pub struct Prepared {
     documents: Documents,
     copy: bool,
     symbol: Option<Arc<crate::schematic::SymbolDefinition>>,
+    footprint: Option<Arc<crate::board::definition::FootprintDefinition>>,
 }
 impl Prepared {
     /// Exact source definition before publication, for explicitly reviewed dependent-part updates.
@@ -82,6 +83,16 @@ impl Prepared {
     /// The validated target snapshot is adopted only after a host confirms durable publication.
     pub fn item(&self) -> &Arc<Item> {
         &self.published
+    }
+    /// Validated native footprint definition when preparing a footprint publication.
+    pub fn footprint(&self) -> Option<&Arc<crate::board::definition::FootprintDefinition>> {
+        self.footprint.as_ref()
+    }
+    /// Resolve and validate every referenced `pad_stack_template` against `destination` and
+    /// `catalog` before publishing a footprint record. Symbols and ordinary footprints pass at once.
+    pub fn validate_pad_stacks(&self, destination: &library::sources::NativeSource, catalog: &library::sources::Catalog) -> Result<(), String> {
+        let Some(footprint) = self.footprint() else { return Ok(()) };
+        catalog.validate_footprint_pad_stacks_for_publication(footprint, destination)
     }
     /// Transport the prepared native documents to MCP without accepting filesystem destinations.
     pub fn inspect(&self) -> Value {
@@ -175,7 +186,22 @@ pub fn prepare(item: Arc<Item>, manifest: &str, latest: u32, base: Option<u32>, 
     } else {
         None
     };
-    Ok(Prepared { captured: item, published: Arc::new(published), base, manifest: manifest.into(), latest, documents, copy: false, symbol })
+    let footprint = if item.kind == Kind::Footprint {
+        Some(parsed.items().iter().find_map(|item| item.footprint()).ok_or("Missing prepared footprint definition.")?)
+    } else {
+        None
+    };
+    Ok(Prepared {
+        captured: item,
+        published: Arc::new(published),
+        base,
+        manifest: manifest.into(),
+        latest,
+        documents,
+        copy: false,
+        symbol,
+        footprint,
+    })
 }
 
 /// Prepare Save As from the current draft under a fresh item identity. Its editor is rebound

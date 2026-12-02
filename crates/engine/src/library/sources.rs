@@ -876,6 +876,56 @@ impl Catalog {
         }
         Ok(resolved)
     }
+    /// Resolve and validate every `pad_stack_template` referenced by `footprint` against both a
+    /// publication destination source and the currently loaded catalog, refusing missing,
+    /// conflicting or geometry-mismatched templates.
+    pub(crate) fn validate_footprint_pad_stacks_for_publication(
+        &self,
+        footprint: &FootprintDefinition,
+        destination: &NativeSource,
+    ) -> Result<(), String> {
+        let mut resolved: BTreeMap<crate::board::definition::Key, Arc<PadStackTemplate>> = BTreeMap::new();
+        for pad in &footprint.pads {
+            let Some(reference) = &pad.pad_stack_template else { continue };
+            reference.validate()?;
+            let tuple_key = (reference.library.clone(), reference.id.clone(), reference.revision);
+            let template = if let Some(existing) = resolved.get(&tuple_key) {
+                Arc::clone(existing)
+            } else {
+                let key = Key { library: reference.library.clone(), kind: Kind::PadStack, id: reference.id.clone(), revision: reference.revision };
+                let mut dest_matches = destination.items().iter().filter(|item| item.key == key);
+                let loaded = if let Some(first) = dest_matches.next() {
+                    let first_template = first.pad_stack().ok_or_else(|| "Expected a pad-stack template record.".to_owned())?;
+                    for duplicate in dest_matches {
+                        let dup_template = duplicate.pad_stack().ok_or_else(|| "Expected a pad-stack template record.".to_owned())?;
+                        if dup_template != first_template {
+                            return Err(format!("Conflicting PadStack {}/{} r{}.", reference.library, reference.id, reference.revision));
+                        }
+                    }
+                    if self.conflicting(&key) {
+                        return Err(format!("Conflicting PadStack {}/{} r{}.", reference.library, reference.id, reference.revision));
+                    }
+                    if let Ok(catalog_template) = self.pad_stack(reference)
+                        && catalog_template != first_template
+                    {
+                        return Err(format!("Conflicting PadStack {}/{} r{}.", reference.library, reference.id, reference.revision));
+                    }
+                    first_template
+                } else {
+                    self.pad_stack(reference)?
+                };
+                resolved.insert(tuple_key, Arc::clone(&loaded));
+                loaded
+            };
+            if !template.matches_pad(pad) {
+                return Err(format!(
+                    "Pad {} does not match referenced pad-stack template {}/{} r{}.",
+                    pad.number, reference.library, reference.id, reference.revision
+                ));
+            }
+        }
+        Ok(())
+    }
     /// List exact footprint keys in available sources that reference `reference`.
     pub fn footprints_referencing_pad_stack(&self, reference: &Reference) -> Vec<Key> {
         let mut keys = Vec::new();
@@ -1331,6 +1381,11 @@ impl Session {
         &self.libraries
     }
 
+    /// Clone an immutable handle to the current library catalog for worker-thread publication checks.
+    pub fn library_catalog(&self) -> Arc<Catalog> {
+        self.libraries.clone()
+    }
+
     /// Capture the current catalog for a read-only library check without copying its index or project history.
     pub fn library_check_job(&self) -> super::check::Job {
         super::check::Job::new(Arc::clone(&self.libraries))
@@ -1418,23 +1473,22 @@ impl Session {
                     .max()
                     .unwrap_or(0)
                     .max(self.libraries.highest_revision(destination.library(), kind, &item.id));
-                if params["copy"] == true {
-                    return crate::authoring::publishing::prepare_copy(
+                let manifest = documents.get("library.json").ok_or_else(|| fail("Missing library manifest".into()))?;
+                let prepared = if params["copy"] == true {
+                    crate::authoring::publishing::prepare_copy(Arc::new(item), manifest)
+                } else {
+                    crate::authoring::publishing::prepare(
                         Arc::new(item),
-                        documents.get("library.json").ok_or_else(|| fail("Missing library manifest".into()))?,
+                        manifest,
+                        latest,
+                        params["base_revision"].as_u64().map(|n| n as u32),
+                        params["allow_older"] == true,
                     )
-                    .and_then(|prepared| prepared.in_library(&destination).map(|prepared| prepared.inspect()))
-                    .map_err(fail);
                 }
-                crate::authoring::publishing::prepare(
-                    Arc::new(item),
-                    documents.get("library.json").ok_or_else(|| fail("Missing library manifest".into()))?,
-                    latest,
-                    params["base_revision"].as_u64().map(|n| n as u32),
-                    params["allow_older"] == true,
-                )
-                .and_then(|prepared| prepared.in_library(&destination).map(|prepared| prepared.inspect()))
-                .map_err(fail)
+                .and_then(|prepared| prepared.in_library(&destination))
+                .map_err(fail)?;
+                prepared.validate_pad_stacks(&destination, &self.libraries).map_err(fail)?;
+                Ok(prepared.inspect())
             }
             LOAD => {
                 let documents: Documents =

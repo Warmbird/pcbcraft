@@ -82,20 +82,6 @@
       "$ref": "urn:pcbcraft:schema:footprint:9#/properties/orientation"
     }
   },
-  "anyOf": [
-    {
-      "required": [
-        "non_plated_holes"
-      ]
-    },
-    {
-      "properties": {
-        "pads": {
-          "minItems": 1
-        }
-      }
-    }
-  ],
   "dependentRequired": {
     "reference_offset": [
       "reference"

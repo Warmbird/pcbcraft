@@ -514,3 +514,503 @@ fn polygon_pad_and_template_format_selection_coexist_cleanly() {
     let local_poly = editor.snapshot().footprint().unwrap();
     assert_eq!(local_poly.format, "pcbcraft-footprint/10");
 }
+
+fn c200h120_doc_rev(revision: u32, drill_nm: i64) -> String {
+    json!({
+        "format": PAD_STACK_FORMAT,
+        "library": "padstack-demo",
+        "id": "c200h120",
+        "revision": revision,
+        "name": format!("Circular 2.00 mm pad, r{revision}"),
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "IPC-7351B", "locator": "c200h120"},
+        "width_nm": 2_000_000,
+        "height_nm": 2_000_000,
+        "shape": "circle",
+        "copper": "all_copper",
+        "drill_nm": drill_nm
+    })
+    .to_string()
+}
+
+fn linked_footprint_doc_rev(id: &str, name: &str, revision: u32, pitch_nm: i64, drill_nm: i64, template_rev: u32) -> String {
+    json!({
+        "format": PAD_STACK_TEMPLATE_FORMAT,
+        "library": "padstack-demo",
+        "id": id,
+        "revision": revision,
+        "name": name,
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Pad stack demo", "locator": id},
+        "pads": [
+            {
+                "number": "1",
+                "center": {"x_nm": 0, "y_nm": 0},
+                "width_nm": 2_000_000,
+                "height_nm": 2_000_000,
+                "rotation": 0,
+                "shape": "circle",
+                "copper": "all_copper",
+                "drill_nm": drill_nm,
+                "pad_stack_template": {"library": "padstack-demo", "id": "c200h120", "revision": template_rev}
+            },
+            {
+                "number": "2",
+                "center": {"x_nm": pitch_nm, "y_nm": 0},
+                "width_nm": 2_000_000,
+                "height_nm": 2_000_000,
+                "rotation": 90,
+                "shape": "circle",
+                "copper": "all_copper",
+                "drill_nm": drill_nm,
+                "pad_stack_template": {"library": "padstack-demo", "id": "c200h120", "revision": template_rev}
+            }
+        ],
+        "graphics": [
+            {
+                "purpose": "fabrication",
+                "center": {"x_nm": pitch_nm / 2, "y_nm": 0},
+                "width_nm": pitch_nm + 2_400_000,
+                "height_nm": 2_400_000,
+                "rotation": 0
+            }
+        ]
+    })
+    .to_string()
+}
+
+#[test]
+fn pad_stack_template_header_name_and_license_length_bounds() {
+    let mut doc: Value = serde_json::from_str(&c200h120_doc()).unwrap();
+    doc["name"] = json!("N".repeat(64));
+    assert!(PadStackTemplate::read(&doc.to_string()).is_ok());
+    doc["name"] = json!("N".repeat(65));
+    assert!(PadStackTemplate::read(&doc.to_string()).is_err());
+    doc["name"] = json!(" c200");
+    assert!(PadStackTemplate::read(&doc.to_string()).is_err());
+    doc["name"] = json!("Circular pad");
+
+    doc["license"] = json!("L".repeat(128));
+    assert!(PadStackTemplate::read(&doc.to_string()).is_ok());
+    doc["license"] = json!("L".repeat(129));
+    assert!(PadStackTemplate::read(&doc.to_string()).is_err());
+    doc["license"] = json!("MIT ");
+    assert!(PadStackTemplate::read(&doc.to_string()).is_err());
+}
+
+#[test]
+fn footprint_revision_preview_and_apply_pins_and_prunes_pad_stack_templates() {
+    let ps_r1 = ("padstack-demo".to_owned(), "c200h120".to_owned(), 1u32);
+    let ps_r2 = ("padstack-demo".to_owned(), "c200h120".to_owned(), 2u32);
+
+    // Part A: standalone footprint revision updating from c200h120 r1 to c200h120 r2.
+    let mut session = Session::default();
+    let rev = session.apply("project.new", &json!({"name": "RevUpdate", "create_board": true})).unwrap();
+    let rev = session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    session.execute(LOAD, &json!({"source": "padstack-demo", "documents": demo_library_documents()})).unwrap();
+    let component = session.project().unwrap().components().next().unwrap().id();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let rev = session
+        .apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({
+                "component": component,
+                "library": "padstack-demo",
+                "definition": "header-1x02",
+                "definition_revision": 1,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": session.revision()
+            }),
+        )
+        .unwrap();
+    session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": component, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    assert!(session.project().unwrap().pad_stacks.contains_key(&ps_r1));
+
+    let target = json!({"board": board, "part_instance": component});
+    let before = session.snapshot().unwrap();
+    let before_history = (session.revision(), session.undo.len(), session.redo.len());
+
+    // Missing c200h120 r2 must be refused at discovery and preview without touching project state.
+    let missing_r2 = json!({
+        "library.json": pad_stack_manifest(),
+        "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_100_000, 2)
+    });
+    session.execute(LOAD, &json!({"source": "update-r2", "documents": missing_r2})).unwrap();
+    let avail = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(avail["outdated_instances"], json!([]));
+    assert!(session.execute(PREVIEW_FOOTPRINT_REVISION, &target).unwrap_err().to_string().contains("Unresolved"));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), before_history);
+
+    // Geometry-mismatched c200h120 r2 (1.00 mm vs footprint pad 1.10 mm) must also fail preview cleanly.
+    let mismatched_r2 = json!({
+        "library.json": pad_stack_manifest(),
+        "pad-stacks/c200h120-r2.json": c200h120_doc_rev(2, 1_000_000),
+        "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_100_000, 2)
+    });
+    session.execute(LOAD, &json!({"source": "update-r2", "documents": mismatched_r2})).unwrap();
+    assert!(session.execute(PREVIEW_FOOTPRINT_REVISION, &target).unwrap_err().to_string().contains("does not match referenced pad-stack template"));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), before_history);
+
+    // Conflicting c200h120 r1 against the project's pinned r1 must report Conflict and refuse preview.
+    let conflicting_r1 = json!({
+        "library.json": pad_stack_manifest(),
+        "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_000_000),
+        "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_000_000, 1)
+    });
+    session.execute(LOAD, &json!({"source": "update-r2", "documents": conflicting_r1})).unwrap();
+    assert!(session.execute(PREVIEW_FOOTPRINT_REVISION, &target).unwrap_err().to_string().contains("Conflict"));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), before_history);
+
+    // Valid c200h120 r2 + header-1x02 r2 previews and applies cleanly, pins r2, prunes r1, saves, and undoes.
+    let valid_r2 = json!({
+        "library.json": pad_stack_manifest(),
+        "pad-stacks/c200h120-r2.json": c200h120_doc_rev(2, 1_100_000),
+        "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_100_000, 2)
+    });
+    session.execute(LOAD, &json!({"source": "update-r2", "documents": valid_r2})).unwrap();
+    let before_docs = encode_documents(before.clone()).unwrap();
+    let preview = session.execute(PREVIEW_FOOTPRINT_REVISION, &target).unwrap();
+    session
+        .execute(
+            crate::APPLY_FOOTPRINT_REVISION,
+            &json!({
+                "board": board,
+                "part_instance": component,
+                "expected_revision": preview["revision"],
+                "acceptance": preview["acceptance"],
+                "mapping": {"1": "1", "2": "2"}
+            }),
+        )
+        .unwrap();
+    let adopted = session.snapshot().unwrap();
+    assert!(!adopted.pad_stacks.contains_key(&ps_r1), "retired c200h120 r1 must be pruned");
+    assert!(adopted.pad_stacks.contains_key(&ps_r2), "new c200h120 r2 must be pinned");
+    let adopted_docs = encode_documents(adopted).unwrap();
+    let saved_ps: Vec<_> = adopted_docs.keys().filter(|p| p.starts_with("library/pad-stacks/")).collect();
+    assert_eq!(saved_ps, vec!["library/pad-stacks/padstack-demo/c200h120.r2.json"]);
+    decode_documents(&adopted_docs).unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_docs);
+
+    // Part B: native part revision updating its selected package from c200h120 r1 to c200h120 r2.
+    let manifest = pad_stack_manifest();
+    let symbol_prep =
+        crate::authoring::publishing::prepare(Arc::new(DraftItem::new(crate::authoring::Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let symbol = symbol_prep.item().symbol().unwrap();
+    let make_part = |rev: u32, fp_rev: u32| {
+        PartDefinition::read(
+            &json!({
+                "format": "pcbcraft-part/1",
+                "library": "padstack-demo",
+                "id": "demo-res",
+                "revision": rev,
+                "name": "Demo Resistor",
+                "license": "MIT OR Apache-2.0",
+                "source": {"kind": "original", "reference": "Pad stack demo", "locator": "demo-res"},
+                "symbol": {"library": "padstack-demo", "id": symbol.id, "revision": 1},
+                "packages": {
+                    "default": {
+                        "name": "Header 1x02",
+                        "footprint": {"library": "padstack-demo", "id": "header-1x02", "revision": fp_rev},
+                        "mapping": {"1": ["1"], "2": ["2"]}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
+    let mut part_docs = symbol_prep.documents().clone();
+    part_docs.insert("library.json".into(), manifest.clone());
+    part_docs.insert("pad-stacks/c200h120-r1.json".into(), c200h120_doc_rev(1, 1_200_000));
+    part_docs.insert("footprints/header-1x02-r1.json".into(), linked_footprint_doc_rev("header-1x02", "Header 1x02", 1, 2_540_000, 1_200_000, 1));
+    part_docs.insert("parts/demo-res-r1.json".into(), make_part(1, 1));
+
+    let mut part_session = Session::default();
+    let rev = part_session.apply("project.new", &json!({"name": "PartRevUpdate", "create_board": true})).unwrap();
+    part_session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+    part_session.execute(LOAD, &json!({"source": "part-v1", "documents": part_docs})).unwrap();
+    let part_ref = Reference { library: "padstack-demo".into(), id: "demo-res".into(), revision: 1 };
+    let digest = part_digest(part_session.libraries().resolve_part(&part_ref).unwrap());
+    let rev = part_session
+        .apply(
+            crate::part_instances::PLACE_PART,
+            &json!({
+                "library": "padstack-demo",
+                "definition": "demo-res",
+                "definition_revision": 1,
+                "definition_digest": digest,
+                "package": "default",
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": part_session.revision()
+            }),
+        )
+        .unwrap();
+    let part_component = part_session.project().unwrap().components().next().unwrap().id();
+    let part_board = part_session.project().unwrap().board_target().unwrap().board;
+    part_session
+        .apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": part_component, "x_nm": 0, "y_nm": 0, "expected_revision": rev}))
+        .unwrap();
+    let part_target = json!({"board": part_board, "part_instance": part_component});
+    let part_before = part_session.snapshot().unwrap();
+    let part_before_docs = encode_documents(part_before.clone()).unwrap();
+    let part_before_history = (part_session.revision(), part_session.undo.len(), part_session.redo.len());
+
+    // Native part r2 referencing missing c200h120 r2 must refuse preview cleanly.
+    let part_v2_missing = json!({
+        "library.json": manifest,
+        "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_100_000, 2),
+        "parts/demo-res-r2.json": make_part(2, 2)
+    });
+    part_session.execute(LOAD, &json!({"source": "part-v2", "documents": part_v2_missing})).unwrap();
+    assert!(part_session.execute(PREVIEW_FOOTPRINT_REVISION, &part_target).unwrap_err().to_string().contains("Unresolved"));
+    assert!(Arc::ptr_eq(&part_before, &part_session.snapshot().unwrap()));
+    assert_eq!((part_session.revision(), part_session.undo.len(), part_session.redo.len()), part_before_history);
+
+    // Native part r2 referencing a conflicting c200h120 r1 must report Conflict at preview.
+    let part_v2_conflict = json!({
+        "library.json": pad_stack_manifest(),
+        "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_000_000),
+        "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_000_000, 1),
+        "parts/demo-res-r2.json": make_part(2, 2)
+    });
+    part_session.execute(LOAD, &json!({"source": "part-v2", "documents": part_v2_conflict})).unwrap();
+    assert!(part_session.execute(PREVIEW_FOOTPRINT_REVISION, &part_target).unwrap_err().to_string().contains("Conflict"));
+    assert!(Arc::ptr_eq(&part_before, &part_session.snapshot().unwrap()));
+    assert_eq!((part_session.revision(), part_session.undo.len(), part_session.redo.len()), part_before_history);
+
+    // Valid native part r2 with c200h120 r2 previews, applies, pins r2, prunes r1, saves, and undoes.
+    let part_v2_valid = json!({
+        "library.json": pad_stack_manifest(),
+        "pad-stacks/c200h120-r2.json": c200h120_doc_rev(2, 1_100_000),
+        "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_100_000, 2),
+        "parts/demo-res-r2.json": make_part(2, 2)
+    });
+    part_session.execute(LOAD, &json!({"source": "part-v2", "documents": part_v2_valid})).unwrap();
+    let part_preview = part_session.execute(PREVIEW_FOOTPRINT_REVISION, &part_target).unwrap();
+    part_session
+        .execute(
+            crate::APPLY_FOOTPRINT_REVISION,
+            &json!({
+                "board": part_board,
+                "part_instance": part_component,
+                "expected_revision": part_preview["revision"],
+                "acceptance": part_preview["acceptance"],
+                "mapping": {"1": "1", "2": "2"}
+            }),
+        )
+        .unwrap();
+    let part_adopted = part_session.snapshot().unwrap();
+    assert!(!part_adopted.pad_stacks.contains_key(&ps_r1));
+    assert!(part_adopted.pad_stacks.contains_key(&ps_r2));
+    let part_adopted_docs = encode_documents(part_adopted).unwrap();
+    let saved_part_ps: Vec<_> = part_adopted_docs.keys().filter(|p| p.starts_with("library/pad-stacks/")).collect();
+    assert_eq!(saved_part_ps, vec!["library/pad-stacks/padstack-demo/c200h120.r2.json"]);
+    decode_documents(&part_adopted_docs).unwrap();
+    part_session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(part_session.snapshot().unwrap()).unwrap(), part_before_docs);
+}
+
+#[test]
+fn prepare_publication_validates_pad_stack_template_links() {
+    let fp = read_saved(linked_footprint_doc("header-1x02", "Header 1x02", 2_540_000, 1_200_000).as_bytes()).unwrap();
+    let draft = DraftItem::edit_footprint(&fp).unwrap();
+    let mut session = Session::default();
+
+    // Missing template in both destination and catalog must fail.
+    let err = session
+        .execute(
+            PREPARE_PUBLICATION,
+            &json!({
+                "item": draft,
+                "documents": {"library.json": pad_stack_manifest()},
+                "base_revision": 1
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("Unavailable PadStack"), "unexpected error: {err}");
+
+    // Mismatched drill (1.00 mm template vs 1.20 mm draft pad) in destination must fail.
+    let err = session
+        .execute(
+            PREPARE_PUBLICATION,
+            &json!({
+                "item": draft,
+                "documents": {
+                    "library.json": pad_stack_manifest(),
+                    "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_000_000)
+                },
+                "base_revision": 1
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("does not match referenced pad-stack template"), "unexpected error: {err}");
+
+    // Matching template in destination succeeds for both normal publish and copy.
+    let prepared = session
+        .execute(
+            PREPARE_PUBLICATION,
+            &json!({
+                "item": draft,
+                "documents": {
+                    "library.json": pad_stack_manifest(),
+                    "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_200_000)
+                },
+                "base_revision": 1
+            }),
+        )
+        .unwrap();
+    let docs = prepared["documents"].as_object().unwrap();
+    assert_eq!(docs.len(), 1);
+    assert!(docs.values().next().unwrap().as_str().unwrap().contains(PAD_STACK_TEMPLATE_FORMAT));
+
+    let copied = session
+        .execute(
+            PREPARE_PUBLICATION,
+            &json!({
+                "item": draft,
+                "documents": {
+                    "library.json": pad_stack_manifest(),
+                    "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_200_000)
+                },
+                "copy": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(copied["copy"], json!(true));
+
+    // Destination template conflicting with a different loaded catalog template at the same address must fail.
+    session
+        .execute(
+            LOAD,
+            &json!({
+                "source": "catalog-conflict",
+                "documents": {
+                    "library.json": pad_stack_manifest(),
+                    "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_000_000)
+                }
+            }),
+        )
+        .unwrap();
+    let err = session
+        .execute(
+            PREPARE_PUBLICATION,
+            &json!({
+                "item": draft,
+                "documents": {
+                    "library.json": pad_stack_manifest(),
+                    "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_200_000)
+                },
+                "base_revision": 1
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("Conflicting PadStack"), "unexpected error: {err}");
+
+    // Matching template resolved from the loaded session catalog (absent from destination) succeeds.
+    session
+        .execute(
+            LOAD,
+            &json!({
+                "source": "catalog-conflict",
+                "documents": {
+                    "library.json": pad_stack_manifest(),
+                    "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_200_000)
+                }
+            }),
+        )
+        .unwrap();
+    let other_manifest = json!({
+        "format": "pcbcraft-library/1",
+        "id": "other-lib",
+        "name": "Other Lib",
+        "license": "MIT OR Apache-2.0"
+    })
+    .to_string();
+    let cross_lib = session
+        .execute(
+            PREPARE_PUBLICATION,
+            &json!({
+                "item": draft,
+                "documents": {"library.json": other_manifest},
+                "copy": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(cross_lib["address"]["library"], "other-lib");
+}
+
+#[test]
+fn deleting_component_prunes_orphaned_pad_stack_templates_and_clipboard_prunes_capture() {
+    let mut session = new_project_with_two_resistors();
+    session.execute(LOAD, &json!({"source": "padstack-demo", "documents": demo_library_documents()})).unwrap();
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|s| (s.id(), format!("component-{}", s.component))).collect();
+    assert_eq!(symbols.len(), 2);
+    let rev = session.revision();
+    session
+        .apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({
+                "component": symbols[0].1,
+                "library": "padstack-demo",
+                "definition": "header-1x02",
+                "definition_revision": 1,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let ps_key = ("padstack-demo".to_owned(), "c200h120".to_owned(), 1u32);
+    assert!(session.project().unwrap().pad_stacks.contains_key(&ps_key));
+
+    // Clipboard capture of only the second (unassigned) component must NOT carry the first component's template.
+    let copy_only_second = crate::selection::Selection { symbols: BTreeSet::from([symbols[1].0.clone()]), ..Default::default() };
+    let fragment = crate::clipboard::Fragment::capture(session.project().unwrap(), &copy_only_second).unwrap();
+    assert!(fragment.project.pad_stacks.is_empty(), "captured fragment must prune unreferenced pad_stacks");
+
+    // Deleting the sole component referencing c200h120 r1 (1.20 mm drill) must prune project.pad_stacks in memory.
+    let rev = session.revision();
+    session
+        .apply(
+            crate::DELETE_ITEMS,
+            &json!({
+                "items": {"symbols": [symbols[0].0], "wires": []},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    assert!(session.project().unwrap().pad_stacks.is_empty(), "project.pad_stacks must be pruned after deleting sole referencing component");
+
+    // Replacing the library with a different 1.00 mm c200h120 r1 and assigning it to the remaining component
+    // must succeed immediately without saving and reopening.
+    let replacement_docs = json!({
+        "library.json": pad_stack_manifest(),
+        "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_000_000),
+        "footprints/header-1x02-r1.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 1.0mm", 1, 2_540_000, 1_000_000, 1)
+    });
+    session.execute(LOAD, &json!({"source": "padstack-demo", "documents": replacement_docs})).unwrap();
+    let rev = session.revision();
+    session
+        .apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({
+                "component": symbols[1].1,
+                "library": "padstack-demo",
+                "definition": "header-1x02",
+                "definition_revision": 1,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    assert_eq!(session.project().unwrap().pad_stacks[&ps_key].drill_nm, Some(1_000_000));
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    decode_documents(&docs).unwrap();
+}

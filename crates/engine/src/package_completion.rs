@@ -470,5 +470,6 @@ fn transfer(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal
         packages.definitions.retain(|key, _| used.contains(key));
     }
     Arc::make_mut(&mut next.components).retain(|id, _| !retired.contains(id));
+    next.prune_pad_stacks();
     (next, terminals)
 }

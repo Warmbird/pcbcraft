@@ -234,6 +234,7 @@ impl Fragment {
             .collect();
         let definitions = assignments.values().filter_map(|a| project.assignment_definition(&a.key()).map(|d| (a.key(), d.clone()))).collect();
         fragment.schematic_packages = Arc::new(SchematicPackages { assignments, definitions });
+        fragment.prune_pad_stacks();
         fragment.named_graph = Arc::default();
         fragment.numeric_id_high_water = Some(cursor.saturating_sub(1));
         let anchor = fragment

@@ -82,6 +82,7 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
                 || resolved.symbol != old.symbol
                 || resolved.category != old.category
                 || resolved.footprints != old.footprints
+                || resolved.pad_stacks != old.pad_stacks
             {
                 return Err(invalid("The update changes part semantics or exact dependencies; only a name change is supported."));
             }

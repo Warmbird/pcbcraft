@@ -540,7 +540,8 @@ impl PcbApp {
             }
             let path = self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Missing library registration.")?.path.clone();
             let source = source.to_owned();
-            let generation = self.session.libraries().generation();
+            let catalog = self.session.library_catalog();
+            let generation = catalog.generation();
             let source_for_notice = source.clone();
             let result = self.library_editors.publisher.start(ctx, move |send| {
                 let disk_manifest = pcbcraft_storage::library::publishing::read_manifest(std::path::Path::new(&path))?;
@@ -554,8 +555,11 @@ impl PcbApp {
                 } else {
                     engine::prepare(item, &disk_manifest, latest, base, allow_older)?
                 };
-                // Name the file against disk contents and release the decoded source before writing.
-                let prepared = prepared.in_library(&pcbcraft_storage::library::load(std::path::Path::new(&path))?)?;
+                // Name the file against disk contents, validate linked pad-stack templates,
+                // and release the decoded source before writing.
+                let disk_source = pcbcraft_storage::library::load(std::path::Path::new(&path))?;
+                let prepared = prepared.in_library(&disk_source)?;
+                prepared.validate_pad_stacks(&disk_source, &catalog)?;
                 let request = Request { document, source, path, generation, prepared: Capture::Drawing(prepared) };
                 // Retain retry identity on the UI side before any final record can become visible.
                 send.send(Event::Prepared(request.clone())).map_err(|_| "Publisher owner disconnected before writing.")?;

@@ -678,7 +678,7 @@ impl FootprintDefinition {
             return Err("footprint format does not match its authored pad stack".into());
         }
         let matches_content = match self.format.as_str() {
-            CURRENT_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT | PAD_STACK_TEMPLATE_FORMAT => true,
+            CURRENT_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT => true,
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
                 return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
             }

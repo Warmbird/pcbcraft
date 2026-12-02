@@ -32,10 +32,16 @@
       "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/revision"
     },
     "name": {
-      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/name"
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])"
     },
     "license": {
-      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/license"
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])"
     },
     "source": {
       "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/source"

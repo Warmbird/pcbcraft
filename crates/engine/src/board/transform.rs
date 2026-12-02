@@ -301,6 +301,9 @@ impl Session {
         }
         board.footprints.retain(|f| !ids.contains(&f.id));
         board.reindex_footprints();
+        let used = board.used_package_keys();
+        board.definitions.retain(|key, _| used.contains(key));
+        next.prune_pad_stacks();
         self.change(next)?;
         Ok(())
     }

@@ -101,6 +101,37 @@ class LibrarySchemaTests(unittest.TestCase):
         fp10_validator = self.checks[checker.FORMATS["pcbcraft-footprint/10"]]
         self.assertFalse(fp10_validator.is_valid({**fp19_record, "format": "pcbcraft-footprint/10"}), "footprint/10 forbids pad_stack_template")
 
+    def test_pad_stack_name_and_license_bounds_match_engine(self):
+        validator = self.checks[checker.FORMATS["pcbcraft-pad-stack/1"]]
+        base = {
+            "format": "pcbcraft-pad-stack/1",
+            "library": "padstack-demo",
+            "id": "c200h120",
+            "revision": 1,
+            "name": "Circular pad",
+            "license": "MIT",
+            "source": {"kind": "original", "reference": "Example", "locator": "fixture"},
+            "width_nm": 2000000,
+            "height_nm": 2000000,
+            "shape": "circle",
+            "copper": "all_copper",
+            "drill_nm": 1200000,
+        }
+        self.assertTrue(validator.is_valid({**base, "name": "A"}))
+        self.assertTrue(validator.is_valid({**base, "name": "N" * 64}))
+        self.assertFalse(validator.is_valid({**base, "name": "N" * 65}))
+        self.assertFalse(validator.is_valid({**base, "name": "N" * 200}))
+        self.assertFalse(validator.is_valid({**base, "name": " c200"}))
+        self.assertFalse(validator.is_valid({**base, "name": "c200 "}))
+        self.assertFalse(validator.is_valid({**base, "name": ""}))
+        self.assertTrue(validator.is_valid({**base, "license": "L"}))
+        self.assertTrue(validator.is_valid({**base, "license": "L" * 128}))
+        self.assertFalse(validator.is_valid({**base, "license": "L" * 129}))
+        self.assertFalse(validator.is_valid({**base, "license": "L" * 200}))
+        self.assertFalse(validator.is_valid({**base, "license": " MIT"}))
+        self.assertFalse(validator.is_valid({**base, "license": "MIT "}))
+        self.assertFalse(validator.is_valid({**base, "license": ""}))
+
     def test_part_keeps_drawing_manufacturer_and_instance_ownership_separate(self):
         validator = self.checks[checker.FORMATS["pcbcraft-part/1"]]
         validator.validate(self.part)

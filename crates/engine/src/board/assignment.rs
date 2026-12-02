@@ -406,20 +406,7 @@ impl Session {
             let used: std::collections::BTreeSet<_> = packages.assignments.values().map(Assignment::key).collect();
             packages.definitions.retain(|key, _| used.contains(key));
         }
-        if !next.pad_stacks.is_empty() {
-            let mut used_pad_stacks: std::collections::BTreeSet<_> = next
-                .board
-                .definitions
-                .values()
-                .chain(next.schematic_packages.definitions.values())
-                .flat_map(|def| def.pad_stack_template_refs())
-                .map(|r| (r.library, r.id, r.revision))
-                .collect();
-            for part in next.components.values().filter_map(|c| c.part.as_ref()) {
-                used_pad_stacks.extend(part.resolved.pad_stacks.keys().cloned());
-            }
-            Arc::make_mut(&mut next.pad_stacks).retain(|key, _| used_pad_stacks.contains(key));
-        }
+        next.prune_pad_stacks();
         // Schematic-only choices are written into the project document. With an accepted
         // baseline keep checking the full dependency closure and all document budgets.
         if next.board_target().is_none() || next.board.baseline.is_some() {

@@ -78,6 +78,7 @@ struct FootprintUpdate<'a> {
     assignment: &'a crate::board::assignment::Assignment,
     pinned: &'a crate::board::definition::FootprintDefinition,
     candidate: std::sync::Arc<crate::board::definition::FootprintDefinition>,
+    pad_stacks: BTreeMap<crate::board::definition::Key, std::sync::Arc<crate::library::parts::PadStackTemplate>>,
     root: Key,
     latest: &'a Key,
     digest: Value,
@@ -91,7 +92,13 @@ impl FootprintUpdate<'_> {
     /// nets differ requires a fresh preview even when those counters match.
     fn acceptance(&self, project: &Project, catalog: &Catalog, revision: u64, delta: &footprint_delta::Delta<'_>) -> String {
         use sha2::{Digest, Sha256};
-        let dependency_digest = self.native.map(|(part, _)| super::part_digest(part));
+        let dependency_digest = self.native.map(|(part, _)| super::part_digest(part)).or_else(|| {
+            (!self.pad_stacks.is_empty()).then(|| {
+                let pad_stacks: BTreeMap<_, _> =
+                    self.pad_stacks.iter().map(|(key, template)| (format!("{}/{}@r{}", key.0, key.1, key.2), template.as_ref())).collect();
+                format!("{:x}", Sha256::digest(json!(pad_stacks).to_string().as_bytes()))
+            })
+        });
         let value = json!([
             "footprint-review",
             project.id(),
@@ -150,23 +157,22 @@ fn footprint_update<'a>(project: &'a Project, catalog: &'a Catalog, params: &Val
         let reason = diagnostic.as_deref().unwrap_or("No unambiguous newer revision is loaded");
         return Err(CommandError::Unavailable(format!("{status}: {reason}")));
     };
-    let (candidate, native) = if let Some(package) = package {
+    let (candidate, pad_stacks, native) = if let Some(package) = package {
         let part = catalog
             .resolve_part(&Reference { library: latest.library.clone(), id: latest.id.clone(), revision: latest.revision })
             .map_err(CommandError::Unavailable)?;
         let candidate = part.footprints.get(package).cloned().ok_or_else(|| invalid("Newer part revision does not contain the selected package"))?;
-        (candidate, Some((part, package)))
+        (candidate, part.pad_stacks.clone(), Some((part, package)))
     } else {
-        (
-            catalog
-                .item(latest)
-                .map_err(CommandError::Unavailable)?
-                .footprint()
-                .ok_or_else(|| invalid("Newer revision has no footprint geometry"))?,
-            None,
-        )
+        let candidate = catalog
+            .item(latest)
+            .map_err(CommandError::Unavailable)?
+            .footprint()
+            .ok_or_else(|| invalid("Newer revision has no footprint geometry"))?;
+        let pad_stacks = catalog.resolve_footprint_pad_stacks(&candidate).map_err(CommandError::Unavailable)?;
+        (candidate, pad_stacks, None)
     };
-    Ok(FootprintUpdate { board: target.board, instance, placement, assignment, pinned, candidate, root, latest, digest, native })
+    Ok(FootprintUpdate { board: target.board, instance, placement, assignment, pinned, candidate, pad_stacks, root, latest, digest, native })
 }
 
 /// Present the same discovery fields for every update root without computing any geometry.
@@ -199,6 +205,28 @@ fn revision_details<'a>(inventory: &Inventory, pinned: &super::Item, catalog: &'
                 if dependency_conflict.is_some() {
                     return Ok(Value::Null);
                 }
+            } else if let Some(footprint) = item.footprint() {
+                let dependency_conflict = pinned_pad_stack_conflict(inventory, catalog, &footprint);
+                if let Some(error) = &dependency_conflict {
+                    status = "Conflict";
+                    diagnostics.push(error.clone());
+                }
+                if let Err(error) = catalog.resolve_footprint_pad_stacks(&footprint) {
+                    if footprint.pad_stack_template_refs().iter().any(|reference| {
+                        catalog.conflicting(&Key {
+                            library: reference.library.clone(),
+                            kind: Kind::PadStack,
+                            id: reference.id.clone(),
+                            revision: reference.revision,
+                        })
+                    }) {
+                        status = "Conflict";
+                    }
+                    return Err(error);
+                }
+                if dependency_conflict.is_some() {
+                    return Ok(Value::Null);
+                }
             }
             Ok(item.inspect()["digest"].clone())
         });
@@ -219,6 +247,21 @@ fn latest_key<'a>(pinned: &Key, catalog: &'a Catalog) -> Option<&'a Key> {
     let first = Key { revision: 0, ..pinned.clone() };
     let last = Key { revision: u32::MAX, ..pinned.clone() };
     catalog.index.range(first..=last).next_back().map(|(key, _)| key)
+}
+
+/// Identify changed content at an exact pad-stack address shared by `footprint` and the saved project.
+fn pinned_pad_stack_conflict(inventory: &Inventory, catalog: &Catalog, footprint: &crate::board::definition::FootprintDefinition) -> Option<String> {
+    footprint.pad_stack_template_refs().into_iter().find_map(|reference| {
+        let key = Key { library: reference.library, kind: Kind::PadStack, id: reference.id, revision: reference.revision };
+        let pinned = inventory.item(&key)?;
+        let conflicts = if catalog.conflicting(&key) {
+            true
+        } else {
+            let loaded = catalog.item(&key).ok()?;
+            pinned.canonical != loaded.canonical
+        };
+        conflicts.then(|| format!("Pinned {:?} {}/{} r{} conflicts with its loaded immutable address.", key.kind, key.library, key.id, key.revision))
+    })
 }
 
 /// Identify changed content at an exact address shared by this candidate and the saved project.
@@ -242,5 +285,17 @@ fn pinned_dependency_conflict(inventory: &Inventory, catalog: &Catalog, part: &P
                 }
             };
             conflicts.then(|| format!("Pinned {kind:?} {}/{} r{} conflicts with its loaded immutable address.", key.library, key.id, key.revision))
+        })
+        .or_else(|| {
+            part.packages.values().find_map(|package| {
+                let key = Key {
+                    library: package.footprint.library.clone(),
+                    kind: Kind::Footprint,
+                    id: package.footprint.id.clone(),
+                    revision: package.footprint.revision,
+                };
+                let footprint = catalog.item(&key).ok()?.footprint()?;
+                pinned_pad_stack_conflict(inventory, catalog, &footprint)
+            })
         })
 }

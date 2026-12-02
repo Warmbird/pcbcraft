@@ -3661,7 +3661,30 @@ impl Project {
             Arc::make_mut(&mut self.schematic_packages).remove_component(id);
             Arc::make_mut(&mut self.board).remove_component(id, component.as_ref());
         }
+        self.prune_pad_stacks();
         Ok(())
+    }
+
+    /// Retain only pinned pad-stack templates still referenced by live board packages,
+    /// accepted board history, schematic package choices, or native part selections.
+    pub(crate) fn prune_pad_stacks(&mut self) {
+        if self.pad_stacks.is_empty() {
+            return;
+        }
+        let used_board = self.board.used_package_keys();
+        let used_schematic: std::collections::BTreeSet<_> =
+            self.schematic_packages.assignments.values().map(board::assignment::Assignment::key).collect();
+        let mut used: std::collections::BTreeSet<board::definition::Key> = used_board
+            .iter()
+            .filter_map(|key| self.board.definitions.get(key))
+            .chain(used_schematic.iter().filter_map(|key| self.schematic_packages.definitions.get(key)))
+            .flat_map(|def| def.pad_stack_template_refs())
+            .map(|r| (r.library, r.id, r.revision))
+            .collect();
+        for part in self.components.values().filter_map(|c| c.part.as_ref()) {
+            used.extend(part.resolved.pad_stacks.keys().cloned());
+        }
+        Arc::make_mut(&mut self.pad_stacks).retain(|key, _| used.contains(key));
     }
 
     /// Return the owning component's reference, or empty text for a foreign placement.

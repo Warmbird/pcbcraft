@@ -564,6 +564,8 @@ impl Board {
         self.footprints[index] = next;
         self.definitions.insert(definition.key(), definition);
         self.assignments.insert(id, assignment);
+        let used = self.used_package_keys();
+        self.definitions.retain(|key, _| used.contains(key));
         Ok(())
     }
     /// Append a placement after setup, identity, mapping shape and definition checks.

@@ -222,10 +222,17 @@ impl Session {
                 return Err(CommandError::InvalidParams("Remove the physical footprint before clearing its package choice.".into()));
             }
             if candidate.board_target().is_some() {
-                Arc::make_mut(&mut candidate.board).assignments.remove(&id);
+                let board = Arc::make_mut(&mut candidate.board);
+                board.assignments.remove(&id);
+                let used = board.used_package_keys();
+                board.definitions.retain(|key, _| used.contains(key));
             } else {
-                Arc::make_mut(&mut candidate.schematic_packages).assignments.remove(&id);
+                let packages = Arc::make_mut(&mut candidate.schematic_packages);
+                packages.assignments.remove(&id);
+                let used: std::collections::BTreeSet<_> = packages.assignments.values().map(Assignment::key).collect();
+                packages.definitions.retain(|key, _| used.contains(key));
             }
+            candidate.prune_pad_stacks();
             self.project = Some(Arc::new(candidate));
             return Ok(());
         };

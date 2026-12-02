@@ -213,6 +213,15 @@ impl FootprintRevisionJob {
         let assignment = Assignment { component: update.instance.ordinal, library, definition, definition_revision, mapping, unconnected_pads };
         let selection = native_selection(&update, &assignment)?;
         let mut candidate = project.clone();
+        for (template_key, template) in &update.pad_stacks {
+            if candidate.pad_stacks.get(template_key).is_some_and(|existing| existing != template) {
+                return Err(invalid(format!(
+                    "Pad-stack template {}/{} r{} conflicts with the project's pinned content.",
+                    template_key.0, template_key.1, template_key.2
+                )));
+            }
+            Arc::make_mut(&mut candidate.pad_stacks).insert(template_key.clone(), Arc::clone(template));
+        }
         if let Some(selection) = selection {
             Arc::make_mut(&mut candidate.components)
                 .get_mut(&assignment.component)
@@ -220,6 +229,7 @@ impl FootprintRevisionJob {
                 .part = Some(selection);
         }
         Arc::make_mut(&mut candidate.board).replace_reviewed_footprint(assignment, update.candidate).map_err(CommandError::InvalidParams)?;
+        candidate.prune_pad_stacks();
         if let Some(baseline) = &candidate.board.baseline {
             baseline.validate_assets(&candidate).map_err(CommandError::InvalidParams)?;
         }
