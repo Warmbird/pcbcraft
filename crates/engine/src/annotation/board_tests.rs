@@ -399,7 +399,7 @@ fn read_only_session_previews_board_annotation_and_refuses_apply() {
 fn board_options_match_schema_for_integral_decimals_and_prefix_names() {
     let schema = options::schema();
     assert_eq!(schema["properties"]["prefix_starts"]["propertyNames"], json!({"minLength":1,"maxLength":4,"not":{"pattern":"[^A-Z]"}}));
-    assert_eq!(schema["if"], json!({"required":["source"]}));
+    assert_eq!(schema["properties"]["prefix_starts"]["maxProperties"], 64);
 
     let mut session = fixture(&[Some((0, 0))]);
     let sheet = session.project().unwrap().sheet_target().id();
