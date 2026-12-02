@@ -187,7 +187,7 @@ its position. Two runs on one revision return identical bytes.
 
 In the desktop editor, live MCP `schematic.run_erc` (including assistant chat
 calls) is validated on the editor thread and then evaluated on a background
-worker, so editor input stays responsive; the reply arrives when the worker
+worker; the editor polls for completion and the reply arrives when the worker
 finishes. Only one live run may be in flight: another request is refused with
 `busy`. If the project changes (an edit, Undo, Redo, close or reopen) before the
 run finishes, the request fails with `stale_revision` and `current_revision`. If

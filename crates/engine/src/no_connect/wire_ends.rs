@@ -218,31 +218,32 @@ impl Project {
                     continue;
                 }
                 let Some(wire) = owners.get(&id) else { continue };
-                let target = WireTarget { junction: format!("junction-{id}") };
-                let appearance = WireAppearance { sheet: sheet.target, wire: wire.clone(), at };
-                let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
-                if marked {
-                    report.total_markers += 1;
-                    if report.markers.len() + report.wire_markers.len() < MAX_FINDINGS {
-                        report.wire_markers.push(WireMarker {
-                            target: target.clone(),
-                            appearance: appearance.clone(),
-                            issues: rule.into_iter().collect(),
-                        });
-                    }
-                }
-                if let Some(rule) = rule {
-                    report.total_findings += 1;
-                    if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
-                        report.wire_findings.push(WireFinding {
-                            key: format!("{rule}/{}", target.junction),
-                            rule,
-                            severity: if marked { "error" } else { "warning" },
-                            target,
-                            appearance,
-                        });
-                    }
-                }
+                report.wire_end(id, marked, free, WireAppearance { sheet: sheet.target, wire: wire.clone(), at });
+            }
+        }
+    }
+}
+
+impl Report {
+    pub(crate) fn wire_end(&mut self, id: u64, marked: bool, free: bool, appearance: WireAppearance) {
+        let target = WireTarget { junction: format!("junction-{id}") };
+        let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
+        if marked {
+            self.total_markers += 1;
+            if self.markers.len() + self.wire_markers.len() < MAX_FINDINGS {
+                self.wire_markers.push(WireMarker { target: target.clone(), appearance: appearance.clone(), issues: rule.into_iter().collect() });
+            }
+        }
+        if let Some(rule) = rule {
+            self.total_findings += 1;
+            if self.findings.len() + self.wire_findings.len() < MAX_FINDINGS {
+                self.wire_findings.push(WireFinding {
+                    key: format!("{rule}/{}", target.junction),
+                    rule,
+                    severity: if marked { "error" } else { "warning" },
+                    target,
+                    appearance,
+                });
             }
         }
     }

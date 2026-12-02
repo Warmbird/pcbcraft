@@ -10,17 +10,14 @@
 
 use crate::{
     CommandError, Project, Session, SheetTarget, no_connect,
-    schematic::{ElectricalType, Point, WireEndpoint},
+    schematic::{ElectricalType, Point},
 };
+mod floating;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Bound,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -34,33 +31,48 @@ pub struct Rule {
     pub id: &'static str,
     /// Plain label for reports and the editor.
     pub title: &'static str,
-    evaluate: fn(&Project, u64, &no_connect::PinConnectivity) -> RuleResult,
+    kind: RuleKind,
+}
+
+#[derive(Clone, Copy)]
+enum RuleKind {
+    NoConnect,
+    ConnectedPin,
+    Floating(ObjectKind),
+}
+
+impl RuleKind {
+    fn evaluate(self, project: &Project, revision: u64, connectivity: &no_connect::PinConnectivity) -> RuleResult {
+        match self {
+            Self::NoConnect => no_connect_rule(project, revision, connectivity),
+            Self::ConnectedPin => no_connect_pin_connected_rule(project, revision, connectivity),
+            Self::Floating(kind) => floating::synchronous(project, revision, kind),
+        }
+    }
 }
 
 impl Rule {
     /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        (self.evaluate)(project, revision, &no_connect::PinConnectivity::collect(project))
+        self.kind.evaluate(project, revision, &no_connect::PinConnectivity::collect(project))
     }
 }
 
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
-pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
+pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", kind: RuleKind::NoConnect };
 
 /// Pin of effective type `no_connect` connected to any net (wire, stub, label or direct contact).
-pub const NO_CONNECT_PIN_CONNECTED: Rule =
-    Rule { id: "no_connect_pin_connected", title: "Connected no-connect pins", evaluate: no_connect_pin_connected_rule };
+pub const NO_CONNECT_PIN_CONNECTED: Rule = Rule { id: "no_connect_pin_connected", title: "Connected no-connect pins", kind: RuleKind::ConnectedPin };
 
-/// Wire whose connected wire network touches no pin, power object, net label or sheet interface.
-pub const FLOATING_WIRE: Rule = Rule { id: "floating_wire", title: "Floating wires", evaluate: floating_wire_rule };
+/// Wire networks that never reach a symbol pin or an electrical interface.
+pub const FLOATING_WIRE: Rule = Rule { id: "floating_wire", title: "Floating wires", kind: RuleKind::Floating(ObjectKind::Wire) };
+/// Local and global labels without a physical contact on this sheet.
+pub const FLOATING_NET_LABEL: Rule = Rule { id: "floating_net_label", title: "Floating net labels", kind: RuleKind::Floating(ObjectKind::NetLabel) };
+/// Power terminals without a wire, non-power pin, label or sheet interface.
+pub const FLOATING_POWER_OBJECT: Rule =
+    Rule { id: "floating_power_object", title: "Floating power objects", kind: RuleKind::Floating(ObjectKind::PowerObject) };
 
-/// Local or global net label touching no wire, symbol pin, hierarchical label or sheet pin.
-pub const FLOATING_NET_LABEL: Rule = Rule { id: "floating_net_label", title: "Floating net labels", evaluate: floating_net_label_rule };
-
-/// Power symbol whose power terminal touches no wire, non-power pin, net label or sheet interface.
-pub const FLOATING_POWER_OBJECT: Rule = Rule { id: "floating_power_object", title: "Floating power objects", evaluate: floating_power_object_rule };
-
-/// The registry, in evaluation and report order. Later rules append here.
+/// The registry, in evaluation and report order.
 static RULES: &[Rule] = &[NO_CONNECT, NO_CONNECT_PIN_CONNECTED, FLOATING_WIRE, FLOATING_NET_LABEL, FLOATING_POWER_OBJECT];
 
 /// Every registered rule, in the order a run evaluates and reports them.
@@ -81,25 +93,34 @@ fn no_connect_pin_connected_part(
     findings: &mut Vec<no_connect::Finding>,
     total_findings: &mut usize,
 ) -> usize {
-    let pin_choices = project.pin_functions.owner(part.ordinal);
     let pins = part.definition.pins();
     for pin in pins {
-        if crate::pin_functions::effective(pin_choices, pin).1 == ElectricalType::NoConnect && connectivity.connected(part.ordinal, &pin.number, true)
-        {
-            *total_findings += 1;
-            if findings.len() < no_connect::MAX_FINDINGS {
-                let target = no_connect::Target { part: part.id(), terminal: pin.number.clone() };
-                findings.push(no_connect::Finding {
-                    key: format!("{}/{}/{}", NO_CONNECT_PIN_CONNECTED.id, target.part, target.terminal),
-                    rule: NO_CONNECT_PIN_CONNECTED.id,
-                    severity: "error",
-                    appearances: connectivity.appearances(project, part.ordinal, &pin.number),
-                    target,
-                });
-            }
-        }
+        connected_pin(project, part, pin, connectivity, findings, total_findings);
     }
     pins.len()
+}
+
+fn connected_pin(
+    project: &Project,
+    part: &crate::PartInstance,
+    pin: &crate::schematic::PinDefinition,
+    connectivity: &no_connect::PinConnectivity,
+    findings: &mut Vec<no_connect::Finding>,
+    total_findings: &mut usize,
+) {
+    if project.effective_pin(part, pin).1 == ElectricalType::NoConnect && connectivity.connected(part.ordinal, &pin.number, true) {
+        *total_findings += 1;
+        if findings.len() < no_connect::MAX_FINDINGS {
+            let target = no_connect::Target { part: part.id(), terminal: pin.number.clone() };
+            findings.push(no_connect::Finding {
+                key: format!("{}/{}/{}", NO_CONNECT_PIN_CONNECTED.id, target.part, target.terminal),
+                rule: NO_CONNECT_PIN_CONNECTED.id,
+                severity: "error",
+                appearances: connectivity.appearances(project, part.ordinal, &pin.number),
+                target,
+            });
+        }
+    }
 }
 
 /// Report every placed pin whose effective electrical type is `no_connect` and that is connected
@@ -115,221 +136,6 @@ fn no_connect_pin_connected_rule(project: &Project, revision: u64, connectivity:
     RuleResult::PinFindings(PinFindingsReport { project: project.id(), revision, findings, total_findings, truncated })
 }
 
-/// Report every wire whose connected wire network touches no symbol pin, power object,
-/// net label, hierarchical label or sheet pin. No-connect markers never suppress this warning.
-fn floating_wire_rule(project: &Project, revision: u64, _: &no_connect::PinConnectivity) -> RuleResult {
-    let graph = project.borrowed_electrical_connectivity();
-    let connected_endpoints: BTreeSet<_> =
-        (0..graph.nets.len()).filter(|&index| graph.has_electrical_connection(index)).flat_map(|index| graph.endpoints(index)).collect();
-    let mut findings = Vec::new();
-    let mut total_findings = 0;
-    for sheet in project.sheets() {
-        let Some(view) = project.for_sheet(sheet.target) else { continue };
-        for wire in view.wires() {
-            if !connected_endpoints.contains(&wire.endpoints()[0]) {
-                total_findings += 1;
-                if findings.len() < no_connect::MAX_FINDINGS {
-                    let object = wire.id();
-                    let at = view
-                        .wire_path(wire)
-                        .first()
-                        .copied()
-                        .or_else(|| view.endpoint_position(wire.endpoints()[0]))
-                        .unwrap_or(Point { x_nm: 0, y_nm: 0 });
-                    findings.push(ObjectFinding {
-                        key: format!("{}/{object}", FLOATING_WIRE.id),
-                        rule: FLOATING_WIRE.id,
-                        severity: "warning",
-                        object,
-                        kind: ObjectKind::Wire,
-                        sheet: sheet.target,
-                        at,
-                    });
-                }
-            }
-        }
-    }
-    let truncated = total_findings > findings.len();
-    RuleResult::ObjectFindings(ObjectFindingsReport { project: project.id(), revision, findings, total_findings, truncated })
-}
-
-/// Exact point contacts on one sheet's drawn wire paths. Keys are (row, interval start),
-/// where the row is the fixed coordinate of a horizontal or vertical segment.
-#[derive(Default)]
-struct WireContacts {
-    horizontal: BTreeMap<(i64, i64), i64>,
-    vertical: BTreeMap<(i64, i64), i64>,
-}
-
-impl WireContacts {
-    /// Index the closed segments once, including the first point of a one-point route.
-    /// Store prefix maximum ends per row so overlapping or nested intervals need one lookup.
-    fn from_paths(paths: impl IntoIterator<Item = Vec<Point>>) -> Self {
-        let mut index = Self::default();
-        let mut add = |a: Point, b: Point| {
-            if a.y_nm == b.y_nm {
-                add_interval(&mut index.horizontal, a.y_nm, a.x_nm, b.x_nm);
-            }
-            if a.x_nm == b.x_nm {
-                add_interval(&mut index.vertical, a.x_nm, a.y_nm, b.y_nm);
-            }
-        };
-        for path in paths {
-            if let Some(&first) = path.first() {
-                add(first, first);
-            }
-            for ends in path.windows(2) {
-                add(ends[0], ends[1]);
-            }
-        }
-        for intervals in [&mut index.horizontal, &mut index.vertical] {
-            let mut row = None;
-            let mut end = i64::MIN;
-            for (&(fixed, _), value) in intervals {
-                if row != Some(fixed) {
-                    row = Some(fixed);
-                    end = i64::MIN;
-                }
-                end = end.max(*value);
-                *value = end;
-            }
-        }
-        index
-    }
-
-    /// A corner, overlapping path or reversed leg is still one contact. Never scan other rows.
-    fn contains(&self, at: Point) -> bool {
-        let on_row = |intervals: &BTreeMap<(i64, i64), i64>, row, at| {
-            intervals.range((row, i64::MIN)..=(row, at)).next_back().is_some_and(|(_, &end)| at <= end)
-        };
-        on_row(&self.horizontal, at.y_nm, at.x_nm) || on_row(&self.vertical, at.x_nm, at.y_nm)
-    }
-}
-
-/// Insert the largest end for this row/start; shorter duplicates cannot add contacts.
-fn add_interval(intervals: &mut BTreeMap<(i64, i64), i64>, row: i64, a: i64, b: i64) {
-    let end = a.max(b);
-    intervals.entry((row, a.min(b))).and_modify(|old| *old = (*old).max(end)).or_insert(end);
-}
-
-/// Report every local or global net label that touches no wire, symbol pin, hierarchical label
-/// or sheet pin on its sheet. Matching another floating label by name never clears this warning.
-fn floating_net_label_rule(project: &Project, revision: u64, _: &no_connect::PinConnectivity) -> RuleResult {
-    let mut findings = Vec::new();
-    let mut total_findings = 0;
-    for sheet in project.sheets() {
-        let Some(view) = project.for_sheet(sheet.target) else { continue };
-        if view.net_labels().is_empty() {
-            continue;
-        }
-        let wire_endpoints: BTreeSet<u64> = view
-            .wires()
-            .iter()
-            .flat_map(|wire| wire.endpoints())
-            .filter_map(|end| match end {
-                WireEndpoint::NetLabel(id) => Some(id),
-                _ => None,
-            })
-            .collect();
-        let routes = WireContacts::from_paths(view.wires().iter().map(|wire| view.wire_path(wire)));
-        let contacts: BTreeSet<(i64, i64)> = view
-            .symbols()
-            .iter()
-            .flat_map(|symbol| symbol.pins())
-            .chain(view.hierarchical_labels().iter().map(|label| label.at))
-            .chain(view.sheet_symbols().iter().flat_map(|block| view.sheet_pins(block).map(|pin| pin.at)))
-            .map(|at| (at.x_nm, at.y_nm))
-            .collect();
-        let mut labels: Vec<_> = view.net_labels().iter().collect();
-        labels.sort_by_key(|label| label.id);
-        for label in labels {
-            let connected = wire_endpoints.contains(&label.id) || contacts.contains(&(label.at.x_nm, label.at.y_nm)) || routes.contains(label.at);
-            if !connected {
-                total_findings += 1;
-                if findings.len() < no_connect::MAX_FINDINGS {
-                    let object = label.object_id();
-                    findings.push(ObjectFinding {
-                        key: format!("{}/{object}", FLOATING_NET_LABEL.id),
-                        rule: FLOATING_NET_LABEL.id,
-                        severity: "warning",
-                        object,
-                        kind: ObjectKind::NetLabel,
-                        sheet: sheet.target,
-                        at: label.at,
-                    });
-                }
-            }
-        }
-    }
-    let truncated = total_findings > findings.len();
-    RuleResult::ObjectFindings(ObjectFindingsReport { project: project.id(), revision, findings, total_findings, truncated })
-}
-
-/// Report every placed power symbol whose power terminal touches no wire, non-power symbol pin,
-/// net label, hierarchical label or sheet pin on its sheet. Matching another floating power
-/// symbol by global net name or marking it no-connect never clears this warning.
-fn floating_power_object_rule(project: &Project, revision: u64, _: &no_connect::PinConnectivity) -> RuleResult {
-    let mut findings = Vec::new();
-    let mut total_findings = 0;
-    for sheet in project.sheets() {
-        let Some(view) = project.for_sheet(sheet.target) else { continue };
-        let mut power_symbols: Vec<_> = view
-            .symbols()
-            .iter()
-            .filter_map(|symbol| {
-                let number = symbol.definition.power_terminal()?;
-                let index = symbol.unit_definition().pin_index(number)?;
-                let terminal = *symbol.terminals().get(index)?;
-                let at = *symbol.pins().get(index)?;
-                Some((symbol.ordinal, symbol.id(), terminal, at))
-            })
-            .collect();
-        if power_symbols.is_empty() {
-            continue;
-        }
-        power_symbols.sort_by_key(|(ordinal, _, _, _)| *ordinal);
-        let wire_terminals: BTreeSet<_> = view
-            .wires()
-            .iter()
-            .flat_map(|wire| wire.endpoints())
-            .filter_map(|end| match end {
-                WireEndpoint::Terminal(terminal) => Some(terminal),
-                _ => None,
-            })
-            .collect();
-        let routes = WireContacts::from_paths(view.wires().iter().map(|wire| view.wire_path(wire)));
-        let contacts: BTreeSet<(i64, i64)> = view
-            .symbols()
-            .iter()
-            .filter(|symbol| symbol.definition.power_terminal().is_none())
-            .flat_map(|symbol| symbol.pins())
-            .chain(view.net_labels().iter().map(|label| label.at))
-            .chain(view.hierarchical_labels().iter().map(|label| label.at))
-            .chain(view.sheet_symbols().iter().flat_map(|block| view.sheet_pins(block).map(|pin| pin.at)))
-            .map(|at| (at.x_nm, at.y_nm))
-            .collect();
-        for (_, object, terminal, at) in power_symbols {
-            let connected = wire_terminals.contains(&terminal) || contacts.contains(&(at.x_nm, at.y_nm)) || routes.contains(at);
-            if !connected {
-                total_findings += 1;
-                if findings.len() < no_connect::MAX_FINDINGS {
-                    findings.push(ObjectFinding {
-                        key: format!("{}/{object}", FLOATING_POWER_OBJECT.id),
-                        rule: FLOATING_POWER_OBJECT.id,
-                        severity: "warning",
-                        object,
-                        kind: ObjectKind::PowerObject,
-                        sheet: sheet.target,
-                        at,
-                    });
-                }
-            }
-        }
-    }
-    let truncated = total_findings > findings.len();
-    RuleResult::ObjectFindings(ObjectFindingsReport { project: project.id(), revision, findings, total_findings, truncated })
-}
-
 /// The kind of schematic object addressed by an object-level ERC finding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -339,7 +145,7 @@ pub enum ObjectKind {
     PowerObject,
 }
 
-/// One object-addressed ERC finding, keyed by `<rule>/<object>` with its sheet and position.
+/// A stable object key with the source sheet and editor reveal position.
 #[derive(Clone, Debug, Serialize)]
 pub struct ObjectFinding {
     pub key: String,
@@ -351,7 +157,7 @@ pub struct ObjectFinding {
     pub at: Point,
 }
 
-/// Bounded object-addressed findings from a single ERC rule on one project snapshot.
+/// Bounded details and an exact count on one revision.
 #[derive(Clone, Debug, Serialize)]
 pub struct ObjectFindingsReport {
     pub project: uuid::Uuid,
@@ -535,256 +341,8 @@ impl ErcProgress {
     }
 }
 
-enum RuleEvalState {
-    NoConnect { next: Option<u64>, done: usize, report: no_connect::Report },
-    NoConnectPinConnected { next: Option<u64>, done: usize, findings: Vec<no_connect::Finding>, total_findings: usize },
-    Direct,
-}
-
-enum Phase {
-    PrepareGraph,
-    IndexUnits { next: Option<(u64, String)>, done: usize },
-    EvalRule { index: usize, state: RuleEvalState },
-    Done,
-}
-
-/// Resumable, cancellable ERC evaluation over one immutable project snapshot.
-/// Uses the same per-part rule evaluators as [`run`], so batched and synchronous runs produce
-/// byte-identical reports without touching session state until explicitly published.
-pub struct ErcJob {
-    source: ErcSource,
-    phase: Phase,
-    connectivity: Option<no_connect::PinConnectivity>,
-    results: Vec<RuleRun>,
-    report: Option<Report>,
-    rule_pin_visits: usize,
-    total_units: usize,
-    total_components: usize,
-}
-
-impl ErcJob {
-    fn new(source: ErcSource) -> Self {
-        let total_units = source.snapshot.units.len();
-        let total_components = source.snapshot.components.len();
-        Self {
-            source,
-            phase: Phase::PrepareGraph,
-            connectivity: None,
-            results: Vec::with_capacity(RULES.len()),
-            report: None,
-            rule_pin_visits: 0,
-            total_units,
-            total_components,
-        }
-    }
-
-    /// Initialize resumable evaluation state for the registered rule at `index`.
-    fn rule_state(project: &Project, revision: u64, index: usize) -> RuleEvalState {
-        let rule = &RULES[index];
-        if rule.id == NO_CONNECT.id {
-            RuleEvalState::NoConnect { next: None, done: 0, report: project.empty_no_connect_report(revision) }
-        } else if rule.id == NO_CONNECT_PIN_CONNECTED.id {
-            RuleEvalState::NoConnectPinConnected { next: None, done: 0, findings: Vec::new(), total_findings: 0 }
-        } else {
-            RuleEvalState::Direct
-        }
-    }
-
-    /// Transition to the next registered rule or finalize the combined ERC report.
-    fn advance_rule(&mut self, next_index: usize) {
-        if next_index < RULES.len() {
-            let state = Self::rule_state(&self.source.snapshot, self.source.revision, next_index);
-            self.phase = Phase::EvalRule { index: next_index, state };
-        } else {
-            let rules = std::mem::take(&mut self.results);
-            let total_findings = rules.iter().map(|run| run.total_findings).sum();
-            self.report = Some(Report { project: self.source.snapshot.id(), revision: self.source.revision, rules, total_findings });
-            self.phase = Phase::Done;
-        }
-    }
-
-    /// Captured snapshot authority for staleness checks while work is in flight.
-    pub fn source(&self) -> &ErcSource {
-        &self.source
-    }
-
-    /// Total pin visits performed so far across index construction and rule checks.
-    pub fn pin_visits(&self) -> usize {
-        self.connectivity.as_ref().map_or(0, no_connect::PinConnectivity::pin_visits) + self.rule_pin_visits
-    }
-
-    /// Current bounded stage progress.
-    pub fn progress(&self) -> ErcProgress {
-        let total = 1 + self.total_units + self.total_components * RULES.len();
-        let (stage, completed) = match &self.phase {
-            Phase::PrepareGraph => ("Building electrical graph", 0),
-            Phase::IndexUnits { done, .. } => ("Indexing placed pins", 1 + *done),
-            Phase::EvalRule { index, state } => {
-                let done = match state {
-                    RuleEvalState::NoConnect { done, .. } | RuleEvalState::NoConnectPinConnected { done, .. } => *done,
-                    RuleEvalState::Direct => 0,
-                };
-                (RULES[*index].title, 1 + self.total_units + index * self.total_components + done)
-            }
-            Phase::Done => ("Done", total),
-        };
-        ErcProgress { revision: self.source.revision, stage, completed: completed.min(total), total }
-    }
-
-    /// Advance by at most `budget` unit/pin work items; returns `true` when the report is ready.
-    pub fn step(&mut self, budget: usize) -> bool {
-        let budget = budget.max(1);
-        let mut spent = 0usize;
-        loop {
-            match &mut self.phase {
-                Phase::PrepareGraph => {
-                    self.connectivity = Some(no_connect::PinConnectivity::prepare(&self.source.snapshot));
-                    self.phase = Phase::IndexUnits { next: None, done: 0 };
-                    spent += 1;
-                    if spent >= budget {
-                        return false;
-                    }
-                }
-                Phase::IndexUnits { next, done } => {
-                    let Some(connectivity) = self.connectivity.as_mut() else {
-                        self.phase = Phase::PrepareGraph;
-                        continue;
-                    };
-                    let project = &self.source.snapshot;
-                    let start = match next.as_ref() {
-                        None => Bound::Unbounded,
-                        Some(prev) => Bound::Excluded(prev.clone()),
-                    };
-                    for ((component, unit_id), &symbol_ordinal) in project.units.range((start, Bound::Unbounded)) {
-                        let work = connectivity.index_unit(project, *component, unit_id, symbol_ordinal).max(1);
-                        *next = Some((*component, unit_id.clone()));
-                        *done += 1;
-                        spent += work;
-                        if spent >= budget {
-                            return false;
-                        }
-                    }
-                    self.advance_rule(0);
-                    if spent >= budget {
-                        return false;
-                    }
-                }
-                Phase::EvalRule { index, state } => {
-                    let rule_index = *index;
-                    let project = &self.source.snapshot;
-                    let revision = self.source.revision;
-                    let Some(connectivity) = self.connectivity.as_ref() else {
-                        self.phase = Phase::PrepareGraph;
-                        continue;
-                    };
-                    match state {
-                        RuleEvalState::NoConnect { next, done, report } => {
-                            let start = match *next {
-                                None => Bound::Unbounded,
-                                Some(prev) => Bound::Excluded(prev),
-                            };
-                            for (&ordinal, part) in project.components.range((start, Bound::Unbounded)) {
-                                let work = project.check_no_connects_part(part, connectivity, report);
-                                self.rule_pin_visits += work;
-                                *next = Some(ordinal);
-                                *done += 1;
-                                spent += work.max(1);
-                                if spent >= budget {
-                                    return false;
-                                }
-                            }
-                            project.finalize_no_connect_report(report);
-                            let finished = std::mem::replace(report, project.empty_no_connect_report(revision));
-                            let result = RuleResult::NoConnectCheck(finished);
-                            let rule = &RULES[rule_index];
-                            self.results.push(RuleRun {
-                                rule: rule.id,
-                                title: rule.title,
-                                total_findings: result.total_findings(),
-                                truncated: result.truncated(),
-                                result,
-                            });
-                        }
-                        RuleEvalState::NoConnectPinConnected { next, done, findings, total_findings } => {
-                            let start = match *next {
-                                None => Bound::Unbounded,
-                                Some(prev) => Bound::Excluded(prev),
-                            };
-                            for (&ordinal, part) in project.components.range((start, Bound::Unbounded)) {
-                                let work = no_connect_pin_connected_part(project, part, connectivity, findings, total_findings);
-                                self.rule_pin_visits += work;
-                                *next = Some(ordinal);
-                                *done += 1;
-                                spent += work.max(1);
-                                if spent >= budget {
-                                    return false;
-                                }
-                            }
-                            let finished_findings = std::mem::take(findings);
-                            let total = *total_findings;
-                            let truncated = total > finished_findings.len();
-                            let result = RuleResult::PinFindings(PinFindingsReport {
-                                project: project.id(),
-                                revision,
-                                findings: finished_findings,
-                                total_findings: total,
-                                truncated,
-                            });
-                            let rule = &RULES[rule_index];
-                            self.results.push(RuleRun {
-                                rule: rule.id,
-                                title: rule.title,
-                                total_findings: result.total_findings(),
-                                truncated: result.truncated(),
-                                result,
-                            });
-                        }
-                        RuleEvalState::Direct => {
-                            let rule = &RULES[rule_index];
-                            let result = (rule.evaluate)(project, revision, connectivity);
-                            self.results.push(RuleRun {
-                                rule: rule.id,
-                                title: rule.title,
-                                total_findings: result.total_findings(),
-                                truncated: result.truncated(),
-                                result,
-                            });
-                            spent += 1;
-                        }
-                    }
-                    self.advance_rule(rule_index + 1);
-                    if matches!(self.phase, Phase::Done) {
-                        return true;
-                    }
-                    if spent >= budget {
-                        return false;
-                    }
-                }
-                Phase::Done => return true,
-            }
-        }
-    }
-
-    /// Run to completion off the editor thread, stopping cooperatively if `cancelled` is set.
-    pub fn run_cancellable(mut self, cancelled: &AtomicBool) -> Option<Report> {
-        loop {
-            if cancelled.load(Ordering::Relaxed) {
-                return None;
-            }
-            if self.step(256) {
-                if cancelled.load(Ordering::Relaxed) {
-                    return None;
-                }
-                return self.take_report();
-            }
-        }
-    }
-
-    /// Take the finished report once [`Self::step`] returns `true`.
-    pub fn take_report(&mut self) -> Option<Report> {
-        self.report.take()
-    }
-}
+mod batch;
+pub use batch::ErcJob;
 
 /// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
@@ -792,7 +350,7 @@ pub fn run(project: &Project, revision: u64) -> Report {
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = (rule.evaluate)(project, revision, &connectivity);
+            let result = rule.kind.evaluate(project, revision, &connectivity);
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();

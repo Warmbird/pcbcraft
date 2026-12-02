@@ -308,10 +308,13 @@ the current stage and a progress bar, with **Cancel check** in place of **Run ag
 cancels it. If the schematic or the open project changes before the run finishes,
 its result is discarded and the dialog shows **Schematic changed; check canceled.**
 A canceled or discarded run never replaces the kept report. Desktop builds
-run the check on a background worker thread; the browser advances the same engine
-check in bounded batches each frame, so the editor keeps drawing either way.
-MCP reads the same report. ERC runs two rules: one for no-connect markers and
-unconnected pins or wire ends, and one for connected library no-connect pins.
+run the check on a background worker thread. In the browser, each poll visits up
+to 256 schematic records, counting individual pins, wire endpoints and junctions.
+This limits records per poll, not elapsed time.
+MCP reads the same report. ERC checks no-connect markers and unconnected pins
+or wire ends, connected library no-connect pins, floating wire networks,
+unattached local or global net labels, and unattached power symbols. Bus labels
+are not electrical contacts. Select an object finding to reveal it on its sheet.
 It does not implement general type-conflict or power-driver checks.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 

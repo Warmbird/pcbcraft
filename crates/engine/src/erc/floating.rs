@@ -1,157 +1,316 @@
-//! Snapshot-only object rules. A poll evaluates at most one more object, endpoint,
-//! or interval, so a desktop worker or browser frame can stop between work items.
-use super::{ObjectFinding, ObjectFindingsReport, ObjectKind, RuleResult};
-use crate::{Project, no_connect, schematic::{Point, WireEndpoint}};
-use std::{collections::{BTreeMap, BTreeSet}, future::{Future, poll_fn}, task::{Context, Poll, Waker}};
+//! Object-level checks, shared by synchronous commands and cooperative editor jobs.
+use super::{
+    ObjectFinding, ObjectFindingsReport, ObjectKind, RuleResult,
+    batch::{Meter, pin_position},
+};
+use crate::{
+    Project, SheetTarget, no_connect,
+    schematic::{GRID_NM, Point, Terminal, WireEndpoint, wiring::PinNumber},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    task::{Context, Poll, Waker},
+};
 
-async fn next_item() {
-    let mut yielded = false;
-    poll_fn(move |cx| {
-        if yielded { Poll::Ready(()) } else { yielded = true; cx.waker().wake_by_ref(); Poll::Pending }
-    }).await;
-}
-
-/// Synchronous commands drive exactly the same traversal as the frame-budgeted job.
-pub(super) fn finish<T>(future: impl Future<Output=T>) -> T {
+fn finish<T>(future: impl Future<Output = T>) -> T {
     let mut future = std::pin::pin!(future);
-    let mut cx = Context::from_waker(Waker::noop());
-    loop { if let Poll::Ready(result) = future.as_mut().poll(&mut cx) { return result; } }
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return output;
+        }
+    }
+}
+pub(super) fn synchronous(project: &Project, revision: u64, kind: ObjectKind) -> RuleResult {
+    finish(evaluate(project, revision, kind, &Meter::unlimited()))
 }
 
-/// Exact contact with a closed horizontal/vertical segment; prefix maxima cover nested ranges.
+type Rows = BTreeMap<(i64, i64), i64>;
 #[derive(Default)]
 pub(super) struct WireContacts {
-    horizontal: BTreeMap<(i64, i64), i64>,
-    vertical: BTreeMap<(i64, i64), i64>,
+    horizontal: Rows,
+    vertical: Rows,
 }
-
 impl WireContacts {
     fn add(&mut self, a: Point, b: Point) {
-        let mut insert = |horizontal, row, a: i64, b: i64| {
+        fn insert(rows: &mut Rows, row: i64, a: i64, b: i64) {
             let end = a.max(b);
-            (if horizontal { &mut self.horizontal } else { &mut self.vertical }).entry((row,a.min(b))).and_modify(|old| *old = (*old).max(end)).or_insert(end);
-        };
-        if a.y_nm == b.y_nm {insert(true, a.y_nm, a.x_nm, b.x_nm);}
-        if a.x_nm == b.x_nm {insert(false, a.x_nm, a.y_nm, b.y_nm);}
+            rows.entry((row, a.min(b))).and_modify(|old| *old = (*old).max(end)).or_insert(end);
+        }
+        if a.y_nm == b.y_nm {
+            insert(&mut self.horizontal, a.y_nm, a.x_nm, b.x_nm);
+        }
+        if a.x_nm == b.x_nm {
+            insert(&mut self.vertical, a.x_nm, a.y_nm, b.y_nm);
+        }
     }
-    async fn add_path(&mut self, path: &[Point]) {
-        if let Some(&first) = path.first() { self.add(first,first); }
-        for pair in path.windows(2) { next_item().await; self.add(pair[0],pair[1]); }
-    }
-    async fn seal(&mut self) {
-        for intervals in [&mut self.horizontal,&mut self.vertical] {
+    async fn seal(&mut self, meter: &Meter) {
+        for intervals in [&mut self.horizontal, &mut self.vertical] {
             let mut row = None;
             let mut end = i64::MIN;
-            for (&(fixed,_),value) in intervals {
-                next_item().await;
-                if row != Some(fixed) { row = Some(fixed); end = i64::MIN; }
-                end = end.max(*value); *value = end;
+            for (&(fixed, _), value) in intervals {
+                meter.visit().await;
+                if row != Some(fixed) {
+                    row = Some(fixed);
+                    end = i64::MIN;
+                }
+                end = end.max(*value);
+                *value = end;
             }
         }
     }
     #[cfg(test)]
-    pub(super) fn from_paths(paths: impl IntoIterator<Item=Vec<Point>>) -> Self {
+    pub(super) fn from_paths(paths: impl IntoIterator<Item = Vec<Point>>) -> Self {
         let mut index = Self::default();
-        finish(async { for path in paths {index.add_path(&path).await;} index.seal().await; }); index
+        for path in paths {
+            if let Some(&p) = path.first() {
+                index.add(p, p);
+            }
+            for pair in path.windows(2) {
+                index.add(pair[0], pair[1]);
+            }
+        }
+        finish(index.seal(&Meter::unlimited()));
+        index
     }
     pub(super) fn contains(&self, at: Point) -> bool {
-        let on_row = |intervals: &BTreeMap<(i64,i64), i64>, row, at| {
-            intervals.range((row,i64::MIN)..=(row,at)).next_back().is_some_and(|(_, &end)| at <= end)
-        };
-        on_row(&self.horizontal, at.y_nm, at.x_nm) || on_row(&self.vertical, at.x_nm, at.y_nm)
+        let on = |rows: &Rows, row, x| rows.range((row, i64::MIN)..=(row, x)).next_back().is_some_and(|(_, &end)| x <= end);
+        on(&self.horizontal, at.y_nm, at.x_nm) || on(&self.vertical, at.x_nm, at.y_nm)
     }
 }
 
+/// Geometric anchors only join a wire without an explicit endpoint when they are
+/// ordinary net labels or power terminals. Look up a marker on a leg, not every
+/// marker against every wire; a bare crossing is deliberately not a connection.
+#[derive(Default)]
+struct Markers {
+    horizontal: BTreeSet<(i64, i64)>,
+    vertical: BTreeSet<(i64, i64)>,
+}
+impl Markers {
+    fn insert(&mut self, at: Point) {
+        self.horizontal.insert((at.y_nm, at.x_nm));
+        self.vertical.insert((at.x_nm, at.y_nm));
+    }
+    fn on_leg(&self, a: Point, b: Point) -> bool {
+        let on = |rows: &BTreeSet<(i64, i64)>, row, a: i64, b: i64| rows.range((row, a.min(b))..=(row, a.max(b))).next().is_some();
+        (a.y_nm == b.y_nm && on(&self.horizontal, a.y_nm, a.x_nm, b.x_nm)) || (a.x_nm == b.x_nm && on(&self.vertical, a.x_nm, a.y_nm, b.y_nm))
+    }
+}
 impl ObjectFindingsReport {
-    fn record(&mut self, kind: ObjectKind, object: impl FnOnce()->String, sheet: crate::SheetTarget, at: Point) {
+    fn record(&mut self, kind: ObjectKind, object: impl FnOnce() -> String, sheet: SheetTarget, at: Point) {
         self.total_findings += 1;
-        if self.findings.len() == no_connect::MAX_FINDINGS { self.truncated = true; return; }
-        let rule = match kind { ObjectKind::Wire => super::FLOATING_WIRE.id, ObjectKind::NetLabel => super::FLOATING_NET_LABEL.id, ObjectKind::PowerObject => super::FLOATING_POWER_OBJECT.id };
+        if self.findings.len() == no_connect::MAX_FINDINGS {
+            self.truncated = true;
+            return;
+        }
+        let rule = match kind {
+            ObjectKind::Wire => super::FLOATING_WIRE.id,
+            ObjectKind::NetLabel => super::FLOATING_NET_LABEL.id,
+            ObjectKind::PowerObject => super::FLOATING_POWER_OBJECT.id,
+        };
         let object = object();
         self.findings.push(ObjectFinding { key: format!("{rule}/{object}"), rule, severity: "warning", object, kind, sheet, at });
     }
 }
 
-pub(super) async fn evaluate(project: &Project, revision:u64, kind:ObjectKind) -> RuleResult {
-    let mut report = ObjectFindingsReport { project: project.id(), revision, findings:Vec::new(), total_findings:0, truncated:false };
-    if kind == ObjectKind::Wire {
-        let graph = project.borrowed_electrical_connectivity();
-        let mut anchored = BTreeSet::new();
-        for i in 0..graph.nets.len() {
-            next_item().await;
-            if graph.has_electrical_connection(i) { for end in graph.endpoints(i) {next_item().await; anchored.insert(end);} }
-        }
-        for sheet in project.sheets() {
-            next_item().await;
-            let Some(view) = project.for_sheet(sheet.target) else {continue};
-            for wire in view.wires() {
-                next_item().await;
-                let start = wire.endpoints()[0];
-                if !anchored.contains(&start) {
-                    // A floating network contains only junctions; no route expansion is needed.
-                    let at = view.endpoint_position(start).unwrap_or(Point { x_nm:0, y_nm:0 });
-                    report.record(kind, ||wire.id(), sheet.target, at);
-                }
-            }
-        }
-        return RuleResult::ObjectFindings(report);
+pub(super) async fn evaluate(project: &Project, revision: u64, kind: ObjectKind, meter: &Meter) -> RuleResult {
+    let mut report = ObjectFindingsReport { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
+    let mut by_id = BTreeMap::new();
+    for sheet in project.sheets.iter() {
+        meter.visit().await;
+        by_id.insert(sheet.sheet_id, sheet);
     }
-    for sheet in project.sheets() {
-        next_item().await;
-        let Some(view) = project.for_sheet(sheet.target) else {continue};
-        if kind == ObjectKind::NetLabel && view.net_labels().is_empty() {continue;}
-        // Identity order is independent of insertion order and of the index traversal below.
-        let mut candidates = BTreeMap::new();
-        if kind == ObjectKind::NetLabel {
-            for label in view.net_labels() {
-                next_item().await;
-                if label.style.contact() {candidates.insert(label.id,(WireEndpoint::NetLabel(label.id),label.at));}
+    for sheet in project.sheets.iter() {
+        meter.visit().await;
+        if (kind == ObjectKind::Wire && sheet.wires.is_empty())
+            || (kind == ObjectKind::NetLabel && sheet.net_labels.is_empty())
+            || (kind == ObjectKind::PowerObject && sheet.symbols.is_empty())
+        {
+            continue;
+        }
+        if kind == ObjectKind::PowerObject {
+            let mut has_power = false;
+            for symbol in sheet.symbols.iter() {
+                meter.visit().await;
+                if symbol.definition.power_terminal().is_some() {
+                    has_power = true;
+                    break;
+                }
             }
-        } else {
-            for symbol in view.symbols() {
-                next_item().await;
-                if let Some(number) = symbol.definition.power_terminal()
-                    && let Some(i) = symbol.unit_definition().pin_index(number)
-                    && let (Some(&terminal),Some(&at)) = (symbol.terminals().get(i), symbol.pins().get(i)) {
-                    candidates.insert(symbol.ordinal,(WireEndpoint::Terminal(terminal),at));
+            if !has_power {
+                continue;
+            }
+        }
+        let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
+        let mut pos = BTreeMap::new();
+        let mut contacts = BTreeSet::new();
+        let mut markers = Markers::default();
+        let mut candidates = BTreeMap::new();
+        for label in sheet.net_labels.iter() {
+            meter.visit().await;
+            if !label.style.contact() {
+                continue;
+            }
+            let end = WireEndpoint::NetLabel(label.id);
+            pos.insert(end, label.at);
+            match kind {
+                ObjectKind::Wire => markers.insert(label.at),
+                ObjectKind::NetLabel => {
+                    candidates.insert(label.id, (end, label.at));
+                }
+                ObjectKind::PowerObject => {
+                    contacts.insert((label.at.x_nm, label.at.y_nm));
                 }
             }
         }
-        if candidates.is_empty() {continue;}
-        let mut positions = BTreeMap::new();
-        let mut contacts = BTreeSet::new();
-        for symbol in view.symbols() {
-            next_item().await;
-            let contact = kind == ObjectKind::NetLabel || symbol.definition.power_terminal().is_none();
-            for (terminal,at) in symbol.terminals().into_iter().zip(symbol.pins()) {
-                next_item().await;
-                positions.insert(WireEndpoint::Terminal(terminal),at);
-                if contact {contacts.insert((at.x_nm,at.y_nm));}
+        for symbol in sheet.symbols.iter() {
+            meter.visit().await;
+            let power = symbol.definition.power_terminal();
+            for pin in symbol.unit_definition().pins() {
+                meter.pin().await;
+                let Some(number) = PinNumber::new(&pin.number) else { continue };
+                let at = pin_position(symbol, pin.offset);
+                let end = WireEndpoint::Terminal(Terminal::from_pin_number(symbol.ordinal, number));
+                pos.insert(end, at);
+                if kind == ObjectKind::NetLabel || (kind == ObjectKind::PowerObject && power.is_none()) {
+                    contacts.insert((at.x_nm, at.y_nm));
+                }
+                if power == Some(pin.number.as_str()) {
+                    match kind {
+                        ObjectKind::Wire => markers.insert(at),
+                        ObjectKind::PowerObject => {
+                            candidates.insert(symbol.ordinal, (end, at));
+                        }
+                        ObjectKind::NetLabel => {}
+                    }
+                }
             }
         }
-        for (end,at) in view.hierarchy_endpoints() {
-            next_item().await;
-            positions.insert(end,at);
-            if kind == ObjectKind::PowerObject || !matches!(end,WireEndpoint::NetLabel(_)) { contacts.insert((at.x_nm,at.y_nm)); }
+        for label in sheet.labels.iter() {
+            meter.visit().await;
+            pos.insert(WireEndpoint::Label(label.id), label.at);
+            contacts.insert((label.at.x_nm, label.at.y_nm));
         }
-        for (id,at) in view.junctions() {next_item().await; positions.insert(WireEndpoint::Junction(id),at);}
+        for block in sheet.subsheets.iter() {
+            meter.visit().await;
+            if let Some(child) = by_id.get(&block.child) {
+                let authored = block.size.unwrap_or(Point { x_nm: 16 * GRID_NM, y_nm: 10 * GRID_NM });
+                let mut size = Point { x_nm: authored.x_nm.max(8 * GRID_NM), y_nm: authored.y_nm.max(6 * GRID_NM) };
+                for label in child.labels.iter() {
+                    meter.visit().await;
+                    label.grow_parent_size(&mut size);
+                }
+                for label in child.labels.iter() {
+                    meter.visit().await;
+                    let at = label.parent_appearance(block.at, size).at;
+                    pos.insert(WireEndpoint::SheetPin(label.id), at);
+                    contacts.insert((at.x_nm, at.y_nm));
+                }
+            }
+        }
+        for (&id, &at) in sheet.junctions.iter() {
+            meter.visit().await;
+            pos.insert(WireEndpoint::Junction(id), at);
+        }
         let mut wired = BTreeSet::new();
         let mut routes = WireContacts::default();
-        for wire in view.wires() {
-            next_item().await;
+        let mut adjacent = BTreeMap::<u64, Vec<u64>>::new();
+        let mut pending = Vec::new();
+        let mut anchored = BTreeSet::new();
+        for wire in sheet.wires.iter() {
+            meter.visit().await;
             let ends = wire.endpoints();
-            wired.extend(ends);
-            if let [Some(&from),Some(&to)] = ends.map(|end|positions.get(&end)) {
-                routes.add_path(&crate::wire::wire_path(wire,from,to)).await;
+            let mut seed = ends.iter().any(|e| !matches!(e, WireEndpoint::Junction(_)));
+            if kind != ObjectKind::Wire {
+                wired.extend(ends);
+            }
+            if (kind != ObjectKind::Wire || (!seed && !markers.horizontal.is_empty()))
+                && let [Some(&a), Some(&b)] = ends.map(|e| pos.get(&e))
+            {
+                // Path generation itself is bounded by the native per-wire bend cap.
+                let path = crate::wire::wire_path(wire, a, b);
+                for (a, b) in path.first().map(|&p| (p, p)).into_iter().chain(path.windows(2).map(|pair| (pair[0], pair[1]))) {
+                    meter.visit().await;
+                    if kind == ObjectKind::Wire {
+                        if markers.on_leg(a, b) {
+                            seed = true;
+                            break;
+                        }
+                    } else {
+                        routes.add(a, b);
+                    }
+                }
+            }
+            if kind == ObjectKind::Wire {
+                if let [WireEndpoint::Junction(a), WireEndpoint::Junction(b)] = ends {
+                    adjacent.entry(a).or_default().push(b);
+                    adjacent.entry(b).or_default().push(a);
+                }
+                if seed {
+                    for end in ends {
+                        if let WireEndpoint::Junction(id) = end
+                            && anchored.insert(id)
+                        {
+                            pending.push(id);
+                        }
+                    }
+                }
             }
         }
-        routes.seal().await;
-        for (id,(end,at)) in candidates {
-            next_item().await;
-            if !wired.contains(&end) && !contacts.contains(&(at.x_nm,at.y_nm)) && !routes.contains(at) {
-                report.record(kind, ||if kind == ObjectKind::NetLabel {format!("net-label-{id}")} else {format!("symbol-{id}")}, sheet.target, at);
+        if kind == ObjectKind::Wire {
+            while let Some(id) = pending.pop() {
+                meter.visit().await;
+                if let Some(neighbors) = adjacent.remove(&id) {
+                    for n in neighbors {
+                        meter.visit().await;
+                        if anchored.insert(n) {
+                            pending.push(n);
+                        }
+                    }
+                }
+            }
+            for wire in sheet.wires.iter() {
+                meter.visit().await;
+                if let [WireEndpoint::Junction(a), WireEndpoint::Junction(_)] = wire.endpoints()
+                    && !anchored.contains(&a)
+                    && let Some(&at) = sheet.junctions.get(&a)
+                {
+                    report.record(kind, || wire.id(), target, at);
+                }
+            }
+        } else {
+            routes.seal(meter).await;
+            while let Some((id, (end, at))) = candidates.pop_first() {
+                meter.visit().await;
+                if !wired.contains(&end) && !contacts.contains(&(at.x_nm, at.y_nm)) && !routes.contains(at) {
+                    report.record(
+                        kind,
+                        || if kind == ObjectKind::NetLabel { format!("net-label-{id}") } else { crate::schematic::symbol_id(id) },
+                        target,
+                        at,
+                    );
+                }
             }
         }
+        loop {
+            meter.visit().await;
+            if !(pos.pop_first().is_some()
+                || contacts.pop_first().is_some()
+                || markers.horizontal.pop_first().is_some()
+                || markers.vertical.pop_first().is_some()
+                || wired.pop_first().is_some()
+                || routes.horizontal.pop_first().is_some()
+                || routes.vertical.pop_first().is_some()
+                || adjacent.pop_first().is_some()
+                || anchored.pop_first().is_some())
+            {
+                break;
+            }
+        }
+    }
+    while by_id.pop_first().is_some() {
+        meter.visit().await;
     }
     RuleResult::ObjectFindings(report)
 }
