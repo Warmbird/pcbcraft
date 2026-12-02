@@ -74,6 +74,11 @@ impl Terminal {
         Some(Self { symbol, number: PinNumber::new(number)? })
     }
 
+    /// Build a terminal from an already-validated pin number without rescanning its unit definition.
+    pub(crate) fn from_pin_number(symbol: u64, number: PinNumber) -> Self {
+        Self { symbol, number }
+    }
+
     /// Publish the terminal reference in the same shape that the command accepts.
     pub fn inspect(self) -> Value {
         json!({"symbol": symbol_id(self.symbol), "terminal": self.number.as_str()})

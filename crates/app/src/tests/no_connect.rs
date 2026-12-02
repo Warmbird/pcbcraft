@@ -969,7 +969,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins"));
+    h.get_by_label(&format!("Checked revision {revision}"));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1070,8 +1070,8 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {}", read["revision"], erc::NO_CONNECT.title));
-    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
+    h.get_by_label(&format!("Checked revision {}", read["revision"]));
+    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);
     for (finding, pin) in findings.iter().zip(["2", "3", "4"]) {
@@ -1080,6 +1080,8 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
         h.get_by_label(&format!("J1 pin {pin} · Unconnected pin"));
     }
     assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    let before_refusals = h.state().session.snapshot().unwrap();
+    let inspected_before_refusals = h.state().session.inspect();
     for (command, params) in [
         ("project.rename", json!({"name":"Changed"})),
         ("file.save", json!({})),
@@ -1089,8 +1091,10 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
         let error = call(&mut h, command, params).unwrap_err();
         assert_eq!(error.code(), "unavailable");
         assert!(error.message().starts_with("Finish the current dialog or file operation"), "{command}: {error}");
+        assert!(Arc::ptr_eq(&before_refusals, &h.state().session.snapshot().unwrap()));
+        assert_eq!(h.state().session.revision(), shown.revision);
+        assert_eq!(h.state().session.inspect(), inspected_before_refusals, "{command}: modal refusal must not alter history");
     }
-    assert_eq!(h.state().session.revision(), shown.revision);
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "the modal still prevents a rerun");
     click(&mut h, "Close");
 
@@ -1121,10 +1125,16 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     h.get_by_label("Run again");
     assert!(h.query_by_label("Show J1 pin 2").is_none());
 
+    let before_about = h.state().session.snapshot().unwrap();
+    let rev_before_about = h.state().session.revision();
+    let inspected_before_about = h.state().session.inspect();
     h.state_mut().dialog = Dialog::About;
     let error = call(&mut h, erc::REPORT, json!({})).unwrap_err();
     assert_eq!(error.code(), "unavailable");
     assert!(error.message().starts_with("Finish the current dialog or file operation"), "{error}");
+    assert!(Arc::ptr_eq(&before_about, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), rev_before_about);
+    assert_eq!(h.state().session.inspect(), inspected_before_about);
 }
 
 /// Releasing the source view's input (focus, layout or host changes do this) at an unchanged
@@ -1204,4 +1214,191 @@ fn erc_dialog_not_run_state_offers_run_again() {
     h.run();
     assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
     h.get_by_label("No-connect markers: 1 · Findings: 3");
+}
+
+/// The ERC dialog lists a wired library `no_connect`-type pin without offering marker removal,
+/// navigates to it via Show, and clears it after the wire is removed and ERC runs again.
+#[test]
+fn erc_dialog_reports_wired_no_connect_pin_and_clears_when_unwired() {
+    use pcbcraft_engine::{CONNECT_PINS, DELETE_WIRE, erc, library::sources::symbol_digest};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.session
+        .execute(
+            "library.load_source",
+            &json!({
+                "source": "app-nc",
+                "documents": {
+                    "library.json": r#"{"format":"pcbcraft-library/1","id":"app-nc","name":"App NC tests","license":"MIT OR Apache-2.0"}"#,
+                    "symbols/nc-device.json": r#"{"format":"pcbcraft-symbol/1","id":"nc-device","revision":1,"name":"NC device","reference_prefix":"U","default_value":"U","terminals":[{"id":"1","electrical_type":"passive"},{"id":"2","electrical_type":"no_connect"}],"units":[{"id":"main","drawing":[{"type":"rect","min_nm":[-2540000,-2540000],"max_nm":[2540000,2540000]}],"pins":[{"terminal":"1","at_nm":[-5080000,0]},{"terminal":"2","at_nm":[5080000,0]}]}]}"#
+                }
+            }),
+        )
+        .unwrap();
+    let definition = app.session.libraries().symbol("app-nc", "nc-device", 1).unwrap();
+    let digest = symbol_digest(&definition).unwrap();
+    app.run(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "app-nc",
+            "definition": "nc-device",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "x_nm": 0,
+            "y_nm": 0,
+            "expected_revision": app.session.revision()
+        }),
+    );
+    app.run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 0, "y_nm": 25_400_000, "expected_revision": app.session.revision()}));
+    let (u1_id, u1_p1, u1_p2, r1_p1, r1_p2) = {
+        let p = app.session.project().unwrap();
+        let u1 = &p.symbols()[0];
+        let r1 = &p.symbols()[1];
+        (u1.id(), u1.terminals()[0], u1.terminals()[1], r1.terminals()[0], r1.terminals()[1])
+    };
+    app.run(CONNECT_PINS, &json!({"from": u1_p1.inspect(), "to": r1_p1.inspect(), "expected_revision": app.session.revision()}));
+    app.run(CONNECT_PINS, &json!({"from": u1_p2.inspect(), "to": r1_p2.inspect(), "expected_revision": app.session.revision()}));
+    let nc_wire = app.session.project().unwrap().wires()[1].id();
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    open_erc(&mut h);
+    h.get_by_label(&format!("Checked revision {}", h.state().session.revision()));
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("U1 pin 2 · No-connect pin is connected");
+    assert!(h.query_by_label("Remove marker").is_none(), "library no_connect pin error has no marker to remove");
+    click(&mut h, "Show U1 pin 2");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(u1_id.as_str()));
+
+    let rev = h.state().session.revision();
+    h.state_mut().run(DELETE_WIRE, &json!({"wire": nc_wire, "expected_revision": rev}));
+    h.run();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.rule_pin_findings(erc::NO_CONNECT_PIN_CONNECTED.id).unwrap().total_findings, 0);
+    assert!(h.query_by_label("U1 pin 2 · No-connect pin is connected").is_none());
+}
+
+/// Interactive ERC runs across bounded batches off the synchronous command path: while in flight
+/// the dialog shows progress and Cancel check without publishing, canceling leaves the session
+/// untouched, and an edit before completion discards the stale check instead of publishing it.
+#[test]
+fn erc_dialog_cancels_in_flight_check_and_discards_stale_edit_before_publish() {
+    use pcbcraft_engine::{erc, library::sources::symbol_digest};
+
+    const PARTS: usize = 8;
+    const PINS: usize = 128;
+    let half = PINS / 2;
+    let mut terminals = Vec::with_capacity(PINS);
+    let mut pins = Vec::with_capacity(PINS);
+    for i in 0..PINS {
+        let id = (i + 1).to_string();
+        let (x, row) = if i < half { (-5_080_000i64, i as i64) } else { (5_080_000i64, (i - half) as i64) };
+        let y = (row - (half as i64 / 2)) * 2_540_000;
+        terminals.push(json!({"id": id, "electrical_type": "no_connect"}));
+        pins.push(json!({"terminal": (i + 1).to_string(), "at_nm": [x, y]}));
+    }
+    let wide_symbol = json!({
+        "format": pcbcraft_engine::library::SYMBOL_FORMAT_V7,
+        "id": "wide-nc",
+        "revision": 1,
+        "name": "Wide NC",
+        "reference_prefix": "U",
+        "default_value": "U",
+        "terminals": terminals,
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -2_540_000], "max_nm": [2_540_000, 2_540_000]}],
+            "pins": pins,
+        }]
+    })
+    .to_string();
+
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.session
+        .execute(
+            "library.load_source",
+            &json!({
+                "source": "app-wide-nc",
+                "documents": {
+                    "library.json": r#"{"format":"pcbcraft-library/1","id":"app-wide-nc","name":"App wide NC","license":"MIT OR Apache-2.0"}"#,
+                    "symbols/wide-nc.json": wide_symbol,
+                }
+            }),
+        )
+        .unwrap();
+    let definition = app.session.libraries().symbol("app-wide-nc", "wide-nc", 1).unwrap();
+    let digest = symbol_digest(&definition).unwrap();
+    for idx in 0..PARTS {
+        app.run(
+            PLACE_SYMBOL,
+            &json!({
+                "library": "app-wide-nc",
+                "definition": "wide-nc",
+                "definition_revision": 1,
+                "definition_digest": digest,
+                "x_nm": (idx as i64 - 4) * 50_800_000,
+                "y_nm": 0,
+                "expected_revision": app.session.revision()
+            }),
+        );
+    }
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let inspected = h.state().session.inspect();
+
+    // Start ERC and advance a single frame: the check stays in flight with progress + Cancel check.
+    h.state_mut().run_erc();
+    h.step();
+    assert!(h.state().erc_pending(), "wide schematic check should still be running after one bounded step");
+    assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish prematurely");
+    assert!(h.query_by_label_contains(&format!("Checking revision {revision}")).is_some());
+    h.get_by_label("Cancel check");
+
+    // Cancel mid-flight: no report is published and session state/history remain untouched.
+    click(&mut h, "Cancel check");
+    assert!(!h.state().erc_pending());
+    assert!(h.state().session.erc_report().is_none(), "canceled check must never publish a report");
+    h.get_by_label("Check canceled");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), inspected);
+
+    // Start again, then edit mid-flight: the stale job is discarded instead of publishing.
+    h.state_mut().run_erc();
+    h.step();
+    assert!(h.state().erc_pending());
+    h.state_mut().run("project.rename", &json!({"name": "Changed mid-ERC"}));
+    let after_edit = h.state().session.snapshot().unwrap();
+    let edit_rev = h.state().session.revision();
+    let edit_inspected = h.state().session.inspect();
+    h.run();
+    assert!(!h.state().erc_pending());
+    assert!(h.state().session.erc_report().is_none(), "edit-before-publish must discard stale ERC result");
+    h.get_by_label("Schematic changed; check canceled.");
+    assert!(Arc::ptr_eq(&after_edit, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), edit_rev);
+    assert_eq!(h.state().session.inspect(), edit_inspected);
+
+    // Rerunning on the edited revision completes and publishes the current clean report.
+    click(&mut h, "Run again");
+    assert!(!h.state().erc_pending());
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!((report.revision, status, report.total_findings), (edit_rev, erc::Status::Current, 0));
+    h.get_by_label("No problems found.");
 }

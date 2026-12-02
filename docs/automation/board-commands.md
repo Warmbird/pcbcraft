@@ -149,26 +149,50 @@ preserved and remain reportable.
 
 ## Electrical rules check
 
-`schematic.run_erc` runs every rule in the ERC registry in a fixed order and
-keeps the result as the session's ERC report. Both ERC commands require an
-open project, take no parameters, work with `inspect:false` and do not change
-project data, revision or undo history. A successful run returns `revision`,
-`status` (set to `"current"`) and `erc_report`.
+`schematic.run_erc` runs every rule in the ERC registry, in a fixed order, on
+the open project and keeps the result as the session's ERC report. Both ERC
+commands require an open project, take no parameters, work with `inspect:false`,
+and change no project data, revision or undo history. A successful run returns
+`revision`, `status` (set to `"current"`) and `erc_report`.
+`erc_report` holds `project`, the `revision` it ran on, `total_findings` and a
+`rules` array; each entry has the rule's stable `rule` id, `title`,
+`total_findings`, `truncated` and a `result` keyed by the result kind. The
+registered rules are:
 
-The `erc_report` object contains `project`, the `revision` it ran on,
-`total_findings` and a `rules` array. Each entry has a stable `rule` id,
-`title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The only rule so far is `no_connect`; its `result.no_connect_check` matches
-what `schematic.check_no_connects` returns under that key. Two runs on one
-revision return identical bytes.
+- `no_connect`: result `{"no_connect_check": ...}`, identical to the object
+  `schematic.check_no_connects` returns under that key, with the same finding keys.
+- `no_connect_pin_connected`: result `{"pin_findings": {"project", "revision",
+  "findings", "total_findings", "truncated"}}`. It reports an `error` for each
+  placed pin whose effective electrical type is `no_connect` and that is
+  connected to a net, including by a wire stub, a label, or a declared shared
+  symbol contact. A selected alternate pin function supplies the type; otherwise
+  the primary type applies.
+  The finding key is
+  `no_connect_pin_connected/<part>/<terminal>`. An intent marker does not suppress it.
 
-`schematic.erc_report` reads the cached report without running anything.
-Before the first run it returns `status: "not_run"`. After an edit, Undo or
-Redo it returns `status: "stale"` and `report_revision`, with no findings.
+Two runs on one revision return identical bytes.
+
+In the desktop editor, live MCP `schematic.run_erc` (including assistant chat
+calls) is validated on the editor thread and then evaluated on a background
+worker, so editor input stays responsive; the reply arrives when the worker
+finishes. Only one live run may be in flight: another request is refused with
+`busy`. If the project changes (an edit, Undo, Redo, close or reopen) before the
+run finishes, the request fails with `stale_revision` and `current_revision`. If
+the request expires, its connection or chat turn ends, or the live endpoint
+changes, it fails with `cancelled`. An open modal dialog, including the ERC
+dialog, refuses it with `unavailable`, as for other live commands. A refused,
+canceled or stale run changes neither the kept report nor the revision or undo
+history. Headless `engine.execute` runs stay synchronous and return the report
+directly.
+
+`schematic.erc_report` reads the kept report without running anything. Before
+any run it returns `status: "not_run"`. After a project edit, or an Undo or Redo of one, the report
+is `status: "stale"`: the reply gives `report_revision` and no findings.
 In both cases `rerun` names the command to run next. Closing, opening,
-creating, importing or stepping to another project discards the report. The ERC
-dialog shows the same report and allows live MCP to read it while the dialog is
-open; edits remain blocked by the dialog.
+creating, importing or stepping to another project discards the report. The
+schematic ERC dialog shows the same report; live MCP may read it while the
+dialog is open, but edits remain blocked.
+`schematic.check_no_connects` keeps its original response.
 
 ## Explicit net-class rules
 

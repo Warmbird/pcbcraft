@@ -3,11 +3,211 @@ use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::
 use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
 use pcbcraft_chrome::{Tokens, controls, shell};
 use pcbcraft_engine::{
-    Project, erc,
+    CommandError, Project, Session, erc,
     no_connect::{Appearance, Attachment, Report, WireAppearance},
     schematic::{Point, Shape, Terminal},
 };
 use serde_json::json;
+use std::sync::Arc;
+
+/// Outcome of one non-blocking editor poll of the in-flight ERC runner.
+pub(super) enum ErcPoll {
+    Idle,
+    Running,
+    Finished,
+    Error(String),
+}
+
+/// Cancellable ERC execution off the interactive editor frame: desktop builds run a cooperative
+/// background worker thread, while tests and WebAssembly step bounded batches deterministically.
+#[derive(Default)]
+pub(super) struct ErcRunner {
+    pending: Option<erc_runner::Pending>,
+    notice: Option<String>,
+}
+
+impl std::fmt::Debug for ErcRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ErcRunner").field("busy", &self.pending.is_some()).field("notice", &self.notice).finish()
+    }
+}
+
+impl ErcRunner {
+    /// Whether an ERC run is currently in flight.
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Current stage progress while an ERC run is in flight, without blocking.
+    pub(super) fn progress(&self) -> Option<erc::ErcProgress> {
+        self.pending.as_ref().and_then(erc_runner::Pending::progress)
+    }
+
+    /// Notice left by the last cancellation or invalidation, if any.
+    pub(super) fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// Clear any status notice (for example when closing the dialog or starting a fresh run).
+    pub(super) fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
+    /// Replace any in-flight check (cancelling the older one) with `job`.
+    pub(super) fn start(&mut self, job: erc::ErcJob) -> Result<(), String> {
+        self.pending = None;
+        self.notice = None;
+        self.pending = Some(erc_runner::Pending::start(job)?);
+        Ok(())
+    }
+
+    /// Cooperatively cancel any in-flight check without waiting for its worker or publishing.
+    pub(super) fn cancel(&mut self, notice: impl Into<String>) {
+        if self.pending.take().is_some() {
+            self.notice = Some(notice.into());
+        }
+    }
+
+    /// Advance or collect the active check. Stale or canceled runs are discarded without mutating
+    /// the session's kept report; only a still-current opening and revision may publish.
+    pub(super) fn poll(&mut self, session: &mut Session) -> ErcPoll {
+        let Some(current) = self.pending.as_ref().map(|pending| pending.source().is_current(session)) else {
+            return ErcPoll::Idle;
+        };
+        if !current {
+            self.pending = None;
+            self.notice = Some("Schematic changed; check canceled.".into());
+            return ErcPoll::Finished;
+        }
+        let outcome = match self.pending.as_mut().and_then(erc_runner::Pending::poll) {
+            None => return ErcPoll::Running,
+            Some(outcome) => outcome,
+        };
+        let Some(pending) = self.pending.take() else {
+            return ErcPoll::Idle;
+        };
+        match outcome {
+            Ok(Some(report)) => match session.publish_erc(pending.source(), Arc::new(report)) {
+                Ok(_) => {
+                    self.notice = None;
+                    ErcPoll::Finished
+                }
+                Err(CommandError::StaleRevision { .. }) => {
+                    self.notice = Some("Schematic changed; check canceled.".into());
+                    ErcPoll::Finished
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    self.notice = Some(message.clone());
+                    ErcPoll::Error(message)
+                }
+            },
+            Ok(None) => ErcPoll::Finished,
+            Err(error) => {
+                self.notice = Some(error.clone());
+                ErcPoll::Error(error)
+            }
+        }
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+mod erc_runner {
+    use pcbcraft_engine::erc;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    };
+
+    pub(super) struct Pending {
+        source: erc::ErcSource,
+        cancel: Arc<AtomicBool>,
+        progress: Arc<Mutex<erc::ErcProgress>>,
+        result: Receiver<Option<erc::Report>>,
+    }
+
+    impl Pending {
+        /// Spawn a cooperative background worker thread to step `job` until completion or cancel.
+        pub(super) fn start(mut job: erc::ErcJob) -> Result<Self, String> {
+            let source = job.source().clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let progress = Arc::new(Mutex::new(job.progress()));
+            let (tx, result) = mpsc::sync_channel(1);
+            let (stop, update) = (Arc::clone(&cancel), Arc::clone(&progress));
+            std::thread::Builder::new()
+                .name("pcbcraft-erc".to_owned())
+                .spawn(move || {
+                    let report = loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break None;
+                        }
+                        let done = job.step(256);
+                        if let Ok(mut slot) = update.lock() {
+                            *slot = job.progress();
+                        }
+                        if done {
+                            break (!stop.load(Ordering::Relaxed)).then(|| job.take_report()).flatten();
+                        }
+                    };
+                    let _ = tx.try_send(report);
+                })
+                .map_err(|error| format!("Could not start electrical rules check: {error}"))?;
+            Ok(Self { source, cancel, progress, result })
+        }
+
+        pub(super) fn source(&self) -> &erc::ErcSource {
+            &self.source
+        }
+
+        pub(super) fn progress(&self) -> Option<erc::ErcProgress> {
+            self.progress.try_lock().ok().map(|p| *p)
+        }
+
+        /// Non-blocking check for the desktop worker's completed report or disconnect error.
+        pub(super) fn poll(&mut self) -> Option<Result<Option<erc::Report>, String>> {
+            match self.result.try_recv() {
+                Ok(report) => Some(Ok(report)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("Electrical rules check worker stopped before completing".into())),
+            }
+        }
+    }
+
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod erc_runner {
+    use pcbcraft_engine::erc;
+
+    pub(super) struct Pending {
+        job: erc::ErcJob,
+    }
+
+    impl Pending {
+        pub(super) fn start(job: erc::ErcJob) -> Result<Self, String> {
+            Ok(Self { job })
+        }
+
+        pub(super) fn source(&self) -> &erc::ErcSource {
+            self.job.source()
+        }
+
+        pub(super) fn progress(&self) -> Option<erc::ErcProgress> {
+            Some(self.job.progress())
+        }
+
+        /// Advance one bounded 256-item batch on wasm/tests and return the report once done.
+        pub(super) fn poll(&mut self) -> Option<Result<Option<erc::Report>, String>> {
+            if self.job.step(256) { Some(Ok(self.job.take_report())) } else { None }
+        }
+    }
+}
 
 /// The ERC dialog remembers only the view that asked for it. Its findings are always the
 /// session's one ERC report, the same results MCP reads, so the two cannot disagree.
@@ -217,6 +417,7 @@ fn rule_label(rule: &str) -> &'static str {
         "no_connect_connected" => "Marked pin is connected",
         "no_connect_missing_target" => "No-connect target is missing",
         "no_connect_incompatible_terminal" => "Terminal type changed",
+        "no_connect_pin_connected" => "No-connect pin is connected",
         "dangling_wire" => "Unterminated wire end",
         "no_connect_not_dangling" => "Marked wire end is connected",
         _ => "Unconnected pin",
@@ -224,14 +425,11 @@ fn rule_label(rule: &str) -> &'static str {
 }
 
 impl PcbApp {
-    /// Merge pin and wire-end report records without hiding either kind's addressed findings.
-    fn no_connect_rows(&self, report: &Report) -> Vec<Row> {
+    /// Merge pin, wire-end and other pin-rule report records without hiding any addressed finding.
+    fn no_connect_rows(&self, erc_report: &erc::Report, report: &Report) -> Vec<Row> {
+        let project = self.session.project();
         let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue| {
-            let name = self
-                .session
-                .project()
-                .and_then(|p| p.components().find(|part| part.id() == target.part))
-                .map_or(target.part.as_str(), |part| part.reference());
+            let name = project.and_then(|p| p.component_by_id(&target.part)).map_or(target.part.as_str(), |part| part.reference());
             Row {
                 target: Attachment::Pin(target.clone()),
                 label: format!("{name} pin {}", target.terminal),
@@ -240,6 +438,7 @@ impl PcbApp {
             }
         };
         let mut rows = report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))).collect::<Vec<_>>();
+        rows.extend(erc_report.pin_findings().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
         rows.extend(report.markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| pin_row(&marker.target, &marker.appearances, None)));
         rows.extend(report.wire_findings.iter().map(|finding| Row {
             target: Attachment::WireEnd(finding.target.clone()),
@@ -284,12 +483,55 @@ impl PcbApp {
         }
     }
 
-    /// Run ERC through the shared read-only command and show its report. The run changes no
-    /// project data, history or revision; MCP's `schematic.erc_report` then returns the same report.
+    /// Whether an interactive ERC job is currently running.
+    #[cfg(test)]
+    pub(crate) fn erc_pending(&self) -> bool {
+        self.erc_runner.busy()
+    }
+
+    /// Validate scope and parameters and start a cancellable ERC job without blocking the frame.
+    fn start_erc_run(&mut self) -> bool {
+        match self.session.prepare_erc(&json!({})) {
+            Ok(job) => {
+                self.message = None;
+                match self.erc_runner.start(job) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        self.message = Some(error);
+                        false
+                    }
+                }
+            }
+            Err(error) => {
+                self.message = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Poll the in-flight ERC runner without blocking and request repaints while work continues.
+    pub(super) fn poll_erc(&mut self, ctx: &egui::Context) {
+        match self.erc_runner.poll(&mut self.session) {
+            ErcPoll::Idle => {}
+            ErcPoll::Running => {
+                #[cfg(test)]
+                ctx.request_repaint();
+                #[cfg(not(test))]
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
+            ErcPoll::Finished => ctx.request_repaint(),
+            ErcPoll::Error(error) => {
+                self.message = Some(error);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Start ERC off the interactive frame and open its report dialog. The run changes no
+    /// project data, history or revision; once published, MCP's `schematic.erc_report` reads it.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
-        self.run(erc::RUN, &json!({}));
-        if self.message.is_none() {
+        if self.start_erc_run() {
             self.dialog = Dialog::NoConnects(Box::new(Inspection { source }));
         }
     }
@@ -309,84 +551,123 @@ impl PcbApp {
         if let Some(source) = input {
             inspection.source = source;
         }
+        let busy = self.erc_runner.busy();
+        let progress = self.erc_runner.progress();
+        let notice = self.erc_runner.notice().map(str::to_owned);
         let ran = self.session.erc_report();
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
         let report_revision = ran.as_ref().map(|(ran, _)| ran.revision);
-        let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
-        let rows = report.map(|report| self.no_connect_rows(report)).unwrap_or_default();
-        let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
+        let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report.as_ref());
+        let report = current_report.and_then(|report| report.no_connect());
+        let rows = match (busy, current_report, report) {
+            (false, Some(erc_report), Some(report)) => self.no_connect_rows(erc_report, report),
+            _ => Vec::new(),
+        };
+        let (mut navigate, mut remove, mut close, mut rerun, mut cancel) = (None::<Navigation>, None::<Attachment>, false, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
-            match (&ran, report) {
-                (Some((ran, _)), Some(report)) => {
-                    ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
-                    ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, report.total_findings));
-                    if report.total_findings == 0 && report.total_markers == 0 {
-                        ui.label("No problems found.");
+            if busy {
+                if let Some(progress) = progress {
+                    ui.label(shell::dim(format!("Checking revision {} · {}", progress.revision, progress.stage)));
+                    controls::progress(ui, "erc_progress", progress.fraction());
+                } else {
+                    ui.label(shell::dim("Checking schematic…"));
+                }
+            } else {
+                match (&ran, report) {
+                    (Some((ran, _)), Some(report)) => {
+                        ui.label(shell::dim(format!("Checked revision {}", ran.revision)));
+                        ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, ran.total_findings));
+                        if ran.total_findings == 0 && report.total_markers == 0 {
+                            ui.label("No problems found.");
+                        }
+                    }
+                    (Some((ran, _)), None) => {
+                        ui.label(shell::dim("The schematic changed since this check. Run again to refresh."));
+                        ui.label(shell::dim(format!("Checked revision {} · current revision {}", ran.revision, self.session.revision())));
+                    }
+                    (None, _) => {
+                        ui.label(shell::dim("Not run"));
                     }
                 }
-                (Some((ran, _)), None) => {
-                    ui.label(shell::dim("The schematic changed since this check. Run again to refresh."));
-                    ui.label(shell::dim(format!("Checked revision {} · current revision {}", ran.revision, self.session.revision())));
+                if let Some(notice) = &notice {
+                    ui.label(shell::dim(notice));
                 }
-                (None, _) => {
-                    ui.label(shell::dim("Not run"));
+                if input.is_none() {
+                    ui.label(shell::dim("Open a schematic view to navigate."));
                 }
-            }
-            if input.is_none() {
-                ui.label(shell::dim("Open a schematic view to navigate."));
-            }
-            if let Some(report) = report
-                && report.truncated
-            {
-                ui.label(format!(
-                    "Showing {} marker records and {} findings.",
-                    report.markers.len() + report.wire_markers.len(),
-                    report.findings.len() + report.wire_findings.len()
-                ));
-            }
-            let count = rows.len();
-            let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
-            egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
-                let revision = report_revision.unwrap_or_default();
-                for index in range {
-                    let Some(Row { target, label, positions, issue }) = rows.get(index) else { continue };
-                    ui.add(egui::Label::new(format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label))).truncate());
-                    ui.horizontal(|ui| {
-                        let show = input.is_some() && !positions.is_empty();
-                        if controls::named_button(ui, show, format!("Show {label}"), format!("erc_report:report:{revision}:row:{index}:show"))
-                            .clicked()
-                        {
-                            navigate = positions.first().cloned();
-                        }
-                        if !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
-                            && controls::named_button(
-                                ui,
-                                input.is_some(),
-                                "Remove marker",
-                                format!("erc_report:report:{revision}:row:{index}:remove"),
-                            )
-                            .clicked()
-                        {
-                            remove = Some(target.clone());
-                        }
-                    });
+                if let (Some(erc_report), Some(report)) = (current_report, report)
+                    && erc_report.truncated()
+                {
+                    let shown_findings = report.findings.len() + report.wire_findings.len() + erc_report.pin_findings().count();
+                    ui.label(format!("Showing {} marker records and {} findings.", report.markers.len() + report.wire_markers.len(), shown_findings));
                 }
-            });
+                let count = rows.len();
+                let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
+                egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
+                    let revision = report_revision.unwrap_or_default();
+                    for index in range {
+                        let Some(Row { target, label, positions, issue }) = rows.get(index) else { continue };
+                        let text = format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label));
+                        ui.add(egui::Label::new(&text).truncate().show_tooltip_when_elided(true));
+                        ui.horizontal(|ui| {
+                            let show = input.is_some() && !positions.is_empty();
+                            if controls::named_button(ui, show, format!("Show {label}"), format!("erc_report:report:{revision}:row:{index}:show"))
+                                .clicked()
+                            {
+                                navigate = positions.first().cloned();
+                            }
+                            if !matches!(issue, Some("unconnected_pin" | "dangling_wire" | "no_connect_pin_connected"))
+                                && controls::named_button(
+                                    ui,
+                                    input.is_some(),
+                                    "Remove marker",
+                                    format!("erc_report:report:{revision}:row:{index}:remove"),
+                                )
+                                .clicked()
+                            {
+                                remove = Some(target.clone());
+                            }
+                        });
+                    }
+                });
+            }
             ui.horizontal(|ui| {
-                rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_report:run_again").clicked();
+                if busy {
+                    cancel = controls::named_button(ui, true, "Cancel check", "erc_report:cancel").clicked();
+                } else {
+                    rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_report:run_again").clicked();
+                }
                 close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
             });
         });
-        if rerun && input.is_some() {
-            self.run(erc::RUN, &json!({}));
+        if cancel {
+            self.erc_runner.cancel("Check canceled");
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }
-        if current && let (Some(source), Some(target)) = (input, remove) {
+        if close || closing {
+            self.erc_runner.cancel("Check canceled");
+            self.erc_runner.clear_notice();
+            return;
+        }
+        if !busy && rerun && input.is_some() {
+            if self.start_erc_run() {
+                ctx.request_repaint();
+            }
+            self.dialog = Dialog::NoConnects(inspection);
+            return;
+        }
+        if !busy
+            && current
+            && let (Some(source), Some(target)) = (input, remove)
+        {
             self.set_no_connect(source, target, false);
             return;
         }
-        if current && let (Some(source), Some(at)) = (input, navigate) {
+        if !busy
+            && current
+            && let (Some(source), Some(at)) = (input, navigate)
+        {
             if let Some(id) = self.views.open_document(source.view(), DocumentTarget::Sheet(at.sheet), &self.session)
                 && let Some(view) = self.views.view_mut(id)
             {
@@ -398,8 +679,6 @@ impl PcbApp {
             }
             return;
         }
-        if !close && !closing {
-            self.dialog = Dialog::NoConnects(inspection);
-        }
+        self.dialog = Dialog::NoConnects(inspection);
     }
 }

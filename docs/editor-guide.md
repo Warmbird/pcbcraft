@@ -289,16 +289,30 @@ parts and wires. Normal marks use dedicated blue theme ink; conflicts remain red
 
 **Analyze → ERC** runs the electrical rules check and lists intentional no-connects,
 unmarked unconnected pins and open wire ends, plus connected, missing or
-type-changed marker targets. Use **Show** to navigate to a target. Error ink
-identifies conflicting intent. A marker suppresses only its own unconnected-pin
-or dangling-end warning; it never removes wires, changes the netlist or clears
-physical DRC violations. New wires and endpoint attachments at an X are blocked,
-including with **W**; remove the mark first. Hovering or quickly clicking near
-an X does not start a wire. Older saved conflicts remain visible in the check.
+type-changed marker targets. It also reports **No-connect pin is connected** as
+an error when a pin connected to a net has electrical type `no_connect`. A
+selected alternate pin function takes precedence over the primary library type.
+Use **Show** to navigate to a target. If no schematic view can supply input,
+current rows stay visible but report actions are disabled. The connected-pin
+error has no **Remove marker** action, and placing a marker does not suppress it. A marker
+suppresses only its own unconnected-pin or dangling-end warning; it never
+removes wires, changes the netlist or clears physical DRC violations. New wires
+and endpoint attachments at an X are blocked, including with **W**; remove the
+mark first. Hovering or quickly clicking near an X does not start a wire.
+Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
-MCP reads the same report. The no-connect rule is the only ERC rule so far; it
-does not implement type-conflict or power-driver checks.
+While a check runs, the dialog hides its rows and shows the revision being checked,
+the current stage and a progress bar, with **Cancel check** in place of **Run again**.
+**Cancel check** stops the run and shows **Check canceled**; closing the dialog also
+cancels it. If the schematic or the open project changes before the run finishes,
+its result is discarded and the dialog shows **Schematic changed; check canceled.**
+A canceled or discarded run never replaces the kept report. Desktop builds
+run the check on a background worker thread; the browser advances the same engine
+check in bounded batches each frame, so the editor keeps drawing either way.
+MCP reads the same report. ERC runs two rules: one for no-connect markers and
+unconnected pins or wire ends, and one for connected library no-connect pins.
+It does not implement general type-conflict or power-driver checks.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires

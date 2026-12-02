@@ -384,6 +384,34 @@ impl std::fmt::Debug for RemotePackageCompletion {
     }
 }
 
+struct PendingRemoteErc {
+    source: pcbcraft_engine::erc::ErcSource,
+    _cancel: CancelOnDrop,
+    result: Receiver<Option<pcbcraft_engine::erc::Report>>,
+    request: Request,
+    chat: bool,
+    port: u16,
+}
+
+/// One deferred ERC run executing off the editor thread so large schematics do not stall live UI
+/// frames while indexing terminals or evaluating rules.
+#[derive(Default)]
+pub(super) struct RemoteErc {
+    pending: Option<PendingRemoteErc>,
+}
+
+impl std::fmt::Debug for RemoteErc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteErc").field("busy", &self.pending.is_some()).finish()
+    }
+}
+
+impl RemoteErc {
+    fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
 impl RemotePackageCompletion {
     fn busy(&self) -> bool {
         self.pending.is_some()
@@ -743,6 +771,113 @@ impl PcbApp {
         request.answer(result);
     }
 
+    /// Recognize ERC runs so terminal indexing and rule evaluation run off the editor thread.
+    pub(super) fn defer_erc(&self, body: &Value) -> bool {
+        body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::erc::RUN
+    }
+
+    /// Validate modal policy, protocol version, scope and parameters on the editor thread, then
+    /// evaluate ERC on a cancellable worker without mutating session state until publication.
+    pub(super) fn start_remote_erc(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        if request.expired() {
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "ERC request expired or disconnected")));
+            return;
+        }
+        if self.remote_erc.busy() {
+            request.answer(Err(Failure::new(ErrorCode::Busy, "ERC is already running; retry after it completes")));
+            return;
+        }
+        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::erc::RUN) {
+            request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
+            return;
+        }
+        if let Err(failure) = check_deferred_version(pcbcraft_engine::erc::RUN, &request.body()["params"]) {
+            request.answer(Err(failure));
+            return;
+        }
+        match self.session.prepare_erc(&request.body()["params"]["params"]) {
+            Ok(job) => {
+                let source = job.source().clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = Arc::clone(&cancel);
+                let worker_ctx = ctx.clone();
+                let (tx, result) = mpsc::sync_channel(1);
+                match thread::Builder::new().name("pcbcraft-erc-live".to_owned()).spawn(move || {
+                    let outcome = job.run_cancellable(&worker_cancel);
+                    let _ = tx.try_send(outcome);
+                    worker_ctx.request_repaint();
+                }) {
+                    Ok(_) => {
+                        let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                        self.remote_erc.pending = Some(PendingRemoteErc { source, _cancel: CancelOnDrop(cancel), result, request, chat, port });
+                        ctx.request_repaint();
+                    }
+                    Err(error) => {
+                        request.answer(Err(Failure::new(ErrorCode::Unavailable, format!("Could not start ERC worker: {error}"))));
+                    }
+                }
+            }
+            Err(error) => request.answer(Err(error.into())),
+        }
+    }
+
+    /// Recheck endpoint, turn, modal and snapshot currency before publishing the completed ERC
+    /// report to the session. Canceled, disconnected or stale runs never replace kept reports.
+    pub(super) fn poll_remote_erc(&mut self, ctx: &egui::Context) {
+        let Some((valid, current)) = self.remote_erc.pending.as_ref().map(|pending| {
+            let valid = !pending.request.expired()
+                && if pending.chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(pending.request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == pending.port && live.current() == pending.request.generation())
+                };
+            (valid, pending.source.is_current(&self.session))
+        }) else {
+            return;
+        };
+        if !valid || !current {
+            if let Some(pending) = self.remote_erc.pending.take() {
+                let PendingRemoteErc { request, .. } = pending;
+                request.answer(Err(obsolete(valid, "ERC canceled, disconnected or stale", self.session.revision())));
+            }
+            return;
+        }
+        let outcome = match self.remote_erc.pending.as_ref().map(|pending| pending.result.try_recv()) {
+            Some(Ok(outcome)) => Ok(outcome),
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(8));
+                return;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => Err(Failure::new(ErrorCode::Unavailable, "ERC worker stopped before completing")),
+            None => return,
+        };
+        let Some(PendingRemoteErc { source, request, .. }) = self.remote_erc.pending.take() else {
+            return;
+        };
+        let revision = self.session.revision();
+        let refusal = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::erc::RUN);
+        let result = if request.expired() {
+            Err(Failure::new(ErrorCode::Cancelled, "ERC canceled, disconnected or stale"))
+        } else if !source.is_current(&self.session) {
+            Err(Failure::new(ErrorCode::StaleRevision, "ERC canceled, disconnected or stale")
+                .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
+        } else if let Some(reason) = refusal {
+            Err(Failure::new(ErrorCode::Unavailable, reason))
+        } else {
+            outcome.and_then(|report| {
+                let report = report.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "ERC canceled"))?;
+                if !request.authority.grant_commit(request.deadline) {
+                    return Err(Failure::new(ErrorCode::Cancelled, "ERC request expired or disconnected before publication"));
+                }
+                self.session.publish_erc(&source, Arc::new(report)).map_err(Failure::from)
+            })
+        };
+        if result.is_ok() {
+            self.repaint_editors(ctx);
+        }
+        request.answer(result);
+    }
+
     /// Serve the in-app chat's endpoint on the editor thread while a message is being answered:
     /// run the tool calls the person answered, then gate the next request. Reading and allowed commands run through the same
     /// dispatcher as live MCP, with its refusals; the rest wait in the chat for Allow or Deny.
@@ -804,6 +939,10 @@ impl PcbApp {
         }
         if self.defer_package_completion(request.body()) {
             self.start_remote_package_completion(ctx, request, true);
+            return;
+        }
+        if self.defer_erc(request.body()) {
+            self.start_remote_erc(ctx, request, true);
             return;
         }
         let revision = self.session.revision();
@@ -2406,5 +2545,77 @@ mod package_completion_tests {
         assert_eq!(answer["result"]["changes"].as_array().unwrap().len(), 1);
         assert_eq!(answer["result"]["revision"], redo_revision + 1);
         assert_eq!(app.session.revision(), redo_revision + 1);
+    }
+
+    /// Live `schematic.run_erc` runs off the editor thread on a cancellable worker and rechecks
+    /// revision, endpoint lease, cancellation, deadline and modal policy before publishing.
+    #[test]
+    fn deferred_erc_runs_off_editor_thread_and_rechecks_before_publish() {
+        use pcbcraft_engine::erc;
+
+        /// Poll `poll_remote_erc` until the worker replies or the test deadline expires.
+        fn poll_erc_reply(app: &mut PcbApp, ctx: &egui::Context, reply: &Receiver<Value>) -> Value {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.poll_remote_erc(ctx);
+                if let Ok(value) = reply.try_recv() {
+                    return value;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for deferred ERC");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        for mode in 0..7 {
+            let (mut app, ctx) = fixture();
+            let revision = app.session.revision();
+            let before = app.session.snapshot().unwrap();
+            let inspected = app.session.inspect();
+            let body = json!({"method":"engine.execute","params":{"command":erc::RUN,"inspect":false,"params":{}}});
+            assert!(app.defer_erc(&body));
+            let (req, reply, authority) = request(&app, body.clone());
+            app.start_remote_erc(&ctx, req, false);
+            assert!(app.remote_erc.busy());
+            assert_eq!(app.session.revision(), revision);
+            match mode {
+                1 => {
+                    app.session.apply("project.rename", &json!({"name":"Concurrent ERC edit"})).unwrap();
+                }
+                2 => authority.cancel(),
+                3 => app.remote_erc.pending.as_mut().unwrap().request.deadline = Instant::now(),
+                4 => app.live_control = None,
+                5 => app.dialog = Dialog::About,
+                6 => {
+                    let (second_req, second_reply, _) = request(&app, body);
+                    app.start_remote_erc(&ctx, second_req, false);
+                    let busy = second_reply.try_recv().unwrap();
+                    assert_eq!(busy["code"], "busy");
+                }
+                _ => {}
+            }
+            let answer = poll_erc_reply(&mut app, &ctx, &reply);
+            if mode == 0 || mode == 6 {
+                assert_eq!(answer["result"]["status"], "current", "mode={mode}: {answer}");
+                assert_eq!(answer["result"]["revision"], revision);
+                assert_eq!(app.session.revision(), revision);
+                assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+                assert_eq!(app.session.inspect(), inspected);
+                assert_eq!(app.session.erc_report().unwrap().1, erc::Status::Current);
+            } else {
+                let expected = match mode {
+                    1 => "stale_revision",
+                    5 => "unavailable",
+                    _ => "cancelled",
+                };
+                assert_eq!(answer["code"], expected, "mode={mode}: {answer}");
+                assert!(app.session.erc_report().is_none(), "mode={mode}: refused/stale ERC must never publish");
+                if mode != 1 {
+                    assert_eq!(app.session.revision(), revision);
+                    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+                    assert_eq!(app.session.inspect(), inspected);
+                }
+            }
+            assert!(!app.remote_erc.busy());
+        }
     }
 }

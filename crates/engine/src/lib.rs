@@ -3612,6 +3612,11 @@ impl Project {
         self.components.values()
     }
 
+    /// Resolve a stable part ID in this snapshot's logical component index.
+    pub fn component_by_id(&self, id: &str) -> Option<&PartInstance> {
+        self.components.get(&schematic::wiring::parse_id(id, "component-")?)
+    }
+
     /// Adopt storage metadata after an edit introduces a locked part. Decoding already
     /// validates these requirements, and ordinary edits, removals and history retain them.
     /// The caller knows from the changed part that a lock was introduced; do not scan the map.
