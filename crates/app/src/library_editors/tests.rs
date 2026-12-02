@@ -104,6 +104,33 @@ fn footprint_definition_properties_save_a_default_reference_offset() {
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().reference_offset, None);
 }
 
+/// The generated reference warns below its offset fields while the default pad clearance trims
+/// it, here at the +0.1 mm Y offset from #613, and clears once it moves back out.
+#[test]
+fn footprint_reference_warns_while_the_pad_clearance_clips_it() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click(&mut h, "Generate silkscreen reference");
+    crate::tests::click(&mut h, "Apply");
+    let warning = super::form::REFERENCE_CLIPPED;
+    assert!(h.query_by_label(warning).is_none(), "the default offset clears the pads");
+    let set_y = |h: &mut Harness<'_, PcbApp>, value: &str| {
+        let field = "Reference Y offset (mm)";
+        h.get_by_label(field).click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_label(field).type_text(value);
+        h.run();
+        crate::tests::click(h, "Apply");
+    };
+    set_y(&mut h, "0.1");
+    assert!(h.query_by_label(warning).is_some(), "+0.1 mm Y enters the clearance");
+    set_y(&mut h, "0");
+    assert!(h.query_by_label(warning).is_none(), "moving back out clears the warning");
+}
+
 /// Project and definition Browsers share row geometry and disclosure controls. Folding a
 /// definition retains its selected primitive and both document histories at normal/compact widths.
 #[test]
@@ -966,6 +993,81 @@ fn unfocused_host_does_not_cancel_another_windows_definition_tool() {
     assert!(matches!(app.library_editors.documents[&document].tool, canvas::Tool::Draw { start: Some(_), .. }));
 }
 
+/// New Window gives each copied definition pane its own source pane's camera. A pane that is not
+/// the bound one keeps its retained presentation instead of starting from the bound pane's
+/// camera, and both source panes are left as they were.
+#[test]
+fn new_window_copies_each_definition_panes_own_camera() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let document = app.library_editors.active.unwrap();
+    let root = app.views.active.id();
+    let second = app.views.open_beside(root).unwrap();
+    let navigate = |app: &mut PcbApp, zoom: f32, at: pcbcraft_engine::schematic::Point| {
+        let camera = &mut app.library_editors.documents.get_mut(&document).unwrap().camera;
+        camera.set_zoom(zoom);
+        camera.center_on(at);
+    };
+    app.bind_library_view(root);
+    navigate(&mut app, 2.0, pcbcraft_engine::schematic::Point { x_nm: 2_540_000, y_nm: 0 });
+    app.bind_library_view(second);
+    navigate(&mut app, 4.0, pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 5_080_000 });
+    let saved = |app: &PcbApp, view: crate::ViewId| app.library_editors.view_camera(document, view).unwrap().saved_state();
+    let (first, retained) = (saved(&app, root), saved(&app, second));
+    assert_ne!(first, retained, "the two panes start on different cameras");
+
+    app.apply_view_action(&Context::default(), root, crate::editor_windows::ViewAction::NewWindow);
+    let host = app.views.hosts.keys().copied().max().unwrap();
+    let mut panes = app.views.hosts[&crate::editor_layout::HostId::ROOT].layout.views();
+    panes.extend(app.views.hosts[&host].layout.views());
+    assert_eq!(panes.len(), 4, "the new window copies both panes");
+    // Every placed pane binds again on the next frame, in host order.
+    for view in &panes {
+        app.bind_library_view(*view);
+    }
+    let copies = &panes[2..];
+    assert_eq!(saved(&app, copies[0]), first, "the copy of the unbound pane keeps that pane's camera");
+    assert_eq!(saved(&app, copies[1]), retained, "the copy of the bound pane keeps the bound camera");
+    assert_eq!(saved(&app, root), first, "the source panes are unchanged");
+    assert_eq!(saved(&app, second), retained);
+}
+
+/// New Window cancels a retained definition pane's pending Fit or centering on the source as well
+/// as on the copy, as it does for the bound pane, and keeps the source's displayed transform, so
+/// a request made before the copy cannot move that pane when it is shown again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn new_window_cancels_pending_navigation_on_a_retained_definition_pane() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let document = app.library_editors.active.unwrap();
+    let root = app.views.active.id();
+    let second = app.views.open_beside(root).unwrap();
+    app.bind_library_view(root);
+    app.bind_library_view(second);
+    app.bind_library_view(root);
+    {
+        let camera = &mut app.library_editors.documents.get_mut(&document).unwrap().camera;
+        camera.set_zoom(2.0);
+        camera.request_fit();
+    }
+    // The sibling keeps its own presentation, so binding it again parks the first pane with its
+    // request still pending.
+    app.bind_library_view(second);
+    let pending = |app: &PcbApp, view: crate::ViewId| app.library_editors.view_camera(document, view).unwrap().navigation_pending();
+    let shown = |app: &PcbApp, view: crate::ViewId| app.library_editors.view_camera(document, view).unwrap().saved_state();
+    assert!(pending(&app, root), "the retained pane still waits to fit");
+    let before = shown(&app, root);
+
+    app.apply_view_action(&Context::default(), root, crate::editor_windows::ViewAction::NewWindow);
+    let host = app.views.hosts.keys().copied().max().unwrap();
+    let copy = app.views.hosts[&host].layout.views()[0];
+    assert!(!pending(&app, root), "the source's pending Fit is cancelled");
+    assert!(!pending(&app, copy), "the copy does not start with it");
+    assert_eq!(shown(&app, root), before, "the source keeps its displayed transform");
+    assert_eq!(shown(&app, copy), before, "and the copy starts from it");
+}
+
 /// A live runtime view can have switched to another definition. Review must restore the
 /// requested document's pending fields, rather than trusting that old view ID alone.
 #[test]
@@ -1016,7 +1118,11 @@ fn authoring_basics_ribbon_arrays_and_pin_properties() {
         h.get_by_label(label).type_text(value);
         h.run();
     }
+    h.state_mut().message = Some("Previous array error".into());
+    h.state_mut().library_editors.notice = Some("Previous array notice".into());
     crate::tests::click(&mut h, "Create");
+    assert!(h.state().message.is_none());
+    assert!(h.state().library_editors.notice.is_none());
     let changed = h.state().library_editors.documents[&id].session.snapshot();
     assert_eq!(changed.objects.len(), before.objects.len() + 3);
     assert_eq!(h.state().library_editors.documents[&id].session.revision(), 1);
@@ -1051,11 +1157,15 @@ fn library_group_selection_and_stale_array_do_not_overwrite_edits() {
     let draft = editing::ArrayDraft::new(id, view, doc);
     h.state_mut().library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
     h.state_mut().dialog = Dialog::LibraryArray(Box::new(draft));
+    h.state_mut().message = Some("Previous array error".into());
+    h.state_mut().library_editors.notice = Some("Previous array notice".into());
     h.run();
     crate::tests::click(&mut h, "Create");
     assert!(matches!(h.state().dialog, Dialog::LibraryArray(..)));
     assert_eq!(h.state().library_editors.documents[&id].session.revision(), 1);
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().objects.len(), 2);
+    assert_eq!(h.state().message.as_deref(), Some("Previous array error"));
+    assert_eq!(h.state().library_editors.notice.as_deref(), Some("Previous array notice"));
     crate::tests::click(&mut h, "Cancel");
 }
 
@@ -1088,6 +1198,40 @@ fn multiunit_symbol_editor_selects_and_adds_units_through_shared_actions() {
         assert!(added.native().is_err());
         assert!(h.state().session.project().is_none());
     }
+}
+
+/// A pin placed with the Pin tool in an added unit takes a number no unit uses, so the
+/// part-wide name and electrical type of the main unit's pin 1 stay as authored.
+#[test]
+fn pin_tool_in_added_unit_takes_a_number_unused_by_every_unit() {
+    use pcbcraft_engine::{authoring::Primitive, schematic::ElectricalType};
+    let mut app = PcbApp::default();
+    let id = app.library_editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    app.run_window_command(&Context::default(), "app.library_focus", &json!({"document":id})).unwrap();
+    let Primitive::Pin { number, at, alternates, appearance, .. } = app.library_editors.documents[&id].session.snapshot().objects[&1].clone() else {
+        panic!("pin 1 expected")
+    };
+    assert_eq!(number, "1");
+    let vcc = Primitive::Pin { number, name: Some("VCC".into()), electrical_type: ElectricalType::PowerIn, alternates, at, appearance };
+    app.library_editors.edit(id, 0, Action::Replace { object: 1, primitive: vcc.clone() }).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click(&mut h, "Add unit");
+    assert_eq!(h.state().library_editors.documents[&id].session.snapshot().unit, "unit-1");
+    crate::tests::click(&mut h, "Pin");
+    let area = h.get_by_label("Library canvas").rect();
+    let at = h.state().library_editors.documents[&id].camera.screen(pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 0 }, area);
+    h.hover_at(at);
+    h.run();
+    h.drag_at(at);
+    h.run();
+    h.drop_at(at);
+    h.run();
+    let item = h.state().library_editors.documents[&id].session.snapshot();
+    let placed: Vec<_> =
+        item.objects.values().filter_map(|p| if let Primitive::Pin { number, .. } = p { Some(number.as_str()) } else { None }).collect();
+    assert_eq!(placed, ["3"], "the new pin must not reuse a number of the main unit");
+    assert_eq!(item.other_units["main"][&1], vcc, "the main unit's pin 1 must keep its name and electrical type");
 }
 
 /// Normalized Copy/Paste events reach the same internal clipboard operations as the raw-key
@@ -1820,4 +1964,417 @@ fn unfocused_batches_ignore_library_canvas_keyboard_commands() {
             }
         }
     }
+}
+
+/// Tool-start keys resolve against a same-batch Escape in event order: a press before
+/// Escape stays cancelled, a press after it still arms — the same ordered resolution
+/// the paste/duplicate preview chords use.
+#[test]
+fn library_tool_keys_resolve_against_same_batch_escape() {
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        for (batch, armed) in [
+            (vec![egui::Key::P, egui::Key::Escape], false),
+            (vec![egui::Key::Escape, egui::Key::P], true),
+            (vec![egui::Key::P, egui::Key::Escape, egui::Key::P], true),
+            (vec![egui::Key::L, egui::Key::Escape], false),
+            (vec![egui::Key::M, egui::Key::Escape], false),
+        ] {
+            let mut app = PcbApp::default();
+            app.new_library_item(kind);
+            let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+            h.run();
+            let id = h.state().library_editors.active.unwrap();
+            h.state_mut().library_editors.documents.get_mut(&id).unwrap().selection =
+                h.state().library_editors.documents[&id].session.snapshot().objects.keys().copied().collect();
+            let area = h.get_by_label("Library canvas").rect();
+            h.hover_at(area.center());
+            h.run();
+            for key in &batch {
+                h.input_mut().events.push(egui::Event::Key {
+                    key: *key,
+                    physical_key: Some(*key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            h.run();
+            let tool = &h.state().library_editors.documents[&id].tool;
+            assert_eq!(matches!(tool, canvas::Tool::Select), !armed, "{kind:?} {batch:?}: tool={tool:?}");
+            assert_eq!(armed, matches!(tool, canvas::Tool::Draw { .. } | canvas::Tool::Move { .. } | canvas::Tool::MoveGroup { .. }));
+        }
+        // The footprint courtyard letter resolves the same way.
+        if kind == Kind::Footprint {
+            for (batch, armed) in [(vec![egui::Key::C, egui::Key::Escape], false), (vec![egui::Key::Escape, egui::Key::C], true)] {
+                let mut app = PcbApp::default();
+                app.new_library_item(kind);
+                let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+                h.run();
+                let id = h.state().library_editors.active.unwrap();
+                let area = h.get_by_label("Library canvas").rect();
+                h.hover_at(area.center());
+                h.run();
+                for key in &batch {
+                    h.input_mut().events.push(egui::Event::Key {
+                        key: *key,
+                        physical_key: Some(*key),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                h.run();
+                let tool = &h.state().library_editors.documents[&id].tool;
+                assert_eq!(matches!(tool, canvas::Tool::Select), !armed, "{batch:?}: tool={tool:?}");
+                assert_eq!(armed, matches!(tool, canvas::Tool::Draw { kind: canvas::Place::Courtyard, .. }));
+            }
+        }
+    }
+}
+
+/// Deletion follows the tool at the press, even when Escape or a tool start shares its batch.
+#[test]
+fn library_delete_keys_act_only_in_select_at_the_press() {
+    use egui::Key::{Backspace, Delete, Escape, P};
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        for key in [Delete, Backspace] {
+            for (armed_before, batch, deleted, armed_after) in [
+                (false, vec![P, key, Escape], false, false),
+                (true, vec![key, Escape], false, false),
+                (true, vec![Escape, key], true, false),
+                (false, vec![key, P], true, true),
+            ] {
+                let mut app = PcbApp::default();
+                app.new_library_item(kind);
+                let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+                h.run();
+                let id = h.state().library_editors.active.unwrap();
+                let before = h.state().library_editors.documents[&id].session.snapshot();
+                assert!(!before.objects.is_empty());
+                let selection = before.objects.keys().copied().collect();
+                h.state_mut().library_editors.documents.get_mut(&id).unwrap().selection = selection;
+                let area = h.get_by_label("Library canvas").rect();
+                h.hover_at(area.center());
+                h.run();
+                if armed_before {
+                    h.key_press(P);
+                    h.run();
+                    assert!(matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Draw { .. }));
+                }
+                let revision = h.state().library_editors.documents[&id].session.revision();
+                for key in &batch {
+                    h.input_mut().events.push(egui::Event::Key {
+                        key: *key,
+                        physical_key: Some(*key),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                h.run();
+                let document = &h.state().library_editors.documents[&id];
+                assert_eq!(matches!(document.tool, canvas::Tool::Draw { .. }), armed_after, "{kind:?} {batch:?}");
+                let after = document.session.snapshot();
+                if deleted {
+                    assert!(after.objects.is_empty(), "{kind:?} {batch:?}");
+                    assert_eq!(document.session.revision(), revision + 1);
+                } else {
+                    assert_eq!(after.as_ref(), before.as_ref(), "{kind:?} {batch:?}");
+                    assert_eq!(document.session.revision(), revision);
+                    assert_eq!(document.selection, before.objects.keys().copied().collect());
+                }
+            }
+        }
+    }
+}
+
+/// Rotation follows the tool at each press, including a preview armed in an earlier batch.
+#[test]
+fn library_rotation_uses_the_tool_active_at_the_press() {
+    use egui::Key::{Escape, M, P, R};
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        for (start, batch, edits) in [
+            (None, vec![P, R, Escape], 0),
+            (Some(P), vec![R, Escape], 0),
+            (Some(M), vec![R, Escape], 0),
+            (Some(P), vec![Escape, R], 1),
+            (Some(M), vec![Escape, R, R], 2),
+        ] {
+            let mut app = PcbApp::default();
+            app.new_library_item(kind);
+            let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+            h.run();
+            let id = h.state().library_editors.active.unwrap();
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            let object = *doc.session.snapshot().objects.keys().next().unwrap();
+            doc.select(Some(object)).unwrap();
+            let before = doc.session.snapshot();
+            let revision = doc.session.revision();
+            let area = h.get_by_label("Library canvas").rect();
+            h.hover_at(area.center());
+            h.run();
+            if let Some(key) = start {
+                h.key_press(key);
+                h.run();
+                assert!(!matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Select));
+            }
+            for key in &batch {
+                h.input_mut().events.extend([true, false].map(|pressed| egui::Event::Key {
+                    key: *key,
+                    physical_key: Some(*key),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }));
+            }
+            h.run();
+            let doc = &h.state().library_editors.documents[&id];
+            assert!(matches!(doc.tool, canvas::Tool::Select), "{kind:?} {start:?} {batch:?}");
+            assert_eq!(doc.session.revision(), revision + edits, "{kind:?} {start:?} {batch:?}");
+            assert_eq!(doc.session.snapshot().as_ref() == before.as_ref(), edits == 0, "{kind:?} {start:?} {batch:?}");
+        }
+    }
+}
+
+/// A rotation that commits the selection exits outline drawing before the next delete key.
+#[test]
+fn library_delete_keys_see_the_select_tool_after_rotation() {
+    use egui::Key::{Backspace, Delete, R};
+    use pcbcraft_engine::schematic::Point;
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        for key in [Delete, Backspace] {
+            for (batch, deleted) in [([R, key], true), ([key, R], false)] {
+                let mut app = PcbApp::default();
+                app.new_library_item(kind);
+                let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+                h.run();
+                let id = h.state().library_editors.active.unwrap();
+                let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+                let object = *doc.session.snapshot().objects.keys().next().unwrap();
+                doc.select(Some(object)).unwrap();
+                let revision = doc.session.revision();
+                doc.tool = canvas::Tool::Polyline { points: vec![Point { x_nm: 0, y_nm: 0 }], revision };
+                let area = h.get_by_label("Library canvas").rect();
+                h.hover_at(area.center());
+                h.run();
+                for key in batch {
+                    h.input_mut().events.push(egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                h.run();
+                let doc = &h.state().library_editors.documents[&id];
+                assert!(matches!(doc.tool, canvas::Tool::Select), "{kind:?} {batch:?}");
+                assert_eq!(doc.session.snapshot().objects.contains_key(&object), !deleted, "{kind:?} {batch:?}");
+                assert_eq!(doc.session.revision(), revision + if deleted { 2 } else { 1 }, "{kind:?} {batch:?}");
+            }
+        }
+    }
+}
+
+/// The definition name stays in the app bar and the Library menu exposes applicable actions.
+#[test]
+fn definition_menus_separate_file_operations_from_library_actions() {
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        let mut app = PcbApp::default();
+        app.preferences.theme = if kind == Kind::Symbol { crate::ThemeChoice::Dark } else { crate::ThemeChoice::Light };
+        app.new_library_item(kind);
+        let id = app.library_editors.active.unwrap();
+        let title = app.library_editors.documents[&id].session.snapshot().name.clone();
+        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app| app.frame(ui), app);
+        h.run();
+        let file = h.get_by_label("File").rect();
+        assert!(
+            h.query_all_by_label(title.as_str()).any(|node| file.y_range().contains(node.rect().center().y)),
+            "the definition name belongs in the File menu's app bar row"
+        );
+        crate::tests::click(&mut h, "File");
+        h.get_by_label(if IN_BROWSER { "Download Library Item…" } else { "Save Library Copy…" });
+        assert!(h.query_by_label("Remap pins…").is_none());
+        h.key_press(egui::Key::Escape);
+        h.run();
+
+        h.get_by_role_and_label(egui::Role::Button, "Library").click();
+        h.run();
+        h.get_by_label("Publish…");
+        h.get_by_label("Edit copy");
+        assert!(h.query_by_label("Save Library Copy…").is_none());
+        for label in ["Preview pin table…", "Remap pins…"] {
+            assert_eq!(h.query_by_label(label).is_some(), kind == Kind::Symbol, "{label}");
+        }
+    }
+}
+
+/// Deleting the selection with Delete on the canvas is a successful edit that bypasses the
+/// editor's intents; it still replaces an older open error and library notice in the status
+/// bar (#729). A key that changes nothing keeps them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn canvas_delete_replaces_an_old_library_message() {
+    let open_error = "This is a published footprint, not an editable library item.";
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    app.message = Some(open_error.into());
+    app.library_editors.notice = Some("Old library notice".into());
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    let area = h.get_by_label("Library canvas").rect();
+    h.hover_at(area.center());
+    h.run();
+    h.input_mut().focused = true;
+    let press = |h: &mut Harness<'_, PcbApp>| {
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: Some(egui::Key::Delete),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run();
+    };
+    // Nothing selected: Delete changes nothing, so the old message stays.
+    let revision = h.state().library_editors.documents[&id].session.revision();
+    press(&mut h);
+    assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+    assert_eq!(h.state().message.as_deref(), Some(open_error));
+
+    let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+    doc.selection = doc.session.snapshot().objects.keys().copied().collect();
+    press(&mut h);
+    assert!(h.state().library_editors.documents[&id].session.revision() > revision);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label_contains("published footprint").is_none());
+    assert!(h.query_by_label("Old library notice").is_none());
+}
+
+/// A menu choice or shortcut in a symbol or footprint editor replaces an older shell message
+/// and library notice, and the editor shows messages in its bottom status bar (#614).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn editor_messages_are_in_the_status_bar_and_replaced_by_the_next_intent() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    app.message = Some("Open or create a project to use this workspace.".into());
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let message = h.get_by_label("Open or create a project to use this workspace.").rect();
+    assert!(message.top() > 900. - 48., "message drawn at {message:?}, not in the bottom status bar");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label("Open or create a project to use this workspace.").is_none());
+}
+
+/// A picker open that fails while another workspace is active reports its error in that
+/// workspace's status, not only as a library notice nobody sees there (#615). A failed
+/// save or export, which has no open target, stays a library notice.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_open_is_shown_in_the_active_workspace() {
+    let error = "This is a published footprint, not an editable library item.";
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &serde_json::json!({})).unwrap();
+    app.run_window_command(&egui::Context::default(), "app.set_workspace", &serde_json::json!({"workspace": "schematic"})).unwrap();
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Err(error.into())).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert_eq!(h.state().message.as_deref(), Some(error));
+    assert!(h.query_by_label_contains("published footprint").is_some());
+
+    h.state_mut().message = None;
+    let send = h.state_mut().library_editors.files.stand_in();
+    send.send(Err("Could not save".into())).unwrap();
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), Some("Could not save"));
+}
+
+/// An item the editor refuses after decoding (here: already open) is a failed open too, so its
+/// error reaches the shell. The refusal clears the open target, a later save error stays a
+/// library notice, and that newer result replaces the shown open error instead of hiding
+/// behind it. An unrelated shell message is never cleared by a library result.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refused_open_is_reported_and_newer_library_results_replace_it() {
+    let ctx = Context::default();
+    let mut app = PcbApp::default();
+    let item = Item::new(Kind::Footprint).unwrap();
+    app.library_editors.open(item.clone(), true).unwrap();
+    // The frame loop places that first document before any later open completes.
+    app.library_editors.pending_document = None;
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Ok(io::Outcome::Opened(Box::new(item)))).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    let refused = "This library item is already open; its current edits were kept.";
+    assert_eq!(app.message.as_deref(), Some(refused));
+    assert_eq!(app.library_editors.open_target, None);
+
+    let send = app.library_editors.files.stand_in();
+    send.send(Err("Could not save".into())).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    assert_eq!(app.message, None);
+    assert_eq!(app.library_editors.notice(), Some("Could not save"));
+
+    app.message = Some("Unrelated problem".into());
+    let send = app.library_editors.files.stand_in();
+    send.send(Ok(io::Outcome::Exported("Exported library item".into()))).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    assert_eq!(app.message.as_deref(), Some("Unrelated problem"));
+    assert_eq!(app.library_editors.notice(), Some("Exported library item"));
+}
+
+/// The expanded dialog commits after the canvas pass. It preserves previous status on a
+/// refused Apply and clears that status once the valid edit changes the document.
+#[test]
+fn expanded_library_properties_clear_status_only_after_a_successful_apply() {
+    use egui_kittest::kittest::NodeT;
+
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    crate::tests::click(&mut h, "Pad 1 · 1");
+    crate::tests::click(&mut h, "More properties…");
+    assert!(matches!(h.state().dialog, Dialog::LibraryProperties(..)));
+    h.state_mut().message = Some("Old library error".into());
+    h.state_mut().library_editors.notice = Some("Old library notice".into());
+    let revision = h.state().library_editors.documents[&id].session.revision();
+
+    let apply_width = |h: &mut Harness<'_, PcbApp>, value: &str| {
+        h.query_all_by_label("Width (mm)").find(|node| !node.accesskit_node().is_disabled()).unwrap().click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.query_all_by_label("Width (mm)").find(|node| !node.accesskit_node().is_disabled()).unwrap().type_text(value);
+        h.run();
+        h.query_all_by_label("Apply").find(|node| !node.accesskit_node().is_disabled()).unwrap().click();
+        h.run();
+    };
+
+    apply_width(&mut h, "bad length");
+    assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+    assert_eq!(h.state().message.as_deref(), Some("Old library error"));
+    assert_eq!(h.state().library_editors.notice(), Some("Old library notice"));
+
+    apply_width(&mut h, "0.7");
+    assert!(h.state().library_editors.documents[&id].session.revision() > revision);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), None);
+    crate::tests::click(&mut h, "Close");
+    assert!(h.query_by_label("Old library error").is_none());
+    assert!(h.query_by_label("Old library notice").is_none());
 }

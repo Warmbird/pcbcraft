@@ -439,6 +439,36 @@ fn zone_modifier_clicks_keep_multiple_targets() {
     }
 }
 
+/// A hole edge can be crossed, while containment requires the entire zone.
+#[test]
+fn zone_box_distinguishes_hole_crossing_from_containment() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let zone = h.state().session.project().unwrap().boards().next().unwrap().zones()[0].id;
+    let hole =
+        [[3_000_000, 3_000_000], [6_000_000, 3_000_000], [6_000_000, 6_000_000], [3_000_000, 6_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    run(&mut h, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":zone,"holes":[hole]}));
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    let top_left = at(&h, 2_000_000, 2_000_000);
+    let bottom_right = at(&h, 7_000_000, 7_000_000);
+    zone_box(&mut h, top_left, bottom_right, Modifiers::NONE);
+    assert!(h.state().views.active.board.zones.selection().is_empty());
+
+    zone_box(&mut h, bottom_right, top_left, Modifiers::NONE);
+    assert!(h.state().views.active.board.zones.selection().contains(&zone));
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.board.zones.selection().is_empty());
+
+    let top_left = at(&h, -1_000_000, -1_000_000);
+    let bottom_right = at(&h, 11_000_000, 11_000_000);
+    zone_box(&mut h, top_left, bottom_right, Modifiers::NONE);
+    assert!(h.state().views.active.board.zones.selection().contains(&zone));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Left-to-right boxes contain whole zones, right-to-left crosses edges; modifier boxes combine.
 #[test]
 fn zone_boxes_follow_direction_modifiers_and_visibility() {
@@ -745,4 +775,26 @@ fn board_group_ribbon_move_places_the_whole_zone_selection() {
     for (old, new) in before.boards().next().unwrap().zones().iter().zip(after.zones()) {
         assert_eq!(new.points[0], Point { x_nm: old.points[0].x_nm + 5_080_000, y_nm: old.points[0].y_nm + 2_540_000 });
     }
+}
+
+/// The island policy checkbox commits one authored edit, and Undo restores the exact bytes.
+#[test]
+fn zone_unconnected_island_checkbox_commits_once_and_undoes() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    h.get_by_role_and_label(Role::CheckBox, "Remove unconnected islands").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::CheckBox, "Remove unconnected islands").click();
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.remove_unconnected_islands);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }

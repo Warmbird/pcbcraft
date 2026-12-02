@@ -41,6 +41,8 @@ into its own window. **Dock Assistant** returns it to the workspace.
 Minimize folds the panel into the bottom-right strip. Close hides the panel
 and keeps the conversation available when you reopen it.
 
+[![The native Assistant panel with the agent chooser and Connect button.](book/images/assistant.png)](book/images/assistant.png)
+
 The Assistant talks to a coding agent you already have, over the
 [Agent Client Protocol](https://agentclientprotocol.com) (ACP), as SolidCraft's agent chat does.
 PCBCraft finds installed agents by itself: Claude Code (through
@@ -111,6 +113,11 @@ the screen's `horizontal` (left-to-right) or `vertical` (top-to-bottom) axis,
 composes with its quarter-turn rotation, keeps attached wires on their terminals,
 and is one undoable revision-checked edit. Applying the same axis twice restores
 the original pose; inspection publishes `mirrored` on each affected symbol.
+`schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
+takes) across `axis` as one revision-checked undo step. The pivot is the center of
+the selected symbol origins, net-label anchors and wire vertices, snapped so grid
+points stay on the grid; mirroring twice on the same axis restores the group. An
+empty selection, an unknown ID or an item on another sheet is refused unchanged.
 
 `schematic.set_symbol_fields` applies reference, value and optional `rotation`,
 `x_nm` and `y_nm` together as one revision-checked undo step, matching the schematic
@@ -157,7 +164,9 @@ The live connection runs every project command in `list_commands`, such as
 `schematic.delete_wire` or `edit.undo`, in the window's own session, so the
 editor and the agent share one undo history and the status bar names each edit
 (for example **Delete Wire through MCP**). `project.new` waits until the open
-project's unsaved changes are saved or discarded in the editor. Commands normally
+project's unsaved changes are saved or discarded in the editor. Headless-only
+commands, such as the [KiCad schematic import](schematic/kicad-import.md), are not in the
+live `list_commands` and fail with `unavailable` there. Commands normally
 wait while an inline text edit, dialog or file operation is open. Addressed
 `app.library_pin_remap` apply/cancel may resolve its own remap dialog; a new live
 preview and other gated document/presentation commands still refuse that dialog.
@@ -217,14 +226,16 @@ state, and a completed save can also adopt project metadata without advancing th
 revision: the first Save As of an Untitled project takes the destination's name,
 and the session and its undo history adopt that name, the storage layout and sheet
 occurrence IDs. Inspect the project again after every successful save, even when
-the revision is unchanged. `file.open` replaces the project. The separate
+the revision is unchanged. `file.open` replaces the project and `file.close`
+unloads it, ending its undo history. The separate
 `ui.` input commands described below can invoke authored edits. Call `inspect_editor` for the window,
 view and arrangement IDs they take, with each view's workspace, selection, zoom, center and grid:
 
 | Commands | Matching control |
 |---|---|
-| `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
+| `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.open_window` opens a new window laid out like the one holding `view`, with the same panes, split and cameras as independent views, focused on `view`'s pane or on the window's focused pane when `view` is a cached document; a pane header's **Open in new window** opens that pane alone. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
 | `view.fit`, `view.center`, `view.zoom` | **Fit**, Browser centering and wheel zoom |
+| `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects; fails when the view has nothing selected |
 | `view.open_sheet` | A sheet row in the Browser; takes the view ID and sheet UUID |
 | `app.set_workspace` | Choose a workspace in an addressed pane, here, beside it or in a native window. Use `render` for the desktop board preview. |
 | `app.set_render_board` | **Browse…** in 3D render. Takes the view ID and a board UUID from the open project. |
@@ -232,20 +243,32 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
 | `app.library_new`, `app.library_fork_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
-| `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution). Track ends follow moving pads in the same undo step |
+| `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step |
 | `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer. Edits that join two nets are refused |
 | `pcb.set_footprint_reference_offset` | Move the reference of a placed footprint. `offset` is a local `{x_nm, y_nm}` displacement from the library default. A zero offset restores that default |
 | `pcb.set_footprint_reference_text` | Set sparse placement-local `appearance` fields for printed text, font, paired size/stroke, local rotation, alignment and visibility, with an optional `offset`. Null appearance resets inheritance. The component's reference and schematic use the separate shared reference edit |
 | `pcb.delete_footprints` | Delete the addressed board placements atomically; retain schematic components and pinned physical assignments for re-placement |
-| `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing, remembered separately for schematic and PCB views; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties |
+| `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing (`spacing_nm`) and snapping (`snap`; `false` places at the exact pointer position, while pins, pads, track ends and vias still attract), remembered separately for schematic and PCB views and reported per view as `grid_spacing_nm` and `grid_snap`; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties |
 | `view.set_selection_filters` | Per-view Selection filters checkboxes, `collapsed` and `open` card state. On PCB views, optional `include_locked: false` excludes locked footprints, tracks and vias from selection (default: `true`); project inspection is unchanged. Selection commands refuse disabled targets |
 | `view.set_panel_position` | `panel`: `layers`, `properties` or `selection_filters`; `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
 | `arrangement.select`, `arrangement.create`, `arrangement.rename`, `arrangement.delete` | **File → Layouts**: **Activate**, **New arrangement**, **Duplicate…**, **Rename…** and **Delete…** |
 | `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets toggles, ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
 | `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
 | `file.save` | **File → Save** for a project that already has a location |
+| `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
 | `file.save_as`, `file.open` | **File → Save As** and **File → Open** with an absolute `path` instead of the picker. Save As takes `format` `folder` or `archive` (`.pc` is added when missing) and refuses an existing file or project folder, while an empty folder becomes the project folder; an Untitled project takes the destination's name. Open accepts a project folder, its entry point or a `.pc` archive and is refused while the project has unsaved changes. Both run in the background through the editor's file workers: keep the `file.operation.id` the reply reports and follow `inspect_editor` until `file.last.id` is at least that ID. Read `file.last.status` only when the IDs are equal; a greater `file.last.id` means a later job replaced the result, so report it as unavailable rather than taking that job's outcome as yours. A failed or abandoned job keeps the current design, unsaved state and history. An unavailable result says nothing about the outcome: the earlier job may have saved or opened, and that is not undone, so inspect the project and `file.location` before going on |
 | `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned opens may still be running before abandoning is refused |
+
+Use `view.highlight_net` with a view ID, its `history_root_revision`, the
+current `expected_revision`, and a `target` from the addressed document.
+A schematic target is `{"kind":"wire","wire":"wire-5"}` or
+`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB
+target is `{"kind":"pad","footprint":"footprint-4","pad":"1"}` or
+`{"kind":"copper","id":"<track or via UUID>"}`. Use `{"kind":"clear"}`
+to clear the probe. `inspect_editor.views[].highlighted_net` reports the
+source view, display name, and counterpart state for panes showing the net.
+The command uses the same probe handler and **Follow selection** preference as
+the canvas. It preserves zoom, focus, edit selection, revision and history.
 
 Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason.
@@ -269,7 +292,7 @@ another command.
 ## Net wire appearance
 
 `nets.inspect_appearance` reports a logical net’s effective schematic wire
-override and identity status. `nets.set_appearance` takes `expected_revision`,
+override and identity status. It is a query, so a `--read-only` session can run it. `nets.set_appearance` takes `expected_revision`,
 a net `target` and an `appearance` patch. Send an RGB `color` array or a
 `width_cp` integer from 50 to 800 hundredths of a point to set those channels.
 Use a nonempty `clear` array naming `color` or `width_cp` to remove individual
@@ -286,6 +309,24 @@ Undo step. Send `targets`, `expected_revision` and a `changes` object with an
 optional `appearance` patch, `add_classes` and `remove_classes`. Omitted fields
 keep their values on each net. Class lists update assignments to existing rule
 definitions. An invalid or repeated electrical target rejects the entire edit.
+
+## Track current capacity
+
+`pcb.analyze_track_capacity` checks every routed track of one addressed net
+against a requested current and an allowed temperature rise with the published
+IPC-2221 relationship. The request takes a scoped net target, persistent or
+derived as the net-class chooser accepts, a current in exact amperes and a
+temperature rise in exact kelvin. The versioned reply reports one row per segment — width, finished
+copper thickness with basis, outer or inner class, typed capacity and status —
+plus command-local findings for exceeded segments, with request provenance on
+the inputs, named method sources, and totals and omitted counts when the
+shared segment-and-finding listing budget truncates a very large net. Vias, pads and zone copper are
+named as not checked, unknown copper thickness stays unknown, and branch
+currents are not resolved, so every segment is checked against the full
+requested current. The command is read-only, works headless and live, and
+keeps its report with `inspect: false`. See
+[Track current capacity](pcb/track-capacity.md) for the method, sources and
+net resolution.
 
 ## MCP reference
 

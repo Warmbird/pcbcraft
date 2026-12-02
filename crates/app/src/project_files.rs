@@ -279,6 +279,21 @@ impl ProjectFiles {
         }
     }
 
+    /// A short default output name from the successfully opened folder or packed archive.
+    pub(super) fn project_file_name(&self, session: &Session) -> Option<&str> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;
+            let path = saved.target.path();
+            if saved.target.format() == "folder" { path.file_name()?.to_str() } else { path.file_stem()?.to_str() }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = session;
+            None
+        }
+    }
+
     /// Restore desktop history from app storage without reading any project files at startup.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn with_recent(text: Option<&str>) -> Self {
@@ -330,6 +345,11 @@ impl ProjectFiles {
     /// Whether a file operation is outstanding. Edits may continue during a save.
     pub(super) fn busy(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// Release the closed project's save baseline and location, retaining recent files and job IDs.
+    pub(super) fn release_project(&mut self) {
+        self.saved = None;
     }
 
     /// Whether replacing the current project would discard edits since its last known saved snapshot.

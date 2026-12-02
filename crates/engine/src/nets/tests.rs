@@ -261,9 +261,11 @@ fn ambiguous_split_has_explicit_persisted_revision_checked_resolution() {
     round_trip(&session);
 }
 
-/// Allocation refusal at the canonical transaction boundary cannot publish a partial named edit.
+/// A full registry survives folder/archive round trips; one extra record or a named edit
+/// requiring a new identity is refused without publishing a partial project transaction.
 #[test]
 fn exhausted_registry_preserves_the_project_revision_history_and_update_preview() {
+    assert_eq!(MAX_RECORDS, 4096);
     let (mut session, pins) = circuit(2, true);
     connect(&mut session, &pins[0], &pins[1]);
     let id = promote(&mut session, &pins[0]);
@@ -279,6 +281,14 @@ fn exhausted_registry_preserves_the_project_revision_history_and_update_preview(
     });
     project.net_registry.validate(&project).unwrap();
     session.open_snapshot(Arc::new(project));
+    round_trip(&session);
+    let mut excessive = session.project().unwrap().clone();
+    Arc::make_mut(&mut excessive.net_registry).records.push(Record {
+        id: Uuid::from_u128(MAX_RECORDS as u128 + 1),
+        generated_number: Some(MAX_RECORDS as u32 + 1),
+        ..template
+    });
+    assert_eq!(excessive.net_registry.validate(&excessive).unwrap_err(), "Net registry requires adopted occurrences and a bounded record count.");
     apply(&mut session, crate::board::update::PREVIEW_UPDATE, json!({}));
     let before = session.snapshot().unwrap();
     let revision = session.revision();
@@ -287,7 +297,7 @@ fn exhausted_registry_preserves_the_project_revision_history_and_update_preview(
     let redo = session.redo.len();
     let result =
         session.apply(crate::net_labels::ADD, &json!({"name":"REFUSED","style":"local","x_nm":0,"y_nm":25_400_000,"expected_revision":revision}));
-    assert!(result.is_err());
+    assert!(matches!(result, Err(crate::CommandError::Unavailable(ref reason)) if reason == "Net identity registry is full."));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
@@ -657,12 +667,12 @@ fn net_appearance_respects_board_instances_format() {
     let mut old_instances = instances;
     old_instances["format"] = json!("pcbcraft-instances/9");
     with_legacy_instances.insert(instances_path, serde_json::to_vec(&old_instances).unwrap());
-    assert!(decode_documents(&with_legacy_instances).err().unwrap().contains("net wire appearance requires project/63"));
+    assert!(decode_documents(&with_legacy_instances).err().unwrap().contains("net wire appearance requires project/68"));
 
     let mut old_entry = entry;
     old_entry["format"] = json!("pcbcraft-project/62");
     with_legacy_instances.insert(ENTRY_POINT.to_owned(), serde_json::to_vec(&old_entry).unwrap());
-    assert!(decode_documents(&with_legacy_instances).err().unwrap().contains("net wire appearance requires project/63"));
+    assert!(decode_documents(&with_legacy_instances).err().unwrap().contains("net wire appearance requires project/68"));
 
     old_entry["format"] = json!("pcbcraft-project/52");
     with_legacy_instances.insert(ENTRY_POINT.to_owned(), serde_json::to_vec(&old_entry).unwrap());
@@ -676,6 +686,16 @@ fn net_appearance_respects_board_instances_format() {
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(reopened.output_recipes().len(), 1);
     assert!(reopened.net_registry.has_appearance());
+
+    // The last production envelopes already supported both features; preserve them on upgrade.
+    let path = reopened.instances_document_path().unwrap();
+    let mut predecessor = combined.clone();
+    for (path, format) in [(ENTRY_POINT, "pcbcraft-project/63"), (path.as_str(), "pcbcraft-instances/10")] {
+        let mut value: Value = serde_json::from_slice(&combined[path]).unwrap();
+        value["format"] = json!(format);
+        predecessor.insert(path.into(), serde_json::to_vec(&value).unwrap());
+    }
+    assert_eq!(encode_documents(decode_documents(&predecessor).unwrap()).unwrap(), combined);
 
     apply(&mut session, SET_APPEARANCE, json!({"target":target,"appearance":null}));
     let cleared = encode_documents(session.snapshot().unwrap()).unwrap();

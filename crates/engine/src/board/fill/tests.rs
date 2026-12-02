@@ -161,6 +161,30 @@ fn thermal_spokes_connect_and_no_connect_style_does_not() {
     assert_eq!(v.ratsnest_with_copper(&filled.copper).unwrap().lines.len(), v.ratsnest().unwrap().lines.len());
 }
 
+/// A contact-preserving move checks only direct pad, track and via contacts. Pour connectivity
+/// is derived from a fill, so a move that takes the zone off pads it joined is accepted as one
+/// edit, and the next refill shows the pads unjoined again.
+#[test]
+fn contact_preserving_move_leaves_pour_connectivity_to_refill() {
+    let mut s = fixture(Connection::Solid, 0);
+    let unfilled = view(&s).ratsnest().unwrap().lines.len();
+    let refilled = |s: &Session| {
+        let v = view(s);
+        v.ratsnest_with_copper(&compute(v).unwrap().copper).unwrap().lines.len()
+    };
+    assert!(refilled(&s) < unfilled, "the pour joins same-net pads");
+    let (board, zone) = (view(&s).target.board, view(&s).zones()[0].id);
+    let revision = s.revision();
+    // The pads sit at y = 2 mm; 30 mm up leaves the zone over none of them.
+    let moved = s.apply(
+        crate::board::movement::MOVE_ITEMS,
+        &json!({"board":board,"items":{"zones":[zone]},"dx_nm":0,"dy_nm":30_000_000,"preserve_contacts":true,"expected_revision":revision}),
+    );
+    assert!(moved.is_ok(), "{moved:?}");
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(refilled(&s), unfilled, "the refill no longer joins the pads");
+}
+
 #[test]
 fn dropping_material_does_not_prove_connections_and_saved_intent_is_unchanged() {
     let s = fixture(Connection::Solid, 5_000_000_000_000_000);
@@ -762,8 +786,10 @@ fn local_thermal_calculation_matches_the_whole_plane_boolean() {
     let spokes = [
         rect(3_500_000, 4_900_000, 5_000_000, 5_100_000),
         rect(4_900_000, 4_900_000, 5_700_000, 5_100_000),
-        rect(4_900_000, 4_900_000, 5_100_000, 6_300_000),
+        rect(4_900_000, 4_900_000, 5_100_000, 10_300_000),
         rect(2_500_000, 4_900_000, 4_500_000, 5_100_000),
+        rect(5_100_000, 4_500_000, 5_950_000, 4_700_000),
+        rect(5_100_000, 5_300_000, 6_300_000, 5_500_000),
     ];
     let base = clip(&stock, &Regions::union_all(&foreign).unwrap(), Operation::Difference).unwrap();
     let body = clip(&base, &Regions::union_all(&gaps).unwrap(), Operation::Difference).unwrap();
@@ -831,4 +857,249 @@ fn complex_clearance_does_not_send_all_the_planes_holes_through_the_boolean_budg
     for island in material.islands() {
         assert!(!island.display_mesh(5_000).unwrap().triangles.is_empty());
     }
+}
+
+/// Two Board Outline rectangles of equal size, one around every fixture footprint and one empty,
+/// under one zone of a pad's net. The zone fills one island on each.
+fn two_islands(remove_unconnected_islands: bool) -> Session {
+    let mut s = routed_fixture();
+    super::super::drc::tests::outline(&mut s);
+    let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"layer":outline,"points":[p(35_000_000,-5_000_000),p(65_000_000,-5_000_000),p(65_000_000,35_000_000),p(35_000_000,35_000_000)],"closed":true,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let pad = {
+        let line = view(&s).ratsnest().unwrap().lines[0].clone();
+        format!("{}:{}", line.from.footprint, line.from.pad.number.as_str())
+    };
+    let target = view(&s).net_class_target_for_copper(&pad).unwrap().unwrap();
+    let layer = copper_layers(&s)[0];
+    let points = [[-5_000_000, -5_000_000], [65_000_000, -5_000_000], [65_000_000, 35_000_000], [-5_000_000, 35_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let options = Options { connection: Connection::Solid, remove_unconnected_islands, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"layer":layer,"target":target,"points":points,"options":options,"expected_revision":s.revision()})).unwrap();
+    s
+}
+
+/// Connection removal drops the island that touches none of the zone net's copper, keeps an
+/// island of the same size that does, and reports the removed island with its reason.
+#[test]
+fn unconnected_island_removal_keeps_a_connected_island_of_the_same_size() {
+    let kept = compute(view(&two_islands(false))).unwrap();
+    assert_eq!(kept.zones[0].islands.len(), 2);
+    assert!(kept.zones[0].removed.is_empty());
+    assert_eq!(kept.zones[0].islands.iter().filter(|island| island.contacts.is_empty()).count(), 1);
+
+    let s = two_islands(true);
+    let target = view(&s).target;
+    let filled = compute(view(&s)).unwrap();
+    let zone = &filled.zones[0];
+    assert_eq!(zone.islands.len(), 1);
+    assert!(!zone.islands[0].contacts.is_empty());
+    let connected = zone.islands[0].region.bounds_nm().unwrap();
+    assert!(connected[2] < 30_000_000.0, "{connected:?}");
+    assert_eq!(zone.dropped, 1);
+    let [removed] = zone.removed.as_slice() else { panic!("{:?}", zone.removed) };
+    assert_eq!(removed.reason, RemovalReason::Unconnected);
+    assert!(removed.bounds_nm[0] > 30_000_000.0, "{removed:?}");
+    assert!(removed.area_nm2 >= zone.islands[0].region.area().unwrap().value_nm2);
+    assert!(filled.problems.is_empty(), "{:?}", filled.problems);
+
+    let mut s = s;
+    let inspected = s.execute(super::REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let report = &inspected["zone_fill"]["result"]["zones"][0];
+    assert_eq!(report["islands"], 1);
+    assert_eq!(report["dropped"], 1);
+    assert_eq!(report["removed"][0]["reason"], "unconnected");
+    assert_eq!(report["removed"][0]["bounds_nm"], json!(removed.bounds_nm));
+}
+
+/// Minimum-area removal now reports each removed island with its reason.
+#[test]
+fn minimum_area_removal_reports_each_removed_island() {
+    let filled = compute(view(&fixture(Connection::Solid, 5_000_000_000_000_000))).unwrap();
+    let zone = &filled.zones[0];
+    assert!(zone.islands.is_empty());
+    assert_eq!(zone.removed.len(), zone.dropped);
+    assert!(zone.removed.iter().all(|removed| removed.reason == RemovalReason::MinimumArea && removed.area_nm2 > 0.0));
+}
+
+/// The browser worker carries the removal report and refuses one that disagrees with its count.
+#[test]
+fn worker_transport_carries_and_checks_the_removal_report() {
+    let s = two_islands(true);
+    let mut job = s.prepare_zone_fill(view(&s).target, false).unwrap();
+    let request = job.worker_request().unwrap();
+    let response = super::worker::execute(&request);
+    let filled = job.accept_worker_response(&response).unwrap().unwrap();
+    assert_eq!(filled.zones[0].removed, compute(view(&s)).unwrap().zones[0].removed);
+    let mut wrong: serde_json::Value = serde_json::from_str(&response).unwrap();
+    wrong["result"]["Ok"]["zones"][0]["removed"] = json!([]);
+    let mut job = s.prepare_zone_fill(view(&s).target, true).unwrap();
+    let _ = job.worker_request().unwrap();
+    assert!(job.accept_worker_response(&wrong.to_string()).unwrap_err().contains("removal report"));
+}
+
+/// All saves use the current format and record the policy even when off. Older boards
+/// load with the policy off and migrate on save without changing their zone behavior.
+#[test]
+fn island_policy_storage_round_trips_and_is_refused_in_other_formats() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let board_path = crate::persistence::test_board_path;
+    let no_zones = encode_documents(routed_fixture().snapshot().unwrap()).unwrap();
+    let no_zones_board: serde_json::Value = serde_json::from_slice(&no_zones[&board_path(&no_zones)]).unwrap();
+    assert_eq!(no_zones_board["format"], "pcbcraft-board/59");
+    assert!(no_zones_board.get("zones").is_none());
+    assert_eq!(encode_documents(decode_documents(&no_zones).unwrap()).unwrap(), no_zones);
+
+    let mut s = two_islands(false);
+    let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = board_path(&plain);
+    let plain_board: serde_json::Value = serde_json::from_slice(&plain[&path]).unwrap();
+    assert_eq!(plain_board["format"], "pcbcraft-board/59");
+    assert_eq!(plain_board["zones"][0]["options"]["remove_unconnected_islands"], false);
+    assert_eq!(encode_documents(decode_documents(&plain).unwrap()).unwrap(), plain);
+
+    for format in ["pcbcraft-board/43", "pcbcraft-board/42", "pcbcraft-board/20"] {
+        let mut legacy = plain.clone();
+        let mut old_board = plain_board.clone();
+        old_board["format"] = json!(format);
+        legacy.insert(path.clone(), serde_json::to_vec(&old_board).unwrap());
+        assert!(decode_documents(&legacy).unwrap_err().contains("forbidden in earlier formats"));
+        old_board["zones"][0]["options"].as_object_mut().unwrap().remove("remove_unconnected_islands");
+        legacy.insert(path.clone(), serde_json::to_vec(&old_board).unwrap());
+        let reopened = decode_documents(&legacy).unwrap();
+        assert!(!reopened.board.zones[0].options.remove_unconnected_islands);
+        let target = reopened.board_target().unwrap();
+        assert_eq!(compute(reopened.board_view(target).unwrap()).unwrap().zones[0].islands.len(), 2);
+        assert_eq!(encode_documents(reopened).unwrap(), plain);
+    }
+
+    let zone = view(&s).zones()[0].clone();
+    let options = Options { remove_unconnected_islands: true, ..zone.options };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/59");
+    assert_eq!(board["zones"][0]["options"]["remove_unconnected_islands"], true);
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.board.zones[0].options.remove_unconnected_islands);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let mut older = saved.clone();
+    let mut older_board = board.clone();
+    older_board["format"] = json!("pcbcraft-board/43");
+    older.insert(path.clone(), serde_json::to_vec(&older_board).unwrap());
+    assert!(decode_documents(&older).unwrap_err().contains("forbidden in earlier formats"));
+    let mut incomplete = plain;
+    let mut incomplete_board = plain_board;
+    incomplete_board["zones"][0]["options"].as_object_mut().unwrap().remove("remove_unconnected_islands");
+    incomplete.insert(path, serde_json::to_vec(&incomplete_board).unwrap());
+    assert!(decode_documents(&incomplete).unwrap_err().contains("required in pcbcraft-board/59"));
+}
+
+/// A pour clears unknown arcs on its layer and keeps same-net arc membership through the worker.
+#[test]
+fn circular_copper_refills_with_clearance_and_matching_worker_contacts() {
+    use super::super::arc::{ArcTrack, Direction, SET_ARCS};
+
+    let mut s = fixture(Connection::Solid, 0);
+    let [front, back] = copper_layers(&s).try_into().unwrap();
+    let anchor = view(&s).ratsnest().unwrap().lines[0].from.clone();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = |id, layer, start: Point| ArcTrack {
+        id: Uuid::from_u128(id),
+        layer,
+        width_nm: 200_000,
+        center: p(start.x_nm, start.y_nm + 2_000_000),
+        start,
+        end: p(start.x_nm + 2_000_000, start.y_nm + 2_000_000),
+        direction: Direction::Clockwise,
+    };
+    let own = arc(1, front, anchor.position);
+    let foreign = arc(2, front, p(8_000_000, 12_000_000));
+    let opposite = arc(3, back, p(14_000_000, 12_000_000));
+    let target = view(&s).target;
+    s.apply(SET_ARCS, &json!({"arcs":[own,foreign,opposite],"board":target.board,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let native = compute(v).unwrap();
+    let area_has = |at| native.zones[0].islands.iter().any(|island| island.region.contains(at).unwrap() == Some(true));
+    let pad = (anchor.footprint.clone(), anchor.pad.number.as_str().to_owned());
+    assert_eq!(native.copper.arcs[&Uuid::from_u128(1)], native.copper.pads[&pad]);
+    let own_node = super::super::track::lands(v).len() + v.tracks().len() + v.vias().len();
+    assert!(native.zones[0].islands.iter().any(|island| island.contacts.contains(&own_node)));
+    assert_ne!(native.copper.arcs[&Uuid::from_u128(2)], native.copper.pads[&pad]);
+    assert!(!area_has([8_000_000, 12_000_000]));
+    assert!(!area_has([8_000_000, 11_800_000]));
+    assert!(area_has([8_000_000, 11_600_000]));
+    assert!(area_has([14_000_000, 12_000_000]));
+    let mut job = s.prepare_zone_fill(target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let response = super::worker::execute(&request);
+    let accepted = job.accept_worker_response(&response).unwrap().unwrap();
+    assert_eq!(accepted.copper, native.copper);
+    assert_eq!(accepted.zones[0].islands[0].contacts, native.zones[0].islands[0].contacts);
+    let mut corrupted: serde_json::Value = serde_json::from_str(&response).unwrap();
+    corrupted["result"]["Ok"]["arcs"] = json!({});
+    let mut job = s.prepare_zone_fill(target, true).unwrap();
+    let _ = job.worker_request().unwrap();
+    assert!(job.accept_worker_response(&corrupted.to_string()).is_err());
+    let revision = s.revision();
+    let poured = s.execute(REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(poured["zone_fill"]["result"]["state"], "ready");
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(s.execute(INSPECT_FILL, &json!({})).unwrap()["zone_fill"]["result"]["state"], "unfilled");
+    assert_eq!(revision, s.revision());
+}
+
+/// Board checks use the retained curved clearance cut, including when zone diagnostics
+/// are calculated in the browser worker under a stricter request rule.
+#[test]
+fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
+    use super::super::{
+        arc::{ArcTrack, Direction, SET_ARCS},
+        drc::CHECK_DESIGN,
+        zones::SET_ZONE,
+    };
+
+    let mut s = fixture(Connection::Solid, 0);
+    let board = view(&s).target.board;
+    let zone = &view(&s).zones()[0];
+    let zone_id = zone.id;
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = ArcTrack {
+        id: Uuid::from_u128(1),
+        layer: zone.layer,
+        width_nm: 200_000,
+        center: point(8_000_000, 14_000_000),
+        start: point(8_000_000, 12_000_000),
+        end: point(10_000_000, 14_000_000),
+        direction: Direction::Clockwise,
+    };
+    let pair = json!([zone_id.to_string(), arc.id.to_string()]);
+    // The zone approaches the middle of the sweep and is over 1 mm from both endpoint centers.
+    let points = [point(9_200_000, 11_800_000), point(9_800_000, 11_800_000), point(9_800_000, 12_800_000), point(9_200_000, 12_800_000)];
+    s.apply(SET_ZONE, &json!({"zone":zone_id, "points":points, "expected_revision":s.revision()})).unwrap();
+    s.apply(SET_ARCS, &json!({"board":board, "arcs":[arc], "expected_revision":s.revision()})).unwrap();
+
+    let params = json!({"clearance_nm":500_000});
+    let mut job = s.design_check_job(&params).unwrap();
+    let request = job.browser_zone_request().unwrap().unwrap();
+    job.accept_browser_zones(&super::worker::execute(&request)).unwrap();
+    while !job.step(7) {}
+
+    let arc_zone_clearance = |report: &serde_json::Value| {
+        assert!(report["counts"]["unsupported_geometry"].is_null(), "{report:#}");
+        assert!(report["counts"]["zone_fill_unavailable"].is_null(), "{report:#}");
+        report["violations"].as_array().unwrap().iter().any(|finding| finding["kind"] == "clearance" && finding["items"] == pair)
+    };
+    let normal = s.execute(CHECK_DESIGN, &json!({})).unwrap();
+    assert!(!arc_zone_clearance(&normal["design_check"]), "{normal:#}");
+    let stricter = s.execute(CHECK_DESIGN, &params).unwrap();
+    let report = &stricter["design_check"];
+    assert!(arc_zone_clearance(report), "{report:#}");
+    assert_eq!(json!(job.take_report().unwrap()), *report);
 }

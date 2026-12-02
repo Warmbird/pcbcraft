@@ -61,6 +61,7 @@ enum Action {
     HierarchicalLabel,
     Text,
     NewSheet,
+    MoveToNewSheet,
     Subsheet,
     Wire,
     NoConnect,
@@ -75,10 +76,12 @@ enum Action {
     Erc,
     Annotate,
     Bom,
+    Components,
     Sync,
     Delete,
     Slice,
     Heal,
+    CleanUp,
     AutoHeal,
     OpenLibraryItem,
     ResumeLibraryEditors,
@@ -117,7 +120,7 @@ const CAPTURE: &[Group] = &[
         tools: &[
             tool(Action::Symbol, "Symbol", Icon::Symbol, "Add symbol (A)", "A"),
             tool(Action::Ground, "Ground", Icon::Ground, "Place ground", ""),
-            tool(Action::Text, "Text", Icon::Text, "Text placement is not available yet.", "T"),
+            tool(Action::Text, "Text", Icon::Text, "Place text (T)", "T"),
         ],
         extras: &[],
     },
@@ -126,8 +129,8 @@ const CAPTURE: &[Group] = &[
         tools: &[
             tool(Action::Wire, "Wire", Icon::Wire, "Draw wire (W)", "W"),
             tool(Action::NoConnect, "No connect", Icon::NoConnect, "Mark unused pins or wire ends (Q)", "Q"),
-            tool(Action::Bus, "Bus", Icon::Bus, "Buses are not available yet.", ""),
-            tool(Action::Label, "Net label", Icon::NetLabel, "Place local label (L); set Scope to Global or press Ctrl+L", "L"),
+            tool(Action::Bus, "Bus", Icon::Bus, "Bus wires are not available yet; for a bus label, set a net label's Scope to Bus.", ""),
+            tool(Action::Label, "Net label", Icon::NetLabel, "Place local label (L); set Scope to Global or Bus, or press Ctrl+L for Global", "L"),
         ],
         extras: &[],
     },
@@ -155,6 +158,7 @@ const CAPTURE: &[Group] = &[
             tool(Action::Delete, "Delete", Icon::Delete, "Delete selected items", "Del"),
             tool(Action::Slice, "Slice", Icon::Slice, "Slice selected wire", ""),
             tool(Action::Heal, "Heal", Icon::Heal, "Heal selected wires", ""),
+            tool(Action::CleanUp, "Clean Up Wires…", Icon::Heal, "Review and redraw selected wires around symbols and labels", ""),
             tool(Action::AutoHeal, "Auto-heal wires", Icon::Heal, "Auto-heal wires", ""),
         ],
     },
@@ -166,13 +170,16 @@ const ANALYZE: &[Group] = &[
         tools: &[
             tool(Action::Erc, "ERC", Icon::Erc, "Electrical rule checking is not available yet.", ""),
             tool(Action::Rules, "Rules", Icon::Rules, "Edit net classes, assignments and board defaults.", ""),
-            tool(Action::Annotate, "Annotate", Icon::Annotate, "Automatic annotation is not available yet.", ""),
+            tool(Action::Annotate, "Annotate", Icon::Annotate, "Annotate schematic references", ""),
         ],
         extras: &[tool(Action::NoConnectCheck, "No-connect check", Icon::Erc, "Inspect unused pins, wire ends and marker conflicts", "")],
     },
     Group {
         title: "Reports",
-        tools: &[tool(Action::Bom, "BOM", Icon::Bom, "Bill of materials generation is not available yet.", "")],
+        tools: &[
+            tool(Action::Components, "Fields", Icon::Bom, "Review and edit component fields in a table", ""),
+            tool(Action::Bom, "BOM", Icon::Bom, "Bill of materials generation is not available yet.", ""),
+        ],
         extras: &[tool(Action::Variants, "Variants", Icon::Bom, "Assembly variants are not available yet.", "")],
     },
 ];
@@ -199,7 +206,9 @@ const LIBRARIES: &[Group] = &[
         extras: &[],
     },
 ];
-const SHEET_GROUPS: &[Group] = &[Group { title: "Sheets", tools: SHEETS, extras: &[] }];
+const SHEET_EXTRAS: &[ToolSpec] =
+    &[tool(Action::MoveToNewSheet, "Move to New Sheet…", Icon::Sheet, "Move the selected symbols and net labels to a new child sheet", "")];
+const SHEET_GROUPS: &[Group] = &[Group { title: "Sheets", tools: SHEETS, extras: SHEET_EXTRAS }];
 
 impl Action {
     /// Keep future controls visible on wide ribbons but out of compact promoted rows.
@@ -208,9 +217,11 @@ impl Action {
             self,
             Self::NoConnect
                 | Self::NoConnectCheck
+                | Self::Components
                 | Self::Rules
                 | Self::Ground
                 | Self::Label
+                | Self::Text
                 | Self::Symbol
                 | Self::Sources
                 | Self::Updates
@@ -219,6 +230,7 @@ impl Action {
                 | Self::EditDefinitionCopy
                 | Self::HierarchicalLabel
                 | Self::NewSheet
+                | Self::MoveToNewSheet
                 | Self::Subsheet
                 | Self::Wire
                 | Self::Move
@@ -228,8 +240,10 @@ impl Action {
                 | Self::Delete
                 | Self::Slice
                 | Self::Heal
+                | Self::CleanUp
                 | Self::AutoHeal
                 | Self::Sync
+                | Self::Annotate
                 | Self::Copy
                 | Self::Cut
                 | Self::Paste
@@ -247,9 +261,7 @@ impl Action {
         let schematic = app.views.active.workspace == Workspace::Schematic && !app.views.active.unavailable();
         match self {
             Self::Copy | Self::Cut | Self::Duplicate => {
-                project
-                    && schematic
-                    && (!app.views.active.schematic.selection.is_empty() || app.views.active.schematic.selected_sheet_symbol.is_some())
+                project && schematic && (!app.views.active.schematic.selection.is_empty() || app.views.active.schematic.selected_hierarchy.is_some())
             }
             Self::Paste | Self::PasteOptions => project && schematic,
             Self::Sources => true,
@@ -276,22 +288,38 @@ impl Action {
                     }
             }
             Self::NewSheet => app.session.available(pcbcraft_engine::sheets::CREATE_SHEET),
+            Self::MoveToNewSheet => {
+                schematic
+                    && app.views.active.schematic.tool.is_none()
+                    && (!app.views.active.schematic.selection.symbols.is_empty() || !app.views.active.schematic.selection.net_labels.is_empty())
+            }
             Self::Move | Self::Rotate => {
                 schematic
                     && app.views.active.schematic.tool.is_none()
                     && (app.views.active.schematic.selection.single_symbol().is_some()
-                        || app.views.active.schematic.selection.single_net_label().is_some())
+                        || app.views.active.schematic.selection.single_net_label().is_some()
+                        || app.views.active.schematic.selection.single_text().is_some()
+                        || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some()))
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
-                schematic && app.views.active.schematic.tool.is_none() && app.views.active.schematic.selection.single_symbol().is_some()
+                schematic
+                    && app.views.active.schematic.tool.is_none()
+                    && (app.views.active.schematic.selection.single_symbol().is_some()
+                        || app.views.active.schematic.selection.single_text().is_some()
+                        || app.views.active.schematic.selection.len() > 1)
             }
             Self::Delete => {
                 schematic
                     && (!app.views.active.schematic.selection.is_empty()
-                        || app.views.active.schematic.selected_sheet_symbol.is_some()
+                        || app.views.active.schematic.selected_hierarchy.is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some())
             }
             Self::Slice => schematic && app.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.split.is_some()),
+            Self::CleanUp => {
+                schematic
+                    && app.views.active.schematic.tool.is_none()
+                    && crate::wire_cleanup::selects_only_wires(&app.views.active.schematic.selection)
+            }
             Self::Heal => {
                 schematic
                     && !app.views.active.schematic.selection.wires.is_empty()
@@ -312,6 +340,7 @@ impl Action {
             Self::Subsheet => matches!(app.views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Sheet, .. })),
             Self::Wire => matches!(app.views.active.schematic.tool, Some(Tool::Wire { .. })),
             Self::NoConnect => matches!(app.views.active.schematic.tool, Some(Tool::NoConnect { .. })),
+            Self::Text => matches!(app.views.active.schematic.tool, Some(Tool::Text { .. })),
             Self::AutoHeal => app.preferences.auto_heal_wires,
             _ => false,
         }
@@ -368,6 +397,7 @@ impl PcbApp {
             Action::Updates => self.open_library_updates(ctx),
             Action::Rules => self.begin_rules(),
             Action::Sync => self.message = self.begin_board_update(self.views.active.id()).err(),
+            Action::Annotate => self.message = self.begin_annotation(self.views.active.id()).err(),
             Action::OpenLibraryItem => self.message = self.open_library_picker(ctx).err(),
             Action::ResumeLibraryEditors => self.resume_library_workspace(ctx),
             Action::EditDefinitionCopy => {
@@ -380,8 +410,10 @@ impl PcbApp {
             Action::Symbol => self.parts.focus_search(),
             Action::Ground => self.begin_ground(ctx),
             Action::Label => self.begin_net_label(pcbcraft_engine::net_labels::Style::Local),
+            Action::Text => self.begin_text(),
             Action::HierarchicalLabel => self.begin_hierarchy(crate::hierarchy::Kind::Label),
             Action::Subsheet => self.begin_hierarchy(crate::hierarchy::Kind::Sheet),
+            Action::MoveToNewSheet => self.begin_split_sheet(),
             Action::NewSheet => {
                 self.begin_sheet_edit(self.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
                 if matches!(self.dialog, Dialog::Sheet(_)) {
@@ -391,8 +423,15 @@ impl PcbApp {
             Action::Wire => self.begin_wire(),
             Action::NoConnect => self.begin_no_connect(),
             Action::NoConnectCheck => self.inspect_no_connects(),
+            Action::Components => self.open_component_table(),
             Action::Move | Action::Rotate => {
-                if let Some(label) = self
+                if action == Action::Move
+                    && let Some((kind, id)) = self.views.active.schematic.selected_hierarchy
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Move);
+                    }
+                } else if let Some(label) = self
                     .views
                     .active
                     .snapshot(&self.session)
@@ -405,16 +444,25 @@ impl PcbApp {
                             if action == Action::Move { crate::net_labels::Action::Move } else { crate::net_labels::Action::Rotate },
                         );
                     }
+                } else if let Some(text) = self
+                    .views
+                    .active
+                    .snapshot(&self.session)
+                    .and_then(|p| p.texts().iter().find(|t| Some(t.id) == self.views.active.schematic.selection.single_text()).cloned())
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.text_action(
+                            source,
+                            text,
+                            if action == Action::Move { crate::sheet_text::Action::Move } else { crate::sheet_text::Action::Rotate },
+                        );
+                    }
                 } else {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });
                 }
             }
-            Action::MirrorHorizontal => {
-                self.edit_selected(SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Horizontal));
-            }
-            Action::MirrorVertical => {
-                self.edit_selected(SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Vertical));
-            }
+            Action::MirrorHorizontal => self.mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Horizontal),
+            Action::MirrorVertical => self.mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Vertical),
             Action::Delete => {
                 if let Some(label) = self
                     .views
@@ -425,9 +473,9 @@ impl PcbApp {
                     if let Some(source) = self.views.active.input(&self.session) {
                         self.net_label_action(source, label, crate::net_labels::Action::Delete);
                     }
-                } else if let Some(id) = self.views.active.schematic.selected_sheet_symbol {
+                } else if let Some((kind, id)) = self.views.active.schematic.selected_hierarchy {
                     if let Some(source) = self.views.active.input(&self.session) {
-                        self.hierarchy_action(source, crate::hierarchy::Kind::Sheet, id, crate::hierarchy::Action::Delete);
+                        self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Delete);
                     }
                 } else {
                     self.delete_selection();
@@ -447,6 +495,7 @@ impl PcbApp {
                     self.select(Selection::default());
                 }
             }
+            Action::CleanUp => self.begin_wire_cleanup(),
             Action::AutoHeal => self.preferences.auto_heal_wires = !self.preferences.auto_heal_wires,
             _ => {}
         }

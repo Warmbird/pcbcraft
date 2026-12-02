@@ -60,6 +60,10 @@
   diagnostics and same-board clipboard preservation.
 - Box, U and click select tracks and vias in lighter copper colors matching pads. Picking favors
   active-layer tracks, and Shift+Space cycles through overlapping visible objects.
+- [Arrow nudges](../pcb/board-keyboard-shortcuts.md#selection-and-editing-keys) use the
+  board grid, support fine/coarse steps and undo a held key as one action. They carry track
+  neighbors where possible and refuse to break direct pad, track or via contacts or move locked
+  objects. Connections made only through zone fills are left to refill and DRC.
 - M and group drags move the selected copper rigidly. The
   [dockable Router Settings](../pcb/route-planning.md#track-shove) apply Walkaround, Shove and
   Highlight collisions to new routes, D and held drags on a single track with its neighbors
@@ -70,6 +74,11 @@
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, unrouted connections, board edges and
   courtyard overlap. Findings appear in the results card, canvas and status.
+- `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
+  against a requested current and allowed temperature rise with the published IPC-2221
+  relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
+  unknown, and the read-only report is identical headless and live; see
+  [Track current capacity](../pcb/track-capacity.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
@@ -81,7 +90,8 @@
   appear in silkscreen output.
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
-  [exact origin pitch](../pcb/set-pitch-distribution.md) available through MCP.
+  [exact origin pitch](../pcb/set-pitch-distribution.md) and
+  [fixed-reference alignment](../pcb/align-to-reference-footprint.md) available through MCP.
 - F, Modify › Flip or `pcb.set_footprint_transform` flips footprints onto back copper and technical
   layers. Board format 14 stores the side.
 - The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
@@ -195,6 +205,12 @@
 
 ## Implementation notes
 
+The engine can [compare board objects by UUID](../pcb/board-object-diff.md) across two
+revisions of the same board. The Rust API returns a bounded JSON-serializable
+report for authored tracks, vias, drawings and zone outlines; boards with
+circular arc tracks or via teardrops are refused. There is no file
+comparison command, connectivity or rule analysis, or visual overlay yet.
+
 The physical stack also exposes [derived and named layer groups](../pcb/board-materials.md#layer-groups).
 Physical stackup stages copper roles and named memberships; `pcb.inspect_layer_groups`
 reads the same IDs/names headlessly. Rule-scoping consumers and live simulation links
@@ -207,17 +223,17 @@ project or add history. See [setup review](../pcb/board-materials.md#review-a-se
 The detailed review is available to native command clients and live/headless MCP;
 the Board setup form does not yet present it.
 
-DRC and the engine's [snapshot copper query](../pcb/copper-clearance-query.md) share
-supported pad/track/via contours, contact and clearance predicates. Queries retain
-board, snapshot, revision and effective-clearance authority, with conservative
-candidates and an exhaustive reference. Circular clearance and DRC contours remain separate
-work. [Exact circular copper records](../pcb/circular-copper-records.md) support shared
-revision-checked replacement, dry-run diffs, native save/reopen and exact
-arc contact geometry for copper connectivity, ratsnest, via inspection and
-engine short detection; clearance queries, DRC, copper preparation,
-PCB rendering/editing, transforms, clipboard and fabrication still explicitly
-refuse boards containing arcs rather than returning incomplete straight-only
-results.
+DRC and the engine's [snapshot copper query](../pcb/copper-clearance-query.md)
+share contact and clearance predicates for pads, straight and circular tracks,
+and vias. Queries retain board, snapshot, revision and rule authority, with
+conservative candidates and an exhaustive reference.
+[Exact circular copper records](../pcb/circular-copper-records.md) support
+revision-checked replacement, dry-run diffs, native save and reopen. Their
+geometry contributes to connectivity, ratsnest, via inspection, clearance and
+DRC. PCB Layout displays arcs for viewing and navigation. Copper preparation,
+route planning, PCB editing, transforms and clipboard still refuse boards
+containing arcs, as do default fabrication exports and recipes that select
+copper layers.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Geometry consumers refuse boards with these
@@ -245,7 +261,9 @@ is storage and inspection only, not pair authoring or routing.
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance
 queries and DRC](../formats/net-class-consumers.md) consume those bindings with effective
-dimensions and per-object provenance. [Editor controls](../pcb/net-class-editor.md) use the same commands and scoped identities. Zones,
+dimensions and per-object provenance. A [working-voltage requirement](../formats/electrical-intent.md)
+can be declared on persistent nets or classes in Rules or through shared commands. It is reported as
+unverified and does not affect routing or checks. [Editor controls](../pcb/net-class-editor.md) use the same commands and scoped identities. Zones,
 repeated instances and system registries remain separate work.
 [Part groups](../formats/part-groups.md) collect part instances by stable part-instance
 ID through shared headless/live MCP commands, with a project-wide catalog,
@@ -268,10 +286,13 @@ until acceptance. The [PCB ratsnest](../pcb/board-ratsnest.md) displays only acc
 logical connections, with per-view visibility, live MCP control and explicit
 unavailable endpoints. The Update PCB dialog reviews those typed changes from
 either workspace in a scrollable change report, with category filters, unfiltered
-warning/error totals and clipboard export. It resolves missing choices through the
-package chooser and, by default, hands
-accepted unplaced parts to a spaced cursor group for one-click placement, with
-quarter-turn rotation and cancellation. Package assignment refreshes the review
+warning/error totals and clipboard export. Activating a review message highlights
+its affected symbols and existing footprints without approving the update or
+selecting objects for editing. Current DRC rows highlight the owners of reported
+pads and footprints; findings without linked parts still center the PCB on the
+marker. The review resolves missing choices through the package chooser and, by
+default, hands accepted unplaced parts to a spaced cursor group for one-click
+placement, with quarter-turn rotation and cancellation. Package assignment refreshes the review
 directly; compatible pad numbers are preselected for named and unnamed terminals, with
 saved choices taking precedence over revision-qualified library defaults. Full change
 records remain available in the report, and a placement option can leave the

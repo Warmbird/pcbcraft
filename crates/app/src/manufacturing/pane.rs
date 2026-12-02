@@ -41,6 +41,9 @@ impl PcbApp {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(&opened.name).strong()).truncate()).on_hover_text(&opened.name);
                         ui.label(format!("PCBcraft {} · SHA-256 verified", opened.package.generator_version));
+                        if opened.package.selected_outputs {
+                            ui.label("Selected outputs");
+                        }
                         ui.label("Source revision unavailable");
                         if reading {
                             ui.label("Opening fabrication ZIP…");
@@ -51,7 +54,11 @@ impl PcbApp {
                         ui.separator();
                         ui.label(RichText::new("Preflight").strong());
                         if opened.package.findings.is_empty() {
-                            ui.label("Required files present. No open outline ends detected.");
+                            ui.label(if opened.package.selected_outputs {
+                                "Included files passed preflight."
+                            } else {
+                                "Required files present. No open outline ends detected."
+                            });
                         }
                         for finding in &opened.package.findings {
                             if let Finding::OpenOutline { endpoints, first } = finding {
@@ -139,7 +146,7 @@ fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation
     }
 }
 
-/// Plot filled, physical aperture geometry. Drill hits reveal the hole and outline its diameter.
+/// Plot filled, physical aperture geometry. Drill openings reveal the hole and outline its diameter.
 fn paint_mark(p: &Painter, mark: &Mark, screen: impl Fn(Point) -> Pos2, scale: f32, color: Color32, drill: Option<Color32>) {
     match mark {
         Mark::Stroke { ends, diameter_nm } => {
@@ -157,6 +164,14 @@ fn paint_mark(p: &Painter, mark: &Mark, screen: impl Fn(Point) -> Pos2, scale: f
                 p.line_segment([a, b], Stroke::new(diameter, color));
                 p.circle_filled(a, radius, color);
                 p.circle_filled(b, radius, color);
+                if let Some(fill) = drill {
+                    let inner = radius - radius.min(1.0);
+                    if inner > 0.0 {
+                        p.line_segment([a, b], Stroke::new(inner * 2.0, fill));
+                        p.circle_filled(a, inner, fill);
+                        p.circle_filled(b, inner, fill);
+                    }
+                }
             }
         }
         Mark::Strip { ends, width_nm } => {
@@ -168,7 +183,17 @@ fn paint_mark(p: &Painter, mark: &Mark, screen: impl Fn(Point) -> Pos2, scale: f
             p.rect_filled(Rect::from_center_size(screen(*center), vec2(*w as f32, *h as f32) * scale), 0, color);
         }
         Mark::Polygon(vertices) => {
-            p.add(Shape::convex_polygon(vertices.iter().copied().map(screen).collect(), color, Stroke::NONE));
+            // An unfeathered mesh, as the board canvas draws pours: regions arrive split into
+            // adjacent convex pieces, and feathered edges would show seams between them and
+            // spikes at the sharp corners of thin pieces.
+            let mut mesh = egui::Mesh::default();
+            for &vertex in vertices.iter() {
+                mesh.colored_vertex(screen(vertex), color);
+            }
+            for index in 2..mesh.vertices.len() as u32 {
+                mesh.add_triangle(0, index - 1, index);
+            }
+            p.add(Shape::mesh(mesh));
         }
     }
 }
@@ -189,6 +214,8 @@ fn layer_color(role: LayerRole, tokens: Tokens) -> Color32 {
         LayerRole::BottomPaste => Color32::from_rgb(157, 139, 178),
         LayerRole::TopSilkscreen => tokens.board_silkscreen,
         LayerRole::BottomSilkscreen => Color32::from_rgb(215, 169, 115),
+        LayerRole::TopAssembly => Color32::from_rgb(222, 84, 172),
+        LayerRole::BottomAssembly => Color32::from_rgb(150, 104, 226),
         LayerRole::Profile => tokens.board_ink,
         LayerRole::PlatedDrill => Color32::from_rgb(255, 197, 102),
         LayerRole::NonPlatedDrill => Color32::from_rgb(133, 221, 255),

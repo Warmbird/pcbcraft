@@ -106,14 +106,65 @@ The starter NPN symbol uses 1 Base, 2 Emitter and 3 Collector, matching
 [Nexperia PMBT3904](https://assets.nexperia.com/documents/data-sheet/PMBT3904.pdf),
 16-Feb-2024. Q1 in the demo is an unwired package example.
 
+## Land patterns from component dimensions
+
+The engine can compute surface-mount lands from a component's data sheet limits
+(`board::land_pattern::calculate`). It implements the land pattern equations of
+IPC-7351 (February 2005), section 3.1.5:
+
+- `Zmax = Lmin + 2·JT + √(CL² + F² + P²)`, across the outer land ends;
+- `Gmin = Smax − 2·JH − √(CS² + F² + P²)`, between the inner land ends;
+- `Xmax = Wmin + 2·JS + √(CW² + F² + P²)`, across the land.
+
+`L` is the terminal-to-terminal length or lead span, `T` the terminal length and
+`W` the terminal width, each given as a minimum and maximum. `C` is the
+difference between those limits, `F` the land fabrication tolerance and `P` the
+placement accuracy. As in section 3.1.1, `Smin = Lmin − 2·Tmax`, and the inner
+span tolerance is its RMS value `CS = √(CL² + 2·CT²)`, added to `Smin` to give
+`Smax`. Results are whole nanometers before the standard's round-off.
+
+| Family | Toe, heel and side goals | Lands |
+|---|---|---|
+| `chip` | Table 3-5 from a 1608 metric (0603) `nominal_length_nm`, Table 3-6 below it | Pad 1 left and pad 2 right on the X axis |
+| `gull_wing` | Table 3-2 above 0.625 mm pitch, Table 3-3 at or below it | Two rows along Y; pin 1 at the top of the left row, numbered counterclockwise |
+
+A chip's table follows the stated `nominal_length_nm` of its size code (1608
+is 1,600,000 nm), not the midpoint of its measured limits: a 1608 part with a
+1.50 to 1.65 mm length still uses Table 3-5. The land equations use the measured
+limits. Chips require this field; gull-wing packages refuse it.
+
+The `density` level selects the A (most), B (nominal) or C (least) column. A
+gull-wing package whose `Smin` does not clear its maximum body width uses the
+reduced heel goals of note 1 to Tables 3-2 and 3-3, unless its terminal length
+tolerance exceeds 0.5 mm. Supply `body_width` for gull-wing packages when that
+tolerance is at most 0.5 mm; above it, the width is optional.
+
+Gull-wing centers are spaced at exactly the supplied pitch. If an odd
+nanometer pitch and an even number of lands per row put the centered positions
+between grid points, both rows shift by half a nanometer toward negative Y.
+Rows with two or more lands require a land width strictly less than the pitch;
+a two-pin package has only one land per row, so this check does not apply.
+
+The calculation also refuses reversed or out-of-range limits and tolerances, a
+missing or out-of-range gull-wing pitch, a missing pin count or one that is odd
+or outside 2 to 1024,
+a missing or out-of-range chip `nominal_length_nm`, inputs that carry the other
+family's fields, terminals that meet inside the body, opposite lands that would meet after nanometer rounding,
+and lands that exceed the native footprint's size or coordinate limits. The
+actual gap between rounded opposite lands can differ from the reported
+`Gmin` equation value. Tools following the later B or C revisions of IPC-7351
+may give different values.
+
 ## Definition and placement contract
 
 The [footprint format specification](footprint-schema.md) defines field ownership,
 reference defaults and overrides, coordinate transforms and compatibility, with
 machine-readable schemas for canonical definitions and physical placements.
 
-New exports and published revisions use `pcbcraft-footprint/6`, which supports
-all of the pad and hole types below. A native footprint document has `library`, `id`, positive `revision`, `name`,
+New editor exports use `pcbcraft-footprint/7` for ordinary footprints,
+`pcbcraft-footprint/8` for legacy opposite-face lands, and
+`pcbcraft-footprint/9` for per-layer copper or process openings. Use the
+document's `format` field to select its schema. A native footprint document has `library`, `id`, positive `revision`, `name`,
 `license`, `source`, `pads` and `graphics`. `source` records `kind: "original"`,
 `reference` and `locator`; it describes provenance and is never fetched on load.
 Identity is the library/item/revision tuple, independently of the file's location.
@@ -131,10 +182,13 @@ dimensions or a [plated slot](footprint-schema.md#published-definition-fields).
 The slot has independent finished width, full length and rotation. It remains
 on all copper layers when the footprint is rotated or moved to the back. The
 hole must fit inside the land; the design check reports the smallest copper
-margin around the opening. Non-plated slots and arbitrary pad stacks remain
-unsupported. Fabrication export routes each plated slot in the plated drill file
+margin around the opening. A [format 8 footprint](footprint-schema.md) can override the opposite-face
+copper of a circular plated pad. In format 9, **Pad Properties** can override
+copper on individual layers and define separate mask and paste openings.
+The connector's barrel still spans the board when an inner land is omitted.
+Non-plated slots and custom pad contours remain unsupported. Fabrication export routes each plated slot in the plated drill file
 (see [Fabrication drill files](../manufacturing/drill-files.md#fabrication-drill-files)). Footprints allow up to 1,024 distinct pads,
-and formats 4 and 6 also support footprints made only of mechanical holes.
+and formats 4, 6 and 7 also support footprints made only of mechanical holes.
 Each format allows up to 64 graphics. Graphics use the
 same rectangular geometry and a `purpose` of
 `fabrication`, `silkscreen` or `courtyard`. Coordinates and dimensions are bounded
@@ -143,7 +197,8 @@ by 100,000,000 nm; unknown fields and invalid geometry fail validation.
 In the Footprint Editor, choose **Draw → Non-plated hole**, place the center,
 then edit its center and finished diameter in Properties. The shared editor
 accepts the same `non_plated_hole` primitive through `app.library_edit`. These
-holes belong to the footprint and carry no schematic terminal mapping. When
+holes belong to the footprint and carry no schematic terminal mapping. An assembly
+orientation statement is carried only by `pcbcraft-footprint/7`, with any supported mix of holes. When
 placed, holes follow rotation, side changes and movement. Board inspection lists their
 transformed centers and diameters, separately from pads. Routing and design
 checks treat the circle as a mechanical obstacle without adding a net.
@@ -157,7 +212,9 @@ lines, rectangles, circles, arcs, polylines and stroke text as described in the
 [symbol format](symbol-library.md). Silkscreen paths are clipped against pad
 clearance by the board renderer. Absent artwork is omitted on save, preserving
 legacy definitions. These fields were introduced in `pcbcraft-footprint/1`. Old readers
-will reject unknown fields/shapes rather than silently dropping them.
+will reject unknown fields/shapes rather than silently dropping them. Later
+authored fields take a new format instead: `pcbcraft-footprint/7` adds the optional
+[assembly orientation](footprint-schema.md#assembly-orientation) statement, and the earlier formats refuse it.
 
 Placement supplies the built-in definition ID and an explicit `mapping` object
 from symbol terminal ID to one pad-number string or a nonempty list of pad-number
@@ -207,8 +264,7 @@ sized and oriented to fit the land. Connected pads also show snapshot-local Net 
 lines fit; these labels are derived presentation and never persist net identity. With multiple
 sheets, the annotation includes its owning sheet name and is independent of the
 active schematic view.
-Side flipping, mask/paste apertures, arbitrary shapes and general
-library source registration remain future work.
+Arbitrary pad shapes and general library source registration remain future work.
 
 The marker-only `generic-through-hole-2` compatibility definition is unchanged.
 It does not acquire physical copper or drill geometry from its name. Existing
@@ -252,7 +308,13 @@ older pinned definitions without changing their saved data.
 The optional `reference_offset` adds a local X/Y displacement to the automatic
 anchor. In the Footprint Editor, select **Definition**, enable **Generate
 silkscreen reference**, and set the offsets in Properties. The canvas previews
-the template as `REF`. A board placement can add its own offset, and its
+the template as `REF`, unclipped and in the normal silkscreen colour, so it is
+easy to position. When the default pad clearance would trim part of a stroke,
+**Default pad clearance clips part of this reference** appears below the offset
+fields once the applied offsets place it there, and disappears when the
+reference moves out of the clearance. The check measures the `REF` template, so
+a longer placed reference can still be clipped. Generated output still clips
+the strokes. A board placement can add its own offset, and its
 component still supplies the printed reference text.
 
 Selecting reference lettering opens **Silkscreen text** in PCB Properties. The

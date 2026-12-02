@@ -6,14 +6,14 @@ use super::{
     fixture::{editor, place},
 };
 use crate::{
-    ADD_VIA, SET_FOOTPRINT_TRANSFORM, Session,
+    ADD_VIA, EXPORT_FABRICATION, SET_FOOTPRINT_TRANSFORM, Session,
     authoring::{Action, Primitive},
     board::{
         definition::CircularNpth,
         fabrication::{
-            Archive, Output,
+            Archive, DrillChartRow, DrillPlating, Output,
             review::{LayerRole, Mark, Package},
-            xnc,
+            supports_gerber_layer, xnc,
         },
         track::tests::view,
     },
@@ -120,7 +120,7 @@ fn plated_slots_are_routed_in_the_plated_drill_file_at_any_placement() {
 /// plated slot strokes, the plated via and the separate non-plated round hit.
 #[test]
 fn fabrication_review_reopens_a_generated_slotted_zip() {
-    let session = session();
+    let mut session = session();
     let board = view(&session);
     let fabrication = board.fabrication().unwrap();
     let frame = fabrication.origin.frame();
@@ -148,6 +148,16 @@ fn fabrication_review_reopens_a_generated_slotted_zip() {
     assert!(matches!(non_plated.marks.as_slice(), [Mark::Stroke { ends, diameter_nm: 500_000 }] if *ends == [hole; 2]));
     assert_eq!(plated.tools.iter().map(|tool| (tool.diameter_nm, tool.hits)).collect::<Vec<_>>(), [(300_000, 1), (560_000, 4)]);
     assert_eq!(non_plated.tools[0].hits, 1);
+    assert_eq!(
+        fabrication.drill_chart.rows,
+        [
+            DrillChartRow { plating: DrillPlating::Plated, tool: 1, diameter_nm: 300_000, size_mm: "0.300".into(), count: 1 },
+            DrillChartRow { plating: DrillPlating::Plated, tool: 2, diameter_nm: 560_000, size_mm: "0.560".into(), count: 4 },
+            DrillChartRow { plating: DrillPlating::NonPlated, tool: 1, diameter_nm: 500_000, size_mm: "0.500".into(), count: 1 },
+        ]
+    );
+    let report = session.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    assert_eq!(report["fabrication"]["drill_chart"], json!(fabrication.drill_chart));
 }
 
 /// Export the fixture with SH1's slot replaced, through the same editor and placement commands.
@@ -226,4 +236,86 @@ fn routed_slots_follow_the_placement_origin() {
             .collect::<Vec<_>>()
     };
     assert_eq!(commands(old_text), commands(new_text));
+}
+
+/// A round plated hole and plated slots of the same finished diameter share one drill tool:
+/// round hits precede routs, and the drill chart, XNC reader and production review agree on count.
+#[test]
+fn round_holes_and_slots_share_a_tool_across_drill_file_chart_and_review() {
+    let mut session = session();
+    session
+        .apply(
+            ADD_VIA,
+            &json!({"at":{"x_nm":22_000_000,"y_nm":25_000_000},"via_diameter_nm":900_000,"via_drill_nm":560_000,
+        "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let fabrication = view(&session).fabrication().unwrap();
+    let plated_text = contents(&fabrication.files, "-PTH.drl");
+    let plated = xnc::parse(plated_text);
+    assert_eq!(plated.tools.len(), 2, "one 0.300 mm tool and one shared 0.560 mm tool");
+    assert_eq!(plated.hits.iter().filter(|(tool, _)| *tool == SLOT_WIDTH_UM).count(), 1);
+    assert_eq!(plated.routs.iter().filter(|(tool, _)| *tool == SLOT_WIDTH_UM).count(), 4);
+    assert_eq!(
+        fabrication.drill_chart.rows[1],
+        DrillChartRow { plating: DrillPlating::Plated, tool: 2, diameter_nm: 560_000, size_mm: "0.560".into(), count: 5 }
+    );
+    let archive = Archive::new(&fabrication.files).unwrap();
+    let package = Package::read(archive.bytes()).unwrap();
+    let review_plated = package.layers.iter().find(|layer| layer.role == LayerRole::PlatedDrill).unwrap();
+    assert_eq!(review_plated.tools.iter().map(|tool| (tool.diameter_nm, tool.hits)).collect::<Vec<_>>(), [(300_000, 1), (560_000, 5)]);
+}
+
+/// Configured export with drill and assembly layers passes the production archive read-back on
+/// a slotted board; omitting drill skips slot drill validation and leaves the drill chart empty;
+/// a refused unwritable slot width leaves the session revision unchanged.
+#[test]
+fn configured_export_and_unwritable_slot_refusal_preserve_contract() {
+    let session = session();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let gerber_layers: Vec<_> = view(&session).layers().into_iter().filter(supports_gerber_layer).map(|layer| layer.id).collect();
+    let with_drill_and_assembly = json!({
+        "configuration": {
+            "board": board,
+            "name": "Slotted",
+            "file_stem": "slotted",
+            "gerber_layers": gerber_layers,
+            "drill": true,
+            "assembly_layers": true,
+            "units": "mm",
+        }
+    });
+    let archive = session.export_fabrication_archive(&with_drill_and_assembly).unwrap();
+    let reviewed = Package::read(archive.bytes()).unwrap();
+    let plated = reviewed.layers.iter().find(|layer| layer.role == LayerRole::PlatedDrill).unwrap();
+    assert_eq!(plated.tools.iter().map(|tool| (tool.diameter_nm, tool.hits)).collect::<Vec<_>>(), [(300_000, 1), (560_000, 4)]);
+
+    let mut editor = editor();
+    let Primitive::Pad { mut pad } = editor.snapshot().objects[&4].clone() else { panic!("expected a shell pad") };
+    pad.plated_slot = Some(PlatedSlot::new(499, 1_000_000, 0).unwrap());
+    editor.execute(editor.revision(), Action::Replace { object: 4, primitive: Primitive::Pad { pad } }).unwrap();
+    let mut bad = place(&editor.snapshot(), "Synthetic slotted package");
+    let revision = bad.revision();
+    let bad_board = bad.project().unwrap().board_target().unwrap().board;
+    let bad_layers: Vec<_> = view(&bad).layers().into_iter().filter(supports_gerber_layer).map(|layer| layer.id).collect();
+    let error = bad.execute(EXPORT_FABRICATION, &json!({})).unwrap_err().to_string();
+    assert!(error.contains("rounds to zero") && error.contains("SH1"), "{error}");
+    assert_eq!(bad.revision(), revision, "refusing export must not edit the session");
+    let no_drill = bad
+        .execute(
+            EXPORT_FABRICATION,
+            &json!({
+                "configuration": {
+                    "board": bad_board,
+                    "name": "GerberOnly",
+                    "file_stem": "gerber-only",
+                    "gerber_layers": bad_layers,
+                    "drill": false,
+                    "assembly_layers": false,
+                    "units": "mm",
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(no_drill["fabrication"]["drill_chart"], json!({"rows": []}));
 }

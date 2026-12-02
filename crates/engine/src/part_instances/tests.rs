@@ -9,9 +9,11 @@ use crate::{
 use serde_json::json;
 
 mod capacity;
+mod fields;
 mod metadata;
 mod retained;
 mod supply_range;
+mod table;
 mod voltage_rating;
 
 /// Inventory mirrors native Save's complete pinned closure and remains authoritative offline.
@@ -42,6 +44,8 @@ fn project_inventory_matches_native_dependency_closure_and_deduplicates_uses() {
                     sources::Kind::Part => "parts",
                     sources::Kind::Category => "categories",
                     sources::Kind::ManufacturerPart => "manufacturer-parts",
+                    // Projects do not pin model records yet, so no entry maps here.
+                    sources::Kind::Model => "models",
                 };
                 format!("library/{kind}/{}/{}.r{}.json", key.library, key.id, key.revision)
             })
@@ -127,7 +131,7 @@ fn native_part_selection_is_atomic_offline_and_shared_by_its_package() {
         let reserved_format =
             crate::persistence::historical_documents(crate::persistence::diagnostic_snapshot(project.clone()), "pcbcraft-project/14");
         let error = decode_documents(&reserved_format).unwrap_err();
-        assert!(error.contains("Pinned part selections require project format"), "unexpected rejection: {error}");
+        assert!(error.contains("pinned part selections are not allowed in pcbcraft-project/14"), "unexpected rejection: {error}");
         assert!(docs.keys().any(|path| path.starts_with("library/parts/")));
         assert!(docs.keys().any(|path| path.starts_with("library/categories/")));
         assert!(docs.keys().any(|path| path.starts_with("library/manufacturer-parts/")));

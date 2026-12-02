@@ -6,9 +6,17 @@
   manifest verification, Gerber layer visibility, round drill hits and routed plated slots with
   per-tool opening counts, and basic file-presence and outline checks through shared GUI and live MCP.
 
-- **Manufacture › Fabrication › Outputs** exports Gerber X2 copper, mask, paste, silkscreen and
-  outline layers with aperture functions. The deterministic archive contains plated and, when
+- **Output Setup** in PCB Layout and Manufacturing selects the Gerber layers, Excellon drill
+  files, output name and coordinate origin before generation. Save the settings as a board
+  recipe or generate a ZIP from the current draft. Gerber X2 supports copper, mask, paste, silkscreen and
+  outline layers with aperture functions, including [poured copper zones](../pcb/copper-zone-outlines.md#fabrication-output)
+  as conductor regions with exact arcs. The deterministic archive contains plated and, when
   present, [non-plated Excellon drill files](../manufacturing/drill-files.md) under portable names.
+- **Gerber X3 assembly layers** are an optional deliverable of the same recipe and
+  `pcb.export_fabrication` configuration. They are generated from the board snapshot, origin
+  and coordinate frame of the Gerber X2 and Excellon files, listed in the ZIP manifest, and
+  reviewed in Manufacturing as **Top assembly** and **Bottom assembly** next to the bare-board
+  files. See [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
   text, the resolved origin and member integrity metadata.
@@ -18,12 +26,16 @@
   support a read-only correction preview, digest-checked board adoption, retirement and Undo/Redo.
   Project format 36 supports up to 64 profile identities, 128 retained revisions and 4,096 corrections.
   Adoptions require board format 22 or a later compatible format.
+- Read-only [`pcb.check_assembly`](../automation/board-commands.md#assembly-orientation-check)
+  warns about declared polarized packages with neither an orientation mark nor a stated zero
+  orientation. Footprint editor authoring, placement export and design-check waivers are not part
+  of this check.
 
 ## Remaining scope
 
-- The manifest does not identify a board revision. Third-party archives, release comparison and
-  assembly review are outside this slice. Placement file export and a profile management UI
-  remain open.
+- The manifest does not identify a board revision. Third-party archives and release comparison
+  are outside this slice. Placement file and BOM export, assembly variants, assembly drawings
+  and a profile management UI remain open.
 
 ## Implementation notes
 
@@ -47,5 +59,6 @@ expansion; paste excludes through-hole pads. Persistent layer/width/via controls
 routing in Layout and alignment in its Modify menu.
 
 [Output recipes](../formats/native-project-storage.md#authored-output-recipes) can be saved,
-inspected and undone through the shared command set. This stores the requested
-configuration only; the editor and export command do not run recipes yet.
+inspected and undone through the shared command set. Output Setup can generate a metric
+Gerber and drill package from those settings. The Manufacturing reviewer recognizes
+packages with selected outputs and checks the files they include.

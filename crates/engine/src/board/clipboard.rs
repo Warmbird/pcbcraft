@@ -27,6 +27,7 @@ const NPTH_FORMAT: &str = "pcbcraft-clipboard/7";
 const SLOT_FORMAT: &str = "pcbcraft-clipboard/8";
 const RATED_CIRCUIT_FORMAT: &str = "pcbcraft-clipboard/9";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/11";
+const FILLED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/12";
 
 /// Select the board format for the ratings and hole definitions carried by its circuits.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
@@ -325,11 +326,10 @@ fn circuit_selection(project: &Project, components: &BTreeSet<u64>) -> Selection
             pins.extend(symbol.terminals());
         }
     }
-    let protected: BTreeSet<_> = reached
-        .iter()
-        .copied()
-        .filter(|&index| project.net_labels().iter().any(|label| on_route(label.at, &project.wire_path(&project.wires()[index]))))
-        .collect();
+    // Only contact labels name a boundary; a bus label over a stub neither keeps nor joins it.
+    let contacts = || project.net_labels().iter().filter(|label| label.style.contact());
+    let protected: BTreeSet<_> =
+        reached.iter().copied().filter(|&index| contacts().any(|label| on_route(label.at, &project.wire_path(&project.wires()[index])))).collect();
     let mut degree: BTreeMap<_, _> =
         nodes.iter().map(|node| (*node, adjacency.get(node).into_iter().flatten().filter(|index| reached.contains(index)).count())).collect();
     let keep = |node: WireEndpoint| matches!(node,WireEndpoint::Terminal(pin) if pins.contains(&pin)) || matches!(node, WireEndpoint::NetLabel(_));
@@ -353,9 +353,7 @@ fn circuit_selection(project: &Project, components: &BTreeSet<u64>) -> Selection
         }
     }
     selected.wires = reached.iter().map(|&index| project.wires()[index].id()).collect();
-    selected.net_labels = project
-        .net_labels()
-        .iter()
+    selected.net_labels = contacts()
         .filter(|label| {
             pins.iter().any(|pin| project.terminal_position(*pin) == Some(label.at))
                 || reached.iter().any(|&index| on_route(label.at, &project.wire_path(&project.wires()[index])))
@@ -393,7 +391,10 @@ impl BoardFragment {
         if cut && (footprints.iter().any(|footprint| !footprint.test_points.is_empty()) || vias.iter().any(|via| !via.test_points.is_empty())) {
             return Err(invalid("Cut would discard test-point marks. Use Move to relocate marked objects."));
         }
-        let components: BTreeSet<_> = footprints.iter().map(|f| f.component).collect();
+        let components: BTreeSet<_> = footprints.iter().filter_map(Footprint::schematic_owner).collect();
+        if footprints.iter().any(|footprint| footprint.schematic_owner().is_none()) {
+            return Err(invalid("board-only footprints are not yet supported by board Copy or Cut; use Move to relocate them"));
+        }
         if components.iter().any(|id| !project.component_is_board_eligible(*id)) {
             return Err(invalid("a copied footprint must have a live board-eligible schematic component"));
         }
@@ -462,7 +463,10 @@ impl BoardFragment {
         let assigned = envelope.vias.iter().any(|v| v.net_assignment.is_some());
         let locked = envelope.tracks.iter().any(|track| track.locked) || envelope.vias.iter().any(|via| via.locked);
         let legacy = legacy_format(assigned, locked, envelope.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()));
-        if (!matches!(envelope.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT) && envelope.format != legacy)
+        let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
+        if filled != (envelope.format == FILLED_DRAWING_FORMAT)
+            || (!matches!(envelope.format.as_str(), FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT)
+                && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
             || envelope.source_board.is_nil()
@@ -505,7 +509,7 @@ impl BoardFragment {
             }
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
         }
-        if envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
+        if !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
         let mut owners = BTreeSet::new();
@@ -563,14 +567,11 @@ impl BoardFragment {
                 return Err(invalid("invalid or duplicate clipboard layer"));
             }
         }
+        super::drawing::validate_limits(&envelope.drawings).map_err(invalid)?;
         let mut used = BTreeSet::new();
         for drawing in &envelope.drawings {
             drawing.validate().map_err(invalid)?;
-            if !uuids.insert(drawing.id)
-                || !layers
-                    .get(&drawing.layer)
-                    .is_some_and(|l| l.purpose != LayerPurpose::Copper && (l.purpose == LayerPurpose::Outline || drawing.stroke_nm.is_some()))
-            {
+            if !uuids.insert(drawing.id) || !layers.get(&drawing.layer).is_some_and(|l| drawing.accepts_layer(l.purpose)) {
                 return Err(invalid("invalid copied drawing layer/identity"));
             }
             used.insert(drawing.layer);
@@ -619,15 +620,18 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: circuit_format(&self.circuits)
-                .unwrap_or_else(|| {
+            format: if self.drawings.iter().any(|drawing| drawing.filled) {
+                FILLED_DRAWING_FORMAT
+            } else {
+                circuit_format(&self.circuits).unwrap_or_else(|| {
                     legacy_format(
                         self.vias.iter().any(|via| via.net_assignment.is_some()),
                         self.tracks.iter().any(|track| track.locked) || self.vias.iter().any(|via| via.locked),
                         self.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()),
                     )
                 })
-                .into(),
+            }
+            .into(),
             kind: "board".into(),
             source_project: self.source_project,
             source_board: self.source_board,
@@ -793,6 +797,8 @@ impl BoardFragment {
                 if self.footprints.iter().any(|f| f.library.is_none()) {
                     return Err(invalid("assign physical native packages before duplicating legacy markers into an accepted board"));
                 }
+                // Pasted labels and wires may join or split nets; reconcile as publication does.
+                next.reconcile_nets(Some(destination))?;
                 let source = super::update::capture_source(&next)?;
                 let proposed = super::update::Baseline::proposed(&next, &super::update::Baseline::current_choices(&next), source).map_err(invalid)?;
                 next = super::update::apply_candidate(&next, accepted, &proposed).map_err(invalid)?.0;
