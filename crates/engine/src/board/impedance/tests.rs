@@ -13,6 +13,7 @@ use crate::{
 use serde_json::json;
 use std::{cell::RefCell, sync::Arc};
 
+mod stripline;
 mod surface_microstrip;
 
 struct StackFixture {

@@ -41,7 +41,8 @@ and creates a distinct revision; choosing that revision for a dielectric is expl
 Saving a material only stages it in the form. Apply commits the entire board draft
 and Cancel discards it.
 No electrical value, supplier property or manufacturing qualification is inferred.
-The read-only impedance command uses pinned reports to make [surface microstrip estimates](#surface-microstrip-estimates).
+The read-only impedance command uses pinned reports to estimate
+[surface microstrip](#surface-microstrip-estimates) and [stripline](#stripline-estimates).
 Manufacturing-profile/rule editors remain follow-up work.
 Portable manufacturer/process profiles are a separate planned resource; see
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
@@ -79,6 +80,39 @@ to the homogeneous impedance and thin-strip effective-permittivity terms. They a
 not verification of this implementation, an end-to-end error bound or a fabrication
 tolerance. The result is an estimate,
 not field-solved or externally qualified, and never changes the project or undo history.
+
+## Stripline estimates
+
+Use `symmetric_stripline` for equal finished dielectric heights, or
+`asymmetric_stripline` for a trace closer to one reference plane. The signal
+must be between its references, with exactly one dielectric gap on each side.
+Select a pinned Dk report explicitly. Both sides must resolve to the same Dk;
+the command does not average unlike materials, infer missing inputs or check
+actual plane coverage. Forward and inverse units and the 0.1% inversion
+tolerance are the same as for surface microstrip.
+
+The model treats the dielectric as uniform and isotropic and the planes as
+ideal and parallel, scaling impedance by the same 2022 CODATA vacuum impedance
+(376.730 313 412 Ω). It uses [Cohn's centred stripline](https://doi.org/10.1109/TMTT.1954.1124875)
+(`"cohn-stripline"`) for the symmetric case and the
+[two half-capacitance approximation](https://www.aavico.com/academy/toolkits/stripline-impedance)
+(`"cohn-stripline-half-capacitance"`) for the offset case. Adding the half-capacitances is equivalent to taking
+the harmonic mean of two centred impedances. Those calculations use the individual
+finished dielectric heights `h` and the signal copper thickness `t`, with
+reflected plane spacing `B = 2h + t` on each side. The implementation checks
+`1 ≤ Dk ≤ 128`, positive heights with a far/near ratio at most 2, and for
+finite copper `0.35 ≤ W/B ≤ 2` and `t/B ≤ 0.25` on both sides within the command's
+trace-width limit. A width or
+inverse target outside that envelope returns `unsupported` with `range.in_range: false`.
+An in-range target that cannot be met to within 0.1% at whole-nanometer precision
+returns `unsupported` with `range.in_range: true`. Neither refusal returns a width
+or impedance. The analytical model uses the exact elliptic-integral limit at zero thickness;
+a board's finished copper thickness must still be positive and specified.
+
+The result identifies the model, both dielectric inputs by physical side,
+and the applicable accuracy statement. Cohn's centred approximation accuracy
+does not establish an error bound for the offset model. Neither result is
+field-solved, externally qualified or a guarantee of fabricated impedance.
 
 ## Review a setup edit
 

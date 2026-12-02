@@ -87,13 +87,14 @@
   Each reference must be separated from the signal by exactly one dielectric gap and no copper.
   Stripline provenance identifies each reference and gap by physical side, with separate heights;
   symmetric stripline requires equal heights. Crossed spans and embedded microstrip (which needs
-  the other side's dielectric model) do not reach a solver. For bare surface microstrip, the command
-  estimates single-ended impedance from width or solves width from a target within the same
-  forward width limits. It reports the assigned solver, range and published fit claims alongside
-  the estimate and marks it unverified. Other topologies and out-of-range inputs produce no numeric
-  result. An optional `model` input is returned separately as `requested_model`; it does not select
-  a solver or change its range or accuracy.
-  See [the limits and units](../pcb/board-materials.md#surface-microstrip-estimates).
+  the other side's dielectric model) do not reach a solver. For bare surface microstrip and centred
+  or offset stripline, the command estimates single-ended impedance from width or solves width from
+  a target within the same forward width limits. It reports the model, range and the source's
+  accuracy statement alongside the unverified estimate. Unsupported topologies and out-of-range
+  inputs yield no estimate. An optional `model` input is returned separately as `requested_model`;
+  it does not select a solver or change its range or accuracy. See the
+  [surface microstrip](../pcb/board-materials.md#surface-microstrip-estimates) and
+  [stripline](../pcb/board-materials.md#stripline-estimates) limits and units.
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced

@@ -17,10 +17,12 @@ use super::{
 };
 use crate::{CommandError, Session, schematic::MAX_CENTER_NM};
 
+mod stripline;
 mod surface_microstrip;
 #[cfg(test)]
 mod tests;
 
+use stripline::Stripline;
 use surface_microstrip::SurfaceMicrostrip;
 
 /// Read-only command evaluating trace impedance inputs and invoking the registered solver.
@@ -966,6 +968,8 @@ impl Session {
         };
         let solver: &dyn ImpedanceSolver = match request.topology {
             Topology::SurfaceMicrostrip => &SurfaceMicrostrip,
+            Topology::SymmetricStripline => &Stripline::Symmetric,
+            Topology::AsymmetricStripline => &Stripline::Asymmetric,
             _ => &UnimplementedModelSolver,
         };
         let result = calculate_impedance(project.board_setup(), &request, solver)?;
