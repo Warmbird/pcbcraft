@@ -914,7 +914,8 @@ impl Editor for LiveEditor<'_> {
         window_commands::inspect_editor(self.app)
     }
 
-    /// The catalog and typed window handlers supply live failure codes and details.
+    /// The catalog and window handlers supply typed live failures. Window selections resolve
+    /// UUIDs under the request address mode after project, view, revision and ownership checks.
     fn run_window_command(&mut self, id: &str, params: &Value) -> Result<(), Failure> {
         self.app.run_live_window_command(self.ctx, id, params)
     }
