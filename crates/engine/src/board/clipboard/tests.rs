@@ -224,6 +224,107 @@ fn duplicated_circuit_joining_existing_nets_is_accepted_like_schematic_paste() {
     crate::assert_same_content(&before, &s.snapshot().unwrap());
 }
 
+/// Pasting a duplicated circuit that merges differential pair member nets on an accepted board
+/// reconciles once across preview and apply, keeping original member UUIDs, flagging review,
+/// retaining a valid records proof for follow-up pair edits, and round-tripping Undo/Redo.
+#[test]
+fn duplicated_circuit_joining_pair_nets_flags_review_in_preview_and_apply() {
+    let mut s = fixture();
+    let text = BoardFragment::capture(s.project().unwrap(), &all(&s), false).unwrap().to_text().unwrap();
+    s.apply(PASTE, &paste_params(&s, &text)).unwrap();
+    let copies = &s.project().unwrap().symbols()[2..];
+    let (a, b) = (copies[0].pins()[1], copies[1].pins()[0]);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let mut label_ids = Vec::new();
+    for (name, at) in [("A", a), ("B", b)] {
+        s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}))
+            .unwrap();
+        let (label_id, object_id) = {
+            let label = s.project().unwrap().net_labels().last().unwrap();
+            (label.id, label.object_id())
+        };
+        label_ids.push(label_id);
+        s.apply(crate::nets::PROMOTE, &json!({"anchor":{"net_label":object_id},"expected_revision":s.revision()})).unwrap();
+    }
+    let record_for = |project: &Project, label: u64| {
+        project
+            .net_registry
+            .records
+            .iter()
+            .find(|r| {
+                matches!(r.state, crate::nets::State::Active {}) && r.primary.kind == crate::nets::AnchorKind::Label && r.primary.object == label
+            })
+            .unwrap()
+            .id
+    };
+    let (net_a, net_b) = (record_for(s.project().unwrap(), label_ids[0]), record_for(s.project().unwrap(), label_ids[1]));
+    let pair_id = crate::nets::new_pair_id().unwrap();
+    s.apply(crate::nets::CREATE_PAIR, &json!({"pair":pair_id,"name":"AB","positive":net_a,"negative":net_b,"expected_revision":s.revision()}))
+        .unwrap();
+    let review = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
+    if let Some(token) = review["board_update_preview"]["plan_token"].as_str() {
+        s.apply(crate::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":s.revision()})).unwrap();
+    }
+    let before = s.snapshot().unwrap();
+    let before_docs = encode_documents(before.clone()).unwrap();
+    let mut expected = (**before.differential_pairs().iter().find(|pair| pair.id == pair_id).unwrap()).clone();
+    assert_eq!((expected.positive, expected.negative, &expected.state), (net_a, net_b, &crate::nets::PairState::Active {}));
+    expected.state = crate::nets::PairState::NeedsReview { reason: "A pair member net merged.".into() };
+
+    // Preview and apply must agree on flagging the pair without mutating the source session.
+    let fragment = BoardFragment::from_text(&text).unwrap();
+    let sheet = before.sheet_target().id();
+    let targets: BTreeMap<_, _> =
+        fragment.circuits().iter().map(|c| (c.source_sheet, SchematicDestination { sheet, at: Point { x_nm: 0, y_nm: 30 * GRID_NM } })).collect();
+    let options = BoardPasteOptions { schematic_targets: targets, ..Default::default() };
+    let preview = fragment.preview(&before, s.next_object_id().unwrap(), &options).unwrap();
+    let ghost = preview.at(Point { x_nm: 0, y_nm: 10_000_000 }, 0).unwrap();
+    assert_eq!(**ghost.differential_pairs().iter().find(|pair| pair.id == pair_id).unwrap(), expected);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    s.apply(PASTE, &paste_params(&s, &text)).unwrap();
+    let after_paste = s.snapshot().unwrap();
+    let after_docs = encode_documents(after_paste.clone()).unwrap();
+    assert_eq!(after_paste.board.footprints().len(), 4);
+    assert_eq!(**after_paste.differential_pairs().iter().find(|pair| pair.id == pair_id).unwrap(), expected);
+    let successor = |id| match &after_paste.net_registry.record(id).unwrap().state {
+        crate::nets::State::Retired { reason: crate::nets::Retirement::Merged, successors, .. } => {
+            assert_eq!(successors.len(), 1);
+            successors[0]
+        }
+        other => panic!("expected merged retirement for {id}, got {other:?}"),
+    };
+    let merged = successor(net_a);
+    assert_eq!(merged, successor(net_b));
+    assert!(![net_a, net_b].contains(&merged));
+    let accepted = after_paste.board.baseline.as_ref().unwrap();
+    assert!(accepted.nets.iter().any(|n| n.names.contains(&"A".into()) && n.names.contains(&"B".into())), "{:?}", accepted.nets);
+    let current = super::super::update::Baseline::proposed(
+        &after_paste,
+        &super::super::update::Baseline::current_choices(&after_paste),
+        accepted.source.clone(),
+    )
+    .unwrap();
+    assert!(super::super::update::preview(accepted, &current).unwrap().is_noop());
+    assert_eq!(encode_documents(decode_documents(&after_docs).unwrap()).unwrap(), after_docs);
+
+    // Follow-up pair edits require a valid records proof on the published snapshot.
+    s.apply(crate::nets::UPDATE_PAIR, &json!({"pair":pair_id,"name":"AB_REVIEW","positive":net_a,"negative":net_b,"expected_revision":s.revision()}))
+        .unwrap();
+    assert_eq!(s.project().unwrap().differential_pairs().iter().find(|pair| pair.id == pair_id).unwrap().name, "AB_REVIEW");
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after_docs);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+    assert_eq!(s.project().unwrap().differential_pairs().iter().find(|pair| pair.id == pair_id).unwrap().state, crate::nets::PairState::Active {});
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_docs);
+
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(**s.project().unwrap().differential_pairs().iter().find(|pair| pair.id == pair_id).unwrap(), expected);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after_docs);
+}
+
 /// Unknown targets/identities, stale revisions, reuse of placed objects and reference conflicts
 /// preserve the complete snapshot and history, including accepted capture identity.
 #[test]

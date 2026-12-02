@@ -692,8 +692,10 @@ pairs are created by this review. See [Differential pairs](pcb/net-class-editor.
 for suffix patterns and manual creation.
 
 Open **Analyze → Rules → Differential pairs… → Pair classes…** to group
-existing pairs and record dimensional intent. Routing is unchanged. See
-[Differential pairs](pcb/net-class-editor.md#differential-pairs).
+existing pairs and record dimensional intent. If a member net splits or merges,
+select the saved pair to see **Needs review**; both member IDs stay as authored.
+Routing is unchanged. See [Differential pairs](pcb/net-class-editor.md#differential-pairs).
+
 **Board defaults…** in Rules opens the board form with the same bounded fields and
 dimension drawings as the class editor. Clear **Use built-in
 defaults** to author values, then Apply; checking it restores built-in values.

@@ -209,8 +209,10 @@ not consume the grant.
 A stale revision returns `stale_revision`; a missing pair on update or removal
 returns `not_found`; exceeding the pair count, registry byte limit, or native
 per-file or project byte budget returns `cap_exceeded`. Each applied change has
-one Undo step, and none alters
-connectivity or copper. See the
+one Undo step, and none alters connectivity or copper. When a topology edit
+splits, merges or retires a member net, `project.inspect` shows `needs_review`
+and a reason under the pair's `state`. Both member UUIDs stay as authored;
+undoing the topology edit restores the previous state. See the
 [native relationship contract](../formats/net-registry-storage.md#differential-pair-records).
 
 ## Differential pair classes

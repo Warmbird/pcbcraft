@@ -116,9 +116,14 @@ explains when fewer than two active unpaired nets are available.
 **Save pair** and **Remove pair** each apply one edit and close the form. Removal
 clears the pair's class memberships but keeps both nets and the classes. Cancel
 discards a pair draft, and Undo restores the deleted pair and its memberships.
-The [MCP commands](../automation/board-commands.md#differential-pairs) use the same
-validation and history. This records intent only: no split/merge repair or
-differential routing is applied.
+The [MCP commands](../automation/board-commands.md#differential-pairs) use the
+same validation and history.
+
+If a topology edit splits a member into meaningful nets or merges it with
+another meaningful net, select the pair to see **Needs review** and the reason.
+The pair keeps both member IDs and its class memberships. PCBCraft does not
+choose new members or change routing. Undo the topology edit to restore the
+previous review state.
 
 Choose **Review pair suggestions… → Build review list** to inspect current
 names without creating pairs or persistent net IDs. The defaults match `_P`/`_N`,

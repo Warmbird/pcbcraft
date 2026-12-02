@@ -175,6 +175,10 @@ retained. Many-to-many topology changes use the same anchor and property rules
 on the affected subgraph. IDs retired by an actual merge are never reassigned
 to another net.
 
+For stored [differential pairs](../formats/net-registry-storage.md#differential-pair-records),
+a meaningful split or merge flags the relationship for review in the topology
+transaction. Neither member is replaced by a continuation or merge result.
+
 ## Ownership transfer reconciliation
 
 Assignment/detach operations capture both source and destination derived graphs

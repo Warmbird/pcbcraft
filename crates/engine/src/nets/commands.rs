@@ -82,14 +82,16 @@ impl Session {
         if records.len() > MAX_RECORDS {
             return Err(CommandError::Unavailable("Net identity registry is full.".into()));
         }
-        let pairs = if original.net_registry.pairs.iter().any(|pair| pair.positive == selected.id || pair.negative == selected.id) {
+        let needs_flag =
+            |pair: &Arc<Pair>| matches!(pair.state, PairState::Active {}) && (pair.positive == selected.id || pair.negative == selected.id);
+        let pairs = if original.net_registry.pairs.iter().any(needs_flag) {
             Arc::new(
                 original
                     .net_registry
                     .pairs
                     .iter()
                     .map(|pair| {
-                        if pair.positive == selected.id || pair.negative == selected.id {
+                        if needs_flag(pair) {
                             Arc::new(Pair {
                                 state: PairState::NeedsReview { reason: "Member net resolved to another net; review endpoints.".into() },
                                 ..Pair::clone(pair)

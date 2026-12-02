@@ -606,16 +606,18 @@ fn pair_commands_require_live_members_for_new_or_changed_endpoints() {
 /// participates in Undo/Redo, and is refused atomically when either member is no longer active.
 #[test]
 fn pair_mark_reviewed_clears_needs_review_only_when_both_members_are_live() {
-    let (mut session, pins) = circuit(7, false);
+    let (mut session, pins) = circuit(6, false);
     connect(&mut session, &pins[0], &pins[1]);
-    let wire_n = connect(&mut session, &pins[2], &pins[3]);
+    let bridge = connect(&mut session, &pins[1], &pins[2]);
+    connect(&mut session, &pins[2], &pins[3]);
+    let wire_n = connect(&mut session, &pins[4], &pins[5]);
     let positive = promote(&mut session, &pins[0]);
-    let negative = promote(&mut session, &pins[2]);
+    let negative = promote(&mut session, &pins[4]);
     let pair = new_pair_id().unwrap();
     apply(&mut session, CREATE_PAIR, json!({"pair":pair,"name":"DIFF","positive":positive,"negative":negative}));
 
-    // Add a third pin to `positive`: both members remain Active, but endpoints changed -> NeedsReview.
-    connect(&mut session, &pins[1], &pins[6]);
+    // A two-branch split of `positive` needs review even though both original IDs remain live.
+    apply(&mut session, crate::DELETE_WIRE, json!({"wire":bridge}));
     assert!(matches!(session.project().unwrap().net_registry.record(positive).unwrap().state, State::Active {}));
     assert!(matches!(session.project().unwrap().net_registry.record(negative).unwrap().state, State::Active {}));
     assert!(matches!(session.project().unwrap().differential_pairs()[0].state, PairState::NeedsReview { .. }));

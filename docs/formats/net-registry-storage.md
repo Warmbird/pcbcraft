@@ -59,11 +59,12 @@ Omitted `state` means active intent. The reader accepts `{"kind":"active"}`
 and the writer omits it. `{"kind":"needs_review","reason":"Member endpoints require review"}`
 retains review context, with the same text bounds as `name`. Unknown fields and
 states, explicit nulls and missing required fields are refused. Active intent
-is not an electrical or routing qualification. When a topology change retires,
-merges, splits, or alters the endpoint membership of a member net, the stored
-relationship keeps its original pair and member UUIDs without following
-successors and transitions to `needs_review` with a review reason. Creating a
-pair or changing its endpoints requires active (live) member nets.
+is not an electrical or routing qualification. When a topology change splits,
+merges, or retires a member net, the stored relationship keeps its original pair
+and member UUIDs without following successors and transitions to `needs_review`
+with a review reason; bare-terminal attach/detach and connectivity-preserving
+renames keep active intent. Creating a pair or changing its endpoints requires
+active (live) member nets.
 
 The current project and instance formats accept optional pairs. Historical
 project/45 and instances/8 require pairs. A present `pairs` array must be
@@ -136,6 +137,11 @@ to persistent or snapshot-qualified derived sources. A bare new pin is not a
 second source. No remaining meaningful network retires the identity without
 promoting orphan geometry. Later edits keep ambiguity branch references current;
 resolving an ambiguity is explicit stored state.
+
+A pair's review flag is part of the topology edit's Undo step, even when a split
+branch keeps the old net ID. The edit keeps class memberships and never clears
+an existing flag or overwrites its reason. Renaming a label applies the same
+review rule if the rename splits or joins meaningful nets.
 
 All meaningful nets created by electrical changes receive identities and numbers.
 Compatibility projects are not rewritten or promoted by reading or an unchanged

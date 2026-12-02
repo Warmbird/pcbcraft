@@ -374,6 +374,14 @@ fn circuit_selection(project: &Project, components: &BTreeSet<u64>) -> Selection
     selected
 }
 
+/// Candidate output of [`BoardFragment::build`], recording whether accepted-board
+/// preparation already reconciled persistent net identities against `destination`.
+struct BuiltBoardPaste {
+    project: Project,
+    selected: BoardSelection,
+    nets_reconciled: bool,
+}
+
 impl BoardFragment {
     /// Capture selected physical objects plus their exact placed packages and closed logical
     /// component scope. Circuit fragments retain source sheet identities; no flattening is implicit.
@@ -728,7 +736,8 @@ impl BoardFragment {
         first_id: u64,
         options: &BoardPasteOptions,
     ) -> Result<(Project, BoardSelection), CommandError> {
-        self.build(destination, at, first_id, options, true)
+        let built = self.build(destination, at, first_id, options, true)?;
+        Ok((built.project, built.selected))
     }
 
     /// Prepare logical counterparts/package acceptance once for a disposable cursor ghost.
@@ -736,8 +745,8 @@ impl BoardFragment {
     pub fn preview(&self, destination: &Project, first_id: u64, options: &BoardPasteOptions) -> Result<BoardPastePreview, CommandError> {
         let mut options = options.clone();
         options.items.quarter_turns = 0;
-        let (project, selected) = self.build(destination, self.anchor, first_id, &options, false)?;
-        Ok(BoardPastePreview { project: Arc::new(project), selected, anchor: self.anchor })
+        let built = self.build(destination, self.anchor, first_id, &options, false)?;
+        Ok(BoardPastePreview { project: Arc::new(built.project), selected: built.selected, anchor: self.anchor })
     }
 
     /// Construct one complete candidate, optionally deferring the expensive copper check for a
@@ -749,13 +758,14 @@ impl BoardFragment {
         first_id: u64,
         options: &BoardPasteOptions,
         check_copper: bool,
-    ) -> Result<(Project, BoardSelection), CommandError> {
+    ) -> Result<BuiltBoardPaste, CommandError> {
         let target = destination.resolve_board(None)?;
         destination.board_view(target).ok_or_else(|| invalid("board unavailable"))?.require_linear_copper().map_err(CommandError::Unavailable)?;
         let mapping = self.layer_mapping(destination, &options.layers)?;
         let mut next = destination.clone();
         let mut components = BTreeMap::new();
         let mut cursor = first_id.max(destination.allocation_high_water().saturating_add(1));
+        let mut nets_reconciled = false;
         if options.reuse_components {
             if self.source_project != destination.id() || self.source_board != target.board {
                 return Err(invalid("source components can only be reused on their original project and board"));
@@ -816,6 +826,7 @@ impl BoardFragment {
                 }
                 // Pasted labels and wires may join or split nets; reconcile as publication does.
                 next.reconcile_nets(Some(destination))?;
+                nets_reconciled = true;
                 let source = super::update::capture_source(&next)?;
                 let proposed = super::update::Baseline::proposed(&next, &super::update::Baseline::current_choices(&next), source).map_err(invalid)?;
                 next = super::update::apply_candidate(&next, accepted, &proposed).map_err(invalid)?.0;
@@ -908,7 +919,7 @@ impl BoardFragment {
         if !self.footprints.is_empty() {
             next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
         }
-        Ok((next, selected))
+        Ok(BuiltBoardPaste { project: next, selected, nets_reconciled })
     }
 }
 
@@ -1009,9 +1020,19 @@ impl Session {
             },
         };
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
-        let next = crate::clipboard::validate_candidate(next)?;
-        self.change(next)?;
+        let built = fragment.build(project, at, self.next_object_id()?, &options, true)?;
+        let next = crate::clipboard::validate_candidate(built.project)?;
+        if built.nets_reconciled {
+            // Accepted-board duplication already reconciled persistent nets and pair review
+            // state against `project` before hashing the baseline source capture. Re-validate
+            // the final candidate so the published snapshot keeps a fresh records proof without
+            // running a second reconciliation pass.
+            let (prepared, highest) =
+                self.prepare_change_with_nets(next, |candidate, _| candidate.net_registry.validate(candidate).map_err(CommandError::InvalidParams))?;
+            self.publish_prepared_change(prepared, highest);
+        } else {
+            self.change(next)?;
+        }
         Ok(())
     }
 }

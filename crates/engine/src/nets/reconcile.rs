@@ -1,9 +1,6 @@
 //! Transactional continuation evidence comes from frozen before/after graphs, never saved members.
 
-use super::{
-    Anchor, AnchorKind, Appearance, Lineage, MAX_RECORDS, Pair, PairState, Record, Registry, Retirement, Scope, State,
-    graph::{Graph, Network},
-};
+use super::{Anchor, Appearance, Lineage, MAX_RECORDS, Pair, PairState, Record, Registry, Retirement, Scope, State, graph::Graph};
 use crate::{CommandError, Project, Terminal, WireEndpoint, board::update::SourceCapture};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -118,75 +115,51 @@ fn adopt_numbers(registry: &mut Registry, graph: &Graph, plan: &super::numbering
     Ok(())
 }
 
-/// Compare logical endpoint membership (terminals and ports) without allocating.
-fn endpoints_changed(before: &Network, after: &Network) -> bool {
-    before.anchors.iter().filter(|a| a.kind != AnchorKind::Label).ne(after.anchors.iter().filter(|a| a.kind != AnchorKind::Label))
+/// Evidence from the canonical mapping; a source can both split and feed a merge.
+struct MemberChange {
+    split: bool,
+    merged: bool,
 }
 
-/// Explain why a topology change invalidated one pair member, or return `None` when its
-/// active identity and endpoint membership survived intact.
-fn member_invalidation_reason(
-    member: Uuid,
-    result: &BTreeMap<Uuid, Record>,
-    old: &Graph,
-    after: &Graph,
-    old_index_by_id: &BTreeMap<Uuid, usize>,
-    after_index_by_id: &BTreeMap<Uuid, usize>,
-    targets: &[Vec<usize>],
-) -> Option<&'static str> {
-    match result.get(&member).map(|record| &record.state) {
-        Some(State::Active {}) => {
-            if let (Some(&old_index), Some(&after_index)) = (old_index_by_id.get(&member), after_index_by_id.get(&member)) {
-                if targets[old_index].len() > 1 {
-                    return Some("Member net split; review endpoints.");
-                }
-                if endpoints_changed(&old.networks[old_index], &after.networks[after_index]) {
-                    return Some("Member net endpoints changed; review endpoints.");
-                }
-            }
-            None
+/// Mark active pairs in place by their original member UUIDs. Never replace existing review
+/// text, and copy the shared list and touched records only when a review state changes.
+fn flag_pair_reviews(registry: &mut Registry, changes: &BTreeMap<Uuid, MemberChange>, result: &BTreeMap<Uuid, Record>) {
+    let flagged: Vec<_> =
+        registry.pairs.iter().enumerate().filter_map(|(index, pair)| Some((index, review_reason(pair, changes, result)?))).collect();
+    if !flagged.is_empty() {
+        let pairs = Arc::make_mut(&mut registry.pairs);
+        for (index, reason) in flagged {
+            Arc::make_mut(&mut pairs[index]).state = PairState::NeedsReview { reason: reason.into() };
         }
-        Some(State::Retired { reason: Retirement::Removed, .. }) => Some("Member net retired; review endpoints."),
-        Some(State::Retired { reason: Retirement::Merged, .. }) => Some("Member net merged; review endpoints."),
-        Some(State::Retired { reason: Retirement::Resolution, .. }) => Some("Member net resolved to another net; review endpoints."),
-        Some(State::Ambiguous { .. }) => Some("Member net split ambiguously; review endpoints."),
-        None => Some("Member net is no longer active; review endpoints."),
     }
 }
 
-/// Keep original pair and member UUIDs across topology changes, surfacing `NeedsReview`
-/// whenever a member ceases to be active or its endpoint membership changes.
-fn reconcile_pairs(
-    pairs: Arc<Vec<Arc<Pair>>>,
-    result: &BTreeMap<Uuid, Record>,
-    by_source: &BTreeMap<usize, Record>,
-    assigned: &[Option<Uuid>],
-    old: &Graph,
-    after: &Graph,
-    targets: &[Vec<usize>],
-) -> Arc<Vec<Arc<Pair>>> {
-    if pairs.is_empty() {
-        return pairs;
+/// The review reason for an active pair whose member took part in a meaningful split, merge,
+/// or retirement, keeping bare-terminal edits and connectivity-preserving renames active.
+fn review_reason(pair: &Pair, changes: &BTreeMap<Uuid, MemberChange>, result: &BTreeMap<Uuid, Record>) -> Option<&'static str> {
+    if !matches!(pair.state, PairState::Active {}) {
+        return None;
     }
-    let old_index_by_id: BTreeMap<_, _> = by_source.iter().map(|(&index, record)| (record.id, index)).collect();
-    let after_index_by_id: BTreeMap<_, _> = assigned.iter().enumerate().filter_map(|(index, id)| id.map(|id| (id, index))).collect();
-    let mut changed = false;
-    let updated: Vec<Arc<Pair>> = pairs
-        .iter()
-        .map(|pair| {
-            let reason = member_invalidation_reason(pair.positive, result, old, after, &old_index_by_id, &after_index_by_id, targets)
-                .or_else(|| member_invalidation_reason(pair.negative, result, old, after, &old_index_by_id, &after_index_by_id, targets));
-            if let Some(reason) = reason {
-                let next_state = PairState::NeedsReview { reason: reason.into() };
-                if pair.state != next_state {
-                    changed = true;
-                    return Arc::new(Pair { state: next_state, ..(**pair).clone() });
-                }
-            }
-            pair.clone()
-        })
-        .collect();
-    if changed { Arc::new(updated) } else { pairs }
+    let members = [pair.positive, pair.negative].map(|id| changes.get(&id));
+    let split = members.iter().flatten().any(|change| change.split);
+    let merged = members.iter().flatten().any(|change| change.merged);
+    match (split, merged) {
+        (true, true) => return Some("Pair members were affected by a net split and merge."),
+        (true, false) => return Some("A pair member net split."),
+        (false, true) => return Some("A pair member net merged."),
+        (false, false) => {}
+    }
+    for member in [pair.positive, pair.negative] {
+        match result.get(&member).map(|record| &record.state) {
+            Some(State::Active {}) => {}
+            Some(State::Retired { reason: Retirement::Removed, .. }) => return Some("Member net retired; review endpoints."),
+            Some(State::Retired { reason: Retirement::Merged, .. }) => return Some("A pair member net merged."),
+            Some(State::Retired { reason: Retirement::Resolution, .. }) => return Some("Member net resolved to another identity; review endpoints."),
+            Some(State::Ambiguous { .. }) => return Some("Member net split ambiguously; review endpoints."),
+            None => return Some("Member net is no longer active; review endpoints."),
+        }
+    }
+    None
 }
 
 impl Project {
@@ -261,8 +234,9 @@ impl Project {
     /// by class and origin. Inherited classes must exist in the catalog, and meaningful splits
     /// require every inherited property to be shareable. Missing classes, unsupported split
     /// inheritance or a union above `MAX_BINDINGS` refuse the edit before session publication.
-    /// Stored pair and member identities are preserved; active pairs whose member retires,
-    /// merges, splits or changes endpoint membership are flagged `NeedsReview`.
+    /// A meaningful split, merge, or retirement of a pair member flags active intent for review,
+    /// even if a split branch retains the original UUID. Bare-terminal edits keep active intent,
+    /// and original member IDs and existing review text stay intact.
     /// An explicit pair edit combined with a topology change is refused rather than discarded.
     /// Newly adopted registries and changed registries on unchanged topology also validate,
     /// even when they contain pairs but no net records. Rebuilt successors carry forward the
@@ -412,8 +386,17 @@ impl Project {
             result.insert(record.id, record);
         }
         let mut continuations = BTreeMap::<Uuid, Vec<Uuid>>::new();
+        let mut pair_changes = BTreeMap::new();
         for (index, record) in &by_source {
-            let branches = unique(targets[*index].iter().filter_map(|i| assigned[*i]));
+            let destinations = targets.get(*index).ok_or_else(|| CommandError::InvalidParams("Missing net continuation mapping.".into()))?;
+            if !registry.pairs.is_empty() {
+                let split = destinations.len() > 1;
+                let merged = destinations.iter().any(|target| sources.get(*target).is_some_and(|from| from.len() > 1));
+                if split || merged {
+                    pair_changes.insert(record.id, MemberChange { split, merged });
+                }
+            }
+            let branches = unique(destinations.iter().filter_map(|i| assigned.get(*i).copied().flatten()));
             continuations.insert(record.id, branches.clone());
             let mut next = record.clone();
             next.primary.scope = old_scope;
@@ -447,8 +430,8 @@ impl Project {
                 result.insert(record.id, next);
             }
         }
-        let pairs = reconcile_pairs(registry.pairs, &result, &by_source, &assigned, &old, &after, &targets);
-        let next = Registry { records: Arc::new(result.into_values().collect()), pairs };
+        flag_pair_reviews(&mut registry, &pair_changes, &result);
+        let next = Registry { records: Arc::new(result.into_values().collect()), pairs: registry.pairs };
         if next == *self.net_registry {
             if !next.records.is_empty() {
                 // Geometry can change while every authored identity survives. Reuse the

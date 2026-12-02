@@ -842,26 +842,34 @@ fn pair_editor_needs_review_mark_reviewed_and_chooser_filtering() {
     let (mut h, choices) = fixture().unwrap();
     let pair = nets::new_pair_id().unwrap();
     let (positive, negative, spare) = (choices[0].0, choices[1].0, choices[2].0);
-    mcp(h.state_mut(), nets::CREATE_PAIR, json!({"pair":pair,"name":"Data","positive":positive,"negative":negative})).unwrap();
-
-    // Add a third pin to `positive`: both members stay Active, while endpoint membership changes -> NeedsReview.
     let (sheet, sym0, wire1) = {
         let project = h.state().session.project().unwrap();
         (project.sheet_target().id(), project.symbols()[0].id(), project.wires()[1].id())
     };
+    let [extra_a, extra_b] = [0, 25_400_000].map(|x_nm| {
+        let rev = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::PLACE_RESISTOR, &json!({"sheet":sheet,"x_nm":x_nm,"y_nm":25_400_000,"expected_revision":rev}));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        h.state().session.project().unwrap().symbols().last().unwrap().id()
+    });
+    let [bridge, _] = [(sym0, extra_a), (extra_a, extra_b)].map(|(from, to)| {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::CONNECT_PINS,
+            &json!({"sheet":sheet,"from":{"symbol":from,"terminal":"1"},"to":{"symbol":to,"terminal":"1"},"expected_revision":rev}),
+        );
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        h.state().session.project().unwrap().wires().last().unwrap().id()
+    });
+    mcp(h.state_mut(), nets::CREATE_PAIR, json!({"pair":pair,"name":"Data","positive":positive,"negative":negative})).unwrap();
+
+    // Removing the bridge splits positive into two meaningful nets; both original members stay live.
     let rev = h.state().session.revision();
-    h.state_mut().run(pcbcraft_engine::PLACE_RESISTOR, &json!({"sheet":sheet,"x_nm":152_400_000,"y_nm":0,"expected_revision":rev}));
-    assert!(h.state().message.is_none(), "{:?}", h.state().message);
-    let extra = h.state().session.project().unwrap().symbols().last().unwrap().id();
-    let rev = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::CONNECT_PINS,
-        &json!({"sheet":sheet,"from":{"symbol":sym0,"terminal":"1"},"to":{"symbol":extra,"terminal":"1"},"expected_revision":rev}),
-    );
+    h.state_mut().run(pcbcraft_engine::DELETE_WIRE, &json!({"sheet":sheet,"wire":bridge,"expected_revision":rev}));
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let live_reason = match &h.state().session.project().unwrap().differential_pairs()[0].state {
         nets::PairState::NeedsReview { reason } => reason.clone(),
-        other => panic!("expected NeedsReview after endpoint change, got {other:?}"),
+        other => panic!("expected NeedsReview after split, got {other:?}"),
     };
     h.run();
 

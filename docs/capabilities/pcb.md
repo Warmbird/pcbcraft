@@ -258,8 +258,9 @@ a second connectivity graph. [Differential pair records](../formats/net-registry
 retain explicit positive and negative net UUIDs and stored review intent.
 [Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
 edit and remove them, with one Undo per change. A read-only review lists literal
-suffix suggestions and skipped nets without creating pairs. Pairs do not affect
-routing yet.
+suffix suggestions and skipped nets without creating pairs. Splitting or merging
+a member net flags the pair for review without replacing either member. Pairs do
+not affect routing yet.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance
