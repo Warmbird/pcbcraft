@@ -44,13 +44,24 @@ pub fn migrate_bundled_libraries(project: Arc<Project>) -> Result<Arc<Project>, 
     crate::library::compatibility::migration::project(project)
 }
 
-/// Prepare a decoded native project for editing: migrate bundled library addresses, then give
-/// every sheet without paper the smallest paper around its drawing. Like the library migration
-/// this records no history and touches no source bytes; hosts keep the decoded snapshot as the
-/// save baseline, so the next Save writes the adopted sheets. Returns the input `Arc` when
-/// nothing needs adopting.
+/// Prepare a decoded native project for editing: migrate bundled library addresses, give every
+/// sheet without paper the smallest paper around its drawing, and adopt schematic object UUIDs
+/// when the saved project does not yet store them. None of these steps record history or touch
+/// source bytes; hosts keep the decoded snapshot as the save baseline, so the next Save writes
+/// the adopted documents. Returns the input `Arc` when nothing needs adopting.
 pub fn prepare_opened(project: Arc<Project>) -> Result<Arc<Project>, String> {
-    Ok(adopt_paper(migrate_bundled_libraries(project)?))
+    adopt_object_ids(adopt_paper(migrate_bundled_libraries(project)?))
+}
+
+/// Prepare schematic UUIDs for editing without changing the decoded input or source bytes.
+/// A project that already stores its UUIDs is returned unchanged.
+pub fn adopt_object_ids(project: Arc<Project>) -> Result<Arc<Project>, String> {
+    if project.saves_object_ids() {
+        return Ok(project);
+    }
+    let mut opened = Project::clone(&project);
+    opened.initialize_object_ids().map_err(|error| error.to_string())?;
+    Ok(Arc::new(opened))
 }
 
 /// Give every sheet without paper the smallest paper around its
@@ -61,6 +72,15 @@ pub fn adopt_paper(project: Arc<Project>) -> Arc<Project> {
 }
 #[cfg(test)]
 mod split_tests;
+
+/// Encode a test snapshot with its other authored fields intact, but without schematic UUIDs.
+/// Only current-format documents may carry UUIDs; a fixture for an older envelope must omit them.
+#[cfg(test)]
+pub(crate) fn encode_without_object_ids(project: &Project) -> Documents {
+    let mut source = project.clone();
+    source.object_ids = Arc::default();
+    encode_documents(Arc::new(source)).unwrap()
+}
 
 /// Explain the intentional app 0.1.0 break when a legacy standalone document is opened.
 pub const UNSUPPORTED_PROJECT_LAYOUT: &str = "Unsupported project layout. Open a split project folder, its project.json or project.pc entry point, or a packed project ZIP. Legacy standalone JSON and container-v1 projects remain unsupported.";
@@ -586,6 +606,9 @@ impl Encoder {
             );
         }
         let name = serde_json::to_string(&project.name).map_err(|error| error.to_string())?;
+        if project.saves_object_ids() {
+            return Err("legacy diagnostic encoding cannot represent object UUIDs; use split documents or a packed archive".into());
+        }
         if project.has_sheet_occurrences() {
             return Err("legacy diagnostic encoding cannot represent sheet occurrence identities; use split documents or a packed archive".into());
         }
@@ -1120,6 +1143,8 @@ fn validate_with_hierarchy(
         net_registry: Arc::default(),
         net_classes: Arc::default(),
         parameters: Arc::default(),
+        object_ids: Arc::default(),
+        component_id_edits: Default::default(),
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
@@ -1170,6 +1195,7 @@ pub(crate) fn diagnostic_snapshot(project: Arc<Project>) -> Arc<Project> {
         sheet.parameters = Arc::default();
     }
     diagnostic.parameters = Arc::default();
+    diagnostic.object_ids = Arc::default();
     Arc::new(diagnostic)
 }
 
@@ -1182,9 +1208,10 @@ pub(crate) fn diagnostic_test_file(project: Arc<Project>, encoding: Encoding) ->
 #[cfg(test)]
 mod tests {
     /// Diagnostic single-document files have no directory layout. Compare electrical inspection
-    /// independently from board paths and the registry deliberately omitted by the historical
+    /// independently from board paths and the registry and object ids deliberately omitted by the historical
     /// snapshot adapter; current identities are covered by the split-layout tests.
-    fn without_storage_paths(mut project: serde_json::Value) -> serde_json::Value {
+    fn without_storage_paths(project: serde_json::Value) -> serde_json::Value {
+        let mut project = crate::identity::without_object_uuids(project);
         project.as_object_mut().unwrap().remove("sheet_instances");
         for sheet in project["sheets"].as_array_mut().unwrap() {
             sheet.as_object_mut().unwrap().remove("page");
@@ -1221,7 +1248,7 @@ mod tests {
                 .unwrap();
         }
         session
-            .apply(
+            .apply_fixture(
                 CONNECT_PINS,
                 &json!({
                     "from": {"symbol": "symbol-2", "terminal": "2"},
@@ -1263,7 +1290,10 @@ mod tests {
         let loaded = decode(&encode(session.snapshot().unwrap()).unwrap()).unwrap();
         let mut reopened = Session::default();
         reopened.open_snapshot(loaded);
-        assert_eq!(reopened.inspect()["project"]["schematic"]["symbols"], symbols);
+        assert_eq!(
+            crate::identity::without_object_uuids(reopened.inspect()["project"]["schematic"]["symbols"].clone()),
+            crate::identity::without_object_uuids(symbols)
+        );
     }
 
     /// Multi-pin library symbols wire by pin number through the shared command, report every
@@ -1280,7 +1310,7 @@ mod tests {
                 .unwrap();
         }
         let wire = |session: &mut Session, from: &str, to: &str| {
-            session.apply(
+            session.apply_fixture(
                 CONNECT_PINS,
                 &json!({
                     "from": {"symbol": "symbol-2", "terminal": from},
@@ -1309,7 +1339,7 @@ mod tests {
             "symbol": "symbol-3", "definition": "generic-through-hole-2",
             "pin_1_pad": 1, "x_nm": 0, "y_nm": 0, "expected_revision": session.revision(),
         });
-        assert!(session.apply(crate::PLACE_FOOTPRINT, &footprint).unwrap_err().to_string().contains("exactly pins 1 and 2"));
+        assert!(session.apply_fixture(crate::PLACE_FOOTPRINT, &footprint).unwrap_err().to_string().contains("exactly pins 1 and 2"));
         let mut forged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         forged["board"] = json!({"footprints": [{
             "id": 9, "component": 3, "definition": "generic-through-hole-2", "definition_revision": 1, "pin_1_pad": 1, "x_nm": 0, "y_nm": 0
@@ -1512,10 +1542,10 @@ mod tests {
     fn rotation_and_edited_fields_round_trip() {
         let mut session = fixture();
         for _ in 0..2 {
-            session.apply(crate::ROTATE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": session.revision()})).unwrap();
+            session.apply_fixture(crate::ROTATE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": session.revision()})).unwrap();
         }
         let fields = json!({"symbol": "symbol-3", "reference": "D7", "value": "Red", "expected_revision": session.revision()});
-        session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+        session.apply_fixture(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
         let bytes = encode(session.snapshot().unwrap()).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert_eq!(text.matches("\"reference\":").count(), 2, "each component stores its reference");
@@ -1538,14 +1568,15 @@ mod tests {
         let session = fixture();
         let before = session.snapshot().unwrap();
         let bytes = encode(before.clone()).unwrap();
-        let loaded = decode(&bytes).unwrap();
-        assert_eq!(encode(loaded.clone()).unwrap(), bytes);
-        assert!(before.same_document(&loaded));
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(encode(decoded.clone()).unwrap(), bytes);
+        assert!(before.same_document(&decoded));
+        let loaded = adopt_object_ids(decoded).unwrap();
         let mut reopened = Session::default();
         reopened.open_snapshot(loaded.clone());
         assert_eq!(without_storage_paths(session.inspect()["project"].clone()), without_storage_paths(reopened.inspect()["project"].clone()));
         reopened
-            .apply(
+            .apply_fixture(
                 MOVE_SYMBOL,
                 &json!({
                     "symbol": "symbol-2", "x_nm": 0, "y_nm": 1_270_000, "expected_revision": reopened.revision()
@@ -1572,7 +1603,7 @@ mod tests {
     fn footprint_links_round_trip_and_survive_schematic_moves() {
         let mut session = fixture();
         session
-            .apply(
+            .apply_fixture(
                 crate::PLACE_FOOTPRINT,
                 &json!({
                     "symbol": "symbol-3", "definition": "generic-through-hole-2",
@@ -1588,9 +1619,9 @@ mod tests {
         assert_eq!(decoded.terminal_for_pad(pad), Some(pin));
         assert_eq!(decoded.pad_position(pad), Some(Point { x_nm: 13_970_000, y_nm: 0 }));
         assert_eq!(encode(decoded.clone()).unwrap(), bytes);
-        session.open_snapshot(decoded);
+        session.open_snapshot(adopt_object_ids(decoded).unwrap());
         session
-            .apply(
+            .apply_fixture(
                 MOVE_SYMBOL,
                 &json!({
                     "symbol":"symbol-3", "x_nm": 2_540_000, "y_nm":0, "expected_revision": session.revision(),
@@ -1614,10 +1645,10 @@ mod tests {
         document["components"][0]["id"] = json!(1001);
         document["sheet"]["symbols"][0]["component"] = json!(1001);
         let mut session = Session::default();
-        session.open_snapshot(decode(&serde_json::to_vec(&document).unwrap()).unwrap());
+        session.open_snapshot(adopt_object_ids(decode(&serde_json::to_vec(&document).unwrap()).unwrap()).unwrap());
         assert!(session.revision() > 1001, "new object IDs advance past component IDs too");
         session
-            .apply(
+            .apply_fixture(
                 crate::PLACE_FOOTPRINT,
                 &json!({
                     "symbol": "symbol-2", "definition": "generic-through-hole-2", "pin_1_pad": 2,
@@ -1634,7 +1665,7 @@ mod tests {
         assert!(stored["board"]["footprints"][0].get("symbol").is_none());
         assert_eq!(before.terminal_for_pad(pad), Some(pin));
         let fields = json!({"symbol": "symbol-2", "reference": "R42", "value": "4.7k", "expected_revision": session.revision()});
-        session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+        session.apply_fixture(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
         let edited = session.snapshot().unwrap();
         let after = encode(edited.clone()).unwrap();
         let old_text = std::str::from_utf8(&bytes).unwrap();
@@ -1656,13 +1687,13 @@ mod tests {
         session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap_err();
         assert_eq!(session.inspect(), state, "stale field changes are atomic");
         let duplicate = json!({"symbol": "symbol-3", "reference": "R42", "value": "1k", "expected_revision": session.revision()});
-        session.apply(crate::SET_SYMBOL_FIELDS, &duplicate).unwrap_err();
+        session.apply_fixture(crate::SET_SYMBOL_FIELDS, &duplicate).unwrap_err();
         assert_eq!(session.inspect(), state, "duplicate designators do not partially change fields");
         session.apply("edit.undo", &serde_json::Value::Null).unwrap();
         assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
         session.apply("edit.redo", &serde_json::Value::Null).unwrap();
         assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &edited));
-        session.apply(crate::DELETE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": session.revision()})).unwrap();
+        session.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": session.revision()})).unwrap();
         let deleted = session.snapshot().unwrap();
         assert_eq!(deleted.components().count(), 1);
         assert!(deleted.wires().is_empty());

@@ -611,7 +611,7 @@ mod tests {
 
     /// Draw a complete route at the current revision and return its inspection.
     fn draw(session: &mut Session, from: Value, to: Value, bends: Value) -> Value {
-        session.execute(DRAW_WIRE, &json!({"from":from,"to":to,"bends":bends,"expected_revision":session.revision()})).unwrap()
+        session.execute_fixture(DRAW_WIRE, &json!({"from":from,"to":to,"bends":bends,"expected_revision":session.revision()})).unwrap()
     }
 
     /// Free routes allocate unique identities atomically and round-trip in both native encodings.
@@ -630,7 +630,10 @@ mod tests {
             let (loaded, detected) = persistence::decode_diagnostic_file(&bytes).unwrap();
             assert_eq!(detected, encoding);
             assert_eq!(persistence::diagnostic_test_file(loaded.clone(), encoding).unwrap(), bytes);
-            assert_eq!(loaded.inspect_schematic(), state["project"]["schematic"]);
+            assert_eq!(
+                crate::identity::without_object_uuids(loaded.inspect_schematic()),
+                crate::identity::without_object_uuids(state["project"]["schematic"].clone())
+            );
             let mut reopened = Session::default();
             reopened.open_snapshot(loaded);
             assert!(reopened.revision() > 4);
@@ -657,7 +660,7 @@ mod tests {
         assert_eq!(session.project().unwrap().connectivity().nets.len(), 3);
         let snapshot = session.snapshot().unwrap();
         let id = snapshot.wires().last().unwrap().id();
-        session.apply(DELETE_WIRE, &json!({"wire":id,"expected_revision":session.revision()})).unwrap();
+        session.apply_fixture(DELETE_WIRE, &json!({"wire":id,"expected_revision":session.revision()})).unwrap();
         assert_eq!(session.project().unwrap().junctions().count(), 6);
         assert!(Anchor::parse(&endpoint).unwrap().position(session.project().unwrap()).is_some());
         session.apply("edit.undo", &Value::Null).unwrap();
@@ -672,7 +675,7 @@ mod tests {
         let pin = json!({"symbol":"symbol-2","terminal":"2"});
         draw(&mut session, pin.clone(), point(8, 4), json!([point(8, 0)]));
         let before = session.snapshot().unwrap();
-        session.apply(ROTATE_SYMBOL, &json!({"symbol":"symbol-2","expected_revision":session.revision()})).unwrap();
+        session.apply_fixture(ROTATE_SYMBOL, &json!({"symbol":"symbol-2","expected_revision":session.revision()})).unwrap();
         let after = session.snapshot().unwrap();
         assert!(before.same_connectivity(&after));
         assert_eq!(before.wires(), after.wires());
@@ -681,7 +684,7 @@ mod tests {
         assert!(path.windows(2).all(|pair| pair[0].x_nm == pair[1].x_nm || pair[0].y_nm == pair[1].y_nm));
         let bytes = persistence::encode_documents(after).unwrap();
         assert_eq!(persistence::encode_documents(persistence::decode_documents(&bytes).unwrap()).unwrap(), bytes);
-        session.apply(crate::DELETE_SYMBOL, &json!({"symbol":"symbol-2","expected_revision":session.revision()})).unwrap();
+        session.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":"symbol-2","expected_revision":session.revision()})).unwrap();
         assert!(session.project().unwrap().wires().is_empty());
         assert_eq!(session.project().unwrap().junctions().count(), 0);
 
@@ -690,7 +693,7 @@ mod tests {
         let other = json!({"symbol":"symbol-2","terminal":"1"});
         draw(&mut session, pin.clone(), other.clone(), json!([]));
         let before = session.inspect();
-        assert!(session.apply(crate::CONNECT_PINS, &json!({"from":other,"to":pin,"expected_revision":session.revision()})).is_err());
+        assert!(session.apply_fixture(crate::CONNECT_PINS, &json!({"from":other,"to":pin,"expected_revision":session.revision()})).is_err());
         assert_eq!(session.inspect(), before);
     }
 
@@ -781,7 +784,7 @@ mod tests {
 
     /// Run a segment edit on a wire at a grid point, at the current revision.
     fn edit(session: &mut Session, command: &str, wire: &str, at: Value) -> Result<u64, CommandError> {
-        session.apply(command, &json!({"wire":wire,"at":at,"expected_revision":session.revision()}))
+        session.apply_fixture(command, &json!({"wire":wire,"at":at,"expected_revision":session.revision()}))
     }
 
     /// Every wire's drawn route, in wire order.
@@ -848,7 +851,9 @@ mod tests {
         let stale = json!({"wire":"wire-4","at":point(4, 0),"expected_revision":session.revision() - 1});
         assert!(session.apply(SLICE_WIRE, &stale).is_err());
         assert!(session.apply(DELETE_WIRE_SEGMENT, &stale).is_err());
-        assert!(session.apply(SLICE_WIRE, &json!({"wire":"wire-4","at":{"x_nm":0.5,"y_nm":0},"expected_revision":session.revision()})).is_err());
+        assert!(
+            session.apply_fixture(SLICE_WIRE, &json!({"wire":"wire-4","at":{"x_nm":0.5,"y_nm":0},"expected_revision":session.revision()})).is_err()
+        );
         assert_eq!(session.inspect(), before);
     }
 
@@ -975,10 +980,10 @@ mod tests {
         ] {
             let mut bad = valid.clone();
             bad[field] = value;
-            assert!(session.apply(DRAW_WIRE, &bad).is_err(), "{bad}");
+            assert!(session.apply_fixture(DRAW_WIRE, &bad).is_err(), "{bad}");
             assert_eq!(session.inspect(), before);
         }
-        session.apply(DRAW_WIRE, &valid).unwrap();
+        session.apply_fixture(DRAW_WIRE, &valid).unwrap();
         let snapshot = session.inspect();
         assert!(session.apply(DRAW_WIRE, &valid).is_err());
         assert_eq!(session.inspect(), snapshot);

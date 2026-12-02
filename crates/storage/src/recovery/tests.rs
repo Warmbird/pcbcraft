@@ -19,9 +19,9 @@ fn at(x: i64, y: i64) -> Value {
     json!({"x_nm": x * GRID_NM, "y_nm": y * GRID_NM})
 }
 
-/// The id of the most recently placed symbol; placements are kept in id order.
-fn last_symbol(session: &Session) -> String {
-    session.project().unwrap().symbols().last().unwrap().id()
+/// The public address of the most recently placed symbol; placements are kept in id order.
+fn last_symbol(session: &Session) -> Value {
+    session.inspect()["project"]["schematic"]["symbols"].as_array().unwrap().last().unwrap()["uuid"].clone()
 }
 
 /// Run ten edits of different kinds through the shared commands: placements, a wire between
@@ -2555,11 +2555,18 @@ fn manifest_overflow_project() -> Arc<Project> {
         comp["library"] = json!(&library);
         comp["definition"] = json!(&def_id);
         comp["definition_revision"] = json!(revision);
+        // Every saved part and placement holds its own permanent UUID; the template's repeats.
+        if comp.get("uuid").is_some() {
+            comp["uuid"] = json!(format!("a0000000-0000-4000-8000-{i:012x}"));
+        }
         components.push(comp);
 
         let mut placed = placed_template.clone();
         placed["id"] = json!(placed_id);
         placed["component"] = json!(comp_id);
+        if placed.get("uuid").is_some() {
+            placed["uuid"] = json!(format!("b0000000-0000-4000-8000-{i:012x}"));
+        }
         placed_symbols.push(placed);
 
         let mut sym = sym_template.clone();

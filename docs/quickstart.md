@@ -409,8 +409,9 @@ renumbers the new instance's reference.
 GUI, headless MCP and the live connection share `schematic.set_symbol_fields`.
 Include `symbol`, `reference`, `value`, current `expected_revision`, and optional
 boolean `designator_locked` (omit it to retain the current lock). Include `sheet`
-when several sheets exist. `symbol` takes the placed unit's `symbol-N` address,
-not its owner's `component-N` inspection address. `dry_run: true` validates the
+when several sheets exist. `symbol` takes the placed unit's permanent UUID, not
+its owner's part UUID (command API 1 and unversioned requests also accept its
+`symbol-N` display handle). `dry_run: true` validates the
 ordinary transaction first, then encodes the original and candidate, and returns `{revision, provisional: true, changes}` without changing project state
 or undo. Each change contains `path` and the complete proposed native UTF-8
 texts `before` and `after` (null for an absent document). An unchanged preview
@@ -787,14 +788,14 @@ The copied credential is valid for that enabled connection; keep it out of bug
 reports and shared projects. **Disable connection** revokes it.
 
 In either session, call `inspect_project` to obtain the current revision and a
-symbol ID, and `describe_command` with `{"command":"schematic.move_symbol"}`
+symbol's permanent `uuid`, and `describe_command` with `{"command":"schematic.move_symbol"}`
 to see the accepted parameters. Pass those inspected values to `execute`:
 
 ```json
 {
   "command": "schematic.move_symbol",
   "params": {
-    "symbol": "<symbol ID from inspection>",
+    "symbol": "<symbol uuid from inspection>",
     "x_nm": 0,
     "y_nm": 5080000,
     "expected_revision": 1
@@ -802,8 +803,8 @@ to see the accepted parameters. Pass those inspected values to `execute`:
 }
 ```
 
-Replace the symbol ID placeholder and example revision `1` with the values from
-inspection. Keep the revision as a JSON number, without quotes.
+Replace the symbol UUID placeholder and example revision `1` with the values from
+inspection. Do not use the display `id` (for example, `symbol-2`). Keep the revision as a JSON number, without quotes.
 In the live editor the resistor and attached wire move, the project becomes
 unsaved, and GUI **Undo**/**Redo** use the same history. Inspect after each step
 to verify the result. If another edit changed the revision, inspect again before

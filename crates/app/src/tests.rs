@@ -1441,10 +1441,13 @@ fn the_wire_tool_runs_the_shared_command_and_is_undoable() {
 
     let inspected = harness.state().session().inspect();
     let schematic = &inspected["project"]["schematic"];
+    let project = harness.state().session().project().unwrap();
+    let wire = project.object_uuid(pcbcraft_engine::identity::Kind::Wire, 4).unwrap();
     assert_eq!(
         schematic["wires"],
         json!([{
             "id": "wire-4",
+            "uuid": wire.to_string(),
             "from": {"symbol": "symbol-2", "terminal": "2"},
             "to": {"symbol": "symbol-3", "terminal": "1"},
             "bends": [{"x_nm": 21_590_000, "y_nm": 0}],
@@ -1613,7 +1616,7 @@ fn an_intervening_edit_cancels_a_browser_drag() {
 
     let revision = harness.state().session().revision();
     let params = json!({"symbol": "symbol-2", "x_nm": 0, "y_nm": 1_270_000, "expected_revision": revision});
-    harness.state_mut().session.apply(MOVE_SYMBOL, &params).unwrap();
+    harness.state_mut().apply_editor_command(MOVE_SYMBOL, &params).unwrap();
     let after_edit = harness.state().session().inspect();
     harness.run();
     harness.drop_at(to);
@@ -1924,7 +1927,7 @@ mod live_mcp {
         let before = payload(tool(&mut harness, connection, "inspect_project", json!({})));
         let from = &before["project"]["schematic"];
         let request = json!({"command": MOVE_SYMBOL, "params": {
-            "symbol": from["symbols"][0]["id"], "x_nm": 0, "y_nm": 5_080_000, "expected_revision": before["revision"]
+            "symbol": from["symbols"][0]["uuid"], "x_nm": 0, "y_nm": 5_080_000, "expected_revision": before["revision"]
         }});
         let moved = payload(tool(&mut harness, connection, "execute", request.clone()));
         let to = &moved["project"]["schematic"];
@@ -1983,8 +1986,9 @@ mod live_mcp {
         let mut h = harness();
         resistor_at_origin(&mut h);
         let (port, token) = connect(&mut h);
+        let symbol = h.state().session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
         let preview = |revision| {
-            json!({"command":SET_SYMBOL_FIELDS,"inspect":false,"params":{"symbol":"symbol-2","reference":"R1","value":"R",
+            json!({"command":SET_SYMBOL_FIELDS,"inspect":false,"params":{"symbol":symbol,"reference":"R1","value":"R",
                 "designator_locked":true,"dry_run":true,"expected_revision":revision}})
         };
         let revision = h.state().session.revision();
@@ -2158,8 +2162,18 @@ mod live_mcp {
         let connection = (port, token.as_str());
 
         let before = payload(tool(&mut harness, connection, "inspect_project", json!({})));
-        let wire = before["project"]["schematic"]["wires"][0]["id"].clone();
-        let request = json!({"command": pcbcraft_engine::DELETE_WIRE, "params": {"wire": wire, "expected_revision": before["revision"]}});
+        let wire = &before["project"]["schematic"]["wires"][0];
+        let rejected = tool(
+            &mut harness,
+            connection,
+            "execute",
+            json!({"command": pcbcraft_engine::DELETE_WIRE, "version": 2, "params": {
+                "wire": wire["id"], "expected_revision": before["revision"]
+            }}),
+        );
+        assert_eq!(rejected["isError"], true, "command API 2 must not accept editor-local addresses");
+        assert_eq!(harness.state().session().revision(), before["revision"].as_u64().unwrap());
+        let request = json!({"command": pcbcraft_engine::DELETE_WIRE, "params": {"wire": wire["uuid"], "expected_revision": before["revision"]}});
         let deleted = payload(tool(&mut harness, connection, "execute", request));
         assert_eq!(deleted["project"]["schematic"]["wires"], json!([]));
         harness.run();
@@ -2570,8 +2584,27 @@ fn assert_equivalent_sessions(actual: &Session, expected: &Session) {
             sheet["id"] = Value::Null;
             sheet["file"] = Value::Null;
         }
+        // Independent command executions can allocate different schematic UUIDs.
+        clear_object_uuids(state);
     }
     assert_eq!(a, b);
+}
+
+/// Null every `uuid` field in an inspection.
+fn clear_object_uuids(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            for (key, field) in object.iter_mut() {
+                if key == "uuid" {
+                    *field = Value::Null;
+                } else {
+                    clear_object_uuids(field);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(clear_object_uuids),
+        _ => {}
+    }
 }
 
 /// File and folder choices stay visible on narrow windows without opening an OS picker.

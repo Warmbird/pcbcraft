@@ -50,6 +50,21 @@ symbols, wires, labels and no-connects carry over; the import refuses, with
 reasons, anything that would change which pins connect, such as KiCad 10 jumper
 pin groups, and lists what it left out. See [KiCad schematic import](docs/schematic/kicad-import.md) (#60).
 
+Schematic objects have persistent UUIDs. Part instances, symbols, wires,
+junctions, net labels, hierarchical labels and sheet symbols each keep one id
+through edits, undo, save, reopen and conversion between folders and packed
+archives. Opening a project without saved schematic UUIDs allocates fresh IDs,
+and the first Save upgrades the file to store them. New objects also get random
+UUIDs. Inspection reports each object's `uuid`; command API 2 requires it instead
+of counter names such as `symbol-3` in schematic addresses, including endpoints,
+selections and `part.set_selection` targets. A display ID returns `invalid_params`
+in version 2. Version 1 and unversioned commands accept either address. The live
+commands `view.select` and `view.select_inspection` follow the same rule; the
+separate `cross_probe` query accepts either form. `annotate.preview`,
+`library.available_revisions` and `library.preview_footprint_revision` report these
+objects by UUID. This does not change the project, instance or sheet format.
+Builds without this change refuse files that carry UUIDs.
+
 Pane headers support explicit up/down and left/right splits, with previews and
 saved orientation. Dragging between panes moves the existing view and collapses
 its old slot. Splitting a pane itself opens another view. Separate Split window

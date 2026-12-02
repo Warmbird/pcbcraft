@@ -227,6 +227,8 @@ pub trait Editor {
     fn inspect(&self) -> Value;
     /// Run one window command through the handlers the editor's own controls use. A failure
     /// leaves the windows as they were. Editable local preferences may enter runtime history.
+    /// Window selections (`view.select`, `view.select_inspection`) resolve schematic addresses
+    /// under `self.session().address_mode()` after checking project, view and revision state.
     fn run_window_command(&mut self, id: &str, params: &Value) -> Result<(), Failure>;
 }
 
@@ -311,6 +313,22 @@ pub fn call_editor_with_package_commit(
 }
 
 fn call_editor_with_commit_limit(
+    editor: &mut dyn Editor,
+    request: &Value,
+    reply_limit: usize,
+    authorize: impl FnOnce() -> Result<(), Failure>,
+) -> Result<Value, Failure> {
+    if request["method"] == "engine.execute" {
+        let previous = editor.session().set_address_mode(command_api::address_mode(&request["params"]["version"]));
+        let result = dispatch_editor(editor, request, reply_limit, authorize);
+        editor.session().set_address_mode(previous);
+        result
+    } else {
+        dispatch_editor(editor, request, reply_limit, authorize)
+    }
+}
+
+fn dispatch_editor(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,

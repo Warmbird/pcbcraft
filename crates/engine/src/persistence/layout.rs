@@ -254,7 +254,7 @@ mod migration_tests {
                 let mut metadata = crate::schematic::fields::Metadata::default();
                 metadata.attributes.do_not_populate = true;
                 session
-                    .apply(
+                    .apply_fixture(
                         crate::SET_SYMBOL_FIELDS,
                         &json!({"symbol":"symbol-2","reference":"R1","value":"10k","metadata":metadata,"expected_revision":session.revision()}),
                     )
@@ -262,12 +262,13 @@ mod migration_tests {
             }
             if version == 13 {
                 let component = session.project().unwrap().components().next().unwrap().id();
-                session.apply(crate::ASSIGN_FOOTPRINT, &json!({"component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":session.revision()})).unwrap();
+                session.apply_fixture(crate::ASSIGN_FOOTPRINT, &json!({"component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":session.revision()})).unwrap();
             }
             // Recreate a historical storage mode in memory, then use production codecs throughout.
             let mut historical = session.snapshot().unwrap();
             Arc::make_mut(&mut historical).layout = None;
             Arc::make_mut(&mut historical).circuit_use = None;
+            Arc::make_mut(&mut historical).object_ids = Arc::default();
             for sheet in Arc::make_mut(&mut Arc::make_mut(&mut historical).sheets) {
                 sheet.occurrence_id = None;
             }
