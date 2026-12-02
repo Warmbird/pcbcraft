@@ -88,8 +88,9 @@ fn parallel_points(edge: [Point; 2], span: [Point; 2], left: bool, width: i64, o
     };
     let (mut x, mut y) = (away(nx), away(ny));
     // Verify the rounded projection without taking a square root. All products fit i128
-    // under the board coordinate, width and offset bounds. If the float calculation fell
-    // just below an integral coordinate, one outward step on the dominant axis is enough.
+    // under the board coordinate, width and offset bounds. Grid-cell residual can cost up
+    // to max(|nx|, |ny|) and float under-rounding less than that, so up to two outward
+    // steps on the dominant axis reach the requested gap.
     let projection = |x, y| nx * i128::from(x) + ny * i128::from(y);
     let residual = span.map(|p| {
         let (u, v) = delta(a, p);
@@ -97,7 +98,10 @@ fn parallel_points(edge: [Point; 2], span: [Point; 2], left: bool, width: i64, o
     });
     let least = residual[0].min(residual[1]);
     let enough = |d: i128| d >= 0 && 4 * d * d >= diameter * diameter * len2;
-    if !enough(projection(x, y) + least) {
+    for _ in 0..2 {
+        if enough(projection(x, y) + least) {
+            break;
+        }
         if nx.abs() >= ny.abs() {
             x += nx.signum() as i64;
         } else {

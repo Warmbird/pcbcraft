@@ -267,6 +267,60 @@ fn edge_route_rounding_is_conservative_and_reversed_extents_keep_side() {
 }
 
 #[test]
+fn edge_route_boundary_cell_under_rounding_plans_and_places() {
+    let (mut session, mut params) = fixture();
+    session
+        .apply(
+            SET_DRAWING,
+            &json!({
+                "drawing": params["drawing"],
+                "closed": true,
+                "points": [p(0, 0), p(10_000_000, 10_000_000), p(-190_000_000, 210_000_000), p(-200_000_000, 200_000_000)],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    params["edge_index"] = json!(0);
+    params["from"] = json!(p(5_000_001, 5_000_000));
+    params["to"] = json!(p(8_000_000, 8_000_000));
+    params["side"] = json!("left");
+    params["width_nm"] = json!(200_000);
+    params["offset_nm"] = json!(131_736_323);
+    params["expected_revision"] = json!(revision);
+
+    let plan = session.execute(PLAN, &params).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (revision, history.0, history.1));
+    let leg = &plan["edge_route_plan"];
+    assert_eq!(leg["offset_nm"], 131_736_323);
+    let achieved = leg["achieved_offset_nm"].as_f64().unwrap();
+    assert!((131_736_323. ..131_736_324.).contains(&achieved), "{achieved}");
+    let placement = &leg["placement"];
+    assert_eq!(placement["points"], json!([p(-88_222_359, 98_222_358), p(-85_222_360, 101_222_358)]));
+
+    let mut reversed = params.clone();
+    reversed["from"] = params["to"].clone();
+    reversed["to"] = params["from"].clone();
+    let reversed_plan = session.execute(PLAN, &reversed).unwrap();
+    assert_eq!(reversed_plan["edge_route_plan"]["achieved_offset_nm"], leg["achieved_offset_nm"]);
+    assert_eq!(reversed_plan["edge_route_plan"]["placement"]["points"], json!([p(-85_222_360, 101_222_358), p(-88_222_359, 98_222_358)]));
+
+    session.apply(ADD_TRACKS, placement).unwrap();
+    assert_eq!(session.revision(), revision + 1);
+    let tracks = view(&session).tracks();
+    assert_eq!(tracks.len(), 1);
+    let track = &tracks[0];
+    assert_eq!((track.start, track.end, track.width_nm), (p(-88_222_359, 98_222_358), p(-85_222_360, 101_222_358), 200_000));
+    let report = view(&session).check_design(view(&session).effective_rules().values);
+    assert!(report.violations.iter().all(|v| !v.items.contains(&track.id.to_string())), "{:?}", report.violations);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert!(view(&session).tracks().is_empty());
+}
+
+#[test]
 fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() {
     let (mut session, params) = fixture();
     // Edge 3 is the closing edge from (-20, 20) to (-20, -20) mm; left normal points inward (+X).
