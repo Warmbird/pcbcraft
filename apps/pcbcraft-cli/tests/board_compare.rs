@@ -10,8 +10,8 @@ use std::{
 };
 
 use pcbcraft_engine::{
-    INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_RESISTOR, SET_SYMBOL_FIELDS, Session,
-    board::{setup::LayerPurpose, track},
+    CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_RESISTOR, SET_SYMBOL_FIELDS, Session,
+    board::{setup::LayerPurpose, track, zones},
     persistence,
 };
 use serde_json::{Value, json};
@@ -116,6 +116,60 @@ fn board_comparison_png_matches_reference_without_writing_inputs() {
     assert_eq!(fs::read(before).unwrap(), before_bytes);
     assert_eq!(fs::read(after).unwrap(), after_bytes);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+/// A cutout moved within an unchanged zone boundary paints distinct old and new rings.
+#[test]
+fn board_comparison_png_paints_zone_cutouts_in_both_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty.pc");
+    let before = dir.path().join("before.pc");
+    let after = dir.path().join("after.pc");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let edit = |session: &mut Session, command, mut params: Value| {
+        params["expected_revision"] = json!(session.revision());
+        session.apply(command, &params).unwrap();
+    };
+    for x in [0, 25_400_000] {
+        edit(&mut session, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+    }
+    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    edit(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let snapshot = session.snapshot().unwrap();
+    let board = snapshot.board_target().unwrap();
+    let layer = snapshot.board_view(board).unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let nets = snapshot.inspect_net_registry().unwrap();
+    let square = |lo: i64, hi: i64| [(lo, lo), (hi, lo), (hi, hi), (lo, hi)].map(|(x, y)| json!({"x_nm":x*1_000_000,"y_nm":y*1_000_000}));
+    let empty_bytes = save(&session, &empty);
+    edit(
+        &mut session,
+        zones::ADD_ZONE,
+        json!({"layer":layer,"points":square(0,10),"holes":[square(2,4)],"target":{"kind":"derived","anchor":nets["nets"][0]["anchor"]}}),
+    );
+    let zone = session.project().unwrap().board_view(board).unwrap().zones()[0].id;
+    let before_bytes = save(&session, &before);
+    edit(&mut session, zones::SET_ZONE, json!({"zone":zone,"holes":[square(6,8)]}));
+    let after_bytes = save(&session, &after);
+
+    let render = |a, b| {
+        let output = compare_png(a, b);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        tiny_skia::Pixmap::decode_png(&output.stdout).unwrap()
+    };
+    // The 10 mm outer square starts at (86,16) at 14.8 px/mm. Sample its two
+    // cutout locations on the top edge and in the interior, away from corners.
+    let edge =
+        |png: &tiny_skia::Pixmap, x, y: u32, rgb| (y - 1..=y + 1).any(|row| png.pixel(x, row).map(|p| [p.red(), p.green(), p.blue()]) == Some(rgb));
+    let changed = render(&before, &after);
+    assert!(edge(&changed, 130, 46, [175, 126, 52]));
+    assert!(edge(&changed, 190, 105, [255, 208, 94]));
+    assert!(edge(&changed, 190, 120, [23, 28, 36]));
+    assert!(edge(&render(&empty, &before), 130, 46, [73, 218, 169]));
+    assert!(edge(&render(&after, &empty), 190, 105, [255, 118, 150]));
+    for (path, bytes) in [(empty, empty_bytes), (before, before_bytes), (after, after_bytes)] {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
 }
 
 /// An isolated short addition still paints a pixel when a long changed track controls the fit.

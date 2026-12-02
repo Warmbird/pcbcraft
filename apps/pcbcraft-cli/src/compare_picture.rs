@@ -30,6 +30,7 @@ enum Geometry<'a> {
     Track { points: [Point; 2], width_nm: i64 },
     Via { at: Point, diameter_nm: i64, drill_nm: i64 },
     Path { points: &'a [Point], closed: bool, width_nm: i64 },
+    Zone { points: &'a [Point], holes: &'a [Vec<Point>] },
 }
 
 impl<'a> Geometry<'a> {
@@ -55,26 +56,28 @@ impl<'a> Geometry<'a> {
             ObjectKind::Zone => {
                 let zones = view.zones();
                 let z = zones.binary_search_by_key(&id, |z| z.id).ok().and_then(|at| zones.get(at)).ok_or_else(missing)?;
-                Self::Path { points: &z.points, closed: true, width_nm: 0 }
+                Self::Zone { points: &z.points, holes: &z.holes }
             }
         })
     }
 
-    /// Return centerline vertices and the full stroke width (outer diameter for vias).
-    fn extent(&self) -> (&[Point], i64) {
-        match self {
-            Self::Track { points, width_nm } => (points, *width_nm),
-            Self::Via { at, diameter_nm, .. } => (std::slice::from_ref(at), *diameter_nm),
-            Self::Path { points, width_nm, .. } => (points, *width_nm),
-        }
+    /// Fit and paint the same contours, keeping every zone hole separate from its outline.
+    fn contours(&self) -> impl Iterator<Item = (&[Point], i64)> {
+        let (outer, width, holes): (&[Point], i64, &[Vec<Point>]) = match self {
+            Self::Track { points, width_nm } => (points, *width_nm, &[]),
+            Self::Via { at, diameter_nm, .. } => (std::slice::from_ref(at), *diameter_nm, &[]),
+            Self::Path { points, width_nm, .. } => (points, *width_nm, &[]),
+            Self::Zone { points, holes } => (points, 0, holes),
+        };
+        std::iter::once((outer, width)).chain(holes.iter().map(|ring| (ring.as_slice(), 0)))
     }
 
     /// Paint opaque marks on the common frame; hold thin strokes and via rims at one pixel.
     fn paint(&self, frame: Frame, color: Color, image: &mut Pixmap) {
         let mut paint = Paint { anti_alias: false, ..Paint::default() };
         paint.set_color(color);
-        let mut builder = PathBuilder::new();
         if let Self::Via { at, diameter_nm, drill_nm } = self {
+            let mut builder = PathBuilder::new();
             let (x, y) = frame.pixel(*at);
             let outer = (frame.pixels(*diameter_nm) * 0.5).max(1.0);
             let hole = (frame.pixels(*drill_nm) * 0.5).min(outer - 1.0);
@@ -87,33 +90,9 @@ impl<'a> Geometry<'a> {
             }
             return;
         }
-        let (points, width_nm) = self.extent();
-        let Some((first, rest)) = points.split_first() else { return };
-        let (x, y) = frame.pixel(*first);
-        let (mut left, mut right, mut top, mut bottom) = (x, x, y, y);
-        builder.move_to(x, y);
-        for point in rest {
-            let (x, y) = frame.pixel(*point);
-            left = left.min(x);
-            right = right.max(x);
-            top = top.min(y);
-            bottom = bottom.max(y);
-            builder.line_to(x, y);
-        }
-        if matches!(self, Self::Path { closed: true, .. }) {
-            builder.close();
-        }
-        if let Some(path) = builder.finish() {
-            let stroke = Stroke { width: frame.pixels(width_nm).max(1.0), line_cap: LineCap::Butt, line_join: LineJoin::Round, ..Stroke::default() };
-            image.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-        }
-        // A butt cap can round both ends to the same pixel edge, and projected vertices
-        // can even coincide. Guarantee one pixel at the center of a subpixel centerline.
-        if right - left < 1.0
-            && bottom - top < 1.0
-            && let Some(pixel) = Rect::from_xywh(((left + right) * 0.5).floor(), ((top + bottom) * 0.5).floor(), 1.0, 1.0)
-        {
-            image.fill_rect(pixel, &paint, Transform::identity(), None);
+        let closed = matches!(self, Self::Path { closed: true, .. } | Self::Zone { .. });
+        for (points, width_nm) in self.contours() {
+            frame.stroke_contour(image, &paint, points, width_nm, closed);
         }
     }
 }
@@ -126,13 +105,43 @@ struct Frame {
 }
 
 impl Frame {
+    fn stroke_contour(self, image: &mut Pixmap, paint: &Paint<'_>, points: &[Point], width_nm: i64, closed: bool) {
+        let Some((first, rest)) = points.split_first() else { return };
+        let mut builder = PathBuilder::new();
+        let (x, y) = self.pixel(*first);
+        let (mut left, mut right, mut top, mut bottom) = (x, x, y, y);
+        builder.move_to(x, y);
+        for point in rest {
+            let (x, y) = self.pixel(*point);
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
+            builder.line_to(x, y);
+        }
+        if closed {
+            builder.close();
+        }
+        if let Some(path) = builder.finish() {
+            let stroke = Stroke { width: self.pixels(width_nm).max(1.0), line_cap: LineCap::Butt, line_join: LineJoin::Round, ..Stroke::default() };
+            image.stroke_path(&path, paint, &stroke, Transform::identity(), None);
+        }
+        // A butt cap can round both ends to the same pixel edge, and projected vertices
+        // can even coincide. Guarantee one pixel at the center of a subpixel centerline.
+        if right - left < 1.0
+            && bottom - top < 1.0
+            && let Some(pixel) = Rect::from_xywh(((left + right) * 0.5).floor(), ((top + bottom) * 0.5).floor(), 1.0, 1.0)
+        {
+            image.fill_rect(pixel, paint, Transform::identity(), None);
+        }
+    }
+
     /// Fit both revisions with one transform and room for physical stroke widths. Keep the
     /// transform in f64 until screen coordinates so that large absolute offsets do not erase detail.
     fn fit<'a, 'geom: 'a>(shapes: impl Iterator<Item = &'a Geometry<'geom>>) -> Self {
         let (mut left, mut top) = (f64::INFINITY, f64::INFINITY);
         let (mut right, mut bottom) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for shape in shapes {
-            let (points, width_nm) = shape.extent();
+        for (points, width_nm) in shapes.flat_map(Geometry::contours) {
             let radius = width_nm as f64 * 0.5;
             for point in points {
                 let (x, y) = (point.x_nm as f64, point.y_nm as f64);

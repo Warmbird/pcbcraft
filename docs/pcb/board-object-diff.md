@@ -55,7 +55,8 @@ apply as for JSON. The output is one 320 × 180 PNG with all layers combined,
 framed around the changed geometry only. It shows the same authored object
 kinds as the desktop overlay: green for added, pink for removed, yellow for
 changed, and muted amber for a changed object's previous geometry if it moved
-or changed shape. Current marks are drawn over prior marks where they overlap.
+or changed shape. Zone contours include the outer boundary and each cutout.
+Current marks are drawn over prior marks where they overlap.
 An unchanged pair returns a plain background. Electrical changes are available
 in the JSON report, not the picture.
 
