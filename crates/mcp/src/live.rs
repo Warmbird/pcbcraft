@@ -310,7 +310,8 @@ pub fn call_editor_with_package_commit(
     call_editor_with_commit_limit(editor, request, MAX_REPLY_BYTES, authorize)
 }
 
-fn call_editor_with_commit_limit(
+/// Dispatch a live request using the given success-frame budget for bounded command results.
+pub(crate) fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -392,6 +393,11 @@ fn call_editor_with_commit_limit(
                         ErrorCode::CapExceeded,
                         format!("The {what} preview exceeds the 16 MiB live reply limit; no edit was applied."),
                     ));
+                }
+                if id == pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES {
+                    check_execute_reply_size(request, &result, reply_limit).map_err(|_| {
+                        Failure::new(ErrorCode::CapExceeded, "Candidate preview exceeds the live reply limit; use a narrower field value pattern.")
+                    })?;
                 }
                 return match id {
                     pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => board_netlist_reply(result),

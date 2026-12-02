@@ -235,6 +235,29 @@ fn field_filter_edge_cases_and_deleted_parts() {
     assert_eq!(after_delete["candidates"], json!([{"part_instance":p[1],"value":"ok","groups":[]}]));
 }
 
+/// The ordinary command refuses dense membership as a whole. A narrower pattern still
+/// returns every group, without creating history or changing the saved snapshot.
+#[test]
+fn dense_field_preview_refuses_without_partial_memberships() {
+    let (mut s, parts) = parts(27, false);
+    let groups: Vec<_> = (0..MAX_GROUPS).map(|idx| create(&mut s, &format!("Group {idx}"))).collect();
+    for (idx, part) in parts.iter().enumerate() {
+        set_fields(&mut s, part, &[("Rating", if idx == 0 { "HV" } else { "LV" })]);
+        apply(&mut s, SET_GROUPS, json!({"part_instance":part,"groups":groups}));
+    }
+    let before = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len(), s.redo.len());
+    let err = s.execute(FIND_GROUP_CANDIDATES, &json!({"field":"Rating","pattern":"*"})).unwrap_err();
+    assert!(matches!(err, CapExceeded(ref message) if message.contains("narrower")), "{err}");
+    let fits = s.execute(FIND_GROUP_CANDIDATES, &json!({"field":"Rating","pattern":"LV"})).unwrap();
+    let mut ordered = groups;
+    ordered.sort();
+    let expected: Vec<_> = parts[1..].iter().map(|part| json!({"part_instance":part,"value":"LV","groups":ordered})).collect();
+    assert_eq!(fits["candidates"], Value::Array(expected));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+}
+
 /// A prefix selects one hundred of a thousand rows; an alternating-star pattern at the length
 /// limit consumes the full shared suffix on every row and returns the complete selection.
 #[test]

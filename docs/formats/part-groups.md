@@ -74,7 +74,11 @@ value matching `pattern`. The pattern is a whole-value, case-sensitive glob of
 one, and every other character only itself. A part instance without that field
 never matches; reference and value are not optional fields. Each candidate
 carries its `part_instance` address, the matching `value` and its current
-complete explicit `groups`, in part-instance order.
+complete explicit `groups`, in part-instance order. Live and headless queries
+return only complete previews: if the compact JSON result would exceed 256 KiB,
+they return `cap_exceeded` rather than truncating rows or group lists. Use a
+narrower field value pattern. The live reply, including its envelope, must also
+fit the existing 16 MiB transport limit.
 
 The query is a preview only. It returns the unchanged `revision` and saves no
 filter, history step or dirty state. To apply a reviewed match, send its

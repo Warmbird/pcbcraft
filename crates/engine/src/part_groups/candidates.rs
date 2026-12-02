@@ -19,6 +19,9 @@ pub(crate) fn validate_field(field: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Bound synchronous result preparation independently of the larger live transport limit.
+const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+
 impl Session {
     /// List every part instance whose optional field named exactly `field` has a value matching
     /// the case-sensitive `pattern`, with its current complete explicit group set, in part-instance
@@ -30,16 +33,32 @@ impl Session {
         validate_pattern(pattern).map_err(CommandError::InvalidParams)?;
         let project = self.open_project()?;
         let glob = Glob::new(pattern);
-        let candidates: Vec<Value> = project
-            .part_instance_map()
-            .iter()
-            .filter_map(|(key, part)| {
-                // Even `*` requires the named optional field to exist.
-                let value = part.metadata.fields.values().find(|entry| entry.name == field && glob.matches(&entry.value))?;
-                let groups: Vec<_> = project.groups_of_part_instance(*key).collect();
-                Some(json!({"part_instance":part_instance_address(*key),"value":value.value,"groups":groups}))
-            })
-            .collect();
-        Ok(json!({"revision":self.revision(),"field":field,"pattern":pattern,"candidates":candidates}))
+        let mut result = json!({"revision":self.revision(),"field":field,"pattern":pattern,"candidates":[]});
+        let mut bytes = result.to_string().len();
+        let mut rows = Vec::new();
+        for (key, part) in project.part_instance_map().iter() {
+            // Even `*` requires the named optional field to exist.
+            let Some(value) = part.metadata.fields.values().find(|entry| entry.name == field && glob.matches(&entry.value)) else { continue };
+            let groups = project.part_group_memberships().groups_of(*key);
+            let row = json!({"part_instance":part_instance_address(*key),"value":value.value,"groups":[]});
+            // Count the escaped row and its comma. Each canonical UUID inside [] adds
+            // 38 bytes (36 ASCII plus quotes), with a comma between consecutive IDs.
+            bytes += usize::from(!rows.is_empty()) + row.to_string().len() + groups.len() * 38 + groups.len().saturating_sub(1);
+            if bytes > MAX_PREVIEW_BYTES {
+                return Err(CommandError::CapExceeded("Candidate preview exceeds 256 KiB; use a narrower field value pattern.".into()));
+            }
+            rows.push((row, groups));
+        }
+        // Expand memberships only after the entire result fits. A dense refusal never
+        // walks the group slices or creates a JSON string per membership.
+        result["candidates"] = Value::Array(
+            rows.into_iter()
+                .map(|(mut row, groups)| {
+                    row["groups"] = json!(groups);
+                    row
+                })
+                .collect(),
+        );
+        Ok(result)
     }
 }
