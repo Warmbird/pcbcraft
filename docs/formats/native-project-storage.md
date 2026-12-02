@@ -1792,11 +1792,11 @@ The browser does not open recovery entries.
 ### Recovery snapshots and timed saves
 
 **Preferences → Saving → Recovery snapshots** (`autosave_minutes`) is Off (0)
-by default until the recovery offer on start exists. Off attaches no recorder
-and writes nothing; turning it Off retires the running recorder and attempts to
-delete its entry. Set to 1, 5 or 10 minutes, the desktop app records its open
-project when a recovery folder is available, journaling committed edits and
-taking a snapshot every interval after the first change since the last one.
+by default. Off attaches no recorder and writes nothing; turning it Off
+retires the running recorder and attempts to delete its entry. Set to 1, 5 or
+10 minutes, the desktop app records its open project when a recovery folder is
+available, journaling committed edits and taking a snapshot every interval
+after the first change since the last one.
 Encoding and I/O failures have the limits described above; the timer does not
 guarantee persistence. A successful recovery snapshot replaces `<id>.pc` with
 the current state and starts an empty journal. A snapshot waits until editing
