@@ -136,7 +136,8 @@ non-cardinal edges or odd widths the common translation rounds outward to whole
 nanometres; `achieved_offset_nm` is the conservative distance to the selected
 edge’s supporting line at the closer endpoint, excluding half the track width.
 Each integer extent must project inside the segment and its one-nanometre grid cell
-must intersect the line. This allows inset routes even when a diagonal edge has no
+must intersect the line. The two projections must differ: distinct grid cells at
+the same position along the edge do not define a route. This allows inset routes even when a diagonal edge has no
 interior integer lattice point. Both extents receive the same outward translation.
 
 A blocked stroke gives an error and no placement; the tool does not silently move,

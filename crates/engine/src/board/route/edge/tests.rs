@@ -139,6 +139,30 @@ fn coprime_edge_inset_prepares_read_only_and_places() {
 }
 
 #[test]
+fn edge_route_refuses_distinct_cells_at_the_same_projected_position() {
+    let (mut session, mut params) = fixture();
+    session
+        .apply(
+            SET_DRAWING,
+            &json!({"drawing":params["drawing"],"closed":true,"points":[p(0,0),p(10_000_000,10_000_000),p(0,20_000_000)],
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let (a, b) = (p(5_000_000, 5_000_001), p(5_000_001, 5_000_000));
+    for (from, to) in [(a, b), (b, a)] {
+        params["from"] = json!(from);
+        params["to"] = json!(to);
+        params["expected_revision"] = json!(revision);
+        assert!(matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(msg)) if msg.contains("distinct positions")));
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (revision, history.0, history.1));
+    }
+}
+
+#[test]
 fn edge_route_rounding_is_conservative_and_reversed_extents_keep_side() {
     let edge = [p(0, 0), p(20_000_000, 10_000_000)];
     let a = p(2_000_000, 1_000_000);
@@ -172,21 +196,21 @@ fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() 
     assert!(session.execute(PLAN, &outside).is_err());
 
     // A closed drawing on a non-outline layer cannot serve as a board-edge guide.
-    let copper = copper_layers(&session)[0];
+    let silk = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
     session
         .apply(
             ADD_DRAWING,
-            &json!({"layer":copper,"closed":true,
+            &json!({"layer":silk,"closed":true,"stroke_nm":150_000,
                 "points":[p(-10_000_000,-10_000_000),p(10_000_000,-10_000_000),p(10_000_000,10_000_000)],
                 "expected_revision":session.revision()}),
         )
         .unwrap();
-    let non_outline = view(&session).drawings().into_iter().find(|d| d.layer == copper).unwrap();
+    let non_outline = view(&session).drawings().into_iter().find(|d| d.layer == silk).unwrap();
     let mut wrong_layer = params;
     wrong_layer["drawing"] = json!(non_outline.id);
     wrong_layer["from"] = json!(p(-5_000_000, -10_000_000));
     wrong_layer["to"] = json!(p(5_000_000, -10_000_000));
     wrong_layer["expected_revision"] = json!(session.revision());
-    assert!(session.execute(PLAN, &wrong_layer).is_err());
+    assert!(matches!(session.execute(PLAN, &wrong_layer), Err(CommandError::InvalidParams(msg)) if msg.contains("Board Outline layer")));
     assert!(view(&session).tracks().is_empty());
 }

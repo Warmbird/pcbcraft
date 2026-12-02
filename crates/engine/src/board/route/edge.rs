@@ -23,8 +23,9 @@ fn parallel_points(edge: [Point; 2], span: [Point; 2], left: bool, width: i64, o
     let [a, b] = edge;
     let (dx, dy) = delta(a, b);
     let len2 = dx * dx + dy * dy;
+    let (sx, sy) = delta(span[0], span[1]);
     if len2 == 0
-        || span[0] == span[1]
+        || sx * dx + sy * dy == 0
         || !span.iter().all(|&p| {
             let (x, y) = delta(a, p);
             let travel = x * dx + y * dy;
@@ -33,7 +34,7 @@ fn parallel_points(edge: [Point; 2], span: [Point; 2], left: bool, width: i64, o
             2 * (x * dy - y * dx).abs() <= dx.abs() + dy.abs() && (0..=len2).contains(&travel)
         })
     {
-        return Err(invalid("Both distinct route extents must lie on the selected straight edge."));
+        return Err(invalid("Route extents must lie at distinct positions along the selected straight edge."));
     }
     let (nx, ny) = if left { (-dy, dx) } else { (dy, -dx) };
     let len = (len2 as f64).sqrt();
