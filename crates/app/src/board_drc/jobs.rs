@@ -23,6 +23,11 @@ pub(crate) trait Work: Send + 'static {
     fn browser_request(&mut self) -> Option<Result<String, String>> {
         None
     }
+    /// Width checks stream native documents rather than materializing a whole request on input.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn browser_width_upload(&self) -> Option<(String, pcbcraft_engine::board::impedance::worker::Upload)> {
+        None
+    }
     /// Some isolated work prepares a job that must subsequently resume incremental phases.
     #[cfg(target_arch = "wasm32")]
     fn browser_prepares(&self) -> bool {
@@ -136,6 +141,14 @@ impl Work for pcbcraft_engine::board::impedance::ProfileJob {
 
 impl Work for pcbcraft_engine::board::impedance::WidthCheckJob {
     type Output = Result<serde_json::Value, pcbcraft_engine::CommandError>;
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn browser_width_upload(&self) -> Option<(String, pcbcraft_engine::board::impedance::worker::Upload)> {
+        Some(self.worker_upload())
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
+        self.worker_response(response).map(Some)
+    }
     fn source(&self) -> &CheckSource {
         self.source()
     }
@@ -164,6 +177,15 @@ impl Work for pcbcraft_engine::board::route::PlanningJob {
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         self.take_result().map_err(|e| e.to_string())
     }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+use pcbcraft_engine::board::impedance::worker::Upload;
+
+/// `None` alone permits foreground scheduling. Failure to start an isolated width job is terminal.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn start_width_worker<J: Work>(job: &J, start: impl FnOnce(&str) -> Result<u32, String>) -> Option<Result<(u32, Upload), String>> {
+    job.browser_width_upload().map(|(params, upload)| start(&params).map(|id| (id, upload)))
 }
 
 /// One immutable checker request tagged with its owner's publication generation.
@@ -363,6 +385,8 @@ mod incremental {
         #[cfg(target_arch = "wasm32")]
         worker: Option<u32>,
         #[cfg(target_arch = "wasm32")]
+        upload: Option<pcbcraft_engine::board::impedance::worker::Upload>,
+        #[cfg(target_arch = "wasm32")]
         failure: Option<String>,
     }
     impl<J: Work> Running<J> {
@@ -371,19 +395,26 @@ mod incremental {
             #[cfg(target_arch = "wasm32")]
             let mut request = request;
             #[cfg(target_arch = "wasm32")]
-            let (worker, failure) = match request.job.browser_request() {
-                Some(Ok(payload)) => match super::browser_worker::start(&payload) {
-                    Ok(id) => (Some(id), None),
-                    Err(error) => (None, Some(error)),
-                },
-                Some(Err(error)) => (None, Some(error)),
-                None => (None, None),
-            };
+            let (worker, upload, failure) =
+                if let Some(started) = start_width_worker(&request.job, |params| super::browser_worker::start(params, true)) {
+                    match started {
+                        Ok((id, upload)) => (Some(id), Some(upload), None),
+                        Err(error) => (None, None, Some(error)),
+                    }
+                } else {
+                    match request.job.browser_request().map(|r| r.and_then(|payload| super::browser_worker::start(&payload, false))) {
+                        Some(Ok(id)) => (Some(id), None, None),
+                        Some(Err(error)) => (None, None, Some(error)),
+                        None => (None, None, None),
+                    }
+                };
             Self {
                 request: Some(request),
                 canceled: false,
                 #[cfg(target_arch = "wasm32")]
                 worker,
+                #[cfg(target_arch = "wasm32")]
+                upload,
                 #[cfg(target_arch = "wasm32")]
                 failure,
             }
@@ -424,9 +455,24 @@ mod incremental {
                     Err(error)
                 } else {
                     let id = self.worker?;
-                    let response = super::browser_worker::poll(id)?;
-                    self.worker = None;
-                    response
+                    if let Some(response) = super::browser_worker::poll(id) {
+                        self.worker = None;
+                        response
+                    } else if let Some(upload) = self.upload.as_mut() {
+                        match upload.step(|path, chunk| super::browser_worker::chunk(id, path, chunk)) {
+                            Ok(false) => return None,
+                            Ok(true) => {
+                                self.upload = None;
+                                if let Err(error) = super::browser_worker::finish_upload(id) {
+                                    self.failure = Some(error);
+                                }
+                                return None;
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        return None;
+                    }
                 };
                 let mut request = self.request.take()?;
                 let schedule_failure = response.as_ref().err().is_some_and(|e| e.contains("worker capacity")).then_some(ScheduleFailure::Capacity);

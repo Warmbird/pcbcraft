@@ -43,6 +43,13 @@ pub fn pcbcraft_fill_worker(request: &str, progress: &js_sys::Function) -> Strin
     })
 }
 
+/// Decode the captured documents and compare widths entirely inside the disposable worker.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn pcbcraft_width_worker(params: &str, documents: &str) -> Result<String, wasm_bindgen::JsValue> {
+    pcbcraft_engine::board::impedance::worker::execute(params, documents).map_err(|e| wasm_bindgen::JsValue::from_str(&e))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     eprintln!("pcbcraft-web only runs in a browser. Build it with `trunk build --release` from apps/pcbcraft-web.");

@@ -310,10 +310,10 @@ impl PcbApp {
                     if ui
                         .add_enabled(
                             current && !draft.check_pending.busy(),
-                            egui::TextEdit::singleline(&mut draft.check_copper).hint_text("Pad (footprint-1:1) or track UUID"),
+                            egui::TextEdit::singleline(&mut draft.check_copper).hint_text("Pad (footprint-1:1), track or via UUID"),
                         )
                         .labelled_by(label.id)
-                        .on_hover_text("Enter a pad address (footprint-N:pad) or track UUID on the net to check")
+                        .on_hover_text("Enter a pad address (footprint-N:pad), track UUID or via UUID on the net to check")
                         .changed()
                     {
                         draft.check_report = None;

@@ -113,11 +113,8 @@ fn impedance_profiles_modal_guard_preserves_active_dialog_and_requires_board_vie
     assert_eq!(h.state().rule_dialog_source(), None);
 }
 
-/// The Impedance Profiles dialog runs the read-only width check against a saved profile,
-/// renders summary/counts/findings or lookup errors, leaves the board unchanged, and disables
-/// checking while an unsaved profile is selected.
-#[test]
-fn impedance_profiles_dialog_checks_routed_widths_without_editing() {
+/// One routed net with a saved width target one nanometer wider than its track.
+fn width_harness() -> (Harness<'static, PcbApp>, String) {
     use pcbcraft_engine::{ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
     let mut h = harness(1200.0);
     click(&mut h, "Board setup");
@@ -177,6 +174,52 @@ fn impedance_profiles_dialog_checks_routed_widths_without_editing() {
             .unwrap();
         pad
     };
+    (h, pad)
+}
+
+/// Browser admission must select the isolated worker even on a small board. A start failure
+/// must not choose the foreground scheduler, and the dedicated worker must agree with execute.
+#[test]
+fn browser_width_dispatch_preserves_reports_and_refusals_without_inline_projection() {
+    use crate::board_drc::jobs::start_width_worker;
+    use pcbcraft_engine::board::impedance::{CHECK_WIDTHS, worker};
+    let (mut h, pad) = width_harness();
+    let session = &mut h.state_mut().session;
+    let before = session.inspect();
+    for copper in [&pad[..], "footprint-99:1"] {
+        let params = json!({"bindings":[{"copper":copper,"profile":"00000000-0000-0000-0000-000000000050"}]});
+        let expected = session.execute(CHECK_WIDTHS, &params);
+        let job = session.prepare_impedance_width_check(&params).unwrap();
+        assert!(matches!(start_width_worker(&job, |_| Err("full".into())), Some(Err(error)) if error == "full"));
+        let mut header = String::new();
+        let (id, mut upload) = start_width_worker(&job, |params| {
+            header = params.to_owned();
+            Ok(17)
+        })
+        .expect("must dispatch off the editor thread")
+        .unwrap();
+        assert_eq!(id, 17);
+        let mut docs = std::collections::BTreeMap::<String, Vec<u8>>::new();
+        while !upload
+            .step(|path, bytes| {
+                assert!(bytes.len() <= 64 * 1024);
+                docs.entry(path.to_owned()).or_default().extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap()
+        {}
+        let text: std::collections::BTreeMap<_, _> = docs.into_iter().map(|(path, bytes)| (path, String::from_utf8(bytes).unwrap())).collect();
+        let response = worker::execute(&header, &serde_json::to_string(&text).unwrap()).unwrap();
+        assert_eq!(job.worker_response(&response).unwrap(), expected);
+        assert_eq!(session.inspect(), before);
+    }
+}
+
+/// The Impedance Profiles dialog renders summary/counts/findings or lookup errors, leaves the
+/// board unchanged, and disables checking while an unsaved profile is selected.
+#[test]
+fn impedance_profiles_dialog_checks_routed_widths_without_editing() {
+    let (mut h, pad) = width_harness();
     h.run();
     let before = h.state().session.inspect();
     let before_snapshot = h.state().session.snapshot().unwrap();

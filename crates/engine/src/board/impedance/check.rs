@@ -5,7 +5,7 @@
 //! result says only whether routed geometry matches the declared geometry; it never claims that
 //! an impedance was calculated or verified.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ pub(crate) const MAX_COPPER_ADDRESS: usize = 200;
 const MAX_LISTED: usize = 1000;
 
 /// One request-local binding: the net of `copper` uses `profile`.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
     copper: String,
@@ -147,7 +147,8 @@ pub struct WidthCheckJob {
     resolved: Vec<Value>,
     profile_widths: HashMap<Uuid, (usize, HashMap<Uuid, Option<i64>>)>,
     checked: usize,
-    findings: Vec<Finding>,
+    total_findings: usize,
+    findings: BTreeMap<(Uuid, FindingKind), Finding>,
     result: Option<Result<Value, CommandError>>,
 }
 
@@ -373,17 +374,28 @@ impl WidthCheckJob {
                     } else {
                         continue;
                     };
-                    self.findings.push(Finding {
-                        kind,
-                        track: track.id,
-                        layer: track.layer,
-                        net: item.net.clone(),
-                        profile: profile.map(|profile| profile.id),
-                        measured_width_nm: track.width_nm,
-                        required_width_nm: required,
-                        at: segment_midpoint(track.start, track.end),
-                        message: message(kind, profile, track.width_nm, required),
-                    });
+                    self.total_findings += 1;
+                    let key = (track.id, kind);
+                    if self.findings.len() == MAX_LISTED {
+                        if self.findings.last_key_value().is_some_and(|(last, _)| key >= *last) {
+                            continue;
+                        }
+                        self.findings.pop_last();
+                    }
+                    self.findings.insert(
+                        key,
+                        Finding {
+                            kind,
+                            track: track.id,
+                            layer: track.layer,
+                            net: item.net.clone(),
+                            profile: profile.map(|profile| profile.id),
+                            measured_width_nm: track.width_nm,
+                            required_width_nm: required,
+                            at: segment_midpoint(track.start, track.end),
+                            message: message(kind, profile, track.width_nm, required),
+                        },
+                    );
                 }
                 self.cursor = end;
                 if self.cursor < tracks.len() {
@@ -393,9 +405,8 @@ impl WidthCheckJob {
                 false
             }
             _ => {
-                self.findings.sort_by_key(|finding| (finding.track, finding.kind));
-                let total = self.findings.len();
-                self.findings.truncate(MAX_LISTED);
+                let total = self.total_findings;
+                let listed: Vec<_> = std::mem::take(&mut self.findings).into_values().collect();
                 let checked = self.checked;
                 let (status, summary) = match (checked, total) {
                     (0, _) => ("no_bound_copper", "No routed segment is on a bound net.".to_owned()),
@@ -413,7 +424,7 @@ impl WidthCheckJob {
                 self.result = Some(Ok(json!({"revision":self.source.revision(),"impedance_width_check":{
                     "board":self.source.target(),"basis":"declared_dimensions","status":status,"summary":summary,
                     "checked_tracks":checked,"conforming_tracks":checked.saturating_sub(total),"total_findings":total,
-                    "findings":self.findings,"bindings":self.resolved
+                    "findings":listed,"bindings":self.resolved
                 }})));
                 self.phase = 7;
                 true
@@ -483,7 +494,8 @@ impl Session {
             resolved: Vec::new(),
             profile_widths,
             checked: 0,
-            findings: Vec::new(),
+            total_findings: 0,
+            findings: BTreeMap::new(),
             result: None,
         })
     }
@@ -496,6 +508,8 @@ impl Session {
         self.prepare_impedance_width_check(params)?.finish()
     }
 }
+
+pub mod worker;
 
 #[cfg(test)]
 mod tests;

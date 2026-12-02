@@ -121,6 +121,24 @@ fn a_narrow_segment_on_a_bound_net_is_reported_until_widened() {
     assert_eq!((report["checked_tracks"].as_u64(), report["total_findings"].as_u64()), (Some(3), Some(0)));
 }
 
+/// A via at the route bend identifies the same intended net as its pad; only tracks are measured.
+#[test]
+fn a_via_uuid_binds_the_same_tracks_as_a_pad() {
+    let (mut s, front, _, pad, _, _) = routed();
+    let at = view(&s).tracks()[0].end;
+    s.apply(ADD_VIA, &json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let via = view(&s).vias()[0].id.to_string();
+    let before = s.inspect();
+    let by_pad = check(&mut s, json!([{"copper":pad,"profile":PROFILE}])).unwrap();
+    let by_via = check(&mut s, json!([{"copper":via,"profile":PROFILE}])).unwrap();
+    assert_eq!(by_via["bindings"][0]["copper"], via);
+    assert_eq!(by_via["checked_tracks"], 3);
+    assert_eq!(by_via["total_findings"], 3);
+    assert_eq!(by_via["findings"], by_pad["findings"]);
+    assert_eq!(s.inspect(), before);
+}
+
 /// A profile without a row for the track's layer, or a row without a width, is reported rather
 /// than treated as conforming; tracks on unbound nets are not checked.
 #[test]
@@ -335,9 +353,12 @@ fn large_findings_are_deterministically_truncated_and_midpoint_never_overflows()
     assert_eq!(high, Point { x_nm: i64::MAX - 2, y_nm: i64::MIN + 1 });
 
     let total_tracks = MAX_LISTED + 5;
-    let (mut s, pad) = chained(total_tracks);
-
-    let report = check(&mut s, json!([{"copper":pad,"profile":PROFILE}])).unwrap();
+    let (s, pad) = chained(total_tracks);
+    let mut job = s.prepare_impedance_width_check(&json!({"bindings":[{"copper":pad,"profile":PROFILE}]})).unwrap();
+    while !job.step(256) {
+        assert!(job.findings.len() <= MAX_LISTED, "the report cap applies during scanning, not just after sorting");
+    }
+    let report = job.take_result().unwrap().unwrap()["impedance_width_check"].clone();
     assert_eq!(report["status"], "geometry_differs");
     assert_eq!(report["checked_tracks"].as_u64(), Some(total_tracks as u64));
     assert_eq!(report["total_findings"].as_u64(), Some(total_tracks as u64));

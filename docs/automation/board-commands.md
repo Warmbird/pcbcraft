@@ -136,14 +136,14 @@ Profiles do not calculate impedance, apply routing rules, or qualify a design.
 ### Checking routed widths against profiles
 
 In **Board → Impedance Profiles**, once a profile is saved on the board, enter a
-pad address (`footprint-N:pad`) or track UUID in **Copper object** and choose
+pad address (`footprint-N:pad`), track UUID or via UUID in **Copper object** and choose
 **Check widths** to compare every routed segment on that net against the
 selected saved profile's declared layer widths without editing the board.
 
 Automation and live MCP use the same read-only `pcb.check_impedance_widths`
 command with optional `board` and required `bindings`: 1 to 64 entries of
 `{"copper": ..., "profile": ...}`. Each `copper` address must be 1–200 trimmed
-Unicode characters with no control characters (a track UUID or pad address such
+Unicode characters with no control characters (a track UUID, via UUID or pad address such
 as `footprint-3:1`), and each `profile` must be a non-nil hyphenated profile
 UUID. Every track on each bound net is compared with the width its profile
 declares for that track's copper layer.
