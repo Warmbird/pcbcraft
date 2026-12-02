@@ -1598,3 +1598,196 @@ fn erc_dialog_uses_keyed_component_lookups_once_per_report_for_late_targets() {
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
     assert!(h.query_by_label("Show U745 pin 1").is_none());
 }
+
+/// Drive the editor frame loop until the in-flight ERC runner finishes, then settle layout.
+fn finish_erc(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..1024 {
+        if !h.state().erc_pending() {
+            break;
+        }
+        h.step();
+    }
+    assert!(!h.state().erc_pending(), "ERC did not finish within bounded frames");
+    h.run();
+}
+
+/// Generate independent authored conflicts across four sheets using the shared commands.
+fn named_pairs(pairs_per_sheet: i64) -> Harness<'static, PcbApp> {
+    use pcbcraft_engine::{DRAW_WIRE, net_labels, schematic::GRID_NM, sheets::CREATE_SHEET};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let mut add = |command, mut params: Value| {
+        params["expected_revision"] = json!(app.session.revision());
+        app.session.apply(command, &params).unwrap();
+    };
+    for sheet in 1..4 {
+        add(CREATE_SHEET, json!({"name":format!("Sheet {sheet}")}));
+    }
+    let sheets: Vec<_> = app.session.project().unwrap().sheets().map(|info| info.target).collect();
+    for (page, sheet) in (0..).zip(sheets) {
+        for pair in 0..pairs_per_sheet {
+            let address = 4 * pairs_per_sheet - 1 - (page * pairs_per_sheet + pair);
+            let mut ends = Vec::new();
+            let (x, y) = ((pair % 16) * 5 * GRID_NM, (pair / 16) * 3 * GRID_NM);
+            for (prefix, dx) in [('A', 0), ('B', GRID_NM)] {
+                let revision = app.session.revision();
+                app.session
+                    .apply(
+                        net_labels::ADD,
+                        &json!({"sheet":sheet.id(),"name":format!("{prefix}{address:03}"),"style":"local","x_nm": x + dx,"y_nm": y,"expected_revision":revision}),
+                    )
+                    .unwrap();
+                let own = app.session.project().unwrap().for_sheet(sheet).unwrap();
+                ends.push(own.net_labels().last().unwrap().inspect()["endpoint"].clone());
+            }
+            let revision = app.session.revision();
+            app.session.apply(DRAW_WIRE, &json!({"sheet":sheet.id(),"from":ends[0],"to":ends[1],"bends":[],"expected_revision":revision})).unwrap();
+        }
+    }
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_max_steps(512).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h
+}
+
+/// Analyze → ERC sees 500 conflicts in reverse key order, but builds only 256 details. Editing
+/// mid-run withholds that result; Cancel withholds the next one even on an unchanged head.
+#[test]
+fn erc_editor_bounds_detail_work_and_rejects_canceled_or_obsolete_runs() {
+    let mut h = named_pairs(125);
+    let rev_before = h.state().session.revision();
+    h.state_mut().run_erc();
+    h.step();
+    assert!(h.state().erc_pending(), "500-conflict check must stay in flight across frames");
+    assert!(h.state().session.erc_report().is_none());
+    assert!(h.query_by_label_contains(&format!("Checking revision {rev_before}")).is_some());
+    h.get_by_label("Cancel check");
+
+    h.state_mut().run("project.rename", &json!({"name":"Changed during check"}));
+    let snapshot = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let inspected = h.state().session.inspect();
+    finish_erc(&mut h);
+    assert!(h.state().session.erc_report().is_none());
+    h.get_by_label("Schematic changed; check canceled.");
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), inspected);
+
+    queue_click(&mut h, "Run again");
+    h.step();
+    h.step();
+    assert!(h.state().erc_pending(), "rerun on 500 conflicts stays in flight");
+    queue_click(&mut h, "Cancel check");
+    h.step();
+    h.step();
+    assert!(!h.state().erc_pending());
+    h.get_by_label("Check canceled");
+    assert!(h.state().session.erc_report().is_none());
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), inspected);
+
+    queue_click(&mut h, "Run again");
+    h.step();
+    h.step();
+    finish_erc(&mut h);
+    assert_eq!(h.state().erc_last_name_details_built(), Some(256), "discarded conflicts must not construct detail");
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!((report.revision, status), (revision, pcbcraft_engine::erc::Status::Current));
+    let names = report.net_names().unwrap();
+    assert_eq!((names.total_findings, names.findings.len()), (500, 256));
+    for (index, finding) in names.findings.iter().enumerate() {
+        assert_eq!(finding.key, format!("multiple_net_names/A{index:03}"));
+        assert_eq!(finding.names.len(), 2);
+        assert!(finding.names.iter().all(|name| name.total_placements == 1 && name.placements.len() == 1));
+    }
+    h.step();
+    assert!(Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "no duplicate publish on refresh");
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
+/// Count the exact render path across repeated frames. The first visible conflicts come from
+/// the final project sheet, where a linear lookup would visit all four sheets for each row.
+#[test]
+fn erc_editor_indexes_sheet_names_once_across_repeat_renders() {
+    let mut h = named_pairs(1);
+    let (before, _) = crate::no_connect::sheet_work();
+    open_erc(&mut h);
+    finish_erc(&mut h);
+    let (indexed, mut looked_up) = crate::no_connect::sheet_work();
+    assert_eq!(indexed - before, 4);
+    h.get_by_label("Show A000");
+    assert!(h.query_by_label_contains("A000 · Sheet 3 ·").is_some());
+    for _ in 0..4 {
+        h.step();
+        let (index_next, lookup_next) = crate::no_connect::sheet_work();
+        assert_eq!(indexed, index_next, "unchanged reports must not rebuild their lookup");
+        assert!((1..=16).contains(&(lookup_next - looked_up)), "one lookup per visible placement");
+        looked_up = lookup_next;
+    }
+}
+
+/// One conflict shows the resolved name, rule and both locations in the display unit.
+/// Visiting either location leaves the revision and saved report unchanged.
+#[test]
+fn erc_dialog_shows_the_resolution_and_visits_both_conflicting_labels() {
+    use pcbcraft_engine::{DRAW_WIRE, net_labels, schematic::GRID_NM};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let project = app.session.project().unwrap();
+    let target = project.sheet_target();
+    let sheet = target.id();
+    let sheet_name = project.sheet_name().to_owned();
+    let placements = [("SDA", 0), ("I2C_DATA", 10 * GRID_NM)];
+    let mut ends = Vec::new();
+    for (name, x) in placements {
+        app.run(net_labels::ADD, &json!({"sheet":sheet,"name":name,"style":"local","x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}));
+        let label = app.session.project().unwrap().for_sheet(target).unwrap().net_labels().last().unwrap().clone();
+        ends.push((label.inspect()["endpoint"].clone(), label.id));
+    }
+    app.run(DRAW_WIRE, &json!({"sheet":sheet,"from":ends[0].0,"to":ends[1].0,"bends":[],"expected_revision":app.session.revision()}));
+    let revision = app.session.revision();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    finish_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.net_names().unwrap().total_findings, 1);
+    h.get_by_label("Net name conflicts: 1");
+    h.get_by_label("Net has more than one name · net I2C_DATA");
+    h.get_by_label("Resolved name: I2C_DATA · Rule: UTF-8 bytewise smallest name");
+    assert!(h.query_by_label("No problems found.").is_none());
+    assert!(h.query_by_label("Remove marker").is_none(), "a name conflict has no marker to remove");
+    h.get_by_label(&format!("SDA · {sheet_name} · (0.00, 0.00) mil"));
+    h.get_by_label(&format!("I2C_DATA · {sheet_name} · (500.00, 0.00) mil"));
+    click(&mut h, "Close");
+    click(&mut h, "Units: mil");
+    h.get_by_label("Units: mm");
+    let mm = ["0.0000", "12.7000"];
+    for (((name, x), (_, label)), x_mm) in placements.into_iter().zip(ends).zip(mm) {
+        if matches!(h.state().dialog, Dialog::None) {
+            let source = h.state().views.active.input(&h.state().session).unwrap();
+            h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+            h.run();
+        }
+        h.get_by_label(&format!("{name} · {sheet_name} · ({x_mm}, 0.0000) mm"));
+        click(&mut h, &format!("Show {name}"));
+        assert!(matches!(h.state().dialog, Dialog::None));
+        let view = &h.state().views.active;
+        assert_eq!(view.schematic.selection.single_net_label(), Some(label), "Show selects {name}");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let center = view.camera.center();
+            assert!(center.x_nm.abs_diff(x) <= 100 && center.y_nm.abs_diff(0) <= 100, "Show centers on {name}: {center:?}");
+        }
+        assert_eq!(h.state().session.revision(), revision, "checking and showing edit nothing");
+        assert!(Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "Show uses the kept report");
+    }
+}

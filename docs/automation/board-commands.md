@@ -169,6 +169,22 @@ registered rules are:
   the primary type applies.
   The finding key is
   `no_connect_pin_connected/<part>/<terminal>`. An intent marker does not suppress it.
+- `net_names`: result `{"net_names": {"findings", "total_findings", "truncated"}}`.
+  It reports a `multiple_net_names` warning for each connected net with more than
+  one distinct local label, global label or power symbol name. Bus labels and
+  hierarchical interface names do not count toward a conflict (hierarchical names
+  can still affect connectivity's resolved name). Each finding gives the qualified
+  display name (`net`), the chosen name before qualification (`resolved_name`),
+  and the choice rule (`resolution`, `bytewise_smallest_name`). Its `key` is
+  `multiple_net_names/` followed by the qualified name with UTF-8 bytes escaped:
+  ASCII letters, digits, `_`, `-` and `+` are kept; other bytes become `%HH`
+  in uppercase hex (for example `Root::I2C_DATA` gives
+  `multiple_net_names/Root%3A%3AI2C_DATA`). The conflict `names` are listed in
+  byte order with `placements` (`source` of `local`, `global` or `power`,
+  `sheet`, `object` and `at`) and `total_placements`. Detail lists retain at
+  most 256 findings, 64 names per finding and 16 placements per name; totals
+  include omitted entries and `truncated` flags omitted details. Running the
+  rule does not change the resolved name or connectivity.
 
 Two runs on one revision return identical bytes.
 

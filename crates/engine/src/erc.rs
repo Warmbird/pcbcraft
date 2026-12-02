@@ -16,6 +16,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+pub mod net_names;
+
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
 /// Read the session's latest report and whether it still matches the current revision.
@@ -34,6 +36,7 @@ pub struct Rule {
 enum RuleKind {
     NoConnect,
     ConnectedPin,
+    NetNames,
 }
 
 impl RuleKind {
@@ -41,6 +44,7 @@ impl RuleKind {
         match self {
             Self::NoConnect => no_connect_rule(project, revision, connectivity),
             Self::ConnectedPin => no_connect_pin_connected_rule(project, revision, connectivity),
+            Self::NetNames => RuleResult::NetNames(net_names::evaluate(project)),
         }
     }
 }
@@ -58,8 +62,11 @@ pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unc
 /// Pin of effective type `no_connect` connected to any net (wire, stub, label or direct contact).
 pub const NO_CONNECT_PIN_CONNECTED: Rule = Rule { id: "no_connect_pin_connected", title: "Connected no-connect pins", kind: RuleKind::ConnectedPin };
 
+/// Net carrying more than one distinct authored label or power symbol name.
+pub const NET_NAMES: Rule = Rule { id: "net_names", title: "Net name conflicts", kind: RuleKind::NetNames };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, NO_CONNECT_PIN_CONNECTED];
+static RULES: &[Rule] = &[NO_CONNECT, NO_CONNECT_PIN_CONNECTED, NET_NAMES];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -140,6 +147,8 @@ pub enum RuleResult {
     NoConnectCheck(no_connect::Report),
     /// Pin-addressed findings from a single ERC rule.
     PinFindings(PinFindingsReport),
+    /// Net-name conflict findings, listing every conflicting authored name and its placements.
+    NetNames(net_names::Report),
 }
 
 impl RuleResult {
@@ -148,6 +157,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::PinFindings(report) => report.total_findings,
+            Self::NetNames(report) => report.total_findings,
         }
     }
 
@@ -156,6 +166,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
             Self::PinFindings(report) => report.truncated,
+            Self::NetNames(report) => report.truncated,
         }
     }
 
@@ -163,7 +174,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::PinFindings(_) => None,
+            Self::PinFindings(_) | Self::NetNames(_) => None,
         }
     }
 
@@ -171,7 +182,15 @@ impl RuleResult {
     pub fn pin_findings(&self) -> Option<&PinFindingsReport> {
         match self {
             Self::PinFindings(report) => Some(report),
-            Self::NoConnectCheck(_) => None,
+            Self::NoConnectCheck(_) | Self::NetNames(_) => None,
+        }
+    }
+
+    /// This result as a net-name conflict report, when it comes from the net-names rule.
+    pub fn net_names(&self) -> Option<&net_names::Report> {
+        match self {
+            Self::NetNames(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::PinFindings(_) => None,
         }
     }
 }
@@ -226,6 +245,11 @@ impl Report {
     /// The findings report for one registered pin-findings rule by its stable id.
     pub fn rule_pin_findings(&self, rule_id: &str) -> Option<&PinFindingsReport> {
         self.rules.iter().find(|run| run.rule == rule_id).and_then(|run| run.result.pin_findings())
+    }
+
+    /// The net-name conflict rule's report, if present in this run.
+    pub fn net_names(&self) -> Option<&net_names::Report> {
+        self.rules.iter().find_map(|run| run.result.net_names())
     }
 
     /// Whether any rule in this report omitted detailed items that its totals count.

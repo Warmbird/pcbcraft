@@ -79,6 +79,11 @@ impl Terminal {
         Self { symbol, number }
     }
 
+    /// Rebuild a validated terminal address from its symbol ID and already-validated pin number.
+    pub(crate) fn with_number(symbol: u64, number: PinNumber) -> Self {
+        Self { symbol, number }
+    }
+
     /// Publish the terminal reference in the same shape that the command accepts.
     pub fn inspect(self) -> Value {
         json!({"symbol": symbol_id(self.symbol), "terminal": self.number.as_str()})

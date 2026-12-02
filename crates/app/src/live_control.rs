@@ -2577,9 +2577,15 @@ mod package_completion_tests {
             app.start_remote_erc(&ctx, req, false);
             assert!(app.remote_erc.busy());
             assert_eq!(app.session.revision(), revision);
+            let mut expected_snapshot = before;
+            let mut expected_revision = revision;
+            let mut expected_inspected = inspected;
             match mode {
                 1 => {
                     app.session.apply("project.rename", &json!({"name":"Concurrent ERC edit"})).unwrap();
+                    expected_snapshot = app.session.snapshot().unwrap();
+                    expected_revision = app.session.revision();
+                    expected_inspected = app.session.inspect();
                 }
                 2 => authority.cancel(),
                 3 => app.remote_erc.pending.as_mut().unwrap().request.deadline = Instant::now(),
@@ -2596,10 +2602,11 @@ mod package_completion_tests {
             let answer = poll_erc_reply(&mut app, &ctx, &reply);
             if mode == 0 || mode == 6 {
                 assert_eq!(answer["result"]["status"], "current", "mode={mode}: {answer}");
-                assert_eq!(answer["result"]["revision"], revision);
-                assert_eq!(app.session.revision(), revision);
-                assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
-                assert_eq!(app.session.inspect(), inspected);
+                assert_eq!(answer["result"]["revision"], expected_revision);
+                assert_eq!(answer["result"]["erc_report"]["rules"][2]["rule"], erc::NET_NAMES.id);
+                assert_eq!(app.session.revision(), expected_revision);
+                assert!(Arc::ptr_eq(&expected_snapshot, &app.session.snapshot().unwrap()));
+                assert_eq!(app.session.inspect(), expected_inspected);
                 assert_eq!(app.session.erc_report().unwrap().1, erc::Status::Current);
             } else {
                 let expected = match mode {
@@ -2609,11 +2616,9 @@ mod package_completion_tests {
                 };
                 assert_eq!(answer["code"], expected, "mode={mode}: {answer}");
                 assert!(app.session.erc_report().is_none(), "mode={mode}: refused/stale ERC must never publish");
-                if mode != 1 {
-                    assert_eq!(app.session.revision(), revision);
-                    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
-                    assert_eq!(app.session.inspect(), inspected);
-                }
+                assert_eq!(app.session.revision(), expected_revision, "mode={mode}: refusal must not alter revision");
+                assert!(Arc::ptr_eq(&expected_snapshot, &app.session.snapshot().unwrap()), "mode={mode}: refusal must not alter snapshot");
+                assert_eq!(app.session.inspect(), expected_inspected, "mode={mode}: refusal must not alter Undo/Redo history");
             }
             assert!(!app.remote_erc.busy());
         }

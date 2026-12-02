@@ -1,5 +1,7 @@
 //! Cooperative evaluation. The future retains loop cursors across editor polls; only `step`
 //! drives it. Every visit to a project-sized collection first acquires one allowance.
+mod net_names;
+
 use super::*;
 use crate::schematic::{Point, WireEndpoint, wiring::PinNumber};
 use std::{
@@ -15,6 +17,7 @@ struct Meter {
     left: AtomicUsize,
     stage: AtomicUsize,
     pins: AtomicUsize,
+    name_details: AtomicUsize,
     discard: AtomicBool,
 }
 impl Meter {
@@ -33,6 +36,9 @@ impl Meter {
     async fn pin(&self) {
         self.visit().await;
         self.pins.fetch_add(1, Ordering::Relaxed);
+    }
+    fn note_name_detail(&self) {
+        self.name_details.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -58,6 +64,10 @@ impl ErcJob {
     /// Placed and logical pins visited in project order, including cold contact preparation.
     pub fn pin_visits(&self) -> usize {
         self.meter.pins.load(Ordering::Relaxed)
+    }
+    /// Retained net-name conflict findings whose detail payloads were constructed.
+    pub fn name_details_built(&self) -> usize {
+        self.meter.name_details.load(Ordering::Relaxed)
     }
     pub fn progress(&self) -> ErcProgress {
         let completed = self.meter.stage.load(Ordering::Relaxed);
@@ -139,8 +149,19 @@ struct Contacts<'a> {
     wired: BTreeSet<PinId>,
     named: BTreeSet<Position>,
     wire_ends: BTreeMap<(usize, u64), (usize, u64)>,
+    first_authored: Option<&'a str>,
+    multiple_authored: bool,
 }
-impl Contacts<'_> {
+impl<'a> Contacts<'a> {
+    fn note_authored(&mut self, name: &'a str) {
+        if !self.multiple_authored {
+            match self.first_authored {
+                None => self.first_authored = Some(name),
+                Some(first) if first != name => self.multiple_authored = true,
+                Some(_) => {}
+            }
+        }
+    }
     fn root(&self, mut pin: PinId) -> PinId {
         while let Some(&next) = self.parent.get(&pin) {
             pin = next;
@@ -160,7 +181,7 @@ impl Contacts<'_> {
         *self.size.entry(a).or_insert(1) += size;
         self.parent.insert(b, a);
     }
-    async fn build(&mut self, project: &Project, index: &mut no_connect::PinConnectivity, meter: &Meter) {
+    async fn build(&mut self, project: &'a Project, index: &mut no_connect::PinConnectivity, meter: &Meter) {
         for (si, sheet) in project.sheets.iter().enumerate() {
             meter.visit().await;
             self.sheets.insert(observe(sheet.sheet_id), si);
@@ -168,6 +189,7 @@ impl Contacts<'_> {
                 meter.visit().await;
                 if label.style.contact() {
                     self.named.insert(position(si, label.at));
+                    self.note_authored(&label.name);
                 }
             }
             for (i, symbol) in sheet.symbols.iter().enumerate() {
@@ -178,6 +200,9 @@ impl Contacts<'_> {
                     let Some(number) = PinNumber::new(&observe(pin).number) else { continue };
                     if symbol.definition.power_terminal() == Some(pin.number.as_str()) {
                         self.named.insert(position(si, pin_position(symbol, pin.offset)));
+                        if let Some(component) = project.components.get(&symbol.component) {
+                            self.note_authored(component.value());
+                        }
                     }
                     if symbol.definition.format_version >= 7
                         && let Some(previous) = self.local.insert((pin.offset.x_nm, pin.offset.y_nm), (symbol.component, number))
@@ -285,6 +310,7 @@ async fn collect<'a>(
     meter: &Meter,
     contacts: &mut Contacts<'a>,
     index: &mut no_connect::PinConnectivity,
+    net_names_work: &mut net_names::NetNamesWork,
 ) -> Report {
     contacts.build(project, index, meter).await;
     let mut rules = Vec::new();
@@ -336,6 +362,7 @@ async fn collect<'a>(
                     total_findings,
                 })
             }
+            RuleKind::NetNames => RuleResult::NetNames(net_names_work.evaluate(project, contacts, meter).await),
         };
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
@@ -348,8 +375,9 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
     // skips all remaining evaluation, but cannot bypass retirement of the entries already built.
     let mut index = no_connect::PinConnectivity::default();
     let mut contacts = Contacts::default();
+    let mut net_names_work = net_names::NetNamesWork::default();
     let report = {
-        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut contacts, &mut index));
+        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut contacts, &mut index, &mut net_names_work));
         poll_fn(|cx| if meter.discard.load(Ordering::Relaxed) { Poll::Ready(None) } else { work.as_mut().poll(cx).map(Some) }).await
     };
     meter.stage.store(2 + RULES.len(), Ordering::Relaxed);
@@ -364,7 +392,8 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
             || contacts.shared.pop_first().is_some()
             || contacts.wired.pop_first().is_some()
             || contacts.named.pop_first().is_some()
-            || contacts.wire_ends.pop_first().is_some())
+            || contacts.wire_ends.pop_first().is_some()
+            || net_names_work.retire_one())
         {
             break;
         }

@@ -102,9 +102,11 @@ The intent check returns source revision, stable rule/address keys and navigable
 terminal/sheet positions. It distinguishes valid intentional disconnection,
 unmarked unconnected terminals and dangling wire ends, connected marked targets,
 missing targets and incompatible electrical types. The **Analyze → ERC** dialog shows
-the session's ERC report, the same one MCP reads, and hides its rows once the
-schematic changes until it is rerun. It does not claim the complete type-conflict or
-power-driver checks tracked by #47, or incremental scheduling under #245/#243.
+the session's ERC report, the same one MCP reads (covering no-connect markers,
+connected library `no_connect` pins and multiple authored net names), and hides
+its rows once the schematic changes until it is rerun. It does not claim the
+complete type-conflict or power-driver checks tracked by #47, or incremental
+scheduling under #245/#243.
 Marking a wire end suppresses only that endpoint's `dangling_wire` warning;
 `no_connect_not_dangling` reports retained connected ends from older projects. Normal netlist inspection
 and physical board DRC continue to describe the actual connectivity.

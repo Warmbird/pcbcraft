@@ -550,6 +550,37 @@ fn erc_reports_wired_no_connect_pin_through_mcp_and_clears_when_unwired() {
     assert_eq!(cleared["erc_report"]["rules"][1]["result"]["pin_findings"]["findings"], json!([]));
 }
 
+/// Read-only MCP reports both authored names, escapes the stable key, and does not publish an edit.
+#[test]
+fn erc_net_name_findings_are_visible_without_mcp_inspection() {
+    use pcbcraft_engine::{DRAW_WIRE, erc, net_labels, schematic::GRID_NM};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let sheet = s.project().unwrap().sheet_target().id();
+    let mut ends = Vec::new();
+    for (name, x) in [("A/B", 0), ("SDA", 10 * GRID_NM)] {
+        s.apply(net_labels::ADD, &json!({"sheet":sheet,"name":name,"style":"local","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        ends.push(s.project().unwrap().net_labels().last().unwrap().inspect()["endpoint"].clone());
+    }
+    s.apply(DRAW_WIRE, &json!({"sheet":sheet,"from":ends[0],"to":ends[1],"bends":[],"expected_revision":s.revision()})).unwrap();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let inspected = s.inspect();
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":{},"inspect":false})).unwrap()
+    };
+    let ran = call(&mut s, erc::RUN);
+    let findings = &ran["erc_report"]["rules"][2]["result"]["net_names"]["findings"];
+    assert_eq!(findings.as_array().unwrap().len(), 1);
+    assert_eq!(findings[0]["key"], "multiple_net_names/A%2FB");
+    assert_eq!(findings[0]["resolved_name"], "A/B");
+    assert_eq!(findings[0]["names"][1]["name"], "SDA");
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect(), inspected, "no undo step or other session-visible change");
+}
+
 /// The same public command accepts wire-end identity and returns termination findings even
 /// when callers omit the general inspection payload. No private GUI-only edit is involved.
 #[test]
