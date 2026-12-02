@@ -917,7 +917,11 @@ mod bindings {
                 assert_eq!(s.inspect(), before);
             }
             let prepared = s.prepare_impedance_profiles(json!({"profiles":[record],"expected_revision":s.revision()})).unwrap().finish();
-            assert!(prepared.unwrap_err().to_string().contains(expected));
+            let error = match prepared {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("preparing invalid bindings should have failed: {expected}"),
+            };
+            assert!(error.contains(expected), "{error}");
             assert_eq!(s.inspect(), before);
         }
         let mut second = profile(&copper, Some(vec![class]));
