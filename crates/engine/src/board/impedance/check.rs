@@ -80,13 +80,18 @@ pub(crate) fn bindings_schema() -> Value {
     }})
 }
 
-/// Parse 1 to `MAX_BINDINGS` bindings, refusing unknown fields, padded/control/oversized addresses
-/// and non-hyphenated or nil profile UUIDs so runtime validation matches the published schema.
+/// Parse 1 to `MAX_BINDINGS` binding objects, refusing non-object rows, unknown fields,
+/// padded/control/oversized addresses and non-hyphenated or nil profile UUIDs so runtime
+/// validation matches the published schema.
 pub(crate) fn parse_bindings(value: &Value) -> Result<Vec<Binding>, CommandError> {
     let rows = value
         .as_array()
         .filter(|rows| (1..=MAX_BINDINGS).contains(&rows.len()))
         .ok_or_else(|| CommandError::InvalidParams(format!("bindings must list 1 to {MAX_BINDINGS} copper-to-profile bindings")))?;
+    // Serde's derived struct reader also accepts positional JSON arrays; the contract requires objects.
+    if rows.iter().any(|row| !row.is_object()) {
+        return Err(CommandError::InvalidParams("each copper-to-profile binding must be an object".into()));
+    }
     let bindings =
         rows.iter().map(Binding::deserialize).collect::<Result<Vec<_>, _>>().map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     if bindings.iter().any(|binding| {

@@ -215,6 +215,116 @@ fn browser_width_dispatch_preserves_reports_and_refusals_without_inline_projecti
     }
 }
 
+/// Browser input preparation must emit its first fragment immediately and stream large
+/// 1024-pad footprint definitions incrementally rather than encoding whole definitions per step.
+#[test]
+fn browser_width_dispatch_bounds_preparation_for_large_definitions() {
+    use crate::board_drc::jobs::start_width_worker;
+    use pcbcraft_engine::board::impedance::{CHECK_WIDTHS, worker};
+    use serde_json::Value;
+    let (mut h, pad) = width_harness();
+    let session = &mut h.state_mut().session;
+    let snapshot = session.snapshot().unwrap();
+    let board_path = snapshot.board_document_path().unwrap();
+    let mut encoded = encode_documents(snapshot).unwrap();
+    let mut native: Value = serde_json::from_slice(&encoded[&board_path]).unwrap();
+    let footprints = native["footprints"].as_array_mut().unwrap();
+    let pads: Vec<Value> = (0..1024usize)
+        .map(|i| {
+            let col = (i % 32) as i64;
+            let row = (i / 32) as i64;
+            json!({
+                "number": (i + 1).to_string(),
+                "center": {"x_nm": (col - 16) * 500_000, "y_nm": (row - 16) * 500_000},
+                "width_nm": 200_000,
+                "height_nm": 200_000,
+                "rotation": 0,
+                "shape": "rectangle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    let pad_numbers: Vec<String> = (1..=1024usize).map(|n| n.to_string()).collect();
+    for i in 0..4usize {
+        let def_id = format!("large-bga-{i}");
+        let def = json!({
+            "format": "pcbcraft-footprint/1",
+            "library": "bench-lib",
+            "id": def_id,
+            "revision": 1,
+            "name": format!("Large BGA {i}"),
+            "license": "MIT",
+            "source": {"kind": "original", "reference": "test", "locator": "synthetic 32x32 grid"},
+            "pads": pads,
+            "graphics": []
+        });
+        encoded.insert(format!("library/footprints/bench-lib/{def_id}.r1.json"), serde_json::to_vec(&def).unwrap());
+        footprints.push(json!({
+            "id": 20_000 + i as u64,
+            "board_reference": format!("U{}", 200 + i),
+            "definition": def_id,
+            "definition_revision": 1,
+            "library": "bench-lib",
+            "mapping": {},
+            "unconnected_pads": pad_numbers,
+            "x_nm": -50_000_000 + (i as i64) * 20_000_000,
+            "y_nm": -40_000_000
+        }));
+    }
+    encoded.insert(board_path, serde_json::to_vec(&native).unwrap());
+    if let Some(raw_project) = encoded.get("project.json").cloned() {
+        let mut proj: Value = serde_json::from_slice(&raw_project).unwrap();
+        if proj.get("numeric_id_high_water").is_some() {
+            proj["numeric_id_high_water"] = json!(30_000);
+            encoded.insert("project.json".into(), serde_json::to_vec(&proj).unwrap());
+        }
+    }
+    session.open_snapshot(decode_documents(&encoded).unwrap());
+
+    let before = session.inspect();
+    let params = json!({"bindings":[{"copper":pad,"profile":"00000000-0000-0000-0000-000000000050"}]});
+    let expected = session.execute(CHECK_WIDTHS, &params);
+    let job = session.prepare_impedance_width_check(&params).unwrap();
+    let mut header = String::new();
+    let (_, mut upload) = start_width_worker(&job, |params| {
+        header = params.to_owned();
+        Ok(23)
+    })
+    .expect("must dispatch off the editor thread")
+    .unwrap();
+
+    let mut docs = std::collections::BTreeMap::<String, Vec<u8>>::new();
+    let mut steps = 0usize;
+    let mut first_fragment_step = None;
+    let mut max_records_per_step = 0usize;
+    loop {
+        steps += 1;
+        let done = upload
+            .step(|path, bytes| {
+                assert!(bytes.len() <= 64 * 1024);
+                if first_fragment_step.is_none() {
+                    first_fragment_step = Some(steps);
+                }
+                let lines = bytes.iter().filter(|&&b| b == b'\n').count();
+                max_records_per_step = max_records_per_step.max(lines);
+                docs.entry(path.to_owned()).or_default().extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        if done {
+            break;
+        }
+    }
+    assert_eq!(first_fragment_step, Some(1), "first fragment must arrive on step 1 without staging whole definitions");
+    assert!(max_records_per_step <= 32, "one step must emit at most 32 records, got {max_records_per_step}");
+    assert!(steps >= 4 * 1024 / 32, "4x1024 pads must stream across at least 128 steps, got {steps}");
+
+    let text: std::collections::BTreeMap<_, _> = docs.into_iter().map(|(path, bytes)| (path, String::from_utf8(bytes).unwrap())).collect();
+    let response = worker::execute(&header, &serde_json::to_string(&text).unwrap()).unwrap();
+    assert_eq!(job.worker_response(&response).unwrap(), expected);
+    assert_eq!(session.inspect(), before);
+}
+
 /// The Impedance Profiles dialog renders summary/counts/findings or lookup errors, leaves the
 /// board unchanged, and disables checking while an unsaved profile is selected.
 #[test]

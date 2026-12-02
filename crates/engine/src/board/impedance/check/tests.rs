@@ -188,6 +188,7 @@ fn command_contract_and_runtime_reject_malformed_bindings() {
     let published = crate::command(CHECK_WIDTHS).unwrap().to_json();
     let bindings = &published["params"]["properties"]["bindings"];
     assert_eq!((bindings["minItems"].as_u64(), bindings["maxItems"].as_u64()), (Some(1), Some(MAX_BINDINGS as u64)));
+    assert_eq!(bindings["items"]["type"], "object");
     let item = &bindings["items"]["properties"];
     assert_eq!(item["copper"]["maxLength"], json!(MAX_COPPER_ADDRESS));
     assert!(item["copper"]["pattern"].as_str().is_some_and(|p| p.contains(r"\u00A0")));
@@ -201,6 +202,9 @@ fn command_contract_and_runtime_reject_malformed_bindings() {
         json!("not-an-array"),
         json!([]),
         json!(too_many),
+        json!([[pad, PROFILE]]),
+        json!([null]),
+        json!([pad]),
         json!([{"copper":format!(" {pad}"),"profile":PROFILE}]),
         json!([{"copper":format!("{pad}\u{00a0}"),"profile":PROFILE}]),
         json!([{"copper":"pad\u{0085}1","profile":PROFILE}]),
@@ -215,7 +219,8 @@ fn command_contract_and_runtime_reject_malformed_bindings() {
         assert_eq!(s.inspect(), before);
     }
 
-    // Uppercase hyphenated UUIDs match both the published pattern and runtime parser.
+    // Object bindings (including uppercase hyphenated UUIDs) match the published schema and runtime parser.
+    assert_eq!(check(&mut s, json!([{"copper":pad,"profile":PROFILE}])).unwrap()["status"], "geometry_differs");
     let upper = PROFILE.to_string().to_uppercase();
     assert_eq!(check(&mut s, json!([{"copper":pad,"profile":upper}])).unwrap()["status"], "geometry_differs");
 }
@@ -439,4 +444,164 @@ fn resumable_width_check_job_yields_caches_and_cancels_cleanly() {
     reader.open_snapshot(before_snapshot);
     let read_only_report = reader.prepare_impedance_width_check(&params).unwrap().finish().unwrap();
     assert_eq!(read_only_report["impedance_width_check"], cold_report["impedance_width_check"]);
+}
+
+/// Build an accepted 1024-pad footprint definition JSON document for preparation-bound testing.
+fn large_definition_json(id: &str) -> Value {
+    let pads: Vec<Value> = (0..1024usize)
+        .map(|i| {
+            let col = (i % 32) as i64;
+            let row = (i / 32) as i64;
+            json!({
+                "number": (i + 1).to_string(),
+                "center": {"x_nm": (col - 16) * 500_000, "y_nm": (row - 16) * 500_000},
+                "width_nm": 200_000,
+                "height_nm": 200_000,
+                "rotation": 0,
+                "shape": "rectangle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    json!({
+        "format": "pcbcraft-footprint/1",
+        "library": "bench-lib",
+        "id": id,
+        "revision": 1,
+        "name": format!("Large BGA {id}"),
+        "license": "MIT",
+        "source": {"kind": "original", "reference": "test", "locator": "synthetic 32x32 grid"},
+        "pads": pads,
+        "graphics": []
+    })
+}
+
+/// Drive `job.worker_upload()` to completion and return `(steps, first_fragment_step, max_units, max_pads, max_bytes, response)`.
+fn run_worker_upload(job: &WidthCheckJob) -> (usize, Option<usize>, usize, usize, usize, Result<Value, CommandError>) {
+    let (header, mut upload) = job.worker_upload();
+    let mut docs = std::collections::BTreeMap::<String, Vec<u8>>::new();
+    let mut steps = 0usize;
+    let mut first_fragment_step = None;
+    let mut max_units = 0usize;
+    let mut max_pads = 0usize;
+    let mut max_bytes = 0usize;
+    loop {
+        steps += 1;
+        let done = upload
+            .step(|path, bytes| {
+                if first_fragment_step.is_none() {
+                    first_fragment_step = Some(steps);
+                }
+                max_bytes = max_bytes.max(bytes.len());
+                docs.entry(path.to_owned()).or_default().extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        max_units = max_units.max(upload.last_step_units());
+        max_pads = max_pads.max(upload.last_step_pads());
+        if done {
+            break;
+        }
+    }
+    let text: std::collections::BTreeMap<_, _> = docs.into_iter().map(|(path, bytes)| (path, String::from_utf8(bytes).unwrap())).collect();
+    let raw = worker::execute(&header, &serde_json::to_string(&text).unwrap()).unwrap();
+    let response = job.worker_response(&raw).unwrap();
+    (steps, first_fragment_step, max_units, max_pads, max_bytes, response)
+}
+
+/// Browser input preparation streams large footprint definitions pad-by-pad rather than
+/// encoding whole 1024-pad definitions in a single editor-thread batch.
+#[test]
+fn worker_upload_streams_large_definitions_in_bounded_steps_with_full_parity() {
+    let (mut s, front, _, pad, _, _) = routed();
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let snapshot = s.snapshot().unwrap();
+    let board_path = snapshot.board_document_path().unwrap();
+    let mut docs = encode_documents(snapshot).unwrap();
+    let mut native: Value = serde_json::from_slice(&docs[&board_path]).unwrap();
+    let footprints = native["footprints"].as_array_mut().unwrap();
+    let pad_numbers: Vec<String> = (1..=1024usize).map(|n| n.to_string()).collect();
+    for i in 0..32usize {
+        let def_id = format!("bga-1024-{i}");
+        docs.insert(format!("library/footprints/bench-lib/{def_id}.r1.json"), serde_json::to_vec(&large_definition_json(&def_id)).unwrap());
+        footprints.push(json!({
+            "id": 10_000 + i as u64,
+            "board_reference": format!("U{}", 100 + i),
+            "definition": def_id,
+            "definition_revision": 1,
+            "library": "bench-lib",
+            "mapping": {},
+            "unconnected_pads": pad_numbers,
+            "x_nm": -50_000_000 + (i as i64 % 8) * 20_000_000,
+            "y_nm": -40_000_000 - (i as i64 / 8) * 20_000_000
+        }));
+    }
+    docs.insert(board_path, serde_json::to_vec(&native).unwrap());
+    if let Some(raw_project) = docs.get("project.json").cloned() {
+        let mut proj: Value = serde_json::from_slice(&raw_project).unwrap();
+        if proj.get("numeric_id_high_water").is_some() {
+            proj["numeric_id_high_water"] = json!(20_000);
+            docs.insert("project.json".into(), serde_json::to_vec(&proj).unwrap());
+        }
+    }
+    s.open_snapshot(decode_documents(&docs).unwrap());
+
+    let before = s.inspect();
+    let params = json!({"bindings":[{"copper":pad,"profile":PROFILE}]});
+    let expected = s.execute(CHECK_WIDTHS, &params);
+    let job = s.prepare_impedance_width_check(&params).unwrap();
+    let (steps, first_fragment_step, max_units, max_pads, max_bytes, actual) = run_worker_upload(&job);
+
+    assert_eq!(first_fragment_step, Some(1), "first fragment must stream immediately without whole-definition staging");
+    assert!(max_units <= 32, "one editor-thread step must encode at most 32 atomic units, got {max_units}");
+    assert!(max_pads <= 32, "one editor-thread step must encode at most 32 pads, got {max_pads}");
+    assert!(max_bytes <= 64 * 1024, "outgoing fragments must stay within 64 KiB, got {max_bytes}");
+    assert!(steps >= 32 * 1024 / 32, "32x1024 pads must stream across at least 1024 steps, got {steps}");
+    assert_eq!(actual, expected);
+    assert_eq!(s.inspect(), before);
+}
+
+/// Worker streaming preserves exact parity with `execute` for both unbaselined boards
+/// (schematic connectivity) and boards with explicit via net assignments (net registry).
+#[test]
+fn worker_upload_matches_execute_for_unbaselined_and_explicit_via_boards() {
+    // 1. Explicit via net assignment on a baselined board.
+    let (mut s, front, _, pad, _, _) = routed();
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let target = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    s.apply(
+        ADD_VIA,
+        &json!({
+            "at": {"x_nm": -30_000_000, "y_nm": -30_000_000},
+            "target": {"kind": "derived", "anchor": target},
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let assigned_via = view(&s).vias().iter().find(|via| via.net_assignment.is_some()).unwrap().id.to_string();
+    for copper in [pad.as_str(), assigned_via.as_str()] {
+        let params = json!({"bindings":[{"copper":copper,"profile":PROFILE}]});
+        let expected = s.execute(CHECK_WIDTHS, &params);
+        let job = s.prepare_impedance_width_check(&params).unwrap();
+        let (_, _, max_units, _, max_bytes, actual) = run_worker_upload(&job);
+        assert!(max_units <= 32);
+        assert!(max_bytes <= 64 * 1024);
+        assert_eq!(actual, expected);
+    }
+
+    // 2. Unbaselined board relying on live schematic connectivity.
+    let (mut unbaselined, front, _, pad, _, _) = routed();
+    set_profiles(&mut unbaselined, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let mut project = (*unbaselined.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut project.board).baseline = None;
+    unbaselined.open_snapshot(Arc::new(project));
+    assert!(unbaselined.snapshot().unwrap().board.baseline.is_none());
+
+    let params = json!({"bindings":[{"copper":pad,"profile":PROFILE}]});
+    let expected = unbaselined.execute(CHECK_WIDTHS, &params);
+    let job = unbaselined.prepare_impedance_width_check(&params).unwrap();
+    let (_, _, max_units, _, max_bytes, actual) = run_worker_upload(&job);
+    assert!(max_units <= 32);
+    assert!(max_bytes <= 64 * 1024);
+    assert_eq!(actual, expected);
 }
