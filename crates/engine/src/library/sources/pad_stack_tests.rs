@@ -649,6 +649,7 @@ fn footprint_revision_preview_and_apply_pins_and_prunes_pad_stack_templates() {
         "pad-stacks/c200h120-r2.json": c200h120_doc_rev(2, 1_000_000),
         "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_100_000, 2)
     });
+    session.execute(REMOVE, &json!({"source": "update-r2"})).unwrap();
     session.execute(LOAD, &json!({"source": "update-r2", "documents": mismatched_r2})).unwrap();
     assert!(session.execute(PREVIEW_FOOTPRINT_REVISION, &target).unwrap_err().to_string().contains("does not match referenced pad-stack template"));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
@@ -660,6 +661,7 @@ fn footprint_revision_preview_and_apply_pins_and_prunes_pad_stack_templates() {
         "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_000_000),
         "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_000_000, 1)
     });
+    session.execute(REMOVE, &json!({"source": "update-r2"})).unwrap();
     session.execute(LOAD, &json!({"source": "update-r2", "documents": conflicting_r1})).unwrap();
     assert!(session.execute(PREVIEW_FOOTPRINT_REVISION, &target).unwrap_err().to_string().contains("Conflict"));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
@@ -671,6 +673,7 @@ fn footprint_revision_preview_and_apply_pins_and_prunes_pad_stack_templates() {
         "pad-stacks/c200h120-r2.json": c200h120_doc_rev(2, 1_100_000),
         "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_100_000, 2)
     });
+    session.execute(REMOVE, &json!({"source": "update-r2"})).unwrap();
     session.execute(LOAD, &json!({"source": "update-r2", "documents": valid_r2})).unwrap();
     let before_docs = encode_documents(before.clone()).unwrap();
     let preview = session.execute(PREVIEW_FOOTPRINT_REVISION, &target).unwrap();
@@ -781,6 +784,7 @@ fn footprint_revision_preview_and_apply_pins_and_prunes_pad_stack_templates() {
         "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_000_000, 1),
         "parts/demo-res-r2.json": make_part(2, 2)
     });
+    part_session.execute(REMOVE, &json!({"source": "part-v2"})).unwrap();
     part_session.execute(LOAD, &json!({"source": "part-v2", "documents": part_v2_conflict})).unwrap();
     assert!(part_session.execute(PREVIEW_FOOTPRINT_REVISION, &part_target).unwrap_err().to_string().contains("Conflict"));
     assert!(Arc::ptr_eq(&part_before, &part_session.snapshot().unwrap()));
@@ -793,6 +797,7 @@ fn footprint_revision_preview_and_apply_pins_and_prunes_pad_stack_templates() {
         "footprints/header-1x02-r2.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 r2", 2, 2_540_000, 1_100_000, 2),
         "parts/demo-res-r2.json": make_part(2, 2)
     });
+    part_session.execute(REMOVE, &json!({"source": "part-v2"})).unwrap();
     part_session.execute(LOAD, &json!({"source": "part-v2", "documents": part_v2_valid})).unwrap();
     let part_preview = part_session.execute(PREVIEW_FOOTPRINT_REVISION, &part_target).unwrap();
     part_session
@@ -915,6 +920,7 @@ fn prepare_publication_validates_pad_stack_template_links() {
     assert!(err.to_string().contains("Conflicting PadStack"), "unexpected error: {err}");
 
     // Matching template resolved from the loaded session catalog (absent from destination) succeeds.
+    session.execute(REMOVE, &json!({"source": "catalog-conflict"})).unwrap();
     session
         .execute(
             LOAD,
@@ -995,6 +1001,7 @@ fn deleting_component_prunes_orphaned_pad_stack_templates_and_clipboard_prunes_c
         "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_000_000),
         "footprints/header-1x02-r1.json": linked_footprint_doc_rev("header-1x02", "Header 1x02 1.0mm", 1, 2_540_000, 1_000_000, 1)
     });
+    session.execute(REMOVE, &json!({"source": "padstack-demo"})).unwrap();
     session.execute(LOAD, &json!({"source": "padstack-demo", "documents": replacement_docs})).unwrap();
     let rev = session.revision();
     session
