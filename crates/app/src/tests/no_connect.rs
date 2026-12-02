@@ -977,6 +977,19 @@ fn erc_dialog_current_state_lists_the_session_report() {
     }
     assert_eq!(h.query_all_by_label("Remove marker").count(), 1, "only the intentional marker can be removed");
     h.get_by_label("Run again");
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let row_text = "J1 pin 2 · Unconnected pin";
+    let row_rect = h.get_by_label(row_text).rect();
+    h.hover_at(row_rect.center());
+    h.run_steps(3);
+    assert_eq!(
+        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == row_text)).count(),
+        2,
+        "hovering a finding row label shows its full tooltip"
+    );
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), revision);
     click(&mut h, "Close");
@@ -1459,11 +1472,14 @@ fn late_target_erc_project(total_components: usize, late_findings: usize) -> Arc
     const SIDE: usize = 32;
     let publish_one = |lib_name: &str, electrical: ElectricalType| {
         let item = Item::new(Kind::Symbol).unwrap();
-        let mut primitive = item.objects[&1].clone();
-        let Primitive::Pin { electrical_type, .. } = &mut primitive else { panic!("expected starter pin") };
+        let mut pin_one = item.objects[&1].clone();
+        let Primitive::Pin { electrical_type, .. } = &mut pin_one else { panic!("expected starter pin 1") };
         *electrical_type = electrical;
+        let mut pin_two = item.objects[&3].clone();
+        let Primitive::Pin { electrical_type, .. } = &mut pin_two else { panic!("expected starter pin 2") };
+        *electrical_type = ElectricalType::NoConnect;
         let mut editor = pcbcraft_engine::authoring::Session::new(item, false).unwrap();
-        editor.execute(0, Action::Replace { object: 1, primitive }).unwrap();
+        editor.execute(0, Action::ReplaceMany { primitives: std::collections::BTreeMap::from([(1, pin_one), (3, pin_two)]) }).unwrap();
         let manifest = publishing::new_library(lib_name, "Synthetic ERC fixture", "MIT OR Apache-2.0").unwrap();
         let published = publishing::prepare_copy(editor.snapshot(), &manifest).unwrap();
         let item = published.item().clone();
@@ -1543,7 +1559,7 @@ fn erc_dialog_uses_keyed_component_lookups_once_per_report_for_late_targets() {
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
-    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(128).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
 
     crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
@@ -1552,6 +1568,12 @@ fn erc_dialog_uses_keyed_component_lookups_once_per_report_for_late_targets() {
     assert_eq!(status, pcbcraft_engine::erc::Status::Current);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings, check.findings.len()), (0, 256, 256));
+    assert!(!check.truncated, "all 256 late-target findings fit without truncation");
+    assert_eq!(check.findings.first().unwrap().target, no_connect::Target { part: "component-1489".into(), terminal: "1".into() });
+    assert_eq!(check.findings.last().unwrap().target, no_connect::Target { part: "component-1999".into(), terminal: "1".into() });
+    let snapshot = h.state().session.project().unwrap();
+    assert_eq!(snapshot.component_by_id("component-1489").unwrap().reference(), "U745");
+    assert_eq!(snapshot.component_by_id("component-1999").unwrap().reference(), "U1000");
     assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 256, "first report resolves each finding once via keyed lookup");
     h.get_by_label("No-connect markers: 0 · Findings: 256");
     h.get_by_label("Show U745 pin 1");
