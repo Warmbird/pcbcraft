@@ -47,7 +47,7 @@ struct Row {
 /// One row in the shared ERC dialog, covering no-connect and differential-pair findings.
 enum ErcRow<'a> {
     NoConnect(Row),
-    DifferentialPair { pair_name: &'a str, message: &'a str, navigation: Option<(String, Navigation)> },
+    DifferentialPair { pair_name: std::borrow::Cow<'a, str>, message: &'a str, navigation: Option<(String, Navigation)> },
 }
 
 /// Non-blocking, cancellable ERC runner for the live editor.
@@ -444,18 +444,33 @@ impl PcbApp {
             no_connect.map(|report| self.no_connect_rows(report).into_iter().map(ErcRow::NoConnect).collect::<Vec<_>>()).unwrap_or_default();
         if let Some(pairs) = diff_pair {
             rows.extend(pairs.findings.iter().map(|finding| ErcRow::DifferentialPair {
-                pair_name: finding.target.pair_name.as_str(),
+                pair_name: std::borrow::Cow::Borrowed(finding.target.pair_name.as_str()),
                 message: finding.message.as_str(),
                 navigation: None,
             }));
             rows.extend(pairs.polarity_findings.iter().map(|finding| {
                 ErcRow::DifferentialPair {
-                    pair_name: finding.target.pair_name.as_str(),
+                    pair_name: std::borrow::Cow::Borrowed(finding.target.pair_name.as_str()),
                     message: finding.message.as_str(),
                     navigation: finding
                         .appearances
                         .first()
                         .map(|at| (format!("{} pin {}", finding.target.part_reference, finding.target.terminal), Navigation::from(at))),
+                }
+            }));
+            rows.extend(pairs.shared_net_findings.iter().map(|finding| {
+                let mut pair_names = Vec::new();
+                let mut last_pair = None;
+                for membership in &finding.pairs {
+                    if last_pair != Some(membership.pair) {
+                        pair_names.push(membership.pair_name.as_str());
+                        last_pair = Some(membership.pair);
+                    }
+                }
+                ErcRow::DifferentialPair {
+                    pair_name: std::borrow::Cow::Owned(pair_names.join(", ")),
+                    message: finding.message.as_str(),
+                    navigation: None,
                 }
             }));
         }
@@ -502,7 +517,7 @@ impl PcbApp {
             if no_connect.is_some_and(|report| report.truncated) || diff_pair.is_some_and(|report| report.truncated) {
                 let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
-                    + diff_pair.map_or(0, |report| report.findings.len() + report.polarity_findings.len());
+                    + diff_pair.map_or(0, |report| report.findings.len() + report.polarity_findings.len() + report.shared_net_findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             if !pending {

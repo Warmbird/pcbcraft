@@ -911,9 +911,7 @@ mod native {
             }
             let mut session = pcbcraft_engine::Session::default();
             session.apply("project.new", &serde_json::json!({})).unwrap();
-            session
-                .apply(pcbcraft_engine::PLACE_RESISTOR, &serde_json::json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
-                .unwrap();
+            session.apply(pcbcraft_engine::PLACE_RESISTOR, &serde_json::json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
 
             // 1. Cooperative cancellation mid-flight on the real OS thread.
             struct GatedErc {

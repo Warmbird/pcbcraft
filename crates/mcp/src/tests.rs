@@ -675,6 +675,74 @@ fn erc_differential_pair_polarity_swap_is_reported_through_mcp() {
     assert_eq!(rerun["erc_report"]["rules"][1]["total_findings"], 0);
 }
 
+/// MCP's `schematic.run_erc` and `schematic.erc_report` report a net shared by two differential
+/// pairs after a schematic merge without mutating the project, and clear it after undo.
+#[test]
+fn erc_differential_pair_shared_net_is_reported_through_mcp() {
+    use pcbcraft_engine::{
+        erc, net_labels,
+        persistence::{ENTRY_POINT, decode_documents, encode_documents},
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for (index, name) in ["A_P", "A_N", "B_P", "B_N"].iter().enumerate() {
+        s.apply(net_labels::ADD, &json!({"name":name,"style":"local","x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":s.revision()}))
+            .unwrap();
+    }
+    let inspected = s.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (a_p, a_n, b_p, b_n) = (net_id("A_P"), net_id("A_N"), net_id("B_P"), net_id("B_N"));
+    let b_p_label = s.project().unwrap().net_labels().iter().find(|label| label.name == "B_P").unwrap().object_id();
+    let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    entry["schematic_instances"]["net_registry"]["pairs"] = json!([
+        {"id": "00000000-0000-0000-0000-000000009001", "positive": a_p, "negative": a_n, "name": "A"},
+        {"id": "00000000-0000-0000-0000-000000009002", "positive": b_p, "negative": b_n, "name": "B"}
+    ]);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    s.open_snapshot(decode_documents(&docs).unwrap());
+
+    s.apply(net_labels::SET, &json!({"id":b_p_label,"name":"A_P","style":"local","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}))
+        .unwrap();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["total_findings"], 3);
+    let dp_rule = &ran["erc_report"]["rules"][1];
+    assert_eq!(dp_rule["rule"], "differential_pair");
+    assert_eq!(dp_rule["total_findings"], 3);
+    let shared = &dp_rule["result"]["differential_pair_check"]["shared_net_findings"];
+    assert_eq!(shared.as_array().unwrap().len(), 1);
+    let finding = &shared[0];
+    assert_eq!(finding["rule"], "net_in_multiple_pairs");
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["net_name"], "A_P");
+    assert_eq!(finding["pairs"][0]["pair_name"], "A");
+    assert_eq!(finding["pairs"][0]["member"], a_p);
+    assert_eq!(finding["pairs"][1]["pair_name"], "B");
+    assert_eq!(finding["pairs"][1]["member"], b_p);
+    assert_eq!(crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::REPORT,"params":{},"inspect":false})).unwrap(), ran);
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    let stale = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::REPORT,"params":{},"inspect":false})).unwrap();
+    assert_eq!(stale["status"], "stale");
+    let clean = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
+    assert_eq!(clean["erc_report"]["total_findings"], 0);
+}
+
 /// The same public command accepts wire-end identity and returns termination findings even
 /// when callers omit the general inspection payload. No private GUI-only edit is involved.
 #[test]

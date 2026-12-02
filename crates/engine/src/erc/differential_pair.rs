@@ -7,7 +7,7 @@
 
 use crate::{
     Project,
-    nets::{Anchor, AnchorKind, PairMemberResolver, PairMemberStatus},
+    nets::{Anchor, AnchorKind, PairMemberResolver, PairMemberStatus, Retirement, State},
     no_connect::Appearance,
     schematic::DifferentialPolarity,
 };
@@ -122,6 +122,32 @@ pub struct PolarityFinding {
     pub appearances: Vec<Appearance>,
 }
 
+/// One pair's use of a net that more than one pair uses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PairMembership {
+    pub pair: Uuid,
+    pub pair_name: String,
+    pub polarity: MemberPolarity,
+    /// The member identity the pair stores; differs from the shared net after a merge.
+    pub member: Uuid,
+}
+
+/// One net used by two or more differential pairs. The key is `net_in_multiple_pairs/<net>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SharedNetFinding {
+    pub key: String,
+    pub rule: &'static str,
+    pub severity: &'static str,
+    pub message: String,
+    pub net: Uuid,
+    pub net_name: String,
+    /// Every pair using the net, in pair-ID then polarity order.
+    pub pairs: Vec<PairMembership>,
+}
+
+/// The rule id of [`SharedNetFinding`].
+pub const NET_IN_MULTIPLE_PAIRS: &str = "net_in_multiple_pairs";
+
 /// Snapshot-qualified differential-pair ERC report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
@@ -130,6 +156,7 @@ pub struct Report {
     pub total_pairs: usize,
     pub findings: Vec<Finding>,
     pub polarity_findings: Vec<PolarityFinding>,
+    pub shared_net_findings: Vec<SharedNetFinding>,
     pub total_findings: usize,
     pub truncated: bool,
 }
@@ -137,7 +164,7 @@ pub struct Report {
 impl Report {
     /// Total detailed records retained across all differential-pair finding kinds.
     fn retained(&self) -> usize {
-        self.findings.len() + self.polarity_findings.len()
+        self.findings.len() + self.polarity_findings.len() + self.shared_net_findings.len()
     }
 
     /// Count every finding while retaining a bounded detailed prefix for UI and MCP consumers.
@@ -192,6 +219,11 @@ pub(super) struct CheckState {
     pins_by_definition: BTreeMap<usize, MarkedPins>,
     members: VecDeque<MemberScan>,
     appearances: appearances::Collector,
+    /// Memoized merge/resolution continuation targets so converging chains are walked once.
+    current_net_cache: BTreeMap<Uuid, Option<Uuid>>,
+    /// Memberships grouped by resolved current net in canonical `(pair.id, polarity)` order.
+    shared_users: BTreeMap<Uuid, Vec<PairMembership>>,
+
     report: Report,
 }
 
@@ -212,12 +244,15 @@ impl CheckState {
             pins_by_definition: BTreeMap::new(),
             members: VecDeque::new(),
             appearances: appearances::Collector::default(),
+            current_net_cache: BTreeMap::new(),
+            shared_users: BTreeMap::new(),
             report: Report {
                 project: project.id(),
                 revision,
                 total_pairs: pairs.len(),
                 findings: Vec::new(),
                 polarity_findings: Vec::new(),
+                shared_net_findings: Vec::new(),
                 total_findings: 0,
                 truncated: false,
             },
@@ -234,7 +269,7 @@ impl CheckState {
         let pairs = &project.net_registry.pairs;
         for _ in 0..budget.max(1) {
             if self.cursor == pairs.len() {
-                if self.appearances.step(project, &mut self.report.polarity_findings) {
+                if self.appearances.step(project, &mut self.report.polarity_findings) && self.step_shared(project) {
                     return true;
                 }
                 continue;
@@ -258,6 +293,9 @@ impl CheckState {
                 self.record_finding(project, pair, MemberPolarity::Negative, pair.negative, pair.positive, positive, member_state);
             }
             for (side, net, status) in [(MemberPolarity::Positive, pair.positive, positive), (MemberPolarity::Negative, pair.negative, negative)] {
+                if pairs.len() >= 2 {
+                    self.record_shared_membership(project, pair, side, net, status);
+                }
                 if let PairMemberStatus::Active { network, generated_number } = status {
                     self.members.push_back(MemberScan {
                         side,
@@ -276,6 +314,69 @@ impl CheckState {
             }
         }
         false
+    }
+
+    /// Consume one candidate net after ordinary member findings have claimed their detail slots.
+    fn step_shared(&mut self, project: &Project) -> bool {
+        let Some((net, memberships)) = self.shared_users.pop_first() else { return true };
+        if memberships.first().zip(memberships.last()).is_some_and(|(a, b)| a.pair != b.pair)
+            && let PairMemberStatus::Active { network, generated_number } = self.resolver.resolve(project, net)
+        {
+            self.report.total_findings += 1;
+            if self.report.retained() < MAX_FINDINGS {
+                let name = self.resolver.active_name(project, network, generated_number);
+                self.report.shared_net_findings.push(shared_finding(net, &name, memberships));
+            }
+            self.report.truncated = self.report.total_findings > self.report.retained();
+        }
+        self.shared_users.is_empty()
+    }
+
+    /// Record one pair member's resolved current net so nets shared across distinct pairs can be
+    /// reported in canonical `(net, pair, polarity)` order.
+    fn record_shared_membership(
+        &mut self,
+        project: &Project,
+        pair: &crate::nets::Pair,
+        polarity: MemberPolarity,
+        member: Uuid,
+        status: PairMemberStatus,
+    ) {
+        let current = match status {
+            PairMemberStatus::Active { .. } => Some(member),
+            PairMemberStatus::RetiredMerged | PairMemberStatus::RetiredResolution => self.follow_current_net(project, member),
+            PairMemberStatus::RetiredRemoved | PairMemberStatus::Ambiguous | PairMemberStatus::Missing => None,
+        };
+        if let Some(net) = current {
+            self.shared_users.entry(net).or_default().push(PairMembership { pair: pair.id, pair_name: pair.name.clone(), polarity, member });
+        }
+    }
+
+    /// Follow unique merge or ambiguity-resolution successors to an active record.
+    /// Caches traversed identities so converging chains are walked only once.
+    /// A missing or removed retirement, split, or cycle has no target.
+    fn follow_current_net(&mut self, project: &Project, member: Uuid) -> Option<Uuid> {
+        let mut net = member;
+        let mut path = Vec::new();
+        let target = loop {
+            if let Some(&target) = self.current_net_cache.get(&net) {
+                break target;
+            }
+            // Mark an unfinished identity unresolved to also stop cycles.
+            self.current_net_cache.insert(net, None);
+            path.push(net);
+            match project.net_registry.record(net).map(|record| &record.state) {
+                Some(State::Active {}) => break Some(net),
+                Some(State::Retired { reason: Retirement::Merged | Retirement::Resolution, successors, .. }) if successors.len() == 1 => {
+                    net = successors[0];
+                }
+                _ => break None,
+            }
+        };
+        for visited in path {
+            self.current_net_cache.insert(visited, target);
+        }
+        target
     }
 
     /// Gather one anchor, extend one shared definition index, or consume one canonical terminal.
@@ -431,10 +532,28 @@ impl CheckState {
     }
 }
 
-/// Check every declared differential pair in canonical pair-ID order for missing members.
+/// Check every declared differential pair in canonical pair-ID order for missing members, pin-polarity mismatches and shared nets.
 /// Read-only: never mutates the project, promotes nets, or infers pairs from net-name suffixes.
 pub(super) fn check(project: &Project, revision: u64) -> Report {
     let mut state = CheckState::new(project, revision);
     while !state.step(project, 1024) {}
     state.into_report()
+}
+
+/// Build the shared error for a resolved net and its ordered memberships.
+fn shared_finding(net: Uuid, name: &str, pairs: Vec<PairMembership>) -> SharedNetFinding {
+    let uses = pairs.iter().map(|membership| format!("{} ({})", membership.pair_name, membership.polarity.as_str())).collect::<Vec<_>>();
+    let listed = match uses.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => uses.join(""),
+    };
+    SharedNetFinding {
+        key: format!("{NET_IN_MULTIPLE_PAIRS}/{net}"),
+        rule: NET_IN_MULTIPLE_PAIRS,
+        severity: "error",
+        message: format!("Net {name} belongs to more than one differential pair: {listed}."),
+        net,
+        net_name: name.to_owned(),
+        pairs,
+    }
 }

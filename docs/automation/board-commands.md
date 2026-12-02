@@ -164,9 +164,14 @@ rule's `result.differential_pair_check` reports `missing_positive_net` and
 `missing_negative_net` in `findings` when a declared pair member is no longer
 active. It reports `polarity_swapped` in `polarity_findings` when an active
 member reaches a terminal with the opposite [explicit polarity](../libraries/symbol-schema.md#differential-polarity).
-The two arrays share one detail limit; totals include findings beyond that
-limit. The rule never infers pairs or polarity from names. Two runs on one
-revision return identical bytes.
+It reports one `net_in_multiple_pairs` error per current net in
+`shared_net_findings` when two or more pairs use that net, directly or through
+a unique merge or ambiguity-resolution continuation; each entry names the
+current net, pairs and polarities and retains the original member identities,
+while retired members can still carry missing-member errors. Merging members of
+just one pair does not emit `net_in_multiple_pairs`. All three arrays share one
+detail limit; totals include findings beyond that limit. The rule never infers
+pairs or polarity from names. Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or

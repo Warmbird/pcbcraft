@@ -1441,3 +1441,68 @@ fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
     click(&mut h, "Show U1 pin 2");
     assert!(h.state().views.active.schematic.selection.symbols.contains(&symbol_id));
 }
+
+/// The ERC dialog and live MCP report the same shared differential-pair net error when a
+/// schematic edit merges two pairs' members onto one net, and the dialog heading lists each
+/// affected pair once even when one pair contributes both of its members.
+#[test]
+fn erc_dialog_and_live_mcp_show_shared_differential_pair_net() {
+    use pcbcraft_engine::{
+        erc, net_labels,
+        persistence::{ENTRY_POINT, decode_documents, encode_documents},
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for (index, name) in ["A_P", "A_N", "B_P", "B_N"].iter().enumerate() {
+        let rev = app.session.revision();
+        app.run(net_labels::ADD, &json!({"name":name,"style":"local","x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":rev}));
+    }
+    let inspected = app.session.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (a_p, a_n, b_p, b_n) = (net_id("A_P"), net_id("A_N"), net_id("B_P"), net_id("B_N"));
+    let label_id = |name: &str| app.session.project().unwrap().net_labels().iter().find(|label| label.name == name).unwrap().object_id();
+    let a_n_label = label_id("A_N");
+    let b_p_label = label_id("B_P");
+    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    entry["schematic_instances"]["net_registry"]["pairs"] = json!([
+        {"id": "00000000-0000-0000-0000-000000009001", "positive": a_p, "negative": a_n, "name": "A"},
+        {"id": "00000000-0000-0000-0000-000000009002", "positive": b_p, "negative": b_n, "name": "B"}
+    ]);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    app.session.open_snapshot(decode_documents(&docs).unwrap());
+
+    // Merge B_P onto A_P, then also A_N onto A_P so pair A contributes both members.
+    let rev = app.session.revision();
+    app.run(net_labels::SET, &json!({"id":b_p_label,"name":"A_P","style":"local","x_nm":50_800_000,"y_nm":0,"expected_revision":rev}));
+    let rev = app.session.revision();
+    app.run(net_labels::SET, &json!({"id":a_n_label,"name":"A_P","style":"local","x_nm":25_400_000,"y_nm":0,"expected_revision":rev}));
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let revision = h.state().session.revision();
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins, Differential pairs"));
+    h.get_by_label("No-connect markers: 0 · Findings: 4");
+    h.get_by_label("Differential pair A, B · Error");
+    h.get_by_label("Net A_P belongs to more than one differential pair: A (positive), A (negative) and B (positive).");
+
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    let ctx = egui::Context::default();
+    let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
+}

@@ -1280,3 +1280,401 @@ fn polarity_findings_share_max_findings_bound_and_deterministic_order() {
     assert!(dp.truncated);
     assert!(dp.findings.windows(2).all(|w| { (w[0].target.pair, w[0].target.missing_polarity) < (w[1].target.pair, w[1].target.missing_polarity) }));
 }
+
+/// Add a local net label named `name` and return its persistent net identity.
+fn add_net(s: &mut Session, name: &str, x_nm: i64) -> Uuid {
+    s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    net_id_named(s.project().unwrap(), name)
+}
+
+/// Done test: one net used by pairs A and B is one `net_in_multiple_pairs` error naming the net
+/// and both pairs; the run is read-only and a project where each net has one pair is clean.
+#[test]
+fn one_net_in_pairs_a_and_b_reports_one_error() {
+    let (mut s, usb, _, _) = usb_pair_fixture();
+    let other = add_net(&mut s, "OTHER", 50_800_000);
+    let a = Pair { id: Uuid::from_u128(9001), name: "A".into(), ..usb.clone() };
+    let b = Pair { id: Uuid::from_u128(9002), positive: usb.positive, negative: other, name: "B".into(), state: PairState::Active {} };
+    let mut project = s.project().unwrap().clone();
+    Arc::make_mut(&mut project.net_registry).pairs = Arc::new(vec![Arc::new(a.clone()), Arc::new(b.clone())]);
+    // Direct duplicate membership is rejected by the native registry. Check the rule on the
+    // in-memory input; a valid-session path through a real topology edit is tested below.
+    assert_eq!(project.net_registry.validate_pairs(), Err("A net may belong to at most one differential pair.".into()));
+    let report = run(&project, s.revision());
+    assert_eq!(report.total_findings, 1, "{report:?}");
+    let dp = report.differential_pair().unwrap();
+    assert_eq!((dp.total_findings, dp.truncated), (1, false));
+    assert!(dp.findings.is_empty() && dp.polarity_findings.is_empty());
+    let finding = &dp.shared_net_findings[0];
+    assert_eq!(finding.rule, crate::erc::differential_pair::NET_IN_MULTIPLE_PAIRS);
+    assert_eq!(finding.severity, "error");
+    assert_eq!(finding.key, format!("net_in_multiple_pairs/{}", usb.positive));
+    assert_eq!(finding.net, usb.positive);
+    assert_eq!(finding.net_name, "USB_P");
+    assert_eq!(
+        finding.pairs.iter().map(|m| (m.pair, m.pair_name.as_str(), m.polarity, m.member)).collect::<Vec<_>>(),
+        [(a.id, "A", MemberPolarity::Positive, usb.positive), (b.id, "B", MemberPolarity::Positive, usb.positive),]
+    );
+    assert_eq!(finding.message, "Net USB_P belongs to more than one differential pair: A (positive) and B (positive).");
+    assert_eq!(serde_json::to_value(&report).unwrap(), serde_json::to_value(run(&project, s.revision())).unwrap());
+
+    // Each net in one pair: clean.
+    let spare = add_net(&mut s, "SPARE", 76_200_000);
+    let mut project = s.project().unwrap().clone();
+    let b = Pair { positive: spare, ..b };
+    Arc::make_mut(&mut project.net_registry).pairs = Arc::new(vec![Arc::new(a), Arc::new(b)]);
+    assert_eq!(run(&project, s.revision()).differential_pair().unwrap().total_findings, 0);
+}
+
+/// A schematic edit merges two distinct pair members into a fresh net. ERC names the new net
+/// once, preserves the two original member identities, matches incremental `CheckJob`
+/// byte-for-byte, and leaves project state and history alone.
+#[test]
+fn a_member_merged_into_another_pairs_net_reports_the_shared_net() {
+    let (mut s, usb, _, _) = usb_pair_fixture();
+    let b_p = add_net(&mut s, "B_P", 50_800_000);
+    let b_n = add_net(&mut s, "B_N", 76_200_000);
+    let b = Pair { id: Uuid::from_u128(9100), positive: b_p, negative: b_n, name: "B".into(), state: PairState::Active {} };
+    let mut project = s.project().unwrap().clone();
+    let b_label = project.net_labels().iter().find(|label| label.name == "B_P").unwrap().object_id();
+    Arc::make_mut(&mut Arc::make_mut(&mut project.net_registry).pairs).push(Arc::new(b.clone()));
+    s.change(project).unwrap();
+    assert_eq!(s.execute(RUN, &json!({})).unwrap()["erc_report"]["total_findings"], 0);
+
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id":b_label,"name":"USB_P","style":"local","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let before = s.snapshot().unwrap();
+    let bytes = encode_documents(before.clone()).unwrap();
+    let revision = s.revision();
+    let registry = &before.net_registry;
+    let State::Retired { reason: Retirement::Merged, successors, .. } = &registry.record(b_p).unwrap().state else {
+        panic!("expected the label edit to merge both positive members");
+    };
+    let [merged] = successors.as_slice() else { panic!("a merge has one successor") };
+    assert!(![usb.positive, b_p].contains(merged));
+
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap(), ran);
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    let (report, _) = s.erc_report().unwrap();
+    let mut job = s.prepare_erc_job(&json!({})).unwrap();
+    let mut steps = 0usize;
+    while !job.step(1) {
+        steps += 1;
+        assert!(steps < 64);
+    }
+    let job_report = job.take_report().unwrap();
+    assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&*report).unwrap());
+    let dp = report.differential_pair().unwrap();
+    assert_eq!(dp.total_findings, 3, "{dp:?}");
+    assert_eq!(dp.findings.len(), 2);
+    assert!(dp.findings.iter().all(|finding| finding.rule == "missing_positive_net"));
+    assert_eq!(dp.shared_net_findings.len(), 1);
+    let finding = &dp.shared_net_findings[0];
+    assert_eq!((finding.net, finding.net_name.as_str()), (*merged, "USB_P"));
+    assert_eq!(finding.pairs.iter().map(|m| (m.pair, m.member)).collect::<Vec<_>>(), [(usb.id, usb.positive), (b.id, b_p)]);
+    assert_eq!(ran["erc_report"]["rules"][1]["result"]["differential_pair_check"]["shared_net_findings"][0], json!(finding));
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
+    assert_eq!(s.execute(RUN, &json!({})).unwrap()["erc_report"]["total_findings"], 0);
+}
+
+/// Edge cases for `net_in_multiple_pairs`:
+/// - merging positive and negative of ONE pair does not emit a shared-net error;
+/// - a multi-hop merge chain across three pairs (with one pair contributing both members)
+///   reports one finding in canonical `(pair, polarity)` order;
+/// - deleting the merged net clears the shared-net finding;
+/// - cycles terminate cleanly without findings, and `Retirement::Resolution` follows its unique successor.
+#[test]
+fn shared_net_edge_cases_single_pair_multihop_removed_resolution_and_cycle() {
+    // 1. Merging both members of just ONE pair must not produce a shared-net error.
+    {
+        let (mut s, _, _, neg_label) = usb_pair_fixture();
+        s.apply(
+            crate::net_labels::SET,
+            &json!({"id":neg_label,"name":"USB_P","style":"local","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let report = run(s.project().unwrap(), s.revision());
+        let dp = report.differential_pair().unwrap();
+        assert!(dp.shared_net_findings.is_empty(), "{dp:?}");
+        assert_eq!(dp.findings.len(), 2);
+        assert_eq!(dp.total_findings, 2);
+    }
+
+    // 2. Multi-hop merge chain + 3 distinct pairs (USB contributes both + and -).
+    let (mut s, usb, _, usb_neg_label) = usb_pair_fixture();
+    let b_p = add_net(&mut s, "B_P", 50_800_000);
+    let b_n = add_net(&mut s, "B_N", 76_200_000);
+    let c_p = add_net(&mut s, "C_P", 101_600_000);
+    let c_n = add_net(&mut s, "C_N", 127_000_000);
+    let b = Pair { id: Uuid::from_u128(9100), positive: b_p, negative: b_n, name: "B".into(), state: PairState::Active {} };
+    let c = Pair { id: Uuid::from_u128(9200), positive: c_p, negative: c_n, name: "C".into(), state: PairState::Active {} };
+    let mut project = s.project().unwrap().clone();
+    let label_id = |name: &str| project.net_labels().iter().find(|label| label.name == name).unwrap().object_id();
+    let b_p_label = label_id("B_P");
+    let c_n_label = label_id("C_N");
+    Arc::make_mut(&mut Arc::make_mut(&mut project.net_registry).pairs).extend([Arc::new(b.clone()), Arc::new(c.clone())]);
+    s.change(project).unwrap();
+
+    // Hop 1: B_P -> USB_P (merges USB_P + B_P -> M1).
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id":b_p_label,"name":"USB_P","style":"local","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    // Hop 2: USB_N -> USB_P (merges M1 + USB_N -> M2; USB now contributes both + and -).
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id":usb_neg_label,"name":"USB_P","style":"local","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    // Hop 3: C_N -> USB_P (merges M2 + C_N -> M3).
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id":c_n_label,"name":"USB_P","style":"local","x_nm":127_000_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let live_usb_p = net_id_named(s.project().unwrap(), "USB_P");
+    let dp = run(s.project().unwrap(), s.revision()).differential_pair().unwrap().clone();
+    assert_eq!(dp.shared_net_findings.len(), 1, "{dp:?}");
+    let finding = &dp.shared_net_findings[0];
+    assert_eq!((finding.net, finding.net_name.as_str()), (live_usb_p, "USB_P"));
+    assert_eq!(
+        finding.pairs.iter().map(|m| (m.pair, m.pair_name.as_str(), m.polarity, m.member)).collect::<Vec<_>>(),
+        [
+            (usb.id, "USB", MemberPolarity::Positive, usb.positive),
+            (usb.id, "USB", MemberPolarity::Negative, usb.negative),
+            (b.id, "B", MemberPolarity::Positive, b_p),
+            (c.id, "C", MemberPolarity::Negative, c_n),
+        ]
+    );
+    assert_eq!(
+        finding.message,
+        "Net USB_P belongs to more than one differential pair: USB (positive), USB (negative), B (positive) and C (negative)."
+    );
+
+    // 3. Removing every label of the merged net retires it: no shared-net error for a dead net.
+    let usb_p_labels: Vec<_> =
+        s.project().unwrap().net_labels().iter().filter(|label| label.name == "USB_P").map(|label| label.object_id()).collect();
+    for id in usb_p_labels {
+        s.apply(crate::net_labels::DELETE, &json!({"id":id,"expected_revision":s.revision()})).unwrap();
+    }
+    let after_delete = run(s.project().unwrap(), s.revision());
+    assert!(after_delete.differential_pair().unwrap().shared_net_findings.is_empty());
+
+    // 4. Synthetic merge cycle terminates cleanly; Retirement::Resolution follows its unique successor.
+    let (mut s2, pair_a, _, _) = usb_pair_fixture();
+    let extra = add_net(&mut s2, "EXTRA", 50_800_000);
+    let spare2 = add_net(&mut s2, "SPARE2", 76_200_000);
+    let mut cyclic = s2.project().unwrap().clone();
+    let template = cyclic.net_registry.record(pair_a.positive).unwrap().clone();
+    let snapshot = crate::board::update::capture_source(&cyclic).unwrap();
+    let cyc_x = Uuid::from_u128(99_001);
+    let cyc_y = Uuid::from_u128(99_002);
+    let res_branch = Uuid::from_u128(99_003);
+    let reg = Arc::make_mut(&mut cyclic.net_registry);
+    reg.records.push(Record {
+        id: cyc_x,
+        state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Merged, successors: vec![cyc_y] },
+        ..template.clone()
+    });
+    reg.records.push(Record {
+        id: cyc_y,
+        state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Merged, successors: vec![cyc_x] },
+        ..template.clone()
+    });
+    reg.records.push(Record {
+        id: res_branch,
+        state: State::Retired { snapshot, reason: Retirement::Resolution, successors: vec![pair_a.positive] },
+        ..template
+    });
+    reg.records.sort_by_key(|record| record.id);
+    let pair_cyc1 = Pair { id: Uuid::from_u128(9301), positive: cyc_x, negative: extra, name: "CYC1".into(), state: PairState::Active {} };
+    let pair_cyc2 = Pair { id: Uuid::from_u128(9302), positive: cyc_y, negative: spare2, name: "CYC2".into(), state: PairState::Active {} };
+    let pair_res = Pair { id: Uuid::from_u128(9303), positive: res_branch, negative: extra, name: "RES".into(), state: PairState::Active {} };
+    Arc::make_mut(&mut cyclic.net_registry).pairs = Arc::new(vec![Arc::new(pair_cyc1), Arc::new(pair_cyc2)]);
+    let cyc_dp = run(&cyclic, s2.revision()).differential_pair().unwrap().clone();
+    assert!(cyc_dp.shared_net_findings.is_empty(), "{cyc_dp:?}");
+
+    // Resolution continuation: pair_res.positive (retired_resolution -> pair_a.positive) shares pair_a.positive with pair_a.
+    Arc::make_mut(&mut cyclic.net_registry).pairs = Arc::new(vec![Arc::new(pair_a.clone()), Arc::new(pair_res)]);
+    let res_dp = run(&cyclic, s2.revision()).differential_pair().unwrap().clone();
+    assert_eq!(res_dp.shared_net_findings.len(), 1, "{res_dp:?}");
+    assert_eq!(res_dp.shared_net_findings[0].net, pair_a.positive);
+    assert_eq!(
+        res_dp.shared_net_findings[0].pairs.iter().map(|m| (m.pair_name.as_str(), m.member)).collect::<Vec<_>>(),
+        [("USB", pair_a.positive), ("RES", res_branch)]
+    );
+}
+
+/// Shared-net findings share the `MAX_FINDINGS` cap with missing-member findings, sort
+/// canonically by net UUID, match incremental `CheckJob` byte-for-byte, and serialize to
+/// identical bytes across runs.
+#[test]
+fn shared_net_findings_share_max_findings_bound_and_deterministic_order() {
+    let (mut s, usb, _, neg_label) = usb_pair_fixture();
+    let sh0 = add_net(&mut s, "SH_0", 50_800_000);
+    let sh1 = add_net(&mut s, "SH_1", 76_200_000);
+    let sh2 = add_net(&mut s, "SH_2", 101_600_000);
+    let sh3 = add_net(&mut s, "SH_3", 127_000_000);
+    // Retire usb.negative so we have a valid retired template record.
+    s.apply(crate::net_labels::DELETE, &json!({"id":neg_label,"expected_revision":s.revision()})).unwrap();
+
+    let mut next = s.project().unwrap().clone();
+    let registry = Arc::make_mut(&mut next.net_registry);
+    let retired_template = registry.record(usb.negative).unwrap().clone();
+    let pairs = Arc::make_mut(&mut registry.pairs);
+    pairs.clear();
+
+    // 127 pairs with 2 retired members each => 254 missing-member findings.
+    let retired_pair_count = (MAX_FINDINGS - 2) / 2;
+    for index in 0..retired_pair_count {
+        let positive = Uuid::from_u128(60_000 + (index * 2) as u128);
+        let negative = Uuid::from_u128(60_001 + (index * 2) as u128);
+        for (offset, id) in [(0, positive), (1, negative)] {
+            registry.records.push(Record { id, generated_number: Some(200 + (index * 2) as u32 + offset), ..retired_template.clone() });
+        }
+        pairs.push(Arc::new(Pair {
+            id: Uuid::from_u128(80_000 + index as u128),
+            positive,
+            negative,
+            name: format!("RET_{index:03}"),
+            state: PairState::Active {},
+        }));
+    }
+    // 4 shared positive nets plus shared negative `usb.positive` across 8 active pairs => 5 shared-net
+    // findings; total = 254 + 5 = 259, so only 2 shared-net findings fit in the shared MAX_FINDINGS = 256 cap.
+    let shared_nets = [sh0, sh1, sh2, sh3];
+    for (index, &net) in shared_nets.iter().enumerate() {
+        for dup in 0..2 {
+            pairs.push(Arc::new(Pair {
+                id: Uuid::from_u128(90_000 + (index * 2 + dup) as u128),
+                positive: net,
+                negative: usb.positive,
+                name: format!("SH_{index}_{dup}"),
+                state: PairState::Active {},
+            }));
+        }
+    }
+    registry.records.sort_by_key(|record| record.id);
+    pairs.sort_by_key(|pair| pair.id);
+
+    let first = run(&next, s.revision());
+    let second = run(&next, s.revision());
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    let dp = first.differential_pair().unwrap();
+    assert_eq!(dp.findings.len(), MAX_FINDINGS - 2);
+    assert_eq!(dp.shared_net_findings.len(), 2);
+    assert_eq!(dp.findings.len() + dp.polarity_findings.len() + dp.shared_net_findings.len(), MAX_FINDINGS);
+    assert_eq!(dp.total_findings, (MAX_FINDINGS - 2) + 5);
+    assert!(dp.truncated);
+    let mut expected_nets = vec![usb.positive, sh0, sh1, sh2, sh3];
+    expected_nets.sort();
+    assert_eq!(dp.shared_net_findings.iter().map(|f| f.net).collect::<Vec<_>>(), expected_nets[..2]);
+
+    let mut job_session = Session::default();
+    job_session.open_snapshot(Arc::new(next));
+    let mut job = job_session.prepare_erc_job(&json!({})).unwrap();
+    let mut steps = 0usize;
+    while !job.step(32) {
+        steps += 1;
+        assert!(steps < 64);
+    }
+    let job_report = job.take_report().unwrap();
+    let expected_job = run(job_session.project().unwrap(), job_session.revision());
+    assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&expected_job).unwrap());
+}
+
+/// Full native-limit scale proof for shared-net merge chains: 2,048 pairs / 4,096 records where a
+/// 2,047-hop merge chain converges onto one active net walks each node once (memoized O(P log R),
+/// never O(P^2)), avoids linear interface scans, and matches bounded `CheckJob` stepping.
+#[test]
+fn shared_net_full_registry_merge_chain_and_check_job_avoid_nested_scans() {
+    let (base, pair, _, _) = usb_pair_fixture();
+    let mut full = base.project().unwrap().clone();
+    let snapshot = crate::board::update::capture_source(&full).unwrap();
+    let active_template = full.net_registry.record(pair.positive).unwrap().clone();
+    let retired_template = full.net_registry.record(pair.negative).unwrap().clone();
+    let registry = Arc::make_mut(&mut full.net_registry);
+    registry.records.clear();
+    let mut pairs = Vec::with_capacity(crate::nets::MAX_PAIRS);
+    for index in 0..crate::nets::MAX_PAIRS {
+        let positive = Uuid::from_u128(300_000 + (index * 2) as u128);
+        let negative = Uuid::from_u128(300_001 + (index * 2) as u128);
+        let pos_state = if index == 0 {
+            State::Active {}
+        } else {
+            let prev = Uuid::from_u128(300_000 + ((index - 1) * 2) as u128);
+            State::Retired { snapshot: snapshot.clone(), reason: Retirement::Merged, successors: vec![prev] }
+        };
+        registry.records.push(Record {
+            id: positive,
+            generated_number: Some(1 + (index * 2) as u32),
+            state: pos_state,
+            ..(if index == 0 { active_template.clone() } else { retired_template.clone() })
+        });
+        registry.records.push(Record {
+            id: negative,
+            generated_number: Some(2 + (index * 2) as u32),
+            state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
+            ..retired_template.clone()
+        });
+        pairs.push(Arc::new(Pair {
+            id: Uuid::from_u128(400_000 + index as u128),
+            positive,
+            negative,
+            name: format!("CHAIN_{index:04}"),
+            state: PairState::Active {},
+        }));
+    }
+    registry.records.sort_by_key(|r| r.id);
+    registry.pairs = Arc::new(pairs);
+    full.net_registry.validate_pairs().unwrap();
+
+    crate::schematic::wiring::reset_linear_interface_visits();
+    crate::nets::reset_record_lookup_comparisons();
+    let started = std::time::Instant::now();
+    let sync_report = run(&full, 9);
+    eprintln!("ERC_TIMING shared_chain_2048_pairs_4096_records_ms={:.3}", started.elapsed().as_secs_f64() * 1e3);
+    assert_eq!(crate::schematic::wiring::linear_interface_visits(), 0);
+    let comparisons = crate::nets::record_lookup_comparisons();
+    // Memoized chain walk + binary search: <= ~6,145 lookups * 13 comparisons (~80k), vs >25M unmemoized.
+    assert!(comparisons > 0 && comparisons <= 100_000, "expected memoized O(P log R) lookups, got {comparisons}");
+    let dp = sync_report.differential_pair().unwrap();
+    assert_eq!(dp.total_pairs, crate::nets::MAX_PAIRS);
+    // 2,047 retired positives + 2,048 retired negatives + 1 shared-net finding = 4,096.
+    assert_eq!(dp.total_findings, crate::nets::MAX_PAIRS * 2);
+    assert_eq!(dp.findings.len(), MAX_FINDINGS);
+    assert!(dp.truncated);
+
+    // Bounded CheckJob stepping matches `erc::run` byte-for-byte with zero linear interface scans.
+    let mut job_session = Session::default();
+    job_session.open_snapshot(Arc::new(full));
+    crate::schematic::wiring::reset_linear_interface_visits();
+    let mut job = job_session.prepare_erc_job(&json!({})).unwrap();
+    let mut steps = 0usize;
+    let mut longest = std::time::Duration::ZERO;
+    loop {
+        let step_start = std::time::Instant::now();
+        let finished = job.step(64);
+        longest = longest.max(step_start.elapsed());
+        if finished {
+            break;
+        }
+        steps += 1;
+        assert!(steps < 256);
+    }
+    eprintln!("ERC_TIMING shared_chain_job_longest_step_ms={:.3} steps={steps}", longest.as_secs_f64() * 1e3);
+    assert_eq!(crate::schematic::wiring::linear_interface_visits(), 0);
+    let job_report = job.take_report().unwrap();
+    let expected = run(job_session.project().unwrap(), job_session.revision());
+    assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&expected).unwrap());
+}

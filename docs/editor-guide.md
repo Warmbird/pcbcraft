@@ -304,8 +304,9 @@ dialog) stops it. A check whose schematic changed, was closed or reopened, or th
 MCP can read the same report while the dialog is open. Registered rules cover
 intentional no-connects, missing members of explicit differential pairs, and
 mismatches against explicit symbol-pin polarity. You can navigate from a polarity
-finding to the pin. The check does not yet cover shared-net pairs, type conflicts
-or power drivers.
+finding to the pin. If different pairs' members merge onto one net, the report
+lists that net once and names the pairs that share it. Type conflicts and power
+drivers are not checked yet.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires

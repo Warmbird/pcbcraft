@@ -215,13 +215,19 @@ impl PairMemberResolver {
         Self { graph: GraphState::Unstarted }
     }
 
-    /// Whether any declared pair references a currently active registry record that needs graph
-    /// verification; retired/ambiguous/missing records resolve directly from `net_registry`.
+    /// Whether any declared pair references a currently active registry record (or, with two or
+    /// more pairs, a unique merge/resolution continuation) that needs graph verification;
+    /// removed/ambiguous/missing records resolve directly from `net_registry`.
     pub(crate) fn has_active_pair_member(project: &crate::Project) -> bool {
+        let check_continuations = project.net_registry.pairs.len() >= 2;
         project.net_registry.pairs.iter().any(|pair| {
-            [pair.positive, pair.negative]
-                .into_iter()
-                .any(|member| matches!(project.net_registry.record(member).map(|record| &record.state), Some(super::State::Active {})))
+            [pair.positive, pair.negative].into_iter().any(|member| match project.net_registry.record(member).map(|record| &record.state) {
+                Some(super::State::Active {}) => true,
+                Some(super::State::Retired { reason: super::Retirement::Merged | super::Retirement::Resolution, successors, .. }) => {
+                    check_continuations && successors.len() == 1
+                }
+                _ => false,
+            })
         })
     }
 
@@ -256,9 +262,7 @@ impl PairMemberResolver {
         match self.graph {
             GraphState::Ready(_) => {}
             GraphState::Unstarted => self.graph = GraphState::Ready(super::graph::Graph::build(project).ok()),
-            GraphState::Building(_) => {
-                while !self.step_graph(project, 1024) {}
-            }
+            GraphState::Building(_) => while !self.step_graph(project, 1024) {},
         }
     }
 

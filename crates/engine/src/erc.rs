@@ -55,7 +55,7 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
-/// Check declared differential pairs for missing members and pin-polarity swaps without editing project state.
+/// Check declared differential pairs for missing members, pin-polarity swaps, and shared nets without editing project state.
 fn differential_pair_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::DifferentialPairCheck(differential_pair::check(project, revision))
 }
