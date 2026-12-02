@@ -18,6 +18,7 @@ use pcbcraft_engine::{
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
+    edits::EditSource,
     error_codes::ErrorCode,
     library::sources::{FootprintRevisionJob, PreparedFootprintRevision},
 };
@@ -35,6 +36,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 const MAX_PEERS: usize = 4;
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 /// One editor window's local endpoint. Dropping it revokes the port and credential.
 pub(super) struct LiveControl {
@@ -42,10 +44,14 @@ pub(super) struct LiveControl {
     token: Arc<Token>,
     requests: Receiver<Request>,
     stop: Arc<AtomicBool>,
-    /// The current request generation ([`Self::next_generation`]); each request is stamped with
-    /// it when it authenticates.
-    generation: Arc<AtomicU64>,
+    identity: Arc<RequestIdentity>,
     worker: Thread,
+}
+
+/// Host-assigned stamps copied into a request only after it authenticates.
+struct RequestIdentity {
+    session: AtomicU64,
+    generation: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +122,8 @@ pub(super) struct Request {
     reply: SyncSender<Value>,
     /// The endpoint's generation when the request authenticated.
     generation: u64,
+    /// Nonsecret endpoint identity assigned by the host, never by the peer.
+    session_id: u64,
     authority: Arc<RequestAuthority>,
 }
 
@@ -139,6 +147,11 @@ impl Request {
     /// The endpoint's generation when this request arrived, for [`LiveControl::current`].
     pub(super) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Identify the authenticated endpoint in project undo history without exposing its token.
+    pub(super) fn edit_source(&self, assistant: bool) -> EditSource {
+        if assistant { EditSource::Assistant(self.session_id) } else { EditSource::Mcp(self.session_id) }
     }
 
     /// Whether the peer has given up waiting, so an answer would be dropped.
@@ -196,28 +209,35 @@ impl LiveControl {
         let stop = Arc::new(AtomicBool::new(false));
         let (send, requests) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
-        let generation = Arc::new(AtomicU64::new(0));
+        let identity =
+            Arc::new(RequestIdentity { session: AtomicU64::new(NEXT_SESSION.fetch_add(1, Ordering::Relaxed)), generation: AtomicU64::new(0) });
         let worker_token = Arc::clone(&token);
         let worker_stop = Arc::clone(&stop);
-        let worker_generation = Arc::clone(&generation);
+        let worker_identity = Arc::clone(&identity);
         let worker = thread::Builder::new().name("pcbcraft-live-mcp".to_owned()).spawn(move || {
-            listen(listener, &worker_token, &worker_stop, &worker_generation, &send, &ctx, wait);
+            listen(listener, &worker_token, &worker_stop, &worker_identity, &send, &ctx, wait);
             drop(send);
             ctx.request_repaint();
         })?;
-        Ok(Self { port, token, requests, stop, generation, worker: worker.thread().clone() })
+        Ok(Self { port, token, requests, stop, identity, worker: worker.thread().clone() })
     }
 
     /// Start a new request generation, revoking every request that arrived before: the chat
     /// calls it when a reply starts, stops or the chat resets, so a request belonging to an
     /// earlier turn never runs in a later one, however it was delayed on its way.
     pub(super) fn next_generation(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        self.identity.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Give the next Assistant conversation a distinct label. The chat has already closed its
+    /// current turn; it will advance the generation again before accepting any new requests.
+    pub(super) fn renew_history_session(&self) {
+        self.identity.session.store(NEXT_SESSION.fetch_add(1, Ordering::Relaxed), Ordering::Release);
     }
 
     /// The current request generation.
     pub(super) fn current(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.identity.generation.load(Ordering::Acquire)
     }
 
     /// Retain revocation identity for queued input even if a replacement listener reuses its port.
@@ -618,6 +638,7 @@ impl PcbApp {
                     })
                 })
             };
+            self.session.attribute_edit(revision, request.edit_source(chat));
             if self.session.revision() != revision {
                 self.views.sync(&self.session);
                 let title = pcbcraft_engine::command(command).map_or("Edit", |c| c.title);
@@ -747,6 +768,7 @@ impl PcbApp {
                 self.session.commit_package_completion(prepared).map_err(Failure::from)
             })
         };
+        self.session.attribute_edit(revision, request.edit_source(chat));
         if self.session.revision() != revision {
             self.views.sync(&self.session);
             let title = pcbcraft_engine::command(pcbcraft_engine::COMPLETE_PACKAGES).map_or("Edit", |c| c.title);
@@ -832,6 +854,7 @@ impl PcbApp {
         }
         let revision = self.session.revision();
         let result = request.dispatch(self, ctx);
+        self.session.attribute_edit(revision, request.edit_source(true));
         if let Some(owner) = self.assistant.automation_owner(request.generation()) {
             self.automation.authorize(owner);
         }
@@ -955,7 +978,7 @@ fn listen(
     listener: Listener,
     token: &Token,
     stop: &AtomicBool,
-    generation: &AtomicU64,
+    identity: &RequestIdentity,
     send: &SyncSender<Request>,
     ctx: &egui::Context,
     wait: Duration,
@@ -979,7 +1002,7 @@ fn listen(
                     _ => break,
                 },
             };
-            match thread::Builder::new().spawn_scoped(scope, move || serve_peer(peer, token, stop, generation, send, ctx, wait)) {
+            match thread::Builder::new().spawn_scoped(scope, move || serve_peer(peer, token, stop, identity, send, ctx, wait)) {
                 Ok(worker) => workers.push(worker),
                 Err(_) => thread::park_timeout(ACCEPT_POLL),
             }
@@ -997,7 +1020,7 @@ fn serve_peer(
     peer: AcceptedPeer,
     token: &Token,
     stop: &AtomicBool,
-    generation: &AtomicU64,
+    identity: &RequestIdentity,
     send: &SyncSender<Request>,
     ctx: &egui::Context,
     wait: Duration,
@@ -1018,9 +1041,10 @@ fn serve_peer(
     let (reply, response) = mpsc::sync_channel(1);
     let deadline = Instant::now() + wait;
     // Stamped once authenticated: a request belongs to the generation it arrived in.
-    let generation = generation.load(Ordering::Acquire);
+    let generation = identity.generation.load(Ordering::Acquire);
+    let session_id = identity.session.load(Ordering::Acquire);
     let authority = Arc::new(RequestAuthority::default());
-    if send.try_send(Request { body, deadline, reply, generation, authority: authority.clone() }).is_err() {
+    if send.try_send(Request { body, deadline, reply, generation, session_id, authority: authority.clone() }).is_err() {
         let _ = peer.send(&json!({"error": "The PCBCraft editor is busy", "code": ErrorCode::Busy.as_str(), "details": {}}));
         return;
     }
@@ -1118,6 +1142,7 @@ mod tests {
                 deadline,
                 reply,
                 generation: 0,
+                session_id: 42,
                 authority,
             };
             let result = request.dispatch(app, &ctx);
@@ -1163,6 +1188,76 @@ mod tests {
         let response = client.receive(4096)?.unwrap();
         assert_eq!(response["code"], "invalid_request");
         assert_eq!(endpoint.requests.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
+        Ok(())
+    }
+
+    /// Live edits have the authenticated endpoint's label in the undo list; no-op and invalid
+    /// requests leave the list alone, and an Undo/Redo round trip retains the original label.
+    #[test]
+    fn live_agent_session_appears_in_undo_history() -> io::Result<()> {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({"name":"Fixture"})).unwrap();
+        app.live_control = Some(LiveControl::start(&ctx)?);
+        let call = |app: &mut PcbApp, name: &str| -> io::Result<(Value, EditSource)> {
+            let live = app.live_control.as_mut().unwrap();
+            let timeout = IO_TIMEOUT / 2;
+            let body = json!({"method":"engine.execute","session":"Untrusted","params":{"command":"project.rename","params":{"name":name}}});
+            let mut client = Connection::connect(live.port, &live.token, body, timeout)?;
+            let request = live.requests.recv_timeout(timeout).unwrap();
+            let source = request.edit_source(false);
+            let (send, receive) = mpsc::sync_channel(1);
+            send.try_send(request).unwrap();
+            // Keep the listener's receiver connected across all three requests.
+            let listener_requests = std::mem::replace(&mut live.requests, receive);
+            app.poll_live_control(&ctx);
+            app.live_control.as_mut().unwrap().requests = listener_requests;
+            Ok((client.receive(16 << 20)?.unwrap(), source))
+        };
+        let (result, source) = call(&mut app, "From MCP")?;
+        assert!(result.get("result").is_some(), "{result}");
+        let EditSource::Mcp(id) = source else {
+            panic!("expected MCP edit source, got {source:?}");
+        };
+        let label = app.session.undo_labels().next().unwrap();
+        assert_eq!(crate::undo_history_label(label), format!("Rename Project — MCP session {id}"));
+        assert_eq!(app.session.undo_labels().count(), 2);
+        assert!(call(&mut app, "From MCP")?.0.get("result").is_some());
+        assert_eq!(call(&mut app, "")?.0["code"], "invalid_params");
+        assert_eq!(app.session.undo_labels().count(), 2);
+        app.run("edit.undo", &Value::Null);
+        assert_eq!(app.session.project().unwrap().name, "Fixture");
+        assert!(app.session.undo_labels().all(|entry| entry.source.is_none()));
+        app.run("edit.redo", &Value::Null);
+        assert_eq!(app.session.project().unwrap().name, "From MCP");
+        assert_eq!(app.session.undo_labels().next(), Some(label));
+        Ok(())
+    }
+
+    /// The Assistant dispatch records its own conversation number; renewing the host stamp
+    /// gives later requests a new number without rewriting earlier undo rows.
+    #[test]
+    fn assistant_history_labels_follow_conversation_renewal() -> io::Result<()> {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({"name":"Fixture"})).unwrap();
+        let control = LiveControl::start(&ctx)?;
+        let mut sources = Vec::new();
+        for name in ["First conversation", "Second conversation"] {
+            let timeout = IO_TIMEOUT / 2;
+            let body = json!({"method":"engine.execute","params":{"command":"project.rename","params":{"name":name}}});
+            let mut client = Connection::connect(control.port, &control.token, body, timeout)?;
+            let request = control.requests.recv_timeout(timeout).unwrap();
+            let source = request.edit_source(true);
+            app.run_chat_request(&ctx, request);
+            assert!(client.receive(16 << 20)?.unwrap().get("result").is_some());
+            sources.push(source);
+            control.renew_history_session();
+            control.next_generation();
+        }
+        assert_ne!(sources[0], sources[1]);
+        assert_eq!(app.session.undo_labels().take(2).map(|entry| entry.source).collect::<Vec<_>>(), [Some(sources[1]), Some(sources[0])]);
+        assert!(sources.into_iter().all(|source| matches!(source, EditSource::Assistant(_))));
         Ok(())
     }
 
@@ -1221,6 +1316,7 @@ mod checker_tests {
                     deadline,
                     reply,
                     generation: app.live_control.as_ref().unwrap().current(),
+                    session_id: 42,
                     authority: Arc::new(RequestAuthority::default()),
                 },
                 receive,
@@ -1297,6 +1393,7 @@ mod copper_tests {
                 deadline: Instant::now() + Duration::from_secs(10),
                 reply,
                 generation: app.live_control.as_ref().unwrap().current(),
+                session_id: 42,
                 authority: authority.clone(),
             },
             receive,
@@ -1459,6 +1556,7 @@ mod copper_tests {
             if mode == 0 || mode == 6 {
                 assert_eq!(result["result"], json!({"revision":revision+1}));
                 assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 1);
+                assert_eq!(app.session.undo_labels().next().unwrap().source, Some(EditSource::Mcp(42)));
                 app.session.apply("edit.undo", &Value::Null).unwrap();
             } else {
                 let reason = if mode == 5 {
@@ -1473,6 +1571,7 @@ mod copper_tests {
                     _ => "cancelled",
                 };
                 assert_eq!(result["code"], code, "{mode}: {result}");
+                assert!(app.session.undo_labels().all(|entry| entry.source.is_none()));
             }
             assert!(app.session.project().unwrap().boards().next().unwrap().tracks().is_empty());
             assert!(!app.remote_copper.queue.busy());
@@ -2301,6 +2400,7 @@ mod package_completion_tests {
                 deadline: Instant::now() + Duration::from_secs(10),
                 reply,
                 generation: app.live_control.as_ref().unwrap().current(),
+                session_id: 42,
                 authority: authority.clone(),
             },
             receive,
@@ -2338,6 +2438,7 @@ mod package_completion_tests {
         assert_eq!(preview["result"]["revision"], revision);
         assert_eq!(preview["result"]["changes"].as_array().unwrap().len(), 1);
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert!(app.session.undo_labels().all(|entry| entry.source.is_none()));
         assert!(!app.remote_package_completion.busy());
 
         for mode in 0..7 {
@@ -2371,6 +2472,7 @@ mod package_completion_tests {
                 assert_eq!(result["result"]["revision"], revision + 1, "{mode}: {result}");
                 assert_eq!(result["result"]["changes"].as_array().unwrap().len(), 1);
                 assert_eq!(app.session.revision(), revision + 1);
+                assert_eq!(app.session.undo_labels().next().and_then(|entry| entry.source), Some(EditSource::Mcp(42)));
                 app.session.apply("edit.undo", &Value::Null).unwrap();
                 assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
             } else {
@@ -2380,6 +2482,7 @@ mod package_completion_tests {
                     _ => "cancelled",
                 };
                 assert_eq!(result["code"], code, "{mode}: {result}");
+                assert!(app.session.undo_labels().all(|entry| entry.source.is_none()));
                 if mode != 1 {
                     assert_eq!(app.session.revision(), revision);
                     assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));

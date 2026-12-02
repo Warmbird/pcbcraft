@@ -9,6 +9,24 @@ use serde_json::Value;
 
 use crate::Project;
 
+/// The live host's process-local session number, not a credential or a caller-supplied label.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditSource {
+    /// The in-app Assistant bridge.
+    Assistant(u64),
+    /// The opt-in live MCP connection.
+    Mcp(u64),
+}
+
+/// Human-facing metadata for one undoable change. Not saved with the project.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryLabel {
+    /// Title of the command that made the change.
+    pub title: &'static str,
+    /// Live source, if any. Local edits do not carry a session number.
+    pub source: Option<EditSource>,
+}
+
 /// One command that changed the project, reported after the session has adopted its result.
 #[derive(Clone, Debug)]
 pub struct CommittedEdit {
@@ -71,6 +89,55 @@ mod tests {
             self.0.lock().unwrap().push((edit.command, edit.revision));
             self.1.lock().unwrap().push(edit.params);
         }
+    }
+
+    /// Remote Undo/Redo moves the original metadata; reopening clears it and a no-op cannot tag
+    /// the previous entry. Snapshot contents do not depend on who made the edit.
+    #[test]
+    fn history_attribution_stays_on_the_original_transition() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Fixture"})).unwrap();
+        let before = session.revision();
+        session.apply("project.rename", &json!({"name":"First edit"})).unwrap();
+        session.attribute_edit(before, EditSource::Assistant(7));
+        let first = HistoryLabel { title: "Rename Project", source: Some(EditSource::Assistant(7)) };
+        assert_eq!(session.undo_labels().next(), Some(first));
+        for command in ["edit.undo", "edit.redo"] {
+            let before = session.revision();
+            session.apply(command, &Value::Null).unwrap();
+            session.attribute_edit(before, EditSource::Mcp(8));
+        }
+        assert_eq!(session.undo_labels().next(), Some(first));
+        let before = session.revision();
+        session.apply("project.rename", &json!({"name":"First edit"})).unwrap();
+        session.attribute_edit(before, EditSource::Mcp(8));
+        assert_eq!(session.undo_labels().next(), Some(first));
+        session.open_snapshot(session.snapshot().unwrap());
+        assert_eq!(session.undo_labels().count(), 0);
+    }
+
+    /// Host-local history interleaves with an authored transition without owning its label or revision.
+    #[test]
+    fn local_steps_do_not_take_authored_history_attribution() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Fixture"})).unwrap();
+        let before = session.revision();
+        session.apply("project.rename", &json!({"name":"Edited"})).unwrap();
+        let authored_revision = session.revision();
+        session.record_local_edit(42_u64);
+        assert_eq!(session.revision(), authored_revision);
+        session.attribute_edit(before, EditSource::Assistant(7));
+        let authored = HistoryLabel { title: "Rename Project", source: Some(EditSource::Assistant(7)) };
+        let local = HistoryLabel { title: "Local preference", source: None };
+        assert_eq!(session.undo_labels().take(2).collect::<Vec<_>>(), [local, authored]);
+
+        for command in ["edit.undo", "edit.redo"] {
+            session.apply(command, &Value::Null).unwrap();
+            session.attribute_edit(authored_revision, EditSource::Mcp(8));
+            assert_eq!(session.revision(), authored_revision);
+            assert_eq!(session.take_local_history_step().unwrap().edit.downcast_ref::<u64>(), Some(&42));
+        }
+        assert_eq!(session.undo_labels().take(2).collect::<Vec<_>>(), [local, authored]);
     }
 
     /// Committed edits, undo and opens are reported in order with the revision they produced;

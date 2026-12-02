@@ -353,6 +353,9 @@ impl Chat {
         self.items.clear();
         self.close_turn();
         self.deny_all("A new chat started.");
+        if let Some(control) = &self.control {
+            control.renew_history_session();
+        }
         if let Some(backend) = self.backend.as_mut() {
             backend.new_session();
             self.state = State::Connecting;

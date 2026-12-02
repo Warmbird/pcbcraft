@@ -820,6 +820,17 @@ impl PcbApp {
         MenuItem::new(&label).named(&format!("file:{id}")).icon(icon).shortcut(shortcut).enabled(self.session.available(id)).show(ui)
     }
 
+    /// Show available Undo steps in order without changing the open project.
+    fn undo_history_menu(&self, ui: &mut Ui) {
+        MenuItem::new("Undo History").icon(MenuIcon::Undo).enabled(self.session.available("edit.undo")).submenu(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for entry in self.session.undo_labels() {
+                    ui.label(undo_history_label(entry));
+                }
+            });
+        });
+    }
+
     /// Show the File commands and route them through the existing project dialogs and file jobs.
     /// Open and save actions are disabled while a file job is in flight. The browser offers
     /// Download, while desktop Save As opens the encoding chooser. Preferences and Keyboard
@@ -870,6 +881,7 @@ impl PcbApp {
         }
 
         if !self.home {
+            self.undo_history_menu(ui);
             let tabs = self.arrangements.tabs();
             if let Some(intent) = pcbcraft_chrome::arrangements::menu(ui, &tabs, self.arrangements.active()) {
                 self.arrangement_intent(ui.ctx(), intent);
@@ -2976,6 +2988,7 @@ impl PcbApp {
         }
         let revision = self.session.revision();
         let result = request.dispatch(self, ctx);
+        self.session.attribute_edit(revision, request.edit_source(false));
         if let Some(live) = &self.live_control {
             self.automation.authorize(live.automation_owner(false, request.generation()));
         }
@@ -3249,6 +3262,16 @@ fn pointer_on_canvas(ui: &Ui, camera: &schematic_canvas::Camera) -> Option<pcbcr
     let rect = ui.available_rect_before_wrap();
     let pointer = ui.input(|input| input.pointer.hover_pos())?;
     ui.rect_contains_pointer(rect).then(|| camera.snap(pointer, rect))
+}
+
+/// Format a history row without taking a label or credential from the request payload.
+fn undo_history_label(entry: pcbcraft_engine::edits::HistoryLabel) -> String {
+    use pcbcraft_engine::edits::EditSource;
+    match entry.source {
+        Some(EditSource::Assistant(id)) => format!("{} — Assistant session {id}", entry.title),
+        Some(EditSource::Mcp(id)) => format!("{} — MCP session {id}", entry.title),
+        None => entry.title.to_owned(),
+    }
 }
 
 /// The keys the window answers to, as (section, action, keys), for the Shortcuts page.

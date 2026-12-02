@@ -3773,7 +3773,7 @@ impl Project {
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 enum HistoryEntry {
-    Project(Option<Arc<Project>>),
+    Project { snapshot: Option<Arc<Project>>, committed_at: u64, label: edits::HistoryLabel },
     Local(Arc<dyn std::any::Any + Send + Sync>),
 }
 
@@ -3781,7 +3781,7 @@ impl HistoryEntry {
     /// Save metadata adoption touches authored snapshots only.
     fn project_mut(&mut self) -> Option<&mut Option<Arc<Project>>> {
         match self {
-            Self::Project(project) => Some(project),
+            Self::Project { snapshot, .. } => Some(snapshot),
             Self::Local(_) => None,
         }
     }
@@ -3792,7 +3792,7 @@ impl HistoryEntry {
     /// Access authored snapshots in tests that exercise only the document history.
     fn project(&self) -> Option<&Arc<Project>> {
         match self {
-            Self::Project(project) => project.as_ref(),
+            Self::Project { snapshot, .. } => snapshot.as_ref(),
             Self::Local(_) => None,
         }
     }
@@ -3800,8 +3800,15 @@ impl HistoryEntry {
     /// Refused commands must preserve the exact allocations and the kind of every history entry.
     fn same_entry(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Project(Some(a)), Self::Project(Some(b))) => Arc::ptr_eq(a, b),
-            (Self::Project(None), Self::Project(None)) => true,
+            (Self::Project { snapshot: a, committed_at: ra, label: la }, Self::Project { snapshot: b, committed_at: rb, label: lb }) => {
+                ra == rb
+                    && la == lb
+                    && match (a, b) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
             (Self::Local(a), Self::Local(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -4027,7 +4034,7 @@ impl Session {
     /// Local edits do not change the revision, so a host offering Undo for one authored edit
     /// checks both this and the revision.
     pub fn next_undo_is_authored(&self) -> bool {
-        matches!(self.undo.last(), Some(HistoryEntry::Project(_)))
+        matches!(self.undo.last(), Some(HistoryEntry::Project { .. }))
     }
 
     /// Whether the command can run now, for greying out a menu item. Setup initialization
@@ -4576,18 +4583,48 @@ impl Session {
         Ok(imported.report)
     }
 
-    /// Tell the edit observer that `command` with `params` produced the current project. An
-    /// import's source text is reported as its SHA-256 and length: the resulting project already
-    /// carries everything a journal needs, and the file itself stays out of recovery records.
-    pub(crate) fn report_committed(&self, command: &str, params: &Value) {
+    /// The available undo steps, most recent first, without exposing their snapshots.
+    pub fn undo_labels(&self) -> impl ExactSizeIterator<Item = edits::HistoryLabel> + '_ {
+        self.undo.iter().rev().map(|entry| match entry {
+            HistoryEntry::Project { label, .. } => *label,
+            HistoryEntry::Local(_) => edits::HistoryLabel { title: "Local preference", source: None },
+        })
+    }
+
+    /// Local edits can sit above the newest authored entry without advancing its revision.
+    fn current_edit_label(&mut self) -> Option<&mut edits::HistoryLabel> {
+        let (committed_at, label) = self.undo.iter_mut().rev().find_map(|entry| match entry {
+            HistoryEntry::Project { committed_at, label, .. } => Some((*committed_at, label)),
+            HistoryEntry::Local(_) => None,
+        })?;
+        (committed_at == self.revision).then_some(label)
+    }
+
+    /// Attribute a new authored edit. Capture `before` immediately before dispatch or deferred publication.
+    /// A local-only edit, refusal, no-op, Undo or Redo does not create a new entry to attribute.
+    pub fn attribute_edit(&mut self, before: u64, source: edits::EditSource) {
+        if before < self.revision
+            && let Some(label) = self.current_edit_label()
+        {
+            label.source = Some(source);
+        }
+    }
+
+    /// Label a new undo entry and tell the edit observer which command produced the current project.
+    /// Undo and Redo retain the preexisting label. An import's source text is reported only as its
+    /// SHA-256 and length: the resulting project already carries everything the journal needs.
+    pub(crate) fn report_committed(&mut self, id: &str, params: &Value) {
+        if let Some(label) = self.current_edit_label() {
+            label.title = command(id).map_or("Edit", |command| command.title);
+        }
         if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
             let mut params = params.clone();
-            if command == kicad_import::IMPORT
+            if id == kicad_import::IMPORT
                 && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
             {
                 params["text"] = json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())), "bytes": text.len()});
             }
-            observer.committed(edits::CommittedEdit { command: command.to_owned(), params, revision: self.revision, project: project.clone() });
+            observer.committed(edits::CommittedEdit { command: id.to_owned(), params, revision: self.revision, project: project.clone() });
         }
     }
 
@@ -5757,9 +5794,13 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.inspection_summary_cache = std::sync::Mutex::new(None);
-        let previous = self.project.replace(project);
-        self.new_history_entry(HistoryEntry::Project(previous));
+        let snapshot = self.project.replace(project);
         self.revision = (self.revision + 1).max(highest);
+        self.new_history_entry(HistoryEntry::Project {
+            snapshot,
+            committed_at: self.revision,
+            label: edits::HistoryLabel { title: "Edit", source: None },
+        });
     }
 
     /// Order a successful host preference edit with the session's authored edits. The host must
@@ -5794,18 +5835,18 @@ impl Session {
                 self.local_history_step = Some(edits::LocalHistoryStep { edit: edit.clone(), forward });
                 to.push(HistoryEntry::Local(edit));
             }
-            Some(HistoryEntry::Project(state)) => {
+            Some(HistoryEntry::Project { snapshot, committed_at, label }) => {
                 self.update_plan = None;
                 self.setup_preview = None;
                 self.inspection_summary_cache = std::sync::Mutex::new(None);
-                let prior = std::mem::replace(&mut self.project, state);
+                let prior = std::mem::replace(&mut self.project, snapshot);
                 if let (Some(project), Some(previous)) = (&self.project, &prior)
                     && previous.same_document(project)
                 {
                     let project = Project::with_allocation_watermark(project.clone(), previous.numeric_id_high_water);
                     self.project = Some(Project::with_assembly_profile_watermarks(project, previous));
                 }
-                to.push(HistoryEntry::Project(prior));
+                to.push(HistoryEntry::Project { snapshot: prior, committed_at, label });
                 self.revision += 1;
             }
             None => {}
