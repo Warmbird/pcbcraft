@@ -412,6 +412,10 @@ impl Connectivity {
                 .copied(),
         }
     }
+    /// Whether this connected group includes at least one symbol pin or named/hierarchical interface.
+    pub(crate) fn has_electrical_connection(&self, index: usize) -> bool {
+        self.nets.get(index).is_some_and(|pins| !pins.is_empty()) || self.interfaces.get(index).is_some_and(|ports| !ports.is_empty())
+    }
     /// Derive deterministic names without storing a second persistent net identity.
     pub(crate) fn assign_names(&mut self, names: &BTreeMap<WireEndpoint, (u8, String)>) {
         for (index, ends) in self.interfaces.iter().enumerate() {

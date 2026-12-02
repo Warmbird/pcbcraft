@@ -550,6 +550,62 @@ fn erc_reports_wired_no_connect_pin_through_mcp_and_clears_when_unwired() {
     assert_eq!(cleared["erc_report"]["rules"][1]["result"]["pin_findings"]["findings"], json!([]));
 }
 
+/// MCP reports a floating wire, a floating net label and a floating power symbol as one warning
+/// each with their stable object ids, matching `erc::run` and `erc::REPORT`.
+#[test]
+fn erc_reports_floating_wire_label_and_power_object_through_mcp() {
+    use pcbcraft_engine::{DRAW_WIRE, PLACE_SYMBOL, erc, library::sources::symbol_digest, net_labels};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(
+        DRAW_WIRE,
+        &json!({"from": {"x_nm": 0, "y_nm": 0}, "to": {"x_nm": 25_400_000, "y_nm": 0}, "bends": [], "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(net_labels::ADD, &json!({"name": "OPEN_SIG", "style": "local", "x_nm": 0, "y_nm": 25_400_000, "expected_revision": s.revision()}))
+        .unwrap();
+    let gnd = s.libraries().symbol("power", "gnd", 1).unwrap();
+    let digest = symbol_digest(&gnd).unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "power",
+            "definition": "gnd",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "value": "GND",
+            "x_nm": 0,
+            "y_nm": 50_800_000,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let (wire_id, label_id, power_id) = {
+        let p = s.project().unwrap();
+        (p.wires()[0].id(), p.net_labels()[0].object_id(), p.symbols()[0].id())
+    };
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": {}, "inspect": false})).unwrap()
+    };
+    let ran = call(&mut s, erc::RUN);
+    for (index, rule_id, object_id, kind) in [
+        (2, "floating_wire", wire_id.as_str(), "wire"),
+        (3, "floating_net_label", label_id.as_str(), "net_label"),
+        (4, "floating_power_object", power_id.as_str(), "power_object"),
+    ] {
+        let rule = &ran["erc_report"]["rules"][index];
+        assert_eq!(rule["rule"], rule_id);
+        assert_eq!(rule["total_findings"], 1);
+        let finding = &rule["result"]["object_findings"]["findings"][0];
+        assert_eq!(finding["rule"], rule_id);
+        assert_eq!(finding["severity"], "warning");
+        assert_eq!(finding["object"], object_id);
+        assert_eq!(finding["kind"], kind);
+        assert_eq!(finding["key"], format!("{rule_id}/{object_id}"));
+    }
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+}
+
 /// The same public command accepts wire-end identity and returns termination findings even
 /// when callers omit the general inspection payload. No private GUI-only edit is involved.
 #[test]

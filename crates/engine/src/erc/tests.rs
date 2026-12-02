@@ -84,18 +84,23 @@ fn stub() -> Session {
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "no_connect_pin_connected"]);
+    assert_eq!(ids, ["no_connect", "no_connect_pin_connected", "floating_wire", "floating_net_label", "floating_power_object"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Connected no-connect pins");
+    assert_eq!(rules()[2].title, "Floating wires");
+    assert_eq!(rules()[3].title, "Floating net labels");
+    assert_eq!(rules()[4].title, "Floating power objects");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
     assert_eq!(report.rules[0].title, rules()[0].title);
     assert_eq!(report.rules[0].total_findings, 2);
     assert!(!report.rules[0].truncated);
-    assert_eq!(report.rules[1].title, rules()[1].title);
-    assert_eq!(report.rules[1].total_findings, 0);
-    assert!(!report.rules[1].truncated);
+    for (rule_run, rule) in report.rules[1..].iter().zip(&rules()[1..]) {
+        assert_eq!(rule_run.title, rule.title);
+        assert_eq!(rule_run.total_findings, 0);
+        assert!(!rule_run.truncated);
+    }
     assert_eq!(report.total_findings, 2);
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -783,4 +788,275 @@ fn no_connect_pin_connected_wide_symbol_work_is_linear_and_cancellable() {
     assert!(Arc::ptr_eq(&after_edit, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), edit_rev);
     assert_eq!(s.inspect(), edit_inspected);
+}
+
+/// Place the bundled `power/gnd` symbol on `sheet` (or the active sheet when `None`).
+fn place_gnd(s: &mut Session, sheet: Option<SheetTarget>, x_nm: i64, y_nm: i64, value: &str) {
+    let definition = s.libraries().symbol("power", "gnd", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    let mut params = json!({
+        "library": "power",
+        "definition": "gnd",
+        "definition_revision": 1,
+        "definition_digest": digest,
+        "value": value,
+        "x_nm": x_nm,
+        "y_nm": y_nm,
+        "expected_revision": s.revision()
+    });
+    if let Some(sheet) = sheet {
+        params["sheet"] = json!(sheet.id());
+    }
+    s.apply(PLACE_SYMBOL, &params).unwrap();
+}
+
+/// Compare contacts to the legacy exact-path predicate at overlaps, bends, ends, gaps and
+/// neighbouring rows. Include one-point and empty paths, and a large sparse sheet.
+#[test]
+fn wire_contact_index_matches_path_oracle() {
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let paths = vec![
+        vec![],
+        vec![point(-2, -4)],
+        vec![point(12, 0), point(-9, 0), point(-9, 5)],
+        vec![point(0, 0), point(3, 0)],
+        vec![point(0, 0), point(6, 0)],
+        vec![point(12, 0), point(14, 0)],
+        vec![point(18, 0), point(21, 0)],
+    ];
+    let index = WireContacts::from_paths(paths.clone());
+    for x in -11..23 {
+        for y in -6..8 {
+            let at = point(x, y);
+            assert_eq!(index.contains(at), paths.iter().any(|path| crate::wire::path_contains_point(path, at)), "{at:?}");
+        }
+    }
+
+    let sparse = WireContacts::from_paths((0..10_000).map(|i| vec![point(0, i * 2), point(10, i * 2)]));
+    for i in 0..10_000 {
+        assert!(sparse.contains(point(5, 2 * i)));
+        assert!(!sparse.contains(point(5, 2 * i + 1)));
+    }
+}
+
+/// A wire touching nothing, a label off any wire and a power symbol not connected each give
+/// exactly one finding with the object id. Running ERC is read-only and byte-identical across
+/// repeated runs, and connecting each object clears its finding.
+#[test]
+fn floating_wire_label_and_power_object_each_report_one_finding_with_object_id() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    // Floating wire from (0, 0) to (25.4 mm, 0) touching nothing.
+    s.apply(
+        DRAW_WIRE,
+        &json!({
+            "from": {"x_nm": 0, "y_nm": 0},
+            "to": {"x_nm": 25_400_000, "y_nm": 0},
+            "bends": [],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    // Floating net label off any wire or pin.
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({
+            "name": "FLOAT_SIG",
+            "style": "local",
+            "x_nm": 0,
+            "y_nm": 25_400_000,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    // Floating power symbol not connected to any wire, pin or label.
+    place_gnd(&mut s, None, 0, 50_800_000, "GND");
+
+    let (sheet, wire_id, label_id, label_at, power_id, power_at) = {
+        let p = s.project().unwrap();
+        let power = &p.symbols()[0];
+        let label = &p.net_labels()[0];
+        (p.sheets().next().unwrap().target, p.wires()[0].id(), label.object_id(), label.at, power.id(), power.pins()[0])
+    };
+
+    let before = s.snapshot().unwrap();
+    let bytes = encode_documents(before.clone()).unwrap();
+    let inspected = s.inspect();
+    let revision = s.revision();
+    let first = serde_json::to_vec(&s.execute(RUN, &json!({})).unwrap()).unwrap();
+    let second = serde_json::to_vec(&s.execute(RUN, &json!({})).unwrap()).unwrap();
+    assert_eq!(first, second, "two runs on one revision serialize identically");
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    assert_eq!(s.inspect(), inspected);
+
+    let (report, status) = s.erc_report().unwrap();
+    assert_eq!(status, Status::Current);
+
+    let wire_report = report.rule_object_findings(FLOATING_WIRE.id).unwrap();
+    assert_eq!(wire_report.total_findings, 1);
+    assert!(!wire_report.truncated);
+    assert_eq!(wire_report.findings.len(), 1);
+    assert_eq!(wire_report.findings[0].rule, "floating_wire");
+    assert_eq!(wire_report.findings[0].severity, "warning");
+    assert_eq!(wire_report.findings[0].object, wire_id);
+    assert_eq!(wire_report.findings[0].key, format!("floating_wire/{wire_id}"));
+    assert_eq!(wire_report.findings[0].kind, ObjectKind::Wire);
+    assert_eq!(wire_report.findings[0].sheet, sheet);
+    assert_eq!(wire_report.findings[0].at, Point { x_nm: 0, y_nm: 0 });
+
+    let label_report = report.rule_object_findings(FLOATING_NET_LABEL.id).unwrap();
+    assert_eq!(label_report.total_findings, 1);
+    assert!(!label_report.truncated);
+    assert_eq!(label_report.findings.len(), 1);
+    assert_eq!(label_report.findings[0].rule, "floating_net_label");
+    assert_eq!(label_report.findings[0].severity, "warning");
+    assert_eq!(label_report.findings[0].object, label_id);
+    assert_eq!(label_report.findings[0].key, format!("floating_net_label/{label_id}"));
+    assert_eq!(label_report.findings[0].kind, ObjectKind::NetLabel);
+    assert_eq!(label_report.findings[0].sheet, sheet);
+    assert_eq!(label_report.findings[0].at, label_at);
+
+    let power_report = report.rule_object_findings(FLOATING_POWER_OBJECT.id).unwrap();
+    assert_eq!(power_report.total_findings, 1);
+    assert!(!power_report.truncated);
+    assert_eq!(power_report.findings.len(), 1);
+    assert_eq!(power_report.findings[0].rule, "floating_power_object");
+    assert_eq!(power_report.findings[0].severity, "warning");
+    assert_eq!(power_report.findings[0].object, power_id);
+    assert_eq!(power_report.findings[0].key, format!("floating_power_object/{power_id}"));
+    assert_eq!(power_report.findings[0].kind, ObjectKind::PowerObject);
+    assert_eq!(power_report.findings[0].sheet, sheet);
+    assert_eq!(power_report.findings[0].at, power_at);
+
+    // Focused no_connect check keeps its existing output without these new rules.
+    let focused = s.execute(CHECK, &json!({})).unwrap();
+    assert!(
+        !focused["no_connect_check"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| matches!(f["rule"].as_str(), Some("floating_wire" | "floating_net_label" | "floating_power_object")))
+    );
+
+    // Move the net label onto the wire: clears both floating_net_label and floating_wire.
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id": label_id, "name": "FLOAT_SIG", "style": "local", "x_nm": 12_700_000, "y_nm": 0, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    // Draw a wire from the power symbol's terminal: clears floating_power_object.
+    let power_pin = s.project().unwrap().symbols()[0].terminals()[0];
+    s.apply(
+        DRAW_WIRE,
+        &json!({
+            "from": power_pin.inspect(),
+            "to": {"x_nm": power_at.x_nm + 12_700_000, "y_nm": power_at.y_nm},
+            "bends": [],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let cleared = run(s.project().unwrap(), s.revision());
+    assert_eq!(cleared.rule_object_findings(FLOATING_WIRE.id).unwrap().total_findings, 0);
+    assert_eq!(cleared.rule_object_findings(FLOATING_NET_LABEL.id).unwrap().total_findings, 0);
+    assert_eq!(cleared.rule_object_findings(FLOATING_POWER_OBJECT.id).unwrap().total_findings, 0);
+}
+
+/// Matching another floating label or power symbol by name never clears the floating warning,
+/// and placing a no-connect marker on a wire end or power pin never suppresses floating rules.
+#[test]
+fn floating_objects_ignore_same_name_peers_and_no_connect_markers() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    // Two floating net labels with the same name.
+    for x_nm in [0, 25_400_000] {
+        s.apply(crate::net_labels::ADD, &json!({"name": "SAME_NET", "style": "global", "x_nm": x_nm, "y_nm": 0, "expected_revision": s.revision()}))
+            .unwrap();
+    }
+    // Two floating power symbols with the same global net name.
+    place_gnd(&mut s, None, 0, 25_400_000, "GND");
+    place_gnd(&mut s, None, 25_400_000, 25_400_000, "GND");
+    // One floating wire with both free ends marked no-connect.
+    s.apply(
+        DRAW_WIRE,
+        &json!({
+            "from": {"x_nm": 0, "y_nm": 50_800_000},
+            "to": {"x_nm": 25_400_000, "y_nm": 50_800_000},
+            "bends": [],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let wire_ends: Vec<_> = s.project().unwrap().wire_end_targets().map(|(target, _)| target).collect();
+    for target in wire_ends {
+        s.apply(no_connect::SET, &json!({"target": target, "marked": true, "expected_revision": s.revision()})).unwrap();
+    }
+    // Mark the first power symbol's terminal no-connect as well.
+    let power_target = {
+        let p = s.project().unwrap();
+        p.no_connect_target(p.symbols()[0].terminals()[0]).unwrap()
+    };
+    s.apply(no_connect::SET, &json!({"target": power_target, "marked": true, "expected_revision": s.revision()})).unwrap();
+
+    let report = run(s.project().unwrap(), s.revision());
+    assert_eq!(report.rule_object_findings(FLOATING_NET_LABEL.id).unwrap().total_findings, 2);
+    assert_eq!(report.rule_object_findings(FLOATING_POWER_OBJECT.id).unwrap().total_findings, 2);
+    assert_eq!(report.rule_object_findings(FLOATING_WIRE.id).unwrap().total_findings, 1);
+}
+
+/// Floating wire, label and power-object rules scan every sheet and clear when attached directly
+/// to a component pin or wire on that sheet.
+#[test]
+fn floating_objects_are_checked_across_all_sheets_and_cleared_when_attached() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name": "Aux", "expected_revision": s.revision()})).unwrap();
+    let aux = s.project().unwrap().sheets().nth(1).unwrap().target;
+    s.apply(PLACE_SYMBOL, &json!({"sheet": aux.id(), "definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let (pin1_at, pin2_at) = {
+        let view = s.project().unwrap().for_sheet(aux).unwrap();
+        let sym = &view.symbols()[0];
+        (sym.pins()[0], sym.pins()[1])
+    };
+    // Floating wire, floating label, floating power symbol on Aux sheet.
+    s.apply(
+        DRAW_WIRE,
+        &json!({
+            "sheet": aux.id(),
+            "from": {"x_nm": 0, "y_nm": 25_400_000},
+            "to": {"x_nm": 25_400_000, "y_nm": 25_400_000},
+            "bends": [],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet": aux.id(), "name": "AUX_SIG", "style": "local", "x_nm": 0, "y_nm": 50_800_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    place_gnd(&mut s, Some(aux), 25_400_000, 50_800_000, "GND");
+    // A label placed directly on resistor pin 1 is connected (not floating).
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet": aux.id(), "name": "ON_PIN", "style": "local", "x_nm": pin1_at.x_nm, "y_nm": pin1_at.y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    // A power symbol whose terminal coincides directly with resistor pin 2 is connected (not floating).
+    let gnd_def = s.libraries().symbol("power", "gnd", 1).unwrap();
+    let gnd_pin_offset = gnd_def.default_unit().pins()[0].offset;
+    place_gnd(&mut s, Some(aux), pin2_at.x_nm - gnd_pin_offset.x_nm, pin2_at.y_nm - gnd_pin_offset.y_nm, "GND");
+
+    let report = run(s.project().unwrap(), s.revision());
+    let wire_report = report.rule_object_findings(FLOATING_WIRE.id).unwrap();
+    let label_report = report.rule_object_findings(FLOATING_NET_LABEL.id).unwrap();
+    let power_report = report.rule_object_findings(FLOATING_POWER_OBJECT.id).unwrap();
+    assert_eq!(wire_report.total_findings, 1);
+    assert_eq!(wire_report.findings[0].sheet, aux);
+    assert_eq!(label_report.total_findings, 1);
+    assert_eq!(label_report.findings[0].sheet, aux);
+    assert_eq!(power_report.total_findings, 1);
+    assert_eq!(power_report.findings[0].sheet, aux);
 }

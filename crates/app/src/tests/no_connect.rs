@@ -1402,3 +1402,68 @@ fn erc_dialog_cancels_in_flight_check_and_discards_stale_edit_before_publish() {
     assert_eq!((report.revision, status, report.total_findings), (edit_rev, erc::Status::Current, 0));
     h.get_by_label("No problems found.");
 }
+
+/// The ERC dialog lists floating wire, net label and power object findings without offering
+/// marker removal, and Show navigates to each offending object.
+#[test]
+fn erc_dialog_reports_floating_objects_and_navigates_to_them() {
+    use pcbcraft_engine::{DRAW_WIRE, library::sources::symbol_digest, net_labels};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(
+        DRAW_WIRE,
+        &json!({"from": {"x_nm": 0, "y_nm": 0}, "to": {"x_nm": 25_400_000, "y_nm": 0}, "bends": [], "expected_revision": app.session.revision()}),
+    );
+    app.run(
+        net_labels::ADD,
+        &json!({"name": "FLOAT_SIG", "style": "local", "x_nm": 0, "y_nm": 25_400_000, "expected_revision": app.session.revision()}),
+    );
+    let gnd = app.session.libraries().symbol("power", "gnd", 1).unwrap();
+    let digest = symbol_digest(&gnd).unwrap();
+    app.run(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "power",
+            "definition": "gnd",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "value": "GND",
+            "x_nm": 0,
+            "y_nm": 50_800_000,
+            "expected_revision": app.session.revision()
+        }),
+    );
+    let (wire_id, label_num, label_id, power_id) = {
+        let p = app.session.project().unwrap();
+        let label = &p.net_labels()[0];
+        (p.wires()[0].id(), label.id, label.object_id(), p.symbols()[0].id())
+    };
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 5");
+    h.get_by_label(&format!("{wire_id} · Floating wire"));
+    h.get_by_label(&format!("{label_id} · Floating net label"));
+    h.get_by_label(&format!("{power_id} · Floating power object"));
+    assert!(h.query_by_label("Remove marker").is_none(), "floating object warnings have no marker to remove");
+
+    click(&mut h, &format!("Show {label_id}"));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_net_label(), Some(label_num));
+
+    open_erc(&mut h);
+    click(&mut h, &format!("Show {power_id}"));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(power_id.as_str()));
+
+    open_erc(&mut h);
+    click(&mut h, &format!("Show {wire_id}"));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(wire_id.as_str()));
+}
