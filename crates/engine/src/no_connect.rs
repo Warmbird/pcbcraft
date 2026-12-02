@@ -183,21 +183,33 @@ impl Project {
     /// state. A wire stub or named contact counts as a connection; repeated bare appearances
     /// alone do not. Missing/type-changed records produce findings instead of suppressing others.
     pub fn check_no_connects(&self, revision: u64) -> Report {
+        crate::erc::finish(self.check_no_connects_batched(revision, &mut crate::erc::Batch::default()))
+    }
+
+    /// Prepare the same focused report in batches. An editor job never initializes a cache
+    /// that the editor may be waiting to borrow; a cold graph builds in resumable batches too.
+    pub(crate) async fn check_no_connects_batched(&self, revision: u64, batch: &mut crate::erc::Batch) -> Report {
         let mut locations = BTreeMap::new();
-        let graph = self.borrowed_electrical_connectivity();
+        let cold_graph;
+        let graph = if !batch.independent_graph() {
+            self.borrowed_electrical_connectivity()
+        } else if let Some(cached) = self.named_graph.get() {
+            cached
+        } else {
+            cold_graph = self.build_named_graph_batched(batch, false).await;
+            &cold_graph
+        };
         // A shared symbol contact is a net even when it has no external connection.
-        let wired_nets: BTreeSet<_> = self
-            .sheets
-            .iter()
-            .flat_map(|sheet| sheet.wires.iter())
-            .flat_map(|wire| wire.terminals())
-            .filter_map(|terminal| graph.net_index_for(terminal))
-            .collect();
+        let mut wired_nets = BTreeSet::new();
+        for wire in self.sheets.iter().flat_map(|sheet| sheet.wires.iter()) {
+            batch.item().await;
+            wired_nets.extend(wire.terminals().into_iter().filter_map(|terminal| graph.net_index_for(terminal)));
+        }
         for sheet in self.sheets.iter() {
             let target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
-            let Some(view) = self.for_sheet(target) else { continue };
-            for symbol in view.symbols() {
-                locations.insert(symbol.ordinal, (target, symbol.clone()));
+            for symbol in sheet.symbols.iter() {
+                batch.item().await;
+                locations.insert(symbol.ordinal, (target, symbol));
             }
         }
         let appearances = |component, token: &str| {
@@ -226,7 +238,9 @@ impl Project {
             wire_findings: Vec::new(),
         };
         for part in self.components.values() {
+            batch.item().await;
             for (token, &expected) in &part.no_connects {
+                batch.item().await;
                 let target = Target { part: part.id(), terminal: token.clone() };
                 let positions = appearances(part.ordinal, token);
                 let pin = part.definition.pins().iter().find(|pin| pin.number == *token);
@@ -249,6 +263,7 @@ impl Project {
                 }
             }
             for pin in part.definition.pins() {
+                batch.item().await;
                 if !part.no_connects.contains_key(&pin.number)
                     && self.effective_pin(part, pin).1 != ElectricalType::NoConnect
                     && self.component_terminal(part.ordinal, &pin.number).is_some()
@@ -263,7 +278,7 @@ impl Project {
                 }
             }
         }
-        self.check_wire_no_connects(&mut report);
+        self.check_wire_no_connects(&mut report, batch).await;
         report.truncated = report.total_findings > report.findings.len() + report.wire_findings.len()
             || report.total_markers > report.markers.len() + report.wire_markers.len();
         report
@@ -329,7 +344,8 @@ impl Session {
     /// Return one source-revision-qualified focused check through the shared ERC rule registry.
     /// Only the no-connect rule runs, and the response keeps its original shape and keys.
     pub(crate) fn no_connect_report(&self) -> Result<Value, CommandError> {
-        let crate::erc::RuleResult::NoConnectCheck(check) = crate::erc::NO_CONNECT.evaluate(self.open_project()?, self.revision());
+        let result = crate::erc::NO_CONNECT.evaluate(self.open_project()?, self.revision());
+        let check = result.no_connect().ok_or_else(|| CommandError::Unavailable("no-connect rule returned an unexpected result".into()))?;
         Ok(json!({"revision": self.revision(), "no_connect_check": check}))
     }
 }

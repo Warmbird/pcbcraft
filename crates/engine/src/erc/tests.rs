@@ -1,5 +1,5 @@
 use super::*;
-use crate::{DRAW_WIRE, PLACE_SYMBOL, no_connect::CHECK, persistence::encode_documents};
+use crate::{DRAW_WIRE, PLACE_SYMBOL, PLACE_UNIT, SET_SYMBOL_FIELDS, no_connect::CHECK, persistence::encode_documents};
 
 /// A resistor with one pin wired to an open end: one unconnected pin and one dangling wire end.
 fn stub() -> Session {
@@ -11,19 +11,23 @@ fn stub() -> Session {
     s
 }
 
-/// The registry has one rule today, with a stable id and title, and a run reports the rules in
-/// registry order with exact per-rule and overall totals.
+/// The registry holds its rules in a fixed order with stable ids and titles, and a run
+/// reports every rule in registry order with exact per-rule and overall totals.
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect"]);
+    assert_eq!(ids, ["no_connect", "reference_designators"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
+    assert_eq!(rules()[1].title, "Duplicate and unannotated references");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
     assert_eq!(report.rules[0].title, rules()[0].title);
+    assert_eq!(report.rules[1].title, rules()[1].title);
     assert_eq!(report.rules[0].total_findings, 2);
     assert!(!report.rules[0].truncated);
+    assert_eq!(report.rules[1].total_findings, 0);
+    assert!(!report.rules[1].truncated);
     assert_eq!(report.total_findings, 2);
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -329,4 +333,532 @@ fn component_by_id_resolves_canonical_ids_and_rejects_malformed_spellings() {
     for invalid in ["", "component-0", "component-01", "component-99999", "symbol-1", "component-abc"] {
         assert!(project.component_by_id(invalid).is_none(), "{invalid:?} must not resolve");
     }
+}
+
+/// Two R1 parts on one board produce one duplicate-reference error naming both parts and every
+/// placed appearance; an R? part produces one unannotated-reference error; renaming fixes both.
+#[test]
+fn duplicate_and_unannotated_references_are_reported_and_renaming_fixes_both() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 25_400_000, 50_800_000] {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let sheet = s.project().unwrap().sheet_target();
+    let symbols: Vec<_> = s.project().unwrap().symbols().to_vec();
+    let (first_sym, second_sym, third_sym) = (&symbols[0], &symbols[1], &symbols[2]);
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":third_sym.id(),"reference":"R?","value":"R","expected_revision":s.revision()})).unwrap();
+    // Native edits refuse creating duplicates directly; open a snapshot with two R1 parts
+    // built from the command-created project to exercise the duplicate rule through the session.
+    let mut duplicated = s.project().unwrap().clone();
+    Arc::make_mut(&mut duplicated.components).get_mut(&second_sym.component).unwrap().reference = "R1".to_owned();
+    s.open_snapshot(Arc::new(duplicated));
+
+    let before = s.snapshot().unwrap();
+    let inspected = s.inspect();
+    let revision = s.revision();
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(ran["status"], "current");
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.inspect(), inspected, "running ERC is read-only");
+    assert_eq!(serde_json::to_vec(&ran).unwrap(), serde_json::to_vec(&s.execute(RUN, &json!({})).unwrap()).unwrap());
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap(), ran);
+
+    let (report, status) = s.erc_report().unwrap();
+    assert_eq!(status, Status::Current);
+    let refs = report.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, 2);
+    assert!(!refs.truncated);
+    assert_eq!(refs.findings.len(), 2);
+
+    let dup = &refs.findings[0];
+    assert_eq!(dup.rule, references::DUPLICATE_REFERENCE);
+    assert_eq!(dup.severity, "error");
+    assert_eq!(dup.reference, "R1");
+    assert_eq!(dup.parts, [first_sym.component_id(), second_sym.component_id()]);
+    assert_eq!(dup.key, format!("duplicate_reference/R1/{},{}", first_sym.component_id(), second_sym.component_id()));
+    assert_eq!(
+        dup.appearances,
+        [
+            references::Appearance {
+                part: first_sym.component_id(),
+                sheet,
+                symbol: first_sym.id(),
+                unit: first_sym.unit_id().to_owned(),
+                at: first_sym.position,
+            },
+            references::Appearance {
+                part: second_sym.component_id(),
+                sheet,
+                symbol: second_sym.id(),
+                unit: second_sym.unit_id().to_owned(),
+                at: second_sym.position,
+            },
+        ]
+    );
+
+    let unannotated = &refs.findings[1];
+    assert_eq!(unannotated.rule, references::UNANNOTATED_REFERENCE);
+    assert_eq!(unannotated.severity, "error");
+    assert_eq!(unannotated.reference, "R?");
+    assert_eq!(unannotated.parts, [third_sym.component_id()]);
+    assert_eq!(unannotated.key, format!("unannotated_reference/{}", third_sym.component_id()));
+    assert_eq!(
+        unannotated.appearances,
+        [references::Appearance {
+            part: third_sym.component_id(),
+            sheet,
+            symbol: third_sym.id(),
+            unit: third_sym.unit_id().to_owned(),
+            at: third_sym.position,
+        }]
+    );
+
+    // Renaming the second R1 to R2 clears the duplicate error; the report goes stale until rerun.
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":second_sym.id(),"reference":"R2","value":"R","expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
+    s.execute(RUN, &json!({})).unwrap();
+    let after_dup_fix = s.erc_report().unwrap().0;
+    let refs = after_dup_fix.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, 1);
+    assert_eq!(refs.findings[0].rule, references::UNANNOTATED_REFERENCE);
+
+    // Renaming R? to R3 clears the unannotated error as well.
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":third_sym.id(),"reference":"R3","value":"R","expected_revision":s.revision()})).unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    let clean = s.erc_report().unwrap().0;
+    assert_eq!(clean.reference_designators().unwrap().total_findings, 0);
+    assert!(clean.reference_designators().unwrap().findings.is_empty());
+
+    // Undo restores R? and invalidates the clean report until rerun.
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.reference_designators().unwrap().total_findings, 1);
+}
+
+/// Empty, whitespace-only and `?`-terminated references are unannotated; two unannotated parts
+/// report individual unannotated errors rather than a spurious duplicate-reference error.
+#[test]
+fn unannotated_reference_boundaries_and_empty_reference() {
+    for bad in ["", "   ", "?", "R?", "U1?"] {
+        assert!(references::is_unannotated(bad), "{bad:?} should be unannotated");
+    }
+    for good in ["R1", "R?1", "U10"] {
+        assert!(!references::is_unannotated(good), "{good:?} should be annotated");
+    }
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for x in [0, 25_400_000, 50_800_000] {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let mut project = s.project().unwrap().clone();
+    let ordinals: Vec<_> = project.components.keys().copied().collect();
+    Arc::make_mut(&mut project.components).get_mut(&ordinals[0]).unwrap().reference = "R?".to_owned();
+    Arc::make_mut(&mut project.components).get_mut(&ordinals[1]).unwrap().reference = "R?".to_owned();
+    Arc::make_mut(&mut project.components).get_mut(&ordinals[2]).unwrap().reference = String::new();
+    let report = run(&project, s.revision());
+    let refs = report.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, 3);
+    assert!(refs.findings.iter().all(|f| f.rule == references::UNANNOTATED_REFERENCE && f.severity == "error"));
+    assert_eq!(refs.findings[2].reference, "");
+}
+
+/// Duplicate matching is case-sensitive per board scope, and three claimants produce one error
+/// naming all three parts in ascending component order.
+#[test]
+fn duplicate_references_are_case_sensitive_and_group_all_claimants() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 25_400_000, 50_800_000, 76_200_000] {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let mut project = s.project().unwrap().clone();
+    let ordinals: Vec<_> = project.components.keys().copied().collect();
+    let parts = Arc::make_mut(&mut project.components);
+    parts.get_mut(&ordinals[0]).unwrap().reference = "R1".to_owned();
+    parts.get_mut(&ordinals[1]).unwrap().reference = "r1".to_owned();
+    parts.get_mut(&ordinals[2]).unwrap().reference = "R1".to_owned();
+    parts.get_mut(&ordinals[3]).unwrap().reference = "R1".to_owned();
+    let report = run(&project, s.revision());
+    let refs = report.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, 1);
+    let dup = &refs.findings[0];
+    assert_eq!(dup.rule, references::DUPLICATE_REFERENCE);
+    assert_eq!(dup.reference, "R1");
+    assert_eq!(dup.parts, [format!("component-{}", ordinals[0]), format!("component-{}", ordinals[2]), format!("component-{}", ordinals[3])]);
+    assert_eq!(dup.appearances.len(), 3);
+}
+
+/// Multiple units of one part across sheets are not duplicates; when that part is unannotated or
+/// duplicated by another part, the finding lists every placed appearance across all sheets.
+#[test]
+fn multi_unit_part_across_sheets_reports_every_placed_appearance() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-ref-fixture","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    let sheet_1 = s.project().unwrap().sheet_target();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":s.revision()})).unwrap();
+    let sheet_2 = s.project().unwrap().sheets().nth(1).unwrap().target;
+
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"sheet":sheet_1.id(),"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let part_1 = s.project().unwrap().components().next().unwrap().id();
+    s.apply(PLACE_UNIT, &json!({"sheet":sheet_2.id(),"component":part_1,"unit":"b","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(run(s.project().unwrap(), s.revision()).reference_designators().unwrap().total_findings, 0);
+
+    let sym_1a = s.project().unwrap().for_sheet(sheet_1).unwrap().symbols()[0].id();
+    s.apply(
+        SET_SYMBOL_FIELDS,
+        &json!({"sheet":sheet_1.id(),"symbol":sym_1a,"reference":"U?","value":"dual-amplifier","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let unannotated = run(s.project().unwrap(), s.revision());
+    let refs = unannotated.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, 1);
+    assert_eq!(refs.findings[0].rule, references::UNANNOTATED_REFERENCE);
+    assert_eq!(refs.findings[0].parts, std::slice::from_ref(&part_1));
+    assert_eq!(refs.findings[0].appearances.len(), 2);
+    assert_eq!(refs.findings[0].appearances[0].sheet, sheet_1);
+    assert_eq!(refs.findings[0].appearances[0].unit, "a");
+    assert_eq!(refs.findings[0].appearances[1].sheet, sheet_2);
+    assert_eq!(refs.findings[0].appearances[1].unit, "b");
+
+    // Place a second dual-amplifier across both sheets and give both parts U1.
+    s.apply(
+        SET_SYMBOL_FIELDS,
+        &json!({"sheet":sheet_1.id(),"symbol":sym_1a,"reference":"U1","value":"dual-amplifier","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"sheet":sheet_1.id(),"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let part_2_ordinal = s.project().unwrap().components().nth(1).unwrap().ordinal;
+    let part_2 = format!("component-{part_2_ordinal}");
+    s.apply(PLACE_UNIT, &json!({"sheet":sheet_2.id(),"component":part_2,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}))
+        .unwrap();
+    let mut duplicated = s.project().unwrap().clone();
+    Arc::make_mut(&mut duplicated.components).get_mut(&part_2_ordinal).unwrap().reference = "U1".to_owned();
+    let dup_report = run(&duplicated, s.revision());
+    let dup = &dup_report.reference_designators().unwrap().findings[0];
+    assert_eq!(dup.rule, references::DUPLICATE_REFERENCE);
+    assert_eq!(dup.parts, [part_1, part_2]);
+    assert_eq!(dup.appearances.len(), 4);
+}
+
+/// Detailed reference findings cap at MAX_FINDINGS while totals remain exact and truncated is set.
+#[test]
+fn reference_designator_report_truncates_at_max_findings_with_exact_total() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let mut project = s.project().unwrap().clone();
+    let template = project.components().next().unwrap().clone();
+    let parts = Arc::make_mut(&mut project.components);
+    parts.clear();
+    let count = references::MAX_FINDINGS + 5;
+    for i in 1..=(count as u64) {
+        let mut part = template.clone();
+        part.ordinal = i;
+        part.reference_number = i as usize;
+        part.reference = "R?".to_owned();
+        parts.insert(i, part);
+    }
+    let report = run(&project, s.revision());
+    let rule_run = &report.rules[1];
+    assert_eq!(rule_run.rule, REFERENCE_DESIGNATORS.id);
+    assert_eq!(rule_run.total_findings, count);
+    assert!(rule_run.truncated);
+    let refs = report.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, count);
+    assert_eq!(refs.findings.len(), references::MAX_FINDINGS);
+    assert!(refs.truncated);
+}
+
+/// Reopen a snapshot with its lazy `named_graph` cache cleared, matching a freshly opened file.
+fn cold_session(session: &Session) -> Session {
+    let mut project = (*session.snapshot().unwrap()).clone();
+    project.named_graph = Arc::default();
+    let mut cold = Session::default();
+    cold.open_snapshot(Arc::new(project));
+    cold
+}
+
+/// Build a tiled multi-sheet schematic with wires and net labels using ordinary clipboard paste
+/// doubling so cold named-graph tests exercise realistic density without slow per-item setup.
+/// With `distinct_nets`, every label gets its own name, so each labeled wire is its own net.
+fn scaled_labeled_project(sheets: usize, tiles_per_sheet: usize, with_wires_and_labels: bool, distinct_nets: bool) -> Session {
+    use crate::{
+        clipboard,
+        net_labels::{Label, Style},
+        schematic::{GRID_NM, Point},
+    };
+    let mut tile_session = Session::default();
+    tile_session.apply("project.new", &json!({})).unwrap();
+    tile_session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":tile_session.revision()})).unwrap();
+    if with_wires_and_labels {
+        let pin = tile_session.project().unwrap().symbols()[0].terminals()[0];
+        let at = tile_session.project().unwrap().symbols()[0].pins()[0];
+        let far = Point { x_nm: at.x_nm + 4 * GRID_NM, y_nm: at.y_nm };
+        tile_session.apply(crate::DRAW_WIRE, &json!({"from":pin.inspect(),"to":far,"bends":[],"expected_revision":tile_session.revision()})).unwrap();
+    }
+    let copy_all = |session: &mut Session| {
+        let project = session.project().unwrap();
+        let symbols: Vec<_> = project.symbols().iter().map(|s| s.id()).collect();
+        let wires: Vec<_> = project.wires().iter().map(|w| w.id()).collect();
+        session
+            .execute(clipboard::COPY, &json!({"items":{"symbols":symbols,"wires":wires},"expected_revision":session.revision()}))
+            .unwrap()["clipboard"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // 16 x 16 = 256 symbols per tile.
+    for axis in 0..2 {
+        for size in [1, 2, 4, 8] {
+            let text = copy_all(&mut tile_session);
+            let step = size * 12 * GRID_NM;
+            let (x, y) = if axis == 0 { (step, 0) } else { (0, step) };
+            tile_session.apply(clipboard::PASTE, &json!({"text":text,"x_nm":x,"y_nm":y,"expected_revision":tile_session.revision()})).unwrap();
+        }
+    }
+    let tile = copy_all(&mut tile_session);
+    let extent = 16 * 12 * GRID_NM;
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for index in 1..sheets {
+        session.apply(crate::sheets::CREATE_SHEET, &json!({"name":format!("Sheet {}", index + 1),"expected_revision":session.revision()})).unwrap();
+    }
+    let targets: Vec<_> = session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    for &sheet in &targets {
+        for tile_idx in 0..tiles_per_sheet {
+            let x = (tile_idx as i64 % 2) * extent;
+            let y = (tile_idx as i64 / 2) * extent;
+            session
+                .apply(clipboard::PASTE, &json!({"sheet":sheet.id(),"text":tile,"x_nm":x,"y_nm":y,"expected_revision":session.revision()}))
+                .unwrap();
+        }
+    }
+    let mut project = (*session.snapshot().unwrap()).clone();
+    if with_wires_and_labels {
+        let mut high = project.highest_id();
+        let mut labels_per_sheet = Vec::with_capacity(targets.len());
+        for (sheet_idx, sheet) in targets.iter().enumerate() {
+            let positions: Vec<_> = project
+                .for_sheet(*sheet)
+                .unwrap()
+                .symbols()
+                .iter()
+                .map(|sym| {
+                    let at = sym.pins()[0];
+                    Point { x_nm: at.x_nm + 2 * GRID_NM, y_nm: at.y_nm }
+                })
+                .collect();
+            let labels: Vec<_> = positions
+                .into_iter()
+                .enumerate()
+                .map(|(k, at)| {
+                    high += 1;
+                    let name = if distinct_nets { format!("S{sheet_idx}N{k}") } else { "NETSIG".to_owned() };
+                    Label { id: high, name, style: Style::Local, at, rotation: 0, text: None }
+                })
+                .collect();
+            labels_per_sheet.push(labels);
+        }
+        for (sheet, labels) in Arc::make_mut(&mut project.sheets).iter_mut().zip(labels_per_sheet) {
+            sheet.net_labels = Arc::new(labels);
+            sheet.connectivity = Arc::default();
+        }
+        project.numeric_id_high_water = Some(high);
+        project.validate_net_labels().unwrap();
+    }
+    project.named_graph = Arc::default();
+    let mut cold = Session::default();
+    cold.open_snapshot(Arc::new(project));
+    cold
+}
+
+/// Cold named-graph preparation builds in resumable batches, cancels without touching the
+/// project's cached graph, and matches synchronous `build_named_graph` on collinear, corner,
+/// endpoint, interior and multi-sheet labels.
+#[test]
+fn cold_named_graph_builds_in_cancellable_batches_and_matches_sync_graph() {
+    use crate::schematic::{GRID_NM, Point};
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    // 1. Geometry edge cases: wire start, corner, interior horizontal, interior vertical, collinear.
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":s.revision()})).unwrap();
+    let main = s.project().unwrap().sheets().next().unwrap().target;
+    let second = s.project().unwrap().sheets().nth(1).unwrap().target;
+    for (sheet, x) in [(main, 0), (main, 20 * GRID_NM), (second, 0)] {
+        s.apply(PLACE_SYMBOL, &json!({"sheet":sheet.id(),"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let p_main = s.project().unwrap().for_sheet(main).unwrap();
+    let sym_a = &p_main.symbols()[0];
+    let pin_a0 = sym_a.terminals()[0];
+    let at_a0 = sym_a.pins()[0];
+    let bend = Point { x_nm: at_a0.x_nm + 4 * GRID_NM, y_nm: at_a0.y_nm };
+    let end = Point { x_nm: bend.x_nm, y_nm: bend.y_nm + 4 * GRID_NM };
+    s.apply(crate::DRAW_WIRE, &json!({"sheet":main.id(),"from":pin_a0.inspect(),"to":end,"bends":[bend],"expected_revision":s.revision()})).unwrap();
+    // Place labels on: wire start (at_a0), horizontal interior, corner (bend), vertical interior.
+    let horiz_mid = Point { x_nm: at_a0.x_nm + 2 * GRID_NM, y_nm: at_a0.y_nm };
+    let vert_mid = Point { x_nm: bend.x_nm, y_nm: bend.y_nm + 2 * GRID_NM };
+    for (name, pt, style) in
+        [("START_NET", at_a0, "local"), ("MID_H", horiz_mid, "local"), ("CORNER_NET", bend, "local"), ("MID_V", vert_mid, "global")]
+    {
+        s.apply(
+            crate::net_labels::ADD,
+            &json!({"sheet":main.id(),"name":name,"style":style,"x_nm":pt.x_nm,"y_nm":pt.y_nm,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    // Second symbol on Sheet 2 connects via matching global label on a wire midpoint.
+    let p_second = s.project().unwrap().for_sheet(second).unwrap();
+    let pin_b0 = p_second.symbols()[0].terminals()[0];
+    let at_b0 = p_second.symbols()[0].pins()[0];
+    let end_b = Point { x_nm: at_b0.x_nm + 4 * GRID_NM, y_nm: at_b0.y_nm };
+    s.apply(crate::DRAW_WIRE, &json!({"sheet":second.id(),"from":pin_b0.inspect(),"to":end_b,"bends":[],"expected_revision":s.revision()})).unwrap();
+    let mid_b = Point { x_nm: at_b0.x_nm + 2 * GRID_NM, y_nm: at_b0.y_nm };
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet":second.id(),"name":"MID_V","style":"global","x_nm":mid_b.x_nm,"y_nm":mid_b.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let s = cold_session(&s);
+    let edge_snapshot = s.snapshot().unwrap();
+    assert!(edge_snapshot.named_graph.get().is_none(), "edge snapshot must start cold");
+    let batched_edge = finish(s.prepare_erc(&json!({})).unwrap().compute());
+    assert!(edge_snapshot.named_graph.get().is_none(), "batched ERC must keep cold cache uninitialized");
+    let sync_edge = run(&edge_snapshot, s.revision());
+    assert_eq!(serde_json::to_value(&batched_edge.report).unwrap(), serde_json::to_value(&sync_edge).unwrap());
+
+    // 2. Large cold multi-sheet schematic with 1,024 symbols, 1,024 wires and 1,024 net labels.
+    let large = scaled_labeled_project(4, 1, true, false);
+    let snapshot = large.snapshot().unwrap();
+    assert_eq!(snapshot.components().count(), 1024);
+    assert!(snapshot.named_graph.get().is_none(), "scaled snapshot must start cold");
+
+    // Mid-graph cancellation leaves the project's cache untouched.
+    let cancel_input = large.prepare_erc(&json!({})).unwrap();
+    {
+        let mut fut = std::pin::pin!(cancel_input.compute());
+        let mut cx = Context::from_waker(Waker::noop());
+        for step in 0..3 {
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending), "cold graph must yield at poll {step}");
+        }
+    }
+    assert!(snapshot.named_graph.get().is_none(), "cancelled cold graph must not populate cache");
+
+    // Full cold batched run yields many times and matches synchronous `run` byte-for-byte.
+    let full_input = large.prepare_erc(&json!({})).unwrap();
+    let mut fut = std::pin::pin!(full_input.compute());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut polls = 0usize;
+    let prepared = loop {
+        polls += 1;
+        if let Poll::Ready(prepared) = fut.as_mut().poll(&mut cx) {
+            break prepared;
+        }
+    };
+    assert!(polls > 10, "expected many resumable batches on cold 1,024-label graph, got {polls}");
+    assert!(snapshot.named_graph.get().is_none(), "independent cold ERC must not populate cache");
+    let sync = run(&snapshot, large.revision());
+    assert_eq!(serde_json::to_value(&prepared.report).unwrap(), serde_json::to_value(&sync).unwrap());
+}
+
+/// Measure cold and warm batched ERC timings across 1,024 labeled symbols (one shared name and
+/// 1,024 separate nets) and 4,096 symbols, printing total time and the longest single batch.
+#[test]
+fn erc_large_schematic_scale_timings() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+        time::Instant,
+    };
+
+    let measure = |label: &str, session: &Session| {
+        let input = session.prepare_erc(&json!({})).unwrap();
+        let mut fut = std::pin::pin!(input.compute());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut batches_us = Vec::new();
+        let start = Instant::now();
+        let prepared = loop {
+            let t0 = Instant::now();
+            let poll = fut.as_mut().poll(&mut cx);
+            batches_us.push(t0.elapsed().as_micros());
+            if let Poll::Ready(prepared) = poll {
+                break prepared;
+            }
+        };
+        let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let max_batch_ms = batches_us.iter().copied().max().unwrap_or(0) as f64 / 1000.0;
+        batches_us.sort_unstable();
+        let p95_idx = ((batches_us.len().saturating_sub(1)) * 95) / 100;
+        let p95_batch_ms = batches_us.get(p95_idx).copied().unwrap_or(0) as f64 / 1000.0;
+        eprintln!(
+            "M6_ERC_BENCH case={label} total_ms={total_ms:.3} batches={} max_batch_ms={max_batch_ms:.3} p95_batch_ms={p95_batch_ms:.3} findings={}",
+            batches_us.len(),
+            prepared.report.total_findings,
+        );
+        (prepared, batches_us.len())
+    };
+
+    let labeled = scaled_labeled_project(4, 1, true, false);
+    assert_eq!(labeled.project().unwrap().components().count(), 1024);
+    assert!(labeled.project().unwrap().named_graph.get().is_none());
+    let (cold_1k, cold_1k_batches) = measure("1024_labeled_4sheets_cold", &labeled);
+    assert!(cold_1k_batches > 10);
+    // Warm the project's named_graph cache and measure warm batched ERC.
+    let _ = labeled.project().unwrap().borrowed_electrical_connectivity();
+    let (warm_1k, warm_1k_batches) = measure("1024_labeled_4sheets_warm", &labeled);
+    assert!(warm_1k_batches > 10);
+    assert_eq!(serde_json::to_value(&cold_1k.report).unwrap(), serde_json::to_value(&warm_1k.report).unwrap());
+
+    // 1,024 labels on 1,024 separate nets: each label is its own named net on its own wire.
+    let distinct = scaled_labeled_project(4, 1, true, true);
+    assert_eq!(distinct.project().unwrap().components().count(), 1024);
+    assert!(distinct.project().unwrap().named_graph.get().is_none());
+    let project = distinct.project().unwrap();
+    let mut names = std::collections::BTreeSet::new();
+    for sheet in project.sheets() {
+        names.extend(project.for_sheet(sheet.target).unwrap().net_labels().iter().map(|label| label.name.clone()));
+    }
+    assert_eq!(names.len(), 1024, "every label must carry its own net name");
+    let (cold_distinct, cold_distinct_batches) = measure("1024_labels_1024_nets_4sheets_cold", &distinct);
+    assert!(cold_distinct_batches > 10);
+    let _ = distinct.project().unwrap().borrowed_electrical_connectivity();
+    let (warm_distinct, _) = measure("1024_labels_1024_nets_4sheets_warm", &distinct);
+    assert_eq!(serde_json::to_value(&cold_distinct.report).unwrap(), serde_json::to_value(&warm_distinct.report).unwrap());
+
+    let large = scaled_labeled_project(4, 4, false, false);
+    assert_eq!(large.project().unwrap().components().count(), 4096);
+    assert!(large.project().unwrap().named_graph.get().is_none());
+    let (cold_4k, cold_4k_batches) = measure("4096_symbols_4sheets_cold", &large);
+    assert!(cold_4k_batches > 10);
+    let _ = large.project().unwrap().borrowed_electrical_connectivity();
+    let (warm_4k, warm_4k_batches) = measure("4096_symbols_4sheets_warm", &large);
+    assert!(warm_4k_batches > 10);
+    assert_eq!(serde_json::to_value(&cold_4k.report).unwrap(), serde_json::to_value(&warm_4k.report).unwrap());
 }

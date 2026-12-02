@@ -1,7 +1,7 @@
 //! Named electrical anchors and shared revision-checked editing commands.
 use crate::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Place a local, global or bus text label.
 pub const ADD: &str = "schematic.place_net_label";
@@ -178,15 +178,134 @@ impl Project {
             .flat_map(|symbol| symbol.terminals().into_iter().map(WireEndpoint::Terminal).zip(symbol.pins()))
             .chain(self.hierarchy_endpoints())
     }
+}
 
-    /// Build the full graph once per immutable snapshot. Cache pin positions and routes once
+/// One coordinate-aligned set of closed wire intervals, sorted by start with prefix max ends
+/// so point queries terminate as soon as no earlier segment can reach the queried coordinate.
+#[derive(Default)]
+struct IntervalBucket {
+    items: Vec<(i64, i64, i64, WireEndpoint)>,
+}
+
+impl IntervalBucket {
+    /// Record one closed `[start, end]` interval belonging to `target`.
+    fn push(&mut self, start: i64, end: i64, target: WireEndpoint) {
+        self.items.push((start, end, end, target));
+    }
+
+    /// Sort intervals by start and compute running maximum end for logarithmic point lookup.
+    fn finish(&mut self) {
+        self.items.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut max_end = i64::MIN;
+        for item in &mut self.items {
+            if item.1 > max_end {
+                max_end = item.1;
+            }
+            item.2 = max_end;
+        }
+    }
+
+    /// Visit every wire endpoint whose interval contains `coord`.
+    fn visit_containing(&self, coord: i64, visit: &mut impl FnMut(WireEndpoint)) {
+        let upper = self.items.partition_point(|&(start, _, _, _)| start <= coord);
+        for &(_, end, prefix_max_end, target) in self.items[..upper].iter().rev() {
+            if prefix_max_end < coord {
+                break;
+            }
+            if end >= coord {
+                visit(target);
+            }
+        }
+    }
+}
+
+/// Exact orthogonal wire-route spatial index for one sheet, matching `wire::path_contains_point`
+/// without scanning every wire for every label or power marker.
+#[derive(Default)]
+struct RouteIndex {
+    starts: HashMap<(i64, i64), Vec<WireEndpoint>>,
+    vertical: HashMap<i64, IntervalBucket>,
+    horizontal: HashMap<i64, IntervalBucket>,
+}
+
+impl RouteIndex {
+    /// Index every wire route on `project` in resumable batches.
+    async fn build_batched(project: &Project, batch: &mut crate::erc::Batch) -> Self {
+        let mut index = Self::default();
+        for wire in project.wires() {
+            batch.item().await;
+            index.insert(wire.endpoints()[0], &project.wire_path(wire));
+        }
+        for bucket in index.vertical.values_mut() {
+            batch.item().await;
+            bucket.finish();
+        }
+        for bucket in index.horizontal.values_mut() {
+            batch.item().await;
+            bucket.finish();
+        }
+        index
+    }
+
+    /// Record the start point and every horizontal or vertical leg of one route. A diagonal leg
+    /// contains no point here, exactly as in `wire::path_contains_point`.
+    fn insert(&mut self, target: WireEndpoint, path: &[Point]) {
+        if let Some(&first) = path.first() {
+            self.starts.entry((first.x_nm, first.y_nm)).or_default().push(target);
+        }
+        for pair in path.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            if a.x_nm == b.x_nm {
+                self.vertical.entry(a.x_nm).or_default().push(a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm), target);
+            } else if a.y_nm == b.y_nm {
+                self.horizontal.entry(a.y_nm).or_default().push(a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm), target);
+            }
+        }
+    }
+
+    /// Emit every wire target whose path contains `at`, matching `wire::path_contains_point`.
+    /// A target may be emitted more than once (start point, corner); graph edges are sets.
+    fn visit_contacts(&self, at: Point, mut visit: impl FnMut(WireEndpoint)) {
+        if let Some(targets) = self.starts.get(&(at.x_nm, at.y_nm)) {
+            for &target in targets {
+                visit(target);
+            }
+        }
+        if let Some(bucket) = self.vertical.get(&at.x_nm) {
+            bucket.visit_containing(at.y_nm, &mut visit);
+        }
+        if let Some(bucket) = self.horizontal.get(&at.y_nm) {
+            bucket.visit_containing(at.x_nm, &mut visit);
+        }
+    }
+}
+
+impl Project {
+    /// Build the full graph from this immutable snapshot. Cache pin positions and routes once
     /// per sheet rather than resolving each wire's geometry again for every label.
-    fn build_named_graph(&self) -> Connectivity {
-        let symbols: Vec<_> = self.all_symbols().cloned().collect();
-        let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
+    pub(crate) fn build_named_graph(&self) -> Connectivity {
+        crate::erc::finish(self.build_named_graph_batched(&mut crate::erc::Batch::default(), true))
+    }
+
+    /// Build the same connectivity graph in resumable batches using an indexed route lookup per
+    /// sheet. When `include_display_names` is false (cold ERC runs), skip display-name hashing
+    /// that ERC connectivity checks do not inspect.
+    pub(crate) async fn build_named_graph_batched(&self, batch: &mut crate::erc::Batch, include_display_names: bool) -> Connectivity {
+        let mut symbols = Vec::new();
+        for symbol in self.all_symbols() {
+            batch.item().await;
+            symbols.push(symbol.clone());
+        }
+        let mut wires = Vec::new();
+        for wire in self.sheets.iter().flat_map(|s| s.wires.iter()) {
+            batch.item().await;
+            wires.push(wire.clone());
+        }
         if !self.requires_project_graph() {
-            let mut graph = Connectivity::build(&symbols, &wires);
-            crate::nets::display::assign(self, &mut graph);
+            let mut graph = Connectivity::build_linked_batched(&symbols, &wires, std::iter::empty(), batch).await;
+            if include_display_names {
+                crate::nets::display::assign(self, &mut graph);
+            }
             return graph;
         }
         let mut links = Vec::new();
@@ -196,19 +315,23 @@ impl Project {
             let Some(project) = self.for_sheet(sheet.target) else {
                 continue;
             };
+            batch.pause().await;
             let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
             for (end, at) in project.named_contact_endpoints() {
+                batch.item().await;
                 contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
             }
-            let routes: Vec<_> = project.wires().iter().map(|wire| (wire.endpoints()[0], project.wire_path(wire))).collect();
+            let routes = RouteIndex::build_batched(&project, batch).await;
             let mut local = BTreeMap::new();
             for label in project.hierarchical_labels() {
+                batch.item().await;
                 let end = WireEndpoint::Label(label.id);
                 links.push([end, end]);
                 names.insert(end, (1, label.name.clone()));
                 local.insert(label.name.clone(), end);
             }
             for block in project.sheet_symbols() {
+                batch.item().await;
                 links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
             }
             // Bus labels make no contact of their own: their members take the nets of the
@@ -220,6 +343,7 @@ impl Project {
                 .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global()))
                 .chain(project.power_terminals().map(|(end, name, at)| (end, name, at, true)));
             for (end, name, at, global) in markers {
+                batch.item().await;
                 links.push([end, end]);
                 names.insert(end, (u8::from(!global), name.to_owned()));
                 if let Some(previous) = local.insert(name.to_owned(), end) {
@@ -233,17 +357,14 @@ impl Project {
                 if let Some(ends) = contacts.get(&(at.x_nm, at.y_nm)) {
                     links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
                 }
-                for (target, path) in &routes {
-                    if wire::path_contains_point(path, at) {
-                        links.push([end, *target]);
-                    }
-                }
+                routes.visit_contacts(at, |target| links.push([end, target]));
             }
         }
-        let mut graph = Connectivity::build_linked(&symbols, &wires, links);
-        graph.assign_names(&names);
-        crate::nets::display::assign(self, &mut graph);
-
+        let mut graph = Connectivity::build_linked_batched(&symbols, &wires, links, batch).await;
+        graph.assign_names_batched(&names, batch).await;
+        if include_display_names {
+            crate::nets::display::assign(self, &mut graph);
+        }
         graph
     }
 }

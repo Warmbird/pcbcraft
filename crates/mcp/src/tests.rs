@@ -493,6 +493,40 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
 
+/// MCP receives reference designator findings through the shared ERC run/report commands and
+/// sees them clear once the part is renamed through SET_SYMBOL_FIELDS.
+#[test]
+fn erc_reference_designators_rule_is_shared_with_mcp() {
+    use pcbcraft_engine::{SET_SYMBOL_FIELDS, erc};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let (symbol_id, part_id) = {
+        let project = s.project().unwrap();
+        let symbol = &project.symbols()[0];
+        (symbol.id(), symbol.component_id())
+    };
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol_id,"reference":"R?","value":"R","expected_revision":s.revision()})).unwrap();
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":{},"inspect":false})).unwrap()
+    };
+    let ran = call(&mut s, erc::RUN);
+    let rule = &ran["erc_report"]["rules"][1];
+    assert_eq!(rule["rule"], erc::REFERENCE_DESIGNATORS.id);
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["reference_designators"]["findings"][0];
+    assert_eq!(finding["rule"], erc::references::UNANNOTATED_REFERENCE);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["reference"], "R?");
+    assert_eq!(finding["parts"], json!([part_id]));
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol_id,"reference":"R1","value":"R","expected_revision":s.revision()})).unwrap();
+    assert_eq!(call(&mut s, erc::REPORT)["status"], "stale");
+    let rerun = call(&mut s, erc::RUN);
+    assert_eq!(rerun["erc_report"]["rules"][1]["total_findings"], 0);
+}
+
 /// The same public command accepts wire-end identity and returns termination findings even
 /// when callers omit the general inspection payload. No private GUI-only edit is involved.
 #[test]

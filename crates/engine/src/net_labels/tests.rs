@@ -388,3 +388,61 @@ fn obsolete_power_marker_styles_are_refused_atomically() {
     }
     assert_eq!(crate::command(ADD).unwrap().to_json()["params"]["properties"]["style"]["enum"], json!(["local", "global", "bus"]));
 }
+
+/// The cold-graph route index answers every probe exactly like the linear
+/// `wire::path_contains_point` scan it replaces: route starts, corners, leg interiors and ends,
+/// overlapping, nested and touching collinear legs, a route that doubles back, zero-length and
+/// diagonal legs, single-point and empty routes, crossings without contact, and misses.
+#[test]
+fn route_index_matches_linear_path_scan_on_awkward_geometry() {
+    let p = |x: i64, y: i64| Point { x_nm: x * G, y_nm: y * G };
+    let paths: Vec<Vec<Point>> = vec![
+        vec![p(0, 0), p(10, 0)],
+        vec![p(5, 0), p(15, 0)],
+        vec![p(10, 0), p(20, 0)],
+        vec![p(2, 0), p(3, 0)],
+        vec![p(4, -5), p(4, 5)],
+        vec![p(0, 2), p(6, 2), p(6, 8), p(1, 8)],
+        vec![p(7, 7), p(7, 7)],
+        vec![p(30, 30), p(33, 34)],
+        vec![p(20, 0), p(20, -4), p(20, 4)],
+        vec![p(-3, 9)],
+        vec![],
+    ];
+    let targets: Vec<_> = (0..).map(WireEndpoint::Junction).take(paths.len()).collect();
+    let mut index = RouteIndex::default();
+    for (path, &target) in paths.iter().zip(&targets) {
+        index.insert(target, path);
+    }
+    for bucket in index.vertical.values_mut().chain(index.horizontal.values_mut()) {
+        bucket.finish();
+    }
+    let contacts = |at: Point| {
+        let mut found = BTreeSet::new();
+        index.visit_contacts(at, |target| {
+            found.insert(target);
+        });
+        found
+    };
+    let mut hits = 0;
+    for xs in -12..=72 {
+        for ys in -12..=72 {
+            let at = Point { x_nm: xs * G / 2, y_nm: ys * G / 2 };
+            let expected: BTreeSet<_> =
+                paths.iter().zip(&targets).filter(|(path, _)| wire::path_contains_point(path, at)).map(|(_, &target)| target).collect();
+            hits += expected.len();
+            assert_eq!(contacts(at), expected, "route index disagrees with the linear scan at {at:?}");
+        }
+    }
+    assert!(hits > 200, "probe grid must exercise many contacts, got {hits}");
+    // Spot checks that name the awkward cases explicitly.
+    assert_eq!(contacts(p(10, 0)), targets[..3].iter().copied().collect());
+    assert_eq!(contacts(p(4, 0)), [targets[0], targets[4]].into_iter().collect());
+    assert_eq!(contacts(p(6, 8)), [targets[5]].into_iter().collect());
+    assert_eq!(contacts(p(7, 7)), [targets[6]].into_iter().collect());
+    assert_eq!(contacts(p(30, 30)), [targets[7]].into_iter().collect());
+    assert!(contacts(p(31, 31)).is_empty(), "a diagonal leg has no interior contact");
+    assert_eq!(contacts(p(20, 2)), [targets[8]].into_iter().collect());
+    assert_eq!(contacts(p(-3, 9)), [targets[9]].into_iter().collect());
+    assert!(contacts(p(16, 1)).is_empty());
+}

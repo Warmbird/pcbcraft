@@ -369,6 +369,7 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     assistant: assistant::Assistant,
     session: Session,
+    erc_jobs: no_connect::work::Queue,
     library_editors: library_editors::Editors,
     pending_part_navigation: Option<u64>,
     part_updates: Vec<part_documents::DependencyUpdate>,
@@ -2952,6 +2953,10 @@ impl PcbApp {
             }
             Some(Ok(Some(request))) => request,
         };
+        if live_control::defer_erc(request.body()) {
+            self.start_remote_erc(ctx, request, false);
+            return;
+        }
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;
@@ -3079,6 +3084,7 @@ impl PcbApp {
             self.poll_remote_package_completion(&ctx);
             self.poll_live_control(&ctx);
         }
+        self.poll_erc(&ctx);
         self.poll_route_previews();
         if self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
             self.editor_host_frame(ui, self.integrated_titlebar);

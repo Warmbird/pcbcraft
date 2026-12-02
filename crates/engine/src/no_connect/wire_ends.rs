@@ -197,20 +197,24 @@ impl Project {
 
     /// Report each unmarked free end separately. Marking an end suppresses only that warning;
     /// actual pin connectivity and other ERC/DRC rules remain authoritative.
-    pub(super) fn check_wire_no_connects(&self, report: &mut Report) {
+    pub(super) async fn check_wire_no_connects(&self, report: &mut Report, batch: &mut crate::erc::Batch) {
         for sheet in self.sheets() {
             let Some(view) = self.for_sheet(sheet.target) else { continue };
-            let degree = view.wire_end_degrees();
+            batch.pause().await;
             let named = view.wire_named_contacts();
             let mut owners = BTreeMap::new();
+            let mut degree = BTreeMap::new();
             for wire in view.wires() {
+                batch.item().await;
                 for end in wire.endpoints() {
                     if let WireEndpoint::Junction(id) = end {
                         owners.entry(id).or_insert_with(|| wire.id());
+                        *degree.entry(id).or_insert(0) += 1;
                     }
                 }
             }
             for (&id, &at) in view.junctions.iter() {
+                batch.item().await;
                 let marked = view.no_connect_ends.contains(&id);
                 let free = degree.get(&id) == Some(&1);
                 let dangling = free && !named.contains(&(at.x_nm, at.y_nm));

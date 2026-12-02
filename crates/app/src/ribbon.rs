@@ -421,7 +421,7 @@ impl PcbApp {
             }
             Action::Wire => self.begin_wire(),
             Action::NoConnect => self.begin_no_connect(),
-            Action::Erc => self.run_erc(),
+            Action::Erc => self.run_erc(ctx),
             Action::Components => self.open_component_table(),
             Action::Move | Action::Rotate => {
                 if action == Action::Move

@@ -892,6 +892,17 @@ fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
     }
 }
 
+/// Advance incremental ERC batches until the dialog finishes computing the report.
+fn finish_erc(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..64 {
+        if !h.state().erc_jobs.busy() {
+            return;
+        }
+        h.run();
+    }
+    assert!(!h.state().erc_jobs.busy(), "ERC automation job did not finish");
+}
+
 /// Wait for a named click's accepted UI pass before inspecting or sending more input.
 fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
@@ -2167,6 +2178,7 @@ fn named_erc_ribbon_and_dialog_workflow() {
         "{ribbon}"
     );
     click_handle(&mut h, "toolbar:Electrical:ERC");
+    finish_erc(&mut h);
     assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
 
     let live_read = command(&mut h, erc::REPORT, json!({})).unwrap();
@@ -2194,6 +2206,7 @@ fn named_erc_ribbon_and_dialog_workflow() {
     assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
 
     click_handle(&mut h, "toolbar:Electrical:ERC");
+    finish_erc(&mut h);
     assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
     click_handle(&mut h, &format!("erc_report:report:{rev0}:row:2:remove"));
     assert!(matches!(h.state().dialog, crate::Dialog::None));
@@ -2207,6 +2220,7 @@ fn named_erc_ribbon_and_dialog_workflow() {
     let stale_rows = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:report:"})).unwrap();
     assert!(stale_rows["handles"].as_array().unwrap().is_empty(), "{stale_rows}");
     click_handle(&mut h, "erc_report:run_again");
+    finish_erc(&mut h);
     assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
     assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "current");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev0}:row:0:show")})).is_err());

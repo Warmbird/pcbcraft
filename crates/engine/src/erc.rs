@@ -11,7 +11,13 @@
 use crate::{CommandError, Project, Session, no_connect};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    future::{Future, poll_fn},
+    sync::Arc,
+    task::{Context, Poll, Waker},
+};
+
+pub mod references;
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
@@ -24,30 +30,90 @@ pub struct Rule {
     pub id: &'static str,
     /// Plain label for reports and the editor.
     pub title: &'static str,
-    evaluate: fn(&Project, u64) -> RuleResult,
+    kind: Kind,
 }
 
 impl Rule {
     /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        (self.evaluate)(project, revision)
+        finish(self.evaluate_batched(project, revision, &mut Batch::default()))
+    }
+
+    /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`.
+    async fn evaluate_batched(&self, project: &Project, revision: u64, batch: &mut Batch) -> RuleResult {
+        match self.kind {
+            Kind::NoConnect => RuleResult::NoConnectCheck(project.check_no_connects_batched(revision, batch).await),
+            Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, batch).await),
+        }
+    }
+}
+
+enum Kind {
+    NoConnect,
+    ReferenceDesignators,
+}
+
+/// Bound incremental traversal between cancellation or frame boundaries.
+#[derive(Default)]
+pub(crate) struct Batch {
+    items: usize,
+    independent_graph: bool,
+}
+
+impl Batch {
+    /// A worker must not hold the live editor's lazy connectivity initializer.
+    pub(crate) fn independent_graph(&self) -> bool {
+        self.independent_graph
+    }
+
+    /// Count one unit of work and yield after 64 items so cancellation and browser frames run.
+    pub(crate) async fn item(&mut self) {
+        self.items += 1;
+        if self.items == 64 {
+            self.items = 0;
+            self.pause().await;
+        }
+    }
+
+    /// Yield once to let the host check cancellation or resume on the next browser frame.
+    pub(crate) async fn pause(&mut self) {
+        let mut first = true;
+        poll_fn(|cx| {
+            if std::mem::take(&mut first) {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+}
+
+/// These futures only pause between batches; no I/O or executor is required.
+pub(crate) fn finish<T>(future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
     }
 }
 
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
-pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
+pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", kind: Kind::NoConnect };
+
+/// The reference designator rule: duplicate and unannotated references.
+pub const REFERENCE_DESIGNATORS: Rule =
+    Rule { id: "reference_designators", title: "Duplicate and unannotated references", kind: Kind::ReferenceDesignators };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT];
+static RULES: &[Rule] = &[NO_CONNECT, REFERENCE_DESIGNATORS];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
     RULES
-}
-
-/// Reuse the existing focused evaluator; its report, keys and limits are unchanged.
-fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
 /// The output of one rule, in that rule's existing result shape.
@@ -56,6 +122,8 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// Duplicate and unannotated reference designator findings.
+    ReferenceDesignators(references::Report),
 }
 
 impl RuleResult {
@@ -63,6 +131,7 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::ReferenceDesignators(report) => report.total_findings,
         }
     }
 
@@ -70,6 +139,7 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::ReferenceDesignators(report) => report.truncated,
         }
     }
 
@@ -77,6 +147,15 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
+            Self::ReferenceDesignators(_) => None,
+        }
+    }
+
+    /// This result as the reference designator report, when it is that rule's result.
+    pub fn reference_designators(&self) -> Option<&references::Report> {
+        match self {
+            Self::ReferenceDesignators(report) => Some(report),
+            Self::NoConnectCheck(_) => None,
         }
     }
 }
@@ -122,22 +201,86 @@ impl Report {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
     }
+
+    /// The reference designator rule's report, which the schematic findings list navigates.
+    pub fn reference_designators(&self) -> Option<&references::Report> {
+        self.rules.iter().find_map(|run| run.result.reference_designators())
+    }
 }
 
 /// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
-    let rules = RULES
-        .iter()
-        .map(|rule| {
-            let result = rule.evaluate(project, revision);
-            RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
-        })
-        .collect::<Vec<_>>();
+    finish(run_batched(project, revision, Batch::default()))
+}
+
+/// Evaluate every registered rule in registry order with cooperative batch yields.
+async fn run_batched(project: &Project, revision: u64, mut batch: Batch) -> Report {
+    let mut rules = Vec::with_capacity(RULES.len());
+    for rule in RULES {
+        batch.pause().await;
+        let result = rule.evaluate_batched(project, revision, &mut batch).await;
+        rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
+    }
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
     Report { project: project.id(), revision, rules, total_findings }
 }
 
+/// Immutable command input; cloning the snapshot handle never copies authored project data.
+pub struct Input {
+    project: Arc<Project>,
+    opening: u64,
+    revision: u64,
+}
+
+impl Input {
+    /// Evaluate the registry in resumable batches. Dropping the future leaves the session untouched.
+    pub async fn compute(self) -> Prepared {
+        let batch = Batch { independent_graph: true, ..Batch::default() };
+        let report = Arc::new(run_batched(&self.project, self.revision, batch).await);
+        Prepared { input: self, report }
+    }
+}
+
+/// A complete result that can be adopted only by its original project opening and revision.
+pub struct Prepared {
+    input: Input,
+    report: Arc<Report>,
+}
+
+impl Prepared {
+    /// Construct the same reply as a synchronous command. Live hosts can do this on their worker.
+    pub fn reply(&self) -> Value {
+        current_reply(&self.report)
+    }
+
+    /// Revalidate the captured input at adoption. Never change authored state, history or revision.
+    pub fn publish(self, session: &mut Session) -> bool {
+        if session.history_root_revision() != self.input.opening
+            || session.revision() != self.input.revision
+            || !session.project.as_ref().is_some_and(|project| Arc::ptr_eq(project, &self.input.project))
+        {
+            return false;
+        }
+        session.erc = Some(self.report);
+        true
+    }
+}
+
+fn current_reply(report: &Report) -> Value {
+    json!({"revision": report.revision, "status": Status::Current, "erc_report": report})
+}
+
 impl Session {
+    /// Validate the same command and capture its input without evaluating or publishing anything.
+    pub fn prepare_erc(&self, params: &Value) -> Result<Input, CommandError> {
+        self.authorize_command(RUN)?;
+        self.refuse_stale(RUN, params)?;
+        self.validate_project_command(RUN, params)?;
+        self.open_project()?;
+        let project = self.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?;
+        Ok(Input { project, opening: self.history_root_revision(), revision: self.revision() })
+    }
+
     /// The latest report of this project and its status against the current revision, if any.
     /// Opening, creating, importing, closing or stepping to another project discards the
     /// previous report; edits to the same project keep it, as stale.
@@ -168,7 +311,7 @@ impl Session {
             Some((report, Status::Stale)) => {
                 json!({"revision": self.revision(), "status": Status::Stale, "report_revision": report.revision, "rerun": RUN})
             }
-            Some((report, Status::Current)) => json!({"revision": self.revision(), "status": Status::Current, "erc_report": report}),
+            Some((report, Status::Current)) => current_reply(&report),
         })
     }
 }

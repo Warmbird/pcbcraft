@@ -57,11 +57,11 @@ enum RequestDecision {
 /// Serialize server cancellation and publication authorization. Never hold this lock while
 /// preparing an edit, publishing it, waiting for a response or talking to the peer.
 #[derive(Default)]
-struct RequestAuthority(Mutex<RequestDecision>);
+pub(crate) struct RequestAuthority(Mutex<RequestDecision>);
 
 impl RequestAuthority {
     /// A disconnect or listener stop can cancel only before the editor has acquired the grant.
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         let mut decision = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *decision == RequestDecision::Pending {
             *decision = RequestDecision::Cancelled;
@@ -164,6 +164,68 @@ impl Request {
             Err(failure) => failed_reply(&failure),
         });
     }
+
+    /// Construct a loopback request fixture for desktop ERC worker concurrency tests.
+    #[cfg(test)]
+    pub(crate) fn for_erc_test(body: Value, deadline: Instant, reply: SyncSender<Value>, generation: u64, authority: Arc<RequestAuthority>) -> Self {
+        Self { body, deadline, reply, generation, authority }
+    }
+}
+
+/// The request stays with the editor; the worker only gets an immutable engine snapshot.
+pub(crate) struct ErcRequest {
+    request: Request,
+    chat: bool,
+    port: u16,
+}
+
+impl ErcRequest {
+    /// Wrap a test request with its endpoint metadata for desktop ERC worker tests.
+    #[cfg(test)]
+    pub(crate) fn new(request: Request, chat: bool, port: u16) -> Self {
+        Self { request, chat, port }
+    }
+
+    /// Same endpoint generation and still within the request's commit deadline.
+    pub(crate) fn is_current(&self, live: Option<&LiveControl>, assistant: &crate::assistant::Assistant) -> bool {
+        !self.request.expired()
+            && if self.chat {
+                assistant.turn_open() && assistant.generation() == Some(self.request.generation())
+            } else {
+                live.is_some_and(|live| live.port() == self.port && live.current() == self.request.generation())
+            }
+    }
+
+    /// Deliver a completed report only after the request grants publication on the editor thread.
+    pub(crate) fn finish(
+        self,
+        session: &mut Session,
+        result: Result<Option<crate::no_connect::work::Output>, CommandError>,
+        changed: bool,
+        cancelled: bool,
+    ) {
+        let stale = || CommandError::StaleRevision { current: session.revision() };
+        let outcome = if changed {
+            Err(stale().into())
+        } else if cancelled {
+            Err(Failure::new(ErrorCode::Cancelled, "Electrical rules check cancelled"))
+        } else {
+            result.map_err(Failure::from).and_then(|output| {
+                let Some(output) = output else { return Err(Failure::new(ErrorCode::Cancelled, "Electrical rules check cancelled")) };
+                let reply = output.reply.ok_or_else(|| Failure::new(ErrorCode::Unavailable, "Electrical rules check reply was missing"))?;
+                if !self.request.authority.grant_commit(self.request.deadline) {
+                    return Err(Failure::new(ErrorCode::Cancelled, "Electrical rules check expired before publication"));
+                }
+                if output.prepared.publish(session) { Ok(reply) } else { Err(CommandError::StaleRevision { current: session.revision() }.into()) }
+            })
+        };
+        self.request.answer(outcome);
+    }
+}
+
+/// Only Run needs preparation; Report remains an immediate read of the last complete result.
+pub(super) fn defer_erc(body: &Value) -> bool {
+    body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::erc::RUN
 }
 
 fn failed_reply(failure: &Failure) -> Value {
@@ -424,6 +486,44 @@ fn obsolete(valid: bool, message: &str, revision: u64) -> Failure {
 }
 
 impl PcbApp {
+    /// Check live modal/version/expiry policy, then capture the same command input as the ribbon.
+    pub(super) fn start_remote_erc(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        let id = pcbcraft_engine::erc::RUN;
+        let refusal = if request.expired() {
+            Err(Failure::new(ErrorCode::Cancelled, "Electrical rules check request expired"))
+        } else if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(id) {
+            Err(Failure::new(ErrorCode::Unavailable, reason))
+        } else {
+            check_deferred_version(id, &request.body()["params"])
+        };
+        if let Err(failure) = refusal {
+            request.answer(Err(failure));
+            return;
+        }
+        if self.erc_jobs.busy() {
+            request.answer(Err(Failure::new(ErrorCode::Busy, "An electrical rules check is already running")));
+            return;
+        }
+        // ERC takes no parameters. Validate without copying even a malformed request body.
+        let params = &request.body()["params"]["params"];
+        let input = match self.session.prepare_erc(params) {
+            Ok(input) => input,
+            Err(error) => {
+                request.answer(Err(error.into()));
+                return;
+            }
+        };
+        let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+        let mut remote = Some(ErcRequest { request, chat, port });
+        if let Err(error) = self.start_erc_job(input, &mut remote, Some(ctx.clone())) {
+            if let Some(remote) = remote {
+                remote.request.answer(Err(error.into()));
+            }
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
     /// Recognize the existing read-only command while preserving the live dispatcher's policy.
     pub(super) fn defer_design_check(&mut self, _ctx: &egui::Context, body: &Value) -> bool {
         body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
@@ -792,6 +892,10 @@ impl PcbApp {
     /// dropped unrun: its caller has already given up.
     fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
         if request.expired() {
+            return;
+        }
+        if defer_erc(request.body()) {
+            self.start_remote_erc(ctx, request, true);
             return;
         }
         if self.defer_design_check(ctx, request.body()) {
@@ -1181,6 +1285,73 @@ mod tests {
 #[cfg(test)]
 mod checker_tests {
     use super::*;
+
+    /// The actual live deferral keeps its reply pending, agrees with headless, and discards
+    /// work after an edit or request disconnect without replacing the last complete report.
+    #[test]
+    fn deferred_erc_publishes_only_for_current_live_request_and_source() {
+        use pcbcraft_engine::erc;
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({})).unwrap();
+        let snapshot = app.session.snapshot().unwrap();
+        let mut headless = Session::default();
+        headless.open_snapshot(snapshot.clone());
+        let expected = headless.execute(erc::RUN, &json!({})).unwrap();
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        let request = |app: &PcbApp, params: Value| {
+            let (reply, receive) = mpsc::sync_channel(1);
+            let authority = Arc::new(RequestAuthority::default());
+            (
+                Request {
+                    body: json!({"method":"engine.execute","params":{"command":erc::RUN,"params":params,"inspect":false}}),
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    reply,
+                    generation: app.live_control.as_ref().unwrap().current(),
+                    authority: authority.clone(),
+                },
+                receive,
+                authority,
+            )
+        };
+        let (invalid, reply, _) = request(&app, json!({"unexpected":true}));
+        app.start_remote_erc(&ctx, invalid, false);
+        assert_eq!(reply.try_recv().unwrap()["code"], "invalid_params");
+        assert!(!app.erc_jobs.busy());
+
+        let (run, reply, _) = request(&app, json!({}));
+        assert!(defer_erc(run.body()));
+        app.start_remote_erc(&ctx, run, false);
+        app.poll_erc(&ctx);
+        assert_eq!(reply.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
+        assert!(app.session.erc_report().is_none());
+        for _ in 0..12 {
+            app.poll_erc(&ctx);
+        }
+        let result = reply.try_recv().unwrap();
+        assert_eq!(result["result"]["erc_report"]["rules"], expected["erc_report"]["rules"]);
+        assert_eq!(result["result"], app.session.execute(erc::REPORT, &json!({})).unwrap());
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        let (kept, _) = app.session.erc_report().unwrap();
+
+        let (disconnected, reply, authority) = request(&app, json!({}));
+        app.start_remote_erc(&ctx, disconnected, false);
+        authority.cancel();
+        app.poll_erc(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["code"], "cancelled");
+        assert!(Arc::ptr_eq(&kept, &app.session.erc_report().unwrap().0));
+
+        let (obsolete, reply, _) = request(&app, json!({}));
+        app.start_remote_erc(&ctx, obsolete, false);
+        app.session.apply("project.rename", &json!({"name":"New revision"})).unwrap();
+        let edited = app.session.snapshot().unwrap();
+        app.poll_erc(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["code"], "stale_revision");
+        let (report, status) = app.session.erc_report().unwrap();
+        assert!(Arc::ptr_eq(&kept, &report));
+        assert_eq!(status, erc::Status::Stale);
+        assert!(Arc::ptr_eq(&edited, &app.session.snapshot().unwrap()));
+    }
     /// Deferred MCP reports preserve the existing response shape and never block a later edit.
     /// Revoked endpoints, deadlines and changed snapshots produce errors rather than stale passes.
     #[test]
