@@ -1,7 +1,7 @@
 //! Snapshot-derived class policy for addressed copper. Membership remains in the existing graph.
 #[cfg(test)]
 mod tests;
-use super::{clearance::BoardGeometry, rules, view::BoardView};
+use super::{clearance::BoardGeometry, impedance::BindingIndex, rules, view::BoardView};
 use crate::{
     CommandError, Project,
     net_classes::{self, Property},
@@ -9,6 +9,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 /// Inspect defaults, hard requirements and conflicts at one current copper contact.
@@ -23,13 +24,14 @@ pub struct Applied {
     pub resolution: net_classes::Resolution,
     /// Board impedance profiles bound to any resolved class, with their per-layer width and gap.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub impedance: Vec<super::impedance::Binding>,
+    pub impedance: Vec<Arc<super::impedance::Binding>>,
 }
 
 impl Applied {
     /// Attach the board's profile bindings for the resolved classes to one policy.
     pub(crate) fn new(project: &Project, nets: Vec<NetAddress>, bindings: Vec<ClassBinding>, resolution: net_classes::Resolution) -> Self {
-        let impedance = super::impedance::bindings_for(&project.board.impedance_profiles, &resolution.classes);
+        let profiles = &project.board.impedance_profiles;
+        let impedance = BindingIndex::new(profiles).resolve(profiles, &resolution.classes);
         Self { nets, bindings, resolution, impedance }
     }
 
@@ -73,12 +75,7 @@ impl Applied {
     }
     /// Read one resolved dimension, refusing an unresolved preference rather than inventing one.
     pub(crate) fn value(&self, property: Property) -> Result<i64, CommandError> {
-        self.resolution
-            .values
-            .get(&property)
-            .copied()
-            .flatten()
-            .ok_or_else(|| CommandError::Unavailable(format!("Net-class conflict leaves {} unresolved.", property.as_str())))
+        resolved_value(&self.resolution, property)
     }
 
     /// Hard-bound contradictions affect only operations needing those bounds. A conflicting
@@ -148,6 +145,15 @@ impl Applied {
         }
         Ok((diameter, drill))
     }
+}
+
+fn resolved_value(resolution: &net_classes::Resolution, property: Property) -> Result<i64, CommandError> {
+    resolution
+        .values
+        .get(&property)
+        .copied()
+        .flatten()
+        .ok_or_else(|| CommandError::Unavailable(format!("Net-class conflict leaves {} unresolved.", property.as_str())))
 }
 
 /// Deduplicated object policies explain each finding/query without copying complete rule
@@ -271,6 +277,7 @@ pub(crate) struct NetRules {
     baseline: rules::Effective,
     by_membership: BTreeMap<usize, BTreeSet<Uuid>>,
     clearances: BTreeMap<usize, i64>,
+    profiles: OnceLock<BindingIndex>,
 }
 
 impl NetRules {
@@ -306,11 +313,10 @@ impl NetRules {
         if by_membership.is_empty() {
             return Ok(None);
         }
-        let mut result = Self { baseline, by_membership, clearances: BTreeMap::new() };
+        let mut result = Self { baseline, by_membership, clearances: BTreeMap::new(), profiles: OnceLock::new() };
         for (&member, ids) in &result.by_membership {
-            let ids: Vec<_> = ids.iter().copied().collect();
-            let policy = result.resolve_ids(project, &ids)?.ok_or_else(|| CommandError::InvalidParams("Missing net rule policy.".into()))?;
-            result.clearances.insert(member, policy.value(Property::ClearanceNm)?);
+            let (_, resolution) = result.class_resolution(project, ids.iter())?;
+            result.clearances.insert(member, resolved_value(&resolution, Property::ClearanceNm)?);
         }
         Ok(Some(result))
     }
@@ -337,6 +343,19 @@ impl NetRules {
         if ids.is_empty() {
             return Ok(None);
         }
+        let (bindings, resolution) = self.class_resolution(project, ids.iter())?;
+        let nets = ids.iter().map(|net| NetAddress { project: project.id, scope: project.net_scope(), net: *net }).collect();
+        let profiles = &project.board.impedance_profiles;
+        let impedance = self.profiles.get_or_init(|| BindingIndex::new(profiles)).resolve(profiles, &resolution.classes);
+        Ok(Some(Applied { nets, bindings, resolution, impedance }))
+    }
+
+    /// Scalar spacing and full policies share class authority; only the latter need impedance data.
+    fn class_resolution<'a>(
+        &self,
+        project: &Project,
+        ids: impl Iterator<Item = &'a Uuid>,
+    ) -> Result<(Vec<ClassBinding>, net_classes::Resolution), CommandError> {
         let mut bindings = BTreeSet::new();
         for id in ids {
             let record = project.net_registry.record(*id).ok_or_else(|| CommandError::InvalidParams("Missing classified identity.".into()))?;
@@ -345,8 +364,7 @@ impl NetRules {
         let bindings: Vec<_> = bindings.into_iter().collect();
         let classes: Vec<_> = bindings.iter().map(|binding| binding.class).collect::<BTreeSet<_>>().into_iter().collect();
         let resolution = project.resolve_net_classes_with_rules(&classes, project.board_target(), Some(&self.baseline))?;
-        let nets = ids.iter().map(|net| NetAddress { project: project.id, scope: project.net_scope(), net: *net }).collect();
-        Ok(Some(Applied::new(project, nets, bindings, resolution)))
+        Ok((bindings, resolution))
     }
 
     /// Snapshot object indices refer to deduplicated policies in the result, not saved net IDs.

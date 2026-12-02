@@ -675,8 +675,12 @@ mod bindings {
     }
 
     fn assign(session: &mut Session, classes: &[Uuid]) {
+        let component = *session.project().unwrap().components.keys().next().unwrap();
+        assign_terminal_one(session, component, classes);
+    }
+
+    fn assign_terminal_one(session: &mut Session, component: u64, classes: &[Uuid]) {
         let project = session.project().unwrap();
-        let component = *project.components.keys().next().unwrap();
         let anchor = Anchor {
             kind: AnchorKind::Terminal,
             project: project.id,
@@ -728,6 +732,68 @@ mod bindings {
             .collect();
         added.sort_by_key(|(start, ..)| (start.y_nm, start.x_nm));
         Ok(added.into_iter().map(|(_, layer, width)| (layer, width)).collect())
+    }
+
+    #[test]
+    fn pickup_enriches_only_the_contacted_net() {
+        let mut session = crate::board::ratsnest::tests::fixture();
+        let mut unrelated = Vec::new();
+        // Separate two-terminal nets with the same class. Their membership matters for
+        // clearance, but their profiles have no bearing on a pickup at the original pad.
+        for row in 1..=12 {
+            let mut pins = Vec::new();
+            for x in [0, 10_000_000] {
+                apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":x,"y_nm":row * 10_000_000})).unwrap();
+                let symbol = session.project().unwrap().symbols.last().unwrap();
+                pins.push((symbol.id(), symbol.component));
+            }
+            apply(&mut session, crate::CONNECT_PINS, json!({"from":{"symbol":pins[0].0,"terminal":"1"},"to":{"symbol":pins[1].0,"terminal":"1"}}))
+                .unwrap();
+            unrelated.push(pins[0].1);
+        }
+        apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4,"resolve_existing_footprints":true})).unwrap();
+        let copper: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
+        let class = new_class(&mut session, "Pair");
+        assign(&mut session, &[class]);
+        for component in unrelated {
+            assign_terminal_one(&mut session, component, &[class]);
+        }
+        let ids: BTreeSet<_> = session.project().unwrap().classified_terminals().unwrap().into_values().collect();
+        assert_eq!(ids.len(), 13);
+        set(&mut session, &json!([profile(&copper, Some(vec![class]))])).unwrap();
+        PROFILE_VISITS.set(0);
+        BINDINGS_BUILT.set(0);
+        let board = view(&session);
+        assert!(board.route_rules_at(Point { x_nm: -10_000_000, y_nm: -10_000_000 }, Some(copper[0])).unwrap().is_none());
+        assert_eq!((PROFILE_VISITS.get(), BINDINGS_BUILT.get()), (0, 0));
+        let policy = board.route_rules_at(start(&session), Some(copper[0])).unwrap().unwrap();
+        assert_eq!((PROFILE_VISITS.get(), BINDINGS_BUILT.get()), (1, 1));
+        assert_eq!(policy.track_width(None, Some(copper[0])).unwrap(), 150_000);
+        assert_eq!(policy.impedance_dimensions(copper[0]).unwrap().unwrap().gap_nm, Some(160_000));
+    }
+
+    #[test]
+    fn captured_policies_share_dimension_maps() {
+        let copper = [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)];
+        let classes: Vec<_> = (100..164).map(Uuid::from_u128).collect();
+        let profiles: Vec<Profile> = classes
+            .iter()
+            .enumerate()
+            .map(|(index, class)| {
+                let mut row = profile(&copper, Some(vec![*class]));
+                row["id"] = json!(Uuid::from_u128(200 + index as u128));
+                serde_json::from_value(row).unwrap()
+            })
+            .collect();
+        PROFILE_VISITS.set(0);
+        BINDINGS_BUILT.set(0);
+        let index = BindingIndex::new(&profiles);
+        let first = index.resolve(&profiles, &classes[..1]);
+        for _ in 1..1_000 {
+            let next = index.resolve(&profiles, &classes[..1]);
+            assert!(Arc::ptr_eq(&first[0], &next[0]));
+        }
+        assert_eq!((PROFILE_VISITS.get(), BINDINGS_BUILT.get()), (64, 1));
     }
 
     #[test]

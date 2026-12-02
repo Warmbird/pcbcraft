@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use serde::{Deserialize, Serialize};
@@ -122,18 +122,52 @@ pub struct Binding {
     pub layers: BTreeMap<Uuid, Dimensions>,
 }
 
-/// Profiles bound to any of the given classes, in profile identity order. Classes that are
-/// bound to no profile contribute nothing.
-pub(crate) fn bindings_for(profiles: &[Profile], classes: &[Uuid]) -> Vec<Binding> {
-    profiles
-        .iter()
-        .filter(|profile| profile.bound_classes().iter().any(|class| classes.contains(class)))
-        .map(|profile| Binding {
-            profile: profile.id,
-            name: profile.name.clone(),
-            layers: profile.layers.iter().filter_map(|row| Some((row.signal, row.dimensions.clone()?))).collect(),
-        })
-        .collect()
+/// Index one canonical board snapshot's class bindings. Only matched profiles materialize
+/// their dimensions, and policies for different nets can share the same result.
+#[derive(Clone)]
+pub(crate) struct BindingIndex {
+    by_class: BTreeMap<Uuid, usize>,
+    bindings: Vec<OnceLock<Arc<Binding>>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROFILE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BINDINGS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl BindingIndex {
+    pub(crate) fn new(profiles: &[Profile]) -> Self {
+        let mut by_class = BTreeMap::new();
+        for (index, profile) in profiles.iter().enumerate() {
+            #[cfg(test)]
+            PROFILE_VISITS.set(PROFILE_VISITS.get() + 1);
+            by_class.extend(profile.bound_classes().iter().map(|class| (*class, index)));
+        }
+        Self { by_class, bindings: vec![OnceLock::new(); profiles.len()] }
+    }
+
+    /// Return matches once each, in catalog order, independent of class order.
+    pub(crate) fn resolve(&self, profiles: &[Profile], classes: &[Uuid]) -> Vec<Arc<Binding>> {
+        let matches: BTreeSet<_> = classes.iter().filter_map(|class| self.by_class.get(class).copied()).collect();
+        matches
+            .into_iter()
+            .map(|index| {
+                self.bindings[index]
+                    .get_or_init(|| {
+                        #[cfg(test)]
+                        BINDINGS_BUILT.set(BINDINGS_BUILT.get() + 1);
+                        let profile = &profiles[index];
+                        Arc::new(Binding {
+                            profile: profile.id,
+                            name: profile.name.clone(),
+                            layers: profile.layers.iter().filter_map(|row| Some((row.signal, row.dimensions.clone()?))).collect(),
+                        })
+                    })
+                    .clone()
+            })
+            .collect()
+    }
 }
 
 /// Refuse class bindings that name no class in the project catalog. Kept apart from `validate`
