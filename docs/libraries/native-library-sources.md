@@ -329,7 +329,8 @@ still validates the enclosed item. Notes are one line of 1–1,024 Unicode scala
 line or paragraph separators, or leading or trailing whitespace or U+FEFF. Changing the reason
 or note at the same source address conflicts just like changing native content.
 Preview surfaces this metadata as `change` (or null if absent). The desktop preview and adoption
-result show up to eight changes per page, with the full note visible in its row.
+result show up to eight changes per page inside a bounded scrollable viewport, with the full note
+visible in its row.
 It is user-authored metadata, not evidence that the checker was run. The
 checker-gated authoring path and reporting are not part of this source slice.
 **Save Library Copy** still saves the draft without running publication checks.

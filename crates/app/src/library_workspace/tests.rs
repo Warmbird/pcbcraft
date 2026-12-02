@@ -1568,6 +1568,148 @@ fn adoption_review_virtualizes_large_candidate_and_change_lists() {
     wait_for_adoption_ui(&mut h, "Review selected updates");
     let visible_labels = h.query_all_by_role(Role::Label).count();
     assert!(visible_labels > 0 && visible_labels < 256, "expected virtualized change rows (< 256 labels), rendered {visible_labels}");
+    assert!(crate::tests::fully_visible(&h, "Apply reviewed updates"), "Apply reviewed updates must remain inside the viewport");
+}
+
+/// Paginated change rows with long wrapped notes scroll inside a bounded viewport on a standard
+/// desktop window so Apply reviewed updates and Undo adoption stay inside the pane clip rect and
+/// remain directly clickable by pointer.
+#[test]
+fn adoption_review_scrolls_long_notes_without_clipping_action_buttons() {
+    use pcbcraft_engine::{
+        authoring::{
+            Item as Draft, Kind as DraftKind,
+            publishing::{new_library, prepare},
+        },
+        library::revision_change::{Change, Reason},
+    };
+
+    let mut h = fixture(1280.);
+    h.set_size(egui::vec2(1280., 900.));
+    let manifest = new_library("review-scroll", "Review scroll", "MIT OR Apache-2.0").unwrap();
+    let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let mut documents = first.documents().clone();
+    let mut next = first.item().as_ref().clone();
+    next.name = "GUI renamed symbol".into();
+    let later = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
+    let (path, native) = later.documents().iter().next().unwrap();
+    let long_note = format!("Release detail {}", "wrapped change note ".repeat(45).trim_end());
+    let change = Change { reason: Reason::ErrorFix, note: long_note };
+    documents.insert(format!("{}.pcrelease.json", path.strip_suffix(".json").unwrap()), change.encode_record(native).unwrap());
+    documents.insert("library.json".into(), manifest);
+    {
+        let app = h.state_mut();
+        app.session.install_library_source("review-scroll", Arc::new(sources::NativeSource::load(&documents).unwrap())).unwrap();
+        let item = first.item();
+        let symbol = app.session.libraries().symbol(&item.library, &item.id, item.revision).unwrap();
+        let digest = sources::symbol_digest(&symbol).unwrap();
+        for i in 0..10_i64 {
+            app.session
+                .apply(
+                    pcbcraft_engine::PLACE_SYMBOL,
+                    &json!({"library":symbol.library,"definition":symbol.id,
+                        "definition_revision":symbol.revision(),"definition_digest":digest,
+                        "x_nm":i * 10_000_000,"y_nm":0,"expected_revision":app.session.revision()}),
+                )
+                .unwrap();
+        }
+    }
+    h.run();
+
+    let pane_clip = |h: &Harness<'_, PcbApp>| {
+        let anchor = h.get_by_label("Back to Parts Library").rect().center();
+        let clip = h
+            .output()
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == pcbcraft_chrome::Tokens::get().canvas && r.rect.contains(anchor) && s.clip_rect.contains(anchor) =>
+                {
+                    Some(s.clip_rect)
+                }
+                _ => None,
+            })
+            .expect("adoption pane background paints with the pane clip rect");
+        assert!(clip.bottom() < 900.0, "expected pane clip rect above the status bar, got {clip:?}");
+        clip
+    };
+    let top_reason_rect = |h: &Harness<'_, PcbApp>| {
+        h.query_all_by_label("Change reason: Error fix")
+            .map(|n| n.rect())
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .expect("at least one change reason label is rendered")
+    };
+
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, "Review library updates");
+    wait_for_adoption_ui(&mut h, "Available library revisions");
+    h.state_mut().views.active.library.as_mut().unwrap().adoption.as_mut().unwrap().select_all_for_test();
+    h.run();
+    click(&mut h, "Preview selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    h.get_by_label("Change page 1 of 2");
+
+    let preview_clip = pane_clip(&h);
+    let apply = h.get_by_label("Apply reviewed updates").rect();
+    assert!(preview_clip.contains_rect(apply), "Apply reviewed updates clipped outside pane: apply={apply:?}, clip={preview_clip:?}");
+    assert!(crate::tests::fully_visible(&h, "Apply reviewed updates"));
+
+    let preview_row_before = top_reason_rect(&h);
+    assert!(preview_clip.contains_rect(preview_row_before), "first preview change row should start inside pane clip");
+    h.hover_at(preview_row_before.center());
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        phase: egui::TouchPhase::Move,
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -160.0),
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run();
+    let preview_row_after = top_reason_rect(&h);
+    assert!(
+        preview_row_after.top() < preview_row_before.top() - 20.0,
+        "preview change rows should scroll inside bounded viewport: before={preview_row_before:?}, after={preview_row_after:?}"
+    );
+    assert_eq!(h.get_by_label("Apply reviewed updates").rect(), apply, "scrolling preview changes must not shift Apply button");
+
+    crate::tests::same_frame_click(&mut h, apply.center());
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
+    assert_eq!(h.state().session.project().unwrap().components().count(), 10);
+    assert!(h.state().session.project().unwrap().components().all(|c| c.definition.revision() == 2));
+    h.get_by_label("Change page 1 of 2");
+
+    let result_clip = pane_clip(&h);
+    let undo = h.get_by_label("Undo adoption").rect();
+    assert!(result_clip.contains_rect(undo), "Undo adoption clipped outside pane: undo={undo:?}, clip={result_clip:?}");
+    assert!(crate::tests::fully_visible(&h, "Undo adoption"));
+
+    let result_row_before = top_reason_rect(&h);
+    assert!(result_clip.contains_rect(result_row_before), "first result change row should start inside pane clip");
+    h.hover_at(result_row_before.center());
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        phase: egui::TouchPhase::Move,
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -160.0),
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run();
+    let result_row_after = top_reason_rect(&h);
+    assert!(
+        result_row_after.top() < result_row_before.top() - 20.0,
+        "result change rows should scroll inside bounded viewport: before={result_row_before:?}, after={result_row_after:?}"
+    );
+    assert_eq!(h.get_by_label("Undo adoption").rect(), undo, "scrolling result changes must not shift Undo button");
+
+    crate::tests::same_frame_click(&mut h, undo.center());
+    h.get_by_label("Review library updates");
+    assert!(h.query_by_label("Library revisions adopted").is_none());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
 /// Library notices sit in the painted status bar at the bottom of the window, not in the

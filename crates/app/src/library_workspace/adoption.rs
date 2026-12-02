@@ -277,7 +277,7 @@ impl Review {
         }
         if let Some(result) = &self.result {
             ui.heading("Library revisions adopted");
-            show_changes(ui, &result.report, &mut self.change_page);
+            show_changes(ui, "library-adoption-result-rows", &result.report, &mut self.change_page);
             // The pane closes when the revision changes, but a later local edit such as a color
             // change keeps it. Offer Undo only while the adoption is the next entry Undo restores.
             if !app.session.next_undo_is_authored() {
@@ -323,7 +323,7 @@ impl Review {
         let Some(preview) = self.preview.clone() else { return };
         ui.separator();
         ui.heading("Review selected updates");
-        show_changes(ui, &preview.report, &mut self.change_page);
+        show_changes(ui, "library-adoption-preview-rows", &preview.report, &mut self.change_page);
         if controls::button(ui, "Apply reviewed updates").clicked() {
             let params = json!({"instances":self.selected,"expected_revision":preview.revision,"preview":preview.token});
             self.start(app, ui.ctx(), PendingKind::Apply, params);
@@ -366,8 +366,9 @@ fn change_view(report: Value) -> ChangeView {
 // page instead of laying out every change (including full notes) on each repaint.
 const CHANGES_PER_PAGE: usize = 8;
 
-/// Render one page of exact changes without truncating the source notes or field values.
-fn show_changes(ui: &mut egui::Ui, report: &Value, page: &mut usize) {
+/// Render one page of exact changes inside a bounded scrollable viewport without truncating
+/// the source notes or field values.
+fn show_changes(ui: &mut egui::Ui, id_salt: &str, report: &Value, page: &mut usize) {
     let Some(rows) = report["changes"].as_array().filter(|rows| !rows.is_empty()) else { return };
     let page_count = rows.len().div_ceil(CHANGES_PER_PAGE);
     *page = (*page).min(page_count - 1);
@@ -383,35 +384,39 @@ fn show_changes(ui: &mut egui::Ui, report: &Value, page: &mut usize) {
         });
     }
     let start = *page * CHANGES_PER_PAGE;
-    for row in &rows[start..(start + CHANGES_PER_PAGE).min(rows.len())] {
-        let text = |key: &str| row[key].as_str().unwrap_or_default();
-        let pin = &row["to"];
-        ui.label(format!(
-            "{}: {}/{} r{} → r{}",
-            text("reference"),
-            pin["library"].as_str().unwrap_or_default(),
-            pin["id"].as_str().unwrap_or_default(),
-            row["from"]["revision"],
-            pin["revision"]
-        ));
-        let change = &row["change"];
-        if let (Some(reason), Some(note)) = (change["reason"].as_str(), change["note"].as_str()) {
-            let label = match reason {
-                "specification" => "Specification",
-                "customer" => "Customer",
-                "obsolescence_sourcing" => "Obsolescence / sourcing",
-                "error_fix" => "Error fix",
-                "other" => "Other",
-                _ => reason,
-            };
-            ui.label(format!("Change reason: {label}"));
-            ui.label(note);
+    let footer = ui.spacing().interact_size.y + ui.spacing().item_spacing.y * 2.0;
+    let max_height = (ui.available_height() * 0.45).clamp(120.0, 280.0).min((ui.available_height() - footer).max(60.0));
+    egui::ScrollArea::vertical().id_salt((id_salt, *page)).max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+        for row in &rows[start..(start + CHANGES_PER_PAGE).min(rows.len())] {
+            let text = |key: &str| row[key].as_str().unwrap_or_default();
+            let pin = &row["to"];
+            ui.label(format!(
+                "{}: {}/{} r{} → r{}",
+                text("reference"),
+                pin["library"].as_str().unwrap_or_default(),
+                pin["id"].as_str().unwrap_or_default(),
+                row["from"]["revision"],
+                pin["revision"]
+            ));
+            let change = &row["change"];
+            if let (Some(reason), Some(note)) = (change["reason"].as_str(), change["note"].as_str()) {
+                let label = match reason {
+                    "specification" => "Specification",
+                    "customer" => "Customer",
+                    "obsolescence_sourcing" => "Obsolescence / sourcing",
+                    "error_fix" => "Error fix",
+                    "other" => "Other",
+                    _ => reason,
+                };
+                ui.label(format!("Change reason: {label}"));
+                ui.label(note);
+            }
+            for field in row["fields"].as_array().into_iter().flatten() {
+                let text = |key: &str| field[key].as_str().unwrap_or_default();
+                ui.label(format!("{}: {} → {}", text("field"), text("before"), text("after")));
+            }
         }
-        for field in row["fields"].as_array().into_iter().flatten() {
-            let text = |key: &str| field[key].as_str().unwrap_or_default();
-            ui.label(format!("{}: {} → {}", text("field"), text("before"), text("after")));
-        }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -422,7 +427,8 @@ mod tests {
         kittest::{NodeT, Queryable},
     };
 
-    /// Exercise the shared preview/result renderer at the 4,096-instance limit with full notes.
+    /// Exercise the shared preview/result renderer at the 4,096-instance limit with full notes
+    /// at a standard desktop height, keeping trailing actions inside the viewport.
     #[test]
     fn large_adoption_review_submits_only_the_current_page_of_notes() {
         let note = |i: usize| format!("{i:04} {}", "x".repeat(1019));
@@ -432,9 +438,13 @@ mod tests {
                        "change":{"reason":"other","note":note(i)}})
             })
             .collect();
-        let mut harness = Harness::builder()
-            .with_size(egui::vec2(1600., 1800.))
-            .build_ui_state(|ui, (report, page): &mut (Value, usize)| show_changes(ui, report, page), (json!({"changes":rows}), 0_usize));
+        let mut harness = Harness::builder().with_size(egui::vec2(1600., 900.)).build_ui_state(
+            |ui, (report, page): &mut (Value, usize)| {
+                show_changes(ui, "library-adoption-preview-rows", report, page);
+                let _ = controls::button(ui, "Apply reviewed updates");
+            },
+            (json!({"changes":rows}), 0_usize),
+        );
         harness.run();
         let started = std::time::Instant::now();
         for _ in 0..8 {
@@ -442,6 +452,7 @@ mod tests {
         }
         eprintln!("render 8 harness updates for 4,096 rows, 1,024 scalars per note: {:?}", started.elapsed());
         harness.get_by_label("Change page 1 of 512");
+        assert!(harness.get_by_label("Apply reviewed updates").rect().bottom() < 900.0);
         for i in 0..8 {
             harness.get_by_label(&note(i));
         }
@@ -450,11 +461,13 @@ mod tests {
         harness.get_by_label("Next change page").click();
         harness.run();
         harness.get_by_label("Change page 2 of 512");
+        assert!(harness.get_by_label("Apply reviewed updates").rect().bottom() < 900.0);
         harness.get_by_label(&note(8));
         assert!(harness.query_by_label(&note(0)).is_none());
         harness.state_mut().1 = usize::MAX;
         harness.run();
         harness.get_by_label("Change page 512 of 512");
+        assert!(harness.get_by_label("Apply reviewed updates").rect().bottom() < 900.0);
         harness.get_by_label(&note(4095));
         assert!(harness.get_by_label("Next change page").accesskit_node().is_disabled());
     }
