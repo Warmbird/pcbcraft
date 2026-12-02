@@ -168,6 +168,9 @@ fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
     let mut params = exact;
     params["digest"] = lookup["digest"].clone();
     params["expected_revision"] = json!(opening);
+    let mut policy = Policy::standard();
+    policy.states.iter_mut().find(|state| state.id == "released").unwrap().on_place = lifecycle::OnPlace::Warn;
+    params["policy"] = json!(policy);
     let adopt = command(lifecycle::ADOPT, params.clone());
     params["dry_run"] = json!(true);
     let preview = command(lifecycle::ADOPT, params);
@@ -202,6 +205,36 @@ fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
     let inspection = execute_both(&mut headless, &mut editor, command(lifecycle::INSPECT, json!({})));
     assert_eq!(inspection["revision"], opening + 1);
     assert_eq!(inspection["assessments"][0]["assertion"], json!(assertion));
+
+    let mut place = command(
+        PLACE_SYMBOL,
+        json!({"library":symbol.library,"definition":symbol.id,"definition_revision":symbol.revision(),
+        "definition_digest":symbol_digest(&symbol).unwrap(),"x_nm":0,"y_nm":0,"expected_revision":editor.session.revision()}),
+    );
+    place["inspect"] = json!(true);
+    let reply = execute_both(&mut headless, &mut editor, place.clone());
+    assert_eq!(reply["findings"].as_array().map(Vec::len), Some(1));
+    let first = &reply["findings"][0];
+    assert_eq!(first["kind"], "placed_revision_state");
+    assert_eq!(first["revision"], json!(assertion.target));
+    assert_eq!(first["assertion"], json!(assertion.address));
+    assert_eq!(first["instance"], editor.session.project().unwrap().components().next().unwrap().id());
+    place["inspect"] = json!(false);
+    place["params"]["x_nm"] = json!(25_400_000);
+    place["params"]["expected_revision"] = json!(editor.session.revision());
+    let suppressed = execute_both(&mut headless, &mut editor, place);
+    assert_eq!(suppressed, json!({"revision":editor.session.revision()}));
+    let before = editor.session.inspect();
+    let snapshot = editor.session.snapshot().unwrap();
+    let mut list = command(lifecycle::FINDINGS, json!({}));
+    let findings = execute_both(&mut headless, &mut editor, list.clone());
+    list["inspect"] = json!(true);
+    assert_eq!(execute_both(&mut headless, &mut editor, list), findings);
+    assert_eq!(findings["findings"].as_array().map(Vec::len), Some(2));
+    assert_eq!(&findings["findings"][0], first);
+    assert_eq!(findings["findings"][1]["instance"], snapshot.components().last().unwrap().id());
+    assert_eq!(editor.session.inspect(), before);
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
 }
 
 /// A read-only headless MCP session answers where-used through the ordinary execute tool in

@@ -292,7 +292,8 @@ replace the other's startup choice.
 To compare views, choose **View → Split**, pan one pane, and select a symbol:
 the other pane highlights it while keeping its own selection. **View → Settings**
 can also pan other views to reveal a selection. On desktop, **View → New window**
-opens another view without moving the existing panes; repeat it for another
+opens another editor window laid out like this one, with the same panes and cameras as
+independent views; repeat it for another
 window, and use Split inside either window. **Detach** moves the active pane,
 while **Dock** in a detached window adds its active pane to the main window.
 Right-click a sheet tab to open beside it or close that pane. Closing a detached
@@ -643,10 +644,13 @@ closure across drawings, edge clearance or manufacturing validity.
 The interactive route tool supports straight segments only. `pcb.set_arc_tracks`
 replaces the board's complete list of exact circular records in the open project.
 Save the project separately to write those changes to disk. Boards containing
-arcs display an unsupported-geometry explanation instead of an incomplete PCB
-view; DRC, queries, clipboard and fabrication refuse them.
-See [circular copper records](pcb/circular-copper-records.md) before trying that
-storage command. Undo or remove the records to resume ordinary PCB editing.
+arcs support viewing and navigation in PCB Layout when they have no saved teardrop
+intents. A board containing both displays an unsupported-geometry notice.
+The shared clearance query and DRC check arcs on their copper layers. Canvas
+editing, clipboard, default fabrication exports and recipes that select copper
+layers remain unavailable on arc boards. See
+[circular copper records](pcb/circular-copper-records.md) for the command and
+supported operations. Undo or remove the records to resume ordinary PCB editing.
 
 To route a track, activate a copper layer and press **X**. The crosshair follows
 the pointer, and the target marker shows nearby grid points and copper contacts.
@@ -842,12 +846,22 @@ address (replace these example values with your library item's address):
 See [where-used](libraries/native-library-sources.md#find-where-a-revision-is-used) for
 what counts as a use and how to distinguish assignments from board placements.
 
-If a loaded source has a publisher lifecycle assertion, use
-[`library.lifecycle_assertion`](libraries/native-library-sources.md#lifecycle-assertions)
+**File → Project Lifecycle…** shows the project's policies and the parts that
+match their placement-warning states. To adopt an assertion from a loaded
+library, inspect the publishing library ID, assertion ID and exact revision,
+then choose which states should warn before adopting. A matching canvas
+placement still succeeds; look for the warning in the status bar.
+
+From MCP, use [`library.lifecycle_assertion`](libraries/native-library-sources.md#lifecycle-assertions)
 with its exact assertion revision. Pass the returned digest and the project
 revision to `project.adopt_lifecycle`; `dry_run: true` previews the assessment
 without editing. `project.inspect_lifecycle` works offline after adoption. This
-changes lifecycle metadata, not the definition selected by the placed part.
+changes lifecycle metadata, not the definition selected by the placed part. A
+policy state with `on_place: "warn"` makes `schematic.place_symbol`,
+`schematic.place_part` and `schematic.place_resistor` report a
+`placed_revision_state` finding when they place that revision.
+`schematic.paste` and `part.set_selection` report none; `project.lifecycle_findings`
+lists every placed part with such a revision, however it was added.
 
 For multiple-sheet projects, take the desired sheet UUID from `inspect_project`
 and include it as `sheet` in schematic edits and footprint placement. Use
@@ -975,18 +989,16 @@ Ctrl+Shift+X (macOS: Command+Shift+X) starts the standalone via tool. On native
 non-Latin layouts, it uses physical X when the logical character has no key
 mapping; Windows Shift+Delete remains Cut.
 
-With a configured board, at least one closed Board Outline loop and a resolvable
-placement origin, **Manufacture → Fabrication → Outputs** generates one ZIP without
-editing the design. The Gerber profile uses only the closed outline loops. The embedded
-`manifest.json` lists Gerber and drill member byte sizes and SHA-256. If the board has
-circular non-plated holes, the ZIP includes `-NPTH.drl` separately from the plated
-`-PTH.drl` file.
-Desktop can replace the same ZIP on re-export; cancellation, a busy output worker or
-destination errors can prevent a successful save. In the browser, Outputs requests
-one download; check that your browser saved it. The **Output preflight** button
-shows lifecycle warnings from the capture used for that output. Activate a row
-to see its exact revision and paths. Warnings do not stop export or become
-members of the ZIP.
+In PCB Layout, open **Output Setup** from **Layout → Board** or **Manufacture →
+Fabrication**. Choose what to include and select **Generate ZIP**. You can save
+the settings as a project recipe for later use. The same form is available
+under **Manufacturing → Review → Package**. Gerber profile output uses closed
+Board Outline loops, and the embedded manifest records the byte size and SHA-256
+of every included file. Desktop asks where to save the ZIP, and the browser
+requests one download. In PCB Layout, the **Output preflight** button shows
+lifecycle warnings from the capture used for that output; activate a row to see
+its exact revision and paths. Warnings do not stop export or become members of
+the ZIP.
 
 For pads exported on a layer, round pads retain C flashes.
 R/O flashes require individually quarter-turn library and placement rotations and a
@@ -1057,6 +1069,7 @@ for checking, worker failures and current output limits.
 **Layout → Board → Remove pours** (Ctrl+B, or Command+B on macOS) removes the
 copper while retaining zone outlines and settings; affected airwires return.
 **Pour copper** (B) restores the fill and resumes automatic refill after edits.
-Fabrication export is unavailable on boards with copper zones. Each zone belongs
+Fabrication export writes the poured copper into the copper Gerber files and is
+refused while copper is not poured for the current board. Each zone belongs
 to a chosen net and copper layer. Full-board zone generation from a layer's
 assigned default net is planned in #263.

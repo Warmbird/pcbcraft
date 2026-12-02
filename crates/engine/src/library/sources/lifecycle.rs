@@ -9,10 +9,12 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 mod adoption;
-mod finding;
+mod placement;
 pub(crate) use adoption::COMMANDS;
-pub use adoption::{ADOPT, Assessments, INSPECT, LOOKUP};
-pub use finding::{PLACED_REVISION_STATE, PlacedRevisionState, StateSource};
+pub use adoption::{ADOPT, AdoptionJob, Assessments, INSPECT, LOOKUP, PreparedAdoption};
+#[cfg(test)]
+pub(crate) use placement::count_component_iteration;
+pub use placement::{FINDINGS, PLACED_REVISION_STATE, PlacedRevisionState, PlacementReport, StateSource, is_advised_placement};
 
 /// Native source document format for an immutable publisher assertion revision.
 pub const FORMAT: &str = "pcbcraft-lifecycle-assertion/1";
@@ -65,6 +67,22 @@ pub enum Disposition {
     Obsolete,
 }
 
+/// What placing a part in a state does. Placement is never refused; `warn` adds a finding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnPlace {
+    #[default]
+    Allow,
+    Warn,
+}
+
+impl OnPlace {
+    /// The default is not stored, so policies without a placement action keep their bytes.
+    fn is_allow(&self) -> bool {
+        *self == Self::Allow
+    }
+}
+
 /// A stable scheme state, with a presentation label independent of its policy meaning.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +90,9 @@ pub struct State {
     pub id: String,
     pub label: String,
     pub disposition: Disposition,
+    /// Absent reads as `allow`. Readers that predate the field refuse it as unknown.
+    #[serde(default, skip_serializing_if = "OnPlace::is_allow")]
+    pub on_place: OnPlace,
 }
 
 /// An exact scheme revision and its project-authored state mapping in presentation order.
@@ -104,7 +125,7 @@ impl Policy {
                 ("obsolete", "Obsolete", Obsolete),
             ]
             .into_iter()
-            .map(|(id, label, disposition)| State { id: id.into(), label: label.into(), disposition })
+            .map(|(id, label, disposition)| State { id: id.into(), label: label.into(), disposition, on_place: OnPlace::Allow })
             .collect(),
         }
     }
@@ -129,6 +150,11 @@ impl Policy {
     /// Resolve a stable ID, leaving unknown states unclassified.
     pub fn disposition(&self, id: &str) -> Option<Disposition> {
         self.states.iter().find(|state| state.id == id).map(|state| state.disposition)
+    }
+
+    /// Resolve the placement action of a stable ID; an unmapped state has none.
+    pub fn on_place(&self, id: &str) -> Option<OnPlace> {
+        self.states.iter().find(|state| state.id == id).map(|state| state.on_place)
     }
 }
 

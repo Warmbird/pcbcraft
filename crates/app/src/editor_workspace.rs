@@ -37,7 +37,10 @@ pub(super) struct EditorViews {
     primary: ViewId,
     selection_source: Option<(ViewId, Workspace)>,
     report_probe: Option<ReportProbe>,
+    pub(super) net_probe: Option<crate::net_highlight::Probe>,
     pending_reveal: BTreeMap<ViewId, PendingReveal>,
+    /// The parked view created at startup until it is first shown, when it is seeded like a new view.
+    spare: Option<ViewId>,
 }
 
 /// A report projects stable addresses for one board and one live source revision. Neither
@@ -79,6 +82,7 @@ struct PendingReveal {
     source: ViewInput,
     target: ViewInput,
     policy: SelectionFollow,
+    net: bool,
 }
 
 impl Default for EditorViews {
@@ -96,7 +100,9 @@ impl Default for EditorViews {
             primary: ViewId(0),
             selection_source: None,
             report_probe: None,
+            net_probe: None,
             pending_reveal: BTreeMap::new(),
+            spare: Some(ViewId(1)),
         }
     }
 }
@@ -163,8 +169,10 @@ impl EditorViews {
                         Some(layout) => Some(Layout::from_state(layout, &ids)?),
                         None => None,
                     },
+                    keep_copied_cameras_on_reopen: false,
                     rects: Vec::new(),
-                    project_cards: Vec::new(),
+                    workspace_cards: Vec::new(),
+                    render_window_cards: None,
                 },
             );
         }
@@ -180,6 +188,7 @@ impl EditorViews {
         self.next_host = next_host;
         self.selection_source = None;
         self.report_probe = None;
+        self.net_probe = None;
         self.pending_reveal.clear();
         Some(())
     }
@@ -256,7 +265,7 @@ impl EditorViews {
 
     /// Allocate a distinct input identity and copy only the source's target and navigation.
     /// `replacement` retains the source's pending navigation while seeding a host left behind;
-    /// ordinary copies supersede pending navigation so split views start at the displayed zoom.
+    /// ordinary copies supersede explicit navigation requests but retain first-open PCB framing.
     fn duplicate(&mut self, source: ViewId, replacement: bool) -> Option<ViewId> {
         let id = ViewId(self.next_view);
         let next = self.next_view.checked_add(1)?;
@@ -297,6 +306,7 @@ impl EditorViews {
     }
 
     /// Open another view in its own native host without moving or focusing existing views.
+    /// The new host shows that view alone; [`Self::open_window_like`] copies a whole layout.
     pub(super) fn open_window(&mut self, source: ViewId) -> Option<HostId> {
         self.owner(source)?;
         let host = HostId(self.next_host);
@@ -306,6 +316,59 @@ impl EditorViews {
         self.hosts.insert(host, ViewHost::new(id));
         self.suspend();
         Some(host)
+    }
+
+    /// Open a native host laid out like the window holding `source`: the same visible and cached
+    /// documents, divider positions, parked panes and remembered collapsed split. The copy of a
+    /// visible `source` takes focus; addressing a cached document focuses the copy of the source
+    /// window's focused pane. Every pane is a fresh view forked as [`Self::open_window`] forks
+    /// one, with its own document, workspace and cameras. The first reopen of a copied
+    /// collapsed split retains those cameras. Later navigation in either window leaves the
+    /// other unchanged. The source window keeps every view and its focus; the startup
+    /// spare is a seeding slot, not a parked pane, and is not copied. An unknown view, a layout
+    /// reference that cannot be copied or an exhausted view or host ID changes nothing. Returns
+    /// the new host with each copy paired with its source view in stable screen order.
+    pub(super) fn open_window_like(&mut self, source: ViewId) -> Option<(HostId, Vec<(ViewId, ViewId)>)> {
+        let owner = self.owner(source)?;
+        let host = self.hosts.get(&owner)?;
+        // Members in stable screen order, so each copy takes its source's index in the saved tree.
+        let mut ids = host.layout.views();
+        for id in host.parked.iter().copied().filter(|id| Some(*id) != self.spare).chain(host.collapsed.iter().flat_map(Layout::views)) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let indices: BTreeMap<ViewId, usize> = ids.iter().copied().enumerate().map(|(index, id)| (id, index)).collect();
+        let layout = host.layout.saved_state(&indices)?;
+        let collapsed = match host.collapsed.as_ref() {
+            None => None,
+            Some(tree) => Some(tree.saved_state(&indices)?),
+        };
+        let parked = host.parked.iter().filter_map(|id| indices.get(id).copied()).collect::<Vec<_>>();
+        let focused = if host.layout.visible_views().contains(&source) { source } else { host.focused };
+        let focused = *indices.get(&focused)?;
+        let new = HostId(self.next_host);
+        let next_host = self.next_host.checked_add(1)?;
+        self.next_view.checked_add(ids.len() as u64)?;
+        let copies = ids.iter().map(|id| self.duplicate(*id, false)).collect::<Option<Vec<_>>>()?;
+        let first = *copies.first()?;
+        let parked = parked.iter().map(|index| copies.get(*index).copied()).collect::<Option<Vec<_>>>()?;
+        // Build the whole host before touching the counters or the host map.
+        let host = ViewHost {
+            layout: Layout::from_state(&layout, &copies)?,
+            focused: *copies.get(focused)?,
+            parked,
+            collapsed: match collapsed.as_ref() {
+                None => None,
+                Some(tree) => Some(Layout::from_state(tree, &copies)?),
+            },
+            keep_copied_cameras_on_reopen: collapsed.is_some(),
+            ..ViewHost::new(first)
+        };
+        self.next_host = next_host;
+        self.hosts.insert(new, host);
+        self.suspend();
+        Some((new, copies.into_iter().zip(ids).collect()))
     }
 
     /// Remove a placement and collapse only its branch. The caller retains or removes the view.
@@ -349,9 +412,7 @@ impl EditorViews {
             let parked = self.hosts.get_mut(&source)?.parked.pop();
             let replacement = if let Some(parked) = parked {
                 let camera = self.view(id)?.camera.clone().fork_navigation();
-                if self.view(parked)?.workspace == self.view(id)?.workspace {
-                    self.view_mut(parked)?.camera = camera;
-                }
+                self.seed_navigation(parked, camera, self.view(id)?.workspace);
                 parked
             } else {
                 self.duplicate(id, true)?
@@ -546,6 +607,14 @@ impl EditorViews {
         }
     }
 
+    /// Seed every live and cached view with the remembered schematic and PCB snapping, as
+    /// [`Self::set_grid_defaults`] does for the spacing.
+    pub(super) fn set_snap_defaults(&mut self, schematic: bool, board: bool) {
+        for view in self.all_mut() {
+            view.set_snap_defaults(schematic, board);
+        }
+    }
+
     /// Bind all live and cached views after successful file adoption, preserving host placement
     /// and workspace choices. This explicit project replacement precedes saved-layout restoration;
     /// ordinary synchronization must still retain genuinely missing document placeholders.
@@ -555,6 +624,7 @@ impl EditorViews {
         }
         self.selection_source = None;
         self.report_probe = None;
+        self.net_probe = None;
         self.pending_reveal.clear();
     }
 
@@ -567,6 +637,9 @@ impl EditorViews {
         if changed {
             self.selection_source = None;
             self.pending_reveal.clear();
+        }
+        if self.net_probe.is_some() && !self.net_probe_current(session) {
+            self.net_probe = None;
         }
         if self.report_probe.as_ref().is_some_and(|probe| !self.probe_is_current(probe, session)) {
             self.report_probe = None;
@@ -641,8 +714,27 @@ impl EditorViews {
         let Some(source) = self.active.input(session) else {
             return;
         };
+        self.schedule_follow(source, session, policy, false);
+    }
+
+    /// Cancel the transient probe and any camera moves it queued.
+    pub(super) fn clear_net_probe(&mut self) {
+        self.net_probe = None;
+        self.pending_reveal.retain(|_, pending| !pending.net);
+    }
+
+    /// Queue a net probe through the same directional policy and view lifetime as selection.
+    pub(super) fn schedule_net_follow(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) {
+        self.pending_reveal.clear();
+        if let Some(source) = self.view(id).and_then(|view| view.input(session)) {
+            self.schedule_follow(source, session, policy, true);
+        }
+    }
+
+    /// Queue a single reveal for each eligible visible pane. Net probes only follow across
+    /// workspaces, while ordinary selection also follows between views of the same workspace.
+    fn schedule_follow(&mut self, source: ViewInput, session: &Session, policy: SelectionFollow, net: bool) {
         let from_primary = self.in_primary_pane(source.view());
-        // Hidden cached documents never paint, so a queued reveal there could never be consumed.
         for id in self.hosts.values().flat_map(|host| host.layout.visible_views()) {
             let allowed = match policy {
                 SelectionFollow::Off => false,
@@ -652,10 +744,13 @@ impl EditorViews {
             };
             if id != source.view()
                 && allowed
-                && let Some(view) = self.view(id).filter(|view| self.active.shares_project(view, session))
+                && let Some(view) = self.view(id).filter(|view| {
+                    self.view(source.view())
+                        .is_some_and(|origin| origin.shares_project(view, session) && (!net || origin.workspace != view.workspace))
+                })
                 && let Some(target) = view.input(session)
             {
-                self.pending_reveal.insert(id, PendingReveal { source, target, policy });
+                self.pending_reveal.insert(id, PendingReveal { source, target, policy, net });
             }
         }
     }
@@ -866,7 +961,7 @@ impl EditorViews {
 
     /// Consume a reveal once, after the target host supplies geometry. Stale inputs, changed
     /// policies and closed hosts discard it, and each target uses its own coordinate system.
-    fn reveal_for(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
+    fn reveal_for(&mut self, id: ViewId, session: &Session, policy: SelectionFollow, appearance: &crate::board_appearance::Appearance) -> bool {
         let Some(pending) = self.pending_reveal.remove(&id) else {
             return false;
         };
@@ -878,7 +973,50 @@ impl EditorViews {
         {
             return false;
         }
-        self.reveal_highlight(id, session, policy)
+        if pending.net { self.reveal_net(id, session, pending, appearance) } else { self.reveal_highlight(id, session, policy) }
+    }
+
+    /// Bring a matching net into the receiving pane. If the current schematic sheet has
+    /// no part of the net, show a matching sheet and defer panning until that tab paints.
+    fn reveal_net(&mut self, id: ViewId, session: &Session, pending: PendingReveal, appearance: &crate::board_appearance::Appearance) -> bool {
+        if !self.net_probe_current(session) {
+            return false;
+        }
+        let Some(probe) = self.net_probe.as_ref() else { return false };
+        match self.view(id).and_then(EditorView::target) {
+            Some(DocumentTarget::Sheet(_)) => {
+                let (Some(members), Some(current)) = (probe.schematic.clone(), self.view(id).and_then(|view| view.snapshot(session))) else {
+                    return false;
+                };
+                if members.iter().any(|&end| current.endpoint_position(end).is_some()) {
+                    if let Some(view) = self.view_mut(id) {
+                        view.camera.reveal_net_segments(crate::net_highlight::schematic_segments(&current, &members));
+                    }
+                    return false;
+                }
+                let Some(sheet) = current.sheets().find_map(|sheet| {
+                    let target = current.for_sheet(sheet.target)?;
+                    members.iter().any(|&end| target.endpoint_position(end).is_some()).then_some(sheet.target)
+                }) else {
+                    return false;
+                };
+                let Some(shown) = self.show_sheet_in_pane(id, sheet, session) else { return false };
+                if let Some(target) = self.view(shown).and_then(|view| view.input(session)) {
+                    self.pending_reveal.insert(shown, PendingReveal { target, ..pending });
+                }
+                true
+            }
+            Some(DocumentTarget::Board(target)) => {
+                if let Some(member) = self.net_probe_for(id, session).and_then(|probe| probe.board_membership)
+                    && let Some(board) = session.project().and_then(|project| project.board_view(target))
+                    && let Some(view) = self.view_mut(id)
+                {
+                    crate::net_highlight::reveal_board(view, board, member, pending.target, appearance);
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Reveal the counterpart without selecting it. PCB selections or report results may change
@@ -971,7 +1109,7 @@ impl EditorViews {
             && let Some(source) = self.view(source).and_then(|view| view.input(session))
             && let Some(target) = self.view(shown).and_then(|view| view.input(session))
         {
-            self.pending_reveal.insert(shown, PendingReveal { source, target, policy });
+            self.pending_reveal.insert(shown, PendingReveal { source, target, policy, net: false });
         }
         true
     }
@@ -1105,21 +1243,42 @@ impl EditorViews {
         true
     }
 
-    /// Toggle a split within this host only. Collapsing parks its other views; reopening seeds
-    /// the restored panes from the active camera, retaining their separate edit selections.
+    /// Show a parked view, seeding it with navigation forked from a view in `workspace` when it
+    /// shows the same one. The startup spare is seeded whole like a new view only the first time
+    /// it is shown, whatever its workspace; a view being restored keeps its own snapping.
+    fn seed_navigation(&mut self, id: ViewId, camera: crate::canvas_camera::Camera, workspace: Workspace) {
+        let spare = self.spare == Some(id);
+        if spare {
+            self.spare = None;
+        }
+        if let Some(view) = self.view_mut(id).filter(|view| view.workspace == workspace) {
+            if spare {
+                view.camera = camera;
+            } else {
+                view.camera.adopt_navigation(camera);
+            }
+        }
+    }
+
+    /// Toggle a split within this host only. Collapsing parks the other views. Reopening
+    /// normally seeds them from the active camera, while the first reopen of a copied split
+    /// uses its already copied cameras. Edit selections and grid snapping stay pane-local.
     fn set_split(&mut self, split: bool) {
         if split == self.is_split() {
             return;
         }
         let source = self.active.id();
         if split {
-            let collapsed = self.hosts.get_mut(&self.host).and_then(|host| host.collapsed.take());
+            let (collapsed, keep_copied_cameras) = self
+                .hosts
+                .get_mut(&self.host)
+                .map(|host| (host.collapsed.take(), std::mem::take(&mut host.keep_copied_cameras_on_reopen)))
+                .unwrap_or_default();
             if let Some(layout) = collapsed.filter(|layout| matches!(layout, Layout::Split { .. })) {
-                for id in layout.views().into_iter().filter(|id| *id != source) {
-                    let camera = self.active.camera.fork_navigation();
-                    let workspace = self.active.workspace;
-                    if let Some(view) = self.view_mut(id).filter(|view| view.workspace == workspace) {
-                        view.camera = camera;
+                if !keep_copied_cameras {
+                    for id in layout.views().into_iter().filter(|id| *id != source) {
+                        let camera = self.active.camera.fork_navigation();
+                        self.seed_navigation(id, camera, self.active.workspace);
                     }
                 }
                 if let Some(host) = self.hosts.get_mut(&self.host) {
@@ -1144,10 +1303,7 @@ impl EditorViews {
                         }
                     }
                     let camera = self.active.camera.fork_navigation();
-                    let workspace = self.active.workspace;
-                    if let Some(view) = self.view_mut(id).filter(|view| view.workspace == workspace) {
-                        view.camera = camera;
-                    }
+                    self.seed_navigation(id, camera, self.active.workspace);
                     if let Some(host) = self.hosts.get_mut(&self.host) {
                         host.layout.insert(source, id);
                     }
@@ -1162,6 +1318,7 @@ impl EditorViews {
             let remembered = host.collapsed.take().unwrap_or(layout);
             host.parked = remembered.views().into_iter().filter(|id| !retained.contains(id)).collect();
             host.collapsed = Some(remembered);
+            host.keep_copied_cameras_on_reopen = false;
         }
         if let Some(host) = self.hosts.get_mut(&self.host) {
             host.focused = source;
@@ -1210,8 +1367,12 @@ impl PcbApp {
         }
         let (camera, fill, ink, opacity, style) = if let Some(definition) = view.definition {
             let Some(camera) = self.library_editors.view_camera(definition, id) else { return plain() };
-            let fill = if self.library_kind(definition) == Some(pcbcraft_engine::authoring::Kind::Footprint) { t.board_canvas } else { t.canvas };
-            (camera, fill, t.canvas_grid, pcbcraft_chrome::authoring::GRID_OPACITY, grid::Style::Dots)
+            // The margin continues the editor's own grid: same colour, opacity and style.
+            let kind = self.library_kind(definition).unwrap_or(pcbcraft_engine::authoring::Kind::Symbol);
+            let footprint = kind == pcbcraft_engine::authoring::Kind::Footprint;
+            let fill = if footprint { t.board_canvas } else { t.canvas };
+            let (opacity, style) = self.preferences.definition_grid();
+            (camera, fill, crate::library_editors::grid_ink(kind), opacity, style)
         } else if view.workspace == Workspace::Board {
             (&view.camera, t.board_canvas, t.board_grid, self.preferences.grid_opacity(true), self.preferences.board_grid_style)
         } else if let Some(canvas) = view.camera.schematic_rect()
@@ -1233,6 +1394,7 @@ impl PcbApp {
 
     /// Route explicit selection through the coordinator with the current follow policy.
     pub(super) fn select(&mut self, selection: Selection) {
+        self.placement_notice = None;
         self.views.active.schematic.selected_leg = None;
         self.views.active.schematic.whole_wire_drag = false;
         self.views.select(selection, &self.session, self.preferences.selection_follow);
@@ -1251,7 +1413,8 @@ impl PcbApp {
     /// nothing moves, and other views keep their own spacing. An in-progress gesture is left
     /// alone; its next snapped point follows the new spacing. Out-of-range values are ignored.
     /// Schematic and PCB views update separate preferences, so changing one never replaces the
-    /// other workspace's startup spacing.
+    /// other workspace's startup spacing. A view whose document is unavailable keeps the choice
+    /// for when the document returns.
     pub(super) fn set_view_grid(&mut self, id: ViewId, spacing_nm: i64) {
         let Some(workspace) = self.views.view(id).map(|view| view.workspace) else {
             return;
@@ -1259,9 +1422,25 @@ impl PcbApp {
         if let Some(view) = self.views.view_mut(id)
             && view.camera.set_snap_nm(spacing_nm)
         {
+            view.retain_grid();
             match workspace {
                 Workspace::Schematic => self.preferences.schematic_grid_nm = spacing_nm,
                 Workspace::Board => self.preferences.board_grid_nm = spacing_nm,
+            }
+        }
+    }
+
+    /// Turn snapping on or off in one view and remember it for its workspace, as
+    /// [`Self::set_view_grid`] does for the spacing: presentation only, so the project, its
+    /// revision, unsaved state and undo history stay as they are, nothing moves, and other views
+    /// keep their own setting.
+    pub(super) fn set_view_snap(&mut self, id: ViewId, enabled: bool) {
+        if let Some(view) = self.views.view_mut(id) {
+            view.camera.set_snap_enabled(enabled);
+            view.retain_grid();
+            match view.workspace {
+                Workspace::Schematic => self.preferences.schematic_grid_snap = enabled,
+                Workspace::Board => self.preferences.board_grid_snap = enabled,
             }
         }
     }
@@ -1349,8 +1528,8 @@ impl PcbApp {
             && let Some((id, _)) = host.rects.iter().find(|(_, rect)| rect.contains(pointer))
         {
             let foreground = ctx.layer_id_at(pointer).is_some_and(|layer| layer.order != egui::Order::Background);
-            let project_card = foreground && !self.views.active.auxiliary() && host.project_cards.iter().any(|rect| rect.contains(pointer));
-            if project_card || (foreground || navigating) && !self.views.view(*id).is_some_and(|view| view.auxiliary()) {
+            let workspace_card = foreground && host.workspace_cards.iter().any(|rect| rect.contains(pointer));
+            if workspace_card || (foreground || navigating) && !self.views.view(*id).is_some_and(|view| view.auxiliary()) {
                 return;
             }
             self.activate_editor(ctx, *id);
@@ -1359,14 +1538,14 @@ impl PcbApp {
 
     /// Render split and detached panes with one document header each. A single main canvas
     /// uses an overlaid breadcrumb without tab clearance, except for the boardless introduction
-    /// that owns its context and scroll area. Shared project panels use the host edges and
-    /// address the focused view. Each definition pane owns its Browser and Properties.
+    /// that owns its context and scroll area. Shared project panels address the focused view.
+    /// Their anchors follow the panel placement preference. Each definition pane owns its Browser and Properties.
     pub(super) fn editor_workspace(&mut self, ui: &mut Ui, workspace: Rect) {
         let has_auxiliary = self
             .views
             .hosts
             .get(&self.views.host)
-            .is_some_and(|host| host.layout.views().iter().any(|id| self.views.view(*id).is_some_and(|view| view.auxiliary())));
+            .is_some_and(|host| host.layout.visible_views().iter().any(|id| self.views.view(*id).is_some_and(|view| view.auxiliary())));
         if self.session.project().is_none() && !has_auxiliary {
             self.canvas(ui);
             return;
@@ -1383,8 +1562,10 @@ impl PcbApp {
         };
         let headers = panes.len() > 1 || (!crate::IN_BROWSER && self.views.host != self.views.main);
         self.editor_drag_targets(ui, &panes);
-        let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !has_auxiliary || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
-        let area = editor::panel_area(area, &panel_rects, headers, ui.spacing().item_spacing.y);
+        let focused_pane = self.preferences.panel_placement == crate::preferences::PanelPlacement::FocusedPane;
+        let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !focused_pane || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
+        let panel_bounds = if focused_pane { panel_rects.first().copied().unwrap_or(area) } else { area };
+        let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
         let board_panel = board.then(|| self.board_panels(ui, area));
         let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area) };
         let mut slot_panels = self.views.active.panels.clone();
@@ -1417,7 +1598,18 @@ impl PcbApp {
         let mut properties_rect = Rect::NOTHING;
         if project_focus && !board {
             let inspector_area = properties_area;
-            self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area);
+            if let Some(endpoint) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
+                && !self.home
+                && !self.project_action_pending()
+                && matches!(self.dialog, Dialog::None)
+            {
+                let view = self.views.active.id();
+                self.message = self
+                    .views
+                    .set_net_probe(view, &self.session, Some(crate::net_highlight::Source::Schematic(endpoint)), self.preferences.selection_follow)
+                    .err();
+                self.repaint_editors(ui.ctx());
+            }
             properties_rect = if self.net_inspector.open { self.net_inspector.rect } else { self.selection_properties(ui, area, properties_area) };
             covered.push(properties_rect);
         }
@@ -1459,11 +1651,21 @@ impl PcbApp {
             }
             covered.push(self.views.active.board.drc.rect);
         }
+        let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
-            host.project_cards.clear();
+            previous_render_cards = host.render_window_cards.take();
+            host.workspace_cards.clear();
             if project_focus {
-                host.project_cards.extend(covered.iter().copied().filter(Rect::is_positive));
+                host.workspace_cards.extend(covered.iter().copied().filter(Rect::is_positive));
             }
+        }
+        // Use the same coverage regardless of which pane paints first.
+        if !focused_pane
+            && let Some((owner, cards)) = previous_render_cards
+            && owner == self.views.active.id()
+            && panes.iter().any(|(id, _)| *id == owner)
+        {
+            covered.extend(cards.into_iter().filter(Rect::is_positive));
         }
         for (id, rect) in panes {
             let tab_ids = self.views.hosts.get(&self.views.host).and_then(|host| host.layout.group(id)).map(Layout::views).unwrap_or_default();
@@ -1479,7 +1681,8 @@ impl PcbApp {
                 ui.set_clip_rect(rect);
                 let active = self.views.active.id() == id;
                 if headers {
-                    let (clicked, action) = editor::pane_header(ui, &path, active, !crate::IN_BROWSER, self.views.host != self.views.main);
+                    let scope = format!("pane:{}", id.0);
+                    let (clicked, action) = editor::pane_header(ui, &path, &scope, active, !crate::IN_BROWSER, self.views.host != self.views.main);
                     if clicked {
                         self.activate_editor(ui.ctx(), id);
                     }
@@ -1508,7 +1711,7 @@ impl PcbApp {
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.views.view(id).is_some_and(|view| view.render.is_some()) {
-                    self.render_pane(ui, id);
+                    self.render_pane(ui, id, (!focused_pane).then_some(area));
                     return;
                 }
                 if self.views.view(id).is_some_and(|view| view.manufacturing.is_some()) {
@@ -1544,14 +1747,16 @@ impl PcbApp {
                         ui.ctx().request_repaint();
                     }
                     if matches!(self.dialog, Dialog::None) {
-                        self.views.reveal_for(id, &self.session, self.preferences.selection_follow);
+                        self.views.reveal_for(id, &self.session, self.preferences.selection_follow, &self.board_appearance);
                     }
                     self.board_pane(ui, id);
                 } else if self.views.active.id() == id {
                     if self.views.active.camera.set_uncovered(canvas, uncovered) {
                         ui.ctx().request_repaint();
                     }
-                    if matches!(self.dialog, Dialog::None) && self.views.reveal_for(id, &self.session, self.preferences.selection_follow) {
+                    if matches!(self.dialog, Dialog::None)
+                        && self.views.reveal_for(id, &self.session, self.preferences.selection_follow, &self.board_appearance)
+                    {
                         ui.ctx().request_repaint();
                     }
                     if let Some((source, pick)) = pick.take()
@@ -1567,7 +1772,9 @@ impl PcbApp {
                         ui.ctx().request_repaint();
                     }
                     // A context-menu action in the earlier pane can open a modal this frame.
-                    if matches!(self.dialog, Dialog::None) && self.views.reveal_for(id, &self.session, self.preferences.selection_follow) {
+                    if matches!(self.dialog, Dialog::None)
+                        && self.views.reveal_for(id, &self.session, self.preferences.selection_follow, &self.board_appearance)
+                    {
                         ui.ctx().request_repaint();
                     }
                     // Pan and zoom follow the pointer here, without granting selection, tools or keys.
@@ -1579,6 +1786,7 @@ impl PcbApp {
                         && !self.parts.is_modal()
                         && !egui::Popup::is_any_open(ui.ctx());
                     let highlight = self.views.schematic_paint_highlight(id, &self.session);
+                    let net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.schematic.clone());
                     let label = format!("Schematic canvas {}", id.0 + 1);
                     let Some(view) = self.views.view_mut(id) else {
                         return;
@@ -1594,6 +1802,7 @@ impl PcbApp {
                                     ui,
                                     &project,
                                     self.session.revision(),
+                                    view.id(),
                                     &mut view.camera,
                                     &mut view.schematic.overlap_cache,
                                     None,
@@ -1602,6 +1811,7 @@ impl PcbApp {
                                     view.schematic.whole_wire_drag,
                                     view.schematic.selected_hierarchy,
                                     &highlight,
+                                    net.as_deref(),
                                     &view.inspection,
                                     view.filters,
                                     false,
@@ -1663,6 +1873,10 @@ impl PcbApp {
                 painter.set(slot, egui::Shape::Vec(self.view_background_shapes(&painter, id, area, text_area)));
             }
         }
+        if self.views.hosts.get(&self.views.host).and_then(|host| host.render_window_cards) != previous_render_cards {
+            // Coverage consumers see changed 3D card bounds on the next frame.
+            ui.ctx().request_repaint();
+        }
         self.sync_library_focus();
         if !self.views.pending_reveal.is_empty() {
             // A selection in the later-painted pane must wake the earlier target host.
@@ -1682,6 +1896,7 @@ impl PcbApp {
             ui,
             browser_area,
             &self.session,
+            source.view(),
             self.views.active.target()?,
             &self.views.active.schematic.selection,
             &self.views.active.board.selection,
@@ -1699,6 +1914,7 @@ impl PcbApp {
                 }
                 crate::parts_browser::Pick::Place(placement) => self.begin_template(placement),
                 crate::parts_browser::Pick::Unit { definition, component, unit, value } => {
+                    self.placement_notice = None;
                     self.views.active.schematic.tool = Some(crate::schematic_canvas::Tool::PlaceSymbol {
                         definition,
                         component: Some(component),

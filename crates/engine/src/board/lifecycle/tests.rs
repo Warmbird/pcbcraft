@@ -4,7 +4,7 @@ use crate::{
     board::fabrication::EXPORT_FABRICATION,
     library::sources::{
         self,
-        lifecycle::{ADOPT, Assertion, FORMAT, PLACED_REVISION_STATE, Policy, Provenance, State},
+        lifecycle::{ADOPT, Assertion, FORMAT, OnPlace, PLACED_REVISION_STATE, Policy, Provenance, State},
     },
     persistence::{decode_documents, encode_documents},
 };
@@ -245,7 +245,7 @@ fn missing_and_unmapped_assessments_are_distinct() {
     // A scheme may have a policy but omit this state. A display label is not a mapping.
     let mut policy = Policy {
         scheme: custom.scheme.clone(),
-        states: vec![State { id: "other".into(), label: "Reviewed".into(), disposition: Disposition::Released }],
+        states: vec![State { id: "other".into(), label: "Reviewed".into(), disposition: Disposition::Released, on_place: OnPlace::Allow }],
     };
     adopt(&mut session, &custom, Some(policy.clone()));
     assert_eq!(report(&session), unmapped);

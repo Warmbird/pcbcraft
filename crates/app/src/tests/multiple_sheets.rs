@@ -159,6 +159,34 @@ fn stale_sheet_forms_and_deleted_sheet_views_never_fall_back_to_editing_main() {
     assert_eq!(h.state().views.view(id).unwrap().camera.saved_state(), camera);
 }
 
+/// Grid spacing and snapping chosen through `view.set_grid` while a view's sheet is deleted are
+/// still that view's choices when undo brings the sheet back.
+#[test]
+fn grid_choices_made_while_a_sheet_is_unavailable_survive_its_return() {
+    let mut h = sheet_harness(1400.0);
+    let revision = h.state().session.revision();
+    h.state_mut().run(CREATE_SHEET, &json!({"name":"Power","expected_revision":revision}));
+    h.run();
+    let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    click(&mut h, "Power");
+    let id = h.state().views.active.id();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(DELETE_SHEET, &json!({"sheet":power.id(),"expected_revision":revision})).unwrap();
+    h.run();
+    assert!(h.state().views.view(id).unwrap().unavailable());
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "view.set_grid", &json!({"view": id.0, "spacing_nm": 635_000, "snap": false})).unwrap();
+    let grid = |h: &Harness<'_, PcbApp>| {
+        let camera = &h.state().views.view(id).unwrap().camera;
+        (camera.snap_nm(), camera.snap_enabled())
+    };
+    assert_eq!(grid(&h), (635_000, false));
+    h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+    h.run();
+    assert_eq!(h.state().views.view(id).unwrap().target(), Some(DocumentTarget::Sheet(power)));
+    assert_eq!(grid(&h), (635_000, false), "the sheet came back with the grid chosen while it was gone");
+}
+
 /// Deleting the active sheet externally cannot disable project-wide Save/Save As. A real
 /// folder save still preserves the unavailable view, and its pending job blocks a second save.
 #[cfg(not(target_arch = "wasm32"))]
@@ -349,10 +377,10 @@ fn off_paper_drawing_keeps_the_theme_background_and_grid() {
     }
 }
 
-/// A catalog drag paints background-filled artwork against its current surface before drop,
-/// both inside and outside paper, without editing the project.
+/// A catalog drag paints background-filled artwork in the shared symbol-body colour before
+/// drop, both inside and outside paper, without editing the project (#732).
 #[test]
-fn catalog_drag_background_follows_paper_before_drop() {
+fn catalog_drag_background_uses_the_symbol_body_before_drop() {
     use pcbcraft_engine::{
         authoring::{Item, Kind, Primitive},
         library_graphics::{Fill, Geometry, Graphic},
@@ -385,10 +413,7 @@ fn catalog_drag_background_follows_paper_before_drop() {
         egui::DragAndDrop::set_payload(&h.ctx, crate::PartDrag { placement: crate::parts_browser::Placement::new(definition.clone()), source });
         let t = pcbcraft_chrome::Tokens::get();
         let [_, max] = before.page().unwrap().corners();
-        for (point, expected) in [
-            (Point { x_nm: 40 * GRID_NM, y_nm: 10 * GRID_NM }, t.schematic_paper),
-            (Point { x_nm: max.x_nm + 8 * GRID_NM, y_nm: 10 * GRID_NM }, t.canvas),
-        ] {
+        for point in [Point { x_nm: 40 * GRID_NM, y_nm: 10 * GRID_NM }, Point { x_nm: max.x_nm + 8 * GRID_NM, y_nm: 10 * GRID_NM }] {
             let canvas = h.get_by_label("Schematic canvas").rect();
             let screen = h.state().views.active.camera.screen(point, canvas);
             assert!(canvas.contains(screen));
@@ -396,8 +421,8 @@ fn catalog_drag_background_follows_paper_before_drop() {
             h.run();
             assert!(
                 h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
-                    if path.closed && path.fill == expected && egui::Rect::from_points(&path.points).contains(screen))),
-                "catalog preview should match its surface before drop: dark={dark}, point={point:?}"
+                    if path.closed && path.fill == t.symbol_body && egui::Rect::from_points(&path.points).contains(screen))),
+                "catalog preview fill should be the symbol body before drop: dark={dark}, point={point:?}"
             );
             assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
         }

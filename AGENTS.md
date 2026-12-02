@@ -42,9 +42,12 @@ the work. For example, `[Bug]: KiCad import drops schematic paper size` matches
 `bug`, `area: interchange`, and `area: schematic`.
 
 When a PR completes an issue in this repository, use a closing reference such as
-`Fixes #675` in the PR description. The workflow can inherit the issue's area
-labels and an unambiguous classification. Use a plain issue reference for partial
-work, and apply and verify the relevant labels yourself.
+`Fixes #675` in the PR description. For partial work, add a standalone line such
+as `Part of #83` or `Part of #86 and #70` so the issue stays open. The workflow
+inherits area labels from both forms. It keeps an existing classification.
+Otherwise, it uses a title prefix, an unambiguous classification from closing
+references, or one from partial references if the closing references provide
+none. Verify that the labels fit the scope of the PR.
 
 ## License and sources: the rule that can't be undone
 
@@ -59,6 +62,10 @@ The project is MIT OR Apache-2.0, so code can move freely between the Craft apps
 ## How it's built
 
 - One command set: anything a person can do, MCP can do through the same internal commands.
+- When adding or changing an interactive editor control, publish stable live MCP targets for the
+  control and its actionable choices in the same PR. Reuse the shared chrome adapters and verify
+  the workflow through `ui.handles` and named input. When adding an engine command intended for
+  live use, update and verify the live MCP allowlist too.
 - No file surgery: agents never hand-edit project files to get things done.
 - Same controls as KiCad. New ideas go on top of that base, not in place of it. Don't copy KiCad's icons or artwork.
 - Project files stay friendly to Git: a save with no changes gives zero diff, and moving one part changes only that part's lines.

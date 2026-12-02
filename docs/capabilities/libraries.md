@@ -48,9 +48,13 @@
 - Browser folder/bundle reads with names retained for reopening.
 - Symbol/footprint/part/category/manufacturer search with file/conflict diagnostics, exact part
   resolution and canonical quantity normalization.
+- [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
+  and the library list; parts cannot bind them yet and no geometry is read.
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
+- **File → Project Lifecycle…** inspects exact assertions, adopts a project's placement-warning
+  policy and lists warnings offline; ordinary canvas placement shows matching non-blocking warnings.
 - [source guide](../libraries/native-library-sources.md).
 
 ### Remaining scope
@@ -141,6 +145,15 @@ on one placed instance. It does not check standalone circular track ends or edit
 the project. A separate [reviewed Apply command](../libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
 requires a complete pad map, pins the exact replacement and leaves copper in
 place. Undo restores the old package in one step.
+The shared read-only `library.check` command reports repeated footprint pad
+numbers and incomplete or inconsistent package maps in transported library
+documents, a footprint draft or a part draft. Each finding names its rule, exact
+subject, authored pad occurrences, measured count, limit and basis. On desktop,
+**Check library** in the Parts Library checks the selected native folder on a
+worker. Automation uses headless MCP, including read-only sessions and
+`inspect: false`; the command is not offered through live editor MCP. The check
+changes nothing and does not relax loading or publication; see
+[check library items](../libraries/native-library-sources.md#check-library-items).
 
 Parts Library Preview and `library.where_used` list actual instances of an exact
 native item revision in the open project, separating footprint assignments from
@@ -151,8 +164,16 @@ read-only result and its limits.
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt
 and undo an exact assessment through shared commands; inspecting an adopted
-assessment works offline. Board checks and fabrication preflight show separate
-[advisory warnings](../libraries/native-library-sources.md#board-and-fabrication-warnings)
+assessment works offline. A project policy can map a state to `warn`: placing
+such a revision with `schematic.place_symbol`, `schematic.place_part` or
+`schematic.place_resistor` succeeds with a `placed_revision_state` finding.
+`schematic.paste` and `part.set_selection` report no finding; parts they add or
+change, like parts already placed, appear in `project.lifecycle_findings`.
+**File → Project Lifecycle…** inspects assertions, edits project policy
+placement actions on an existing or standard mapping, adopts assessments and
+lists warnings offline; there is no editor for authoring publisher assertions or
+custom schemes and no placement gate. Board checks and fabrication preflight
+show separate [advisory warnings](../libraries/native-library-sources.md#board-and-fabrication-warnings)
 with exact dependency paths. They do not gate placement or export.
 
 Generic-part authoring supports independently optional symbols and footprints in

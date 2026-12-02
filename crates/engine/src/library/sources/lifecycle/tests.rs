@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    PLACE_SYMBOL, Session,
+    PLACE_RESISTOR, PLACE_SYMBOL, Session,
     authoring::{Item, Kind as DraftKind, publishing},
-    library::sources::{Catalog, Documents, Kind, LOAD, NativeSource, symbol_digest},
+    library::sources::{Catalog, Documents, Kind, LOAD, NativeSource, PartDefinition, part_digest, symbol_digest},
+    part_instances::PLACE_PART,
     persistence::{decode_documents, encode_documents},
 };
 use serde_json::{Value, json};
@@ -199,7 +200,7 @@ fn custom_and_unknown_schemes_are_not_evaluated_by_label() {
     let mut edit = params(&session, &draft);
     let mut policy = Policy {
         scheme: draft.scheme.clone(),
-        states: vec![State { id: "draft".into(), label: "Production".into(), disposition: Disposition::Deprecated }],
+        states: vec![State { id: "draft".into(), label: "Production".into(), disposition: Disposition::Deprecated, on_place: OnPlace::Allow }],
     };
     let before_refusal = encode_documents(session.snapshot().unwrap()).unwrap();
     let before_history = history_state(&session);
@@ -252,8 +253,9 @@ fn codecs_refuse_wrong_versions_unknown_fields_and_limits() {
     value["format"] = json!("pcbcraft-lifecycle-assertion/2");
     assert!(Assertion::read(&value.to_string()).unwrap_err().contains("Unsupported lifecycle assertion format"));
     let mut policy = Policy::standard();
-    policy.states =
-        (0..MAX_STATES).map(|i| State { id: format!("state-{i}"), label: "é".repeat(MAX_LABEL_CHARS), disposition: Disposition::Draft }).collect();
+    policy.states = (0..MAX_STATES)
+        .map(|i| State { id: format!("state-{i}"), label: "é".repeat(MAX_LABEL_CHARS), disposition: Disposition::Draft, on_place: OnPlace::Allow })
+        .collect();
     assert!(policy.validate().is_ok());
     for bad_label in
         ["", " ", " Released", "Released ", "\u{feff}A", "A\u{feff}", "Re\nleased", "Released\n", "A\x7fB", &"é".repeat(MAX_LABEL_CHARS + 1)]
@@ -265,7 +267,7 @@ fn codecs_refuse_wrong_versions_unknown_fields_and_limits() {
     let mut invalid = Policy::standard();
     invalid.states[0].id = "draft\n".into();
     assert!(invalid.validate().is_err());
-    policy.states.push(State { id: "extra".into(), label: "Extra".into(), disposition: Disposition::Draft });
+    policy.states.push(State { id: "extra".into(), label: "Extra".into(), disposition: Disposition::Draft, on_place: OnPlace::Allow });
     assert!(policy.validate().unwrap_err().contains("must contain 1 to 64 states"));
     policy.states.truncate(2);
     policy.states[1].id = policy.states[0].id.clone();
@@ -709,7 +711,7 @@ fn assessment_and_policy_count_and_size_limits_refuse_cleanly() {
         let mut req = params(&policy_session, assertion);
         req["policy"] = json!(Policy {
             scheme: assertion.scheme.clone(),
-            states: vec![State { id: "draft".into(), label: "Draft".into(), disposition: Disposition::Draft }],
+            states: vec![State { id: "draft".into(), label: "Draft".into(), disposition: Disposition::Draft, on_place: OnPlace::Allow }],
         });
         policy_session.execute(ADOPT, &req).unwrap();
     }
@@ -720,7 +722,7 @@ fn assessment_and_policy_count_and_size_limits_refuse_cleanly() {
         over["dry_run"] = json!(dry_run);
         over["policy"] = json!(Policy {
             scheme: policy_assertions[32].scheme.clone(),
-            states: vec![State { id: "draft".into(), label: "Draft".into(), disposition: Disposition::Draft }],
+            states: vec![State { id: "draft".into(), label: "Draft".into(), disposition: Disposition::Draft, on_place: OnPlace::Allow }],
         });
         assert!(policy_session.execute(ADOPT, &over).unwrap_err().to_string().contains("up to 32 lifecycle policies"));
         assert_eq!(history_state(&policy_session), at_policy_history);
@@ -753,6 +755,7 @@ fn assessment_and_policy_count_and_size_limits_refuse_cleanly() {
                     id: if i == 0 { "draft".into() } else { format!("s-{i}") },
                     label: big_label.clone(),
                     disposition: Disposition::Draft,
+                    on_place: OnPlace::Allow,
                 })
                 .collect();
             req["policy"] = json!(Policy { scheme: assertion.scheme.clone(), states });
@@ -921,4 +924,611 @@ fn omitted_assertion_history_checks_content_across_registrations() {
 
     catalog.remove("first").unwrap();
     assert_eq!(catalog.lifecycle_assertion(&draft.address).unwrap().as_ref(), &changed);
+}
+
+/// The standard scheme with `on_place: warn` for the obsolete state only.
+fn warn_on_obsolete() -> Policy {
+    let mut policy = Policy::standard();
+    policy.states.iter_mut().filter(|state| state.id == "obsolete").for_each(|state| state.on_place = OnPlace::Warn);
+    policy
+}
+
+/// Load the fixture with an obsolete assertion about its symbol and adopt it, with an optional
+/// policy, before anything is placed.
+fn adopted_obsolete(policy: Option<Policy>) -> (Session, Assertion) {
+    let (mut documents, draft, _) = source();
+    let mut obsolete = draft;
+    obsolete.address.revision = 3;
+    obsolete.state = "obsolete".into();
+    obsolete.reason = "Replaced by a newer drawing".into();
+    documents.insert("lifecycle-assertions/drawing-assessment.r3.json".into(), obsolete.encode().unwrap());
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"fixture","documents":documents})).unwrap();
+    let mut adopt = params(&session, &obsolete);
+    if let Some(policy) = policy {
+        adopt["policy"] = json!(policy);
+    }
+    session.execute(ADOPT, &adopt).unwrap();
+    (session, obsolete)
+}
+
+/// Place the exact symbol revision through the shared command and return the reply.
+fn place(session: &mut Session, key: &Key, x_nm: i64) -> Value {
+    let symbol = session.libraries().item(key).unwrap().symbol().unwrap();
+    let request = json!({"library":key.library,"definition":key.id,"definition_revision":key.revision,
+        "definition_digest":symbol_digest(&symbol).unwrap(),"expected_revision":session.revision(),"x_nm":x_nm,"y_nm":0});
+    session.execute(PLACE_SYMBOL, &request).unwrap()
+}
+
+/// `on_place` round trips through the policy and the saved project; absent reads as `allow` and
+/// is not written, and any value but `allow` or `warn`, including `refuse`, is refused unchanged.
+#[test]
+fn policy_on_place_round_trips() {
+    let policy = warn_on_obsolete();
+    let value = json!(policy);
+    assert_eq!(Policy::from_value(value.clone()).unwrap(), policy);
+    assert_eq!(value["states"][3], json!({"id":"obsolete","label":"Obsolete","disposition":"obsolete","on_place":"warn"}));
+    assert!(value["states"][0].get("on_place").is_none());
+    assert_eq!(policy.on_place("draft"), Some(OnPlace::Allow));
+    assert_eq!(policy.on_place("obsolete"), Some(OnPlace::Warn));
+    assert_eq!(policy.on_place("unmapped"), None);
+    assert!(json!(Policy::standard())["states"].as_array().unwrap().iter().all(|state| state.get("on_place").is_none()));
+
+    let (mut session, obsolete) = adopted_obsolete(Some(policy.clone()));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    let lifecycle = reopened.snapshot().unwrap().lifecycle().clone();
+    assert_eq!(
+        lifecycle.on_place(&obsolete.target).map(|(assertion, on_place)| (assertion.clone(), on_place)),
+        Some((obsolete.clone(), OnPlace::Warn))
+    );
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+
+    let before = history_state(&session);
+    for refused in ["refuse", "Warn", "block"] {
+        let mut value = json!(policy);
+        value["states"][3]["on_place"] = json!(refused);
+        assert!(Policy::from_value(value.clone()).unwrap_err().contains("unknown variant"), "{refused}");
+        let mut adopt = params(&session, &obsolete);
+        adopt["policy"] = value;
+        assert_eq!(session.execute(ADOPT, &adopt).unwrap_err().code(), crate::error_codes::ErrorCode::InvalidParams, "{refused}");
+        assert_eq!(history_state(&session), before);
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    }
+}
+
+/// A prepared adoption is not authority to apply against another session, a later project,
+/// or a changed publisher registration with the same project revision.
+#[test]
+fn prepared_lifecycle_adoption_rechecks_snapshot_and_source() {
+    for target in ["other session", "reopened", "source removed"] {
+        let (documents, assertion, _) = source();
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        session.execute(LOAD, &json!({"source":"fixture","documents":documents})).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        let mut job = session.prepare_lifecycle_adoption(params(&session, &assertion)).unwrap();
+        let prepared = loop {
+            if let Some(prepared) = job.step().unwrap() {
+                break prepared;
+            }
+        };
+        assert!(session.project().unwrap().lifecycle().is_empty());
+        match target {
+            "other session" => {
+                let mut other = Session::default();
+                other.open_snapshot(snapshot);
+                other.execute(LOAD, &json!({"source":"fixture","documents":documents})).unwrap();
+                session = other;
+            }
+            "reopened" => session.open_snapshot(snapshot),
+            _ => {
+                let revision = session.revision();
+                session.execute(crate::library::sources::REMOVE, &json!({"source":"fixture"})).unwrap();
+                assert_eq!(session.revision(), revision);
+            }
+        }
+        let before = session.snapshot().unwrap();
+        let state = history_state(&session);
+        assert!(session.commit_lifecycle_adoption(prepared).is_err(), "{target}");
+        assert_eq!(history_state(&session), state, "{target}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()), "{target}");
+    }
+}
+
+/// With `warn` for the obsolete state, placing a part whose adopted assessment is obsolete
+/// places it and reports exactly one finding naming the instance, the revision and the state.
+#[test]
+fn place_warns_on_approaching_eol() {
+    let (mut session, obsolete) = adopted_obsolete(Some(warn_on_obsolete()));
+    let before = session.revision();
+    let reply = place(&mut session, &obsolete.target, 0);
+    assert_eq!(session.revision(), before + 1);
+    let project = session.snapshot().unwrap();
+    let part = project.components().next().unwrap();
+    assert_eq!(project.components().count(), 1);
+    let findings = reply["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["instance"], part.id());
+    assert_eq!(findings[0]["reference"], part.reference());
+    assert_eq!(findings[0]["revision"], json!(obsolete.target));
+    assert_eq!(findings[0]["state"], "obsolete");
+    assert_eq!(findings[0]["assertion"], json!(obsolete.address));
+    // A second placement reports only the part it adds.
+    assert_eq!(place(&mut session, &obsolete.target, 20_000_000)["findings"].as_array().unwrap().len(), 1);
+}
+
+/// The normal edit, just below the schematic cap, checks zero or one components for lifecycle
+/// advisories; only a deliberate report visits the rest. The counts exclude the edit itself.
+#[test]
+fn placement_advisories_do_not_visit_unrelated_components() {
+    use super::placement::{ADVISORY_VISITS, COMPONENT_ITERATIONS};
+    use crate::schematic::MAX_SYMBOLS;
+    let (mut session, obsolete) = adopted_obsolete(Some(warn_on_obsolete()));
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let mut large = session.project().unwrap().clone();
+    let template = large.components().next().unwrap().clone();
+    let drawing = large.symbols()[0].clone();
+    for index in 1..MAX_SYMBOLS - 1 {
+        let ordinal = drawing.ordinal + index as u64;
+        let mut part = template.clone();
+        part.ordinal = ordinal;
+        part.reference_number = template.reference_number + index as u32;
+        part.reference = format!("R{}", part.reference_number);
+        let mut symbol = drawing.clone();
+        symbol.ordinal = ordinal;
+        symbol.component = ordinal;
+        symbol.position.x_nm = (index % 64) as i64 * 10_160_000;
+        symbol.position.y_nm = (index / 64) as i64 * 10_160_000;
+        Arc::make_mut(&mut large.components).insert(ordinal, part);
+        Arc::make_mut(&mut large.units).insert((ordinal, symbol.unit.clone()), ordinal);
+        Arc::make_mut(&mut large.sheet_mut().symbols).push(symbol);
+    }
+    let symbol = session.libraries().item(&obsolete.target).unwrap().symbol().unwrap();
+    let mut unassessed = large.clone();
+    unassessed.lifecycle = Arc::default();
+    let mut allow = large.clone();
+    let (allowed, _) = adopted_obsolete(None);
+    allow.lifecycle = allowed.project().unwrap().lifecycle.clone();
+    for (project, expected) in [(unassessed, 0), (allow, 0), (large, 1)] {
+        session.open_snapshot(Arc::new(project));
+        assert_eq!(session.project().unwrap().components().count(), MAX_SYMBOLS - 1);
+        let mut request = json!({"library":symbol.library,"definition":symbol.id,"definition_revision":symbol.revision(),
+            "definition_digest":symbol_digest(&symbol).unwrap(),"expected_revision":session.revision(),"x_nm":0,"y_nm":-20_320_000});
+        ADVISORY_VISITS.with(|count| count.set(0));
+        COMPONENT_ITERATIONS.with(|count| count.set(0));
+        let findings = session.apply_with_placement_findings(PLACE_SYMBOL, &request).unwrap();
+        assert_eq!(COMPONENT_ITERATIONS.with(std::cell::Cell::get), 0, "even an ordinal-only before/after scan is forbidden");
+        assert_eq!(findings.len(), expected);
+        assert_eq!(ADVISORY_VISITS.with(std::cell::Cell::get), expected);
+        let snapshot = session.snapshot().unwrap();
+        assert_eq!(snapshot.components().count(), MAX_SYMBOLS);
+        if let [finding] = findings.as_slice() {
+            assert_eq!(finding.instance, snapshot.components().last().unwrap().id());
+            ADVISORY_VISITS.with(|count| count.set(0));
+            COMPONENT_ITERATIONS.with(|count| count.set(0));
+            assert_eq!(session.execute(FINDINGS, &json!({})).unwrap()["findings"], json!(findings));
+            assert_eq!(ADVISORY_VISITS.with(std::cell::Cell::get), MAX_SYMBOLS);
+            assert_eq!(COMPONENT_ITERATIONS.with(std::cell::Cell::get), MAX_SYMBOLS);
+        }
+        let history = history_state(&session);
+        request["expected_revision"] = json!(session.revision());
+        ADVISORY_VISITS.with(|count| count.set(0));
+        assert_eq!(session.apply_with_placement_findings(PLACE_SYMBOL, &request).unwrap_err().code(), crate::error_codes::ErrorCode::CapExceeded);
+        assert_eq!(ADVISORY_VISITS.with(std::cell::Cell::get), 0);
+        assert_eq!(history_state(&session), history);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    }
+}
+
+/// The warning uses the one shared finding kind for placed revision states, naming its source.
+#[test]
+fn lifecycle_warn_uses_shared_finding_kind() {
+    let (mut session, obsolete) = adopted_obsolete(Some(warn_on_obsolete()));
+    let reply = place(&mut session, &obsolete.target, 0);
+    let finding = &reply["findings"][0];
+    assert_eq!(finding["kind"], PLACED_REVISION_STATE);
+    assert_eq!(finding["kind"], "placed_revision_state");
+    assert_eq!(finding["state_source"], "lifecycle_assessment");
+    let expected = session.snapshot().unwrap().placed_revision_states();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].state_source, StateSource::LifecycleAssessment);
+    assert_eq!(reply["findings"], json!(expected));
+    let keys: Vec<&str> = finding.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys.len(), 7, "{keys:?}");
+}
+
+/// No adopted assessment, an `allow` state or an unmapped state places with no finding.
+#[test]
+fn place_allowed_when_no_assessment() {
+    let (mut session, _, draft, _) = placed();
+    assert!(session.inspect()["findings"].is_null());
+    let reply = place(&mut session, &draft.target, 20_000_000);
+    assert!(reply.get("findings").is_none());
+    assert_eq!(session.snapshot().unwrap().components().count(), 2);
+
+    let (mut allowed, obsolete) = adopted_obsolete(None);
+    assert_eq!(allowed.snapshot().unwrap().lifecycle().on_place(&obsolete.target).map(|(_, on_place)| on_place), Some(OnPlace::Allow));
+    assert!(place(&mut allowed, &obsolete.target, 0).get("findings").is_none());
+
+    let mut unmapped = warn_on_obsolete();
+    unmapped.states.retain(|state| state.id != "obsolete");
+    let (mut session, obsolete) = adopted_obsolete(Some(unmapped));
+    assert!(session.snapshot().unwrap().lifecycle().on_place(&obsolete.target).is_none());
+    assert!(place(&mut session, &obsolete.target, 0).get("findings").is_none());
+}
+
+/// After a policy change, the read-only list shows parts placed earlier without editing them,
+/// also offline without the library and in a read-only session.
+#[test]
+fn lifecycle_findings_lists_placed_parts() {
+    use crate::SessionScope;
+    let (mut session, obsolete) = adopted_obsolete(None);
+    place(&mut session, &obsolete.target, 0);
+    assert_eq!(session.execute(FINDINGS, &json!({})).unwrap()["findings"], json!([]));
+    let mut adopt = params(&session, &obsolete);
+    adopt["policy"] = json!(warn_on_obsolete());
+    assert_eq!(session.execute(ADOPT, &adopt).unwrap()["policy_changed"], true);
+
+    let project = session.snapshot().unwrap();
+    let saved = encode_documents(project.clone()).unwrap();
+    let before = history_state(&session);
+    let listed = session.execute(FINDINGS, &json!({})).unwrap();
+    assert_eq!(listed["revision"], session.revision());
+    assert_eq!(listed["findings"], json!(project.placed_revision_states()));
+    let findings = listed["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["instance"], project.components().next().unwrap().id());
+    assert_eq!(findings[0]["kind"], "placed_revision_state");
+    assert_eq!(session.apply(FINDINGS, &json!({})).unwrap(), session.revision());
+    assert_eq!(history_state(&session), before);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    assert_eq!(session.execute(FINDINGS, &json!({"unexpected":true})).unwrap_err().code(), crate::error_codes::ErrorCode::InvalidParams);
+
+    let mut offline = Session::default();
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(offline.execute(FINDINGS, &json!({})).unwrap()["findings"], listed["findings"]);
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    assert_eq!(reader.execute(FINDINGS, &json!({})).unwrap()["findings"], listed["findings"]);
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Load the fixture with a generic part over its symbol and an obsolete assessment of the exact
+/// part revision, adopted under `warn_on_obsolete`; with `symbol_too`, also one of the symbol.
+fn adopted_obsolete_part(symbol_too: bool) -> (Session, PartDefinition, Assertion, Assertion) {
+    let (mut documents, draft, _) = source();
+    let symbol = draft.target.clone();
+    let part = PartDefinition::read(
+        &json!({"format":"pcbcraft-part/1","library":symbol.library,"id":"owned-part","revision":1,
+        "name":"Assessed part","license":"MIT OR Apache-2.0","source":{"kind":"original","reference":"Lifecycle test","locator":"synthetic-native-record"},
+        "symbol":{"library":symbol.library,"id":symbol.id,"revision":symbol.revision},"packages":{}})
+        .to_string(),
+    )
+    .unwrap();
+    documents.insert("parts/owned-r1.json".into(), part.encode().unwrap());
+    let mut on_part = draft.clone();
+    on_part.address = Reference { library: symbol.library.clone(), id: "part-assessment".into(), revision: 1 };
+    on_part.target = Key { library: symbol.library.clone(), kind: Kind::Part, id: part.id.clone(), revision: part.revision };
+    on_part.state = "obsolete".into();
+    on_part.reason = "Part withdrawn".into();
+    documents.insert("lifecycle-assertions/part-assessment.r1.json".into(), on_part.encode().unwrap());
+    let mut on_symbol = draft;
+    on_symbol.address.revision = 3;
+    on_symbol.state = "obsolete".into();
+    on_symbol.reason = "Replaced by a newer drawing".into();
+    documents.insert("lifecycle-assertions/drawing-assessment.r3.json".into(), on_symbol.encode().unwrap());
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"fixture","documents":documents})).unwrap();
+    let mut adopt = params(&session, &on_part);
+    adopt["policy"] = json!(warn_on_obsolete());
+    session.execute(ADOPT, &adopt).unwrap();
+    if symbol_too {
+        session.execute(ADOPT, &params(&session, &on_symbol)).unwrap();
+    }
+    (session, part, on_part, on_symbol)
+}
+
+/// Place the exact generic part revision through the shared command and return the reply.
+fn place_part(session: &mut Session, part: &PartDefinition) -> Value {
+    let digest = part_digest(session.libraries().resolve_part(&part.reference()).unwrap());
+    let request = json!({"library":part.library,"definition":part.id,"definition_revision":part.revision,
+        "definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":session.revision()});
+    session.execute(PLACE_PART, &request).unwrap()
+}
+
+/// Placing a generic part whose exact part revision is assessed `warn` reports one finding
+/// naming the part revision (kind `part`), not its symbol.
+#[test]
+fn place_part_warns_on_part_revision() {
+    let (mut session, part, on_part, _) = adopted_obsolete_part(false);
+    let before = session.revision();
+    let reply = place_part(&mut session, &part);
+    assert_eq!(session.revision(), before + 1);
+    let project = session.snapshot().unwrap();
+    let placed = project.components().next().unwrap();
+    let findings = reply["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["revision"], json!(on_part.target));
+    assert_eq!(findings[0]["revision"]["kind"], "part");
+    assert_eq!(findings[0]["instance"], placed.id());
+    assert_eq!(findings[0]["assertion"], json!(on_part.address));
+    assert_eq!(findings[0]["state"], "obsolete");
+}
+
+/// When both the part revision and its symbol revision are assessed `warn`, one placed instance
+/// reports two findings, the part first and then the symbol, also in the read-only list.
+#[test]
+fn place_part_warns_on_part_and_symbol() {
+    let (mut session, part, on_part, on_symbol) = adopted_obsolete_part(true);
+    let reply = place_part(&mut session, &part);
+    let project = session.snapshot().unwrap();
+    assert_eq!(project.components().count(), 1);
+    let instance = project.components().next().unwrap().id();
+    let findings = reply["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2);
+    assert_eq!(findings[0]["revision"], json!(on_part.target));
+    assert_eq!(findings[0]["assertion"], json!(on_part.address));
+    assert_eq!(findings[1]["revision"], json!(on_symbol.target));
+    assert_eq!(findings[1]["revision"]["kind"], "symbol");
+    assert_eq!(findings[1]["assertion"], json!(on_symbol.address));
+    assert!(findings.iter().all(|finding| finding["instance"] == instance));
+    assert_eq!(session.execute(FINDINGS, &json!({})).unwrap()["findings"], reply["findings"]);
+}
+
+/// Placing the built-in resistor reports a finding when its exact symbol revision is assessed
+/// `warn`. The assessment is published from a copy of Basic components, whose identical items
+/// de-duplicate with the built-in ones.
+#[test]
+fn place_resistor_warns_on_assessed_symbol() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let resistor = session.libraries().latest_symbol("basic-components", "resistor").unwrap();
+    let target = Key { library: "basic-components".into(), kind: Kind::Symbol, id: "resistor".into(), revision: resistor.revision() };
+    let assertion = Assertion {
+        format: FORMAT.into(),
+        address: Reference { library: target.library.clone(), id: "resistor-assessment".into(), revision: 1 },
+        target: target.clone(),
+        scheme: Policy::standard().scheme,
+        state: "obsolete".into(),
+        reason: "Replaced by a newer drawing".into(),
+        provenance: Provenance { publisher: "Lifecycle demo".into() },
+    };
+    let (_, mut documents) = crate::library::bundled_documents().find(|(id, _)| *id == "basic-components").unwrap();
+    documents.insert("lifecycle-assertions/resistor-assessment.r1.json".into(), assertion.encode().unwrap());
+    session.execute(LOAD, &json!({"source":"assessed","documents":documents})).unwrap();
+    let mut adopt = params(&session, &assertion);
+    adopt["policy"] = json!(warn_on_obsolete());
+    session.execute(ADOPT, &adopt).unwrap();
+
+    let reply = session.execute(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let project = session.snapshot().unwrap();
+    assert_eq!(project.components().count(), 1);
+    let findings = reply["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["revision"], json!(target));
+    assert_eq!(findings[0]["instance"], project.components().next().unwrap().id());
+    assert_eq!(findings[0]["assertion"], json!(assertion.address));
+}
+
+/// An unrecognized top-level `library/<doc>.json` document (such as an advisory document written
+/// by a newer build) is refused by split decode and packed decode, naming its path.
+#[test]
+fn unrecognized_top_level_library_document_is_refused_in_split_and_packed_decode() {
+    use crate::persistence::{Documents as ProjectDocuments, decode_packed, encode_packed_documents};
+    use sha2::{Digest, Sha256};
+    use std::io::{Cursor, Read, Write};
+    use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    let (session, _, _, _) = placed();
+    let base = encode_documents(session.snapshot().unwrap()).unwrap();
+    let unknown_path = "library/future-advisory.json";
+    let unknown_bytes = br#"{"format":"pcbcraft-future-advisory/1","entries":[]}"#.to_vec();
+    let expected = "library/future-advisory.json: unexpected project path";
+
+    // Split decode refuses the unrecognized top-level library document and names its path.
+    let mut split = base.clone();
+    split.insert(unknown_path.into(), unknown_bytes.clone());
+    assert_eq!(decode_documents(&split).unwrap_err(), expected);
+
+    let zip_entries = |entries: &ProjectDocuments, prefix: &str| {
+        let mut out = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut out);
+            let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for (path, bytes) in entries {
+                writer.start_file(format!("{prefix}{path}"), options).unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        out.into_inner()
+    };
+
+    // Build a manifested archive matching what a newer build saves: `manifest.json` lists
+    // `library/future-advisory.json` with its exact byte length and SHA-256 digest.
+    let packed_base = encode_packed_documents(base).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(&packed_base)).unwrap();
+    let mut manifest_text = String::new();
+    archive.by_name("manifest.json").unwrap().read_to_string(&mut manifest_text).unwrap();
+    let mut manifest: Value = serde_json::from_str(&manifest_text).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&unknown_bytes));
+    let parts = manifest["parts"].as_array_mut().unwrap();
+    parts.push(json!({"path": unknown_path, "size_bytes": unknown_bytes.len(), "sha256": digest}));
+    parts.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+
+    let mut manifested = split.clone();
+    manifested.insert("manifest.json".into(), serde_json::to_vec(&manifest).unwrap());
+
+    // Manifested and manifest-less packed archives both refuse the document and name its path,
+    // whether stored at the archive root or under a single wrapper directory.
+    for prefix in ["", "bundle/"] {
+        assert_eq!(decode_packed(&zip_entries(&manifested, prefix)).err().as_deref(), Some(expected), "manifested prefix={prefix:?}");
+        assert_eq!(decode_packed(&zip_entries(&split, prefix)).err().as_deref(), Some(expected), "manifest-less prefix={prefix:?}");
+    }
+
+    // A manifested archive that omits the extra document from `manifest.json` is also refused
+    // while naming its path.
+    let mut unlisted = split;
+    unlisted.insert("manifest.json".into(), manifest_text.into_bytes());
+    assert_eq!(decode_packed(&zip_entries(&unlisted, "")).err().as_deref(), Some("library/future-advisory.json: unlisted manifest part"));
+}
+
+/// Build a native source with `policy_count` distinct schemes, assertions and 64-state policies
+/// carrying 256-byte ASCII labels (at 32 policies: 2,048 states and 524,288 label bytes).
+fn many_policies_fixture(policy_count: usize) -> (Documents, Vec<(Assertion, Policy)>) {
+    let (mut documents, draft, _) = source();
+    let symbol = draft.target.clone();
+    let mut pairs = Vec::with_capacity(policy_count);
+    for index in 0..policy_count {
+        let part = PartDefinition::read(
+            &json!({"format":"pcbcraft-part/1","library":symbol.library,"id":format!("part-{index:02}"),"revision":1,
+            "name":format!("Part {index:02}"),"license":"MIT OR Apache-2.0",
+            "source":{"kind":"original","reference":"Lifecycle test","locator":"synthetic-native-record"},
+            "symbol":{"library":symbol.library,"id":symbol.id,"revision":symbol.revision},"packages":{}})
+            .to_string(),
+        )
+        .unwrap();
+        documents.insert(format!("parts/part-{index:02}.r1.json"), part.encode().unwrap());
+        let scheme = Reference { library: symbol.library.clone(), id: format!("scheme-{index:02}"), revision: 1 };
+        let assertion = Assertion {
+            format: FORMAT.into(),
+            address: Reference { library: symbol.library.clone(), id: format!("assessment-{index:02}"), revision: 1 },
+            target: Key { library: symbol.library.clone(), kind: Kind::Part, id: part.id, revision: part.revision },
+            scheme: scheme.clone(),
+            state: "state-63".into(),
+            reason: format!("Assessment {index:02}"),
+            provenance: Provenance { publisher: "Lifecycle demo".into() },
+        };
+        documents.insert(format!("lifecycle-assertions/assessment-{index:02}.r1.json"), assertion.encode().unwrap());
+        let states = (0..MAX_STATES)
+            .map(|s| {
+                let prefix = format!("P{index:02}-S{s:02}-");
+                let label = format!("{prefix}{}", "a".repeat(MAX_LABEL_CHARS - prefix.len()));
+                assert_eq!(label.len(), MAX_LABEL_CHARS);
+                State { id: format!("state-{s:02}"), label, disposition: Disposition::Obsolete, on_place: OnPlace::Allow }
+            })
+            .collect();
+        pairs.push((assertion, Policy { scheme, states }));
+    }
+    (documents, pairs)
+}
+
+/// Incremental `StorageCheck` produces the exact canonical bytes of `Assessments::encode`
+/// across empty policies, single-policy and full 32x64-state payloads, and `AdoptionJob`
+/// serializes at most one assertion or policy per step without re-encoding inside `DocumentsEncoder`.
+#[test]
+fn incremental_adoption_encodes_each_lifecycle_record_once_without_full_reencode() {
+    use super::adoption::{FULL_ENCODE_CALLS, StorageCheck};
+    use crate::persistence::DocumentsEncoder;
+
+    // 1. Byte-for-byte canonical match for empty policies (unknown scheme) and standard policy.
+    let (mut docs, mut unknown, _) = source();
+    unknown.address.revision = 3;
+    unknown.scheme = Reference { library: "lifecycle-demo".into(), id: "unmapped-scheme".into(), revision: 1 };
+    docs.insert("lifecycle-assertions/unmapped.r3.json".into(), unknown.encode().unwrap());
+    let mut empty_policy_session = Session::default();
+    empty_policy_session.apply("project.new", &json!({})).unwrap();
+    empty_policy_session.execute(LOAD, &json!({"source":"fixture","documents":docs})).unwrap();
+    empty_policy_session.execute(ADOPT, &params(&empty_policy_session, &unknown)).unwrap();
+    let empty_policies = empty_policy_session.snapshot().unwrap().lifecycle().clone();
+    let mut check = StorageCheck::new(&empty_policies);
+    let incremental_empty = loop {
+        if let (_, _, Some(bytes)) = check.step().unwrap() {
+            break bytes;
+        }
+    };
+    assert_eq!(incremental_empty, empty_policies.encode().unwrap());
+
+    // 2. Full 32 policies x 64 states x 256-byte ASCII labels (2,048 states, 524,288 label bytes).
+    const POLICIES: usize = 32;
+    let (documents, pairs) = many_policies_fixture(POLICIES);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"fixture","documents":documents})).unwrap();
+
+    // Seed all 32 assertions and 32 policies via the native document loader so the adoption
+    // under test mutates policy 0 with all 32 policies already present.
+    let mut seed_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let seed_lifecycle = json!({
+        "assertions": pairs.iter().map(|(assertion, _)| assertion).collect::<Vec<_>>(),
+        "policies": pairs.iter().map(|(_, policy)| policy).collect::<Vec<_>>(),
+    });
+    seed_docs.insert("library/lifecycle.json".into(), serde_json::to_vec_pretty(&seed_lifecycle).unwrap());
+    session.open_snapshot(decode_documents(&seed_docs).unwrap());
+
+    let (target_assertion, mut updated_policy) = pairs[0].clone();
+    updated_policy.states[63].on_place = OnPlace::Warn;
+    let mut request = params(&session, &target_assertion);
+    request["policy"] = json!(updated_policy);
+
+    let mut job = session.prepare_lifecycle_adoption(request).unwrap();
+    let mut step_work = Vec::new();
+    let mut encode_calls_before_final = 0usize;
+    let prepared = loop {
+        FULL_ENCODE_CALLS.with(|calls| calls.set(0));
+        let outcome = job.step().unwrap();
+        let full_calls = FULL_ENCODE_CALLS.with(std::cell::Cell::get);
+        let (records, states) = job.last_step_lifecycle_work();
+        assert!(records <= 1, "one incremental step serialized {records} lifecycle records");
+        assert!(states <= MAX_STATES, "one incremental step serialized {states} policy states");
+        step_work.push((records, states));
+        if let Some(prepared) = outcome {
+            break prepared;
+        }
+        encode_calls_before_final += full_calls;
+    };
+    // Neither StorageCheck nor any intermediate DocumentsEncoder step ever calls Assessments::encode.
+    assert_eq!(encode_calls_before_final, 0);
+    let total_records: usize = step_work.iter().map(|(records, _)| *records).sum();
+    let total_states: usize = step_work.iter().map(|(_, states)| *states).sum();
+    assert_eq!(step_work.iter().map(|(records, _)| *records).max(), Some(1));
+    assert_eq!(step_work.iter().map(|(_, states)| *states).max(), Some(MAX_STATES));
+    assert_eq!(total_records, POLICIES + POLICIES, "every assertion and policy must be encoded once, not twice");
+    assert_eq!(total_states, POLICIES * MAX_STATES, "every policy state must be encoded once across 32 steps");
+
+    // Verify DocumentsEncoder::with_preencoded_lifecycle directly: zero Assessments::encode calls
+    // and exact byte-for-byte match with encode_documents on the committed snapshot.
+    let before_commit = session.snapshot().unwrap();
+    session.commit_lifecycle_adoption(prepared).unwrap();
+    let committed = session.snapshot().unwrap();
+    let mut check = StorageCheck::new(committed.lifecycle());
+    let preencoded = loop {
+        if let (_, _, Some(bytes)) = check.step().unwrap() {
+            break bytes;
+        }
+    };
+    let canonical = encode_documents(committed.clone()).unwrap();
+    assert_eq!(preencoded, canonical["library/lifecycle.json"]);
+
+    FULL_ENCODE_CALLS.with(|calls| calls.set(0));
+    let mut encoder = DocumentsEncoder::with_preencoded_lifecycle(committed.clone(), preencoded);
+    let encoded_docs = loop {
+        if let Some(docs) = encoder.step(256).unwrap() {
+            break docs;
+        }
+    };
+    assert_eq!(FULL_ENCODE_CALLS.with(std::cell::Cell::get), 0, "DocumentsEncoder must not re-encode pre-encoded lifecycle bytes");
+    assert_eq!(encoder.lifecycle_encode_work(), (0, 0));
+    assert_eq!(encoded_docs, canonical);
+    assert_eq!(decode_documents(&encoded_docs).unwrap().lifecycle(), committed.lifecycle());
+
+    // Dropping a job mid-StorageCheck or after StorageCheck (during DocumentsEncoder) edits nothing.
+    session.open_snapshot(before_commit.clone());
+    let before_history = history_state(&session);
+    for (stop_after, expect_documents) in [(1usize, false), (POLICIES + 2, false), (POLICIES + POLICIES + 2, true)] {
+        let mut cancel_request = params(&session, &target_assertion);
+        cancel_request["policy"] = json!(updated_policy);
+        let mut canceled = session.prepare_lifecycle_adoption(cancel_request).unwrap();
+        for _ in 0..stop_after {
+            assert!(canceled.step().unwrap().is_none(), "job finished before step {stop_after}");
+        }
+        assert_eq!(canceled.in_documents_phase(), expect_documents, "phase mismatch at step {stop_after}");
+        drop(canceled);
+        assert_eq!(history_state(&session), before_history);
+        assert!(Arc::ptr_eq(&before_commit, &session.snapshot().unwrap()));
+    }
 }

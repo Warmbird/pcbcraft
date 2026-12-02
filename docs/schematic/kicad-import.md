@@ -30,6 +30,68 @@ out and listed.
   The CLI accepts up to 8 MiB of source text and 64 sheet occurrences.
   Existing destinations are never replaced.
 
+To import the matching board's embedded packages, routed copper, and board outline at the same time, use
+`pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION`. This pins the
+converted footprints in the project, including front and back placements,
+supported per-layer copper and process openings, plated slots and round
+non-plated holes. The converter compares board and schematic connections by
+terminal identity before writing the destination. Footprints explicitly marked
+**Not in schematic** in KiCad, such as mounting holes and fiducials, stay on
+the PCB without creating schematic parts or being removed by Update PCB.
+Unsupported pad geometry, a board-only pad with an explicit net, or an
+unmatched footprint without that designation stops the import with a source
+reference.
+
+Board-only logos can carry supported stroke artwork. A footprint with no
+supported pads, holes or artwork reports an error with its reference.
+
+The project library shows pinned items under **Schematic symbols** and **Board
+footprints**. The footprint rows use source package names and list the
+placements that use them. The project carries the definitions for offline use.
+
+The report names footprints whose artwork was left out and lists omitted
+manufacturing settings.
+The converter preserves straight tracks, circular tracks and through vias with
+their source positions, sizes and copper layer assignments. Routed copper gets its
+net from the pads it reaches. The import checks those contacts against the KiCad
+net records. For an island without a connected netted pad, a through via can hold
+the matching schematic net as an explicit assignment. The import reports
+remaining copper without recoverable net intent, including copper whose
+connection may depend on a zone. A conflicting copper connection,
+an unsupported via span or an arc that cannot be represented within native
+precision stops the import with the routing record's address.
+
+Open the imported board in PCB Layout to inspect its tracks and vias, toggle
+layers, and use Fit. If the board contains circular tracks, the canvas supports
+navigation and display while picking and editing remain disabled.
+
+Board-level Edge.Cuts lines, rectangles, polygons, arcs, and circles become
+closed drawings on Board Outline. The importer joins paths at their written
+endpoints and keeps nested cutouts as separate contours. It reports when it
+joins a mutually unique pair of endpoints separated by at most 5 µm, and refuses
+other open, branched, touching, or crossing boundaries. Native outline drawings
+use straight segments, so curved edges become chords with a 10 µm tolerance
+before endpoint repair. Footprint-local Edge.Cuts geometry stops the import
+with the source footprint reference.
+
+The stackup preserves the source copper layer order, declared finished thickness,
+and supported copper and dielectric thicknesses. For core and prepreg entries,
+it also preserves material names and declared Dk/Df values. Measurement
+frequency and method remain unspecified when the board supplies neither.
+A single prepreg entry maps to one native entry without inferred stock
+thickness. Multi-sublayer dielectrics, coating details, and manufacturing
+options are reported as omissions. A detailed stack that conflicts with the
+copper layer order is refused. Missing physical dimensions stay unspecified.
+
+Simple board-level silkscreen polygons keep their coordinates, face, fill, and
+supported stroke. A stroke-free polygon with cutouts linked by retraced edges
+becomes simple filled pieces that leave the cutouts clear. If rounding leaves
+a linked contour invalid, the importer can retry after collapsing edges up to
+2 nm long. Successful repairs and unsupported contours appear in the import
+report. Board-level text, other
+non-outline board graphics, and copper zones are deferred. The report also
+covers omitted via treatments and circular-track locks where present.
+
 An open editor doesn't offer the import: live MCP and the in-app Assistant
 leave it out of their command lists and refuse it. In an editor the import
 would block the window while it runs, and a request can expire before it
@@ -49,11 +111,12 @@ file, sheet occurrence, and contact coordinates.
 | Units 1 to 32 and the common unit 0 | One native unit per KiCad unit (`main` for single-unit symbols, else `a`, `b`, …), each with the common pins and drawing |
 | Pins, with electrical type, name, number, length, direction and inverted/clock marks | Terminals at their exact coordinates with integrated pin appearance. `free` pins become `unspecified` |
 | Distinct pins at one connection point within a unit | A shared electrical contact in `pcbcraft-symbol/7`, preserving each terminal ID |
+| Symbols with a pin more than 100 mm from the origin, such as tall single-unit microcontrollers | [`pcbcraft-symbol/8`](../libraries/symbol-schema.md), which holds pins, pin leads and drawings up to 500 mm from the origin. Symbols whose pins fit 100 mm keep their format and its 100 mm reach, so drawings beyond it are left out and reported |
 | Pinless units and symbols | Drawings without electrical terminals. Pinless units and pins outside the legacy grid or offset use [`pcbcraft-symbol/6`](../libraries/symbol-schema.md) |
 | Placed symbols, rotated by quarter turns and mirrored | Placed parts and units in the same pose |
 | References and units from the instance records (KiCad 7 and later) or `symbol_instances` (KiCad 6) | Part references; units of one reference share a part. A unit placed twice under one reference (a copy) becomes a second part with a new reference, as do unannotated (`R?`) and invalid references; each is reported |
 | Value, Datasheet, Description and other fields; DNP, in-BOM, on-board, exclude-from-simulation and in-position-files flags (each as the placed symbol says) | Value, standard and custom fields, and the part's fitting attributes. Reference and Value retain their visibility, position, size, horizontal alignment, and supported rotation; *in position files: no* becomes *exclude from position files*. The Footprint field is kept as a `KiCad footprint` field; assigning footprints is separate work |
-| Power symbols | Parts whose power terminal joins the global net their Value names. In a hierarchy, KiCad 10’s local power symbols use sheet-scoped named anchors. The standalone import reports conversion of a local power symbol to a global one on its single sheet. Power flags (`PWR_FLAG`: a power symbol whose one pin is a power output) only drive KiCad's electrical rules check and are left out, reported; flags sitting on crossings without a dot, so that alone or together they join those wires, refuse the file instead |
+| Power symbols | Schematic markers whose power terminal joins the global net their Value names. They are excluded from PCB package review and the BOM. In a hierarchy, KiCad 10’s local power symbols use sheet-scoped named anchors. The standalone import reports conversion of a local power symbol to a global one on its single sheet. Power flags (`PWR_FLAG`: a power symbol whose one pin is a power output) only drive KiCad's electrical rules check and are left out, reported; flags sitting on crossings without a dot, so that alone or together they join those wires, refuse the file instead |
 | Child sheet symbols, parent pins and hierarchical labels | Native sheet occurrences, exact parent pin positions and separate child-side anchors. Repeated labels on a child port become local anchors for that port |
 | Wires, junction dots, local and global labels | Native wire routes, junctions and net labels with their source text size |
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |
@@ -103,7 +166,7 @@ file, sheet occurrence, and contact coordinates.
 - A power symbol whose Value, its net name, isn't a valid one-line Value of at
   most 64 characters. Other Values are shortened or fall back to the symbol's
   default, reported.
-- Symbols the native format can't hold exactly: pins more than 100 mm from
+- Symbols the native format can't hold exactly: pins more than 500 mm from
   the symbol's origin on either axis, pin
   numbers other than 1 to 8 letters, digits, `+`, `-` or `_`, a number with a
   different name or type in different units, more than 32 units, hidden power
