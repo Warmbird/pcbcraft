@@ -196,56 +196,50 @@ impl Project {
     }
 
     /// Report each unmarked free end separately. Marking an end suppresses only that warning;
-    /// actual pin connectivity and other ERC/DRC rules remain authoritative.
-    pub(super) fn check_wire_no_connects(&self, report: &mut Report) {
-        for sheet in self.sheets() {
-            let Some(view) = self.for_sheet(sheet.target) else { continue };
-            let degree = view.wire_end_degrees();
-            let named = view.wire_named_contacts();
-            let mut owners = BTreeMap::new();
-            for wire in view.wires() {
-                for end in wire.endpoints() {
-                    if let WireEndpoint::Junction(id) = end {
-                        owners.entry(id).or_insert_with(|| wire.id());
-                    }
-                }
-            }
-            for (&id, &at) in view.junctions.iter() {
-                let marked = view.no_connect_ends.contains(&id);
-                let free = degree.get(&id) == Some(&1);
-                let dangling = free && !named.contains(&(at.x_nm, at.y_nm));
-                if !marked && !dangling {
-                    continue;
-                }
-                let Some(wire) = owners.get(&id) else { continue };
-                let target = WireTarget { junction: format!("junction-{id}") };
-                let appearance = WireAppearance { sheet: sheet.target, wire: wire.clone(), at };
-                let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
-                if marked {
-                    report.total_markers += 1;
-                    if report.markers.len() + report.wire_markers.len() < MAX_FINDINGS {
-                        report.wire_markers.push(WireMarker {
-                            target: target.clone(),
-                            appearance: appearance.clone(),
-                            issues: rule.into_iter().collect(),
-                        });
-                    }
-                }
-                if let Some(rule) = rule {
-                    report.total_findings += 1;
-                    if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
-                        report.wire_findings.push(WireFinding {
-                            key: format!("{rule}/{}", target.junction),
-                            rule,
-                            severity: if marked { "error" } else { "warning" },
-                            target,
-                            appearance,
-                        });
-                    }
+    /// actual pin connectivity and other ERC/DRC rules remain authoritative. Called on one
+    /// sheet's projection; entries are uncapped and in junction order, marker before finding.
+    pub(super) fn wire_entries(&self, sheet: SheetTarget) -> Vec<WireEntry> {
+        let degree = self.wire_end_degrees();
+        let named = self.wire_named_contacts();
+        let mut owners = BTreeMap::new();
+        for wire in self.wires() {
+            for end in wire.endpoints() {
+                if let WireEndpoint::Junction(id) = end {
+                    owners.entry(id).or_insert_with(|| wire.id());
                 }
             }
         }
+        let mut entries = Vec::new();
+        for (&id, &at) in self.junctions.iter() {
+            let marked = self.no_connect_ends.contains(&id);
+            let free = degree.get(&id) == Some(&1);
+            let dangling = free && !named.contains(&(at.x_nm, at.y_nm));
+            if !marked && !dangling {
+                continue;
+            }
+            let Some(wire) = owners.get(&id) else { continue };
+            let target = WireTarget { junction: format!("junction-{id}") };
+            let appearance = WireAppearance { sheet, wire: wire.clone(), at };
+            let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
+            let marker = marked.then(|| WireMarker { target: target.clone(), appearance: appearance.clone(), issues: rule.into_iter().collect() });
+            let finding = rule.map(|rule| WireFinding {
+                key: format!("{rule}/{}", target.junction),
+                rule,
+                severity: if marked { "error" } else { "warning" },
+                target,
+                appearance,
+            });
+            entries.push(WireEntry { marker, finding });
+        }
+        entries
     }
+}
+
+/// One wire end's share of a check: its marker, its finding, or both.
+#[derive(Clone, Debug)]
+pub(super) struct WireEntry {
+    pub(super) marker: Option<WireMarker>,
+    pub(super) finding: Option<WireFinding>,
 }
 
 impl Session {

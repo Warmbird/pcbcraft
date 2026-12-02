@@ -69,6 +69,20 @@ check implementation. The check is also the first rule of the ERC rule registry:
 `schematic.run_erc` evaluates it unchanged, with the same finding keys, and
 `schematic.check_no_connects` evaluates only that rule with its original response.
 
+The engine can also keep this check current across edits (`erc::Live`). A check is
+built from each sheet's share (its wired terminals and wire ends) and each part's
+share (its markers and findings), then assembled under the same limits and in the
+same order as a full check while resolving pin appearances lazily only for retained
+detailed records, so both give the same bytes. After an edit, wire-end-only changes
+refresh only wire-end entries without rebuilding sheet connectivity or recomputing
+parts; pose-only symbol changes refresh only placement locations; wiring or
+placement-topology changes diff placements and wired-terminal deltas so only touched
+parts, plus any part whose definition, units or markers changed, are recomputed.
+This applies only when every terminal's connection is decided on its own sheet by
+wires: a project with net labels, hierarchical labels, sheet symbols, power symbols
+or multi-unit parts, a changed sheet list, changed pin-function choices or another
+project runs the full check instead. Nothing in the editor or MCP uses it yet.
+
 ## Native format review
 
 Project/19 introduced a nonempty `no_connects` list on affected component

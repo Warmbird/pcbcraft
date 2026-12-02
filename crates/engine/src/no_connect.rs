@@ -1,9 +1,9 @@
 //! Authored intent belongs to logical part terminals or wire ends; visible marks follow their owners.
 
 use crate::{
-    CommandError, Project, Session, SheetTarget,
+    CommandError, PartInstance, Project, Session, SheetTarget,
     library::MAX_TERMINALS,
-    schematic::{ElectricalType, Point, Terminal, wiring::PinNumber},
+    schematic::{Connectivity, ElectricalType, Point, Terminal, wiring::PinNumber},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,7 +21,9 @@ pub const WIRE_BLOCKED: &str = "Remove the no-connect marker before connecting a
 /// Bound persisted intent and detailed query allocation independently of total pin count.
 pub const MAX_MARKERS: usize = 4096;
 const MAX_FINDINGS: usize = 256;
+mod live;
 mod wire_ends;
+pub use live::{Live, Runs};
 pub use wire_ends::{Attachment, WireAppearance, WireAttachments, WireFinding, WireMarker, WireTarget};
 
 /// A stable logical terminal address, independent of unit geometry and reference text.
@@ -117,14 +119,15 @@ pub struct Report {
 
 impl Report {
     /// Count every finding while retaining a bounded detailed prefix for UI/MCP consumers.
-    fn finding(&mut self, rule: &'static str, target: &Target, appearances: Vec<Appearance>) {
+    fn record_finding(&mut self, rule: &'static str, detail: impl FnOnce() -> (Target, Vec<Appearance>)) {
         self.total_findings += 1;
         if self.findings.len() < MAX_FINDINGS {
+            let (target, appearances) = detail();
             self.findings.push(Finding {
                 key: format!("{rule}/{}/{}", target.part, target.terminal),
                 rule,
                 severity: if rule == "unconnected_pin" { "warning" } else { "error" },
-                target: target.clone(),
+                target,
                 appearances,
             });
         }
@@ -183,7 +186,17 @@ impl Project {
     /// state. A wire stub or named contact counts as a connection; repeated bare appearances
     /// alone do not. Missing/type-changed records produce findings instead of suppressing others.
     pub fn check_no_connects(&self, revision: u64) -> Report {
-        let mut locations = BTreeMap::new();
+        let sheets = self.no_connect_sheets();
+        let index = live::Index::new(self, &sheets);
+        let mut scratch = live::PartScratch::default();
+        let parts = self.components.values().map(|part| self.part_entries(part, &index, &mut scratch)).collect::<Vec<_>>();
+        live::assemble(self, revision, &index, parts.iter().map(Vec::as_slice), sheets.iter().map(|sheet| sheet.wires.as_slice()))
+    }
+
+    /// Each sheet's share of a check, in sheet order: its wired terminals and its wire-end
+    /// entries. Uses the whole-project electrical graph so cross-sheet nets, named contacts and
+    /// shared symbol contacts are handled identically to a full check.
+    fn no_connect_sheets(&self) -> Vec<live::Sheet> {
         let graph = self.borrowed_electrical_connectivity();
         // A shared symbol contact is a net even when it has no external connection.
         let wired_nets: BTreeSet<_> = self
@@ -193,80 +206,125 @@ impl Project {
             .flat_map(|wire| wire.terminals())
             .filter_map(|terminal| graph.net_index_for(terminal))
             .collect();
-        for sheet in self.sheets.iter() {
-            let target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
-            let Some(view) = self.for_sheet(target) else { continue };
-            for symbol in view.symbols() {
-                locations.insert(symbol.ordinal, (target, symbol.clone()));
+        let mut wired_by_symbol: std::collections::HashMap<u64, Vec<Terminal>> = std::collections::HashMap::new();
+        for (net, terminals) in graph.nets.iter().enumerate() {
+            if wired_nets.contains(&net) || !graph.net_names(net).is_empty() {
+                for &terminal in terminals {
+                    wired_by_symbol.entry(terminal.symbol).or_default().push(terminal);
+                }
             }
         }
-        let appearances = |component, token: &str| {
-            self.component_terminals(component, token)
-                .filter_map(|terminal| {
-                    let (sheet, symbol) = locations.get(&terminal.symbol)?;
-                    let pin = symbol.unit_definition().pin_index(token)?;
-                    Some(Appearance { sheet: *sheet, symbol: symbol.id(), at: *symbol.pins().get(pin)? })
-                })
-                .collect::<Vec<_>>()
-        };
-        let connected = |component, token: &str| {
-            self.component_terminals(component, token)
-                .filter_map(|terminal| graph.net_index_for(terminal))
-                .any(|net| wired_nets.contains(&net) || !graph.net_names(net).is_empty())
-        };
-        let mut report = Report {
-            project: self.id(),
-            revision,
-            markers: Vec::new(),
-            total_markers: 0,
-            findings: Vec::new(),
-            total_findings: 0,
-            truncated: false,
-            wire_markers: Vec::new(),
-            wire_findings: Vec::new(),
-        };
-        for part in self.components.values() {
+        self.sheets()
+            .map(|sheet| {
+                let Some(view) = self.for_sheet(sheet.target) else { return live::Sheet::default() };
+                let mut share = live::Sheet::default();
+                if !wired_by_symbol.is_empty() {
+                    for symbol in view.symbols() {
+                        if let Some(terminals) = wired_by_symbol.get(&symbol.ordinal) {
+                            share.wired.extend(terminals.iter().copied());
+                        }
+                    }
+                }
+                share.wires = view.wire_entries(sheet.target);
+                share
+            })
+            .collect()
+    }
+
+    /// One sheet's wired terminals on a sheet-local project (no net labels, hierarchy, power
+    /// symbols or multi-unit parts). Builds only that sheet's wire graph, without touching
+    /// unchanged sheets or building the project-wide named graph.
+    fn no_connect_sheet_wired(&self) -> BTreeSet<Terminal> {
+        #[cfg(test)]
+        live::count_connectivity_build();
+        let graph = Connectivity::build(self.symbols(), self.wires());
+        // A shared symbol contact is a net even when it has no external connection.
+        let wired_nets: BTreeSet<_> =
+            self.wires().iter().flat_map(|wire| wire.terminals()).filter_map(|terminal| graph.net_index_for(terminal)).collect();
+        let mut wired = BTreeSet::new();
+        for net in wired_nets {
+            if let Some(terminals) = graph.nets.get(net) {
+                for &terminal in terminals {
+                    if self.terminal_symbol(terminal).is_some() {
+                        wired.insert(terminal);
+                    }
+                }
+            }
+        }
+        wired
+    }
+
+    /// One part's findings and markers, uncapped and in the order a full check reports them:
+    /// for each authored marker its findings and then the marker, then its unconnected pins.
+    /// Detailed pin appearances are resolved lazily during assembly only for retained records.
+    fn part_entries(&self, part: &PartInstance, index: &live::Index, scratch: &mut live::PartScratch) -> Vec<live::PartEntry> {
+        #[cfg(test)]
+        live::count_part_recompute();
+        scratch.clear();
+        let has_markers = !part.no_connects.is_empty();
+        for ((_, unit), &symbol_ordinal) in self.units.range((part.ordinal, String::new())..).take_while(|((owner, _), _)| *owner == part.ordinal) {
+            let Some(unit_def) = part.definition.unit(unit) else { continue };
+            let wired_on_symbol = index.wired.get(&symbol_ordinal);
+            let located_unit = index.locations.get(&symbol_ordinal).map(|(_, symbol)| symbol.unit_definition());
+            let same_unit = located_unit.is_some_and(|other| std::ptr::eq(other, unit_def));
+            let located_other = if has_markers && !same_unit {
+                located_unit.map(|other| other.pins().iter().filter_map(|pin| PinNumber::new(&pin.number)).collect::<std::collections::HashSet<_>>())
+            } else {
+                None
+            };
+            for pin in unit_def.pins() {
+                let Some(number) = PinNumber::new(&pin.number) else { continue };
+                scratch.placed.insert(number);
+                if wired_on_symbol.is_some_and(|set| set.contains(&number)) {
+                    scratch.wired.insert(number);
+                }
+                if has_markers && (same_unit || located_other.as_ref().is_some_and(|set| set.contains(&number))) {
+                    scratch.located.insert(number);
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        if has_markers {
+            for (i, pin) in part.definition.pins().iter().enumerate() {
+                if let Some(number) = PinNumber::new(&pin.number) {
+                    scratch.pins.entry(number).or_insert(i);
+                }
+            }
             for (token, &expected) in &part.no_connects {
-                let target = Target { part: part.id(), terminal: token.clone() };
-                let positions = appearances(part.ordinal, token);
-                let pin = part.definition.pins().iter().find(|pin| pin.number == *token);
+                let pin_number = PinNumber::new(token);
+                let pin = pin_number
+                    .and_then(|number| scratch.pins.get(&number))
+                    .and_then(|&i| part.definition.pins().get(i))
+                    .or_else(|| part.definition.pins().iter().find(|pin| pin.number == *token));
+                let has_appearance = pin_number.is_some_and(|number| scratch.located.contains(&number));
+                let is_connected = pin_number.is_some_and(|number| scratch.wired.contains(&number));
                 let mut issues = Vec::new();
-                if pin.is_none() || positions.is_empty() {
+                if pin.is_none() || !has_appearance {
                     issues.push("no_connect_missing_target");
                 }
                 if pin.is_some_and(|pin| self.effective_pin(part, pin).1 != expected) {
                     issues.push("no_connect_incompatible_terminal");
                 }
-                if connected(part.ordinal, token) {
+                if is_connected {
                     issues.push("no_connect_connected");
                 }
                 for &rule in &issues {
-                    report.finding(rule, &target, positions.clone());
+                    entries.push(live::PartEntry::MarkerFinding { rule, component: part.ordinal, terminal: token.clone() });
                 }
-                report.total_markers += 1;
-                if report.markers.len() < MAX_FINDINGS {
-                    report.markers.push(Marker { target, electrical_type: expected, appearances: positions, issues });
-                }
-            }
-            for pin in part.definition.pins() {
-                if !part.no_connects.contains_key(&pin.number)
-                    && self.effective_pin(part, pin).1 != ElectricalType::NoConnect
-                    && self.component_terminal(part.ordinal, &pin.number).is_some()
-                    && !connected(part.ordinal, &pin.number)
-                {
-                    let target = Target { part: part.id(), terminal: pin.number.clone() };
-                    report.finding(
-                        "unconnected_pin",
-                        &target,
-                        if report.findings.len() < MAX_FINDINGS { appearances(part.ordinal, &pin.number) } else { Vec::new() },
-                    );
-                }
+                entries.push(live::PartEntry::Marker { component: part.ordinal, terminal: token.clone(), electrical_type: expected, issues });
             }
         }
-        self.check_wire_no_connects(&mut report);
-        report.truncated = report.total_findings > report.findings.len() + report.wire_findings.len()
-            || report.total_markers > report.markers.len() + report.wire_markers.len();
-        report
+        for pin in part.definition.pins() {
+            let Some(number) = PinNumber::new(&pin.number) else { continue };
+            if !part.no_connects.contains_key(&pin.number)
+                && self.effective_pin(part, pin).1 != ElectricalType::NoConnect
+                && scratch.placed.contains(&number)
+                && !scratch.wired.contains(&number)
+            {
+                entries.push(live::PartEntry::Unconnected { component: part.ordinal, terminal: number });
+            }
+        }
+        entries
     }
 }
 

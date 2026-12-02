@@ -11,6 +11,10 @@
 //! A host that must stay responsive runs the same registry as a [`Job`]: it captures the
 //! snapshot without evaluating anything, evaluates one rule per step, and its report is kept
 //! only while the session still holds that snapshot ([`Session::accept_erc`]).
+//!
+//! To keep findings current while someone edits, [`Live`] runs the same registry after each
+//! edit and gives the same report as a full run, recomputing only what the edit can reach and
+//! running in full whenever that reach is not proven.
 
 use crate::{CommandError, Project, Session, no_connect};
 use serde::Serialize;
@@ -136,7 +140,11 @@ pub fn run(project: &Project, revision: u64) -> Report {
 
 /// Evaluate one rule into its report entry. A full run and a background job share this step.
 fn rule_run(rule: &Rule, project: &Project, revision: u64) -> RuleRun {
-    let result = rule.evaluate(project, revision);
+    rule_entry(rule, rule.evaluate(project, revision))
+}
+
+/// One rule's report entry from its result, however the result was evaluated.
+fn rule_entry(rule: &Rule, result: RuleResult) -> RuleRun {
     RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
 }
 
@@ -184,6 +192,8 @@ impl Session {
 
 mod job;
 pub use job::{Job, Source};
+mod live;
+pub use live::Live;
 
 #[cfg(test)]
 mod tests;
