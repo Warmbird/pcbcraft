@@ -24,6 +24,39 @@ fn fixture() -> (Session, Value) {
     (session, params)
 }
 
+/// Discovery and both stages of preview must agree on numeric representations and board targeting.
+#[test]
+fn edge_route_admission_matches_discovery() {
+    let (mut session, mut params) = fixture();
+    let description = crate::command(PLAN).unwrap().to_json();
+    let schema = &description["params"];
+    let index = &schema["properties"]["edge_index"];
+    assert_eq!((&index["type"], &index["minimum"], &index["maximum"]), (&json!("integer"), &json!(0), &json!(255)));
+    assert!(schema["required"].as_array().unwrap().contains(&json!("board")));
+    assert_eq!(schema["properties"]["board"]["description"], "Required physical board UUID from inspection, even for a single-board project");
+
+    let before = session.snapshot().unwrap();
+    let state = (session.revision(), session.undo.len(), session.redo.len());
+    let expected = session.execute(PLAN, &params).unwrap();
+    for value in [json!(0.0), json!(-0.0)] {
+        params["edge_index"] = value;
+        assert_eq!(session.execute(PLAN, &params).unwrap(), expected);
+    }
+    for value in [json!(255), json!(255.0)] {
+        params["edge_index"] = value;
+        assert!(matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(msg)) if msg.contains("edge does not exist")));
+    }
+    for value in [json!(-1), json!(0.5), json!(255.5), json!(256), json!("0"), Value::Null] {
+        params["edge_index"] = value;
+        assert!(matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(msg)) if msg.contains("zero-based edge index")));
+    }
+    params["edge_index"] = json!(0);
+    params.as_object_mut().unwrap().remove("board");
+    assert!(matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(msg)) if msg.contains("needs `board`")));
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
+}
+
 #[test]
 fn straight_edge_route_preserves_gap_with_drc_and_one_undo() {
     let (mut session, params) = fixture();

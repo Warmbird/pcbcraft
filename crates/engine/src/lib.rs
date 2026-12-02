@@ -791,7 +791,7 @@ impl ParamKind {
                 }
             }
             Self::RoutePosture if value.as_str().is_some_and(|name| board::route::Posture::NAMES.contains(&name)) => Ok(()),
-            Self::OutlineEdgeIndex if value.as_u64().is_some_and(|index| index <= board::route::MAX_EDGE_INDEX) => Ok(()),
+            Self::OutlineEdgeIndex if board::route::outline_edge_index(value).is_some() => Ok(()),
             Self::OutlineEdgeSide if value.as_str().is_some_and(|side| board::route::EDGE_SIDES.contains(&side)) => Ok(()),
             Self::RouteBudget if value.as_u64().is_some_and(|n| (1..=board::route::MAX_BUDGET as u64).contains(&n)) => Ok(()),
             Self::TrackPath
@@ -2975,7 +2975,7 @@ const CATALOG: &[Command] = &[
         title: "Plan Route Along Board Edge",
         summary: "On desktop or native headless hosts, plan one straight track parallel to a closed physical board edge with a specified copper-to-edge gap, without editing. Unavailable in the browser. Place it by passing the returned placement unchanged to pcb.add_tracks.",
         params: &[
-            Param { required: true, ..BOARD },
+            Param { required: true, summary: "Required physical board UUID from inspection, even for a single-board project", ..BOARD },
             EXPECTED_REVISION,
             Param { name: "drawing", required: true, summary: "Closed Board Outline drawing UUID", kind: ParamKind::DrawingId },
             Param {

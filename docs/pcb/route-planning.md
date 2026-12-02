@@ -135,7 +135,9 @@ Preview shows the exact centerline before placement. Cancel leaves no copper beh
 The command `pcb.plan_edge_route` takes a current `board` UUID and
 `expected_revision`, the outline `drawing` UUID and `edge_index`, distinct on-edge
 `from` and `to` points, `side` (`left` or `right`), a copper `layer` UUID,
-`width_nm` and `offset_nm`. For example, a 200,000 nm wide track at a 500,000 nm
+`width_nm` and `offset_nm`. Supply `board` even for a single-board project. The edge
+index must be an integer from 0 through 255 that identifies an existing edge;
+JSON numbers `0` and `0.0` both select the first edge. For example, a 200,000 nm wide track at a 500,000 nm
 copper gap follows a horizontal edge with its centerline 600,000 nm away. For
 non-cardinal edges or odd widths the common translation rounds outward to whole
 nanometres; `achieved_offset_nm` is the conservative distance to the selected

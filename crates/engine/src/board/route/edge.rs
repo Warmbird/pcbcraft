@@ -4,7 +4,14 @@ use crate::{CommandError, board::work::Source, schematic::Point};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-pub(crate) const MAX_EDGE_INDEX: u64 = 255;
+pub(crate) const MAX_EDGE_INDEX: u8 = u8::MAX;
+
+/// Decode a JSON Schema integer regardless of whether the client sent `0` or `0.0`.
+/// All admitted indices are exactly representable as both an f64 and a u8.
+pub(crate) fn outline_edge_index(value: &Value) -> Option<u8> {
+    let n = value.as_f64()?;
+    (n.fract() == 0.0 && (0.0..=f64::from(MAX_EDGE_INDEX)).contains(&n)).then_some(n as u8)
+}
 pub(crate) const SIDES: &[&str] = &["left", "right"];
 
 /// Construct a parameter-validation error for straight-edge route planning.
@@ -92,7 +99,7 @@ pub(in crate::board) fn edge_proposal(source: &Source, params: &Value) -> Result
                 && view.layers().iter().any(|layer| layer.id == drawing.layer && layer.purpose == crate::board::setup::LayerPurpose::Outline)
         })
         .ok_or_else(|| invalid("Select a closed drawing on the Board Outline layer."))?;
-    let index: usize = field(params, "edge_index")?;
+    let index = usize::from(outline_edge_index(&params["edge_index"]).ok_or_else(|| invalid("Expected an outline edge index from 0 to 255."))?);
     let start = *drawing.points.get(index).ok_or_else(|| invalid("The selected outline edge does not exist."))?;
     let end = drawing.points[(index + 1) % drawing.points.len()];
     let layer: Uuid = field(params, "layer")?;

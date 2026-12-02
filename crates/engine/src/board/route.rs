@@ -45,7 +45,7 @@ pub const EDGE_ROUTE_UNAVAILABLE: Option<&str> = if cfg!(all(target_arch = "wasm
 } else {
     None
 };
-pub(crate) use edge::{MAX_EDGE_INDEX, SIDES as EDGE_SIDES};
+pub(crate) use edge::{MAX_EDGE_INDEX, SIDES as EDGE_SIDES, outline_edge_index};
 /// Exact probes one plan may charge when the caller gives no budget.
 pub const DEFAULT_BUDGET: usize = 4096;
 /// The largest accepted probe budget.
