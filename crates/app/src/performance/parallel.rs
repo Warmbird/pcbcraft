@@ -2,8 +2,7 @@
 //!
 //! Compares single-threaded (`workers = 1`) and multi-threaded (`workers = threads`) runs on
 //! one immutable saved artifact, verifying byte-equal JSON DRC reports and identical copper
-//! island / ratsnest outputs outside the timed boundaries. The separate analytic zone-fill
-//! benchmark is outside this scaling comparison.
+//! island / ratsnest outputs outside the timed boundaries. Zoned artifacts also exercise cold pour.
 
 use super::{Environment, Metric, Result, clock_ms, digest, load_artifact};
 use pcbcraft_engine::{Session, board::parallel::default_worker_count, persistence::decode_packed};
@@ -11,12 +10,13 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 /// Schema identifier for parallel scaling reports.
-pub const SCHEMA: &str = "pcbcraft-parallel-performance/1";
+pub const SCHEMA: &str = "pcbcraft-parallel-performance/2";
 
 /// Target speedup ratio for 8-core vs 1-core runs on an `envelope-v1` board (reported as a
 /// target alongside the measured ratio, never assumed).
 pub const TARGET_SPEEDUP: f64 = 4.0;
 
+/// Leave ratios undefined when the multi-worker duration is zero or either sample is nonfinite.
 fn speedup(single_ms: f64, multi_ms: f64) -> Option<f64> {
     (single_ms.is_finite() && multi_ms.is_finite() && multi_ms > 0.0).then_some(single_ms / multi_ms)
 }
@@ -40,7 +40,24 @@ fn scaling_row(operation: &str, single: &Metric, multi: &Metric, target_applies:
     })
 }
 
-/// Measure 1-thread vs `threads` DRC and board connectivity on one saved artifact, verifying
+/// Reopen identical bytes with fresh fill and geometry caches; time only analytic calculation,
+/// not decode, serialization or comparison. Empty/unavailable material is not timing evidence.
+fn cold_pour(artifact: &super::Artifact, workers: usize) -> Result<(Vec<u8>, f64)> {
+    let project = decode_packed(&artifact.project)?.project;
+    let view = project.board_view(artifact.board).ok_or("fixture board target does not exist")?;
+    if view.filled_zones().is_some() {
+        return Err("expected a cold fill slot".into());
+    }
+    let start = clock_ms();
+    let fill = view.fill_for_check(workers)?;
+    let elapsed = clock_ms() - start;
+    if fill.zones.iter().all(|zone| zone.islands.is_empty()) {
+        return Err("cold pour produced no material".into());
+    }
+    Ok((fill.comparison_bytes()?, elapsed))
+}
+
+/// Measure 1-thread vs `threads` DRC, cold pour and board connectivity on one saved artifact, verifying
 /// byte-equal DRC JSON and identical copper/ratsnest results on every iteration without
 /// mutating the session or undo history.
 pub fn run(artifact_json: &str, environment: Environment, iterations: usize, threads: usize) -> Result<serde_json::Value> {
@@ -60,6 +77,7 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
         "tracks": source_view.tracks().len(),
         "vias": source_view.vias().len(),
         "footprints": source_view.footprints().count(),
+        "zones": source_view.zones().len(),
     });
     let params = json!({"board": artifact.board.board});
     let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
@@ -71,9 +89,17 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
         let before_revision = session.revision();
         let view = project.board_view(artifact.board).ok_or("fixture board target does not exist")?;
         if !view.zones().is_empty() {
-            // On a zoned snapshot, both timed arms share the same precomputed fill, regardless
-            // of order. This diagnostic measures DRC/connectivity, not cold zone generation.
-            session.check_design_with_workers(&params, 1).map_err(|e| e.to_string())?;
+            let arms = [(1, "pour.1_thread"), (threads, "pour.multi_thread")];
+            let [a, b] = if iteration.is_multiple_of(2) { arms } else { [arms[1], arms[0]] };
+            let (first, elapsed) = cold_pour(&artifact, a.0)?;
+            samples.entry(a.1.into()).or_default().push(elapsed);
+            let (second, elapsed) = cold_pour(&artifact, b.0)?;
+            samples.entry(b.1.into()).or_default().push(elapsed);
+            if first != second {
+                return Err("parallel cold pour differs from single-threaded fill".into());
+            }
+            // Both DRC arms see completed material, independent of cold pour arm order.
+            view.fill_for_check(1)?;
         }
 
         // Alternate 1-thread and multi-thread order across iterations to reduce thermal drift.
@@ -147,12 +173,19 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
     let metrics: Vec<Metric> = samples.into_iter().map(|(id, values)| Metric::new(&id, values)).collect();
     let find = |id: &str| metrics.iter().find(|metric| metric.id == id).ok_or_else(|| format!("missing parallel metric {id}"));
     let available = default_worker_count();
-    let target_applies = threads == 8 && available >= 8 && artifact.recipe == "envelope-v1";
-    let scaling = vec![
+    let target_applies = threads == 8 && available >= 8 && matches!(artifact.recipe.as_str(), "envelope-v1" | "envelope-pour-v1");
+    let mut scaling = vec![
         scaling_row("drc", find("drc.1_thread")?, find("drc.multi_thread")?, target_applies),
         scaling_row("connectivity.copper", find("connectivity.copper.1_thread")?, find("connectivity.copper.multi_thread")?, target_applies),
         scaling_row("connectivity.ratsnest", find("connectivity.ratsnest.1_thread")?, find("connectivity.ratsnest.multi_thread")?, target_applies),
     ];
+
+    let pour_status = if source_view.zones().is_empty() {
+        "no_authored_zones"
+    } else {
+        scaling.push(scaling_row("pour", find("pour.1_thread")?, find("pour.multi_thread")?, target_applies));
+        "measured"
+    };
 
     Ok(json!({
         "schema": SCHEMA,
@@ -168,13 +201,9 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
         "geometry": geometry,
         "metrics": metrics,
         "scaling": scaling,
-        "pour_fill": {
-            "status": "not_measured",
-            "reason": "analytic zone-fill scaling is outside this diagnostic; zoned inputs are warmed before either timed arm",
-        },
+        "pour_fill": { "status": pour_status },
         "correctness": "byte-equal DRC JSON, identical copper islands and ratsnest, unchanged revision",
         "unmeasured": [
-            "copper pour fill parallelism",
             "compositor presentation and process memory",
         ],
     }))

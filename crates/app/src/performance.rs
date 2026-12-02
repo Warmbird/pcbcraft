@@ -957,14 +957,14 @@ mod tests {
     }
 
     /// Parallel scaling harness verifies byte-equal DRC JSON and identical copper/ratsnest
-    /// results across thread counts while keeping analytic zone-fill scaling outside this report.
+    /// results across thread counts without inventing pour measurements on unzoned fixtures.
     #[test]
     fn parallel_harness_verifies_identical_results_and_reports_speedup() {
         let artifact = generate("reference-v1", "test").unwrap();
         let report = parallel::run(&artifact, environment(), 2, 8).unwrap();
         assert_eq!(report["schema"], parallel::SCHEMA);
         assert_eq!(report["requested_threads"], 8);
-        assert_eq!(report["pour_fill"]["status"], "not_measured");
+        assert_eq!(report["pour_fill"]["status"], "no_authored_zones");
         let scaling = report["scaling"].as_array().unwrap();
         assert_eq!(scaling.len(), 3);
         for row in scaling {
@@ -982,10 +982,22 @@ mod tests {
     #[test]
     #[ignore = "envelope-v1 multi-core scaling benchmark; run in release mode"]
     fn envelope_parallel_drc_and_connectivity_scaling() {
-        let artifact = generate("envelope-v1", "test").unwrap();
-        let report = parallel::run(&artifact, environment(), 3, 8).unwrap();
+        let artifact = generate("envelope-pour-v1", "release measurement").unwrap();
+        let env = Environment {
+            revision: std::env::var("PERF_REVISION").unwrap_or_else(|_| "unknown".into()),
+            hardware: std::env::var("PERF_HOST").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "unknown".into()),
+            os: std::env::consts::OS.into(),
+            runtime: "native".into(),
+            compiler: "unknown".into(),
+            profile: if cfg!(debug_assertions) { "debug" } else { "release" }.into(),
+            power: "unknown".into(),
+            notes: String::new(),
+        };
+        let report = parallel::run(&artifact, env, 3, 8).unwrap();
+        println!("{report}");
         assert_eq!(report["schema"], parallel::SCHEMA);
-        assert_eq!(report["pour_fill"]["status"], "not_measured");
+        assert_eq!(report["pour_fill"]["status"], "measured");
+        assert_eq!(report["scaling"].as_array().unwrap().len(), 4);
         for row in report["scaling"].as_array().unwrap() {
             assert_eq!(row["identical_results"], true);
         }

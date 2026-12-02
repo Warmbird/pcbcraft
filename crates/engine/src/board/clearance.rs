@@ -542,19 +542,11 @@ impl BoardGeometry {
     /// Resolve board geometry using at most `workers` native threads (`0` selects all logical
     /// cores; WebAssembly targets always run single-threaded).
     pub(crate) fn new_with_workers(view: BoardView<'_>, workers: usize) -> Self {
-        Self::new_with_copper_and_workers(view, workers).0
-    }
-
-    /// Resolve board geometry and retain the legacy copper map so DRC can reuse it for
-    /// ratsnest without repeating island construction.
-    pub(super) fn new_with_copper_and_workers(view: BoardView<'_>, workers: usize) -> (Self, super::track::Copper) {
         #[cfg(test)]
         assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
         let lands = lands(view);
         let (copper, members) = islands_with_workers(&lands, view.tracks(), view.vias(), workers);
-        let merged = with_pad_contacts_with_workers(&lands, &copper, members.clone(), workers);
-        let geometry = Self::from_contacts(view, lands, copper.clone(), members, merged);
-        (geometry, copper)
+        Self::from_islands(view, lands, copper, members, workers)
     }
 
     /// Prepare arcs once and retain the existing projection for boards containing straight copper.

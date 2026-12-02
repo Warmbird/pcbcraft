@@ -316,17 +316,19 @@ Native synchronous DRC (`pcb.check_design`) and board connectivity (`BoardView::
 WebAssembly uses one worker. Results retain canonical order for every worker count.
 
 `board_perf parallel` alternates 1-worker and N-worker runs on the same saved
-artifact, comparing DRC JSON and copper/ratsnest results outside the timed work:
+artifact, comparing DRC JSON, exact fill worker payloads, and copper/ratsnest results outside the timed work:
 
 ```sh
-target/release/examples/board_perf parallel /tmp/envelope-v1.json /tmp/native-env.json 5 8 /tmp/envelope-parallel.json
+target/release/examples/board_perf generate envelope-pour-v1 HEAD /tmp/envelope-pour.json
+target/release/examples/board_perf parallel /tmp/envelope-pour.json /tmp/native-env.json 5 8 /tmp/envelope-parallel.json
 ```
 
 The reported p50/p95 ratios are measurements on the named host, not CI gates.
-The 4x reference target applies only to `envelope-v1` runs requesting eight
-workers on hosts with at least eight available logical cores. Zoned snapshots
-warm the analytic fill cache before either timed arm; cold fill scaling is not
-measured by this diagnostic.
+The 4x reference target applies to `envelope-v1` and `envelope-pour-v1` runs requesting
+eight workers on hosts with at least eight available logical cores. The latter adds
+one 4 × 3 mm copper zone crossing the routed grid. Each cold pour uses an independent
+fresh decode of identical bytes, excluding decode and comparison time. DRC uses a
+warm fill for both arms. Unzoned fixtures omit the pour ratio rather than timing a no-op.
 
 ## Property-edit service-time diagnostic
 

@@ -161,6 +161,14 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
         .unwrap_or_else(|_| "{\"version\":1,\"source\":\"\",\"result\":{\"Err\":\"Fill response encoding failed\"}}".into())
 }
 
+impl Fill {
+    /// Encode complete same-build fill geometry, connectivity and diagnostics for exact comparison.
+    /// This is the ephemeral worker representation, not a native document format.
+    pub fn comparison_bytes(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&encode_fill(self)?).map_err(|e| e.to_string())
+    }
+}
+
 /// Keep transport independent of JSON's object-key limitations for tuple-addressed pads.
 fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
     let zones = fill

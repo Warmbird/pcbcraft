@@ -95,7 +95,7 @@ impl BoardView<'_> {
 
     /// Drain the same calculation synchronously for explicit headless checking/refill. UI
     /// owners schedule FillJob instead of calling this from layout or paint.
-    pub(crate) fn fill_for_check(self, workers: usize) -> Result<Arc<Fill>, String> {
+    pub fn fill_for_check(self, workers: usize) -> Result<Arc<Fill>, String> {
         self.fill_reporting_with_workers(workers, &mut |_| {})
     }
 

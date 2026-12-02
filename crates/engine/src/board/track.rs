@@ -1039,6 +1039,8 @@ fn direct_pad_contacts_take_parallel_path_and_merge_expected_pair() {
             let at = |dx, y_nm| Point { x_nm: x + dx, y_nm };
             Land {
                 key: (format!("footprint-{i}"), "1".into()),
+                group: 0,
+                asymmetric_drill: None,
                 corners: [at(-500, -500), at(500, -500), at(500, 500), at(-500, 500)],
                 layers: vec![layer],
                 net: None,
