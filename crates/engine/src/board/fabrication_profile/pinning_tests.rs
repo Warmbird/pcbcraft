@@ -72,6 +72,22 @@ fn pin_profile(session: &mut Session, board: Uuid, pin: Value) -> Result<u64, Co
     session.apply(PIN_FABRICATION_PROFILE, &json!({"board": board, "expected_revision": session.revision(), "pin": pin}))
 }
 
+/// Record the observable history and document before attempting a refused edit.
+fn state(s: &Session) -> (Arc<Project>, u64, usize, usize) {
+    (s.snapshot().unwrap(), s.revision(), s.undo.len(), s.redo.len())
+}
+
+fn assert_unchanged(s: &Session, before: &(Arc<Project>, u64, usize, usize)) {
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before.0));
+    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), (before.1, before.2, before.3));
+}
+
+pub(crate) fn install_test_profile(session: &mut Session) -> Uuid {
+    let id = Uuid::from_u128(0xfab);
+    set_profile(session, id, sample_profile_json(id, 1, "Standard", 100_000)).unwrap();
+    id
+}
+
 fn board_path(documents: &Documents) -> String {
     documents.keys().find(|path| path.ends_with("/board.json") || path.as_str() == "board.json").unwrap().clone()
 }
@@ -333,10 +349,7 @@ fn pinning_does_not_mutate_board_data_and_coexists_with_existing_features() {
         "2-Layer With Stackup".into(),
         "2026-12-01".into(),
         Source { document: "Stackup Spec".into(), revision: Some("1.0".into()), locator: None },
-        ProfileConstraints {
-            copper: Some(CopperConstraints { min_trace_width_nm: Some(100_000), ..Default::default() }),
-            ..Default::default()
-        },
+        ProfileConstraints { copper: Some(CopperConstraints { min_trace_width_nm: Some(100_000), ..Default::default() }), ..Default::default() },
         vec![OfferedStackup {
             id: Uuid::from_u128(0x3003),
             name: "Standard 1.6mm".into(),
@@ -349,6 +362,18 @@ fn pinning_does_not_mutate_board_data_and_coexists_with_existing_features() {
     profile.fabricator = Some("Synthetic Fab".into());
     let profile_val = serde_json::to_value(&profile).unwrap();
 
+    let silk = board_view(&session).layers().into_iter().find(|l| l.purpose == crate::board::setup::LayerPurpose::Silkscreen).unwrap().id;
+    session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"board":board,"layer":silk,"points":[{"x_nm":0,"y_nm":0}],"closed":false,"stroke_nm":150_000,
+        "text":{"content":"10Ω","height_nm":1_000_000,"width_nm":1_000_000,"rotation_mdeg":0,"horizontal":"start","vertical":"top","mirrored":false},
+        "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let unpinned = encode_documents(session.snapshot().unwrap()).unwrap();
+    let unpinned_board: Value = serde_json::from_slice(&unpinned[&board_path(&unpinned)]).unwrap();
+    assert_eq!(unpinned_board["format"], "pcbcraft-board/65");
     let rules_before = session.project().unwrap().board.rules.clone();
     let setup_before = session.project().unwrap().board.setup.clone();
     let keepouts_before = session.project().unwrap().board.pour_keepouts.clone();
@@ -366,6 +391,13 @@ fn pinning_does_not_mutate_board_data_and_coexists_with_existing_features() {
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.board.fabrication_profile, session.project().unwrap().board.fabrication_profile);
+    assert_eq!(reopened.board.drawings, session.project().unwrap().board.drawings);
+    let mut bad = saved.clone();
+    edit_json(&mut bad, ENTRY_POINT, |v| {
+        let layer = &mut v["fabrication_profiles"]["revisions"][0]["offered_stackups"][0]["setup"]["layers"][0];
+        *layer = json!([layer["id"], layer["name"], layer["purpose"], layer["side"]]);
+    });
+    assert!(decode_documents(&bad).unwrap_err().contains("positional array"));
     assert_eq!(reopened.board.rules, rules_before);
     assert_eq!(reopened.board.pour_keepouts, keepouts_before);
     assert_eq!(reopened.fabrication_profiles, session.project().unwrap().fabrication_profiles);
@@ -456,6 +488,7 @@ fn command_validation_limits_and_scope_refusals() {
     let rev1 = sample_profile_json(id, 1, "Valid", 100_000);
     set_profile(&mut session, id, rev1.clone()).unwrap();
 
+    let initial = state(&session);
     // Conflict at same (id, revision) with different content.
     let err = set_profile(&mut session, id, sample_profile_json(id, 1, "Different", 100_000)).unwrap_err();
     assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("content conflict")), "{err:?}");
@@ -464,9 +497,9 @@ fn command_validation_limits_and_scope_refusals() {
     let err = set_profile(&mut session, Uuid::from_u128(0x5002), rev1.clone()).unwrap_err();
     assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("must match")), "{err:?}");
 
-    // Float number in content is refused.
+    // A fractional dimension cannot be rounded to an integer.
     let mut float_content = sample_profile_json(Uuid::from_u128(0x5003), 1, "Float", 100_000);
-    float_content["constraints"]["copper"]["min_trace_width_nm"] = serde_json::from_str("100000.0").unwrap();
+    float_content["constraints"]["copper"]["min_trace_width_nm"] = serde_json::from_str("100000.5").unwrap();
     assert!(matches!(set_profile(&mut session, Uuid::from_u128(0x5003), float_content), Err(CommandError::InvalidParams(_))));
 
     // Local-path provenance locator is refused.
@@ -489,23 +522,71 @@ fn command_validation_limits_and_scope_refusals() {
     ));
 
     // Stale expected_revision refused.
-    let err = session
-        .apply(PIN_FABRICATION_PROFILE, &json!({"board": board, "expected_revision": 0, "pin": {"profile": id, "revision": 1}}))
-        .unwrap_err();
+    let err =
+        session.apply(PIN_FABRICATION_PROFILE, &json!({"board": board, "expected_revision": 0, "pin": {"profile": id, "revision": 1}})).unwrap_err();
     assert!(matches!(err, CommandError::Conflict(_)), "{err:?}");
 
+    assert_unchanged(&session, &initial);
     // Read-only session refuses both commands while allowing inspect.
     pin_profile(&mut session, board, json!({"profile": id, "revision": 1})).unwrap();
     let mut ro = Session::with_scope(SessionScope::ReadOnly);
     ro.open_snapshot(session.snapshot().unwrap());
+    let initial = state(&ro);
     assert_eq!(ro.inspect()["project"]["boards"][0]["fabrication_profile"]["profile"], json!(id));
     assert!(matches!(set_profile(&mut ro, id, Value::Null), Err(CommandError::OutOfScope { .. })));
     assert!(matches!(pin_profile(&mut ro, board, Value::Null), Err(CommandError::OutOfScope { .. })));
 
+    assert_unchanged(&ro, &initial);
     // Schematic-only project without a board refuses set_fabrication_profile as unavailable.
     let mut schematic_only = Session::default();
     schematic_only.apply("project.new", &json!({"name": "No Board", "create_board": false})).unwrap();
-    assert!(matches!(set_profile(&mut schematic_only, id, rev1), Err(CommandError::Unavailable(_))));
+    let initial = state(&schematic_only);
+    assert!(matches!(set_profile(&mut schematic_only, id, rev1), Err(CommandError::Unavailable(m)) if m.contains("no registered board")));
+    assert_unchanged(&schematic_only, &initial);
+}
+
+#[test]
+fn integral_command_numbers_are_canonical_but_malformed_values_are_atomic_refusals() {
+    let (mut s, board) = project_with_board();
+    let id = Uuid::from_u128(0x789);
+    let original = sample_profile_json(id, 1, "Standard", 100_000);
+    let mut decimal = original.clone();
+    decimal["revision"] = serde_json::from_str("1e0").unwrap();
+    decimal["constraints"]["copper"]["min_trace_width_nm"] = json!(100000.0);
+    set_profile(&mut s, id, decimal).unwrap();
+    let saved = state(&s);
+    set_profile(&mut s, id, original.clone()).unwrap();
+    assert_unchanged(&s, &saved);
+    pin_profile(&mut s, board, json!({"profile":id,"revision":1.0})).unwrap();
+    let before = state(&s);
+    for (key, bad) in [
+        ("revision", json!(1.1)),
+        ("name", json!(" padded")),
+        ("fabricator", json!("a\nb")),
+        ("id", json!(id.simple().to_string())),
+        ("constraints", json!({"copper":{"unknown":3}})),
+        ("offered_stackups", json!([{"unknown":true}])),
+    ] {
+        let mut invalid = original.clone();
+        invalid[key] = bad;
+        assert!(matches!(set_profile(&mut s, id, invalid), Err(CommandError::InvalidParams(_))));
+        assert_unchanged(&s, &before);
+    }
+}
+
+#[test]
+fn undo_of_first_flat_file_catalog_edit_keeps_saveable_watermark() {
+    let mut s = Session::default();
+    s.open_snapshot(crate::persistence::decode(include_bytes!("../../../../app/tests/fixtures/two-resistors-format-1.pc")).unwrap());
+    assert!(s.project().unwrap().layout_root().is_none());
+    let id = install_test_profile(&mut s);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(decode_documents(&docs).unwrap());
+    assert_eq!(s.project().unwrap().fabrication_profiles().revision_watermarks, [RevisionWatermark { profile: id, revision: 1 }]);
+    let before = state(&s);
+    assert!(matches!(set_profile(&mut s, id, sample_profile_json(id, 1, "Reissued", 100_000)), Err(CommandError::InvalidParams(_))));
+    assert_unchanged(&s, &before);
 }
 
 /// MAX_PROFILES (64) limit and exact 16 MiB project.json preflight are enforced before publishing.
@@ -517,11 +598,16 @@ fn profile_count_and_project_document_size_limits_are_enforced_before_publishing
         set_profile(&mut session, id, sample_profile_json(id, 1, &format!("Profile {i}"), 100_000)).unwrap();
     }
     assert_eq!(session.project().unwrap().fabrication_profiles().heads.len(), MAX_PROFILES);
-    let before = session.snapshot().unwrap();
+    let first = Uuid::from_u128(0x6001);
+    pin_profile(&mut session, _board, json!({"profile":first,"revision":1})).unwrap();
+    let before = state(&session);
+    let overflow = set_profile(&mut session, first, sample_profile_json(first, 2, "Updated", 100_000)).unwrap_err();
+    assert!(matches!(overflow, CommandError::InvalidParams(m) if m.contains("64 revisions")));
+    assert_unchanged(&session, &before);
     let overflow_id = Uuid::from_u128(0x6000 + (MAX_PROFILES + 1) as u128);
     let err = set_profile(&mut session, overflow_id, sample_profile_json(overflow_id, 1, "Overflow", 100_000)).unwrap_err();
     assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("at most 64")), "{err:?}");
-    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+    assert_unchanged(&session, &before);
 
     // Near-16-MiB project.json preflight: refuse a pin that would push project.json past MAX_DOCUMENT_BYTES.
     let (mut tight, _board) = project_with_board();

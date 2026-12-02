@@ -45,10 +45,10 @@ pub mod sheet_text;
 pub mod sheets;
 pub mod wire;
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
-pub use board::fabrication_profile::{PIN_FABRICATION_PROFILE, SET_FABRICATION_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::EXPORT_FABRICATION;
+pub use board::fabrication_profile::{PIN_FABRICATION_PROFILE, SET_FABRICATION_PROFILE};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
@@ -921,7 +921,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
-            Self::FabricationProfileId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
+            Self::FabricationProfileId if board::fabrication_profile::command_uuid(value).is_some() => Ok(()),
             Self::FabricationProfileId => Err("must identify a fabrication profile by non-nil UUID"),
             Self::FabricationProfile if board::fabrication_profile::parse_command_content(value).is_ok() => Ok(()),
             Self::FabricationProfile => Err("must be a valid fabrication profile document or null to retire the profile"),
@@ -4752,10 +4752,7 @@ impl Session {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         let check_copper_geometry = id.starts_with("pcb.")
-            && !matches!(
-                id,
-                INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | SET_FABRICATION_PROFILE | PIN_FABRICATION_PROFILE | CHECK_ASSEMBLY | EXPORT_FABRICATION
-            );
+            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | SET_FABRICATION_PROFILE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
             && !matches!(
                 id,
@@ -4850,6 +4847,7 @@ impl Session {
             );
         if !handler_checks_state && !self.available(id) {
             return Err(CommandError::Unavailable(match id {
+                SET_FABRICATION_PROFILE if self.project.is_some() => "the project has no registered board".to_owned(),
                 sheets::CREATE_SHEET
                 | sheets::RENAME_SHEET
                 | sheets::page::SET_PAGE

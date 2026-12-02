@@ -511,7 +511,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Some(bytes) if current_format => {
             crate::library::sources::lifecycle::Assessments::decode(bytes).map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
         }
-        Some(_) => return Err(format!("{LIFECYCLE_PATH} requires {CURRENT_PROJECT_FORMAT}.")),
+        Some(_) => return Err(format!("{LIFECYCLE_PATH} requires {CURRENT_PROJECT_FORMAT} or {FABRICATION_PROFILE_PROJECT_FORMAT}.")),
         None => Default::default(),
     };
     let legacy_appearance = project.format == LEGACY_APPEARANCE_PROJECT_FORMAT;
@@ -532,7 +532,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || project.output_recipes.as_ref().is_some_and(Vec::is_empty)
     {
         return Err(
-            "project.json: output_recipes requires project format 47, 57, 60, 62, 63 or 68 and a nonempty array; formats 47, 57 and 60 require it."
+            "project.json: output_recipes requires project format 47, 57, 60, 62, 63, 68 or 72 and a nonempty array; formats 47, 57 and 60 require it."
                 .into(),
         );
     }
@@ -787,7 +787,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                         && !(supports_appearance && canonical_header))
                 {
                     return Err(format!(
-                        "{path}: net wire appearance requires project/68 with instances/12, project/63 with instances/10, or legacy project/52 with instances/9"
+                        "{path}: net wire appearance requires project/68 or project/72 with instances/12, project/63 with instances/10, or legacy project/52 with instances/9"
                     ));
                 }
                 let expected = if canonical_header {
@@ -861,7 +861,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let stored_registry = instance_records.as_ref().and_then(|records| records.net_registry.as_ref());
     if !supports_appearance && stored_registry.is_some_and(crate::nets::Registry::has_appearance) {
-        return Err("Net wire appearance requires project format 68, 63 or legacy format 52.".into());
+        return Err("Net wire appearance requires project format 72, 68, 63 or legacy format 52.".into());
     }
     if !lock_format && !recipe_format && !pin_function_format {
         check_project_field(&incoming_format, "differential pairs", pair_format, stored_registry.is_some_and(crate::nets::Registry::has_pairs))?;
@@ -871,7 +871,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let net_intent = stored_registry.is_some_and(crate::nets::Registry::has_authored_intent);
     let class_intent = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_authored_intent);
     if !current_format && (net_intent || class_intent) {
-        return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
+        return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT} or {FABRICATION_PROFILE_PROJECT_FORMAT}."));
     }
     let has_numbers = stored_registry.is_some_and(crate::nets::Registry::has_generated_numbers);
     if !supports_part_groups {
@@ -2213,6 +2213,17 @@ impl DocumentsEncoder {
         }
     }
 
+    /// Preflight only the entry point using the save writer, without serializing the board or sheets.
+    pub(crate) fn check_entry_size(project: Arc<Project>) -> Result<(), String> {
+        let mut encoder = Self::new(project);
+        while !encoder.documents.contains_key(ENTRY_POINT) {
+            if encoder.step(1)?.is_some() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Number of grouped rows checked before writing the first component.
     #[cfg(test)]
     pub(crate) fn grouped_rows_checked(&self) -> Option<usize> {
@@ -2392,11 +2403,7 @@ impl DocumentsEncoder {
                     if !p.lifecycle.is_empty() {
                         self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
                     }
-                    let project_format = if has_fabrication_profiles {
-                        FABRICATION_PROFILE_PROJECT_FORMAT
-                    } else {
-                        CURRENT_PROJECT_FORMAT
-                    };
+                    let project_format = if has_fabrication_profiles { FABRICATION_PROFILE_PROJECT_FORMAT } else { CURRENT_PROJECT_FORMAT };
                     write!(self.bytes, "{{\n  \"format\": \"{project_format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;

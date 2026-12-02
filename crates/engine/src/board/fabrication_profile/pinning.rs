@@ -293,9 +293,10 @@ impl Catalog {
             return Err("Fabrication profile identities and revisions must be non-nil, positive, unique and sorted.".into());
         }
         if self.revision_watermarks.windows(2).any(|pair| pair[0].profile >= pair[1].profile)
-            || self.revision_watermarks.iter().any(|mark| {
-                mark.profile.is_nil() || mark.revision == 0 || self.head(mark.profile).is_some_and(|head| head.revision >= mark.revision)
-            })
+            || self
+                .revision_watermarks
+                .iter()
+                .any(|mark| mark.profile.is_nil() || mark.revision == 0 || self.head(mark.profile).is_some_and(|head| head.revision >= mark.revision))
         {
             return Err("Fabrication profile revision watermarks must be non-nil, positive, sorted, unique and above their authored heads.".into());
         }
@@ -388,7 +389,11 @@ impl<'a> BoardView<'a> {
 
 /// Published schema for the `content` parameter of [`SET_FABRICATION_PROFILE`].
 pub(crate) fn content_schema() -> Value {
-    let text = |max: usize| json!({"type": "string", "minLength": 1, "maxLength": max});
+    let text = |max: usize| {
+        json!({"type": "string", "minLength": 1, "maxLength": max, "allOf": [
+            {"not": {"pattern": r"^[\s\u0085]|[\s\u0085]$"}}, {"not": {"pattern": r"[\u0000-\u001f\u007f-\u009f]"}}
+        ]})
+    };
     json!({
         "oneOf": [
             {"type": "null"},
@@ -423,20 +428,15 @@ pub(crate) fn content_schema() -> Value {
                             "ratio": {"const": CANONICAL_RATIO_UNIT}
                         }
                     },
-                    "constraints": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "properties": {
-                            "copper": {"type": "object"},
-                            "holes": {"type": "object"},
-                            "via_capabilities": {"type": "object"},
-                            "silkscreen": {"type": "object"}
-                        }
-                    },
+                    "constraints": super::command_schema::constraints(),
                     "offered_stackups": {
                         "type": "array",
                         "maxItems": MAX_OFFERED_STACKUPS,
-                        "items": {"type": "object"}
+                        "items": {"type": "object", "additionalProperties": false, "required": ["id", "name", "setup"], "properties": {
+                            "id": crate::non_nil_uuid_schema(), "name": text(80), "setup": super::BoardSetup::schema(),
+                            "min_finished_thickness_nm": {"type":"integer", "minimum":1, "maximum":super::MAX_DIMENSION_NM},
+                            "max_finished_thickness_nm": {"type":"integer", "minimum":1, "maximum":super::MAX_DIMENSION_NM}
+                        }}
                     }
                 }
             }
@@ -472,8 +472,37 @@ pub(crate) fn parse_command_content(value: &Value) -> Result<Option<FabricationP
     if !value.is_object() {
         return Err("must be a fabrication profile object or null to retire the profile".into());
     }
-    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    // Bound the decoded command before allocating a private copy. JSON Schema's integer type
+    // includes integral decimals; normalize those on the command wire, never in portable files.
+    serde_json::to_writer(BoundedWriter::new(std::io::sink(), MAX_PROFILE_BYTES), value).map_err(|e| e.to_string())?;
+    let mut content = value.clone();
+    normalize_command_integers(&mut content);
+    if command_uuid(&content["id"]).is_none() {
+        return Err("id must identify a fabrication profile by non-nil hyphenated UUID".into());
+    }
+    let bytes = serde_json::to_vec(&content).map_err(|error| error.to_string())?;
     FabricationProfile::decode(&bytes).map(Some)
+}
+
+/// Leave fractional numbers for the typed codec to refuse; never round them to an integer.
+fn normalize_command_integers(value: &mut Value) {
+    match value {
+        Value::Object(map) => map.values_mut().for_each(normalize_command_integers),
+        Value::Array(list) => list.iter_mut().for_each(normalize_command_integers),
+        Value::Number(_) if value.is_f64() => {
+            if let Some(integer) = super::super::assembly_profile::integer(value) {
+                *value = json!(integer);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The command contract uses the hyphenated UUID form, with either letter case.
+pub(crate) fn command_uuid(value: &Value) -> Option<Uuid> {
+    let text = value.as_str()?;
+    let id = Uuid::parse_str(text).ok()?;
+    (!id.is_nil() && text.len() == 36).then_some(id)
 }
 
 /// Parse and validate the `pin` parameter of [`PIN_FABRICATION_PROFILE`].
@@ -488,10 +517,7 @@ pub(crate) fn parse_pin(value: &Value) -> Result<Option<PinRequest>, String> {
         }
     }
     let profile_val = object.get("profile").ok_or("pin requires `profile`")?;
-    let profile: Uuid = serde_json::from_value(profile_val.clone()).map_err(|_| "pin `profile` must be a non-nil UUID")?;
-    if profile.is_nil() {
-        return Err("pin `profile` must be a non-nil UUID".into());
-    }
+    let profile = command_uuid(profile_val).ok_or("pin `profile` must be a non-nil hyphenated UUID")?;
     let revision_val = object.get("revision").ok_or("pin requires `revision`")?;
     let revision = super::super::assembly_profile::integer(revision_val)
         .and_then(|n| u32::try_from(n).ok())
@@ -573,7 +599,7 @@ impl Session {
         }
         // Fabrication profiles grow the project entry point, which the board-size preflight does
         // not cover. Check exact native save bounds before publishing so saved projects always reopen.
-        crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
+        crate::persistence::DocumentsEncoder::check_entry_size(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
         self.change(candidate)
     }
 
@@ -618,7 +644,7 @@ impl Session {
         let catalog = Arc::make_mut(&mut candidate.fabrication_profiles);
         catalog.cleanup(candidate.board.fabrication_profile.as_ref());
         catalog.validate(candidate.board.fabrication_profile.as_ref()).map_err(CommandError::InvalidParams)?;
-        crate::persistence::check_board_document_size(&candidate).map_err(CommandError::InvalidParams)?;
+        // The common change path checks the board document size before publishing a pin.
         self.change(candidate)
     }
 }
@@ -650,7 +676,14 @@ fn serialize_revisions<S: serde::Serializer>(revisions: &[Arc<FabricationProfile
 
 /// Deserialize retained revisions as keyed JSON objects wrapped in shared `Arc`s.
 fn deserialize_revisions<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Arc<FabricationProfile>>, D::Error> {
-    keyed_list::<D, FabricationProfile>(deserializer).map(|items| items.into_iter().map(Arc::new).collect())
+    let raw = Vec::<&serde_json::value::RawValue>::deserialize(deserializer)?;
+    raw.into_iter()
+        .map(|record| {
+            let bytes = record.get().as_bytes();
+            super::check_json_shape(bytes).map_err(serde::de::Error::custom)?;
+            serde_json::from_slice::<super::Keyed<FabricationProfile>>(bytes).map(|record| Arc::new(record.0)).map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 /// Refuse explicit empty or null `revision_watermarks` arrays in saved project documents.
