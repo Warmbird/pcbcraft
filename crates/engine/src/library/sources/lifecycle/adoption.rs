@@ -112,12 +112,19 @@ impl Assessments {
 
     /// Serialize attached assertion content and mappings in deterministic key order.
     pub(crate) fn encode(&self) -> Result<Vec<u8>, String> {
+        #[cfg(test)]
+        FULL_ENCODE_CALLS.with(|calls| calls.set(calls.get() + 1));
         let mut bytes = serde_json::to_vec_pretty(&self.stored()).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         if bytes.len() > MAX_BYTES {
             return Err("Project lifecycle data exceeds 4 MiB".into());
         }
         Ok(bytes)
+    }
+
+    /// Count `(assertions + policies, total policy states)` for per-step work accounting.
+    pub(crate) fn work_counts(&self) -> (usize, usize) {
+        (self.assertions.len() + self.policies.len(), self.policies.values().map(|policy| policy.states.len()).sum())
     }
 
     /// Share bounded policy records with the editor without constructing an inspection reply.
@@ -207,11 +214,16 @@ fn address(params: &Value) -> Result<Reference, CommandError> {
     })
 }
 
-/// Incremental check of the canonical pretty encoding and strict reader for each exact record.
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static FULL_ENCODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Incremental canonical pretty encoder and strict reader for each exact record of `Stored`.
 /// Its fixed envelope is the `Stored` object (two arrays); global uniqueness, policy ownership
 /// and count invariants are enforced by `adopting` before any record is written.
-struct StorageCheck {
-    length: usize,
+pub(super) struct StorageCheck {
+    bytes: Vec<u8>,
     assertions: std::vec::IntoIter<Arc<Assertion>>,
     policies: std::vec::IntoIter<Arc<Policy>>,
     phase: u8,
@@ -220,61 +232,92 @@ struct StorageCheck {
 
 impl StorageCheck {
     /// Capture immutable record handles without serializing any record.
-    fn new(assessments: &Assessments) -> Self {
+    pub(super) fn new(assessments: &Assessments) -> Self {
         let Stored { assertions, policies } = assessments.stored();
-        Self { length: b"{\n  \"assertions\": [".len(), assertions: assertions.into_iter(), policies: policies.into_iter(), phase: 0, first: true }
+        Self { bytes: b"{\n  \"assertions\": [".to_vec(), assertions: assertions.into_iter(), policies: policies.into_iter(), phase: 0, first: true }
     }
 
-    /// Check one exact record and count its bytes, including serde's two-level array indent.
+    /// Append a structural delimiter while enforcing the 4 MiB native lifecycle byte limit.
+    fn append(&mut self, suffix: &[u8]) -> Result<(), String> {
+        if self.bytes.len().saturating_add(suffix.len()) > MAX_BYTES {
+            return Err("Project lifecycle data exceeds 4 MiB".into());
+        }
+        self.bytes.extend_from_slice(suffix);
+        Ok(())
+    }
+
+    /// Check one exact record and append its canonical pretty bytes nested at array depth 2.
     fn record<T: Serialize + for<'a> Deserialize<'a> + PartialEq>(&mut self, row: &T) -> Result<(), String> {
         let encoded = serde_json::to_vec_pretty(row).map_err(|error| error.to_string())?;
         let super::Object(decoded): super::Object<T> = serde_json::from_slice(&encoded).map_err(|error| error.to_string())?;
         if &decoded != row {
             return Err("A lifecycle record did not round trip".into());
         }
-        self.length += usize::from(!self.first) + 5 + encoded.len() + 4 * encoded.split(|byte| *byte == b'\n').skip(1).count();
+        let newlines = encoded.iter().filter(|&&byte| byte == b'\n').count();
+        let added = usize::from(!self.first) + 5 + encoded.len() + 4 * newlines;
+        if self.bytes.len().saturating_add(added) > MAX_BYTES {
+            return Err("Project lifecycle data exceeds 4 MiB".into());
+        }
+        self.bytes.reserve(added);
+        if !self.first {
+            self.bytes.push(b',');
+        }
+        self.bytes.extend_from_slice(b"\n    ");
+        for (index, line) in encoded.split(|&byte| byte == b'\n').enumerate() {
+            if index > 0 {
+                self.bytes.extend_from_slice(b"\n    ");
+            }
+            self.bytes.extend_from_slice(line);
+        }
         self.first = false;
-        self.bound()
+        Ok(())
     }
 
-    /// Stop before the native byte limit can be exceeded.
-    fn bound(&self) -> Result<(), String> {
-        if self.length > MAX_BYTES { Err("Project lifecycle data exceeds 4 MiB".into()) } else { Ok(()) }
-    }
-
-    /// Check one record or finish one array, returning true when both arrays are complete.
-    fn step(&mut self) -> Result<bool, String> {
+    /// Encode and check at most one record (or finish one array), returning `(records, states)`
+    /// processed in this step and the finished canonical bytes once both arrays are complete.
+    pub(super) fn step(&mut self) -> Result<(usize, usize, Option<Vec<u8>>), String> {
         match self.phase {
             0 => {
                 if let Some(row) = self.assertions.next() {
                     self.record(row.as_ref())?;
+                    Ok((1, 0, None))
                 } else {
-                    self.length += 3 * usize::from(!self.first) + b"],\n  \"policies\": [".len();
+                    let suffix: &[u8] = if self.first { b"],\n  \"policies\": [" } else { b"\n  ],\n  \"policies\": [" };
+                    self.append(suffix)?;
                     self.phase = 1;
                     self.first = true;
+                    Ok((0, 0, None))
                 }
             }
             1 => {
                 if let Some(row) = self.policies.next() {
+                    let states = row.states.len();
                     self.record(row.as_ref())?;
+                    Ok((1, states, None))
                 } else {
-                    self.length += 3 * usize::from(!self.first) + b"]\n}\n".len();
-                    self.bound()?;
+                    let suffix: &[u8] = if self.first { b"]\n}\n" } else { b"\n  ]\n}\n" };
+                    self.append(suffix)?;
                     self.phase = 2;
+                    Ok((0, 0, Some(std::mem::take(&mut self.bytes))))
                 }
             }
-            _ => {}
+            _ => Ok((0, 0, None)),
         }
-        Ok(self.phase == 2)
     }
 }
 
-/// A detached metadata-only adoption. Each step validates at most one bounded native record.
-/// Dropping the job or its result never edits the project.
+/// A detached metadata-only adoption run in two phases: first `StorageCheck` validates and
+/// encodes at most one lifecycle record (assertion or policy) per step into canonical bytes,
+/// then `DocumentsEncoder` advances up to 256 project-encoder units per step reusing those
+/// pre-encoded lifecycle bytes to check aggregate project limits (and, on native completion,
+/// decodes the encoded folder). Dropping the job or its result never edits the project.
 pub struct AdoptionJob {
     result: Option<PreparedAdoption>,
     storage: Option<StorageCheck>,
+    next: Option<Arc<Project>>,
     documents: Option<DocumentsEncoder>,
+    last_step_lifecycle_records: usize,
+    last_step_lifecycle_states: usize,
 }
 
 /// A validated adoption, usable only once and bound to its originating session and snapshot.
@@ -292,18 +335,32 @@ pub struct PreparedAdoption {
 impl std::fmt::Debug for AdoptionJob {
     /// Do not format the captured project or candidate as part of editor diagnostics.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AdoptionJob").field("validating", &self.storage.is_some()).finish_non_exhaustive()
+        f.debug_struct("AdoptionJob").field("validating", &(self.storage.is_some() || self.documents.is_some())).finish_non_exhaustive()
     }
 }
 
 impl AdoptionJob {
+    /// Lifecycle `(records, policy_states)` serialized during the most recent `step` call:
+    /// at most `(1, 64)` during `StorageCheck` and `(0, 0)` while `DocumentsEncoder` runs.
+    pub fn last_step_lifecycle_work(&self) -> (usize, usize) {
+        (self.last_step_lifecycle_records, self.last_step_lifecycle_states)
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_documents_phase(&self) -> bool {
+        self.storage.is_none() && self.documents.is_some()
+    }
+
     /// A codec error permanently retires the candidate, even if a caller retries `step`.
     pub fn step(&mut self) -> Result<Option<PreparedAdoption>, CommandError> {
+        self.last_step_lifecycle_records = 0;
+        self.last_step_lifecycle_states = 0;
         match self.check_batch() {
             Ok(true) => Ok(self.result.take()),
             Ok(false) => Ok(None),
             Err(error) => {
                 self.storage = None;
+                self.next = None;
                 self.documents = None;
                 self.result = None;
                 Err(CommandError::InvalidParams(error))
@@ -311,20 +368,32 @@ impl AdoptionJob {
         }
     }
 
-    /// Validate one lifecycle record, then advance the shared native writer in bounded record
-    /// batches. The writer enforces aggregate project byte and document counts. On native this
-    /// runs on the adoption worker, including the final independent reopen check. The browser
-    /// uses the same incremental writer as Save, and checks only the changed lifecycle payload
-    /// with the strict reader rather than synchronously decoding the unchanged documents.
+    /// Validate and canonically encode one lifecycle record per step, then advance the shared
+    /// native writer in batches of up to 256 encoder units reusing those pre-encoded lifecycle
+    /// bytes so aggregate project byte and document counts are checked without re-serializing the
+    /// lifecycle document. On native this runs on the adoption worker, including the final
+    /// independent reopen check. The browser advances the same phases incrementally without
+    /// synchronously decoding unchanged documents.
     fn check_batch(&mut self) -> Result<bool, String> {
         if let Some(storage) = &mut self.storage {
-            if storage.step()? {
+            let (records, states, finished) = storage.step()?;
+            self.last_step_lifecycle_records = records;
+            self.last_step_lifecycle_states = states;
+            if let Some(lifecycle_bytes) = finished {
                 self.storage = None;
+                if let Some(next) = self.next.take() {
+                    self.documents = Some(DocumentsEncoder::with_preencoded_lifecycle(next, lifecycle_bytes));
+                }
             }
             return Ok(false);
         }
         if let Some(encoder) = &mut self.documents {
-            let Some(_encoded) = encoder.step(256)? else { return Ok(false) };
+            let (before_records, before_states) = encoder.lifecycle_encode_work();
+            let encoded = encoder.step(256)?;
+            let (after_records, after_states) = encoder.lifecycle_encode_work();
+            self.last_step_lifecycle_records = after_records - before_records;
+            self.last_step_lifecycle_states = after_states - before_states;
+            let Some(_encoded) = encoded else { return Ok(false) };
             #[cfg(not(target_arch = "wasm32"))]
             crate::persistence::decode_documents(&_encoded)?;
             self.documents = None;
@@ -358,8 +427,7 @@ impl Session {
         // also has aggregate limits. Check the complete encoding before either Apply or Preview.
         let storage = changed.then(|| StorageCheck::new(&candidate));
         let next = changed.then(|| Arc::new(Project { lifecycle: Arc::new(candidate), ..Project::clone(&old) }));
-        let documents = next.as_ref().map(|next| DocumentsEncoder::new(next.clone()));
-        let candidate = if dry_run { None } else { next };
+        let candidate = if dry_run { None } else { next.clone() };
         Ok(AdoptionJob {
             result: Some(PreparedAdoption {
                 identity: self.clearance_identity.clone(),
@@ -371,7 +439,10 @@ impl Session {
                 candidate,
             }),
             storage,
-            documents,
+            next,
+            documents: None,
+            last_step_lifecycle_records: 0,
+            last_step_lifecycle_states: 0,
         })
     }
 

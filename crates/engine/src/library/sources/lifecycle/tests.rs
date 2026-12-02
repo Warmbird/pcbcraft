@@ -1376,3 +1376,159 @@ fn unrecognized_top_level_library_document_is_refused_in_split_and_packed_decode
     unlisted.insert("manifest.json".into(), manifest_text.into_bytes());
     assert_eq!(decode_packed(&zip_entries(&unlisted, "")).err().as_deref(), Some("library/future-advisory.json: unlisted manifest part"));
 }
+
+/// Build a native source with `policy_count` distinct schemes, assertions and 64-state policies
+/// carrying 256-byte ASCII labels (at 32 policies: 2,048 states and 524,288 label bytes).
+fn many_policies_fixture(policy_count: usize) -> (Documents, Vec<(Assertion, Policy)>) {
+    let (mut documents, draft, _) = source();
+    let symbol = draft.target.clone();
+    let mut pairs = Vec::with_capacity(policy_count);
+    for index in 0..policy_count {
+        let part = PartDefinition::read(
+            &json!({"format":"pcbcraft-part/1","library":symbol.library,"id":format!("part-{index:02}"),"revision":1,
+            "name":format!("Part {index:02}"),"license":"MIT OR Apache-2.0",
+            "source":{"kind":"original","reference":"Lifecycle test","locator":"synthetic-native-record"},
+            "symbol":{"library":symbol.library,"id":symbol.id,"revision":symbol.revision},"packages":{}})
+            .to_string(),
+        )
+        .unwrap();
+        documents.insert(format!("parts/part-{index:02}.r1.json"), part.encode().unwrap());
+        let scheme = Reference { library: symbol.library.clone(), id: format!("scheme-{index:02}"), revision: 1 };
+        let assertion = Assertion {
+            format: FORMAT.into(),
+            address: Reference { library: symbol.library.clone(), id: format!("assessment-{index:02}"), revision: 1 },
+            target: Key { library: symbol.library.clone(), kind: Kind::Part, id: part.id, revision: part.revision },
+            scheme: scheme.clone(),
+            state: "state-63".into(),
+            reason: format!("Assessment {index:02}"),
+            provenance: Provenance { publisher: "Lifecycle demo".into() },
+        };
+        documents.insert(format!("lifecycle-assertions/assessment-{index:02}.r1.json"), assertion.encode().unwrap());
+        let states = (0..MAX_STATES)
+            .map(|s| {
+                let prefix = format!("P{index:02}-S{s:02}-");
+                let label = format!("{prefix}{}", "a".repeat(MAX_LABEL_CHARS - prefix.len()));
+                assert_eq!(label.len(), MAX_LABEL_CHARS);
+                State { id: format!("state-{s:02}"), label, disposition: Disposition::Obsolete, on_place: OnPlace::Allow }
+            })
+            .collect();
+        pairs.push((assertion, Policy { scheme, states }));
+    }
+    (documents, pairs)
+}
+
+/// Incremental `StorageCheck` produces the exact canonical bytes of `Assessments::encode`
+/// across empty policies, single-policy and full 32x64-state payloads, and `AdoptionJob`
+/// serializes at most one assertion or policy per step without re-encoding inside `DocumentsEncoder`.
+#[test]
+fn incremental_adoption_encodes_each_lifecycle_record_once_without_full_reencode() {
+    use super::adoption::{FULL_ENCODE_CALLS, StorageCheck};
+    use crate::persistence::DocumentsEncoder;
+
+    // 1. Byte-for-byte canonical match for empty policies (unknown scheme) and standard policy.
+    let (mut docs, mut unknown, _) = source();
+    unknown.address.revision = 3;
+    unknown.scheme = Reference { library: "lifecycle-demo".into(), id: "unmapped-scheme".into(), revision: 1 };
+    docs.insert("lifecycle-assertions/unmapped.r3.json".into(), unknown.encode().unwrap());
+    let mut empty_policy_session = Session::default();
+    empty_policy_session.apply("project.new", &json!({})).unwrap();
+    empty_policy_session.execute(LOAD, &json!({"source":"fixture","documents":docs})).unwrap();
+    empty_policy_session.execute(ADOPT, &params(&empty_policy_session, &unknown)).unwrap();
+    let empty_policies = empty_policy_session.snapshot().unwrap().lifecycle().clone();
+    let mut check = StorageCheck::new(&empty_policies);
+    let incremental_empty = loop {
+        if let (_, _, Some(bytes)) = check.step().unwrap() {
+            break bytes;
+        }
+    };
+    assert_eq!(incremental_empty, empty_policies.encode().unwrap());
+
+    // 2. Full 32 policies x 64 states x 256-byte ASCII labels (2,048 states, 524,288 label bytes).
+    const POLICIES: usize = 32;
+    let (documents, pairs) = many_policies_fixture(POLICIES);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"fixture","documents":documents})).unwrap();
+
+    // Seed all 32 assertions and 32 policies via the native document loader so the adoption
+    // under test mutates policy 0 with all 32 policies already present.
+    let mut seed_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let seed_lifecycle = json!({
+        "assertions": pairs.iter().map(|(assertion, _)| assertion).collect::<Vec<_>>(),
+        "policies": pairs.iter().map(|(_, policy)| policy).collect::<Vec<_>>(),
+    });
+    seed_docs.insert("library/lifecycle.json".into(), serde_json::to_vec_pretty(&seed_lifecycle).unwrap());
+    session.open_snapshot(decode_documents(&seed_docs).unwrap());
+
+    let (target_assertion, mut updated_policy) = pairs[0].clone();
+    updated_policy.states[63].on_place = OnPlace::Warn;
+    let mut request = params(&session, &target_assertion);
+    request["policy"] = json!(updated_policy);
+
+    let mut job = session.prepare_lifecycle_adoption(request).unwrap();
+    let mut step_work = Vec::new();
+    let mut encode_calls_before_final = 0usize;
+    let prepared = loop {
+        FULL_ENCODE_CALLS.with(|calls| calls.set(0));
+        let outcome = job.step().unwrap();
+        let full_calls = FULL_ENCODE_CALLS.with(std::cell::Cell::get);
+        let (records, states) = job.last_step_lifecycle_work();
+        assert!(records <= 1, "one incremental step serialized {records} lifecycle records");
+        assert!(states <= MAX_STATES, "one incremental step serialized {states} policy states");
+        step_work.push((records, states));
+        if let Some(prepared) = outcome {
+            break prepared;
+        }
+        encode_calls_before_final += full_calls;
+    };
+    // Neither StorageCheck nor any intermediate DocumentsEncoder step ever calls Assessments::encode.
+    assert_eq!(encode_calls_before_final, 0);
+    let total_records: usize = step_work.iter().map(|(records, _)| *records).sum();
+    let total_states: usize = step_work.iter().map(|(_, states)| *states).sum();
+    assert_eq!(step_work.iter().map(|(records, _)| *records).max(), Some(1));
+    assert_eq!(step_work.iter().map(|(_, states)| *states).max(), Some(MAX_STATES));
+    assert_eq!(total_records, POLICIES + POLICIES, "every assertion and policy must be encoded once, not twice");
+    assert_eq!(total_states, POLICIES * MAX_STATES, "every policy state must be encoded once across 32 steps");
+
+    // Verify DocumentsEncoder::with_preencoded_lifecycle directly: zero Assessments::encode calls
+    // and exact byte-for-byte match with encode_documents on the committed snapshot.
+    let before_commit = session.snapshot().unwrap();
+    session.commit_lifecycle_adoption(prepared).unwrap();
+    let committed = session.snapshot().unwrap();
+    let mut check = StorageCheck::new(committed.lifecycle());
+    let preencoded = loop {
+        if let (_, _, Some(bytes)) = check.step().unwrap() {
+            break bytes;
+        }
+    };
+    let canonical = encode_documents(committed.clone()).unwrap();
+    assert_eq!(preencoded, canonical["library/lifecycle.json"]);
+
+    FULL_ENCODE_CALLS.with(|calls| calls.set(0));
+    let mut encoder = DocumentsEncoder::with_preencoded_lifecycle(committed.clone(), preencoded);
+    let encoded_docs = loop {
+        if let Some(docs) = encoder.step(256).unwrap() {
+            break docs;
+        }
+    };
+    assert_eq!(FULL_ENCODE_CALLS.with(std::cell::Cell::get), 0, "DocumentsEncoder must not re-encode pre-encoded lifecycle bytes");
+    assert_eq!(encoder.lifecycle_encode_work(), (0, 0));
+    assert_eq!(encoded_docs, canonical);
+    assert_eq!(decode_documents(&encoded_docs).unwrap().lifecycle(), committed.lifecycle());
+
+    // Dropping a job mid-StorageCheck or after StorageCheck (during DocumentsEncoder) edits nothing.
+    session.open_snapshot(before_commit.clone());
+    let before_history = history_state(&session);
+    for (stop_after, expect_documents) in [(1usize, false), (POLICIES + 2, false), (POLICIES + POLICIES + 2, true)] {
+        let mut cancel_request = params(&session, &target_assertion);
+        cancel_request["policy"] = json!(updated_policy);
+        let mut canceled = session.prepare_lifecycle_adoption(cancel_request).unwrap();
+        for _ in 0..stop_after {
+            assert!(canceled.step().unwrap().is_none(), "job finished before step {stop_after}");
+        }
+        assert_eq!(canceled.in_documents_phase(), expect_documents, "phase mismatch at step {stop_after}");
+        drop(canceled);
+        assert_eq!(history_state(&session), before_history);
+        assert!(Arc::ptr_eq(&before_commit, &session.snapshot().unwrap()));
+    }
+}
