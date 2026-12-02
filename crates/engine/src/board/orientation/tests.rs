@@ -628,6 +628,8 @@ fn oriented_footprint_preserves_plated_slots_and_routes_them() {
 
     let mut s = fixture(&[slotted]);
     assert_eq!(findings(&mut s).len(), 1);
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    crate::board::drc::tests::outline(&mut s);
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&documents).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), documents);
