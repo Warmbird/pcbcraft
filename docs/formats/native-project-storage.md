@@ -387,6 +387,8 @@ Explicitly stored optional arrays that require content, such as tracks, vias,
 zones and named groups, remain nonempty. Clearing any of those records keeps
 the board header at version 59.
 
+Boards with custom drill-map symbols use `pcbcraft-board/69`. The nonempty `drill_map_symbols` object stores overrides by plating and diameter; when a board already retains `pcbcraft-board/60` with no live `pad_overrides`, `pcbcraft-board/69` records `"pad_override_format": true` so removing all drill-map overrides restores `pcbcraft-board/60` (and otherwise restores the format selected by the remaining board records).
+
 The first Save, Save As or browser Download of a board at version 43 or an
 earlier supported version writes version 59 to its registered path. Pinned
 assets, accepted baselines, and object identities retain their original content.

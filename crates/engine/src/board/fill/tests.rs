@@ -951,7 +951,7 @@ fn island_policy_storage_round_trips_and_is_refused_in_other_formats() {
     let board_path = crate::persistence::test_board_path;
     let no_zones = encode_documents(routed_fixture().snapshot().unwrap()).unwrap();
     let no_zones_board: serde_json::Value = serde_json::from_slice(&no_zones[&board_path(&no_zones)]).unwrap();
-    assert_eq!(no_zones_board["format"], "pcbcraft-board/59");
+    assert_eq!(no_zones_board["format"], crate::persistence::CURRENT_BOARD_FORMAT);
     assert!(no_zones_board.get("zones").is_none());
     assert_eq!(encode_documents(decode_documents(&no_zones).unwrap()).unwrap(), no_zones);
 
@@ -959,7 +959,7 @@ fn island_policy_storage_round_trips_and_is_refused_in_other_formats() {
     let plain = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = board_path(&plain);
     let plain_board: serde_json::Value = serde_json::from_slice(&plain[&path]).unwrap();
-    assert_eq!(plain_board["format"], "pcbcraft-board/59");
+    assert_eq!(plain_board["format"], crate::persistence::CURRENT_BOARD_FORMAT);
     assert_eq!(plain_board["zones"][0]["options"]["remove_unconnected_islands"], false);
     assert_eq!(encode_documents(decode_documents(&plain).unwrap()).unwrap(), plain);
 
@@ -983,7 +983,7 @@ fn island_policy_storage_round_trips_and_is_refused_in_other_formats() {
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/59");
+    assert_eq!(board["format"], crate::persistence::CURRENT_BOARD_FORMAT);
     assert_eq!(board["zones"][0]["options"]["remove_unconnected_islands"], true);
     let reopened = decode_documents(&saved).unwrap();
     assert!(reopened.board.zones[0].options.remove_unconnected_islands);
@@ -998,7 +998,7 @@ fn island_policy_storage_round_trips_and_is_refused_in_other_formats() {
     let mut incomplete_board = plain_board;
     incomplete_board["zones"][0]["options"].as_object_mut().unwrap().remove("remove_unconnected_islands");
     incomplete.insert(path, serde_json::to_vec(&incomplete_board).unwrap());
-    assert!(decode_documents(&incomplete).unwrap_err().contains("required in pcbcraft-board/59"));
+    assert!(decode_documents(&incomplete).unwrap_err().contains(&format!("required in {}", crate::persistence::CURRENT_BOARD_FORMAT)));
 }
 
 /// A pour clears unknown arcs on its layer and keeps same-net arc membership through the worker.

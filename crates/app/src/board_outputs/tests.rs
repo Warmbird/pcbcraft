@@ -62,11 +62,11 @@ fn completion_releases_the_export_slot_on_every_outcome() {
     let destination = Path::new("board.zip");
     let mut exports = Exports::default();
     for result in [Ok(Outcome::Saved(destination.to_owned())), Ok(Outcome::DownloadRequested), Ok(Outcome::Cancelled), Err("save failed".into())] {
-        exports.start(&ctx, source, "board.zip".into(), capture("archive").unwrap(), None).unwrap();
+        exports.start(&ctx, source, "board.zip".into(), || capture("archive"), None).unwrap();
         assert!(exports.busy());
         assert!(exports.poll().is_none());
         assert_eq!(
-            exports.start(&ctx, source, "overlap.zip".into(), capture("").unwrap(), None).unwrap_err(),
+            exports.start(&ctx, source, "overlap.zip".into(), || panic!("busy export ran the capture"), None).unwrap_err(),
             "Finish the current fabrication export first."
         );
         let saved = matches!(&result, Ok(Outcome::Saved(_)));
@@ -84,7 +84,7 @@ fn completion_releases_the_export_slot_on_every_outcome() {
         assert!(!exports.busy());
         assert!(exports.poll().is_none());
     }
-    exports.start(&ctx, source, "board.zip".into(), capture("").unwrap(), None).unwrap();
+    exports.start(&ctx, source, "board.zip".into(), || capture(""), None).unwrap();
     drop(exports.completion.take());
     assert!(exports.poll().unwrap().unwrap_err().contains("stopped before reporting"));
     assert!(!exports.busy());

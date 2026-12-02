@@ -82,6 +82,7 @@ fn address(pad: crate::board::Pad) -> Value {
 
 /// Preview and apply agree on the removed IDs; an interior contact doesn't require splitting
 /// or rebuilding the shared trunk. One airwire returns, and Undo/Redo and save/reopen agree.
+/// The edit preserves unrelated board-local drill-map symbols.
 #[test]
 fn unroute_tee_preserves_shared_trunk() {
     let Tee { mut session, mut args, mut trunk, arm, orphan, standalone, net, .. } = tee();
@@ -89,6 +90,10 @@ fn unroute_tee_preserves_shared_trunk() {
         .apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[trunk.id],"locked":true,"expected_revision":session.revision()}))
         .unwrap();
     trunk.locked = true;
+    let overrides = json!({"pth:300000":"H2"});
+    let set_symbols =
+        session.apply(crate::SET_DRILL_MAP_SYMBOLS, &json!({"board":args["board"],"symbols":overrides,"expected_revision":session.revision()}));
+    assert!(set_symbols.is_ok(), "could not set the unrelated drill-map symbols: {set_symbols:?}");
     assert!(view(&session).ratsnest().unwrap().lines.iter().all(|line| line.net != net));
     let revision = session.revision();
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -111,6 +116,7 @@ fn unroute_tee_preserves_shared_trunk() {
     assert_eq!(ratsnest.lines.iter().filter(|line| line.net == net).count(), 1);
     let after = encode_documents(session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&after).unwrap();
+    assert_eq!(reopened.board.drill_map_symbols.get("pth:300000").map(String::as_str), Some("H2"));
     assert_eq!(reopened.board_view(reopened.board_target().unwrap()).unwrap().ratsnest(), Ok(ratsnest));
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);

@@ -581,6 +581,63 @@ impl PcbApp {
             Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
             _ => {}
         }
+        workspace::ribbon_field(ui, "Drill map", false, |ui| {
+            ui.add_enabled_ui(self.output_setup_tool().enabled, |ui| self.drill_map_menu(ui));
+        });
+    }
+
+    /// Edit board-local symbols separately from the read-only ZIP request.
+    fn drill_map_menu(&mut self, ui: &mut Ui) {
+        use crate::board_outputs::DrillMapControls;
+
+        let mut draft = self.fabrication_exports.drill_map.take();
+        let target = self.views.active.board.target;
+        let shown = ui.menu_button("Drill map…", |ui| {
+            let Some(board) = target.and_then(|target| self.session.project()?.board_view(target)) else { return };
+            if draft.as_ref().is_none_or(|draft| draft.board != board.target) {
+                let symbols = match serde_json::to_string_pretty(board.drill_map_symbols()) {
+                    Ok(symbols) => symbols,
+                    Err(error) => {
+                        ui.label(error.to_string());
+                        return;
+                    }
+                };
+                draft = Some(DrillMapControls { board: board.target, revision: self.session.revision(), symbols, offset_mm: 0.0 });
+            }
+            let Some(settings) = &mut draft else { return };
+            ui.label("Tool symbols (JSON; empty object restores defaults)");
+            ui.small("Example: {\"pth:300000\": \"A1\"}");
+            ui.add(egui::TextEdit::multiline(&mut settings.symbols).desired_width(260.0).desired_rows(4).char_limit(16_384));
+            if ui.button("Apply drill map symbols").clicked() {
+                match serde_json::from_str::<serde_json::Value>(&settings.symbols) {
+                    Ok(symbols) => {
+                        let params = serde_json::json!({"board": settings.board.board, "expected_revision": settings.revision, "symbols": symbols});
+                        self.run(pcbcraft_engine::SET_DRILL_MAP_SYMBOLS, &params);
+                        if self.message.is_none() {
+                            settings.revision = self.session.revision();
+                        }
+                    }
+                    Err(error) => self.message = Some(format!("Invalid tool symbol JSON: {error}")),
+                }
+                if self.message.is_none() {
+                    ui.close();
+                }
+            }
+            if let Some(message) = &self.message {
+                ui.label(message);
+            }
+            ui.separator();
+            ui.label("Legend offset below outline (mm)");
+            ui.add(egui::DragValue::new(&mut settings.offset_mm).speed(0.1).range(-100.0..=100.0));
+            let export = ui.add_enabled(!crate::IN_BROWSER && !self.fabrication_exports.busy(), egui::Button::new("Export ZIP with drill map"));
+            if crate::IN_BROWSER {
+                export.on_disabled_hover_text("Use the desktop editor to export drill maps in a background worker.");
+            } else if export.clicked() {
+                self.export_fabrication(ui.ctx(), Some(settings.offset_mm));
+                ui.close();
+            }
+        });
+        self.fabrication_exports.drill_map = shown.inner.and(draft);
     }
 
     /// The ribbon's active-layer chooser, sharing the Layers card's view-local handler. Hidden
@@ -637,6 +694,23 @@ impl PcbApp {
             .project()
             .and_then(|project| board.target.and_then(|target| project.board_view(target)))
             .is_some_and(|view| crate::board_tracks::can_route(view, board.active_layer.as_deref(), &board.hidden_layers))
+    }
+
+    /// Capture the focused project without cloning the board; on desktop, generate and save
+    /// the ZIP on the worker. `offset_mm` opts in to the drawing and Gerber drill files.
+    pub(super) fn export_fabrication(&mut self, ctx: &egui::Context, offset_mm: Option<f64>) {
+        let Some(target) = self.views.active.board.target else { return };
+        let Some(project) = self.session.snapshot() else { return };
+        self.file_notice = None;
+        let params = match offset_mm {
+            Some(mm) => serde_json::json!({"board": target.board, "drill_maps": true, "drill_chart_offset_mm": mm}),
+            None => serde_json::json!({"board": target.board}),
+        };
+        let name = pcbcraft_engine::board::fabrication::archive_name(&project.name);
+        let source = crate::board_outputs::Source { board: target, opening: self.session.history_root_revision() };
+        let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
+        let capture = move || project.export_fabrication_archive(&params).map_err(|error| error.to_string());
+        self.message = self.fabrication_exports.start(ctx, source, name, capture, directory).err();
     }
 
     /// Run the design rules check for the focused board view with the default rules, opening its

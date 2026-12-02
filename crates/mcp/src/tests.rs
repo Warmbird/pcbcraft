@@ -2581,10 +2581,32 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     let files = result["fabrication"]["files"].as_array().unwrap();
     assert!(files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-Outline.gbr")));
     assert!(files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-PTH.drl")));
+    assert!(!files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-PTH.gbr")));
     assert_eq!(result["fabrication"]["drill_census"]["matched"], true);
     assert_eq!(result["fabrication"]["drill_census"]["mismatches"], json!([]));
     assert_eq!(result["revision"], before["revision"]);
     assert!(result.get("project").is_none());
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+
+    let with_maps = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"drill_maps":true},"inspect":false}),
+    );
+    assert_ne!(with_maps["isError"], true, "{with_maps}");
+    let map_result = body(&with_maps);
+    let map_files = map_result["fabrication"]["files"].as_array().unwrap();
+    let direct_outputs = setup.export_fabrication(&json!({"board":board.board,"drill_maps":true})).unwrap();
+    for (suffix, function, has_draws) in [("-PTH.gbr", "Plated,1,2,PTH", false), ("-Drillmap.gbr", "Drillmap", true)] {
+        let mcp_file = map_files.iter().find(|file| file["name"].as_str().is_some_and(|name| name.ends_with(suffix))).unwrap();
+        let direct_file = direct_outputs.iter().find(|file| file.name.ends_with(suffix)).unwrap();
+        let contents = mcp_file["contents"].as_str().unwrap();
+        assert_eq!(mcp_file["name"], direct_file.name);
+        assert_eq!(contents, direct_file.contents);
+        assert!(contents.contains(&format!("%TF.FileFunction,{function}*%")));
+        assert_eq!(contents.lines().any(|line| line.ends_with("D01*")), has_draws);
+    }
+    assert_eq!(map_result["revision"], before["revision"]);
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 

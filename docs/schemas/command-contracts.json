@@ -5531,6 +5531,14 @@
                 "type": "object"
               }
             ]
+          },
+          "drill_chart_offset_mm": {
+            "maximum": 100,
+            "minimum": -100,
+            "type": "number"
+          },
+          "drill_maps": {
+            "type": "boolean"
           }
         },
         "required": [],
@@ -9701,6 +9709,38 @@
           "drawing",
           "points",
           "closed"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.set_drill_map_symbols": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "symbols": {
+            "additionalProperties": {
+              "pattern": "^[A-Z][A-Z0-9]{0,2}(?![\\s\\S])",
+              "type": "string"
+            },
+            "maxProperties": 256,
+            "propertyNames": {
+              "pattern": "^(pth|npth):([1-9][0-9]{0,17}|[1-8][0-9]{18}|9[01][0-9]{17}|92[01][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[01][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-7])(?![\\s\\S])"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "symbols"
         ],
         "type": "object"
       }

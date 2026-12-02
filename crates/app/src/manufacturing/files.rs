@@ -123,7 +123,12 @@ fn open_zip_file(path: &std::path::Path) -> Result<std::fs::File, String> {
 /// The reader validates the archive and builds the plot from its actual member bytes.
 fn load(name: String, bytes: &[u8]) -> Completion {
     let package = Package::read(bytes).map_err(|error| format!("{name}: {error}"))?;
-    Ok(Some(Arc::new(Opened { name, package })))
+    let drawing = package
+        .layers
+        .iter()
+        .map(|layer| (layer.role == super::LayerRole::DrillMap).then(|| super::drawing_index::Index::new(&layer.marks)))
+        .collect();
+    Ok(Some(Arc::new(Opened { name, package, drawing })))
 }
 
 #[cfg(target_arch = "wasm32")]

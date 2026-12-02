@@ -750,14 +750,15 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
         ["Copper", layer, "Top" | "Bot" | "Inr"] => {
             layer.strip_prefix('L').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| (1..=64).contains(&n))
         }
-        ["Soldermask" | "Paste" | "Legend", "Top" | "Bot"] | ["Profile", "NP"] => true,
+        ["Plated", "1", end, "PTH"] | ["NonPlated", "1", end, "NPTH"] => end.parse::<usize>().ok().is_some_and(|n| (1..=64).contains(&n)),
+        ["Soldermask" | "Paste" | "Legend", "Top" | "Bot"] | ["Profile", "NP"] | ["Drillmap"] => true,
         _ => false,
     };
     if !valid_function {
         return Err("invalid file function");
     }
     if function != expected_function {
-        let (kind, detail) = expected_function.split_once(',').unwrap();
+        let (kind, detail) = expected_function.split_once(',').unwrap_or((expected_function, ""));
         if parts[0] != kind {
             return Err("wrong file function");
         }
@@ -803,6 +804,9 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
                 "Conductor" => "Conductor",
                 "Material" => "Material",
                 "Profile" => "Profile",
+                "ViaDrill" => "ViaDrill",
+                "ComponentDrill" => "ComponentDrill",
+                "MechanicalDrill" => "MechanicalDrill",
                 _ => return Err("unsupported aperture function"),
             });
             continue;
@@ -2667,6 +2671,7 @@ struct ReadXnc {
     attributes: Vec<(String, Vec<String>)>,
     tools: BTreeMap<u32, String>,
     hits: BTreeMap<u32, usize>,
+    hit_records: Vec<(String, String, String)>,
 }
 
 /// Parse a plain ASCII decimal number (rejecting exponents, `inf`, and `NaN`).
@@ -2749,6 +2754,8 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
                 }
                 let selected = tool.filter(|_| drilling).ok_or_else(|| format!("hit without drill mode and tool: {line}"))?;
                 *read.hits.entry(selected).or_default() += 1;
+                let diameter = read.tools.get(&selected).cloned().unwrap_or_default();
+                read.hit_records.push((diameter, x.to_owned(), y.to_owned()));
             }
         }
     }
@@ -3248,7 +3255,15 @@ fn configured_fabrication_captures_only_selected_files_from_the_requested_origin
     assert_eq!(report["fabrication"]["drill_census"]["matched"], true);
     assert_eq!(report["fabrication"]["drill_census"]["mismatches"], json!([]));
 
+    drill_only["drill_maps"] = json!(true);
+    let mapped = session.execute(EXPORT_FABRICATION, &drill_only).unwrap();
+    assert!(mapped["fabrication"]["files"].as_array().unwrap().iter().any(|f| f["name"] == "proto-Drillmap.gbr"));
+    assert!(mapped["fabrication"]["outline"].is_null());
+    assert_eq!(embedded_manifest(&session.export_fabrication_archive(&drill_only).unwrap()), mapped["fabrication"]["manifest"]);
     let mut bad = params.clone();
+    bad["drill_maps"] = json!(true);
+    assert!(session.execute(EXPORT_FABRICATION, &bad).unwrap_err().to_string().contains("require drill output"));
+    bad = params.clone();
     bad["configuration"]["gerber_layers"] = json!([Uuid::from_u128(42)]);
     assert!(session.execute(EXPORT_FABRICATION, &bad).unwrap_err().to_string().contains("Gerber layer"));
     bad["configuration"] = params["configuration"].clone();
@@ -3828,4 +3843,619 @@ fn drill_census_flags_parse_and_file_function_errors() {
         .unwrap();
     assert!(!duplicate_function.matched);
     assert_eq!(duplicate_function.parse_errors, vec!["plated drill file: duplicate TF.FileFunction: ; #@! TF.FileFunction,Plated,1,4,PTH"]);
+}
+
+/// The optional X2 drill data contains only circular flashes matching XNC, with distinct
+/// via, component and mechanical aperture functions. The ZIP identifies the drawing separately.
+#[test]
+fn gerber_drill_maps_match_xnc_hits_and_diameters() {
+    use crate::board::definition::CircularNpth;
+
+    let holes = [
+        CircularNpth { center: Point { x_nm: 3_001_500, y_nm: 5_001_500 }, diameter_nm: 3_200_501 },
+        CircularNpth { center: Point { x_nm: -4_000_501, y_nm: 6_000_499 }, diameter_nm: 500 },
+    ];
+    let mut s = drill_fixture(&holes);
+    // Off-grid via size rounds to the pad drill size, but each needs its own aperture function.
+    // The output-frame X and Y straddle zero and are exactly on opposite half-grid ties.
+    s.apply(
+        crate::ADD_VIA,
+        &json!({"at":{"x_nm":18_001_500,"y_nm":22_001_500},"via_diameter_nm":1_800_000,"via_drill_nm":1_000_400,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let before = s.snapshot().unwrap();
+    let before_rev = s.revision();
+
+    let default_outputs = s.export_fabrication(&json!({})).unwrap();
+    assert_eq!(default_outputs, s.export_fabrication(&json!({"drill_maps":false})).unwrap());
+    let optional_suffixes = ["-PTH.gbr", "-NPTH.gbr", "-Drillmap.gbr"];
+    assert!(!default_outputs.iter().any(|output| optional_suffixes.iter().any(|&suffix| output.name.ends_with(suffix))));
+
+    // Opt-in adds the two data files and the separate drawing without editing the board.
+    let params = json!({"drill_maps":true});
+    let outputs = s.export_fabrication(&params).unwrap();
+    let report = s.execute(EXPORT_FABRICATION, &params).unwrap();
+    let archive = s.export_fabrication_archive(&params).unwrap();
+    assert_eq!(archive, s.export_fabrication_archive(&params).unwrap());
+    assert_eq!(s.revision(), before_rev);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(report["fabrication"]["drill_census"]["matched"], true);
+    assert_eq!(report["fabrication"]["manifest"], embedded_manifest(&archive));
+    assert_eq!(outputs.len(), default_outputs.len() + optional_suffixes.len());
+    for original in &default_outputs {
+        assert!(outputs.contains(original), "changed default artifact {}", original.name);
+    }
+    assert!(file(&outputs, "-PTH.drl").contains("X17.002Y-24.001\n"));
+    assert!(file(&outputs, "-NPTH.drl").contains("C0.001\n"));
+
+    // Read the actual ZIP through the Manufacturing workspace parser, not a fixture ZIP.
+    let package = review::Package::read(archive.bytes()).unwrap();
+    for (suffix, role, drill) in [
+        ("-PTH.gbr", review::LayerRole::PlatedGerberDrill, true),
+        ("-NPTH.gbr", review::LayerRole::NonPlatedGerberDrill, true),
+        ("-Drillmap.gbr", review::LayerRole::DrillMap, false),
+    ] {
+        let layer = package.layers.iter().find(|layer| layer.name.ends_with(suffix)).unwrap();
+        assert_eq!(layer.role, role);
+        assert_eq!(layer.role.is_drill(), drill);
+        assert!(layer.tools.is_empty());
+        assert!(!layer.marks.is_empty());
+        if drill {
+            assert!(layer.marks.iter().all(|mark| matches!(mark, review::Mark::Stroke { ends: [a, b], .. } if a == b)));
+        } else {
+            assert!(layer.marks.iter().any(|mark| matches!(mark, review::Mark::Stroke { ends: [a, b], .. } if a != b)));
+        }
+    }
+
+    let pth_xnc = read_xnc(file(&outputs, "-PTH.drl")).unwrap();
+    let npth_xnc = read_xnc(file(&outputs, "-NPTH.drl")).unwrap();
+    let pth_gbr = try_read_gerber(file(&outputs, "-PTH.gbr"), "Plated,1,4,PTH", "Positive").unwrap();
+    let npth_gbr = try_read_gerber(file(&outputs, "-NPTH.gbr"), "NonPlated,1,4,NPTH", "Positive").unwrap();
+
+    // The independent reader refuses arcs. Also reject every draw and region, not just wrong flashes.
+    for data in [&pth_gbr, &npth_gbr] {
+        assert!(data.strokes.is_empty() && data.regions.is_empty() && data.rounded_flashes.is_empty());
+        assert!(data.flashes.iter().all(|(_, ap)| ap.kind == 'C' && ap.width == ap.height));
+    }
+
+    // Decode XNC decimals exactly to nanometers, not Gerber nanometers back to the XNC grid.
+    let xnc_nm = |text: &str| {
+        assert_eq!(text.split_once('.').unwrap().1.len(), 3);
+        read_macro_coordinate(&format!("{text}000")).unwrap()
+    };
+    for (gbr, xnc) in [(pth_gbr.flashes.as_slice(), pth_xnc.hit_records), (npth_gbr.flashes.as_slice(), npth_xnc.hit_records)] {
+        let mut gerber_hits: Vec<_> = gbr.iter().map(|(point, ap)| (ap.width, point.x_nm, point.y_nm)).collect();
+        let mut xnc_hits: Vec<_> = xnc.iter().map(|(diameter, x, y)| (xnc_nm(diameter), xnc_nm(x), xnc_nm(y))).collect();
+        gerber_hits.sort_unstable();
+        xnc_hits.sort_unstable();
+        assert_eq!(gerber_hits, xnc_hits);
+    }
+
+    // Aperture functions distinguish via, component, and mechanical drills even at equal size.
+    let via_count = pth_gbr.flashes.iter().filter(|(_, ap)| ap.function == Some("ViaDrill")).count();
+    let pad_count = pth_gbr.flashes.iter().filter(|(_, ap)| ap.function == Some("ComponentDrill")).count();
+    let mech_count = npth_gbr.flashes.iter().filter(|(_, ap)| ap.function == Some("MechanicalDrill")).count();
+    assert_eq!((via_count, pad_count, mech_count), (2, 2, 2));
+    assert!(pth_gbr.apertures.values().any(|ap| ap.width == 1_000_000 && ap.function == Some("ViaDrill")));
+    assert!(pth_gbr.apertures.values().any(|ap| ap.width == 1_000_000 && ap.function == Some("ComponentDrill")));
+}
+
+fn legend_fixture() -> Session {
+    let holes = [Point { x_nm: 3_000_000, y_nm: 5_000_000 }, Point { x_nm: -4_000_000, y_nm: 6_000_000 }]
+        .map(|center| crate::board::definition::CircularNpth { center, diameter_nm: 3_200_000 });
+    drill_fixture(&holes)
+}
+
+/// Add drilled hits through the same revision-checked command that the editor uses.
+fn add_chart_via(s: &mut Session, index: i64, diameter: i64) -> Result<(), String> {
+    s.apply(
+        crate::ADD_VIA,
+        &json!({"at":{"x_nm":5_000_000 + index * 1_000_000,"y_nm":10_000_000},
+        "via_diameter_nm":diameter + 600_000,"via_drill_nm":diameter,"expected_revision":s.revision()}),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    Ok(())
+}
+
+/// The same chart rows drive stable symbols, CSV and the hit census (through-hole fixture).
+#[test]
+fn drill_chart_rows_match_census() -> Result<(), String> {
+    let mut s = legend_fixture();
+    for index in 0..9 {
+        add_chart_via(&mut s, index, 300_000)?;
+    }
+    for index in 9..11 {
+        add_chart_via(&mut s, index, 1_000_000)?;
+    }
+    let p = json!({"drill_maps":true});
+    let report = s.execute(EXPORT_FABRICATION, &p).map_err(|error| format!("{error:?}"))?;
+    let chart = &report["fabrication"]["drill_map_chart"];
+    let rows = chart["rows"].as_array().ok_or("No chart rows")?;
+    let summary: Vec<_> = rows.iter().map(|r| (&r["symbol"], &r["finished_diameter"], &r["span"], &r["count"])).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (&json!("A"), &json!("0.300"), &json!([1, 4]), &json!(10)),
+            (&json!("B"), &json!("1.000"), &json!([1, 4]), &json!(4)),
+            (&json!("C"), &json!("3.200"), &json!([1, 4]), &json!(2))
+        ]
+    );
+    assert_eq!(
+        chart["csv"],
+        "symbol,finished_diameter,tolerance,plating,method,span,count\nA,0.300,,plated,,1-4,10\nB,1.000,,plated,,1-4,4\nC,3.200,,non_plated,,1-4,2\n"
+    );
+    let files = s.export_fabrication(&p).map_err(|error| format!("{error:?}"))?;
+    let plated = read_xnc(file(&files, "-PTH.drl"))?.hit_records.len();
+    let non_plated = read_xnc(file(&files, "-NPTH.drl"))?.hit_records.len();
+    assert_eq!((plated, non_plated), (14, 2));
+    let shifted = s.export_fabrication(&json!({"drill_maps":true,"drill_chart_offset_mm":2.5})).map_err(|error| format!("{error:?}"))?;
+    for suffix in ["-PTH.drl", "-NPTH.drl", "-PTH.gbr", "-NPTH.gbr"] {
+        assert_eq!(file(&files, suffix), file(&shifted, suffix));
+    }
+    let base = try_read_gerber(file(&files, "-Drillmap.gbr"), "Drillmap", "Positive")?;
+    let moved = try_read_gerber(file(&shifted, "-Drillmap.gbr"), "Drillmap", "Positive")?;
+    for drawing in [&base, &moved] {
+        assert!(drawing.flashes.is_empty() && drawing.rounded_flashes.is_empty() && drawing.regions.is_empty());
+    }
+    assert_eq!(base.strokes.len(), moved.strokes.len());
+    let (mut fixed, mut translated) = (0, 0);
+    for ((a, b, aperture), (shift_a, shift_b, shifted_aperture)) in base.strokes.into_iter().zip(moved.strokes) {
+        assert_eq!(aperture, shifted_aperture);
+        let down_nm = if aperture.width == 125_000 {
+            translated += 1;
+            2_500_000 // 1 mm legend lettering.
+        } else {
+            assert!((1..=60_000).contains(&aperture.width));
+            fixed += 1;
+            0 // Compact, clearance-limited hole symbol.
+        };
+        for (before, after) in [(a, shift_a), (b, shift_b)] {
+            assert_eq!(before.x_nm, after.x_nm);
+            assert_eq!(before.y_nm - after.y_nm, down_nm);
+        }
+    }
+    assert!(fixed > 0 && translated > 0, "drawing must have both hole symbols and legend");
+
+    let revision = s.revision();
+    let snapshot = s.snapshot().ok_or("No fixture snapshot")?;
+    let history = (s.undo.len(), s.redo.len());
+    let invalid = json!({"drill_maps":true,"drill_chart_offset_mm":100.001});
+    assert!(matches!(s.export_fabrication_archive(&invalid), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.execute(EXPORT_FABRICATION, &invalid), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.apply(EXPORT_FABRICATION, &invalid), Err(CommandError::InvalidParams(_))));
+    assert_eq!(s.revision(), revision);
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().ok_or("No post-export snapshot")?));
+    Ok(())
+}
+
+/// Apply overrides to the fixture's current board revision; return an error if there is no board.
+fn set_symbols(s: &mut Session, symbols: Value) -> Result<u64, CommandError> {
+    let board = s.project().and_then(|p| p.board_target()).ok_or_else(|| CommandError::Unavailable("No fixture board".into()))?;
+    s.apply(crate::SET_DRILL_MAP_SYMBOLS, &json!({"board":board.board,"expected_revision":s.revision(),"symbols":symbols}))
+}
+
+/// A symbol survives save/reopen and supersedes automatic allocation; only current headers can store a nonempty map.
+#[test]
+fn drill_symbol_override_round_trips() -> Result<(), String> {
+    use crate::persistence::{decode_documents, encode_documents};
+    let mut s = legend_fixture();
+    let mut legacy = encode_documents(s.snapshot().ok_or("No fixture snapshot")?)?;
+    let path = crate::persistence::test_board_path(&legacy);
+    let mut legacy_board: Value = serde_json::from_slice(&legacy[&path]).map_err(|error| error.to_string())?;
+    legacy_board["format"] = json!("pcbcraft-board/59");
+    legacy.insert(path.clone(), serde_json::to_vec(&legacy_board).map_err(|error| error.to_string())?);
+    s.open_snapshot(decode_documents(&legacy)?);
+    set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
+    let saved = encode_documents(s.snapshot().ok_or("No saved snapshot")?)?;
+    let saved_board: Value = serde_json::from_slice(&saved[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(saved_board["format"], "pcbcraft-board/69");
+    assert_eq!(saved_board["drill_map_symbols"]["npth:3200000"], "H2");
+    let reopened = decode_documents(&saved)?;
+    assert_eq!(encode_documents(reopened.clone())?, saved);
+    s.open_snapshot(reopened);
+    let result = s.execute(EXPORT_FABRICATION, &json!({"drill_maps":true})).map_err(|error| format!("{error:?}"))?;
+    assert_eq!(result["fabrication"]["drill_map_chart"]["rows"][2]["symbol"], "H2");
+
+    let mut invalid = saved;
+    let mut old_with_symbols = saved_board.clone();
+    old_with_symbols["format"] = json!("pcbcraft-board/59");
+    let mut current_with_empty_symbols = saved_board;
+    current_with_empty_symbols["drill_map_symbols"] = json!({});
+    for board in [old_with_symbols, current_with_empty_symbols] {
+        invalid.insert(path.clone(), serde_json::to_vec(&board).map_err(|error| error.to_string())?);
+        assert!(
+            matches!(decode_documents(&invalid), Err(message) if message.contains("drill_map_symbols requires") && message.contains("a nonempty object"))
+        );
+    }
+    Ok(())
+}
+
+/// Duplicate overrides cannot merge drill kinds; an invalid symbol cannot change the board.
+#[test]
+fn drill_symbol_duplicate_refused() -> Result<(), String> {
+    let mut s = legend_fixture();
+    let revision = s.revision();
+    assert!(matches!(set_symbols(&mut s, json!({"npth:3200000":"<>"})), Err(CommandError::InvalidParams(_))));
+    assert_eq!(s.revision(), revision);
+    set_symbols(&mut s, json!({"pth:300000":"X","npth:3200000":"X"})).map_err(|error| format!("{error:?}"))?;
+    let result = s.execute(EXPORT_FABRICATION, &json!({"drill_maps":true}));
+    assert!(matches!(result, Err(CommandError::Unavailable(message)) if message.contains("pth:300000") && message.contains("npth:3200000")));
+    assert!(s.export_fabrication(&json!({})).is_ok(), "regular XNC is independent of map symbols");
+    Ok(())
+}
+
+/// The documented positive i64 domain is enforced before modifying snapshot or history.
+#[test]
+fn drill_symbol_key_boundary_preserves_history() -> Result<(), String> {
+    let mut s = legend_fixture();
+    for key in ["pth:1", "npth:9223372036854775807"] {
+        set_symbols(&mut s, json!({(key):"O1"})).map_err(|error| error.to_string())?;
+    }
+    s.apply("edit.undo", &json!({})).map_err(|error| error.to_string())?;
+    let before = s.snapshot().ok_or("Missing fixture board")?;
+    let rev = s.revision();
+    let history = (s.undo.len(), s.redo.len());
+    assert!(history.0 > 0 && history.1 > 0);
+    for symbols in [
+        json!({"pth:0":"H2"}),
+        json!({"pth:01":"H2"}),
+        json!({"pth:1\n":"H2"}),
+        json!({"pth:1":"H2\n"}),
+        json!({"pth:9223372036854775808":"H2"}),
+        json!({"npth:10000000000000000000":"H2"}),
+    ] {
+        assert!(matches!(set_symbols(&mut s, symbols), Err(CommandError::InvalidParams(_))));
+        assert_eq!((s.revision(), s.undo.len(), s.redo.len()), (rev, history.0, history.1));
+        assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().ok_or("Lost fixture board")?));
+    }
+    Ok(())
+}
+
+/// Two non-overlapping via pads on the sendback's pitch get distinct centered symbols.
+/// A duplicate on the output grid refuses only the optional drawing.
+#[test]
+fn drill_map_dense_symbols_stay_with_their_holes() -> Result<(), String> {
+    let mut s = legend_fixture();
+    for x_nm in [5_000_000, 6_162_206] {
+        s.apply(
+            crate::ADD_VIA,
+            &json!({"at":{"x_nm":x_nm,"y_nm":10_000_000},"via_diameter_nm":900_000,"via_drill_nm":300_000,
+            "expected_revision":s.revision()}),
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    set_symbols(&mut s, json!({"pth:300000":"OOO"})).map_err(|error| error.to_string())?;
+    let opts = json!({"drill_maps":true});
+    let files = s.export_fabrication(&opts).map_err(|error| error.to_string())?;
+    let hits = try_read_gerber(file(&files, "-PTH.gbr"), "Plated,1,4,PTH", "Positive")?;
+    let left = hits
+        .flashes
+        .iter()
+        .map(|(at, _)| *at)
+        .find(|at| hits.flashes.iter().any(|(other, _)| at.y_nm == other.y_nm && other.x_nm - at.x_nm == 1_162_000))
+        .ok_or("Missing dense XNC-grid pair")?;
+    let drawing = try_read_gerber(file(&files, "-Drillmap.gbr"), "Drillmap", "Positive")?;
+    for center in [left, Point { x_nm: left.x_nm + 1_162_000, ..left }] {
+        let nearby: Vec<_> = drawing
+            .strokes
+            .iter()
+            .filter(|(a, b, ap)| {
+                [a, b].into_iter().all(|at| {
+                    at.x_nm.abs_diff(center.x_nm) + ap.width as u64 <= 200_000 && at.y_nm.abs_diff(center.y_nm) + ap.width as u64 <= 200_000
+                })
+            })
+            .collect();
+        assert_eq!(nearby.len(), 18, "all three compact O glyphs stay within this hit's own ink box");
+    }
+    let mut duplicate = s.project().ok_or("Missing board")?.clone();
+    let board = std::sync::Arc::make_mut(&mut duplicate.board);
+    let mut via = board.vias.first().ok_or("Missing via")?.clone();
+    via.id = uuid::Uuid::from_u128(u128::MAX);
+    via.at.x_nm += 100;
+    board.vias.push(via);
+    s.open_snapshot(std::sync::Arc::new(duplicate));
+    assert!(s.export_fabrication(&json!({})).is_ok());
+    assert!(matches!(s.export_fabrication(&opts), Err(CommandError::Unavailable(reason)) if reason.contains("coincident hits")));
+    Ok(())
+}
+
+/// The fourth automatic drill tool receives symbol D and plots a closed, symmetric contour without an inward notch.
+#[test]
+fn drill_map_fourth_default_symbol_plots_symmetric_d_glyph() -> Result<(), String> {
+    let mut s = legend_fixture();
+    s.apply(
+        crate::ADD_VIA,
+        &json!({"at":{"x_nm":20_000_000,"y_nm":15_000_000},"via_diameter_nm":4_100_000,"via_drill_nm":3_500_000,
+        "expected_revision":s.revision()}),
+    )
+    .map_err(|error| error.to_string())?;
+    let opts = json!({"drill_maps":true});
+    let report = s.execute(EXPORT_FABRICATION, &opts).map_err(|error| error.to_string())?;
+    let rows = report["fabrication"]["drill_map_chart"]["rows"].as_array().ok_or("No chart rows")?;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[3]["symbol"], "D");
+    assert_eq!(rows[3]["finished_diameter"], "3.500");
+
+    let files = s.export_fabrication(&opts).map_err(|error| error.to_string())?;
+    let pth = try_read_gerber(file(&files, "-PTH.gbr"), "Plated,1,4,PTH", "Positive")?;
+    let center = pth.flashes.iter().find(|(_, ap)| ap.width == 3_500_000).map(|(at, _)| *at).ok_or("Missing 3.5 mm flash")?;
+    let drawing = try_read_gerber(file(&files, "-Drillmap.gbr"), "Drillmap", "Positive")?;
+    let mut edges: Vec<_> = drawing
+        .strokes
+        .iter()
+        .filter(|(a, b, _)| [a, b].into_iter().all(|at| at.x_nm.abs_diff(center.x_nm) <= 400_000 && at.y_nm.abs_diff(center.y_nm) <= 400_000))
+        .map(|(a, b, _)| {
+            let mut pair = [(a.x_nm - center.x_nm, a.y_nm - center.y_nm), (b.x_nm - center.x_nm, b.y_nm - center.y_nm)];
+            pair.sort();
+            pair
+        })
+        .collect();
+    edges.sort();
+    assert_eq!(edges.len(), 6, "D contour must plot six perimeter segments, not a seven-segment notched path");
+    assert!(edges.iter().all(|pair| !pair.contains(&(0, 0))), "D contour must not cut inward through the glyph center");
+    let mut mirrored: Vec<_> = edges
+        .iter()
+        .map(|&[(ax, ay), (bx, by)]| {
+            let mut pair = [(ax, -ay), (bx, -by)];
+            pair.sort();
+            pair
+        })
+        .collect();
+    mirrored.sort();
+    assert_eq!(edges, mirrored, "D contour must be vertically symmetric around the hole center");
+    Ok(())
+}
+
+/// Distinct valid labels `AS` and `A5` on equal-clearance isolated holes plot visibly distinct
+/// second-character ink without changing XNC or Gerber drill-data outputs.
+#[test]
+fn drill_map_distinguishes_as_and_a5_tool_symbols_in_exported_artwork() -> Result<(), String> {
+    let mut s = legend_fixture();
+    s.apply(
+        crate::ADD_VIA,
+        &json!({"at":{"x_nm":25_000_000,"y_nm":20_000_000},"via_diameter_nm":1_400_000,"via_drill_nm":800_000,
+        "expected_revision":s.revision()}),
+    )
+    .map_err(|error| error.to_string())?;
+    let opts = json!({"drill_maps":true});
+    let before_files = s.export_fabrication(&opts).map_err(|error| error.to_string())?;
+
+    set_symbols(&mut s, json!({"pth:300000":"AS","pth:800000":"A5"})).map_err(|error| format!("{error:?}"))?;
+    let report = s.execute(EXPORT_FABRICATION, &opts).map_err(|error| format!("{error:?}"))?;
+    let rows = report["fabrication"]["drill_map_chart"]["rows"].as_array().ok_or("No chart rows")?;
+    let symbols: Vec<_> = rows.iter().map(|row| (&row["tool_key"], &row["symbol"])).collect();
+    assert!(symbols.contains(&(&json!("pth:300000"), &json!("AS"))));
+    assert!(symbols.contains(&(&json!("pth:800000"), &json!("A5"))));
+
+    let after_files = s.export_fabrication(&opts).map_err(|error| error.to_string())?;
+    for suffix in ["-PTH.drl", "-NPTH.drl", "-PTH.gbr", "-NPTH.gbr"] {
+        assert_eq!(file(&before_files, suffix), file(&after_files, suffix), "symbol overrides must not alter {suffix}");
+    }
+
+    let pth = try_read_gerber(file(&after_files, "-PTH.gbr"), "Plated,1,4,PTH", "Positive")?;
+    let as_center = pth.flashes.iter().find(|(_, ap)| ap.width == 300_000).map(|(at, _)| *at).ok_or("Missing 0.3 mm flash")?;
+    let a5_center = pth.flashes.iter().find(|(_, ap)| ap.width == 800_000).map(|(at, _)| *at).ok_or("Missing 0.8 mm flash")?;
+    let drawing = try_read_gerber(file(&after_files, "-Drillmap.gbr"), "Drillmap", "Positive")?;
+
+    let local_strokes = |center: Point| -> Vec<[(i64, i64); 2]> {
+        let mut strokes: Vec<_> = drawing
+            .strokes
+            .iter()
+            .filter(|(a, b, _)| [a, b].into_iter().all(|at| at.x_nm.abs_diff(center.x_nm) <= 400_000 && at.y_nm.abs_diff(center.y_nm) <= 400_000))
+            .map(|(a, b, _)| {
+                let mut pair = [(a.x_nm - center.x_nm, a.y_nm - center.y_nm), (b.x_nm - center.x_nm, b.y_nm - center.y_nm)];
+                pair.sort();
+                pair
+            })
+            .collect();
+        strokes.sort();
+        strokes
+    };
+    let as_strokes = local_strokes(as_center);
+    let a5_strokes = local_strokes(a5_center);
+    assert!(!as_strokes.is_empty() && !a5_strokes.is_empty());
+
+    // First glyph ('A', negative relative X) matches exactly, confirming identical clearance and scale.
+    let left_half = |strokes: &[[(i64, i64); 2]]| -> Vec<_> { strokes.iter().copied().filter(|&[(ax, _), (bx, _)]| ax < 0 && bx < 0).collect() };
+    let right_half = |strokes: &[[(i64, i64); 2]]| -> Vec<_> { strokes.iter().copied().filter(|&[(ax, _), (bx, _)]| ax > 0 && bx > 0).collect() };
+    assert_eq!(left_half(&as_strokes), left_half(&a5_strokes), "both holes must render A at equal clearance");
+
+    // Second glyph ('S' vs '5', positive relative X) must plot genuinely different geometry:
+    // S uses diagonal chamfers whereas 5 uses axis-aligned corners, so neither is a subdivision of the other.
+    let s_glyph = right_half(&as_strokes);
+    let five_glyph = right_half(&a5_strokes);
+    assert_ne!(s_glyph, five_glyph);
+    let s_diagonals = s_glyph.iter().filter(|&&[(ax, ay), (bx, by)]| ax != bx && ay != by).count();
+    let five_diagonals = five_glyph.iter().filter(|&&[(ax, ay), (bx, by)]| ax != bx && ay != by).count();
+    assert_eq!(s_diagonals, 2, "S must plot two chamfered diagonal strokes");
+    assert_eq!(five_diagonals, 0, "5 must plot axis-aligned orthogonal strokes");
+    Ok(())
+}
+
+/// Clearing drill-map symbols restores `/60` both immediately in memory and after saving/reopening `/69`
+/// when a board previously cleared its last pad override; plain `/59` boards still return to `/59`.
+#[test]
+fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<(), String> {
+    use crate::persistence::{decode_documents, encode_documents};
+    let mut s = legend_fixture();
+    let path = crate::persistence::test_board_path(&encode_documents(s.snapshot().ok_or("No snapshot")?)?);
+
+    // Control: a plain /59 board keeps /59 after saving/reopening /69 and clearing symbols.
+    let plain_docs = encode_documents(s.snapshot().ok_or("No plain snapshot")?)?;
+    let plain_board: Value = serde_json::from_slice(&plain_docs[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(plain_board["format"], "pcbcraft-board/59");
+    set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
+    let plain_69 = encode_documents(s.snapshot().ok_or("No /69 snapshot")?)?;
+    let plain_69_board: Value = serde_json::from_slice(&plain_69[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(plain_69_board["format"], "pcbcraft-board/69");
+    assert!(plain_69_board.get("pad_override_format").is_none());
+    let mut plain_reopened = Session::default();
+    plain_reopened.open_snapshot(decode_documents(&plain_69)?);
+    set_symbols(&mut plain_reopened, json!({})).map_err(|error| format!("{error:?}"))?;
+    let plain_cleared = encode_documents(plain_reopened.snapshot().ok_or("No cleared snapshot")?)?;
+    let plain_cleared_board: Value = serde_json::from_slice(&plain_cleared[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(plain_cleared_board["format"], "pcbcraft-board/59");
+
+    // Retained /60: set and reset the last pad override so no live pad_overrides remain.
+    let mut s = legend_fixture();
+    let target = s.project().and_then(|p| p.board_target()).ok_or("No fixture board")?;
+    let footprint_id = s.project().and_then(|p| p.board_view(target)).and_then(|v| v.footprints().next()).ok_or("No footprint")?.id;
+    let mut override_pad =
+        s.project().and_then(|p| p.board_view(target)).and_then(|v| v.pad_properties(&footprint_id, "1")).ok_or("No pad 1")?.default.clone();
+    override_pad.width_nm -= 100_000;
+    override_pad.height_nm -= 100_000;
+    s.apply(
+        crate::board::padstack::SET_PAD_PROPERTIES,
+        &json!({"footprint":footprint_id,"pad":"1","properties":override_pad,"expected_revision":s.revision()}),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    s.apply(
+        crate::board::padstack::SET_PAD_PROPERTIES,
+        &json!({"footprint":footprint_id,"pad":"1","properties":null,"expected_revision":s.revision()}),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let retained_60 = encode_documents(s.snapshot().ok_or("No /60 snapshot")?)?;
+    let retained_60_board: Value = serde_json::from_slice(&retained_60[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(retained_60_board["format"], "pcbcraft-board/60");
+    assert!(retained_60_board.get("pad_override_format").is_none());
+
+    set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
+    let saved_69 = encode_documents(s.snapshot().ok_or("No retained /69 snapshot")?)?;
+    let saved_69_board: Value = serde_json::from_slice(&saved_69[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(saved_69_board["format"], "pcbcraft-board/69");
+    assert_eq!(saved_69_board["pad_override_format"], true);
+    crate::persistence::check_board_document_size(&s.snapshot().ok_or("No /69 size snapshot")?)?;
+
+    // Path 1: clear drill symbols immediately in memory before reopening.
+    set_symbols(&mut s, json!({})).map_err(|error| format!("{error:?}"))?;
+    let cleared_in_memory = encode_documents(s.snapshot().ok_or("No in-memory cleared snapshot")?)?;
+    let cleared_in_memory_board: Value = serde_json::from_slice(&cleared_in_memory[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(cleared_in_memory_board["format"], "pcbcraft-board/60");
+    assert!(cleared_in_memory_board.get("pad_override_format").is_none());
+
+    // Path 2: reopen /69, confirm byte-exact round trip, then clear drill symbols.
+    let reopened = decode_documents(&saved_69)?;
+    assert_eq!(encode_documents(reopened.clone())?, saved_69);
+    let mut s_reopened = Session::default();
+    s_reopened.open_snapshot(reopened);
+    set_symbols(&mut s_reopened, json!({})).map_err(|error| format!("{error:?}"))?;
+    let cleared_after_reopen = encode_documents(s_reopened.snapshot().ok_or("No reopened cleared snapshot")?)?;
+    assert_eq!(cleared_after_reopen, cleared_in_memory, "clearing drill symbols after reopen must preserve /60 identically");
+
+    // Reader refusals: pad_override_format requires /69, true, and no live pad_overrides.
+    let mut bad_false = saved_69_board.clone();
+    bad_false["pad_override_format"] = json!(false);
+    let mut bad_null = saved_69_board.clone();
+    bad_null["pad_override_format"] = Value::Null;
+    let mut bad_old_format = retained_60_board;
+    bad_old_format["pad_override_format"] = json!(true);
+    for (label, invalid_board, expected_error) in [
+        ("false on /69", bad_false, "pad_override_format requires pcbcraft-board/69, true, and no live pad_overrides."),
+        ("null on /69", bad_null, "invalid type: null, expected a boolean"),
+        ("true on /60", bad_old_format, "pad_override_format requires pcbcraft-board/69, true, and no live pad_overrides."),
+    ] {
+        let mut invalid = saved_69.clone();
+        invalid.insert(path.clone(), serde_json::to_vec(&invalid_board).map_err(|error| error.to_string())?);
+        let message = decode_documents(&invalid).err().ok_or_else(|| format!("expected refusal for {label}"))?;
+        assert!(message.contains(expected_error), "unexpected refusal for {label}: {message}");
+    }
+
+    // Live pad_overrides in /69 omit pad_override_format and refuse redundant pad_override_format: true.
+    s_reopened
+        .apply(
+            crate::board::padstack::SET_PAD_PROPERTIES,
+            &json!({"footprint":footprint_id,"pad":"1","properties":override_pad,"expected_revision":s_reopened.revision()}),
+        )
+        .map_err(|error| format!("{error:?}"))?;
+    set_symbols(&mut s_reopened, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
+    let live_69 = encode_documents(s_reopened.snapshot().ok_or("No live /69 snapshot")?)?;
+    let mut live_69_board: Value = serde_json::from_slice(&live_69[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(live_69_board["format"], "pcbcraft-board/69");
+    assert!(live_69_board.get("pad_override_format").is_none());
+    live_69_board["pad_override_format"] = json!(true);
+    let mut redundant = live_69;
+    redundant.insert(path, serde_json::to_vec(&live_69_board).map_err(|error| error.to_string())?);
+    assert!(
+        matches!(decode_documents(&redundant), Err(message) if message.contains("pad_override_format requires")),
+        "redundant pad_override_format with live pad_overrides must be refused"
+    );
+    Ok(())
+}
+
+/// Stress the existing via cap with chart labels that previously exhausted the plot-mark budget.
+#[test]
+fn drill_map_at_via_cap_exports_and_reopens() -> Result<(), String> {
+    let mut s = drill_fixture(&[]);
+    let mut project = s.project().ok_or("Missing fixture board")?.clone();
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let template = board.vias.first().ok_or("Missing via template")?.clone();
+    let count = crate::board::track::MAX_VIAS;
+    // Generate valid distinct positions directly in a synthetic snapshot; repeated editor
+    // transactions are not the operation this stress test is intended to measure.
+    board.vias = (0..count)
+        .map(|i| crate::board::track::Via {
+            id: uuid::Uuid::from_u128(i as u128 + 1),
+            at: Point { x_nm: 40_000_000 + (i % 128) as i64 * 1_162_000, y_nm: 40_000_000 + (i / 128) as i64 * 1_162_000 },
+            diameter_nm: 900_000,
+            drill_nm: 300_000,
+            ..template.clone()
+        })
+        .collect();
+    s.open_snapshot(std::sync::Arc::new(project));
+    set_symbols(&mut s, json!({"pth:300000":"OOO"})).map_err(|error| error.to_string())?;
+    let started = std::time::Instant::now();
+    let archive = s.export_fabrication_archive(&json!({"drill_maps":true})).map_err(|error| error.to_string())?;
+    let package = review::Package::read(archive.bytes())?;
+    let layer = |role| package.layers.iter().find(|layer| layer.role == role).ok_or("Missing stress layer");
+    let xnc = layer(review::LayerRole::PlatedDrill)?;
+    let gerber = layer(review::LayerRole::PlatedGerberDrill)?;
+    let drawing = layer(review::LayerRole::DrillMap)?;
+    assert_eq!(xnc.tools.iter().find(|tool| tool.diameter_nm == 300_000).map(|tool| tool.hits), Some(count));
+    assert_eq!(xnc.marks.len(), gerber.marks.len());
+    assert!(drawing.marks.len() >= count * 18 && drawing.marks.len() < count * 19);
+    eprintln!("{count} vias, {} drawing marks: archive generation and review in {:?}", drawing.marks.len(), started.elapsed());
+    Ok(())
+}
+
+/// Re-export immediately after an edit: no stored row count or manual regeneration.
+#[test]
+fn drill_chart_after_edit() -> Result<(), String> {
+    let mut s = legend_fixture();
+    for index in 0..9 {
+        add_chart_via(&mut s, index, 300_000)?;
+    }
+    let p = json!({"drill_maps":true});
+    let first = s.execute(EXPORT_FABRICATION, &p).map_err(|error| format!("{error:?}"))?;
+    add_chart_via(&mut s, 9, 300_000)?;
+    let second = s.execute(EXPORT_FABRICATION, &p).map_err(|error| format!("{error:?}"))?;
+    assert_eq!(first["fabrication"]["drill_map_chart"]["rows"][0]["count"], 10);
+    assert_eq!(second["fabrication"]["drill_map_chart"]["rows"][0]["count"], 11);
+    Ok(())
+}
+
+/// A plated-only board still emits a drawing, but no NPTH data; non-boolean flags refuse the export.
+#[test]
+fn gerber_drill_maps_omit_npth_when_absent_and_reject_invalid_flag() {
+    let mut s = drill_fixture(&[]);
+    let before = s.snapshot().unwrap();
+    let before_rev = s.revision();
+    let history = (s.undo.len(), s.redo.len());
+
+    let outputs = s.export_fabrication(&json!({"drill_maps":true})).unwrap();
+    assert!(outputs.iter().any(|output| output.name.ends_with("-PTH.gbr")));
+    assert!(file(&outputs, "-Drillmap.gbr").contains("%TF.FileFunction,Drillmap*%"));
+    assert!(!outputs.iter().any(|output| output.name.ends_with("-NPTH.gbr")));
+    assert!(!outputs.iter().any(|output| output.name.ends_with("-NPTH.drl")));
+    let pth_xnc = read_xnc(file(&outputs, "-PTH.drl")).unwrap();
+    let pth_gbr = try_read_gerber(file(&outputs, "-PTH.gbr"), "Plated,1,4,PTH", "Positive").unwrap();
+    assert_eq!(pth_gbr.flashes.len(), pth_xnc.hit_records.len());
+
+    let bad = json!({"drill_maps":"yes"});
+    assert!(matches!(s.export_fabrication(&bad), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.execute(EXPORT_FABRICATION, &bad), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.apply(EXPORT_FABRICATION, &bad), Err(CommandError::InvalidParams(_))));
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+    assert_eq!(s.revision(), before_rev);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }

@@ -39,14 +39,22 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
         )
         .unwrap();
     h.run();
+    click_tab(&mut h, "Manufacture");
+    click(&mut h, "Drill map…");
+    // Use the menu's real Apply action with a test-supplied JSON editor value.
+    h.state_mut().fabrication_exports.drill_map.as_mut().unwrap().symbols = r#"{"pth:356000":"R2"}"#.into();
+    click(&mut h, "Apply drill map symbols");
     let before = h.state().session.snapshot().unwrap();
+    let target = before.board_target().unwrap();
+    assert_eq!(before.board_view(target).unwrap().drill_map_symbols().get("pth:356000").map(String::as_str), Some("R2"));
     let revision = h.state().session.revision();
     let board = h.state().views.active.id();
-    click_tab(&mut h, "Manufacture");
-    click(&mut h, "Configure fabrication outputs");
-    assert!(h.state().fabrication_exports.captured.is_none());
-    click(&mut h, "Generate ZIP");
+    click(&mut h, "Drill map…");
+    h.state_mut().fabrication_exports.drill_map.as_mut().unwrap().offset_mm = 2.5;
+    click(&mut h, "Export ZIP with drill map");
     let archive = &h.state().fabrication_exports.captured.as_ref().unwrap().1;
+    let direct = h.state().session.export_fabrication_archive(&json!({"board":target.board,"drill_maps":true,"drill_chart_offset_mm":2.5})).unwrap();
+    assert_eq!(*archive, direct);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("build.zip");
     std::fs::write(&path, archive.bytes()).unwrap();
@@ -70,7 +78,7 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     }
     let state = inspect(h.state());
     assert_eq!(state["package"]["filename"], "build.zip", "{state:#}");
-    assert_eq!(state["package"]["selected_outputs"], true);
+    assert!(state["package"]["layers"].as_array().unwrap().iter().any(|layer| layer["role"] == "drill_map"));
     assert!(
         state["package"]["layers"].as_array().unwrap().iter().any(|layer| {
             layer["role"] == "plated_drill"

@@ -3,7 +3,7 @@ use crate::preferences::Navigation;
 use egui::{Color32, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use pcbcraft_chrome::{Tokens, board, controls};
 use pcbcraft_engine::{
-    board::fabrication::review::{Finding, LayerRole, Mark},
+    board::fabrication::review::{Finding, Layer, LayerRole, Mark},
     schematic::Point,
 };
 
@@ -79,13 +79,8 @@ impl PcbApp {
                                     let label = if layer.role == LayerRole::InnerCopper { layer.name.as_str() } else { layer.role.label() };
                                     controls::checkbox(ui, visible, label).on_hover_text(&layer.name);
                                 });
-                                if layer.role.is_drill() {
-                                    if layer.tools.is_empty() {
-                                        ui.label("No drill hits");
-                                    }
-                                    for tool in &layer.tools {
-                                        ui.label(format!("T{} · {:.3} mm · {} hits", tool.number, tool.diameter_nm as f64 / 1_000_000.0, tool.hits));
-                                    }
+                                for label in drill_tool_labels(layer) {
+                                    ui.label(label);
                                 }
                             });
                         }
@@ -112,6 +107,17 @@ impl PcbApp {
     }
 }
 
+/// Only XNC layers have tool tables; Gerber drill flashes and drawings do not.
+fn drill_tool_labels(layer: &Layer) -> Vec<String> {
+    if !matches!(layer.role, LayerRole::PlatedDrill | LayerRole::NonPlatedDrill) {
+        return Vec::new();
+    }
+    if layer.tools.is_empty() {
+        return vec!["No drill hits".into()];
+    }
+    layer.tools.iter().map(|tool| format!("T{} · {:.3} mm · {} hits", tool.number, tool.diameter_nm as f64 / 1_000_000.0, tool.hits)).collect()
+}
+
 /// Use the same pan, zoom and Fit semantics as the definition editors, with Y-up output.
 fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation: Navigation) {
     let Some(opened) = state.opened.as_ref() else { return };
@@ -126,7 +132,13 @@ fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation
     let screen = |at| camera.screen(view_point(at), rect);
     let points_per_nm = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     for drill in [false, true] {
-        for (layer, _) in opened.package.layers.iter().zip(visible).filter(|(layer, shown)| **shown && layer.role.is_drill() == drill) {
+        for (layer, _) in opened
+            .package
+            .layers
+            .iter()
+            .zip(visible)
+            .filter(|(layer, shown)| **shown && layer.role.is_drill() == drill && layer.role != LayerRole::DrillMap)
+        {
             let color = layer_color(layer.role, tokens);
             for mark in &layer.marks {
                 let [a, b] = mark.bounds();
@@ -135,6 +147,27 @@ fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation
                 }
             }
         }
+    }
+    // The centered symbols belong above, not underneath, the hole overlays.
+    let mut too_dense = false;
+    for ((layer, shown), index) in opened.package.layers.iter().zip(visible).zip(&opened.drawing) {
+        let Some(index) = index.as_ref().filter(|_| *shown) else { continue };
+        if let Some(marks) = index.collect(|[a, b]| Rect::from_two_pos(screen(a), screen(b)).intersects(rect)) {
+            for i in marks {
+                paint_mark(&painter, &layer.marks[i], screen, points_per_nm, layer_color(layer.role, tokens), None);
+            }
+        } else {
+            too_dense = true;
+        }
+    }
+    if too_dense {
+        painter.text(
+            rect.left_top() + vec2(8.0, 8.0),
+            egui::Align2::LEFT_TOP,
+            "Zoom in to see the drill map drawing",
+            egui::FontId::proportional(14.0),
+            tokens.board_ink,
+        );
     }
     if let Some(point) = state.highlighted {
         painter.circle_stroke(screen(point), 6.0, Stroke::new(2.0, tokens.board_highlight));
@@ -204,8 +237,9 @@ fn layer_color(role: LayerRole, tokens: Tokens) -> Color32 {
         LayerRole::TopAssembly => Color32::from_rgb(222, 84, 172),
         LayerRole::BottomAssembly => Color32::from_rgb(150, 104, 226),
         LayerRole::Profile => tokens.board_ink,
-        LayerRole::PlatedDrill => Color32::from_rgb(255, 197, 102),
-        LayerRole::NonPlatedDrill => Color32::from_rgb(133, 221, 255),
+        LayerRole::PlatedDrill | LayerRole::PlatedGerberDrill => Color32::from_rgb(255, 197, 102),
+        LayerRole::NonPlatedDrill | LayerRole::NonPlatedGerberDrill => Color32::from_rgb(133, 221, 255),
+        LayerRole::DrillMap => tokens.board_ink,
     }
 }
 
@@ -218,5 +252,34 @@ fn finding_label(finding: &Finding) -> &'static str {
         Finding::MissingOutline => "Board outline file is missing.",
         Finding::EmptyOutline => "Board outline file contains no edges.",
         Finding::OpenOutline { .. } => "Board outline has open ends.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcbcraft_engine::board::fabrication::review::Tool;
+
+    /// Gerber drill data renders as a drill overlay; the separate drawing renders as artwork.
+    #[test]
+    fn drill_maps_with_flashes_do_not_show_empty_xnc_tool_details() {
+        let at = Point { x_nm: 100_000, y_nm: 200_000 };
+        for (map, drill) in [(LayerRole::PlatedGerberDrill, LayerRole::PlatedDrill), (LayerRole::NonPlatedGerberDrill, LayerRole::NonPlatedDrill)] {
+            let mut layer =
+                Layer { name: String::new(), role: map, marks: vec![Mark::Stroke { ends: [at; 2], diameter_nm: 300_000 }], tools: Vec::new() };
+            assert!(layer.role.is_drill(), "Gerber drill data renders as a drill overlay");
+            assert!(drill_tool_labels(&layer).is_empty(), "a Gerber flash is not an empty XNC tool table");
+
+            layer.role = LayerRole::DrillMap;
+            assert!(!layer.role.is_drill());
+            assert_eq!(layer.role.label(), "Drill map drawing");
+            assert!(drill_tool_labels(&layer).is_empty());
+
+            layer.role = drill;
+            layer.marks.clear();
+            assert_eq!(drill_tool_labels(&layer), ["No drill hits"]);
+            layer.tools.push(Tool { number: 1, diameter_nm: 300_000, hits: 1 });
+            assert_eq!(drill_tool_labels(&layer), ["T1 · 0.300 mm · 1 hits"]);
+        }
     }
 }

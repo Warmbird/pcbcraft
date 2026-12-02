@@ -455,6 +455,8 @@ pub(crate) struct Board {
     pub(crate) rules: Option<rules::Settings>,
     /// The named origin outputs are measured from; absent boards use board zero.
     pub(crate) placement_origin: Option<origin::Origin>,
+    /// Authored overrides for the optional fabrication drill-map chart.
+    pub(crate) drill_map_symbols: fabrication::drill_map_chart::Overrides,
     /// Explicit pinned assembly output profile revisions, sorted by profile identity.
     pub(crate) assembly_profiles: Vec<assembly_profile::Adoption>,
     /// Copper segments in stable ID order; an empty array is omitted on save.

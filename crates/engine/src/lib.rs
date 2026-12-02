@@ -47,7 +47,7 @@ pub mod wire;
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
-pub use board::fabrication::EXPORT_FABRICATION;
+pub use board::fabrication::{EXPORT_FABRICATION, drill_map_chart::SET_DRILL_MAP_SYMBOLS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
@@ -250,6 +250,8 @@ enum ParamKind {
     AssemblyProfile,
     /// Positive content revision or null to clear a board adoption.
     AssemblyProfileRevision,
+    DrillMapSymbols,
+    DrillChartOffset,
     /// Stable non-nil UUID chosen when authoring an output recipe.
     OutputRecipeId,
     /// Complete authored output recipe content, or null to remove it.
@@ -440,6 +442,8 @@ impl ParamKind {
             Self::OutputRecipeContent => board::output_recipe::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
+            Self::DrillMapSymbols => board::fabrication::drill_map_chart::override_schema(),
+            Self::DrillChartOffset => json!({"type":"number","minimum":-100,"maximum":100}),
             Self::ClassRules => net_classes::rules_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
@@ -887,6 +891,12 @@ impl ParamKind {
                 Ok(())
             }
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
+            Self::DrillMapSymbols => board::fabrication::drill_map_chart::parse(value)
+                .map(|_| ())
+                .map_err(|_| "must map pth: or npth: diameter keys to 1–3 uppercase alphanumeric symbols starting with a letter"),
+            Self::DrillChartOffset => {
+                board::fabrication::drill_map_chart::offset_nm(value).map(|_| ()).ok_or("must be a millimeter offset from -100 to 100")
+            }
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
@@ -2755,6 +2765,16 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SET_DRILL_MAP_SYMBOLS,
+        title: "Set Drill Map Symbols",
+        summary: "Replace the board's drill map symbol overrides. An empty object restores the default symbols.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "symbols", required: true, summary: "Map of plating and drill diameter keys to symbols", kind: ParamKind::DrillMapSymbols },
+        ],
+    },
+    Command {
         id: SET_PLACEMENT_ORIGIN,
         title: "Set Placement Origin",
         summary: "Choose the origin that fabrication and placement outputs are measured from, in one undo step; null restores board zero. Outputs are written with Y up.",
@@ -2985,7 +3005,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber X2 and Excellon drill files from the supplied configuration or the default set, plus the Gerber X3 assembly layers the configuration selects. Returns each file's name and text without editing the project.",
+        summary: "Generate Gerber X2 and Excellon drill files from the supplied configuration or the default set, plus the Gerber X3 assembly layers the configuration selects. Optional drill maps add Gerber drill data and a legend. Returns each file's name and text without editing the project.",
         params: &[
             BOARD,
             Param {
@@ -2993,6 +3013,18 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Optional output recipe content selecting Gerber layers, drill, assembly layers, filename stem and origin for this run",
                 kind: ParamKind::OutputRecipeContent,
+            },
+            Param {
+                name: "drill_maps",
+                required: false,
+                summary: "True adds flash-only Gerber X2 drill data and a separate Drillmap drawing",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "drill_chart_offset_mm",
+                required: false,
+                summary: "Vertical offset of the printed drill chart; positive moves down",
+                kind: ParamKind::DrillChartOffset,
             },
         ],
     },
@@ -4141,6 +4173,7 @@ impl Session {
             | SET_FOOTPRINT_REFERENCE_TEXT
             | DELETE_FOOTPRINTS
             | SET_RULES
+            | SET_DRILL_MAP_SYMBOLS
             | SET_PLACEMENT_ORIGIN
             | board::arc::SET_ARCS
             | board::teardrop::EDIT_TEARDROPS
@@ -4668,6 +4701,7 @@ impl Session {
                 | CANCEL_BOARD_SETUP_PREVIEW
                 | INSPECT_LAYER_GROUPS
                 | SET_RULES
+                | SET_DRILL_MAP_SYMBOLS
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
@@ -4791,6 +4825,7 @@ impl Session {
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | DELETE_FOOTPRINTS
                 | SET_RULES
+                | SET_DRILL_MAP_SYMBOLS
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
@@ -5046,6 +5081,7 @@ impl Session {
             PREVIEW_BOARD_SETUP => self.preview_board_setup(params)?,
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
+            SET_DRILL_MAP_SYMBOLS => self.set_drill_map_symbols(params)?,
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,

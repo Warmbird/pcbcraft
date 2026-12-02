@@ -16,6 +16,10 @@ not pour copper: while the fill is pending, after `pcb.unfill_zones`, or when it
 the export is refused; run `pcb.refill_zones` and export again. Boards with non-plated
 holes whose diameters round to zero in the drill file are also refused before any
 output is returned.
+The optional boolean `drill_maps` defaults to `false`. Set it to `true` to add
+flash-only Gerber X2 drill data and a separate X2 `Drillmap` drawing alongside
+the unchanged XNC files. See [fabrication drill files](drill-files.md) for
+layer names, legend and CSV, and the board's symbol-override command.
 File names are deterministic and unique after portable-name sanitization,
 including case-insensitive collisions with fixed-purpose output names. `apply`
 validates board and file generation, not ZIP construction; `execute` also returns

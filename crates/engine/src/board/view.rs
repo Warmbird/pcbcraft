@@ -373,6 +373,11 @@ impl<'a> BoardView<'a> {
         }
     }
 
+    /// Board-local drill map overrides, keyed by plating and unrounded diameter.
+    pub fn drill_map_symbols(self) -> &'a std::collections::BTreeMap<String, String> {
+        &self.project.board.drill_map_symbols
+    }
+
     /// The addressed physical board's setup, including local layers and material definitions.
     pub fn setup(self) -> Option<&'a super::setup::BoardSetup> {
         self.project.board.setup.as_ref()

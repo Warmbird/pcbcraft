@@ -125,6 +125,8 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 /// Closed silkscreen paths can carry an authored fill.
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
+/// Drill symbol overrides alongside the current board vocabulary.
+pub(crate) const DRILL_MAP_FORMAT: &str = "pcbcraft-board/69";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -406,6 +408,10 @@ struct BoardDocument {
     rules: Option<crate::board::rules::Settings>,
     #[serde(default, deserialize_with = "present")]
     placement_origin: Option<crate::board::origin::Origin>,
+    #[serde(default, deserialize_with = "present")]
+    drill_map_symbols: Option<crate::board::fabrication::drill_map_chart::Overrides>,
+    #[serde(default, deserialize_with = "present")]
+    pad_override_format: Option<bool>,
     #[serde(default, deserialize_with = "present")]
     assembly_profiles: Option<Vec<crate::board::assembly_profile::Adoption>>,
     #[serde(default, deserialize_with = "present")]
@@ -1103,6 +1109,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             zones: None,
             rules: None,
             placement_origin: None,
+            drill_map_symbols: None,
+            pad_override_format: None,
             assembly_profiles: None,
             setup: None,
             silkscreen: None,
@@ -1121,7 +1129,23 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_zone_holes = board.format == ZONE_HOLES_BOARD_FORMAT;
+    let drill_format = board.format == DRILL_MAP_FORMAT;
+    if drill_format && board.drill_map_symbols.is_none() {
+        return Err("board.json: drill map format requires drill_map_symbols".into());
+    }
+    if let Some(symbols) = &board.drill_map_symbols {
+        if board.format != DRILL_MAP_FORMAT || symbols.is_empty() {
+            return Err(format!("board.json: drill_map_symbols requires {DRILL_MAP_FORMAT} and a nonempty object."));
+        }
+        crate::board::fabrication::drill_map_chart::validate(symbols)?;
+    }
+    let has_pad_overrides = board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty());
+    if let Some(retain) = board.pad_override_format
+        && (!drill_format || !retain || has_pad_overrides)
+    {
+        return Err(format!("board.json: pad_override_format requires {DRILL_MAP_FORMAT}, true, and no live pad_overrides."));
+    }
+    let supports_zone_holes = drill_format || board.format == ZONE_HOLES_BOARD_FORMAT;
     let supports_filled = supports_zone_holes || board.format == FILLED_DRAWING_BOARD_FORMAT;
     let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
     if (has_filled && !supports_filled) || (board.format == FILLED_DRAWING_BOARD_FORMAT && !has_filled) {
@@ -1132,7 +1156,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err("board.json: board-only footprints require board format 61".into());
     }
     let supports_pad_overrides = supports_board_only || board.format == PAD_OVERRIDE_BOARD_FORMAT;
-    if !supports_pad_overrides && board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
+    if !supports_pad_overrides && has_pad_overrides {
         return Err("board.json: pad overrides require board format 60".into());
     }
     let has_island_policy = board.format == CURRENT_BOARD_FORMAT || supports_pad_overrides;
@@ -1448,7 +1472,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            ZONE_HOLES_BOARD_FORMAT
+            DRILL_MAP_FORMAT
+            | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
             | PAD_OVERRIDE_BOARD_FORMAT
@@ -1459,7 +1484,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            ZONE_HOLES_BOARD_FORMAT
+            DRILL_MAP_FORMAT
+            | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
             | PAD_OVERRIDE_BOARD_FORMAT
@@ -1732,10 +1758,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).silkscreen = board.silkscreen;
     Arc::make_mut(&mut project_data.board).rules = board.rules;
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
+    Arc::make_mut(&mut project_data.board).drill_map_symbols = board.drill_map_symbols.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
-    Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
-        || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
+    Arc::make_mut(&mut project_data.board).pad_override_format =
+        board.format == PAD_OVERRIDE_BOARD_FORMAT || board.pad_override_format == Some(true) || (supports_board_only && has_pad_overrides);
     for assignment in board.assignments.into_iter().flatten() {
         if !assignment.valid(project_data) || project_data.board.assignments.contains_key(&assignment.component) {
             return Err("board.json: duplicate, unresolved or incompatible footprint assignment".into());
@@ -1798,7 +1825,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .iter()
         .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes))
         .collect::<Result<Vec<_>, _>>()?;
-    if supports_zone_holes && zones.iter().all(|zone| zone.holes.is_empty()) {
+    if board.format == ZONE_HOLES_BOARD_FORMAT && zones.iter().all(|zone| zone.holes.is_empty()) {
         return Err("board.json: board format 63 requires an authored zone hole".into());
     }
     zones.sort_by_key(|zone| zone.id);
@@ -1938,7 +1965,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = ZONE_HOLES_BOARD_FORMAT;
+    const NEWEST: &'static str = DRILL_MAP_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2733,7 +2760,7 @@ impl DocumentsEncoder {
                         if baseline.is_some() {
                             self.bytes.write_all(b",\n").map_err(|error| error.to_string())?;
                         }
-                        board_metadata_tail(&mut self.bytes, &self.project)?;
+                        board_metadata_tail(&mut self.bytes, &self.project, self.board_checks.has_pad_overrides)?;
                         self.phase = 30;
                     }
                     // The embedded bytes count against the board limit even before the baseline is complete.
@@ -3060,7 +3087,7 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
     if !project.board.assembly_profiles.is_empty() {
         project.assembly_profiles.validate(&project.board.assembly_profiles)?;
     }
-    board_metadata_tail(&mut bytes, project)?;
+    board_metadata_tail(&mut bytes, project, checks.has_pad_overrides)?;
     let mut rows = BoardRows::default();
     while !rows.step(&mut bytes, &project.board)? {}
     let mut first = true;
@@ -3081,6 +3108,7 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
 /// teardrop, pad-stack and write-format checks ran in the preceding metered passes; optional records are omitted when absent.
 fn board_metadata_header(bytes: &mut impl Write, project: &Project, format: &str) -> Result<(), String> {
     let board = &project.board;
+    crate::board::fabrication::drill_map_chart::validate(&board.drill_map_symbols)?;
     write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(|error| error.to_string())?;
     if let Some(setup) = &board.setup {
         bytes.write_all(b"  \"setup\": {\n").map_err(|error| error.to_string())?;
@@ -3127,7 +3155,7 @@ fn board_metadata_header(bytes: &mut impl Write, project: &Project, format: &str
 }
 
 /// Emit the optional board fields after accepted history and before the streamed arrays.
-fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
+fn board_metadata_tail(bytes: &mut impl Write, project: &Project, has_pad_overrides: bool) -> Result<(), String> {
     let board = &project.board;
     if let Some(rules) = &board.rules {
         rules.validate()?;
@@ -3136,6 +3164,12 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), 
     if let Some(origin) = &board.placement_origin {
         origin.validate()?;
         writeln!(bytes, "  \"placement_origin\": {},", serde_json::to_string(origin).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    }
+    if !board.drill_map_symbols.is_empty() {
+        writeln!(bytes, "  \"drill_map_symbols\": {},", json(&board.drill_map_symbols)?).map_err(|e| e.to_string())?;
+        if board.pad_override_format && !has_pad_overrides {
+            bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;
+        }
     }
     if !board.assembly_profiles.is_empty() {
         writeln!(bytes, "  \"assembly_profiles\": {},", json(&board.assembly_profiles)?).map_err(|e| e.to_string())?;
@@ -3290,7 +3324,9 @@ impl BoardChecks {
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
+        if !board.drill_map_symbols.is_empty() {
+            DRILL_MAP_FORMAT
+        } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
             ZONE_HOLES_BOARD_FORMAT
         } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
             FILLED_DRAWING_BOARD_FORMAT

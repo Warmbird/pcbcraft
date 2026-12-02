@@ -21,6 +21,45 @@ from the resolved export frame (origin, axis convention and unit), matching the
 Gerber layers of that export. Readers that ignore attributes see ordinary
 comments. Tool and hole attributes, slots and rout paths are not written yet.
 
+With `drill_maps: true`, `pcb.export_fabrication` adds Gerber X2 drill data:
+`-PTH.gbr` and, if there are non-plated holes, `-NPTH.gbr`. These files contain
+only circular flashes, with the same resolved frame, 0.001 mm hit coordinates
+and finished diameters as the XNC files. Aperture functions `ViaDrill`,
+`ComponentDrill` and `MechanicalDrill` distinguish the hole kinds. The optional
+Gerber data does not replace or change the XNC files.
+
+In the same frame, `-Drillmap.gbr` is a documentation drawing tagged X2
+`Drillmap`. It contains compact letters centered on the hits and one legend
+below the board outline, not drill or rout instructions. Symbols shrink in
+tight areas so their ink does not overlap. Overlay the drawing on the outline
+and drill layers; if Manufacturing asks you to zoom in, no partial drawing is
+shown. `drill_chart_offset_mm` moves only the legend (positive moves down,
+from −100 to 100 mm), never the symbols or the drill data.
+
+In PCB Layout, open **Manufacture → Drill map…**. **Apply drill map symbols**
+saves the overrides; set the legend offset and choose **Export ZIP with drill
+map** in the desktop editor. **Output Setup** generates the configured ZIP. The
+browser editor can edit the symbols but uses the standard ZIP export.
+
+Separate hits that round to the same XNC position cannot have separate symbols
+there. If this happens, or if the optional files would exceed Manufacturing's
+read limits, the optional export refuses with an explanation. Export without
+the map to keep the standard fabrication files.
+
+The export returns `drill_map_chart.rows` and the same columns in
+`drill_map_chart.csv`. The chart is generated each time from the tools used by
+that export. The current XNC writer emits through-hole files; the chart reports
+that span and leaves tolerance and method blank rather than guessing them.
+
+`pcb.set_drill_map_symbols` replaces the board's override map in one undoable
+edit. For example, `symbols: {"npth:3200000":"H2"}` labels that 3.2 mm non-plated
+tool `H2`. The keys use the positive authored diameter in nanometers (up to
+`9223372036854775807`, without leading zeroes). Symbols are one to three
+uppercase ASCII letters or digits and start with a letter. Use an
+empty object to restore defaults. If two present tools in the same span are
+assigned the same symbol, map export names the two tools and returns no files.
+An export without drill maps does not use these overrides. When using an output configuration with `drill_maps: true`, select drill output; the map also requires a closed board outline for its legend, even when the profile file is not selected.
+
 The export record also carries a `drill_census` check that reads back the
 written `-PTH.drl` and, when present, `-NPTH.drl` files and compares their hit
 counts per plating kind and finished diameter (at the 0.001 mm drill unit)

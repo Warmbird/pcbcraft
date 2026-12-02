@@ -571,6 +571,7 @@ impl Encoder {
             || !project.board.vias.is_empty()
             || project.board.rules.is_some()
             || project.board.placement_origin.is_some()
+            || !project.board.drill_map_symbols.is_empty()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
             || project.board.setup.is_some()
@@ -582,7 +583,7 @@ impl Encoder {
                 .any(|f| f.rotation != 0 || f.bottom || f.locked || f.reference_offset.is_some() || f.reference_text.is_some())
         {
             return Err(
-                "legacy single-file encoding cannot represent board setup, board rules, placement origins, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
+                "legacy single-file encoding cannot represent board setup, board rules, placement origins, drill-map symbols, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
             );
         }
         let name = serde_json::to_string(&project.name).map_err(|error| error.to_string())?;
@@ -1323,6 +1324,16 @@ mod tests {
     const FORMAT_1_FIXTURE: &[u8] = include_bytes!("../../app/tests/fixtures/two-resistors-format-1.pc");
     const FORMAT_2_FIXTURE: &[u8] = include_bytes!("../../app/tests/fixtures/two-resistors-format-2.pc");
     const CURRENT_FIXTURE: &[u8] = include_bytes!("../../app/tests/fixtures/two-resistors.pc");
+
+    /// The legacy encoder accepts the unchanged fixture but refuses to discard authored drill-map symbols.
+    #[test]
+    fn legacy_single_file_refuses_drill_map_symbols() -> Result<(), String> {
+        let mut project = diagnostic_snapshot(decode(CURRENT_FIXTURE)?);
+        super::encode(project.clone())?;
+        Arc::make_mut(&mut Arc::make_mut(&mut project).board).drill_map_symbols.insert("pth:300000".into(), "H2".into());
+        assert!(matches!(super::encode(project), Err(message) if message.contains("cannot represent") && message.contains("drill-map symbols")));
+        Ok(())
+    }
 
     /// Format 1 and format 2 projects open through the explicit migrations, say which format
     /// they came from, and save as exactly the current fixture. An unchanged current project

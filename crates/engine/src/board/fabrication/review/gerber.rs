@@ -341,6 +341,12 @@ fn role(record: &str) -> Result<LayerRole, String> {
         ["Legend", "Top"] => LayerRole::TopSilkscreen,
         ["Legend", "Bot"] => LayerRole::BottomSilkscreen,
         ["Profile", "NP"] => LayerRole::Profile,
+        ["Drillmap"] => LayerRole::DrillMap,
+        [plating, "1", last, kind] if last.parse::<u8>().is_ok_and(|layer| (1..=64).contains(&layer)) => match (*plating, *kind) {
+            ("Plated", "PTH") => LayerRole::PlatedGerberDrill,
+            ("NonPlated", "NPTH") => LayerRole::NonPlatedGerberDrill,
+            _ => return Err("Unsupported X2 file function".into()),
+        },
         _ => return Err("Unsupported X2 file function".into()),
     })
 }

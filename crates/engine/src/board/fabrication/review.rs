@@ -2,7 +2,7 @@
 mod drill;
 mod gerber;
 
-use super::{Artifact, Manifest};
+use super::{Artifact, Manifest, Output};
 use crate::schematic::Point;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -52,12 +52,15 @@ pub enum LayerRole {
     Profile,
     PlatedDrill,
     NonPlatedDrill,
+    PlatedGerberDrill,
+    NonPlatedGerberDrill,
+    DrillMap,
 }
 
 impl LayerRole {
     /// Whether this layer plots drill hits, which are drawn over artwork.
     pub fn is_drill(self) -> bool {
-        matches!(self, Self::PlatedDrill | Self::NonPlatedDrill)
+        matches!(self, Self::PlatedDrill | Self::NonPlatedDrill | Self::PlatedGerberDrill | Self::NonPlatedGerberDrill)
     }
 
     /// A display label, including the intended interpretation of negative mask artwork.
@@ -77,6 +80,9 @@ impl LayerRole {
             Self::Profile => "Board outline",
             Self::PlatedDrill => "Plated drill",
             Self::NonPlatedDrill => "Non-plated drill",
+            Self::PlatedGerberDrill => "Plated Gerber drill",
+            Self::NonPlatedGerberDrill => "Non-plated Gerber drill",
+            Self::DrillMap => "Drill map drawing",
         }
     }
 }
@@ -203,12 +209,7 @@ impl Package {
                 return Err(format!("{name}: size or SHA-256 differs from the fabrication manifest"));
             }
             let text = std::str::from_utf8(&bytes).map_err(|_| format!("{name}: expected UTF-8 fabrication data"))?;
-            let (layer, layer_frame) = match name.rsplit_once('.').map(|(_, extension)| extension) {
-                Some("gbr") => gerber::read(text, &mut budget),
-                Some("drl") => drill::read(text, &mut budget),
-                _ => Err("Unsupported fabrication member type".into()),
-            }
-            .map_err(|error| format!("{name}: {error}"))?;
+            let (layer, layer_frame) = read_layer(&name, text, &mut budget).map_err(|error| format!("{name}: {error}"))?;
             if *frame.get_or_insert(layer_frame) != layer_frame {
                 return Err(format!("{name}: fabrication layer coordinate frames differ"));
             }
@@ -217,6 +218,36 @@ impl Package {
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
         let findings = preflight(&layers, manifest.selected_outputs);
         Ok(Self { generator_version: manifest.generator_version, selected_outputs: manifest.selected_outputs, layers, findings, bounds })
+    }
+}
+
+/// Ensure opt-in output fits the same per-package limits as Manufacturing before
+/// returning any files. Parse and drop each layer in turn instead of retaining a second plot.
+pub(super) fn check_optional_outputs(outputs: &[Output], selected_outputs: bool) -> Result<(), String> {
+    let check = || {
+        if outputs.len() >= MAX_FILES {
+            return Err("Fabrication ZIP contains too many members.".into());
+        }
+        let manifest = serde_json::to_string_pretty(&Manifest::from_outputs(outputs, selected_outputs)).map_err(|error| error.to_string())?;
+        let expanded = outputs.iter().fold(manifest.len() + 1, |sum, output| sum.saturating_add(output.contents.len()));
+        if expanded > MAX_EXPANDED_BYTES {
+            return Err("Expanded fabrication files exceed 128 MiB.".into());
+        }
+        let mut budget = MAX_MARKS;
+        for output in outputs {
+            read_layer(&output.name, &output.contents, &mut budget).map_err(|error| format!("{}: {error}", output.name))?;
+        }
+        Ok(())
+    };
+    check().map_err(|error: String| format!("Cannot produce a reviewable package with a drill map: {error} Export without the drill map."))
+}
+
+/// Read one member with the package's remaining mark allowance.
+fn read_layer(name: &str, text: &str, budget: &mut usize) -> Result<(Layer, CoordinateFrame), String> {
+    match name.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("gbr") => gerber::read(text, budget),
+        Some("drl") => drill::read(text, budget),
+        _ => Err("Unsupported fabrication member type".into()),
     }
 }
 

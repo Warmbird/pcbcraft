@@ -1,9 +1,13 @@
 //! Fabrication output export: one ZIP containing Gerber/drill files and their manifest.
 //!
-//! The UI thread captures the complete ZIP bytes. A native worker selects and writes the
-//! destination; browser builds request one download instead. The editor allows one active
-//! export request; it does not lock destinations or track browser downloads. Dropping the
-//! application never joins the worker, and a worker that stops reports a disconnect.
+//! Board workspace exports (`board_workspace::export_fabrication`) capture an immutable
+//! project snapshot and generate the ZIP inside the `capture` closure on the native worker
+//! thread, whereas Output Setup (`output_setup::generate_output_zip`) builds the configured
+//! ZIP synchronously on the editor thread and passes the prebuilt archive to the worker for
+//! save-dialog publication. Browser builds request one download instead. The editor allows
+//! one active export request; it does not lock destinations or track browser downloads.
+//! Dropping the application never joins the worker, and a worker that stops reports a
+//! disconnect.
 use pcbcraft_engine::{
     Session,
     board::{fabrication::Archive, view::BoardTarget},
@@ -42,11 +46,22 @@ struct Pending {
 pub(crate) struct Exports {
     pending: Option<Pending>,
     latest: Option<(Source, PathBuf)>,
+    pub(super) drill_map: Option<DrillMapControls>,
     /// Tests capture the archive instead of opening a save dialog.
     #[cfg(test)]
     pub(super) captured: Option<(String, Archive)>,
     #[cfg(test)]
     completion: Option<mpsc::SyncSender<Result<Outcome, String>>>,
+}
+
+/// Draft settings held only while the Manufacture menu is open. Edits bind to the
+/// actual board and revision seen at open, not whichever board is focused at Apply.
+#[derive(Debug)]
+pub(super) struct DrillMapControls {
+    pub board: BoardTarget,
+    pub revision: u64,
+    pub symbols: String,
+    pub offset_mm: f64,
 }
 
 impl Exports {
@@ -79,14 +94,15 @@ impl Exports {
         (source.opening == session.history_root_revision() && project.board_view(source.board).is_some()).then_some(path.as_path())
     }
 
-    /// Start desktop publication or request a browser download from the capture. Refuses while
-    /// this editor's export slot is busy; neither path rereads the design.
+    /// Run the export closure (either generating from a captured snapshot or returning a
+    /// prebuilt Output Setup archive) and publish on the desktop worker, or request a
+    /// browser download. Refuses while this editor's export slot is busy.
     pub(super) fn start(
         &mut self,
         ctx: &egui::Context,
         source: Source,
         name: String,
-        archive: Archive,
+        capture: impl FnOnce() -> Result<Archive, String> + Send + 'static,
         directory: Option<PathBuf>,
     ) -> Result<(), String> {
         if self.busy() {
@@ -96,7 +112,7 @@ impl Exports {
         #[cfg(test)]
         {
             let _ = (ctx, directory);
-            self.captured = Some((name, archive));
+            self.captured = Some((name, capture()?));
             self.completion = Some(send);
         }
         #[cfg(not(test))]
@@ -106,14 +122,14 @@ impl Exports {
             std::thread::Builder::new()
                 .name("fabrication-export".into())
                 .spawn(move || {
-                    let _ = send.send(native(&name, &archive, directory.as_deref()));
+                    let _ = send.send(capture().and_then(|archive| native(&name, &archive, directory.as_deref())));
                     ctx.request_repaint();
                 })
                 .map_err(|e| e.to_string())?;
             #[cfg(target_arch = "wasm32")]
             {
                 let _ = directory;
-                let _ = send.send(download_archive(&name, &archive));
+                let _ = send.send(capture().and_then(|archive| download_archive(&name, &archive)));
                 ctx.request_repaint();
             }
         }

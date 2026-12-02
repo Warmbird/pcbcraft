@@ -410,7 +410,7 @@ impl PcbApp {
             .map_err(|error| error.to_string())?;
         let source = board_outputs::Source { board: draft.board, opening: draft.opening };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-        self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory)?;
+        self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), move || Ok(archive), directory)?;
         self.message = None;
         Ok(())
     }

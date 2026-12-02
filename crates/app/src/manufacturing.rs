@@ -1,4 +1,5 @@
 //! Read-only package review, with independent presentation in each editor pane.
+mod drawing_index;
 mod files;
 mod pane;
 
@@ -12,6 +13,7 @@ use std::sync::Arc;
 struct Opened {
     name: String,
     package: Package,
+    drawing: Vec<Option<drawing_index::Index>>,
 }
 
 #[derive(Debug, Default)]
