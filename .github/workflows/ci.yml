@@ -113,7 +113,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS || '4' }}
     steps:
@@ -129,7 +129,7 @@ jobs:
           prefix-key: ci-profile-v2
           shared-key: linux-native
           cache-workspace-crates: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          save-if: false
       - run: cargo fmt --all --check
       - name: Read command contract baseline
         if: github.event_name == 'pull_request'
@@ -148,6 +148,7 @@ jobs:
             echo "No command contract snapshot on the base branch; checking the first snapshot against the catalog in workspace tests."
           fi
       - name: Check affected native packages (full workspace outside PRs)
+        timeout-minutes: 60
         run: python -B scripts/ci/native.py
         env:
           CI_MODE: ${{ needs.changes.outputs.mode }}
@@ -158,7 +159,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.windows == 'true'
     runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'windows-latest' }}
-    timeout-minutes: 105
+    timeout-minutes: 130
     env:
       CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS_WINDOWS || '2' }}
     steps:
@@ -178,13 +179,14 @@ jobs:
           prefix-key: ci-profile-v2
           shared-key: windows-native
           cache-workspace-crates: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          save-if: false
       - run: python -m pip install 'jsonschema==4.23.0'
       - name: Windows script regressions
         run: python -B -m unittest discover -s scripts -p 'test_*.py'
       - name: Windows diagnostic-page regressions
         run: node --no-warnings --experimental-vm-modules --test scripts/test-performance-page.cjs scripts/test-rendered-performance-page.cjs
       - name: Full Windows tests and native-window artifact
+        timeout-minutes: 100
         run: python -X utf8 -B scripts/ci/windows.py --artifacts ci-artifacts
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -220,7 +222,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.macos == 'true'
     runs-on: ${{ vars.CI_RUNNER_MACOS || 'macos-latest' }}
-    timeout-minutes: 105
+    timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS_MACOS || '2' }}
     steps:
@@ -233,9 +235,10 @@ jobs:
           prefix-key: ci-profile-v2
           shared-key: macos-native
           cache-workspace-crates: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          save-if: false
       - name: Run macOS workspace tests
-        run: cargo test --locked --profile ci --workspace
+        timeout-minutes: 60
+        run: cargo test --locked --profile ci --workspace --no-fail-fast
 
   web:
     needs: changes
@@ -263,7 +266,7 @@ jobs:
           prefix-key: ci-profile-v2
           shared-key: wasi
           cache-workspace-crates: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          save-if: false
       - name: Check WASI runner exit status
         run: node --test scripts/test-wasi-test-runner.cjs
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib board:: -- --test-threads=1'

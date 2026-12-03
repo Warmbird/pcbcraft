@@ -9,7 +9,7 @@ import subprocess
 
 def commands() -> list[list[str]]:
     """Run the complete suite only in an approved or full validation stage."""
-    base = ["cargo", "test", "--locked", "--profile", "ci"]
+    base = ["cargo", "test", "--locked", "--profile", "ci", "--no-fail-fast"]
     return [["cargo", "clippy", "--locked", "--profile", "ci", "--workspace", "--all-targets", "--", "-D", "warnings"],
             base + ["--workspace", "--message-format=json"],
             ["cargo", "clippy", "--locked", "--profile", "ci", "-p", "pcbcraft-app", "--features", "performance-harness", "--all-targets", "--", "-D", "warnings"],
