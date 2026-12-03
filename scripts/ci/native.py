@@ -53,7 +53,7 @@ def commands(packages: list[str] | None, full: bool) -> list[list[str]]:
         raise ValueError("Empty package selection cannot qualify native checks")
     base = ["--locked", "--profile", "ci"]
     result = [["cargo", "clippy", *base, *scope, "--all-targets", "--", "-D", "warnings"],
-              ["cargo", "test", *base, *scope, *([] if full else ["--tests"])]]
+              ["cargo", "test", *base, *scope, "--no-fail-fast", *([] if full else ["--tests"])]]
     if full:
         result += [["cargo", "clippy", *base, "-p", "pcbcraft-app", "--features", "performance-harness", "--all-targets", "--", "-D", "warnings"],
                    ["cargo", "test", *base, "-p", "pcbcraft-app", "--features", "performance-harness", "performance::"]]
