@@ -41,7 +41,7 @@ save the schematic and board together with shared undo/redo.
 - **Outputs:** export supported board geometry as Gerber X2 copper, mask, paste,
   silkscreen and outline layers with aperture functions, plus net and pin attributes
   on copper. Circular plated holes and routed plated slots are included as an Excellon drill file, and
-  circular non-plated footprint holes go in a separate drill file, in the same archive.
+  circular non-plated footprint holes and routed non-plated slots go in a separate drill file, in the same archive.
 - **Views:** work with schematic and PCB panes side by side, or use multiple
   desktop windows with independent cameras and a shared project session.
 - **3D preview:** inspect the board substrate, pads and round through holes, or view the tracks
@@ -57,8 +57,8 @@ save the schematic and board together with shared undo/redo.
   endpoint, connect an MCP client to the open editor, or run a headless session.
 
 Full ERC, broader DRC coverage, advanced routing, copper-zone fill
-and assembled 3D models and STEP export remain in development. Non-plated
-footprint slots and independent footprint mask/paste controls are not yet supported.
+and assembled 3D models and STEP export remain in development. Independent
+footprint mask/paste controls are not yet supported.
 The current checks and exporters do not establish manufacturing readiness.
 
 The [capability inventory](docs/capabilities.md) separates available features from

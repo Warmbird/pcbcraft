@@ -871,7 +871,7 @@ and explicit terminal-to-pad mapping. Assigning pins the package without placing
 it. In PCB layout, **Place on board** places an assigned component at unit-aware
 X/Y coordinates, as a separate undo step; it then uses the ordinary M/R tools.
 Changing an already placed package awaits reviewed board updates. Native-folder
-registration, arcs and non-plated slots remain planned.
+registration and arcs remain planned.
 
 Drag a reference designator or hover over it and press **M**, then click to
 place it. The reference position is stored on that footprint and follows its
@@ -1041,8 +1041,9 @@ name prefixes the Gerber and drill files inside the archive. Select a saved reci
 recipe** updates the project in one Undo step, and **Generate ZIP** uses the
 current choices without editing the project. The default selection includes
 copper, mask, paste, silkscreen, Board Outline and drill, without assembly layers. Plated slots
-are routed in `-PTH.drl`, and circular non-plated holes go in a separate `-NPTH.drl` when drill
-is selected. See [fabrication drill files](manufacturing/drill-files.md#fabrication-drill-files).
+are routed in `-PTH.drl`, while circular non-plated holes and non-plated slots go in a separate
+`-NPTH.drl` when drill is selected. See
+[fabrication drill files](manufacturing/drill-files.md#fabrication-drill-files).
 Coordinates are in millimeters with Y up, as seen from the top,
 measured from the chosen origin. The default follows the board's placement origin,
 which is board zero unless an origin has been set
@@ -1079,7 +1080,7 @@ when present. The workspace is read-only. The manifest records
 the generator version and file hashes. It cannot identify the source board
 revision or tell whether it matches a board currently open in the editor. The
 viewer supports PCBcraft’s bare-board exports, including round drill hits and
-routed plated slots, with a 64 MiB ZIP limit. Use PCB Layout’s DRC to check design rules.
+routed plated and non-plated slots, with a 64 MiB ZIP limit. Use PCB Layout’s DRC to check design rules.
 
 Gerber X2 `.AperFunction` distinguishes copper-defined surface-mount pad flashes,
 through-hole pad flashes, via pads and tracks, even when their apertures have the

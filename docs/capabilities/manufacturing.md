@@ -3,8 +3,9 @@
 ## Available
 
 - [Read-only fabrication ZIP review](../editor-guide.md#pcb-layout) in an independent workspace, with
-  manifest verification, Gerber layer visibility, round drill hits and routed plated slots with
-  per-tool opening counts, and basic file-presence and outline checks through shared GUI and live MCP.
+  manifest verification, Gerber layer visibility, plated and non-plated round drill hits and routed
+  slots with per-tool opening counts, and basic file-presence and outline checks through shared GUI
+  and live MCP.
 
 - **Output Setup** in PCB Layout and Manufacturing selects the Gerber layers, Excellon drill
   files, output name and coordinate origin before generation. Save the settings as a board
