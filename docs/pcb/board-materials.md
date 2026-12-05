@@ -296,8 +296,8 @@ metal-base layouts.
 ## Persistence and limits
 
 Saves use the [current board formats](../formats/native-project-storage.md#current-board-records):
-`pcbcraft-board/59` (or `/60` with pad overrides, `/61` with board-only
-footprints) for rigid stacks and `pcbcraft-board/75` for single-copper
+`pcbcraft-board/59` (or `/60`–`/67` when rigid board records require them)
+for rigid stacks and `pcbcraft-board/75` for single-copper
 metal-base stacks. Both preserve materials, copper roles, thickness qualifiers,
 and thermal or insulation reports. Embedded material
 definitions resolve without the source library. Each material revision and
@@ -350,16 +350,12 @@ No rule-scope selector consumes these groups yet.
 
 ## Silkscreen and portable setup profiles
 
-Silkscreen separates text/graphic dimensions from copper-pad clearance and previews
-the actual PCBcraft Technical stroke lettering and conservative pad clipping. The
-three current settings govern board-generated reference text and outlines; they are
-not per-object text defaults or a general DRC rule set. The organization was compared
-with the published [KiCad text/graphics defaults](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#configuring_text_and_graphics)
-and Altium's [silkscreen preparation](https://www.altium.com/documentation/altium-designer/pcb/preparing-silkscreen)
-and [manufacturing rules](https://www.altium.com/documentation/altium-designer/pcb/design-rule-types/manufacturing).
-KiCad distinguishes layer defaults from object properties, and Altium distinguishes
-clearance checks and preparation actions. PCBcraft currently clips against copper-pad
-bounds; mask-opening, silk-to-silk and board-edge DRC remain outside this slice.
+Silkscreen settings define the default height and stroke of generated reference
+text and the spacing rule for ink near solder-mask openings. PCB Layout, the 3D
+workspace and Gerber export preserve the full authored artwork. Run Design Rule
+Check to find legend that overlaps or comes within the configured clearance of
+an opening on the same face. The checker uses the resolved opening geometry,
+including mask expansions, explicit aperture overrides and mask artwork.
 
 The Profiles page exports named `.pcsetup.json` snapshots as
 `pcbcraft-setup-profile/6` for rigid stacks or `pcbcraft-setup-profile/7` for
