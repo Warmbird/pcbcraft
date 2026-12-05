@@ -1222,9 +1222,11 @@ fn direct_pad_contacts_take_parallel_path_and_merge_expected_pair() {
                 corners: [at(-500, -500), at(500, -500), at(500, 500), at(-500, 500)],
                 layers: vec![layer],
                 net: None,
+                role_membership: None,
                 plated_slot: None,
                 center: at(0, 0),
                 shape: PadShape::Rectangle,
+                analytic: None,
                 corner_radius_nm: 0,
                 size_nm: (1000, 1000),
             }

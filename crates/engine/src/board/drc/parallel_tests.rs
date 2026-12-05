@@ -3,7 +3,10 @@
 use super::*;
 use crate::{
     ADD_DRAWING, ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL,
-    board::{setup::Side, update::INITIALIZE_BASELINE},
+    board::{
+        setup::{LayerPurpose, Side},
+        update::INITIALIZE_BASELINE,
+    },
     persistence::encode_documents,
 };
 use serde_json::json;
