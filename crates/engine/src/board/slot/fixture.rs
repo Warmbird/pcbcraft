@@ -7,6 +7,11 @@ use crate::{
         clipboard::{BoardFragment, BoardSelection, COPY, PASTE},
         definition::{CURRENT_FORMAT, CopperBinding, PadShape, read_saved},
         drc::{Kind as Finding, Rules, tests::outline},
+        fabrication::{
+            DrillPlating,
+            review::{LayerRole, Mark, Package},
+            zip,
+        },
         track::tests::view,
     },
     persistence::{decode_documents, decode_packed, encode_documents, encode_packed},
@@ -115,6 +120,48 @@ fn check_placed(session: &Session) {
     let routs = crate::board::fabrication::xnc::parse(&plated.contents).routs;
     assert_eq!(routs.len(), 4, "every slot is machined, none silently omitted");
     assert!(routs.iter().all(|(tool, _)| *tool == 560));
+}
+
+/// A back-side rotated footprint exports each finished opening on the plated span.
+#[test]
+fn plated_slot_cycles_round_trip_through_manufacturing_review() {
+    let mut session = placed();
+    let id = view(&session).footprints().next().unwrap().id;
+    session
+        .apply(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":id,"x_nm":10_000_000,"y_nm":10_000_000,"side":"back","rotation":90,
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let board = view(&session);
+    let outputs = board.fabrication().unwrap();
+    let drill = outputs.files.iter().find(|file| file.name.ends_with("-PTH.drl")).unwrap();
+    assert!(drill.contents.contains("TF.FileFunction,Plated,1,4,PTH"));
+    assert_eq!(drill.contents.matches("M15\nG01").count(), 4);
+    assert!(!outputs.files.iter().any(|file| file.name.ends_with("-NPTH.drl")));
+    let [tool] = outputs.drill_chart.rows.as_slice() else { panic!("expected one plated tool") };
+    assert_eq!((tool.plating, tool.diameter_nm, tool.count), (DrillPlating::Plated, 560_000, 4));
+
+    let package = Package::read(&zip(&outputs.files).unwrap()).unwrap();
+    let layer = package.layers.iter().find(|layer| layer.role == LayerRole::PlatedDrill).unwrap();
+    let frame = outputs.origin.frame();
+    let expected = board.footprints().next().unwrap().pads.into_iter().filter_map(|pad| {
+        let slot = pad.plated_slot?;
+        let mut ends = slot.cap_centres().map(|point| frame.to_output(point));
+        ends.sort_by_key(|point| (point.x_nm, point.y_nm));
+        Some(ends)
+    });
+    assert_eq!(layer.marks.len(), 4);
+    for ends in expected {
+        assert!(
+            layer.marks.iter().any(|mark| match mark {
+                Mark::Stroke { ends: actual, diameter_nm: 560_000 } => *actual == ends || *actual == [ends[1], ends[0]],
+                _ => false,
+            }),
+            "missing finished plated opening at {ends:?}"
+        );
+    }
 }
 
 /// A synthetic four-slot footprint retains authored geometry, named net and annular-ring
@@ -236,8 +283,8 @@ fn mixed_footprint_keeps_current_format_through_hole_removal() {
     pad.copper = CopperBinding::AllCopper;
     pad.drill_nm = Some(500_000);
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
-    let hole = crate::board::definition::CircularNpth { center: Point { x_nm: -6_000_000, y_nm: 0 }, diameter_nm: 500_000 };
-    editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
+    let hole = crate::board::definition::CircularNpth { center: Point { x_nm: -6_000_000, y_nm: 0 }, diameter_nm: 500_000, machining: Vec::new() };
+    editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole: hole.clone() } }).unwrap();
     let npth = *editor.snapshot().objects.last_key_value().unwrap().0;
 
     for (remove, slotted, mechanical) in [(vec![], true, true), (vec![4, 5, 6, 7], false, true), (vec![npth], false, false)] {

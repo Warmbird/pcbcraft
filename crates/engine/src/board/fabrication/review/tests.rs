@@ -33,6 +33,7 @@ fn polygon_pad_flashes_round_trip_through_fabrication_review() {
                     corners,
                     size_nm: (1_200_000, 700_000),
                     shape: PadShape::Polygon { points: vertices.into(), stroke_nm },
+                    analytic: None,
                     corner_radius_nm: 0,
                     cardinal: true,
                 },
@@ -68,6 +69,7 @@ fn thin_polygon_pad_uses_stroke_only_or_refuses_export() {
         corners,
         size_nm: (1_000_000, 500),
         shape: PadShape::Polygon { points: corners.into(), stroke_nm },
+        analytic: None,
         corner_radius_nm: 0,
         cardinal: true,
     };
@@ -99,7 +101,8 @@ fn fabrication_review_reads_round_hits_and_finds_open_profile() {
     assert!(review.findings.contains(&Finding::OpenOutline { endpoints: 2, first: point(0, 0) }));
 }
 
-/// The review reader accepts only complete plated linear routs, and round hits require drill mode.
+/// The review reader accepts only complete linear slot cycles, each returning to drill mode with
+/// `G05`, in plated and non-plated files alike; anything else is refused.
 #[test]
 fn fabrication_review_rejects_malformed_routed_slots() {
     let rout = "G00X1.000Y2.000\nM15\nG01X2.000Y2.000\nM16\n";
@@ -110,15 +113,18 @@ fn fabrication_review_rejects_malformed_routed_slots() {
     assert_eq!(review.layers[0].tools[0].hits, 2);
     let mut budget = 1;
     assert!(matches!(super::drill::read(&good, &mut budget), Err(error) if error.contains("exceeds the review limit")));
+    let non_plated = drill("NON_PLATED", &format!("T1\n{rout}G05\n"));
+    let review = Package::read(package(&[("drill.drl", &non_plated)]).bytes()).unwrap();
+    assert_eq!(review.layers[0].role, LayerRole::NonPlatedDrill);
+    assert_eq!(review.layers[0].tools[0].hits, 1);
     for (role, records, expected) in [
-        ("NON_PLATED", format!("T1\n{rout}G05\n"), "require a plated drill file"),
         ("PLATED", format!("{rout}G05\n"), "No active drill tool"),
-        ("PLATED", "T1\nG00X1.000Y2.000\nG05\n".into(), "Expected M15"),
-        ("PLATED", "T1\nG00X1.000Y2.000\nM15\nM16\n".into(), "Expected one G01"),
-        ("PLATED", "T1\nG00X1.000Y2.000\nM15\nG01X2.000Y2.000\nG05\n".into(), "Expected M16"),
-        ("PLATED", "T1\nG00X1.000Y2.000\nM15\nG01X1.000Y2.000\nM16\nG05\n".into(), "endpoints coincide"),
-        ("PLATED", format!("T1\n{rout}X3.000Y4.000\n"), "in rout mode"),
-        ("PLATED", format!("T1\n{rout}"), "Expected G05 before"),
+        ("PLATED", "T1\nG00X1.000Y2.000\nG05\n".into(), "Expected tool down"),
+        ("PLATED", "T1\nG00X1.000Y2.000\nM15\nM16\n".into(), "Missing linear slot endpoint"),
+        ("PLATED", "T1\nG00X1.000Y2.000\nM15\nG01X2.000Y2.000\nG05\n".into(), "Invalid linear slot"),
+        ("PLATED", "T1\nG00X1.000Y2.000\nM15\nG01X1.000Y2.000\nM16\nG05\n".into(), "Invalid linear slot"),
+        ("PLATED", format!("T1\n{rout}X3.000Y4.000\n"), "missing return to drill mode"),
+        ("PLATED", format!("T1\n{rout}"), "missing return to drill mode"),
     ] {
         let text = drill(role, &records);
         let error = Package::read(package(&[("drill.drl", &text)]).bytes()).unwrap_err();

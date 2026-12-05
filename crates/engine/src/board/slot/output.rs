@@ -43,7 +43,7 @@ fn contents<'a>(files: &'a [Output], suffix: &str) -> &'a str {
 /// The slotted package plus a round non-plated hole and a plated via, placed through commands.
 fn session() -> Session {
     let mut editor = editor();
-    let hole = CircularNpth { center: Point { x_nm: -6_000_000, y_nm: 0 }, diameter_nm: 500_000 };
+    let hole = CircularNpth { center: Point { x_nm: -6_000_000, y_nm: 0 }, diameter_nm: 500_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     let mut session = place(&editor.snapshot(), "Synthetic slotted package");
     session
@@ -171,17 +171,18 @@ fn with_first_slot(width_nm: i64, length_nm: i64) -> Result<Vec<Output>, String>
     view(&session).fabrication().map(|fabrication| fabrication.files)
 }
 
-/// A slot whose ends coincide at the 0.001 mm output resolution is a round hit, never a
-/// zero-length rout; a width below half that resolution is refused instead of becoming a
-/// zero-diameter tool, and half of it is the smallest tool written.
+/// A circular slot (length equal to width) is a round hit, never a zero-length rout; distinct
+/// cap centres that round together at the 0.001 mm output resolution are refused; a width below
+/// half that resolution is refused instead of becoming a zero-diameter tool, and half of it is
+/// the smallest tool written.
 #[test]
 fn degenerate_slots_become_hits_and_unwritable_widths_are_refused() {
-    for length_nm in [560_000, 560_400] {
-        let files = with_first_slot(560_000, length_nm).unwrap();
-        let plated = xnc::parse(contents(&files, "-PTH.drl"));
-        assert_eq!(plated.routs.len(), 3, "{length_nm}");
-        assert_eq!(plated.hits.iter().filter(|(tool, _)| *tool == SLOT_WIDTH_UM).count(), 1, "{length_nm}");
-    }
+    let files = with_first_slot(560_000, 560_000).unwrap();
+    let plated = xnc::parse(contents(&files, "-PTH.drl"));
+    assert_eq!(plated.routs.len(), 3);
+    assert_eq!(plated.hits.iter().filter(|(tool, _)| *tool == SLOT_WIDTH_UM).count(), 1);
+    let error = with_first_slot(560_000, 560_400).unwrap_err();
+    assert!(error.contains("coincide"), "{error}");
     let error = with_first_slot(499, 1_000_000).unwrap_err();
     assert!(error.contains("rounds to zero") && error.contains("SH1"), "{error}");
     let files = with_first_slot(500, 1_000_000).unwrap();
@@ -239,7 +240,7 @@ fn routed_slots_follow_the_placement_origin() {
 }
 
 /// A round plated hole and plated slots of the same finished diameter share one drill tool:
-/// round hits precede routs, and the drill chart, XNC reader and production review agree on count.
+/// the drill chart, XNC reader and production review agree on its opening count.
 #[test]
 fn round_holes_and_slots_share_a_tool_across_drill_file_chart_and_review() {
     let mut session = session();

@@ -73,8 +73,8 @@ when a board contains them.
 are authored and inspected independently from the copper land. The board shows
 the finished opening on rotated and back-side placements and checks its full
 annular ring. Fabrication export routes plated slots in the
-[plated drill file](../manufacturing/drill-files.md#fabrication-drill-files); non-plated
-slots are not supported.
+[plated drill file](../manufacturing/drill-files.md#fabrication-drill-files) and
+non-plated slots in the non-plated drill file.
 
 Typed quantities accept and display engineering prefixes from atto (`a`) through
 exa (`E`), including femto (`f`) and peta (`P`), with exact canonical values and
@@ -103,8 +103,11 @@ with an electrical type. A placed part's **Pin functions** tab and
 the netlist's terminal metadata and the focused no-connect check use that choice;
 wire endpoints and net membership do not change.
 
-Symbol **Library → Preview pin table…** (and the Library ribbon **Pin table** action)
-and read-only `library.preview_pin_table` parse, column-map and validate CSV/TSV pin
+Symbol **Library → Pin table…** (and the Library ribbon **Pin table** action) edits
+the existing pins of every unit in one table and applies changed, added and deleted
+pins as one undo step; changed numbers go to the pin remap review. See
+[Edit pins in a table](../libraries/properties-and-library-editors.md#edit-pins-in-a-table).
+Symbol **Library → Preview pin table…** and read-only `library.preview_pin_table` parse, column-map and validate CSV/TSV pin
 tables (up to 256 KiB, 4096 rows, 1024 pins, 32 units) with per-row findings and
 grid-aligned unit body estimates. Staging keeps the validated plan in memory with the
 open symbol, without creating pins, altering symbol history or writing to disk; it is
@@ -159,6 +162,13 @@ native item revision in the open project, separating footprint assignments from
 physical placements and showing whether a newer loaded revision exists. See
 [where-used](../libraries/native-library-sources.md#find-where-a-revision-is-used) for the
 read-only result and its limits.
+
+`library.read_symbol` returns one symbol definition's pins (number, name,
+electrical type, position, orientation and length), drawings and default field
+placement in nanometres. It reads a loaded library record, or the definition
+pinned in the open project for a placed symbol, including imported symbols. It
+changes nothing and works in headless, read-only and live MCP sessions; see
+[reading a symbol definition](../libraries/native-library-sources.md#reading-a-symbol-definition).
 
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt

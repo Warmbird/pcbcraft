@@ -1,8 +1,7 @@
 //! The drill chart of one fabrication export: a row for every tool of each drill file written.
 
-use super::{DRILL_DECIMALS, DrillPlating, Hole, mm};
+use super::{DRILL_DECIMALS, DrillHits, DrillPlating, mm};
 use serde::Serialize;
-use std::collections::BTreeMap;
 
 /// One drill tool as its drill file declares it, and how many openings that file writes with it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -15,7 +14,7 @@ pub struct DrillChartRow {
     pub diameter_nm: i64,
     /// The diameter exactly as the tool declaration writes it, in millimeters.
     pub size_mm: String,
-    /// Openings (round hits and routed slots) machined with this tool.
+    /// Round hits and finished slots cut with this tool.
     pub count: usize,
 }
 
@@ -30,16 +29,16 @@ impl DrillChart {
     /// Describe the hole census handed to the drill writer. Tools are numbered as the writer
     /// numbers them: from 1 in ascending diameter, separately in each file. A non-plated census
     /// with no holes writes no file and contributes no rows.
-    pub(super) fn new(plated: &BTreeMap<i64, Vec<Hole>>, non_plated: &BTreeMap<i64, Vec<Hole>>) -> Self {
+    pub(super) fn new(plated: &DrillHits, non_plated: &DrillHits) -> Self {
         let rows = [(DrillPlating::Plated, plated), (DrillPlating::NonPlated, non_plated)]
             .into_iter()
             .flat_map(|(plating, holes)| {
-                holes.iter().enumerate().map(move |(index, (&diameter_nm, holes))| DrillChartRow {
+                holes.iter().enumerate().map(move |(index, (&diameter_nm, points))| DrillChartRow {
                     plating,
                     tool: index + 1,
                     diameter_nm,
                     size_mm: mm(diameter_nm, DRILL_DECIMALS),
-                    count: holes.len(),
+                    count: points.len(),
                 })
             })
             .collect();
