@@ -53,19 +53,7 @@
       "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
     },
     "shape": {
-      "anyOf": [
-        {
-          "enum": [
-            "rectangle",
-            "rounded_rectangle",
-            "circle",
-            "oval"
-          ]
-        },
-        {
-          "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/polygon_shape"
-        }
-      ]
+      "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/pad_shape"
     },
     "copper": {
       "enum": [
@@ -85,7 +73,7 @@
       "$ref": "urn:pcbcraft:schema:footprint:5#/$defs/slotted_pad/properties/plated_slot"
     },
     "pad_stack": {
-      "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/pad_stack"
+      "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad_stack"
     }
   },
   "allOf": [
@@ -140,6 +128,28 @@
         "properties": {
           "corner_radius_nm": {
             "const": 0
+          }
+        }
+      }
+    },
+    {
+      "description": "A component-side pad has no opposite-face copper land, so only a pad on all copper layers can list opposite-face paste openings.",
+      "if": {
+        "required": [
+          "pad_stack"
+        ],
+        "properties": {
+          "pad_stack": {
+            "required": [
+              "opposite_paste_openings"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "copper": {
+            "const": "all_copper"
           }
         }
       }

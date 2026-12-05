@@ -100,9 +100,11 @@ impl PadStackTemplate {
             corner_radius_nm: self.corner_radius_nm,
             drill_nm: self.drill_nm,
             plated_slot: self.plated_slot,
+            machining: Vec::new(),
             opposite_copper: None,
             pad_stack: self.pad_stack.clone(),
             pad_stack_template: None,
+            process: None,
         }
     }
 
@@ -214,6 +216,7 @@ mod tests {
             opposite_mask: None,
             mounting_paste: Some(LayerFeature::Omitted),
             opposite_paste: None,
+            ..PadStack::default()
         }));
         let layered_text = layered.encode().unwrap();
         assert_eq!(PadStackTemplate::read(&layered_text).unwrap(), layered);
@@ -234,9 +237,11 @@ mod tests {
             corner_radius_nm: 0,
             drill_nm: None,
             plated_slot: None,
+            machining: Vec::new(),
             opposite_copper: None,
             pad_stack: None,
             pad_stack_template: None,
+            process: None,
         };
         assert!(!template.matches_pad(&pad));
         template.apply_to_pad(&mut pad);

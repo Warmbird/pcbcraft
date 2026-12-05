@@ -188,6 +188,9 @@ impl Session {
         // Reuse the project's accepted attribution for an otherwise identical legacy pinned symbol.
         let symbol =
             candidate.components.get(&id).ok_or_else(|| CommandError::InvalidParams("Part instance disappeared.".into()))?.definition.clone();
+        for footprint in selection.resolved.footprints.values() {
+            self.libraries.pin_reference_images(&mut candidate, footprint).map_err(CommandError::InvalidParams)?;
+        }
         Arc::make_mut(&mut selection.resolved).symbol = Some(symbol);
         for (key, template) in &selection.resolved.pad_stacks {
             if candidate.pad_stacks.get(key).is_some_and(|existing| existing != template) {
