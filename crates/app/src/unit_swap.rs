@@ -159,6 +159,11 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// Named cancel target published by the Swap Units dialog.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("swap_units:{}:cancel", self.source.view().0)
+    }
+
     /// Adopt finished results for the dialog's current selection, or display a terminal refusal.
     fn update(&mut self) {
         if let Some(result) = self.loading.as_mut().and_then(Pending::take) {

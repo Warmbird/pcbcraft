@@ -139,6 +139,7 @@ impl Session {
                 scope: self.scope,
                 clearance_identity: self.clearance_identity.clone(),
                 clearance_cache: Default::default(),
+                pair_document_budget: std::sync::Mutex::new(None),
                 libraries: self.libraries.clone(),
                 project: snapshot,
                 undo: Vec::new(),

@@ -79,7 +79,7 @@ fn swap_units_keeps_quad_netlist_except_for_ownership() {
         assert_eq!(before.wire_path(old), after.wire_path(new));
     }
     assert_eq!(before.net_registry.records.len(), after.net_registry.records.len());
-    for (old, new) in before.net_registry.records.iter().zip(&after.net_registry.records) {
+    for (old, new) in before.net_registry.records.iter().zip(after.net_registry.records.iter()) {
         assert_eq!((old.id, old.generated_number, &old.class_bindings), (new.id, new.generated_number, &new.class_bindings));
     }
     assert_eq!(before.board.baseline, after.board.baseline);
