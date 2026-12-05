@@ -1138,8 +1138,7 @@ impl BoardView<'_> {
                     holes.entry(drill).or_default().push([pad.center; 2]);
                 }
                 if let Some(slot) = pad.plated_slot {
-                    add_routed_opening(&mut holes, slot, "Plated")
-                        .map_err(|error| format!("{error} Pad {} of {}.", pad.number, footprint.id))?;
+                    add_routed_opening(&mut holes, slot, "Plated").map_err(|error| format!("{error} Pad {} of {}.", pad.number, footprint.id))?;
                     resolved_slots += 1;
                 }
             }
