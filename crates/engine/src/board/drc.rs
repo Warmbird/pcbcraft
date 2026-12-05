@@ -7,13 +7,12 @@
 //! actual supported shapes. Rule values resolve saved board defaults and bounded request-local
 //! overrides through the shared resolver. Results are deterministic, so the same board and rules
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
-//! Manufacturing sign-off also needs native circular route, hole-to-hole spacing, silkscreen
-//! and solder mask checks.
+//! Silkscreen clearance uses the plotted same-side solder-mask openings.
 use super::{
     clearance::{BoardGeometry, Object as Item},
+    footprint_rule_area::{CopperKeepouts, Restriction},
     geometry::Contour,
     pair_index::{Hit, Search},
-    setup::LayerPurpose,
     track::Land,
     update::TerminalKey,
     view::BoardView,
@@ -76,11 +75,17 @@ pub enum Kind {
     OutsideBoard,
     EdgeClearance,
     CourtyardOverlap,
+    /// Authored legend infringes a solder-mask opening on the same face.
+    SilkscreenClearance,
+    /// A mask opening could not be resolved or measured.
+    SilkscreenUnavailable,
+    RuleArea,
 }
 
-/// Intended membership participating in a short. `net` is snapshot-local accepted or logical
-/// membership, extended by explicit via-only intent, never a persisted ID.
-/// Names are display text only; component-terminal keys identify the involved logical objects.
+/// Intended membership named by a short or unconnected finding. `net` is snapshot-local
+/// accepted or logical membership, extended by explicit via-only intent, never a persisted ID.
+/// Names are display text only; component-terminal keys identify the involved logical objects
+/// (an unrouted connection lists its two endpoint terminals, an assigned via island none).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ShortNet {
     /// Index in this checked snapshot's membership projection, never a saved net ID.
@@ -102,8 +107,9 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, absent from other kinds. Copper item
-    /// references above and logical terminals here belong to the checked board snapshot.
+    /// Conflicting memberships for short findings, or the one membership of an unconnected
+    /// finding when it resolves; absent from other kinds. Copper item references above and
+    /// logical terminals here belong to the checked board snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
 }
@@ -153,10 +159,21 @@ impl Findings {
     }
     /// Merge a worker-local bounded findings buffer into this one, preserving exact totals,
     /// per-kind counts and the canonical first `MAX_LISTED` page.
-    fn merge(&mut self, other: Self) {
+    fn merge(&mut self, mut other: Self) {
+        // Board-level outline findings stay reported once across buffers, as `push` keeps them.
+        let repeated: std::collections::BTreeSet<_> = other.ambiguous_outlines.intersection(&self.ambiguous_outlines).cloned().collect();
+        if let Some(count) = other.counts.get_mut(&Kind::AmbiguousOutline) {
+            *count -= repeated.len();
+            if *count == 0 {
+                other.counts.remove(&Kind::AmbiguousOutline);
+            }
+        }
         let mut seq = self.total;
         for (_, violation) in other.listed {
             if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
+                continue;
+            }
+            if violation.kind == Kind::AmbiguousOutline && repeated.contains(&violation.items) {
                 continue;
             }
             let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), seq);
@@ -174,11 +191,47 @@ impl Findings {
             }
             *self.counts.entry(kind).or_default() += count;
         }
+        self.ambiguous_outlines.append(&mut other.ambiguous_outlines);
         self.total = self.counts.values().sum();
     }
     /// Produce the deterministic capped report after every phase has completed.
     fn finish(self, rules: Rules, sources: BTreeMap<String, super::rules::Source>) -> Report {
         Report { rules, sources, class_rules: None, violations: self.listed.into_values().collect(), counts: self.counts, total: self.total }
+    }
+}
+
+/// Report every unrouted ratsnest edge, each with the accepted net it belongs to. A net's
+/// display name is resolved once per check and reused for all its edges: an older baseline
+/// without stored names falls back to a scan of the net's terminals, which must not repeat
+/// for each of a large net's N-1 edges.
+fn push_unrouted(baseline: Option<&super::update::Baseline>, lines: &[super::ratsnest::Airwire], found: &mut Findings) {
+    let mut names: BTreeMap<usize, Option<String>> = BTreeMap::new();
+    for line in lines {
+        let name = names.entry(line.net).or_insert_with(|| baseline.and_then(|baseline| baseline.net_name(line.net))).clone();
+        found.push(unrouted(name, line));
+    }
+}
+
+/// Report one unrouted ratsnest edge with the accepted net it belongs to: the edge's net
+/// index and the `name` already resolved for it. Both endpoint terminals are listed, sorted
+/// and deduplicated. Without a name the message stays "Unrouted connection" and the name is
+/// empty.
+fn unrouted(name: Option<String>, line: &super::ratsnest::Airwire) -> Violation {
+    let mut terminals: Vec<_> = [&line.from, &line.to]
+        .into_iter()
+        .map(|end| TerminalKey { component: end.terminal.component, terminal: end.terminal.terminal.clone() })
+        .collect();
+    terminals.sort();
+    terminals.dedup();
+    Violation {
+        kind: Kind::Unconnected,
+        message: name.as_ref().map_or_else(|| "Unrouted connection".into(), |name| format!("Unrouted connection on net {name}")),
+        at: midpoint(line.from.position, line.to.position),
+        items: vec![
+            format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
+            format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
+        ],
+        nets: vec![ShortNet { net: line.net, name: name.unwrap_or_default(), terminals }],
     }
 }
 
@@ -349,9 +402,13 @@ impl BoardView<'_> {
     fn check_design_resolved_with_workers(self, effective: super::rules::Effective, workers: usize) -> Report {
         let rules = effective.values;
         let mut found = Findings::default();
-        let (geometry, copper) = match self.require_no_teardrops().and_then(|()| BoardGeometry::try_with_physical_islands_with_workers(self, workers))
+        let (geometry, copper) = match self
+            .require_post_machining_support()
+            .and_then(|()| self.require_pad_group_drc_support())
+            .and_then(|()| self.require_no_teardrops())
+            .and_then(|()| BoardGeometry::try_with_arcs_and_copper_with_workers(self, workers))
         {
-            Ok((geometry, copper, _)) => (geometry, copper),
+            Ok(geometry) => geometry,
             Err(message) => return self.unsupported_geometry(&effective, message),
         };
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
@@ -367,32 +424,60 @@ impl BoardView<'_> {
         // Physical island short diagnostics remain independent of the strict clearance rule.
         check_clearance_with_workers(&geometry, rules.clearance_nm, class_rules.as_ref(), workers, &mut found);
 
+        // Reuse the connectivity this check already resolved instead of rebuilding it. As in
+        // `ratsnest()`, a captured fill supplies its copper, and otherwise unresolved pad
+        // material leaves the ratsnest unavailable without failing the rest of the check.
         let ratsnest = if self.tracks().is_empty() && self.vias().is_empty() && self.arc_tracks().is_empty() && self.zones().is_empty() {
             self.ratsnest_with_workers(workers)
+        } else if let Some(fill) = &fill {
+            self.ratsnest_with_copper_and_workers(&fill.copper, workers)
         } else {
-            self.ratsnest_with_copper_and_workers(fill.as_ref().map_or(&copper, |fill| &fill.copper), workers)
+            geometry.lands.iter().try_for_each(Land::validate_material).and_then(|()| self.ratsnest_with_copper_and_workers(&copper, workers))
         };
         if let Ok(ratsnest) = ratsnest {
-            for line in &ratsnest.lines {
-                found.push(Violation {
-                    kind: Kind::Unconnected,
-                    message: "Unrouted connection".into(),
-                    at: midpoint(line.from.position, line.to.position),
-                    items: vec![
-                        format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
-                        format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
-                    ],
-                    nets: Vec::new(),
-                });
-            }
+            let baseline = self.project().board.baseline.as_deref();
+            push_unrouted(baseline, &ratsnest.lines, &mut found);
         }
 
-        self.check_outline_with_workers(items, rules, class_rules.as_ref(), workers, &mut found);
-        self.check_courtyards_with_workers(workers, &mut found);
+        let keepouts = CopperKeepouts::new(self);
+        match &keepouts {
+            Ok(keepouts) => Self::check_copper_keepouts(keepouts, items, &mut found),
+            Err(message) => Self::rule_area_error(message.clone(), &mut found),
+        }
+        Self::check_outline_with_workers(&self.outline_edges(), items, rules, class_rules.as_ref(), workers, &mut found);
+        self.check_courtyards_with_workers(keepouts.as_ref().ok(), workers, &mut found);
+        let mut silk = silkscreen::Capture::new(self);
+        for footprint in self.footprints() {
+            silk.footprint(self, &footprint);
+        }
+        let mut silk = silk.finish(self, &mut found);
+        while !silk.step(4096, &mut found) {}
 
         let mut report = found.finish(rules, effective.sources);
         report.class_rules = class_rules;
         report
+    }
+
+    fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
+        for item in items {
+            let Some(restriction) = Restriction::for_copper(item.kind) else { continue };
+            for hit in keepouts.matches(&item.contour, &item.layers, restriction, None) {
+                match hit {
+                    Ok((owner, name)) => found.push(Violation {
+                        kind: Kind::RuleArea,
+                        message: format!("Restricted copper overlaps {name}."),
+                        at: item.at,
+                        items: vec![owner.into(), item.name.clone()],
+                        nets: Vec::new(),
+                    }),
+                    Err(message) => Self::rule_area_error(message, found),
+                }
+            }
+        }
+    }
+
+    fn rule_area_error(message: String, found: &mut Findings) {
+        found.push(Violation { kind: Kind::UnsupportedGeometry, message, at: Point { x_nm: 0, y_nm: 0 }, items: Vec::new(), nets: Vec::new() });
     }
 
     /// Check authored track/via dimensions without preparing connectivity or changing state.
@@ -442,6 +527,21 @@ impl BoardView<'_> {
 
     /// Report slot and layer-specific pad ring minima on the resolved copper geometry.
     fn check_plated_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+        if let Ok(mouths) = self.plated_recess_mouths() {
+            for mouth in mouths {
+                let key = format!("{}:{}", mouth.id, mouth.pad);
+                let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
+                if mouth.ring_nm < minimum as f64 {
+                    found.push(Violation {
+                        kind: Kind::AnnularRing,
+                        message: format!("Plated recess annular ring is {}, below the {} minimum", mm(mouth.ring_nm), mm(minimum as f64)),
+                        at: mouth.center,
+                        items: vec![key],
+                        nets: Vec::new(),
+                    });
+                }
+            }
+        }
         for land in lands {
             let (kind, ring) = if let Some(slot) = land.plated_slot {
                 ("Plated slot", slot.annular_ring_nm(&land.contour()))
@@ -470,19 +570,28 @@ impl BoardView<'_> {
     /// capped at [`MAX_LISTED`] (1,000); `report.total > report.violations.len()` indicates
     /// truncation. Only `violations`, `counts` and `total` carry meaning on the returned
     /// [`Report`] (`rules` is default and `sources` is empty). Does not run clearance, dimension,
-    /// outline or courtyard DRC checks; refuses teardrop boards.
+    /// outline or courtyard DRC checks. Requires a complete unbroken conductor projection.
     pub fn copper_shorts(self) -> Result<Report, String> {
+        self.require_pad_group_support()?;
         self.require_no_teardrops()?;
+        if self.project().board.definitions.values().any(|definition| definition.non_plated_holes.iter().any(|hole| !hole.machining.is_empty()))
+            && self.machined_recesses_for(Some(false)).next().is_some()
+        {
+            return Err("Copper shorts cannot resolve non-plated post-machined holes.".into());
+        }
+        self.require_post_machining_support()?;
         let lands = super::track::lands(self);
+        lands.iter().try_for_each(Land::validate_material)?;
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let arc_geoms = arcs.iter().map(super::arc::geometry::ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
         let items = super::track::CopperItems { lands: &lands, tracks, vias, arcs };
         let (copper, members) = super::track::islands_with_arc_geoms(items, &arc_geoms);
-        let members = super::track::with_pad_contacts(&lands, &copper, members);
+        let members = super::track::with_logical_pad_contacts(&lands, &copper, members, &super::pad_groups::DirectPadTies::capture(self));
         let mut found = Findings::default();
         self.collect_shorts(
             items,
             &members,
+            &self.project().board_intent_memberships(),
             |node| {
                 if let Some(land) = lands.get(node) {
                     (format!("{}:{}", land.key.0, land.key.1), land.center)
@@ -507,13 +616,25 @@ impl BoardView<'_> {
     /// Resolve terminal-to-pad mappings against accepted history when present, including retained
     /// removals; otherwise use the project-wide graph. All indices and lookups stay snapshot-local.
     /// Every involved copper item and mapped terminal is retained, in canonical identity order.
+    /// An assigned via island without a pad reports the via's intended membership in `nets`
+    /// and names it in the message; the memberships are captured once and shared with
+    /// [`Self::collect_shorts`].
     fn check_shorts(self, lands: &[Land], members: &[Vec<usize>], items: &[Item], found: &mut Findings) {
         let project = self.project();
+        let intent = project.board_intent_memberships();
+        let baseline = project.board.baseline.as_ref();
+        let names = crate::nets::NetNames::new(project);
         for via in self.vias() {
             if let Some(address) = via.net_assignment.filter(|a| project.via_net_state(*a) != "active") {
                 found.push(Violation {
                     kind: Kind::ViaNetUnresolved,
-                    message: format!("Via net assignment is {}; review or clear its target.", project.via_net_state(address)),
+                    message: format!(
+                        "Via net assignment is {}; review or clear its target.",
+                        match project.via_net_state(address) {
+                            "foreign" => "foreign".into(),
+                            _ => names.inactive_detail(address.net),
+                        }
+                    ),
                     at: via.at,
                     items: vec![via.id.to_string()],
                     nets: Vec::new(),
@@ -529,32 +650,39 @@ impl BoardView<'_> {
             if let Some(via) = assigned
                 && !island.iter().any(|n| *n < lands.len())
             {
+                let net = via.net_assignment.and_then(|address| intent.ids.get(&address.net).copied());
+                let name = net.and_then(|net| intent.names.get(&net).cloned().or_else(|| baseline.and_then(|baseline| baseline.net_name(net))));
+                let message = match &name {
+                    Some(name) => format!("Assigned via island on net {name} has no physical pad connection."),
+                    None => "Assigned via island has no physical pad connection.".into(),
+                };
                 found.push(Violation {
                     kind: Kind::Unconnected,
-                    message: "Assigned via island has no physical pad connection.".into(),
+                    message,
                     at: via.at,
                     items: island.iter().map(|n| items[*n].name.clone()).collect(),
-                    nets: Vec::new(),
+                    nets: net.map(|net| ShortNet { net, name: name.unwrap_or_default(), terminals: Vec::new() }).into_iter().collect(),
                 });
             }
         }
         let copper = super::track::CopperItems { lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks() };
-        self.collect_shorts(copper, members, |node| (items[node].name.clone(), items[node].at), found);
+        self.collect_shorts(copper, members, &intent, |node| (items[node].name.clone(), items[node].at), found);
     }
 
-    /// Shared island short detection used by both [`Self::copper_shorts`] and DRC.
+    /// Shared island short detection used by both [`Self::copper_shorts`] and DRC. `intent` is
+    /// the snapshot's `board_intent_memberships`, captured once by the caller.
     fn collect_shorts(
         self,
         items: super::track::CopperItems<'_>,
         members: &[Vec<usize>],
+        intent: &super::via_nets::Memberships,
         item_info: impl Fn(usize) -> (String, Point),
         found: &mut Findings,
     ) {
         let project = self.project();
         let baseline = project.board.baseline.as_ref();
         let graph = baseline.is_none().then(|| project.electrical_connectivity());
-        let intent = project.board_intent_memberships();
-        let intrinsic = super::via_nets::node_membership_with_arcs(project, items, &intent);
+        let intrinsic = super::via_nets::node_membership_with_arcs(project, items, intent);
         let memberships: Vec<_> = items
             .lands
             .iter()
@@ -613,21 +741,29 @@ impl BoardView<'_> {
     /// contours continue to nest by even-odd parity so a cut-out away from an overlap stays a
     /// cut-out and names its drawing. Penetration remains a finding at zero required clearance.
     /// Open outline paths still count as edges.
-    fn check_outline(self, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
-        self.check_outline_with_workers(items, rules, context, 1, found);
+    fn check_outline(outline: &Outline, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+        Self::check_outline_with_workers(outline, items, rules, context, 1, found);
     }
 
     /// Outline check supporting multi-threaded evaluation over `items` on native targets.
     fn check_outline_with_workers(
-        self,
+        outline: &Outline,
         items: &[Item],
         rules: Rules,
         context: Option<&super::class_rules::Context>,
         workers: usize,
         found: &mut Findings,
     ) {
-        let outline = self.outline_edges();
-        let Outline { drawn, polygons, ambiguous, edges, .. } = &outline;
+        let Outline { drawn, polygons, ambiguous, edges, .. } = outline;
+        if let Some((at, ids, message)) = &outline.cutout_error {
+            found.push(Violation {
+                kind: Kind::AmbiguousOutline,
+                message: message.clone(),
+                at: *at,
+                items: ids.iter().map(Uuid::to_string).collect(),
+                nets: Vec::new(),
+            });
+        }
         if polygons.is_empty() {
             if !items.is_empty() || *drawn {
                 found.push(Violation {
@@ -709,10 +845,17 @@ impl BoardView<'_> {
     /// Report same-side footprints whose courtyard interiors overlap, through the checker shared
     /// with the resumable job. Touching courtyards pass; unsupported geometry is compared by its
     /// bounds and reported as conservative. Pairs follow placement order.
-    fn check_courtyards_with_workers(self, workers: usize, found: &mut Findings) {
+    fn check_courtyards_with_workers(self, keepouts: Option<&CopperKeepouts>, workers: usize, found: &mut Findings) {
         let courtyards: Vec<_> = self.footprints().filter_map(|footprint| courtyard::Courtyard::capture(&footprint)).collect();
         let active_workers = super::parallel::effective_workers(workers, courtyards.len(), 64);
         if active_workers > 1 {
+            // Rule-area checks stay on this thread; only the quadratic overlap pairs fan out.
+            // The report orders findings by kind, position and items, not by discovery.
+            if let Some(keepouts) = keepouts {
+                for a in &courtyards {
+                    a.check_rule_areas(self, keepouts, found);
+                }
+            }
             let chunk = courtyards.len().div_ceil(active_workers);
             let partials = super::parallel::map_chunks(active_workers, courtyards.len(), chunk, |start, end| {
                 let mut local = Findings::default();
@@ -731,6 +874,9 @@ impl BoardView<'_> {
             }
         } else {
             for (i, a) in courtyards.iter().enumerate() {
+                if let Some(keepouts) = keepouts {
+                    a.check_rule_areas(self, keepouts, found);
+                }
                 for b in &courtyards[i + 1..] {
                     if let Some(violation) = a.overlap(b) {
                         found.push(violation);
@@ -821,6 +967,7 @@ pub(super) struct Outline {
     /// Multi-polygon components whose boundaries meet: marker point and sorted drawing UUIDs.
     ambiguous: Vec<(Point, Vec<Uuid>)>,
     pub(super) edges: Vec<OutlineEdge>,
+    cutout_error: Option<(Point, Vec<Uuid>, String)>,
 }
 
 pub(super) struct OutlineEdge {
@@ -892,13 +1039,18 @@ fn edge_marker(edges: &[OutlineEdge], contour: &Contour) -> Option<Point> {
 
 /// Use the authored endpoints to locate off-board arc copper. Edge distances separately
 /// catch any part of the sweep crossing the outline between those anchors.
-fn outline_anchors(contour: &Contour) -> [Point; 4] {
-    contour.arc_geometry().map_or(contour.core, |arc| [arc.start_point(), arc.end_point(), arc.start_point(), arc.end_point()])
+fn outline_anchors(contour: &Contour) -> impl Iterator<Item = Point> + '_ {
+    let arc = contour.arc_geometry();
+    let vertices = if arc.is_none() { contour.vertices() } else { &[] };
+    vertices.iter().copied().chain(arc.into_iter().flat_map(|arc| [arc.start_point(), arc.end_point()]))
 }
 
 impl Outline {
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
+        if self.cutout_error.is_some() {
+            return false;
+        }
         if self.polygons.is_empty() {
             return true;
         }
@@ -918,6 +1070,9 @@ impl Outline {
     /// Resolve closed material and enclosed voids using the same even-odd rule as copper checks.
     pub(super) fn closed_material(&self) -> Result<(Regions, Regions), String> {
         use pcbcraft_geometry::planar::Operation;
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Err(error.clone());
+        }
         let components = self.closed_components();
         if components.len() < 2 {
             let parts = components
@@ -970,7 +1125,7 @@ impl Outline {
     /// it lies inside an odd number of boundary-meeting components, so a disjoint contour
     /// nested inside the board stays a cut-out even when other contours overlap each other.
     pub(super) fn contains(&self, contour: &Contour) -> bool {
-        outline_anchors(contour).into_iter().all(|point| self.on_board(point))
+        self.cutout_error.is_none() && outline_anchors(contour).all(|point| self.on_board(point))
     }
 
     /// Even-odd parity of the boundary-meeting components containing `point`.
@@ -993,7 +1148,7 @@ impl Outline {
     /// an outline edge, so copper starting on the outline is marked where it is outside; when
     /// every off-board anchor touches an edge, it is the first one.
     pub(super) fn off_board(&self, contour: &Contour) -> Option<(Point, Vec<Uuid>)> {
-        let mut off = outline_anchors(contour).into_iter().filter(|point| !self.on_board(*point));
+        let mut off = outline_anchors(contour).filter(|point| !self.on_board(*point));
         let point = off.next()?;
         let on_edge = |p: Point| self.edges.iter().any(|edge| courtyard::segments_meet(p, p, edge.start, edge.end));
         let marker = std::iter::once(point).chain(off).find(|p| !on_edge(*p)).unwrap_or(point);
@@ -1007,7 +1162,7 @@ impl Outline {
     /// off-board anchor lies outside every closed contour. Nesting depth counts distinct
     /// enclosing components so meeting outer contours do not outrank a nested cut-out.
     fn innermost_cut_out(&self, contour: &Contour) -> Option<Uuid> {
-        let point = outline_anchors(contour).into_iter().find(|point| !self.on_board(*point))?;
+        let point = outline_anchors(contour).find(|point| !self.on_board(*point))?;
         let enclosing: Vec<(usize, &[Point], Uuid)> = self
             .polygons
             .iter()
@@ -1060,12 +1215,12 @@ impl BoardView<'_> {
     /// Collect Board Outline drawings shared by DRC and route planning. Open paths contribute
     /// edges only; closed drawings contribute a polygon and their closing edge.
     pub(super) fn outline_edges(self) -> Outline {
-        let layers = self.layers();
-        let outline: Vec<_> = self
-            .drawings()
-            .into_iter()
-            .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
-            .collect();
+        let mut outline = self.authored_outline();
+        let owned: Vec<_> = self.footprint_outline().collect();
+        let cutout_error = self
+            .resolve_profile(&mut outline, &owned)
+            .err()
+            .map(|error| (owned[0].points[0], owned.iter().map(|drawing| drawing.id).collect(), error));
         let polygons: Vec<Vec<Point>> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.points.clone()).collect();
         let drawings: Vec<Uuid> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.id).collect();
         let edges = outline
@@ -1112,7 +1267,7 @@ impl BoardView<'_> {
             component_count += 1;
         }
         ambiguous.sort_by(|a, b| a.1.cmp(&b.1));
-        Outline { drawn: !outline.is_empty(), polygons, drawings, component, component_count, ambiguous, edges }
+        Outline { drawn: !outline.is_empty(), polygons, drawings, component, component_count, ambiguous, edges, cutout_error }
     }
 }
 
@@ -1141,6 +1296,8 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        view.require_post_machining_support().map_err(CommandError::Unavailable)?;
+        view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
         view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         let mut overrides = params.clone();
         if overrides.is_null() {
@@ -1166,6 +1323,7 @@ pub(crate) mod short_tests;
 pub(crate) mod parallel_tests;
 
 mod courtyard;
+mod silkscreen;
 
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource};
