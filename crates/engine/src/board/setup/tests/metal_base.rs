@@ -649,7 +649,7 @@ fn metal_base_refuses_legacy_opposite_copper_and_plated_padstack_never_aliases_f
     let center = Point { x_nm: 0, y_nm: 0 };
     let front_land = LandGeometry { width_nm: 1_500_000, height_nm: 1_500_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
     let opp_land = LandGeometry { width_nm: 2_400_000, height_nm: 2_400_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
-    let with_opposite = PlatedPadStack::new(center, front_land, Some(opp_land), 800_000).unwrap();
+    let with_opposite = PlatedPadStack::new(center, front_land.clone(), Some(opp_land), 800_000).unwrap();
     assert!(with_opposite.resolve(&metal_setup, Point { x_nm: 1_000_000, y_nm: 0 }, 0, false).unwrap_err().contains("two copper layers"));
     let default_only = PlatedPadStack::new(center, front_land, None, 800_000).unwrap();
     let resolved = default_only.resolve(&metal_setup, Point { x_nm: 1_000_000, y_nm: 0 }, 0, false).unwrap();

@@ -593,12 +593,14 @@ impl BoardSetup {
     }
 
     /// Explicit pad-resolution consent permits membership changes only when retained layer IDs
-    /// keep their roles/sides and both physical surface IDs survive. Drawing validation separately
-    /// rejects removing occupied graphic layers; footprints retain their immutable definitions.
+    /// keep their roles/sides and surviving physical surface IDs stay bound (front copper only when
+    /// adopting a single-copper metal-base stackup, which has no back copper). Drawing validation
+    /// separately rejects removing occupied graphic layers; footprints retain their immutable definitions.
     fn compatible_bindings(&self, other: &Self) -> bool {
+        let surface = |side: Option<Side>| if other.has_metal_base() { side == Some(Side::Front) } else { side.is_some() };
         self.layers
             .iter()
-            .filter(|l| l.purpose == LayerPurpose::Copper && l.side.is_some())
+            .filter(|l| l.purpose == LayerPurpose::Copper && surface(l.side))
             .all(|l| other.layers.iter().any(|n| n.id == l.id && n.purpose == l.purpose && n.side == l.side))
             && self.layers.iter().all(|l| other.layers.iter().find(|n| n.id == l.id).is_none_or(|n| n.purpose == l.purpose && n.side == l.side))
     }
