@@ -330,7 +330,7 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 refresh = controls::button(ui, "Refresh").clicked();
-                close = controls::button(ui, "Close").clicked();
+                close = controls::named_button(ui, true, "Close", crate::dialog_target!("project_lifecycle", "close")).clicked();
             });
         });
         if dismissed || close {
@@ -358,11 +358,11 @@ impl PcbApp {
                     }
                     Err(error) => Some(error),
                 };
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
         } else if ctx.current_pass_index() == 0 {
             let before = self.session.revision();
             match view.advance(&mut self.session) {
-                Ok(true) => ctx.request_repaint(),
+                Ok(true) => ctx.request_repaint_after(std::time::Duration::from_millis(8)),
                 Ok(false) => {}
                 Err(error) => {
                     view.error = Some(error);
@@ -374,9 +374,9 @@ impl PcbApp {
             }
         }
         match &view.pending {
-            Some(Pending::Report(..)) => ctx.request_repaint(),
+            Some(Pending::Report(..)) => ctx.request_repaint_after(std::time::Duration::from_millis(8)),
             #[cfg(any(target_arch = "wasm32", test))]
-            Some(Pending::Adopt(Adoption::Incremental(_))) => ctx.request_repaint(),
+            Some(Pending::Adopt(Adoption::Incremental(_))) => ctx.request_repaint_after(std::time::Duration::from_millis(8)),
             _ => {}
         }
         self.dialog = Dialog::ProjectLifecycle(Box::new(view));
@@ -390,7 +390,7 @@ mod tests {
         parts_browser::Placement,
         tests::{click, click_canvas_at, harness},
     };
-    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::kittest::Queryable;
     use pcbcraft_engine::{
         authoring::{
             Item, Kind,
@@ -527,6 +527,7 @@ mod tests {
         click(&mut h, "PCB Layout");
         h.get_by_label("PCB canvas");
         assert!(h.query_by_label(notice.as_str()).is_none());
+        click(&mut h, "Analyze");
         click(&mut h, "Measure distance");
         h.get_by_label("Measure · Click a start point, then an end point · Esc clears");
         assert!(h.query_by_label(notice.as_str()).is_none());

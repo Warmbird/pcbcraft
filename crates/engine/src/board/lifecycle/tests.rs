@@ -345,6 +345,7 @@ fn place_board_only(session: &mut Session, reference: &str, x_nm: i64) -> String
         board.definitions.insert(definition.key(), definition);
         board.append(placed).unwrap();
     }
+    project.numeric_id_high_water = Some(project.allocation_high_water());
     let docs = encode_documents(std::sync::Arc::new(project)).unwrap();
     session.open_snapshot(decode_documents(&docs).unwrap());
     format!("footprint-{id}")

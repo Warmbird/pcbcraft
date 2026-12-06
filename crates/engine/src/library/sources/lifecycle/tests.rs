@@ -1075,7 +1075,7 @@ fn placement_advisories_do_not_visit_unrelated_components() {
         let ordinal = drawing.ordinal + index as u64;
         let mut part = template.clone();
         part.ordinal = ordinal;
-        part.reference_number = template.reference_number + index as u32;
+        part.reference_number = template.reference_number + index;
         part.reference = format!("R{}", part.reference_number);
         let mut symbol = drawing.clone();
         symbol.ordinal = ordinal;
