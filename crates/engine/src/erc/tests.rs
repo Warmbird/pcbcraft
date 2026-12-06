@@ -1169,14 +1169,14 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     assert_eq!(unmarked.pins()[0].differential_polarity, None);
 }
 
-/// Polarity in a standalone source requires `pcbcraft-symbol/10` (versions 1-8 refuse it) even if
+/// Polarity in a standalone source requires `pcbcraft-symbol/10` (versions 1-9 refuse it) even if
 /// its only appearance is in an inactive unit, retains version-8 500 mm reach, and unmarked
 /// editor exports retain their legacy formats without adding polarity fields.
 #[test]
 fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_exports() {
     let docs = usb_library_documents(true);
     let mut source: Value = serde_json::from_str(&docs["symbols/usb-port.json"]).unwrap();
-    for version in 1..=8 {
+    for version in 1..=9 {
         source["format"] = json!(format!("pcbcraft-symbol/{version}"));
         let error = library::parse_symbol(&source.to_string()).unwrap_err();
         assert!(error.contains("`differential_polarity` requires pcbcraft-symbol/10"), "{error}");
@@ -1207,6 +1207,7 @@ fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_e
         (library::SYMBOL_FORMAT_V6, library::SYMBOL_FORMAT_V6),
         (library::SYMBOL_FORMAT_V7, library::SYMBOL_FORMAT_V7),
         (library::SYMBOL_FORMAT_V8, library::SYMBOL_FORMAT_V8),
+        (library::SYMBOL_FORMAT_V9, library::SYMBOL_FORMAT_V9),
     ] {
         unmarked["format"] = json!(source_format);
         let mut sources = docs.clone();
@@ -1679,4 +1680,160 @@ fn shared_net_full_registry_merge_chain_and_check_job_avoid_nested_scans() {
     let job_report = job.take_report().unwrap();
     let expected = run(job_session.project().unwrap(), job_session.revision());
     assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&expected).unwrap());
+}
+
+/// Cold longest-chain-first regression test: when canonical pair-ID order visits the head of a
+/// full-registry continuation chain FIRST (cache cold), each `CheckJob::step(1)` call still does
+/// bounded work (at most 2 binary searches over `MAX_RECORDS = 4,096` => `<= 26` comparisons,
+/// yielding on every continuation hop and cache-backfill write), preserves memoized O(P log R)
+/// total lookups, and matches synchronous `erc::run` byte-for-byte.
+#[test]
+fn shared_net_cold_reverse_chain_bounds_work_per_step_unit() {
+    // 1. Reverse-ordered 2,048-pair / 4,096-record chain: pair 0 starts cold 2,047 hops away.
+    {
+        let (base, pair, _, _) = usb_pair_fixture();
+        let mut full = base.project().unwrap().clone();
+        let snapshot = crate::board::update::capture_source(&full).unwrap();
+        let active_template = full.net_registry.record(pair.positive).unwrap().clone();
+        let retired_template = full.net_registry.record(pair.negative).unwrap().clone();
+        let registry = Arc::make_mut(&mut full.net_registry);
+        let records = Arc::make_mut(&mut registry.records);
+        records.clear();
+        let mut pairs = Vec::with_capacity(crate::nets::MAX_PAIRS);
+        for index in 0..crate::nets::MAX_PAIRS {
+            let positive = Uuid::from_u128(310_000 + (index * 2) as u128);
+            let negative = Uuid::from_u128(310_001 + (index * 2) as u128);
+            let pos_state = if index == 0 {
+                State::Active {}
+            } else {
+                let prev = Uuid::from_u128(310_000 + ((index - 1) * 2) as u128);
+                State::Retired { snapshot: snapshot.clone(), reason: Retirement::Merged, successors: vec![prev] }
+            };
+            records.push(Record {
+                id: positive,
+                generated_number: Some(1 + (index * 2) as u32),
+                state: pos_state,
+                ..(if index == 0 { active_template.clone() } else { retired_template.clone() })
+            });
+            records.push(Record {
+                id: negative,
+                generated_number: Some(2 + (index * 2) as u32),
+                state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
+                ..retired_template.clone()
+            });
+            // Assign pair IDs in reverse so the 2,047-hop cold head is visited first.
+            pairs.push(Arc::new(Pair {
+                id: Uuid::from_u128(410_000 + (crate::nets::MAX_PAIRS - 1 - index) as u128),
+                positive,
+                negative,
+                name: format!("REV_{index:04}"),
+                state: PairState::Active {},
+            }));
+        }
+        records.sort_by_key(|r| r.id);
+        pairs.sort_by_key(|p| p.id);
+        registry.pairs = Arc::new(pairs);
+        full.net_registry.validate_pairs().unwrap();
+
+        let mut job_session = Session::default();
+        job_session.open_snapshot(Arc::new(full));
+        crate::schematic::wiring::reset_linear_interface_visits();
+        let mut job = job_session.prepare_erc_job(&json!({})).unwrap();
+        let mut phase2_steps = 0usize;
+        let mut max_step_comparisons = 0usize;
+        let mut total_phase2_comparisons = 0usize;
+        loop {
+            let in_phase2 = job.progress().stage == "Checking differential pairs";
+            crate::nets::reset_record_lookup_comparisons();
+            let finished = job.step(1);
+            let comparisons = crate::nets::record_lookup_comparisons();
+            if in_phase2 {
+                phase2_steps += 1;
+                max_step_comparisons = max_step_comparisons.max(comparisons);
+                total_phase2_comparisons += comparisons;
+                assert!(comparisons <= 26, "step {phase2_steps} exceeded 2 binary searches over 4,096 records: {comparisons}");
+            }
+            if finished {
+                break;
+            }
+            assert!(phase2_steps < 16_384, "job did not terminate within bounded phase-2 steps");
+        }
+        assert_eq!(crate::schematic::wiring::linear_interface_visits(), 0);
+        // Walking 2,047 hops + backfilling 2,048 cached entries across individual step(1) calls.
+        assert!(phase2_steps >= 2 * crate::nets::MAX_PAIRS, "expected cold walk + backfill to yield per step, got {phase2_steps}");
+        assert!(max_step_comparisons > 0 && max_step_comparisons <= 26, "unexpected max comparisons: {max_step_comparisons}");
+        assert!(total_phase2_comparisons > 0 && total_phase2_comparisons <= 100_000, "expected memoized O(P log R), got {total_phase2_comparisons}");
+        let job_report = job.take_report().unwrap();
+        let expected = run(job_session.project().unwrap(), job_session.revision());
+        assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&expected).unwrap());
+        let dp = job_report.differential_pair().unwrap();
+        assert_eq!(dp.total_pairs, crate::nets::MAX_PAIRS);
+        assert_eq!(dp.total_findings, crate::nets::MAX_PAIRS * 2);
+    }
+
+    // 2. Full-MAX_RECORDS (4,093-hop) cold chain between 2 pairs so the shared-net finding is
+    //    retained (not truncated) and verified in canonical `(pair, polarity)` order.
+    {
+        let (mut s, usb, _, _) = usb_pair_fixture();
+        let b_n = add_net(&mut s, "B_N", 50_800_000);
+        let mut full = s.project().unwrap().clone();
+        let snapshot = crate::board::update::capture_source(&full).unwrap();
+        let retired_template = full.net_registry.record(usb.positive).unwrap().clone();
+        let chain_hops = crate::nets::MAX_RECORDS - full.net_registry.records.len();
+        let registry = Arc::make_mut(&mut full.net_registry);
+        let records = Arc::make_mut(&mut registry.records);
+        let mut prev = usb.positive;
+        for hop in 0..chain_hops {
+            let id = Uuid::from_u128(500_000 + hop as u128);
+            records.push(Record {
+                id,
+                generated_number: Some(100 + hop as u32),
+                state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Merged, successors: vec![prev] },
+                ..retired_template.clone()
+            });
+            prev = id;
+        }
+        let head = prev;
+        records.sort_by_key(|r| r.id);
+        assert_eq!(records.len(), crate::nets::MAX_RECORDS);
+        let pair_a = Pair { id: Uuid::from_u128(9001), positive: head, negative: usb.negative, name: "A".into(), state: PairState::Active {} };
+        let pair_b = Pair { id: Uuid::from_u128(9002), positive: usb.positive, negative: b_n, name: "B".into(), state: PairState::Active {} };
+        registry.pairs = Arc::new(vec![Arc::new(pair_a.clone()), Arc::new(pair_b.clone())]);
+        full.net_registry.validate_pairs().unwrap();
+
+        let mut job_session = Session::default();
+        job_session.open_snapshot(Arc::new(full));
+        let mut job = job_session.prepare_erc_job(&json!({})).unwrap();
+        let mut phase2_steps = 0usize;
+        let mut max_step_comparisons = 0usize;
+        loop {
+            let in_phase2 = job.progress().stage == "Checking differential pairs";
+            crate::nets::reset_record_lookup_comparisons();
+            let finished = job.step(1);
+            let comparisons = crate::nets::record_lookup_comparisons();
+            if in_phase2 {
+                phase2_steps += 1;
+                max_step_comparisons = max_step_comparisons.max(comparisons);
+                assert!(comparisons <= 26, "step {phase2_steps} exceeded 2 binary searches over 4,096 records: {comparisons}");
+            }
+            if finished {
+                break;
+            }
+            assert!(phase2_steps < 16_384, "job did not terminate within bounded phase-2 steps");
+        }
+        assert!(phase2_steps >= 2 * chain_hops, "expected 4,093-hop walk + backfill to yield per step, got {phase2_steps}");
+        assert!(max_step_comparisons > 0 && max_step_comparisons <= 26);
+        let job_report = job.take_report().unwrap();
+        let expected = run(job_session.project().unwrap(), job_session.revision());
+        assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&expected).unwrap());
+        let dp = job_report.differential_pair().unwrap();
+        assert_eq!(dp.findings.len(), 1);
+        assert_eq!(dp.shared_net_findings.len(), 1);
+        let shared = &dp.shared_net_findings[0];
+        assert_eq!((shared.net, shared.net_name.as_str()), (usb.positive, "USB_P"));
+        assert_eq!(
+            shared.pairs.iter().map(|m| (m.pair, m.pair_name.as_str(), m.polarity, m.member)).collect::<Vec<_>>(),
+            [(pair_a.id, "A", MemberPolarity::Positive, head), (pair_b.id, "B", MemberPolarity::Positive, usb.positive)]
+        );
+    }
 }

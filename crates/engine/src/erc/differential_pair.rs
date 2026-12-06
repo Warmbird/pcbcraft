@@ -2,8 +2,9 @@
 //!
 //! Pairs come strictly from `Project::net_registry.pairs` (stored positive and negative net
 //! identities), never from net-name suffixes. This rule reports declared pairs with a missing
-//! member net and explicit `pcbcraft-symbol/10` pin-polarity mismatches against a connected
-//! pair member net; pin polarity is never inferred from pin names.
+//! member net, explicit `pcbcraft-symbol/10` pin-polarity mismatches against a connected pair
+//! member net (pin polarity is never inferred from pin names), and live nets shared across
+//! multiple declared pairs.
 
 use crate::{
     Project,
@@ -208,6 +209,21 @@ struct MarkedPins {
     by_number: BTreeMap<String, (usize, DifferentialPolarity)>,
 }
 
+/// One resumable unique-successor continuation walk and cache backfill for a retired pair member.
+struct ContinuationWalk {
+    polarity: MemberPolarity,
+    member: Uuid,
+    current: Uuid,
+    path: Vec<Uuid>,
+    target: Option<Option<Uuid>>,
+}
+
+impl ContinuationWalk {
+    fn new(polarity: MemberPolarity, member: Uuid) -> Self {
+        Self { polarity, member, current: member, path: Vec::new(), target: None }
+    }
+}
+
 /// Resumable, bounded-batch differential-pair ERC evaluator over one immutable snapshot.
 /// Shared by synchronous [`check`] and incremental/off-thread [`super::CheckJob`].
 pub(super) struct CheckState {
@@ -217,6 +233,7 @@ pub(super) struct CheckState {
     /// Per-`SymbolDefinition` (keyed by immutable `Arc` address) index of `pcbcraft-symbol/10`
     /// terminals that declare explicit `differential_polarity`, mapped to pin index and polarity.
     pins_by_definition: BTreeMap<usize, MarkedPins>,
+    continuations: VecDeque<ContinuationWalk>,
     members: VecDeque<MemberScan>,
     appearances: appearances::Collector,
     /// Memoized merge/resolution continuation targets so converging chains are walked once.
@@ -242,6 +259,7 @@ impl CheckState {
             cursor: 0,
             resolver: PairMemberResolver::new(),
             pins_by_definition: BTreeMap::new(),
+            continuations: VecDeque::new(),
             members: VecDeque::new(),
             appearances: appearances::Collector::default(),
             current_net_cache: BTreeMap::new(),
@@ -264,7 +282,8 @@ impl CheckState {
         self.resolver.step_graph(project, budget)
     }
 
-    /// Charge each pair, member anchor, logical or definition pin, and appearance step to the budget.
+    /// Charge each pair, continuation hop/cache write, member anchor, logical or definition pin,
+    /// and appearance step to the budget.
     pub(super) fn step(&mut self, project: &Project, budget: usize) -> bool {
         let pairs = &project.net_registry.pairs;
         for _ in 0..budget.max(1) {
@@ -275,6 +294,14 @@ impl CheckState {
                 continue;
             }
             let index = self.order.as_ref().map_or(self.cursor, |indices| indices[self.cursor]);
+            if let Some(mut walk) = self.continuations.pop_front() {
+                if !self.step_continuation(project, &pairs[index], &mut walk) {
+                    self.continuations.push_front(walk);
+                } else if self.continuations.is_empty() && self.members.is_empty() {
+                    self.cursor += 1;
+                }
+                continue;
+            }
             if let Some(mut member) = self.members.pop_front() {
                 if !self.step_member(project, &pairs[index], &mut member) {
                     self.members.push_front(member);
@@ -294,7 +321,13 @@ impl CheckState {
             }
             for (side, net, status) in [(MemberPolarity::Positive, pair.positive, positive), (MemberPolarity::Negative, pair.negative, negative)] {
                 if pairs.len() >= 2 {
-                    self.record_shared_membership(project, pair, side, net, status);
+                    match status {
+                        PairMemberStatus::Active { .. } => self.record_shared_user(pair, side, net, net),
+                        PairMemberStatus::RetiredMerged | PairMemberStatus::RetiredResolution => {
+                            self.continuations.push_back(ContinuationWalk::new(side, net));
+                        }
+                        PairMemberStatus::RetiredRemoved | PairMemberStatus::Ambiguous | PairMemberStatus::Missing => {}
+                    }
                 }
                 if let PairMemberStatus::Active { network, generated_number } = status {
                     self.members.push_back(MemberScan {
@@ -309,7 +342,7 @@ impl CheckState {
                     });
                 }
             }
-            if self.members.is_empty() {
+            if self.continuations.is_empty() && self.members.is_empty() {
                 self.cursor += 1;
             }
         }
@@ -332,51 +365,45 @@ impl CheckState {
         self.shared_users.is_empty()
     }
 
-    /// Record one pair member's resolved current net so nets shared across distinct pairs can be
-    /// reported in canonical `(net, pair, polarity)` order.
-    fn record_shared_membership(
-        &mut self,
-        project: &Project,
-        pair: &crate::nets::Pair,
-        polarity: MemberPolarity,
-        member: Uuid,
-        status: PairMemberStatus,
-    ) {
-        let current = match status {
-            PairMemberStatus::Active { .. } => Some(member),
-            PairMemberStatus::RetiredMerged | PairMemberStatus::RetiredResolution => self.follow_current_net(project, member),
-            PairMemberStatus::RetiredRemoved | PairMemberStatus::Ambiguous | PairMemberStatus::Missing => None,
-        };
-        if let Some(net) = current {
-            self.shared_users.entry(net).or_default().push(PairMembership { pair: pair.id, pair_name: pair.name.clone(), polarity, member });
-        }
+    /// Record one pair member under its resolved current net in canonical `(pair.id, polarity)` order.
+    fn record_shared_user(&mut self, pair: &crate::nets::Pair, polarity: MemberPolarity, member: Uuid, current: Uuid) {
+        self.shared_users.entry(current).or_default().push(PairMembership { pair: pair.id, pair_name: pair.name.clone(), polarity, member });
     }
 
-    /// Follow unique merge or ambiguity-resolution successors to an active record.
-    /// Caches traversed identities so converging chains are walked only once.
-    /// A missing or removed retirement, split, or cycle has no target.
-    fn follow_current_net(&mut self, project: &Project, member: Uuid) -> Option<Uuid> {
-        let mut net = member;
-        let mut path = Vec::new();
-        let target = loop {
-            if let Some(&target) = self.current_net_cache.get(&net) {
-                break target;
+    /// Advance one unique-successor continuation hop or one cache backfill update for a retired
+    /// pair member; returns `true` when this walk has finished and recorded any live target.
+    fn step_continuation(&mut self, project: &Project, pair: &crate::nets::Pair, walk: &mut ContinuationWalk) -> bool {
+        if let Some(target) = walk.target {
+            if let Some(visited) = walk.path.pop() {
+                self.current_net_cache.insert(visited, target);
+                return false;
             }
-            // Mark an unfinished identity unresolved to also stop cycles.
-            self.current_net_cache.insert(net, None);
-            path.push(net);
-            match project.net_registry.record(net).map(|record| &record.state) {
-                Some(State::Active {}) => break Some(net),
-                Some(State::Retired { reason: Retirement::Merged | Retirement::Resolution, successors, .. }) if successors.len() == 1 => {
-                    net = successors[0];
-                }
-                _ => break None,
+            if let Some(net) = target {
+                self.record_shared_user(pair, walk.polarity, walk.member, net);
             }
-        };
-        for visited in path {
-            self.current_net_cache.insert(visited, target);
+            return true;
         }
-        target
+        if let Some(&target) = self.current_net_cache.get(&walk.current) {
+            walk.target = Some(target);
+            if walk.path.is_empty() {
+                if let Some(net) = target {
+                    self.record_shared_user(pair, walk.polarity, walk.member, net);
+                }
+                return true;
+            }
+            return false;
+        }
+        // Mark an unfinished identity unresolved to also stop cycles.
+        self.current_net_cache.insert(walk.current, None);
+        walk.path.push(walk.current);
+        match project.net_registry.record(walk.current).map(|record| &record.state) {
+            Some(State::Active {}) => walk.target = Some(Some(walk.current)),
+            Some(State::Retired { reason: Retirement::Merged | Retirement::Resolution, successors, .. }) if successors.len() == 1 => {
+                walk.current = successors[0];
+            }
+            _ => walk.target = Some(None),
+        }
+        false
     }
 
     /// Gather one anchor, extend one shared definition index, or consume one canonical terminal.

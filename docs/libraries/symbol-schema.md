@@ -142,7 +142,7 @@ independently. Project/56 remains readable for older projects that combine them.
 
 A version-10 terminal can declare `"differential_polarity": "positive"` or
 `"differential_polarity": "negative"`. Omit the field for an unmarked terminal;
-`null` is not valid, and versions 1–8 refuse the field. All appearances of a
+`null` is not valid, and versions 1–9 refuse the field. All appearances of a
 logical terminal share the same declaration, including in inactive units.
 
 Polarity is preserved in pinned project copies and in editable
