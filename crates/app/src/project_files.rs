@@ -11,10 +11,7 @@ use std::{
 use inspection::Finished;
 #[cfg(target_arch = "wasm32")]
 use pcbcraft_engine::persistence::Encoding;
-use pcbcraft_engine::{
-    Project, Session,
-    persistence::{Documents, ENTRY_POINT, document_format, project_board_path},
-};
+use pcbcraft_engine::{Project, Session};
 
 /// Desktop working folders and portable archives use the same split documents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,36 +42,6 @@ fn pick_if_import_active(cancelled: &std::sync::atomic::AtomicBool, pick: impl F
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) { None } else { pick() }
 }
 
-/// Keep exact unaffected bytes by comparing the snapshots' current encodings and looking up
-/// the corresponding source path. Upgrade managed document headers on Save even when
-/// their authored data is unchanged.
-fn retain_unchanged_documents(
-    documents: &mut Documents,
-    canonical: &Documents,
-    original: &Documents,
-    old_board: Option<&str>,
-    new_board: Option<&str>,
-) -> Result<(), String> {
-    let canonical_board = project_board_path(&canonical[ENTRY_POINT])?;
-    for (path, bytes) in documents {
-        let is_board = Some(path.as_str()) == new_board;
-        let (comparison, source) =
-            if is_board { (canonical_board.as_deref().unwrap_or(path), old_board.unwrap_or(path)) } else { (path.as_str(), path.as_str()) };
-        if canonical.get(comparison) == Some(bytes)
-            && let Some(retained) = original.get(source)
-        {
-            if bytes == retained {
-                continue;
-            }
-            let managed = is_board || path == ENTRY_POINT || path.starts_with("sheets/") || path.ends_with("/instances.json");
-            if !managed || document_format(retained).is_some_and(|format| document_format(bytes).as_deref() == Some(format.as_str())) {
-                bytes.clone_from(retained);
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Build a current-layout metal-base project for the desktop and browser save tests.
 #[cfg(test)]
 fn metal_base_test_snapshot() -> Arc<Project> {
@@ -89,7 +56,6 @@ fn metal_base_test_snapshot() -> Arc<Project> {
     let snapshot = session.snapshot().unwrap();
     Arc::new(snapshot.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap())
 }
-
 /// Suggest a file name, without extension, for a project's first desktop save or a browser
 /// download. Characters that can't appear in a file name on common desktops become `-`; a name
 /// with nothing left suggests `project`.
