@@ -1103,7 +1103,11 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     ] {
         let error = call(&mut h, command, params).unwrap_err();
         assert_eq!(error.code(), "unavailable");
-        assert!(error.message().starts_with("Finish the current dialog or file operation"), "{command}: {error}");
+        assert_eq!(
+            error.message(),
+            format!("The Electrical rules check dialog is open in window 0; close it (`erc_report:close`) or finish it before running `{command}`"),
+            "{command}"
+        );
         assert!(Arc::ptr_eq(&before_refusals, &h.state().session.snapshot().unwrap()));
         assert_eq!(h.state().session.revision(), shown.revision);
         assert_eq!(h.state().session.inspect(), inspected_before_refusals, "{command}: modal refusal must not alter history");
@@ -1144,7 +1148,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     h.state_mut().dialog = Dialog::About;
     let error = call(&mut h, erc::REPORT, json!({})).unwrap_err();
     assert_eq!(error.code(), "unavailable");
-    assert!(error.message().starts_with("Finish the current dialog or file operation"), "{error}");
+    assert!(error.message().starts_with("The About PCBCraft dialog is open in window 0;"), "{error}");
     assert!(Arc::ptr_eq(&before_about, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), rev_before_about);
     assert_eq!(h.state().session.inspect(), inspected_before_about);
