@@ -5396,12 +5396,9 @@ impl Session {
         }
         if check_copper_geometry
             && id != board::teardrop::EDIT_TEARDROPS
-            // Unroute, gloss, retrace, clip, loop-removal/dry-run add_tracks, and merge cannot
-            // regenerate teardrops or report intent loss in preview. Refuse them before planning.
+            // Unroute, gloss, retrace, clip, and merge cannot regenerate teardrops or report
+            // intent loss in preview. Refuse them before planning.
             && (matches!(id, MERGE_TRACKS | GLOSS_TRACKS | RETRACE_TRACKS | CLIP_DANGLING_TRACKS | UNROUTE_CONNECTION)
-                || (id == ADD_TRACKS
-                    && (params.get("remove_loops").and_then(Value::as_bool) == Some(true)
-                        || params.get("dry_run").and_then(Value::as_bool) == Some(true)))
                 || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {

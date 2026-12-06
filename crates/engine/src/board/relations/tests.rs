@@ -1780,6 +1780,16 @@ fn a_eco_compat_exact_base_command_contracts() {
         let mut now = current["commands"][name].clone();
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            crate::ADD_TRACKS => {
+                assert!(props.remove("dry_run").is_some());
+                assert!(props.remove("remove_loops").is_some());
+            }
+            crate::board::arc::SET_ARCS => {
+                let item_props = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["connected_to_pad", "geometry_error", "net", "net_id", "net_status"] {
+                    assert!(item_props.remove(field).is_some());
+                }
+            }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
             }

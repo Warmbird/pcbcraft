@@ -2880,13 +2880,13 @@ mod copper_tests {
             })
             .expect("preview completes");
         assert_eq!(preview["result"]["gloss_tracks"]["changed"], json!(true));
-        assert_eq!(*preview_authority.0.lock().unwrap(), RequestDecision::Pending);
+        assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.revision(), revision);
 
         let (req, reply, lost_authority) = request(&app, make_body(revision, false));
         app.start_remote_copper(&ctx, req, false);
-        *lost_authority.0.lock().unwrap() = RequestDecision::Committing;
+        *lost_authority.decision.lock().unwrap() = RequestDecision::Committing;
         let refused = (0..500)
             .find_map(|_| {
                 app.poll_remote_copper(&ctx);
@@ -2907,7 +2907,7 @@ mod copper_tests {
             })
             .expect("live-grant apply completes");
         assert_eq!(applied["result"]["revision"], json!(revision + 1), "{applied}");
-        assert_eq!(*live_authority.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
         assert_eq!(app.session.revision(), revision + 1);
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
         app.session.apply("edit.undo", &Value::Null).unwrap();
@@ -3090,14 +3090,14 @@ mod copper_tests {
         assert_eq!(preview["result"]["loop_removal"]["dry_run"], json!(true));
         assert_eq!(preview["result"]["loop_removal"]["changed"], json!(true));
         assert_eq!(preview["result"]["loop_removal"]["removed_tracks"], json!(old_tracks));
-        assert_eq!(*preview_authority.0.lock().unwrap(), RequestDecision::Pending);
+        assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.revision(), revision);
 
         // Lost commit grant before publication cancels without mutating tracks or undo history.
         let (req, reply, lost_authority) = request(&app, make_body(revision, false));
         app.start_remote_copper(&ctx, req, false);
-        *lost_authority.0.lock().unwrap() = RequestDecision::Committing;
+        *lost_authority.decision.lock().unwrap() = RequestDecision::Committing;
         let refused = (0..500)
             .find_map(|_| {
                 app.poll_remote_copper(&ctx);
@@ -3122,7 +3122,7 @@ mod copper_tests {
         assert_eq!(applied["result"]["loop_removal"]["dry_run"], json!(false));
         assert_eq!(applied["result"]["loop_removal"]["changed"], json!(true));
         assert_eq!(applied["result"]["loop_removal"]["removed_tracks"], json!(old_tracks));
-        assert_eq!(*live_authority.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
         assert_eq!(app.session.revision(), revision + 1);
         app.session.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
