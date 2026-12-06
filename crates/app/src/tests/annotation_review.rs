@@ -291,18 +291,14 @@ fn annotate_options_renumber_and_sheet_numbering_apply_as_one_undo_step() {
     click(&mut h, "Sheet numbering");
     let start_label = format!("Start number for {}", sheets.other);
     let suffix_label = format!("Designator suffix for {}", sheets.other);
-    h.get_by_label(&start_label).click();
-    h.run();
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num3);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
+    click(&mut h, &start_label);
+    h.get_by_label(&start_label).type_text("300");
     h.run();
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
     h.get_by_label("Settings changed. Preview again before annotating.");
 
-    h.get_by_label(&suffix_label).click();
-    h.run();
-    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::B);
+    click(&mut h, &suffix_label);
+    h.get_by_label(&suffix_label).type_text("B");
     h.run();
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
 
@@ -329,19 +325,18 @@ fn annotate_invalid_start_and_start_collision_block_apply() {
     open(&mut h);
     click(&mut h, "Sheet numbering");
     let start_label = format!("Start number for {}", sheets.shown);
-    h.get_by_label(&start_label).click();
-    h.run();
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
+    click(&mut h, &start_label);
+    h.get_by_label(&start_label).type_text("0");
     h.run();
     click(&mut h, "Preview again");
     h.get_by_label(&format!("Enter a positive whole-number start for {}.", sheets.shown));
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
 
     // Replacing 0 with 1 collides with kept R1 on the shown sheet while renumber is off.
-    h.get_by_label(&start_label).click();
-    h.run();
+    click(&mut h, &start_label);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
     h.key_press(Key::Backspace);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num1);
+    h.get_by_label(&start_label).type_text("1");
     h.run();
     click(&mut h, "Preview again");
     h.get_by_label(&format!("{}: the requested start would use R1, which is already reserved.", sheets.shown));
@@ -384,17 +379,11 @@ fn annotation_dialog_saves_ranges_and_protects_the_unsaved_draft() {
     click(&mut h, "Close");
     click(&mut h, "Keep editing");
     for (label, value) in [("First number", "100"), ("Last number", "199")] {
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).scroll_to_me();
+        h.run();
         h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).click();
         h.run();
-        for ch in value.chars() {
-            let key = match ch {
-                '0' => Key::Num0,
-                '1' => Key::Num1,
-                '9' => Key::Num9,
-                _ => unreachable!(),
-            };
-            h.key_press_modifiers(egui::Modifiers::NONE, key);
-        }
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).type_text(value);
         h.run();
     }
     click(&mut h, "Save sheet ranges");
@@ -410,9 +399,8 @@ fn annotation_dialog_saves_ranges_and_protects_the_unsaved_draft() {
 fn annotation_dialog_displays_each_overlapping_prefix_and_its_bounds() {
     let (mut h, _) = fixture();
     let session = &mut h.state_mut().session;
-    let mut sheet_ids = session.project().unwrap().sheets().map(|s| s.target.id());
-    let root = sheet_ids.next().unwrap();
-    let peer = sheet_ids.next().unwrap();
+    let sheet_ids: Vec<_> = session.project().unwrap().sheets().map(|s| s.target.id()).collect();
+    let (root, peer) = (sheet_ids[0], sheet_ids[1]);
     session.apply("sheet.rename", &json!({"sheet":root,"name":"First","expected_revision":session.revision()})).unwrap();
     session.apply("sheet.rename", &json!({"sheet":peer,"name":"Second","expected_revision":session.revision()})).unwrap();
     for (sheet, c, r) in [(root, 100, 200), (peer, 105, 205)] {

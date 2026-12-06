@@ -559,7 +559,7 @@ fn range_exhaustion_and_current_sheet_format_are_atomic() {
 }
 
 /// Create a high internal number through placement, then remove the temporary range.
-fn range_free_near_reference_ceiling(last_slot_taken: bool) -> (Session, Uuid, u64) {
+fn range_free_near_reference_ceiling(last_slot_taken: bool) -> (Session, Uuid, String) {
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
     let sheet = session.project().unwrap().sheet_target().id();
