@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub mod boundary_direction;
+pub mod child_sheet_names;
 pub mod conflict_table;
 pub mod hierarchy_pairing;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
@@ -50,8 +51,11 @@ pub const HIERARCHY_PAIRING: Rule =
 /// boundary's direction, judged through the pin-type conflict table.
 pub const BOUNDARY_DIRECTION: Rule = Rule { id: "boundary_direction", title: "Hierarchy boundary direction", evaluate: boundary_direction_rule };
 
+/// The duplicate child sheet name rule: two child sheets of one parent with the same name.
+pub const CHILD_SHEET_NAMES: Rule = Rule { id: "child_sheet_names", title: "Duplicate child sheet names", evaluate: child_sheet_names_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, HIERARCHY_PAIRING, BOUNDARY_DIRECTION];
+static RULES: &[Rule] = &[NO_CONNECT, HIERARCHY_PAIRING, BOUNDARY_DIRECTION, CHILD_SHEET_NAMES];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -73,6 +77,11 @@ fn boundary_direction_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::BoundaryDirection(boundary_direction::check(project, revision))
 }
 
+/// Evaluate child sheets that share a name under one parent sheet.
+fn child_sheet_names_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::ChildSheetNames(child_sheet_names::check(project, revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +92,8 @@ pub enum RuleResult {
     HierarchyPairing(hierarchy_pairing::Report),
     /// Hierarchy boundary direction findings.
     BoundaryDirection(boundary_direction::Report),
+    /// Duplicate child sheet name findings.
+    ChildSheetNames(child_sheet_names::Report),
 }
 
 impl RuleResult {
@@ -92,6 +103,7 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::HierarchyPairing(report) => report.total_findings,
             Self::BoundaryDirection(report) => report.total_findings,
+            Self::ChildSheetNames(report) => report.total_findings,
         }
     }
 
@@ -101,6 +113,7 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.truncated,
             Self::HierarchyPairing(report) => report.truncated,
             Self::BoundaryDirection(report) => report.truncated,
+            Self::ChildSheetNames(report) => report.truncated,
         }
     }
 
@@ -108,7 +121,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::HierarchyPairing(_) | Self::BoundaryDirection(_) => None,
+            Self::HierarchyPairing(_) | Self::BoundaryDirection(_) | Self::ChildSheetNames(_) => None,
         }
     }
 
@@ -116,7 +129,7 @@ impl RuleResult {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         match self {
             Self::HierarchyPairing(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BoundaryDirection(_) => None,
+            Self::NoConnectCheck(_) | Self::BoundaryDirection(_) | Self::ChildSheetNames(_) => None,
         }
     }
 
@@ -124,7 +137,15 @@ impl RuleResult {
     pub fn boundary_direction(&self) -> Option<&boundary_direction::Report> {
         match self {
             Self::BoundaryDirection(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) => None,
+            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::ChildSheetNames(_) => None,
+        }
+    }
+
+    /// This result as the duplicate child sheet name report, when it is that rule's result.
+    pub fn child_sheet_names(&self) -> Option<&child_sheet_names::Report> {
+        match self {
+            Self::ChildSheetNames(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::BoundaryDirection(_) => None,
         }
     }
 }
@@ -179,6 +200,11 @@ impl Report {
     /// The boundary direction rule's report, which the schematic findings list navigates.
     pub fn boundary_direction(&self) -> Option<&boundary_direction::Report> {
         self.rules.iter().find_map(|run| run.result.boundary_direction())
+    }
+
+    /// The duplicate child sheet name rule's report, which the schematic findings list navigates.
+    pub fn child_sheet_names(&self) -> Option<&child_sheet_names::Report> {
+        self.rules.iter().find_map(|run| run.result.child_sheet_names())
     }
 }
 

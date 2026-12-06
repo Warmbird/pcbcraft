@@ -370,7 +370,7 @@ fn sheet_path_for(id: Uuid, names: &BTreeMap<Uuid, &str>, parents: &BTreeMap<Uui
 }
 
 /// `Parent/Child/...` path of each sheet, guarding against cycles with a visited set.
-fn sheet_paths(project: &Project) -> BTreeMap<Uuid, Arc<str>> {
+pub(super) fn sheet_paths(project: &Project) -> BTreeMap<Uuid, Arc<str>> {
     let names: BTreeMap<Uuid, &str> = project.sheets.iter().map(|sheet| (sheet.sheet_id, sheet.sheet_name.as_str())).collect();
     let parents: BTreeMap<Uuid, Uuid> =
         project.sheets.iter().flat_map(|sheet| sheet.subsheets.iter().map(move |block| (block.child, sheet.sheet_id))).collect();

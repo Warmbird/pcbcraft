@@ -172,10 +172,10 @@ netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry covering
-no-connect/open-endpoint checks, hierarchy sheet pin / child label pairing, and pin-vs-sheet-boundary
-direction checks using the default [ERC pin-type conflict table](../erc-pin-conflict-table.md);
-remaining per-net type-conflict/power-driver rules and incremental scheduling remain
-with #47/#245/#243.
+no-connect/open-endpoint checks, hierarchy sheet pin / child label pairing, pin-vs-sheet-boundary
+direction checks using the default [ERC pin-type conflict table](../erc-pin-conflict-table.md), and
+duplicate child sheet names under one parent; remaining per-net type-conflict/power-driver rules
+and incremental scheduling remain with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.

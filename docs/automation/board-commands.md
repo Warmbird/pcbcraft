@@ -222,6 +222,13 @@ The registered rules are:
   the part reference and terminal, and the positions of the pin and of the
   sheet pin or label; capped at 256 detailed findings with exact
   `total_findings` and `truncated`.
+- `child_sheet_names`: result `{"child_sheet_names": ...}`, reporting one
+  `duplicate_child_sheet_name` error per name (compared without case) that two
+  or more child sheets of one parent share, naming the parent sheet and its
+  path, the name, and every child sheet with its sheet symbol and position on
+  the parent; capped at 256 detailed findings with exact `total_findings` and
+  `truncated`. Sheet commands keep names unique, so this only reports
+  documents built another way.
 
 Two runs on one revision return identical bytes.
 

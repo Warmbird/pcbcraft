@@ -970,7 +970,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Hierarchy sheet pin and child label pairing · Hierarchy boundary direction"
+        "Revision {revision} · No-connect and unconnected pins · Hierarchy sheet pin and child label pairing · Hierarchy boundary direction · Duplicate child sheet names"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1418,4 +1418,53 @@ fn erc_dialog_lists_boundary_direction_findings_and_navigates_to_pin() {
     expected_camera.center_on(from_at);
     assert_eq!(h.state().views.active.camera.center(), expected_camera.center(), "Show centers on the conflicting pin");
     assert_ne!(h.state().views.active.camera.center(), to_at);
+}
+
+/// Duplicate child sheet name findings appear in the ERC dialog with the shared name, parent path
+/// and count, without a Remove marker button, and Show opens the parent sheet centered on the
+/// first duplicate child's sheet symbol.
+#[test]
+fn erc_dialog_lists_child_sheet_name_findings_and_navigates_to_first_sheet_symbol() {
+    use pcbcraft_engine::{erc, hierarchy::CREATE_CHILD};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    app.run(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Power", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": app.session.revision()}));
+    let power = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    app.run(
+        CREATE_CHILD,
+        &json!({"sheet": main.id(), "name": "Power2", "x_nm": 152_400_000, "y_nm": 50_800_000, "expected_revision": app.session.revision()}),
+    );
+    let second = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Power2").unwrap().target;
+    let (first_at, second_at) = {
+        let blocks = app.session.project().unwrap().for_sheet(main).unwrap().sheet_symbols().to_vec();
+        (blocks[0].at, blocks[1].at)
+    };
+    let duplicate = erc::child_sheet_names::with_sheet_name_for_test(app.session.project().unwrap(), second, "POWER").unwrap();
+    app.session.open_snapshot(duplicate);
+    app.views.sync(&app.session);
+    app.views.active.open_document(crate::editor_view::DocumentTarget::Sheet(power), &app.session);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("Power under Main (2 sheets) · Child sheets share a name");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show Power under Main (2 sheets)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(main)));
+    let rect = h.state().views.active.camera.schematic_rect().unwrap();
+    assert!(rect.contains(h.state().views.active.camera.screen(first_at, rect)), "Show reveals the first duplicate child's sheet symbol");
+
+    // Re-running Show once Main's viewport geometry has settled centers directly on the first child's sheet symbol.
+    open_erc(&mut h);
+    click(&mut h, "Show Power under Main (2 sheets)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let mut expected_camera = h.state().views.active.camera.clone();
+    expected_camera.center_on(first_at);
+    assert_eq!(h.state().views.active.camera.center(), expected_camera.center(), "Show centers on the first duplicate child's sheet symbol");
+    assert_ne!(h.state().views.active.camera.center(), second_at);
 }

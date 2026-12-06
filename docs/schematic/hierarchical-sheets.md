@@ -32,8 +32,9 @@ hovering, or **Properties…** in its context menu) update the parent pin's name
 and direction without changing its identity. Input, bidirectional and passive
 pins occupy the left edge; output and tri-state pins occupy the right. **Analyze → ERC**
 (`schematic.run_erc`) checks that every sheet pin has a matching child label,
-every hierarchical label has a matching parent sheet pin, and pins wired on
-either side of a sheet boundary do not conflict with the boundary's direction.
+every hierarchical label has a matching parent sheet pin, pins wired on
+either side of a sheet boundary do not conflict with the boundary's direction,
+and sibling child sheets under one parent have distinct names.
 Up to 64 labels fit on a sheet, with stable slots so removing one does not move
 neighboring pins.
 

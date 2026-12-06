@@ -493,6 +493,8 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][1]["total_findings"], 0);
     assert_eq!(ran["erc_report"]["rules"][2]["rule"], "boundary_direction");
     assert_eq!(ran["erc_report"]["rules"][2]["total_findings"], 0);
+    assert_eq!(ran["erc_report"]["rules"][3]["rule"], "child_sheet_names");
+    assert_eq!(ran["erc_report"]["rules"][3]["total_findings"], 0);
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
@@ -618,6 +620,51 @@ fn erc_commands_report_boundary_direction_findings_through_mcp() {
     assert_eq!(finding["terminal"], "1");
     assert_eq!(finding["pin"]["sheet"], json!(child));
     assert_eq!(finding["boundary"]["sheet"], json!(child));
+}
+
+/// Duplicate child sheet name findings are returned through the shared `schematic.run_erc` and
+/// `schematic.erc_report` MCP commands without editing the project.
+#[test]
+fn erc_commands_report_child_sheet_name_findings_through_mcp() {
+    use pcbcraft_engine::{erc, hierarchy::CREATE_CHILD};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Power", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let first = s.project().unwrap().sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    s.apply(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Power2", "x_nm": 101_600_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let second = s.project().unwrap().sheets().find(|sheet| sheet.name == "Power2").unwrap().target;
+    let blocks = s.project().unwrap().for_sheet(main).unwrap().sheet_symbols().to_vec();
+    let duplicate = erc::child_sheet_names::with_sheet_name_for_test(s.project().unwrap(), second, "POWER").unwrap();
+    s.open_snapshot(duplicate);
+
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": {}, "inspect": false})).unwrap()
+    };
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = call(&mut s, erc::RUN);
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    assert_eq!(ran["erc_report"]["rules"][3]["rule"], "child_sheet_names");
+    assert_eq!(ran["erc_report"]["rules"][3]["total_findings"], 1);
+    assert_eq!(ran["erc_report"]["rules"][3]["truncated"], false);
+    let finding = &ran["erc_report"]["rules"][3]["result"]["child_sheet_names"]["findings"][0];
+    assert_eq!(finding["rule"], erc::child_sheet_names::DUPLICATE_CHILD_SHEET_NAME);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["name"], "Power");
+    assert_eq!(finding["parent"], json!(main));
+    assert_eq!(finding["parent_path"], "Main");
+    assert_eq!(finding["key"], format!("{}/{}/power", erc::child_sheet_names::DUPLICATE_CHILD_SHEET_NAME, main.id()));
+    let children = finding["children"].as_array().unwrap();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0]["sheet"], json!(first));
+    assert_eq!(children[0]["name"], "Power");
+    assert_eq!(children[0]["sheet_symbol"], format!("sheet-symbol-{}", blocks[0].id));
+    assert_eq!(children[1]["sheet"], json!(second));
+    assert_eq!(children[1]["name"], "POWER");
+    assert_eq!(children[1]["sheet_symbol"], format!("sheet-symbol-{}", blocks[1].id));
 }
 
 /// Replacing the open project over MCP via `project.new` or `project.import_kicad_schematic`

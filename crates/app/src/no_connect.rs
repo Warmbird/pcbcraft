@@ -270,6 +270,7 @@ fn rule_label(rule: &str) -> &'static str {
         erc::hierarchy_pairing::UNMATCHED_SHEET_PIN => "Sheet pin has no matching child label",
         erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL => "Hierarchical label has no matching sheet pin",
         erc::boundary_direction::BOUNDARY_DIRECTION_CONFLICT => "Pin conflicts with sheet boundary direction",
+        erc::child_sheet_names::DUPLICATE_CHILD_SHEET_NAME => "Child sheets share a name",
         _ => "Unconnected pin",
     }
 }
@@ -357,6 +358,26 @@ impl PcbApp {
             .collect()
     }
 
+    /// Convert duplicate child sheet name findings into navigable rows naming the name and parent
+    /// path; Show goes to the first duplicate child's sheet symbol on the parent sheet.
+    fn child_sheet_name_rows(report: &erc::child_sheet_names::Report) -> Vec<Row> {
+        report
+            .findings
+            .iter()
+            .map(|finding| {
+                let label = format!("{} under {} ({} sheets)", finding.name, finding.parent_path, finding.children.len());
+                let summary = format!("{label} · {}", rule_label(finding.rule));
+                let positions = finding
+                    .children
+                    .first()
+                    .map(|child| Navigation { sheet: finding.parent, selection: Selection::default(), at: child.at })
+                    .into_iter()
+                    .collect();
+                Row { target: None, label, summary, positions, issue: Some(finding.rule) }
+            })
+            .collect()
+    }
+
     /// Build all display rows for one ERC report in registry order.
     fn erc_rows(&self, report: &erc::Report) -> Vec<Row> {
         let mut rows = report.no_connect().map(|report| self.no_connect_rows(report)).unwrap_or_default();
@@ -365,6 +386,9 @@ impl PcbApp {
         }
         if let Some(boundary) = report.boundary_direction() {
             rows.extend(Self::boundary_direction_rows(boundary));
+        }
+        if let Some(names) = report.child_sheet_names() {
+            rows.extend(Self::child_sheet_name_rows(names));
         }
         rows
     }
@@ -429,6 +453,7 @@ impl PcbApp {
         let no_connect = current_report.and_then(|report| report.no_connect());
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
         let boundary = current_report.and_then(|report| report.boundary_direction());
+        let child_names = current_report.and_then(|report| report.child_sheet_names());
         let snapshot = self.session.snapshot();
         let rows: &[Row] = match current_report {
             Some(ran_report) => {
@@ -484,7 +509,8 @@ impl PcbApp {
                 let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + pairing.map_or(0, |report| report.findings.len())
-                    + boundary.map_or(0, |report| report.findings.len());
+                    + boundary.map_or(0, |report| report.findings.len())
+                    + child_names.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             let count = rows.len();
