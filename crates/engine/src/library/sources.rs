@@ -96,6 +96,22 @@ pub(super) fn same_saved_symbol(a: &SymbolDefinition, b: &SymbolDefinition, comp
 }
 
 fn same_symbol_header(a: &SymbolDefinition, b: &SymbolDefinition, compare_provenance: bool) -> bool {
+    let SymbolDefinition {
+        provenance: _,
+        library: _,
+        id: _,
+        name: _,
+        revision: _,
+        format_version: _,
+        behavior: _,
+        defaults: _,
+        category: _,
+        source: _,
+        reference_prefix: _,
+        value: _,
+        pins: _,
+        units: _,
+    } = a;
     (!compare_provenance || a.provenance == b.provenance)
         && a.library == b.library
         && a.format() == b.format()
@@ -107,6 +123,7 @@ fn same_symbol_header(a: &SymbolDefinition, b: &SymbolDefinition, compare_proven
         && a.behavior == b.behavior
         && a.defaults == b.defaults
         && a.category == b.category
+        && a.source == b.source
 }
 
 fn same_saved_terminal(a: &crate::schematic::PinDefinition, b: &crate::schematic::PinDefinition) -> bool {

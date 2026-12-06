@@ -481,11 +481,13 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], mete
 }
 
 /// Require structural and semantic equality aside from the revision, name and default value.
+/// Attribution, including the symbol's own `source`, must also match.
 /// Even a default change leaves the instance's already-authored value alone.
 async fn same_symbol_structure_cooperative(old: &SymbolDefinition, next: &SymbolDefinition, meter: &WorkMeter) -> bool {
     meter.charge(1).await;
     if old.format_version != next.format_version
         || old.provenance != next.provenance
+        || old.source != next.source
         || old.behavior != next.behavior
         || old.defaults != next.defaults
         || old.category != next.category

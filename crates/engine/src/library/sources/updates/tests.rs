@@ -1058,6 +1058,7 @@ fn append_filler_symbols(project: &mut Project, template: &crate::SymbolDefiniti
             behavior: template.behavior.clone(),
             defaults: template.defaults.clone(),
             category: template.category.clone(),
+            source: template.source.clone(),
             reference_prefix: template.reference_prefix.clone(),
             value: template.value.clone(),
             pins: template.pins.clone(),
