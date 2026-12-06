@@ -5,6 +5,12 @@ use crate::{CommandError, Project, SWAP_UNITS, Session, SymbolPlacement, part_gr
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Swap Units has no relation review, so it cannot accept a relation loss or remap.
+const WOULD_LOSE: &str = "Swap Units would lose board relation references. \
+    Delete the relations listed in the details, swap the units, then add them again.";
+const REMAP_REQUIRED: &str = "Swap Units changes references that board relations pin. \
+    Delete the relations listed in the details, swap the units, then add them again.";
+
 /// A component address embeds the number in a string, so JSON Schema's `maximum` cannot bound it.
 /// Accept shorter positive decimals, or full-width decimals whose first differing digit is smaller.
 fn component_pattern() -> String {
@@ -148,8 +154,11 @@ impl Session {
                 revision: self.revision,
                 history_root_revision: self.history_root_revision,
                 update_plan: None,
+                relation_stage: self.relation_stage,
+                relation_capture: None,
                 setup_preview: None,
                 annotation_preview: None,
+                erc: None,
                 defer_net_reconciliation: self.defer_net_reconciliation,
                 observer: None,
             },
@@ -227,7 +236,15 @@ impl Session {
         ];
         let changes: Vec<_> = moves.iter().map(Move::report).collect();
         let (candidate, terminals) = transfer_drawings(before, &moves);
-        let (candidate, highest) = self.prepare_change_with_nets(candidate, |next, _| next.rekey_nets(before, &terminals, "Swap Units"))?;
+        let (candidate, highest) = Session::prepare_change_from_snapshot(
+            self.project.as_ref(),
+            self.revision,
+            self.defer_net_reconciliation,
+            self.relation_stage,
+            candidate,
+            |next, _| next.rekey_nets(before, &terminals, "Swap Units"),
+            |disclosure| disclosure.refuse_decisions(WOULD_LOSE, REMAP_REQUIRED),
+        )?;
         Ok((candidate, highest, changes))
     }
 }

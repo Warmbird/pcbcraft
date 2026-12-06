@@ -260,14 +260,20 @@ impl Project {
 }
 
 /// Authored schematic geometry takes a sheet target; portable text preparation is independent
-/// of any project/sheet. Logical no-connect intent, project-wide unit swaps, the project-wide
-/// symbol overlap check, sheet lifecycle and board setup remain project operations; their targets
-/// do not depend on the current sheet projection.
+/// of any project/sheet. Logical no-connect intent, ERC, project-wide unit swaps, the symbol
+/// overlap check, sheet lifecycle and board setup remain project operations; none depends on the
+/// current sheet projection.
 pub fn scoped_command(id: &str) -> bool {
     (id.starts_with("schematic.")
         && !matches!(
             id,
-            crate::clipboard_text::LABELS | crate::no_connect::SET | crate::no_connect::CHECK | crate::SWAP_UNITS | crate::schematic::overlaps::CHECK
+            crate::clipboard_text::LABELS
+                | crate::no_connect::SET
+                | crate::no_connect::CHECK
+                | crate::erc::RUN
+                | crate::erc::REPORT
+                | crate::SWAP_UNITS
+                | crate::schematic::overlaps::CHECK
         ))
         || id == PLACE_FOOTPRINT
 }
@@ -292,6 +298,7 @@ impl Session {
             revision: self.revision,
             history_root_revision: self.history_root_revision,
             defer_net_reconciliation: true,
+            relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
         };
         transaction.apply_inner(id, params)?;
