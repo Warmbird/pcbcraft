@@ -803,6 +803,30 @@ impl CopperEditJob {
         Ok(())
     }
 
+    /// Take the loop-removal report (or synthesize the empty/added-only report when
+    /// `remove_loops` or `dry_run` was requested without running the planner).
+    fn take_loop_removal_report(&mut self, candidate: Option<&Project>) -> (Option<LoopRemovalReport>, bool) {
+        let (remove_loops, mut dry_run) = add_tracks_loop_flags(self.command, &self.params);
+        if matches!(self.command, MERGE_TRACKS | GLOSS_TRACKS) {
+            dry_run = self.params["dry_run"].as_bool().unwrap_or(false);
+        }
+        let loop_removal = self.loop_removal.take().or_else(|| {
+            if self.command == ADD_TRACKS && (remove_loops || dry_run) {
+                Some(match candidate {
+                    Some(project) => {
+                        let added_tracks = project.board.tracks.iter().filter(|t| self.added.contains(&t.id)).map(|t| t.id).collect();
+                        let added_vias = project.board.vias.iter().filter(|v| self.added.contains(&v.id)).map(|v| v.id).collect();
+                        LoopRemovalReport { added_tracks, added_vias, ..LoopRemovalReport::default() }
+                    }
+                    None => LoopRemovalReport::default(),
+                })
+            } else {
+                None
+            }
+        });
+        (loop_removal, dry_run)
+    }
+
     /// Finish the existing path immediately after its own checks. Compound routes reach this
     /// only after replacement validation, avoiding an extra browser batch for ordinary edits.
     /// Run shared candidate validation, relation finalization (reusing the budgeted island build
@@ -810,23 +834,7 @@ impl CopperEditJob {
     /// apply and committing on the editor thread only publishes the prepared snapshot.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
-        let (remove_loops, mut dry_run) = add_tracks_loop_flags(self.command, &self.params);
-        if matches!(self.command, MERGE_TRACKS | GLOSS_TRACKS) {
-            dry_run = self.params["dry_run"].as_bool().unwrap_or(false);
-        }
-        let loop_removal = self.loop_removal.take().or_else(|| {
-            if self.command == ADD_TRACKS && (remove_loops || dry_run) {
-                if let Some(project) = candidate.as_ref() {
-                    let added_tracks = project.board.tracks.iter().filter(|t| self.added.contains(&t.id)).map(|t| t.id).collect();
-                    let added_vias = project.board.vias.iter().filter(|v| self.added.contains(&v.id)).map(|v| v.id).collect();
-                    Some(LoopRemovalReport { added_tracks, added_vias, ..LoopRemovalReport::default() })
-                } else {
-                    Some(LoopRemovalReport::default())
-                }
-            } else {
-                None
-            }
-        });
+        let (loop_removal, dry_run) = self.take_loop_removal_report(candidate.as_deref());
         let mut prepared_highest = None;
         let relation_groups = self.relation_groups.take();
         if !self.capturing_review
@@ -877,7 +885,7 @@ impl CopperEditJob {
     /// `remove_loops: true`; returns `false` when no loop removal is requested.
     fn start_loop_removal(&mut self) -> bool {
         let (remove_loops, _) = add_tracks_loop_flags(self.command, &self.params);
-        if !remove_loops {
+        if !remove_loops || self.loop_removal.is_some() {
             return false;
         }
         let (Some(candidate), Some(lands)) = (self.candidate.take(), self.lands.clone()) else {
@@ -899,18 +907,26 @@ impl CopperEditJob {
             return Ok(false);
         };
         self.loop_planner = None;
-        let removed_any = !report.removed_tracks.is_empty() || !report.removed_vias.is_empty();
+        let needs_revalidation = !candidate.board.teardrops.is_empty()
+            || (report.changed() && (has_placed_net_ties(&candidate) || self.needs_relation_islands(&candidate)));
+        if needs_revalidation && let Some(lands) = &self.lands {
+            // Rebuild copper contacts and run teardrop regeneration, net-tie validation or
+            // relation island checks against the post-loop-removal board before finalizing.
+            self.relation_groups = None;
+            self.builder = Some(IslandBuilder::new(lands, &candidate.board.tracks, &candidate.board.vias));
+            self.via_next = 0;
+            self.assigned.clear();
+            self.candidate = Some(candidate);
+            self.loop_removal = Some(report);
+            self.phase = 2;
+            self.work = 0;
+            return Ok(false);
+        }
+        if report.changed() {
+            self.relation_groups = None;
+        }
         self.candidate = Some(candidate);
         self.loop_removal = Some(report);
-        if removed_any {
-            self.relation_groups = None;
-            if self.candidate.as_ref().is_some_and(|candidate| self.needs_relation_islands(candidate)) {
-                self.relation_only_contacts = true;
-                self.phase = 1;
-                self.work = 0;
-                return Ok(false);
-            }
-        }
         self.finish_prepared()?;
         Ok(true)
     }
@@ -1127,7 +1143,7 @@ impl CopperEditJob {
                         || candidate.has_dimensional_net_classes()
                         || vias.iter().any(|v| v.net_assignment.is_some())
                         || has_placed_net_ties(candidate);
-                    let needs_loop_islands = add_tracks_loop_flags(self.command, &self.params).0;
+                    let needs_loop_islands = add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
                     if needs_class_islands {
                         let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
                         builder.begin_pad_contacts();
@@ -1206,9 +1222,11 @@ impl CopperEditJob {
                 return Ok(true);
             }
             3 => {
+                let needs_loop_removal = add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
                 // A via address is scoped to the project, not to a particular candidate track.
                 // Enumerate local identities once in cancellable batches before resolving policy.
                 if let Some(project) = &self.candidate
+                    && !needs_loop_removal
                     && !project.board.teardrops.is_empty()
                     && self.via_next < project.board.vias.len()
                 {
@@ -1238,7 +1256,6 @@ impl CopperEditJob {
                     .candidate
                     .as_ref()
                     .is_some_and(|candidate| relation_islands_needed(self.capturing_review, self.relation_stage, &source.snapshot, candidate));
-                let needs_loop_islands = add_tracks_loop_flags(self.command, &self.params).0;
                 let candidate = self.candidate.take();
                 let mut class_rules = None;
                 if let (Some(project), Some(lands), Some(builder)) = (&candidate, &self.lands, self.builder.take()) {
@@ -1266,10 +1283,10 @@ impl CopperEditJob {
                         self.relation_groups = Some(merged.clone());
                     }
                     if let Some((copper, members)) = self.class_islands.take() {
-                        if needs_loop_islands {
-                            self.loop_members = Some(merged.clone());
-                        }
                         if view.teardrops().is_empty() {
+                            if needs_loop_removal {
+                                self.loop_members = Some(merged.clone());
+                            }
                             let geometry = BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged);
                             if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
                                 reject_short(defer_short, &mut self.deferred_short, error)?;
@@ -1284,6 +1301,10 @@ impl CopperEditJob {
                             if self.replacement_origins.is_some() {
                                 self.replacement_geometry = Some(Arc::new(geometry));
                             }
+                        } else if needs_loop_removal {
+                            // Run loop removal first, then re-enter contact building so teardrop
+                            // regeneration and class/tie validation run on the final board.
+                            self.loop_members = Some(merged);
                         } else {
                             // Reuse the worker's contact batches. Map candidate memberships after
                             // reconciliation and validate teardrops in bounded phase-5 batches.
@@ -1320,14 +1341,14 @@ impl CopperEditJob {
                             self.work = 0;
                             return Ok(false);
                         }
-                    } else if needs_loop_islands {
+                    } else if needs_loop_removal {
                         self.loop_members = Some(merged);
                     }
                 }
                 self.candidate = candidate;
                 self.class_rules = class_rules;
                 if self.replacement_origins.is_none() {
-                    if self.start_loop_removal() {
+                    if needs_loop_removal && self.start_loop_removal() {
                         self.phase = PHASE_LOOP_REMOVAL;
                         self.work = 0;
                         return Ok(false);
@@ -1438,6 +1459,7 @@ impl CopperEditJob {
                 let Some(finalize) = self.finalize.take() else {
                     return Err(CommandError::Unavailable("board finalization state is unavailable".into()));
                 };
+                let (loop_removal, dry_run) = self.take_loop_removal_report(Some(&finalize.project));
                 let source = &self.context.source;
                 let (_, dry_run) = add_tracks_loop_flags(self.command, &self.params);
                 let loop_removal = (self.command == ADD_TRACKS && dry_run).then(|| {
