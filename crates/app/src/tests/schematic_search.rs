@@ -1,9 +1,9 @@
 //! End-to-end GUI, headless and MCP parity tests for unified cross-sheet schematic search.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pcbcraft_engine::{
-    PLACE_RESISTOR, SET_SYMBOL_FIELDS, SessionScope,
+    PLACE_RESISTOR, SET_SYMBOL_FIELDS, SessionScope, SheetTarget,
     persistence::encode_documents,
     schematic::search::{HitKind, Mode, ParsedMode, SEARCH},
     sheets::CREATE_SHEET,
@@ -15,7 +15,7 @@ use crate::editor_view::DocumentTarget;
 /// Build a three-sheet schematic (`Main`, `Power`, `Signals`) containing twelve `10k` resistors
 /// (four per sheet at distinct coordinates) plus non-matching `4.7k` distractors, with both
 /// Undo and Redo available.
-fn twelve_10k_across_three_sheets() -> (PcbApp, Vec<pcbcraft_engine::sheets::Target>, Vec<(pcbcraft_engine::sheets::Target, String, i64, i64)>) {
+fn twelve_10k_across_three_sheets() -> (PcbApp, Vec<SheetTarget>, Vec<(SheetTarget, String, i64, i64)>) {
     let mut app = PcbApp::default();
     app.run("project.new", &json!({"name":"Cross-sheet 10k fixture"}));
     for name in ["Power", "Signals"] {
@@ -139,7 +139,7 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
     }
     assert_eq!(per_sheet.len(), 3);
     for sheet in &sheets {
-        assert_eq!(per_sheet.get(sheet).copied(), Some(4));
+        assert_eq!(per_sheet.get(&sheet.id()).copied(), Some(4));
     }
 
     // Jump to EVERY ONE of the 12 hits via the search results table and verify sheet switch,
@@ -148,17 +148,22 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
     for (index, hit) in gui_report.hits.iter().enumerate() {
         h.get_by_label(&format!("dialog:schematic_search:hit:{index}")).click();
         h.run();
+        let expected_sheet_target = hit.sheet_target(&before);
         let active_sheet = h.state().views.active.target();
-        assert_eq!(active_sheet, Some(DocumentTarget::Sheet(hit.sheet)), "hit {index} should switch to its sheet");
-        assert_eq!(h.state().views.active.schematic.selection.symbols, vec![hit.object_id.clone()], "hit {index} should select symbol");
+        assert_eq!(active_sheet, Some(DocumentTarget::Sheet(expected_sheet_target)), "hit {index} should switch to its sheet");
+        assert_eq!(
+            h.state().views.active.schematic.selection.symbols,
+            BTreeSet::from([hit.object_id.clone()]),
+            "hit {index} should select symbol"
+        );
 
         let inspection = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
         let active_view_id = h.state().views.active.id().0;
         let view_entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == active_view_id).unwrap();
-        assert_eq!(view_entry["sheet_id"], hit.sheet.id().to_string());
+        assert_eq!(view_entry["sheet_id"], hit.sheet.to_string());
 
         let (expected_sheet, x_nm, y_nm) = expected_by_id[hit.object_id.as_str()];
-        assert_eq!(expected_sheet, hit.sheet);
+        assert_eq!(expected_sheet.id(), hit.sheet);
         let center = &view_entry["center"];
         // Framing centers on the symbol's drawn bounding box, which stays within one resistor span of its origin.
         assert!(center["x_nm"].as_i64().unwrap().abs_diff(x_nm) <= 15_000_000, "hit {index} center={center}, anchor=({x_nm},{y_nm})");
@@ -306,11 +311,11 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
     for (index, hit) in report.hits.iter().enumerate() {
         h.get_by_label(&format!("dialog:schematic_search:hit:{index}")).click();
         h.run();
-        assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(hit.sheet)));
+        assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(hit.sheet_target(&before))));
         match hit.kind {
-            HitKind::Symbol => assert_eq!(h.state().views.active.schematic.selection.symbols, vec![hit.object_id.clone()]),
-            HitKind::NetLabel => assert_eq!(h.state().views.active.schematic.selection.net_labels, vec![hit.object_id.clone()]),
-            HitKind::Text => assert_eq!(h.state().views.active.schematic.selection.texts, vec![hit.object_id.clone()]),
+            HitKind::Symbol => assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([hit.object_id.clone()])),
+            HitKind::NetLabel => assert_eq!(h.state().views.active.schematic.selection.net_labels, BTreeSet::from([hit.object_id.clone()])),
+            HitKind::Text => assert_eq!(h.state().views.active.schematic.selection.texts, BTreeSet::from([hit.object_id.clone()])),
             HitKind::Port => assert!(matches!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, _)))),
             HitKind::SheetSymbol => unreachable!(),
         }
@@ -327,7 +332,7 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
     };
     assert_eq!(structured.parsed_mode, ParsedMode::Query);
     assert_eq!(structured.hits.len(), 1);
-    assert_eq!(structured.hits[0].sheet, power_sheet);
+    assert_eq!(structured.hits[0].sheet, power_sheet.id());
     assert_eq!(structured.hits[0].label, "R201 · 10k");
 
     // Structured hidden field query: field("manufacturer") = "Yageo".
@@ -341,7 +346,7 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
     };
     assert_eq!(hidden_query.parsed_mode, ParsedMode::Query);
     assert_eq!(hidden_query.hits.len(), 1);
-    assert_eq!(hidden_query.hits[0].sheet, main_sheet);
+    assert_eq!(hidden_query.hits[0].sheet, main_sheet.id());
     assert!(hidden_query.hits[0].matches.iter().any(|m| m.hidden && m.field_id.as_deref() == Some("manufacturer")));
 
     // Invalid strict query in Mode::Query surfaces diagnostic without crashing or mutating state.

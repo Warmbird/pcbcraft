@@ -262,7 +262,7 @@ fn previous_split_folder_opens_previews_and_saves_in_place() {
     let reopened = load(&entry).unwrap();
     assert_eq!(reopened.snapshot.id(), original.id());
     assert!(reopened.opened.is_none());
-    assert_eq!(native_object_ids(reopened.target.documents.as_deref().unwrap()), ids);
+    assert_eq!(native_object_ids(reopened.target.documents().as_deref().unwrap()), ids);
     let board = s.project().unwrap().board_document_path().unwrap();
     assert_eq!(fs::read(root.join(&board)).unwrap(), encode_documents(s.snapshot().unwrap()).unwrap()[&board]);
     for (path, bytes) in &documents {

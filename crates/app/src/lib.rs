@@ -1790,7 +1790,7 @@ impl PcbApp {
 
     /// Apply a resolved schematic navigation target to `view_id`'s selection state without
     /// mutating the project, revision or undo history.
-    pub(super) fn select_schematic_target(&mut self, view_id: ViewId, target: &pcbcraft_engine::schematic::navigation::Target) {
+    pub(crate) fn select_schematic_target(&mut self, view_id: ViewId, target: &pcbcraft_engine::schematic::navigation::Target) {
         use pcbcraft_engine::schematic::navigation::Target;
         let Some(view) = self.views.view_mut(view_id) else {
             return;
@@ -1799,9 +1799,9 @@ impl PcbApp {
         view.schematic.selected_hierarchy = None;
         match target {
             Target::Symbol(id) => view.schematic.selection = Selection::one_symbol(id.clone()),
-            Target::NetLabel(id) => view.schematic.selection = Selection::one_net_label(id.clone()),
+            Target::NetLabel(id) => view.schematic.selection = Selection { net_labels: [id.clone()].into(), ..Selection::default() },
             Target::Wire(id) => view.schematic.selection = Selection::one_wire(id.clone()),
-            Target::Text(id) => view.schematic.selection = Selection::one_text(id.clone()),
+            Target::Text(id) => view.schematic.selection = Selection { texts: [id.clone()].into(), ..Selection::default() },
             Target::Port(id) => {
                 view.schematic.selection = Selection::default();
                 view.schematic.selected_hierarchy = Some((hierarchy::Kind::Label, *id));
@@ -1816,7 +1816,7 @@ impl PcbApp {
     /// Open a resolved schematic destination's sheet in `source`'s tab group, select its target
     /// object, and either center its anchor or frame its selection bounds via upstream's
     /// `Camera::request_frame` / `schematic_selection_bounds` framing path.
-    pub(super) fn jump_to_schematic_destination(
+    pub(crate) fn jump_to_schematic_destination(
         &mut self,
         ctx: &egui::Context,
         source: ViewId,
