@@ -1800,6 +1800,12 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert!(copper_layers.insert("multipleOf".into(), json!(2)).is_none());
                 }
             }
+            crate::board::arc::SET_ARCS => {
+                let arc_props = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["connected_to_pad", "geometry_error", "net", "net_id", "net_status"] {
+                    assert_eq!(arc_props.remove(field), Some(json!({})));
+                }
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
