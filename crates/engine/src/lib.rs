@@ -6521,7 +6521,15 @@ impl Session {
         project: Project,
         allow_regeneration: bool,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_with_reconcile(source, defer_net_reconciliation, relation_stage, project, allow_regeneration, false, Project::reconcile_nets)
+        Self::prepare_change_with_reconcile(
+            source,
+            defer_net_reconciliation,
+            relation_stage,
+            project,
+            allow_regeneration,
+            false,
+            Project::reconcile_nets,
+        )
     }
 
     /// Shared preparation up through the command's net reconciliation rule.

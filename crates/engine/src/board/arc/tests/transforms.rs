@@ -611,7 +611,8 @@ fn clipboard_combines_arcs_and_text_drawings_in_format_14() {
         for (wrong, expected_reason) in [
             ("pcbcraft-clipboard/13", "unsupported board clipboard format"),
             ("pcbcraft-clipboard/12", "unsupported board clipboard format"),
-            ("pcbcraft-clipboard/1", "circular copper arcs"),
+            ("pcbcraft-clipboard/2", "circular copper arcs"),
+            ("pcbcraft-clipboard/1", "unsupported board clipboard format"),
         ] {
             let mut bad = envelope.clone();
             bad["format"] = json!(wrong);
@@ -684,7 +685,7 @@ fn transform_arc_tracks_dry_run_enforces_board_document_size_limit() {
     let baseline = Arc::make_mut(Arc::make_mut(&mut project.board).baseline.as_mut().unwrap());
     let nets: Vec<_> = baseline.nets.iter_mut().filter(|net| net.terminals.len() >= 2).take(2).collect();
     let mut nets: [&mut crate::board::update::NetState; 2] = nets.try_into().unwrap();
-    let suffix = "🟦".repeat(185);
+    let suffix = "🟦".repeat(180);
     let mut remaining = MAX_DOCUMENT_BYTES - bytes - 10;
     for i in 0.. {
         let net = &mut nets[i % 2];
@@ -769,10 +770,7 @@ fn arc_id_commands_and_schemas_require_canonical_non_nil_uuids() {
             assert_invalid_params(err, "board object ID");
         }
         let err = s
-            .execute(
-                MOVE_ITEMS,
-                &json!({"board": board, "expected_revision": revision, "items": {"arcs": [bad]}, "dx_nm": 1_000_000, "dy_nm": 0}),
-            )
+            .execute(MOVE_ITEMS, &json!({"board": board, "expected_revision": revision, "items": {"arcs": [bad]}, "dx_nm": 1_000_000, "dy_nm": 0}))
             .unwrap_err();
         assert_invalid_params(err, "board object ID");
     }
