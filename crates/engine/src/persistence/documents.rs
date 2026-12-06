@@ -131,6 +131,9 @@ pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
 /// Format 66 vocabulary plus separate paste openings in a board-local pad override. Written
 /// only when such an override exists, so boards without one keep their earlier format.
 pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
+/// Format 67 vocabulary plus via protection on a via or as the board default. Written only
+/// when protection is present, so boards without it keep their earlier format.
+pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 /// Drill symbol overrides alongside the current board vocabulary.
 pub(crate) const DRILL_MAP_FORMAT: &str = "pcbcraft-board/69";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -448,6 +451,8 @@ struct BoardDocument {
     relations: Option<Box<serde_json::value::RawValue>>,
     #[serde(default, deserialize_with = "present")]
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
+    #[serde(default, deserialize_with = "present")]
+    via_protection: Option<crate::board::via_protection::ViaProtection>,
     #[serde(default, deserialize_with = "present")]
     arcs: Option<Vec<crate::board::arc::ArcTrack>>,
     #[serde(default, deserialize_with = "present")]
@@ -1166,6 +1171,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             format: BOARD_FORMAT.into(),
             relations: None,
             local_nets: None,
+            via_protection: None,
             zones: None,
             pour_keepouts: None,
             rules: None,
@@ -1206,11 +1212,17 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     {
         return Err(format!("board.json: pad_override_format requires {DRILL_MAP_FORMAT}, true, and no live pad_overrides."));
     }
-    let supports_windowed_paste = drill_format || board.format == WINDOWED_PASTE_BOARD_FORMAT;
+    let supports_via_protection = drill_format || board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let has_via_protection =
+        board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
+    if (!supports_via_protection && has_via_protection) || (board.format == VIA_PROTECTION_BOARD_FORMAT && !has_via_protection) {
+        return Err("board.json: via protection requires board format 68, and format 68 requires a via protection or board default".into());
+    }
+    let supports_windowed_paste = supports_via_protection || board.format == WINDOWED_PASTE_BOARD_FORMAT;
     let has_windowed_paste =
         board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
     if (!supports_windowed_paste && has_windowed_paste) || (board.format == WINDOWED_PASTE_BOARD_FORMAT && !has_windowed_paste) {
-        return Err("board.json: separate paste openings in a pad override require board format 67, and format 67 requires one".into());
+        return Err("board.json: separate paste openings in a pad override require board format 67 or later, and format 67 requires one".into());
     }
     let supports_local_nets = supports_windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
     let has_local_nets = board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty());
@@ -1561,6 +1573,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let setup = match (board.format.as_str(), board.setup) {
         (
             DRILL_MAP_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1577,6 +1590,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ) => Some(decode_setup(&value, false)?),
         (
             DRILL_MAP_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1888,6 +1902,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).drill_map_symbols = board.drill_map_symbols.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
+    Arc::make_mut(&mut project_data.board).via_protection = board.via_protection;
     Arc::make_mut(&mut project_data.board).pad_override_format =
         board.format == PAD_OVERRIDE_BOARD_FORMAT || board.pad_override_format == Some(true) || (supports_board_only && has_pad_overrides);
     for assignment in board.assignments.into_iter().flatten() {
@@ -3762,6 +3777,9 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, has_pad_overri
     if let Some(outline) = &board.outline {
         writeln!(bytes, "  \"outline\": {},", serde_json::to_string(outline).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     }
+    if let Some(protection) = board.via_protection {
+        writeln!(bytes, "  \"via_protection\": \"{}\",", protection.as_str()).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -3804,15 +3822,17 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. A windowed pad override needs the newest
-/// header, so placement facts are always read; metered writers supply them from their existing
+/// header needs keeps its earlier format and bytes. Via protection needs the newest header and a
+/// windowed pad override the one before it, so placement facts are always read; metered writers supply them from their existing
 /// footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     if !board.drill_map_symbols.is_empty() {
         return DRILL_MAP_FORMAT;
     }
     let placements = placement_format();
-    if placements.has_windowed_overrides {
+    if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
+        VIA_PROTECTION_BOARD_FORMAT
+    } else if placements.has_windowed_overrides {
         WINDOWED_PASTE_BOARD_FORMAT
     } else if !board.local_nets.is_empty() {
         LOCAL_NETS_BOARD_FORMAT

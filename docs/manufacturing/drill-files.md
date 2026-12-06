@@ -34,6 +34,11 @@ longer slot whose cap centres fall on the same board grid point (possible at
 rotations other than quarter turns), or one whose distinct cap centres round to
 the same 0.001 mm output point. Curved or general rout paths are not written.
 
+Vias with a stated [via protection](../pcb/via-protection.md#fabrication-output)
+stay in `-PTH.drl` under their ordinary tool. The package lists them, with their
+IPC-4761 type, in `-Via-Protection.csv` at the same positions and drill sizes,
+and the Manufacturing review refuses a schedule row without a matching plated hit.
+
 With `drill_maps: true`, `pcb.export_fabrication` adds Gerber X2 drill data:
 `-PTH.gbr` and, if there are non-plated holes or slots, `-NPTH.gbr`. Round
 holes are circular flashes with `ViaDrill`, `ComponentDrill` and
