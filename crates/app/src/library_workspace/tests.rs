@@ -1312,6 +1312,8 @@ fn collapsing_split_pane_cancels_pending_library_apply_without_publishing_on_res
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 
     // A fresh Apply from the restored pane still commits cleanly.
+    h.state_mut().activate_editor(&ctx, lib_view);
+    h.run();
     click(&mut h, "Apply reviewed updates");
     wait_for_adoption_ui(&mut h, "Library revisions adopted");
     assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
