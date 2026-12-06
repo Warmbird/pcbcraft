@@ -162,6 +162,7 @@ fn escape_on_opening_sizing_pass_cancels_without_closing() {
     assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "Escape on a sizing pass cancels without closing");
     assert_eq!(h.state().erc.pending(), None);
     assert_eq!(h.state().erc.notice(), Some("Check canceled"));
+    h.run();
     h.get_by_label("Check canceled");
 
     h.key_press(Key::Escape);

@@ -409,14 +409,16 @@ impl PcbApp {
             // resize and re-center the modal under the pointer.
             let status_height = ui.text_style_height(&egui::TextStyle::Body);
             ui.allocate_ui_with_layout(vec2(ui.available_width(), status_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_height(status_height);
                 if let Some(revision) = pending {
                     let progress = self.erc.progress();
-                    ui.label(shell::dim(match progress {
+                    let text = match progress {
                         Some(p) => format!("Checking revision {revision} · {} {}/{}", p.stage, p.completed, p.total),
                         None => format!("Checking revision {revision}"),
-                    }));
+                    };
+                    ui.add(egui::Label::new(shell::dim(text)).truncate());
                 } else if let Some(notice) = self.erc.notice() {
-                    ui.label(shell::dim(notice));
+                    ui.add(egui::Label::new(shell::dim(notice)).truncate());
                 }
             });
             match (&ran, report) {
@@ -486,6 +488,7 @@ impl PcbApp {
             // replays this frame on a second pass.
             self.erc.cancel();
             inspection.canceled_frame = Some(frame);
+            ctx.request_repaint();
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }
