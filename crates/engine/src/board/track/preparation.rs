@@ -597,37 +597,47 @@ impl CopperEditJob {
     }
 
     /// Advance pull-tight track glossing in bounded resumable units. Dropping the job cancels
-    /// remaining sweeps cleanly; finished candidates undergo shared validation before commit.
+    /// remaining sweeps cleanly; finished candidates undergo shared copper contact, class-rule
+    /// and relation validation once before commit.
     fn advance_gloss(&mut self, budget: usize) -> Result<bool, CommandError> {
         let source = &self.context.source;
         let report_budget = self.gloss_report_budget;
         let sweep_limit = self.gloss_sweep_limit;
-        let planner = self.gloss.get_or_insert_with(|| {
-            gloss::Planner::new(
-                source.snapshot.clone(),
-                source.target(),
-                source.revision(),
-                source.opening,
-                self.params.clone(),
-                report_budget,
-                sweep_limit,
-            )
-        });
+        let planner = self.gloss.get_or_insert_with(|| gloss::Planner::new(source.clone(), self.params.clone(), report_budget, sweep_limit));
         let prepared = planner.step(budget);
         self.work = planner.completed();
         let Some(prepared) = prepared else { return Ok(false) };
         self.gloss = None;
-        let gloss::PreparedGloss { candidate, report } = prepared?;
+        let gloss::PreparedGloss { candidate, added, report } = prepared?;
         self.candidate = candidate.map(Arc::new);
+        self.added = added;
         self.report = Some(report);
-        if self.candidate.as_ref().is_some_and(|candidate| self.needs_relation_islands(candidate)) {
-            self.relation_only_contacts = true;
-            self.phase = 1;
-            self.work = 0;
-            return Ok(false);
+        if let Some(candidate) = &self.candidate
+            && !self.added.is_empty()
+            && has_placed_net_ties(candidate)
+        {
+            let view = candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+            view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
         }
-        self.finish_prepared()?;
-        Ok(true)
+        if self.candidate.is_none() {
+            self.finish_prepared()?;
+            return Ok(true);
+        }
+        if self.added.is_empty()
+            && self.candidate.as_ref().is_some_and(|candidate| candidate.board.teardrops.is_empty() && !has_placed_net_ties(candidate))
+        {
+            if self.candidate.as_ref().is_some_and(|candidate| self.needs_relation_islands(candidate)) {
+                self.relation_only_contacts = true;
+                self.phase = 1;
+                self.work = 0;
+                return Ok(false);
+            }
+            self.finish_prepared()?;
+            return Ok(true);
+        }
+        self.phase = 1;
+        self.work = 0;
+        Ok(false)
     }
 
     /// Captured source authority; the host also owns and validates its input generation.
@@ -845,7 +855,7 @@ impl CopperEditJob {
                 .as_deref()
                 .zip(relation_groups.as_deref())
                 .map(|(lands, groups)| crate::board::relations::islands::Contacts { lands, groups });
-            let is_merge = self.command == MERGE_TRACKS;
+            let command = self.command;
             let (prepared, highest) = Session::prepare_change_from_snapshot_with_contacts(
                 Some(&self.context.source.snapshot),
                 self.context.source.revision(),
@@ -853,8 +863,10 @@ impl CopperEditJob {
                 self.relation_stage,
                 Arc::unwrap_or_clone(project),
                 Project::reconcile_nets,
-                |disclosure| {
-                    if is_merge { disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED) } else { disclosure.require_no_decisions() }
+                |disclosure| match command {
+                    MERGE_TRACKS => disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED),
+                    GLOSS_TRACKS => disclosure.refuse_decisions(gloss::WOULD_LOSE, gloss::REMAP_REQUIRED),
+                    _ => disclosure.require_no_decisions(),
                 },
                 contacts,
             )?;
@@ -1421,10 +1433,10 @@ impl CopperEditJob {
                         contacts,
                         true,
                     )?;
-                    if self.command == MERGE_TRACKS {
-                        disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED)?;
-                    } else {
-                        disclosure.require_no_decisions()?;
+                    match self.command {
+                        MERGE_TRACKS => disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED)?,
+                        GLOSS_TRACKS => disclosure.refuse_decisions(gloss::WOULD_LOSE, gloss::REMAP_REQUIRED)?,
+                        _ => disclosure.require_no_decisions()?,
                     }
                 }
                 let final_check = if Session::needs_board_size_check(Some(&source.snapshot), &next) {
@@ -1461,12 +1473,6 @@ impl CopperEditJob {
                 };
                 let (loop_removal, dry_run) = self.take_loop_removal_report(Some(&finalize.project));
                 let source = &self.context.source;
-                let (_, dry_run) = add_tracks_loop_flags(self.command, &self.params);
-                let loop_removal = (self.command == ADD_TRACKS && dry_run).then(|| {
-                    let added_tracks = finalize.project.board.tracks.iter().filter(|t| self.added.contains(&t.id)).map(|t| t.id).collect();
-                    let added_vias = finalize.project.board.vias.iter().filter(|v| self.added.contains(&v.id)).map(|v| v.id).collect();
-                    LoopRemovalReport { added_tracks, added_vias, ..LoopRemovalReport::default() }
-                });
                 self.result = Some(Ok(PreparedCopperEdit {
                     shove_landing: None,
                     stop_landing: None,

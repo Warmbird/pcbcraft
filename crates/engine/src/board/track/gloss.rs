@@ -6,18 +6,20 @@
 //! width, iterative corner cutting tries shorter 45° posture shortcuts (direct or two-leg
 //! 45° elbows) and accepts a replacement only when it strictly reduces length (or preserves
 //! length with fewer corners), stays in the same homotopy class (encloses no other copper or
-//! mechanical obstacle), avoids self-intersection, and passes the shared overlay clearance
-//! probe and board-outline edge clearance checks (for example IPC-2221A §6.3 Table 6-1
-//! conductor spacing when configured on the board).
+//! mechanical obstacle), avoids self-intersection, respects footprint track rule areas
+//! (`Restriction::Tracks`), and passes the shared overlay clearance probe and board-outline
+//! edge clearance checks (for example IPC-2221A §6.3 Table 6-1 conductor spacing when
+//! configured on the board).
 //!
 //! Three strength levels are supported: `off` performs collinear and stacked-duplicate
 //! cleanup only, `weak` limits pull-tight to local two-segment corners, and `strong`
 //! (default) revisits selected chains until a sweep makes no changes. Repeating strong
 //! gloss on the surviving selection is a no-op. If its work bounds are exhausted before
-//! convergence, the command refuses the edit rather than publishing a partial result. Applying
-//! deletes and reshapes through the shared track commands in one private transaction and
-//! publishes one undo step; `dry_run` returns the same diff without changing revision or
-//! history.
+//! convergence, the command refuses the edit rather than publishing a partial result. Planned
+//! deletions and reshapes are applied atomically to a private snapshot copy, validated once
+//! through the shared copper preparation job (preserving caller relation and net-reconciliation
+//! policy), and published as one undo step; `dry_run` returns the same diff without changing
+//! revision or history.
 use super::{
     merge::{Obstacles, report_fits, selected_ids},
     *,
@@ -25,10 +27,10 @@ use super::{
 use crate::board::{
     clearance::{ClearanceQuery, ObstacleId, Overlay},
     drc,
+    footprint_rule_area::Restriction,
     geometry::{Contour, continues_straight},
     route::{Posture, elbow},
-    view::BoardTarget,
-    work::yield_unit,
+    work::{Source, yield_unit},
 };
 use std::{
     future::Future,
@@ -40,6 +42,15 @@ use std::{
 
 /// Accepted `scope` spellings for `pcb.gloss_tracks`.
 pub(crate) const SCOPE_NAMES: [&str; 1] = ["selected"];
+
+/// A track gloss has no relation review, so it cannot accept a relation loss or remap.
+pub(super) const WOULD_LOSE: &str = "This track gloss would lose board relation references. \
+    Delete the relations listed in the details, gloss the tracks, then add them again.";
+pub(super) const REMAP_REQUIRED: &str = "This track gloss changes references that board relations pin. \
+    Delete the relations listed in the details, gloss the tracks, then add them again.";
+
+/// Cooperative yield cadence for inner loops and chunked sorts.
+const WORK_CHUNK: usize = 64;
 
 /// Maximum accepted pull-tight moves per chain in one sweep. Each move improves
 /// `(length, corners)`; strong gloss probes once more at the limit to prove stability.
@@ -61,9 +72,12 @@ pub(super) fn take_homotopy_visits() -> usize {
     HOMOTOPY_VISITS.with(|visits| visits.replace(0))
 }
 
-/// Result of a completed gloss preparation, ready for atomic publication or dry-run reporting.
+/// Result of a completed gloss preparation, ready for copper validation and atomic publication.
 pub(super) struct PreparedGloss {
+    /// Next project when applying a non-empty gloss; `None` for dry runs and no-ops.
     pub(super) candidate: Option<Project>,
+    /// Reshaped survivor track IDs requiring contact, tie and net-class validation.
+    pub(super) added: BTreeSet<Uuid>,
     pub(super) report: Value,
 }
 
@@ -76,19 +90,8 @@ pub(super) struct Planner {
 
 impl Planner {
     /// Capture only owned inputs; the first planning unit runs when polled.
-    pub(super) fn new(
-        snapshot: Arc<Project>,
-        target: BoardTarget,
-        revision: u64,
-        history_root_revision: u64,
-        params: Arc<Value>,
-        report_budget: usize,
-        sweep_limit: usize,
-    ) -> Self {
-        Self {
-            work: Box::pin(async move { prepare(&snapshot, target, revision, history_root_revision, &params, report_budget, sweep_limit).await }),
-            completed: 0,
-        }
+    pub(super) fn new(source: Source, params: Arc<Value>, report_budget: usize, sweep_limit: usize) -> Self {
+        Self { work: Box::pin(async move { prepare(source, &params, report_budget, sweep_limit).await }), completed: 0 }
     }
 
     /// Consume at most `budget` units, retaining sweep and chain state between polls.
@@ -221,15 +224,95 @@ fn segments_intersect_or_touch(a: Point, b: Point, c: Point, d: Point) -> bool {
     point_on_segment(c, a, b) || point_on_segment(d, a, b) || point_on_segment(a, c, d) || point_on_segment(b, c, d)
 }
 
+/// Stable bottom-up merge sort yielding every `WORK_CHUNK` comparisons/writes so large
+/// track or obstacle lists never starve cooperative polling.
+async fn merge_sort_by_key_async<T: Copy, K: Ord, F: FnMut(&T) -> K>(mut items: Vec<T>, mut key: F) -> Vec<T> {
+    let n = items.len();
+    if n <= 1 {
+        return items;
+    }
+    let mut buf: Vec<T> = Vec::with_capacity(n);
+    let mut steps = 0usize;
+    for &item in &items {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        buf.push(item);
+    }
+    let mut width = 1usize;
+    while width < n {
+        let mut lo = 0usize;
+        while lo < n {
+            let mid = lo.saturating_add(width).min(n);
+            let hi = mid.saturating_add(width).min(n);
+            let (mut left, mut right, mut dst) = (lo, mid, lo);
+            while left < mid && right < hi {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if key(&items[left]) <= key(&items[right]) {
+                    buf[dst] = items[left];
+                    left += 1;
+                } else {
+                    buf[dst] = items[right];
+                    right += 1;
+                }
+                dst += 1;
+            }
+            while left < mid {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                buf[dst] = items[left];
+                left += 1;
+                dst += 1;
+            }
+            while right < hi {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                buf[dst] = items[right];
+                right += 1;
+                dst += 1;
+            }
+            lo = hi;
+        }
+        std::mem::swap(&mut items, &mut buf);
+        width = width.saturating_mul(2);
+    }
+    items
+}
+
+/// Total Euclidean length of a polyline in nanometres, yielding every `WORK_CHUNK` legs.
+async fn path_len_async(points: &[Point], steps: &mut usize) -> f64 {
+    let mut total = 0.;
+    for leg in points.windows(2) {
+        *steps = steps.saturating_add(1);
+        if (*steps).is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        total += seg_len(leg[0], leg[1]);
+    }
+    total
+}
+
 /// Whether `p` lies strictly inside the closed polygon `loop_pts` (non-zero winding number,
-/// boundary excluded), using exact integer arithmetic.
-fn strictly_inside_loop(p: Point, loop_pts: &[Point]) -> bool {
+/// boundary excluded), using exact integer arithmetic and yielding every `WORK_CHUNK` edges.
+async fn strictly_inside_loop_async(p: Point, loop_pts: &[Point], steps: &mut usize) -> bool {
     let n = loop_pts.len();
     if n < 3 {
         return false;
     }
     let mut winding: i32 = 0;
     for i in 0..n {
+        *steps = steps.saturating_add(1);
+        if (*steps).is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
         let a = loop_pts[i];
         let b = loop_pts[(i + 1) % n];
         if point_on_segment(p, a, b) {
@@ -247,13 +330,17 @@ fn strictly_inside_loop(p: Point, loop_pts: &[Point]) -> bool {
 }
 
 /// Whether `cand` (replacing `verts[i..=j]`) intersects or folds back onto the rest of the
-/// same chain (`verts[0..=i]` or `verts[j..]`).
-fn candidate_self_intersects(verts: &[Point], i: usize, j: usize, cand: &[Point]) -> bool {
+/// same chain (`verts[0..=i]` or `verts[j..]`), yielding every `WORK_CHUNK` leg checks.
+async fn candidate_self_intersects_async(verts: &[Point], i: usize, j: usize, cand: &[Point], steps: &mut usize) -> bool {
     let cand_legs = cand.len().saturating_sub(1);
     for c_idx in 0..cand_legs {
         let (u, v) = (cand[c_idx], cand[c_idx + 1]);
         // Check against legs before `i`.
         for k in 0..i {
+            *steps = steps.saturating_add(1);
+            if (*steps).is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
             let (p, q) = (verts[k], verts[k + 1]);
             if c_idx == 0 && k + 1 == i {
                 // Shared endpoint `q == u == verts[i]`: reject 180° foldback onto `p`–`q`.
@@ -266,6 +353,10 @@ fn candidate_self_intersects(verts: &[Point], i: usize, j: usize, cand: &[Point]
         }
         // Check against legs after `j`.
         for k in j..verts.len().saturating_sub(1) {
+            *steps = steps.saturating_add(1);
+            if (*steps).is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
             let (p, q) = (verts[k], verts[k + 1]);
             if c_idx + 1 == cand_legs && k == j {
                 // Shared endpoint `v == p == verts[j]`: reject 180° foldback onto `p`–`q`.
@@ -280,22 +371,123 @@ fn candidate_self_intersects(verts: &[Point], i: usize, j: usize, cand: &[Point]
     false
 }
 
-/// Remove any interior vertex where consecutive legs continue straight in the same direction.
-fn collapse_collinear(verts: &mut Vec<Point>) {
-    let mut idx = 1;
-    while idx + 1 < verts.len() {
-        if continues_straight(verts[idx - 1], verts[idx], verts[idx + 1]) {
-            verts.remove(idx);
-        } else {
-            idx += 1;
+/// Replace `verts[i..=j]` with a non-longer `cand`, shifting the tail in bounded chunks.
+async fn splice_shrink_async(verts: &mut Vec<Point>, i: usize, j: usize, cand: &[Point]) {
+    let old_len = j - i + 1;
+    debug_assert!(cand.len() <= old_len);
+    for (offset, &pt) in cand.iter().enumerate() {
+        verts[i + offset] = pt;
+    }
+    let shift = old_len - cand.len();
+    if shift > 0 {
+        let new_len = verts.len() - shift;
+        let mut steps = 0usize;
+        for dst in (i + cand.len())..new_len {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            verts[dst] = verts[dst + shift];
         }
+        verts.truncate(new_len);
     }
 }
 
-/// Total Euclidean length (rounded to whole nanometres) of the tracks in `active`.
-fn total_length_nm(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> u64 {
-    let sum: f64 = view.tracks().iter().filter(|t| active.contains(&t.id)).map(|t| seg_len(t.start, t.end)).sum();
+/// Remove any interior vertex where consecutive legs continue straight in the same direction,
+/// compacting in O(n) with cooperative yields every `WORK_CHUNK` steps.
+async fn collapse_collinear_async(verts: &mut Vec<Point>) {
+    if verts.len() < 3 {
+        return;
+    }
+    let mut write = 1usize;
+    let mut steps = 0usize;
+    for read in 1..verts.len() {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let next = verts[read];
+        while write >= 2 && continues_straight(verts[write - 2], verts[write - 1], next) {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            write -= 1;
+        }
+        verts[write] = next;
+        write += 1;
+    }
+    verts.truncate(write);
+}
+
+/// Total Euclidean length (rounded to whole nanometres) of the tracks in `active`, yielding
+/// every `WORK_CHUNK` scanned tracks.
+async fn total_length_nm(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> u64 {
+    let mut sum = 0.;
+    for (index, track) in view.tracks().iter().enumerate() {
+        if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if active.contains(&track.id) {
+            sum += seg_len(track.start, track.end);
+        }
+    }
     sum.round().max(0.) as u64
+}
+
+/// Indexed endpoint graph used to decompose unlocked selected tracks into maximal chains.
+struct ChainGraph<'a> {
+    active_by_id: BTreeMap<Uuid, &'a Track>,
+    board_ends: BTreeMap<(Uuid, i64, i64), usize>,
+    adj: BTreeMap<(Uuid, i64, i64), Vec<Uuid>>,
+    obstacles: Obstacles,
+}
+
+impl<'a> ChainGraph<'a> {
+    /// Whether `at` on `layer` is an unpinned degree-2 interior vertex shared by two active
+    /// unlocked tracks of equal width `width_nm`, with no via or pad touching it.
+    fn is_free_interior(&self, layer: Uuid, width_nm: i64, at: Point) -> bool {
+        let key = (layer, at.x_nm, at.y_nm);
+        if self.board_ends.get(&key) != Some(&2) {
+            return false;
+        }
+        let Some(incident) = self.adj.get(&key) else { return false };
+        if incident.len() != 2 {
+            return false;
+        }
+        let same_width = incident.iter().all(|id| self.active_by_id.get(id).is_some_and(|t| t.width_nm == width_nm));
+        same_width && !self.obstacles.touch(at, layer, width_nm)
+    }
+
+    /// Walk one maximal simple chain starting at `(start_id, start_pt)`, yielding every
+    /// `WORK_CHUNK` vertex checks.
+    async fn walk_chain_async(&self, start_id: Uuid, start_pt: Point, visited: &mut BTreeSet<Uuid>, steps: &mut usize) -> Chain {
+        let first = self.active_by_id[&start_id];
+        let layer = first.layer;
+        let width_nm = first.width_nm;
+        let mut track_ids = vec![start_id];
+        visited.insert(start_id);
+        let mut cur = if first.start == start_pt { first.end } else { first.start };
+        let mut vertices = vec![start_pt, cur];
+        while cur != start_pt {
+            *steps = steps.saturating_add(1);
+            if (*steps).is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if !self.is_free_interior(layer, width_nm, cur) {
+                break;
+            }
+            let key = (layer, cur.x_nm, cur.y_nm);
+            let next_id = self.adj.get(&key).and_then(|ids| ids.iter().copied().find(|id| !visited.contains(id)));
+            let Some(next_id) = next_id else { break };
+            let next_track = self.active_by_id[&next_id];
+            visited.insert(next_id);
+            track_ids.push(next_id);
+            cur = if next_track.start == cur { next_track.end } else { next_track.start };
+            vertices.push(cur);
+        }
+        Chain { layer, width_nm, track_ids, vertices }
+    }
 }
 
 /// Decompose `active` unlocked tracks into maximal simple chains sharing `(layer, width_nm)`.
@@ -305,7 +497,7 @@ async fn decompose_chains(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> Vec<C
     let mut active_by_id: BTreeMap<Uuid, &Track> = BTreeMap::new();
     let mut adj: BTreeMap<(Uuid, i64, i64), Vec<Uuid>> = BTreeMap::new();
     for (index, track) in tracks.iter().enumerate() {
-        if index & 63 == 0 {
+        if index > 0 && index.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
         for end in [track.start, track.end] {
@@ -317,69 +509,49 @@ async fn decompose_chains(view: BoardView<'_>, active: &BTreeSet<Uuid>) -> Vec<C
             adj.entry((track.layer, track.end.x_nm, track.end.y_nm)).or_default().push(track.id);
         }
     }
+    let mut adj_steps = 0usize;
     for ids in adj.values_mut() {
-        ids.sort();
+        adj_steps = adj_steps.saturating_add(1);
+        if adj_steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if ids.len() > 1 {
+            let taken = std::mem::take(ids);
+            *ids = merge_sort_by_key_async(taken, |&id| id).await;
+        }
     }
     let obstacles = Obstacles::new_async(view.project(), view).await;
-    let is_free_interior = |layer: Uuid, width_nm: i64, at: Point| -> bool {
-        let key = (layer, at.x_nm, at.y_nm);
-        if board_ends.get(&key) != Some(&2) {
-            return false;
-        }
-        let Some(incident) = adj.get(&key) else { return false };
-        if incident.len() != 2 {
-            return false;
-        }
-        let same_width = incident.iter().all(|id| active_by_id.get(id).is_some_and(|t| t.width_nm == width_nm));
-        same_width && !obstacles.touch(at, layer, width_nm)
-    };
+    let graph = ChainGraph { active_by_id, board_ends, adj, obstacles };
 
     let mut visited: BTreeSet<Uuid> = BTreeSet::new();
     let mut chains = Vec::new();
-    let walk_from = |start_id: Uuid, start_pt: Point, visited: &mut BTreeSet<Uuid>| -> Chain {
-        let first = active_by_id[&start_id];
-        let layer = first.layer;
-        let width_nm = first.width_nm;
-        let mut track_ids = vec![start_id];
-        visited.insert(start_id);
-        let mut cur = if first.start == start_pt { first.end } else { first.start };
-        let mut vertices = vec![start_pt, cur];
-        while cur != start_pt && is_free_interior(layer, width_nm, cur) {
-            let key = (layer, cur.x_nm, cur.y_nm);
-            let next_id = adj.get(&key).and_then(|ids| ids.iter().copied().find(|id| !visited.contains(id)));
-            let Some(next_id) = next_id else { break };
-            let next_track = active_by_id[&next_id];
-            visited.insert(next_id);
-            track_ids.push(next_id);
-            cur = if next_track.start == cur { next_track.end } else { next_track.start };
-            vertices.push(cur);
-        }
-        Chain { layer, width_nm, track_ids, vertices }
-    };
+    let mut walk_steps = 0usize;
 
     // Pass 1: open chains anchored at a pinned endpoint.
-    for (index, (&id, &track)) in active_by_id.iter().enumerate() {
-        if index & 63 == 0 {
+    for (&id, &track) in &graph.active_by_id {
+        walk_steps = walk_steps.saturating_add(1);
+        if walk_steps.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
         if visited.contains(&id) {
             continue;
         }
-        let start_pinned = !is_free_interior(track.layer, track.width_nm, track.start);
-        let end_pinned = !is_free_interior(track.layer, track.width_nm, track.end);
+        let start_pinned = !graph.is_free_interior(track.layer, track.width_nm, track.start);
+        let end_pinned = !graph.is_free_interior(track.layer, track.width_nm, track.end);
         if start_pinned {
-            chains.push(walk_from(id, track.start, &mut visited));
+            chains.push(graph.walk_chain_async(id, track.start, &mut visited, &mut walk_steps).await);
         } else if end_pinned {
-            chains.push(walk_from(id, track.end, &mut visited));
+            chains.push(graph.walk_chain_async(id, track.end, &mut visited, &mut walk_steps).await);
         }
     }
     // Pass 2: pure closed cycles (no pinned vertex) break deterministically at lowest-UUID start.
-    for (index, (&id, &track)) in active_by_id.iter().enumerate() {
-        if index & 63 == 0 {
+    for (&id, &track) in &graph.active_by_id {
+        walk_steps = walk_steps.saturating_add(1);
+        if walk_steps.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
         if !visited.contains(&id) {
-            chains.push(walk_from(id, track.start, &mut visited));
+            chains.push(graph.walk_chain_async(id, track.start, &mut visited, &mut walk_steps).await);
         }
     }
     chains
@@ -395,8 +567,10 @@ impl<'a> GlossContext<'a> {
         let tracks = view.tracks();
         // `query.objects()` holds pads first, then `view.tracks()` in exact slice order.
         let objects = query.objects();
+        let mut build_steps = 0usize;
         for (src_idx, object) in objects.iter().enumerate() {
-            if src_idx & 63 == 0 {
+            build_steps = build_steps.saturating_add(1);
+            if build_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if let Ok(id) = Uuid::parse_str(&object.name)
@@ -406,6 +580,10 @@ impl<'a> GlossContext<'a> {
             }
             let has_core_ends = !object.mechanical && object.contour.core[0] != object.contour.core[1];
             for &layer in &object.layers {
+                build_steps = build_steps.saturating_add(1);
+                if build_steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 let list = source_points.entry(layer).or_default();
                 list.push((object.at.x_nm, object.at, src_idx, false));
                 if has_core_ends {
@@ -416,7 +594,8 @@ impl<'a> GlossContext<'a> {
         }
         for list in source_points.values_mut() {
             yield_unit().await;
-            list.sort_unstable_by_key(|&(x, ..)| x);
+            let taken = std::mem::take(list);
+            *list = merge_sort_by_key_async(taken, |&(x, ..)| x).await;
         }
         Self {
             query,
@@ -435,12 +614,18 @@ impl<'a> GlossContext<'a> {
     /// already removed from the working overlay by an earlier glossed chain is skipped; that
     /// chain's replacement vertices come from `glossed_points` instead. Queries only obstacle
     /// points inside the swept loop's X range so large boards avoid per-chain full scans.
-    fn homotopy_clear(&self, chain: &Chain, chain_src: &BTreeSet<usize>, old_slice: &[Point], cand: &[Point]) -> bool {
+    async fn homotopy_clear(&self, chain: &Chain, chain_src: &BTreeSet<usize>, old_slice: &[Point], cand: &[Point], steps: &mut usize) -> bool {
         if old_slice.len() < 2 || cand.len() < 2 {
             return true;
         }
         let mut loop_pts = Vec::with_capacity(old_slice.len() + cand.len().saturating_sub(2));
-        loop_pts.extend_from_slice(old_slice);
+        for &point in old_slice {
+            *steps = steps.saturating_add(1);
+            if (*steps).is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            loop_pts.push(point);
+        }
         if cand.len() > 2 {
             for &point in cand[1..cand.len() - 1].iter().rev() {
                 loop_pts.push(point);
@@ -452,6 +637,10 @@ impl<'a> GlossContext<'a> {
         let (mut min_x, mut max_x) = (i64::MAX, i64::MIN);
         let (mut min_y, mut max_y) = (i64::MAX, i64::MIN);
         for &pt in &loop_pts {
+            *steps = steps.saturating_add(1);
+            if (*steps).is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
             min_x = min_x.min(pt.x_nm);
             max_x = max_x.max(pt.x_nm);
             min_y = min_y.min(pt.y_nm);
@@ -469,6 +658,10 @@ impl<'a> GlossContext<'a> {
                 if x >= max_x {
                     break;
                 }
+                *steps = steps.saturating_add(1);
+                if (*steps).is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 #[cfg(test)]
                 HOMOTOPY_VISITS.with(|visits| visits.set(visits.get() + 1));
                 if pt.y_nm <= min_y || pt.y_nm >= max_y || (is_core && (pt == start || pt == end)) {
@@ -481,13 +674,17 @@ impl<'a> GlossContext<'a> {
                 if object.contour.overlaps_segment(start, start, half) || object.contour.overlaps_segment(end, end, half) {
                     continue;
                 }
-                if strictly_inside_loop(pt, &loop_pts) {
+                if strictly_inside_loop_async(pt, &loop_pts, steps).await {
                     return false;
                 }
             }
         }
         if let Some(extra) = self.glossed_points.get(&chain.layer) {
             for &(x, y) in extra.range((Bound::Excluded((min_x, i64::MAX)), Bound::Excluded((max_x, i64::MIN)))) {
+                *steps = steps.saturating_add(1);
+                if (*steps).is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 #[cfg(test)]
                 HOMOTOPY_VISITS.with(|visits| visits.set(visits.get() + 1));
                 if y <= min_y || y >= max_y {
@@ -497,7 +694,7 @@ impl<'a> GlossContext<'a> {
                 if pt == start || pt == end {
                     continue;
                 }
-                if strictly_inside_loop(pt, &loop_pts) {
+                if strictly_inside_loop_async(pt, &loop_pts, steps).await {
                     return false;
                 }
             }
@@ -505,16 +702,22 @@ impl<'a> GlossContext<'a> {
         true
     }
 
-    /// Whether a single posture leg `a`–`b` satisfies clearance, net isolation, and board
-    /// outline edge clearance against the current overlay.
-    fn leg_clear(&self, layer: Uuid, width_nm: i64, first_src: usize, chain_island: usize, a: Point, b: Point) -> Result<bool, CommandError> {
+    /// Whether a single posture leg `a`–`b` satisfies footprint rule areas (`Restriction::Tracks`),
+    /// clearance, net isolation, and board outline edge clearance against the current overlay.
+    async fn leg_clear(&self, layer: Uuid, width_nm: i64, first_src: usize, chain_island: usize, a: Point, b: Point) -> Result<bool, CommandError> {
         if !Posture::Diagonal.allows(a, b) {
             return Ok(false);
         }
         let contour = Contour::capsule(a, b, width_nm as f64 / 2.);
+        if self.query.authority().restricted_area(&contour, &[layer], Restriction::Tracks)?.is_some() {
+            return Ok(false);
+        }
         let results = self.overlay.probe(&contour, &[layer], Some(ObstacleId::Added(OVERLAY_ANCHOR_ID)))?;
         let anchor_nets = self.query.objects().get(first_src).map_or(&[][..], |obj| obj.intended_nets.as_slice());
-        for decision in &results.decisions {
+        for (index, decision) in results.decisions.iter().enumerate() {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
             let Some(object) = self.overlay.object(decision.obstacle) else { continue };
             let object_island = match decision.obstacle {
                 ObstacleId::Source(_) => object.island,
@@ -537,13 +740,22 @@ impl<'a> GlossContext<'a> {
     /// its endpoints (read-only). A contact through an unchanged endpoint remains connected.
     /// Any external copper that touches only elsewhere pins the chain; a shorter clear route
     /// alone cannot prove topology.
-    fn has_unpinned_attachment(&self, chain: &Chain, src: &BTreeSet<usize>) -> Result<bool, CommandError> {
+    async fn has_unpinned_attachment(&self, chain: &Chain, src: &BTreeSet<usize>) -> Result<bool, CommandError> {
         let half = chain.width_nm as f64 / 2.;
         let layer = [chain.layer];
         let anchors = [chain.vertices[0], chain.vertices[chain.vertices.len() - 1]].map(|p| Contour::capsule(p, p, half));
+        let mut steps = 0usize;
         for pair in chain.vertices.windows(2) {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
             let leg = Contour::capsule(pair[0], pair[1], half);
             for id in self.overlay.candidates(&leg, &layer)? {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 if matches!(id, ObstacleId::Source(index) if src.contains(&index)) {
                     continue;
                 }
@@ -562,32 +774,52 @@ impl<'a> GlossContext<'a> {
     /// Pull-tight gloss one chain in place, updating the shared overlay with its final legs.
     /// The chain's sources are hidden behind a zero-radius net anchor while shortcuts are
     /// searched. An unchanged chain restores its source slots; a changed chain publishes its
-    /// final legs and vertices for later chains. A clearance-probe error during the search is
-    /// returned after the anchor is released and before any leg is published; overlay errors
-    /// (for example `CapExceeded`) propagate and abort the whole private transaction.
-    async fn gloss_chain(&mut self, chain: &Chain, strength: Strength) -> Result<Vec<Point>, CommandError> {
-        let mut verts = chain.vertices.clone();
-        if strength == Strength::Off || verts.len() < 3 {
-            return Ok(verts);
+    /// final legs and vertices for later chains and returns `Some(final_vertices)`. A
+    /// clearance-probe error during the search is returned after the anchor is released and
+    /// before any leg is published; overlay errors (for example `CapExceeded`) propagate and
+    /// abort the whole preparation.
+    async fn gloss_chain(&mut self, chain: &Chain, strength: Strength) -> Result<Option<Vec<Point>>, CommandError> {
+        if strength == Strength::Off || chain.vertices.len() < 3 {
+            return Ok(None);
         }
-        let src_indices: Vec<usize> = chain.track_ids.iter().filter_map(|id| self.track_to_src.get(id).copied()).collect();
-        if src_indices.len() != chain.track_ids.len() {
-            return Ok(verts);
+        let mut src_indices = Vec::with_capacity(chain.track_ids.len());
+        let mut chain_src_set = BTreeSet::new();
+        for (index, id) in chain.track_ids.iter().enumerate() {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let Some(&src) = self.track_to_src.get(id) else {
+                return Ok(None);
+            };
+            src_indices.push(src);
+            chain_src_set.insert(src);
         }
         let first_src = src_indices[0];
         let chain_island = self.query.objects()[first_src].island;
-        let chain_src_set: BTreeSet<usize> = src_indices.iter().copied().collect();
-        if self.has_unpinned_attachment(chain, &chain_src_set)? {
-            return Ok(verts);
+        if self.has_unpinned_attachment(chain, &chain_src_set).await? {
+            return Ok(None);
+        }
+
+        let mut verts = Vec::with_capacity(chain.vertices.len());
+        for (index, &pt) in chain.vertices.iter().enumerate() {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            verts.push(pt);
         }
 
         // Hide this chain's original segments while keeping its net membership via a zero-radius anchor.
         self.overlay.add(OVERLAY_ANCHOR_ID, Contour::capsule(verts[0], verts[0], 0.), vec![chain.layer], Some(first_src))?;
-        for &src in &src_indices {
+        for (index, &src) in src_indices.iter().enumerate() {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
             self.overlay.remove(src)?;
         }
 
+        let mut changed = false;
         let mut gloss_result: Result<(), CommandError> = Ok(());
+        let mut search_steps = 0usize;
         for pass in 0..=MAX_CHAIN_MOVES {
             yield_unit().await;
             if pass == MAX_CHAIN_MOVES && strength != Strength::Strong {
@@ -604,13 +836,17 @@ impl<'a> GlossContext<'a> {
                     continue;
                 }
                 for i in 0..=(verts.len() - 1 - span) {
+                    search_steps = search_steps.saturating_add(1);
+                    if search_steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
                     let j = i + span;
                     let (a, b) = (verts[i], verts[j]);
                     if a == b {
                         continue;
                     }
                     let old_slice = &verts[i..=j];
-                    let old_len = path_len(old_slice);
+                    let old_len = path_len_async(old_slice, &mut search_steps).await;
                     let old_corners = j - i - 1;
 
                     let mut candidates: Vec<Vec<Point>> = Vec::with_capacity(3);
@@ -649,12 +885,15 @@ impl<'a> GlossContext<'a> {
                     ranked.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)).then(left.2.cmp(&right.2)));
 
                     for (_, _, _, cand) in ranked {
-                        if candidate_self_intersects(&verts, i, j, &cand) || !self.homotopy_clear(chain, &chain_src_set, old_slice, &cand) {
+                        if candidate_self_intersects_async(&verts, i, j, &cand, &mut search_steps).await
+                            || !self.homotopy_clear(chain, &chain_src_set, old_slice, &cand, &mut search_steps).await
+                        {
                             continue;
                         }
                         let mut all_clear = true;
                         for leg in cand.windows(2) {
-                            match self.leg_clear(chain.layer, chain.width_nm, first_src, chain_island, leg[0], leg[1]) {
+                            yield_unit().await;
+                            match self.leg_clear(chain.layer, chain.width_nm, first_src, chain_island, leg[0], leg[1]).await {
                                 Ok(true) => {}
                                 Ok(false) => {
                                     all_clear = false;
@@ -673,8 +912,9 @@ impl<'a> GlossContext<'a> {
                                 )));
                                 break 'search;
                             }
-                            verts.splice(i..=j, cand);
-                            collapse_collinear(&mut verts);
+                            splice_shrink_async(&mut verts, i, j, &cand).await;
+                            collapse_collinear_async(&mut verts).await;
+                            changed = true;
                             improved = true;
                             break 'search;
                         }
@@ -688,113 +928,125 @@ impl<'a> GlossContext<'a> {
 
         self.overlay.remove_added(OVERLAY_ANCHOR_ID)?;
         gloss_result?;
-        if verts == chain.vertices {
-            for src in src_indices {
+        if !changed {
+            for (index, src) in src_indices.into_iter().enumerate() {
+                if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 self.overlay.restore_source(src)?;
             }
-            return Ok(verts);
+            return Ok(None);
         }
 
         // Publish final chain legs into the overlay so subsequent chains respect them.
         let radius = chain.width_nm as f64 / 2.;
-        for leg in verts.windows(2) {
+        for (index, leg) in verts.windows(2).enumerate() {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
             let id = Uuid::from_u128(OVERLAY_SEGMENT_BASE | self.next_added_seq);
             self.next_added_seq += 1;
             self.overlay.add(id, Contour::capsule(leg[0], leg[1], radius), vec![chain.layer], Some(first_src))?;
             self.added_islands.insert(id, chain_island);
         }
-        self.glossed_points.entry(chain.layer).or_default().extend(verts.iter().map(|p| (p.x_nm, p.y_nm)));
-        Ok(verts)
+        let extra = self.glossed_points.entry(chain.layer).or_default();
+        for (index, &p) in verts.iter().enumerate() {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            extra.insert((p.x_nm, p.y_nm));
+        }
+        Ok(Some(verts))
     }
 }
 
-/// Apply `DELETE_TRACKS` and `RESHAPE_TRACKS` (when non-empty) inside a private transaction,
-/// yielding between bounded preparation steps so cancellation stays responsive.
-async fn apply_edits(
-    transaction: &mut Session,
-    target: BoardTarget,
-    removed: &[Uuid],
-    reshaped: &[(Uuid, Point, Point)],
-) -> Result<(), CommandError> {
-    if !removed.is_empty() {
-        let params = json!({"board": target.board, "tracks": removed, "expected_revision": transaction.revision()});
-        let mut job = transaction.prepare_copper_edit(DELETE_TRACKS, &params)?;
-        while !job.step(64) {
+/// Apply planned deletions and reshapes atomically to a private board copy, validating track
+/// geometry and lock protection without committing intermediate relation stages.
+async fn apply_edits_to_project(project: &Arc<Project>, removed: &[Uuid], reshaped: &[(Uuid, Point, Point)]) -> Result<Arc<Project>, CommandError> {
+    let mut removed_set = BTreeSet::new();
+    for (index, &id) in removed.iter().enumerate() {
+        if index > 0 && index.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
-        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Delete preparation returned no result.".into()))?;
-        transaction.commit_copper_edit(prepared)?;
+        removed_set.insert(id);
     }
-    if !reshaped.is_empty() {
-        let entries: Vec<_> = reshaped.iter().map(|(id, start, end)| json!({"track": id, "start": start, "end": end})).collect();
-        let params = json!({"board": target.board, "tracks": entries, "expected_revision": transaction.revision()});
-        let mut job = transaction.prepare_copper_edit(RESHAPE_TRACKS, &params)?;
-        while !job.step(64) {
+    let mut reshaped_map = BTreeMap::new();
+    for (index, &(id, start, end)) in reshaped.iter().enumerate() {
+        if index > 0 && index.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
-        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Reshape preparation returned no result.".into()))?;
-        transaction.commit_copper_edit(prepared)?;
+        reshaped_map.insert(id, (start, end));
     }
-    Ok(())
+    let mut tracks = Vec::with_capacity(project.board.tracks.len().saturating_sub(removed_set.len()));
+    for (index, track) in project.board.tracks.iter().enumerate() {
+        if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if removed_set.contains(&track.id) {
+            continue;
+        }
+        if let Some(&(start, end)) = reshaped_map.get(&track.id) {
+            tracks.push(Track { start, end, ..track.clone() });
+        } else {
+            tracks.push(track.clone());
+        }
+    }
+    let mut vias = project.board.vias.clone();
+    yield_unit().await;
+    validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
+    let mut next = (**project).clone();
+    let board = Arc::make_mut(&mut next.board);
+    board.tracks = tracks;
+    board.vias = vias;
+    protect_locked(project, &next)?;
+    Ok(Arc::new(next))
 }
 
-/// Run collinear/duplicate merge on `active` inside `transaction`, yielding between bounded steps.
-async fn apply_merge_pass(transaction: &mut Session, target: BoardTarget, active: &mut BTreeSet<Uuid>) -> Result<(), CommandError> {
-    if active.is_empty() {
-        return Ok(());
-    }
-    let params = json!({"board":target.board,"expected_revision":transaction.revision(),"tracks":active});
-    let mut job = transaction.prepare_copper_edit(MERGE_TRACKS, &params)?;
-    while !job.step(64) {
-        yield_unit().await;
-    }
-    let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Merge preparation returned no result.".into()))?;
-    let merged = transaction
-        .commit_copper_edit_with_report(prepared)?
-        .1
-        .ok_or_else(|| CommandError::Unavailable("Merge preparation returned no report.".into()))?;
-    let removed: Vec<Uuid> = serde_json::from_value(merged["merge_tracks"]["removed"].clone())
-        .map_err(|error| CommandError::Unavailable(format!("Invalid merge result: {error}")))?;
-    for id in removed {
-        active.remove(&id);
-    }
-    Ok(())
-}
-
-/// Try each chain once in deterministic order on the current transaction snapshot. The
-/// shared overlay preserves clearance against earlier replacements in this sweep. Apply the
-/// planned edits and final merge only to the private transaction; return whether it changed.
+/// Try each chain once in deterministic order on the current working snapshot. The shared
+/// overlay preserves clearance against earlier replacements in this sweep. Apply the planned
+/// edits and final collinear merge atomically to the working snapshot; return whether it changed.
 async fn apply_gloss_sweep(
-    transaction: &mut Session,
-    target: BoardTarget,
+    base_source: &Source,
+    current: &mut Arc<Project>,
     active: &mut BTreeSet<Uuid>,
     strength: Strength,
 ) -> Result<bool, CommandError> {
-    let source = transaction.copper_preparation(target)?.source().clone();
-    let mut prep = crate::board::clearance::preparation::Preparation::new(source);
+    let target = base_source.target;
+    let effective = current.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?.effective_rules();
+    let sweep_source = Source {
+        fill_authority: current.fill_authority(),
+        fill_slot_stamp: None,
+        snapshot: current.clone(),
+        session: base_source.session.clone(),
+        opening: base_source.opening,
+        revision: base_source.revision,
+        target,
+        effective,
+    };
+    let mut prep = crate::board::clearance::preparation::Preparation::new(sweep_source);
     let query = loop {
-        if let Some(query) = prep.step(64)? {
+        if let Some(query) = prep.step(WORK_CHUNK)? {
             break query;
         }
         yield_unit().await;
     };
-    let snapshot = transaction.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-    let (mut removed, mut reshaped) = {
-        let view = snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let (removed, reshaped) = {
+        let view = current.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let chains = decompose_chains(view, active).await;
         let mut ctx = GlossContext::new(&query, view).await;
         let mut removed = Vec::new();
         let mut reshaped = Vec::new();
         for chain in &chains {
             yield_unit().await;
-            let final_verts = ctx.gloss_chain(chain, strength).await?;
-            if final_verts == chain.vertices {
+            let Some(final_verts) = ctx.gloss_chain(chain, strength).await? else {
                 continue;
-            }
-            let mut pool = chain.track_ids.clone();
-            pool.sort();
+            };
+            let pool = merge_sort_by_key_async(chain.track_ids.clone(), |&id| id).await;
             let new_count = final_verts.len().saturating_sub(1);
             for idx in 0..new_count {
+                if idx > 0 && idx.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 let id = pool[idx];
                 let (start, end) = (final_verts[idx], final_verts[idx + 1]);
                 if let Ok(pos) = view.tracks().binary_search_by_key(&id, |t| t.id) {
@@ -804,37 +1056,40 @@ async fn apply_gloss_sweep(
                     }
                 }
             }
-            removed.extend_from_slice(&pool[new_count..]);
+            for (offset, &id) in pool[new_count..].iter().enumerate() {
+                if offset > 0 && offset.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                removed.push(id);
+            }
         }
         (removed, reshaped)
     };
     if removed.is_empty() && reshaped.is_empty() {
         return Ok(false);
     }
-    removed.sort();
-    reshaped.sort_by_key(|(id, ..)| *id);
-    apply_edits(transaction, target, &removed, &reshaped).await?;
-    for id in &removed {
+    let removed = merge_sort_by_key_async(removed, |&id| id).await;
+    let reshaped = merge_sort_by_key_async(reshaped, |&(id, ..)| id).await;
+    *current = apply_edits_to_project(current, &removed, &reshaped).await?;
+    for (index, id) in removed.iter().enumerate() {
+        if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
         active.remove(id);
     }
-    apply_merge_pass(transaction, target, active).await?;
-    // The caller publishes one edit. No intermediate board needs to stay in private undo.
-    transaction.undo.clear();
+    if let Some(merged) = merge::apply_to_project(current, target, active).await? {
+        *current = merged;
+    }
     Ok(true)
 }
 
 /// Plan and validate pull-tight track glossing against an immutable board snapshot without
-/// mutating live state. Yields across selection validation, chain decomposition, sweeps,
-/// private edits, and report sizing so worker cancellation stays responsive.
-async fn prepare(
-    snapshot: &Arc<Project>,
-    target: BoardTarget,
-    revision: u64,
-    history_root_revision: u64,
-    params: &Value,
-    report_budget: usize,
-    sweep_limit: usize,
-) -> Result<PreparedGloss, CommandError> {
+/// mutating live state or running intermediate relation finalizations. Yields across
+/// selection validation, chain decomposition, sweeps, candidate updates, and report sizing
+/// so worker cancellation stays responsive.
+async fn prepare(source: Source, params: &Value, report_budget: usize, sweep_limit: usize) -> Result<PreparedGloss, CommandError> {
+    let target = source.target;
+    let revision = source.revision;
     let scope = params.get("scope").and_then(Value::as_str).unwrap_or("selected");
     if !SCOPE_NAMES.contains(&scope) {
         return Err(CommandError::InvalidParams("scope must be selected".into()));
@@ -843,7 +1098,7 @@ async fn prepare(
     let dry_run = params["dry_run"].as_bool().unwrap_or(false);
 
     let (selected, locked, original_tracks, length_before_nm, corners_before) = {
-        let view = snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let view = source.snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let selected = selected_ids(params, view.tracks()).await?;
         if selected.is_empty() {
             return Err(CommandError::InvalidParams("name at least one track to gloss".into()));
@@ -852,7 +1107,7 @@ async fn prepare(
         let mut unlocked = BTreeSet::new();
         let mut original_tracks = BTreeMap::new();
         for (index, track) in view.tracks().iter().enumerate() {
-            if index & 63 == 0 {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if !selected.contains(&track.id) {
@@ -865,16 +1120,25 @@ async fn prepare(
                 original_tracks.insert(track.id, track.clone());
             }
         }
-        let length_before_nm = total_length_nm(view, &unlocked);
-        let corners_before: usize = decompose_chains(view, &unlocked).await.iter().map(|c| c.vertices.len().saturating_sub(2)).sum();
+        let length_before_nm = total_length_nm(view, &unlocked).await;
+        let chains_before = decompose_chains(view, &unlocked).await;
+        let mut corners_before = 0usize;
+        for (index, chain) in chains_before.iter().enumerate() {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            corners_before = corners_before.saturating_add(chain.vertices.len().saturating_sub(2));
+        }
         (unlocked, locked, original_tracks, length_before_nm, corners_before)
     };
 
-    let mut transaction = Session { project: Some(snapshot.clone()), revision, history_root_revision, ..Session::default() };
+    let mut current = source.snapshot.clone();
     let mut active = selected.clone();
 
     // Step 1: clean up collinear and stacked duplicate segments first.
-    apply_merge_pass(&mut transaction, target, &mut active).await?;
+    if let Some(merged) = merge::apply_to_project(&current, target, &mut active).await? {
+        current = merged;
+    }
 
     // Strong gloss needs a no-change sweep, not just a fixed point for each chain in
     // isolation. Rebuild chains and clearance from the actual surviving tracks so a
@@ -882,13 +1146,13 @@ async fn prepare(
     match strength {
         Strength::Off => {}
         Strength::Weak if !active.is_empty() => {
-            apply_gloss_sweep(&mut transaction, target, &mut active, strength).await?;
+            apply_gloss_sweep(&source, &mut current, &mut active, strength).await?;
         }
         Strength::Strong => {
             let mut stable = active.is_empty();
             for _ in 0..sweep_limit {
                 yield_unit().await;
-                if stable || !apply_gloss_sweep(&mut transaction, target, &mut active, strength).await? {
+                if stable || !apply_gloss_sweep(&source, &mut current, &mut active, strength).await? {
                     stable = true;
                     break;
                 }
@@ -903,15 +1167,14 @@ async fn prepare(
     }
 
     // Compute the unified before/after diff against the original snapshot.
-    let tx_snapshot = transaction.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
     let (before, after, removed, reshaped_ids, length_after_nm, corners_after) = {
-        let tx_view = tx_snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let tx_view = current.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let mut before = Vec::new();
         let mut after = Vec::new();
         let mut removed = Vec::new();
         let mut reshaped_ids = Vec::new();
         for (index, (id, orig)) in original_tracks.iter().enumerate() {
-            if index & 63 == 0 {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             match tx_view.tracks().binary_search_by_key(id, |t| t.id) {
@@ -929,18 +1192,39 @@ async fn prepare(
                 }
             }
         }
-        let length_after_nm = total_length_nm(tx_view, &active);
-        let corners_after: usize = decompose_chains(tx_view, &active).await.iter().map(|c| c.vertices.len().saturating_sub(2)).sum();
+        let length_after_nm = total_length_nm(tx_view, &active).await;
+        let chains_after = decompose_chains(tx_view, &active).await;
+        let mut corners_after = 0usize;
+        for (index, chain) in chains_after.iter().enumerate() {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            corners_after = corners_after.saturating_add(chain.vertices.len().saturating_sub(2));
+        }
         (before, after, removed, reshaped_ids, length_after_nm, corners_after)
     };
 
     let changed = !removed.is_empty() || !after.is_empty();
+    let mut before_json = Vec::with_capacity(before.len());
+    for (index, track) in before.iter().enumerate() {
+        if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        before_json.push(track.inspect());
+    }
+    let mut after_json = Vec::with_capacity(after.len());
+    for (index, track) in after.iter().enumerate() {
+        if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        after_json.push(track.inspect());
+    }
     let report = json!({
         "board": target.board,
         "scope": scope,
         "strength": strength.as_str(),
-        "before": before.iter().map(Track::inspect).collect::<Vec<_>>(),
-        "after": after.iter().map(Track::inspect).collect::<Vec<_>>(),
+        "before": before_json,
+        "after": after_json,
         "removed": removed,
         "reshaped": reshaped_ids,
         "locked": locked,
@@ -956,8 +1240,19 @@ async fn prepare(
         return Err(CommandError::CapExceeded(format!("the gloss report would exceed {report_budget} bytes; gloss fewer tracks at a time")));
     }
     let envelope = json!({"revision": revision, "gloss_tracks": report});
-    let candidate = (changed && !dry_run).then(|| (*tx_snapshot).clone());
-    Ok(PreparedGloss { candidate, report: envelope })
+    let mut added = BTreeSet::new();
+    let candidate = if changed && !dry_run {
+        for (index, &id) in reshaped_ids.iter().enumerate() {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            added.insert(id);
+        }
+        Some((*current).clone())
+    } else {
+        None
+    };
+    Ok(PreparedGloss { candidate, added, report: envelope })
 }
 
 impl Session {
