@@ -1,9 +1,11 @@
 # Object-query syntax
 
 `pcbcraft_engine::query::parse` parses text into an owned syntax tree or a typed
-error. It is a reusable engine API, not a selection command: no query evaluator,
-GUI search, MCP tool, paging or area test is provided yet. Parsing requires no
-project and does not read or modify documents, revision, selection or undo.
+error. Parsing requires no project and does not read or modify documents,
+revision, selection or undo. Cross-sheet schematic search (`schematic.search`)
+evaluates parsed object queries across every schematic sheet against an
+immutable project snapshot and revision; board/area evaluators and paging
+remain separate work.
 
 ## Grammar
 
@@ -13,9 +15,11 @@ query       = disjunction EOF
  conjunction = unary ( ("and" | "&&") unary )*
  unary       = ("not" | "!") unary | "(" disjunction ")" | predicate
  predicate   = "true" | "false" | selector text_op string
+             | "field" "(" string ")" text_op string
              | "property" "(" string ")" number_op number
  selector    = "kind" | "layer" | "net" | "net_class"
              | "part_reference" | "part_group" | "footprint"
+             | "value" | "sheet" | "text"
  text_op     = "=" | "!="
  number_op   = text_op | "<" | "<=" | ">" | ">="
  number      = [sign] digits ["." digits] [("e" | "E") [sign] digits]
@@ -46,11 +50,14 @@ property("width_nm") >= 254000 and kind = "track"
 
 `kind` addresses an object kind, `layer` a layer name, `net` a net name,
 `net_class` a net-class name, `part_reference` a placed part instance's reference,
-`part_group` a part-group name and `footprint` a footprint definition identifier.
+`part_group` a part-group name, `footprint` a footprint definition identifier,
+`value` a component value, `sheet` a schematic sheet name, `text` free schematic
+note text, and `field("...")` a named component field (matching visible and
+hidden fields alike).
 The parser retains their strings without resolving them. A syntactically valid
-query need not name an existing kind, layer, part group or property; that requires
-a future evaluator with explicit project and sheet/board targets. Parsing does
-not establish that an object kind or group exists in the current model.
+query need not name an existing kind, layer, part group or property; evaluators
+resolve selectors against an explicit project and sheet/board target. Parsing
+does not establish that an object kind or group exists in the current model.
 Selector values are filters, not object addresses. A value that looks like a
 UUID or a display id such as `symbol-3` is compared as text, like any other
 name; see [Object identity](../formats/object-identity.md#identity-forms).

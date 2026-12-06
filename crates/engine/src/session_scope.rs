@@ -78,6 +78,7 @@ pub fn is_read_command(id: &str) -> bool {
             | erc::RUN
             | erc::REPORT
             | crate::schematic::overlaps::CHECK
+            | crate::schematic::search::SEARCH
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
             | clipboard::COPY

@@ -10,6 +10,7 @@ pub mod fields;
 pub mod navigation;
 pub mod overlaps;
 pub mod pins;
+pub mod search;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
 
 pub use wiring::{Connectivity, PinNumber, Terminal, Wire, WireEndpoint, orthogonal_path};

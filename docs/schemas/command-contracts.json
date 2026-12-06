@@ -19322,6 +19322,38 @@
         "type": "object"
       }
     },
+    "schematic.search": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "case_sensitive": {
+            "type": "boolean"
+          },
+          "limit": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mode": {
+            "enum": [
+              "auto",
+              "text",
+              "query"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.set_net_label": {
       "params": {
         "additionalProperties": false,

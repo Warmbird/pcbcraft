@@ -65,6 +65,7 @@ mod recent_projects;
 mod redo_shortcut;
 mod ribbon;
 mod save_changes;
+mod schematic_search;
 mod selection_filters;
 mod selection_move;
 mod sheet_parameters;

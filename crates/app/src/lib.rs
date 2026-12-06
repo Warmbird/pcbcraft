@@ -95,6 +95,7 @@ mod requirement_input;
 mod ribbon;
 mod rule_diagram;
 mod schematic_canvas;
+mod schematic_search;
 mod selection_filters;
 mod sheet_editing;
 mod sheet_parameters;
@@ -183,6 +184,8 @@ const SWITCH_UNITS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND,
 /// Opens command search, the key other editors use for finding a command by name.
 #[cfg(not(target_arch = "wasm32"))]
 const COMMAND_SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
+/// Opens design-wide schematic search across all sheets.
+const FIND_SCHEMATIC: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 
 /// A browser keeps Ctrl+N and Ctrl+Q for itself, and has no window of ours to quit.
 const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
@@ -353,6 +356,8 @@ enum Dialog {
     KiCadImport(kicad_import_ui::Status),
     /// Project-wide component rows with a previewed grouped field edit.
     ComponentTable(Box<component_table::Table>),
+    /// Cross-sheet schematic search results with jump-to-hit navigation.
+    SchematicSearch(Box<schematic_search::Search>),
     AddLibrary(Option<String>),
     DeleteLibrary(native_sources::lifecycle::DeleteDraft),
     #[cfg(not(target_arch = "wasm32"))]
@@ -1783,25 +1788,98 @@ impl PcbApp {
         self.views.bind_main();
     }
 
-    /// Open an identified schematic object's sheet in the originating pane's tab group and
-    /// request centering on its next visible paint. Stale or missing results leave the views and
-    /// document untouched and report distinct errors.
+    /// Apply a resolved schematic navigation target to `view_id`'s selection state without
+    /// mutating the project, revision or undo history.
+    pub(super) fn select_schematic_target(&mut self, view_id: ViewId, target: &pcbcraft_engine::schematic::navigation::Target) {
+        use pcbcraft_engine::schematic::navigation::Target;
+        let Some(view) = self.views.view_mut(view_id) else {
+            return;
+        };
+        view.schematic.selected_leg = None;
+        view.schematic.selected_hierarchy = None;
+        match target {
+            Target::Symbol(id) => view.schematic.selection = Selection::one_symbol(id.clone()),
+            Target::NetLabel(id) => view.schematic.selection = Selection::one_net_label(id.clone()),
+            Target::Wire(id) => view.schematic.selection = Selection::one_wire(id.clone()),
+            Target::Text(id) => view.schematic.selection = Selection::one_text(id.clone()),
+            Target::Port(id) => {
+                view.schematic.selection = Selection::default();
+                view.schematic.selected_hierarchy = Some((hierarchy::Kind::Label, *id));
+            }
+            Target::SheetSymbol(id) => {
+                view.schematic.selection = Selection::default();
+                view.schematic.selected_hierarchy = Some((hierarchy::Kind::Sheet, *id));
+            }
+        }
+    }
+
+    /// Open a resolved schematic destination's sheet in `source`'s tab group, select its target
+    /// object, and either center its anchor or frame its selection bounds via upstream's
+    /// `Camera::request_frame` / `schematic_selection_bounds` framing path.
+    pub(super) fn jump_to_schematic_destination(
+        &mut self,
+        ctx: &egui::Context,
+        source: ViewId,
+        dest: &pcbcraft_engine::schematic::navigation::Destination,
+        frame: bool,
+    ) -> Result<ViewId, pcbcraft_engine::CommandError> {
+        use pcbcraft_engine::CommandError;
+        let target = crate::editor_view::DocumentTarget::Sheet(dest.sheet);
+        let view_id = self
+            .views
+            .open_document(source, target, &self.session)
+            .ok_or_else(|| CommandError::Unavailable("The destination sheet could not be opened in this pane.".into()))?;
+        self.select_schematic_target(view_id, &dest.target);
+        let project = self.views.view(view_id).and_then(|view| view.snapshot(&self.session));
+        let view = self
+            .views
+            .view_mut(view_id)
+            .ok_or_else(|| CommandError::Unavailable("The destination view is unavailable.".into()))?;
+        view.camera.request_center(dest.at);
+        if frame && let Some(project) = project {
+            let bounds = crate::window_commands::schematic_selection_bounds(
+                ctx,
+                &project,
+                &view.camera,
+                &view.schematic.selection,
+                view.schematic.selected_hierarchy,
+            );
+            if view.camera.request_frame(bounds) {
+                ctx.request_repaint();
+            }
+        }
+        self.views.bind_main();
+        Ok(view_id)
+    }
+
+    /// Open an identified schematic object's sheet in the originating pane's tab group, select it
+    /// and request centering on its next visible paint. Stale or missing results leave the views
+    /// and document untouched and report distinct errors.
     #[cfg(not(target_arch = "wasm32"))]
-    fn reveal_schematic_object(&mut self, source: ViewId, object: uuid::Uuid, expected_revision: u64) -> Result<(), pcbcraft_engine::CommandError> {
+    fn reveal_schematic_object(
+        &mut self,
+        ctx: &egui::Context,
+        source: ViewId,
+        object: uuid::Uuid,
+        expected_revision: u64,
+    ) -> Result<(), pcbcraft_engine::CommandError> {
         use pcbcraft_engine::CommandError;
         let project = self.session.project().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
         let current = self.session.revision();
         if expected_revision != current {
             return Err(CommandError::StaleRevision { current });
         }
-        let (sheet, at) = pcbcraft_engine::schematic::navigation::locate(project, object)
+        let dest = pcbcraft_engine::schematic::navigation::locate_destination(project, object)
+            .filter(|dest| {
+                matches!(
+                    dest.target,
+                    pcbcraft_engine::schematic::navigation::Target::Symbol(_)
+                        | pcbcraft_engine::schematic::navigation::Target::NetLabel(_)
+                        | pcbcraft_engine::schematic::navigation::Target::Port(_)
+                )
+            })
             .ok_or_else(|| CommandError::NotFound("No live symbol, net label or port has this UUID.".into()))?;
-        let target = crate::editor_view::DocumentTarget::Sheet(sheet);
-        let view = self
-            .views
-            .open_document(source, target, &self.session)
-            .ok_or_else(|| CommandError::Unavailable("The destination sheet could not be opened in this pane.".into()))?;
-        self.views.view_mut(view).ok_or_else(|| CommandError::Unavailable("The destination view is unavailable.".into()))?.camera.request_center(at);
+        self.jump_to_schematic_destination(ctx, source, &dest, false)?;
         Ok(())
     }
 
@@ -1820,7 +1898,15 @@ impl PcbApp {
                 .and_then(|target| project.board_view(target))
                 .map_or(egui::Rect::NOTHING, |board| view.camera.board_selection_bounds(board, &selection))
         } else {
-            view.snapshot(&self.session).map_or(egui::Rect::NOTHING, |project| view.camera.selection_bounds(&project, &view.schematic.selection))
+            view.snapshot(&self.session).map_or(egui::Rect::NOTHING, |project| {
+                crate::window_commands::schematic_selection_bounds(
+                    ctx,
+                    &project,
+                    &view.camera,
+                    &view.schematic.selection,
+                    view.schematic.selected_hierarchy,
+                )
+            })
         };
         if view.camera.request_frame(bounds) {
             ctx.request_repaint();
@@ -2928,6 +3014,9 @@ impl PcbApp {
         if pressed(&COMMAND_SEARCH) {
             self.open_command_search(ctx);
         }
+        if pressed(&FIND_SCHEMATIC) {
+            self.open_schematic_search();
+        }
         if pressed(&SWITCH_UNITS) {
             self.preferences.units = self.preferences.units.toggled();
         }
@@ -2967,6 +3056,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
+            Dialog::SchematicSearch(search) => self.schematic_search_dialog(ctx, search),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
             Dialog::DeleteLibrary(draft) => self.delete_library_dialog(ctx, draft),
@@ -3615,6 +3705,7 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     list.push(("Project", "Preferences", key(&COMMAND_COMMA)));
     #[cfg(not(target_arch = "wasm32"))]
     list.push(("Project", "Search commands", key(&COMMAND_SEARCH)));
+    list.push(("Project", "Find in schematic", key(&FIND_SCHEMATIC)));
     if !IN_BROWSER {
         list.push(("Project", "Quit", key(&COMMAND_Q)));
     }

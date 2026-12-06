@@ -148,6 +148,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
             }
         }
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), fixed(dialog_target!("component_table", "close"))),
+        Dialog::SchematicSearch(_) => ("schematic_search", Some("Find in schematic"), fixed(dialog_target!("schematic_search", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
@@ -342,6 +343,7 @@ mod tests {
             Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => Checked::Constructed,
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
+            | Dialog::SchematicSearch(_)
             | Dialog::NoConnects(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)

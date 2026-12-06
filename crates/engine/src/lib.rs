@@ -341,6 +341,12 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// Non-empty bounded text or object-query string for cross-sheet schematic search.
+    SchematicSearchQuery,
+    /// Search evaluation mode (`auto`, `text` or `query`).
+    SchematicSearchMode,
+    /// Bounded maximum hit count for cross-sheet schematic search.
+    SchematicSearchLimit,
 }
 
 impl ParamKind {
@@ -426,6 +432,9 @@ impl ParamKind {
             Self::PinTableText => json!({"type":"string","maxLength":authoring::pin_table::MAX_BYTES}),
             Self::PinTableDelimiter => authoring::pin_table::delimiter_schema(),
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
+            Self::SchematicSearchQuery => schematic::search::query_param_schema(),
+            Self::SchematicSearchMode => schematic::search::mode_param_schema(),
+            Self::SchematicSearchLimit => schematic::search::limit_param_schema(),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
@@ -807,6 +816,20 @@ impl ParamKind {
             Self::PinTableDelimiter if value.as_str().and_then(authoring::pin_table::Delimiter::parse).is_some() => Ok(()),
             Self::PinTableDelimiter => Err("must be auto, comma, tab or semicolon"),
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
+            Self::SchematicSearchQuery
+                if value.as_str().is_some_and(|text| !text.trim().is_empty() && text.len() <= query::MAX_QUERY_BYTES) =>
+            {
+                Ok(())
+            }
+            Self::SchematicSearchQuery => Err("must be non-empty UTF-8 text of at most 16384 bytes"),
+            Self::SchematicSearchMode if matches!(value.as_str(), Some("auto" | "text" | "query")) => Ok(()),
+            Self::SchematicSearchMode => Err("must be auto, text or query"),
+            Self::SchematicSearchLimit
+                if value.as_u64().is_some_and(|n| (1..=schematic::search::MAX_RESULTS as u64).contains(&n)) =>
+            {
+                Ok(())
+            }
+            Self::SchematicSearchLimit => Err("must be an integer from 1 through 1000"),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
             Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
@@ -1524,6 +1547,37 @@ const CATALOG: &[Command] = &[
         title: "Check Symbol Overlaps",
         summary: "Read-only check that groups symbols whose drawings overlap on each sheet, by the rule behind the editor's overlap badge. Pin leads, fields and drawing text extents are excluded. Edits nothing.",
         params: &[],
+    },
+    Command {
+        id: schematic::search::SEARCH,
+        title: "Search Schematic",
+        summary: "Read-only cross-sheet search across component designators, values, visible and hidden fields, net labels, hierarchical ports, sheet symbols and free text notes. Accepts plain text or object-query expressions (auto, text or query mode) and returns bounded hits with sheet, target and anchor coordinates. Edits nothing.",
+        params: &[
+            Param {
+                name: "query",
+                required: true,
+                kind: ParamKind::SchematicSearchQuery,
+                summary: "Search text or object-query expression (for example `10k`, `value = \"10k\" and sheet = \"Power\"`, `field(\"manufacturer\") = \"Yageo\"`)",
+            },
+            Param {
+                name: "mode",
+                required: false,
+                kind: ParamKind::SchematicSearchMode,
+                summary: "How to interpret `query`: `auto` (default, object query when valid else plain text), `text` (plain text) or `query` (strict object query)",
+            },
+            Param {
+                name: "case_sensitive",
+                required: false,
+                kind: ParamKind::Flag,
+                summary: "Match letter case in plain-text search (default false; structured queries always use exact text comparisons)",
+            },
+            Param {
+                name: "limit",
+                required: false,
+                kind: ParamKind::SchematicSearchLimit,
+                summary: "Maximum hits to return (1..=1000, default 1000)",
+            },
+        ],
     },
     Command {
         id: clipboard_text::LABELS,
@@ -4594,6 +4648,7 @@ impl Session {
             | erc::RUN
             | erc::REPORT
             | schematic::overlaps::CHECK
+            | schematic::search::SEARCH
             | net_classes::CREATE
             | net_classes::UPDATE
             | net_classes::REMOVE
@@ -5077,6 +5132,9 @@ impl Session {
         if id == schematic::overlaps::CHECK {
             return self.symbol_overlap_report();
         }
+        if id == schematic::search::SEARCH {
+            return self.search_schematic(params);
+        }
         if id == PREVIEW_UPDATE {
             return Ok(json!({"revision":self.revision,"board_update_preview":self.board_update_report()}));
         }
@@ -5460,6 +5518,7 @@ impl Session {
                 | erc::RUN
                 | erc::REPORT
                 | schematic::overlaps::CHECK
+                | schematic::search::SEARCH
                 | net_classes::CREATE
                 | net_classes::UPDATE
                 | net_classes::REMOVE
@@ -5610,6 +5669,9 @@ impl Session {
             }
             no_connect::CHECK | erc::REPORT | schematic::overlaps::CHECK => {
                 self.open_project()?;
+            }
+            schematic::search::SEARCH => {
+                self.search_schematic(params)?;
             }
             erc::RUN => self.run_erc()?,
             net_classes::CREATE | net_classes::UPDATE | net_classes::REMOVE => self.edit_net_class(id, params)?,

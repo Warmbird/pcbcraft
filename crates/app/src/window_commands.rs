@@ -148,15 +148,8 @@ impl PcbApp {
                 .and_then(|target| project.board_view(target))
                 .is_some_and(|board| view.camera.zoom_to_board_selection(board, &selection))
         } else {
-            let painter = ctx.debug_painter();
             let (selection, hierarchy) = (&view.schematic.selection, view.schematic.selected_hierarchy);
-            let measure = |camera: &crate::canvas_camera::Camera| {
-                let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
-                labels
-                    .map(|label| crate::net_labels::bounds(&painter, camera, egui::Rect::ZERO, label))
-                    .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
-                    .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
-            };
+            let measure = |camera: &crate::canvas_camera::Camera| schematic_selection_bounds(ctx, &project, camera, selection, hierarchy);
             // Label names appear only above a zoom threshold and label outlines keep a minimum
             // size far out, so the drawn extent does not scale with the zoom. Frame twice, so a
             // name shown at the framed zoom is measured, then reframe on the measured extent until
@@ -176,6 +169,24 @@ impl PcbApp {
         };
         framed.then_some(()).ok_or_else(|| "Select something in this view first".into())
     }
+}
+
+/// Measure the projected bounds of a schematic selection, including drawn net label text and
+/// any selected hierarchical port or sheet symbol. Shared by Zoom to Selection, Browser jumps
+/// and cross-sheet schematic search jumps.
+pub(crate) fn schematic_selection_bounds(
+    ctx: &Context,
+    project: &pcbcraft_engine::Project,
+    camera: &crate::canvas_camera::Camera,
+    selection: &pcbcraft_engine::selection::Selection,
+    hierarchy: Option<(crate::hierarchy::Kind, u64)>,
+) -> egui::Rect {
+    let painter = ctx.debug_painter();
+    let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
+    labels
+        .map(|label| crate::net_labels::bounds(&painter, camera, egui::Rect::ZERO, label))
+        .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, project, camera, egui::Rect::ZERO, kind, id)))
+        .fold(camera.selection_bounds(project, selection), egui::Rect::union)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2143,7 +2154,7 @@ mod live {
             if self.views.view(view).is_some_and(|view| view.auxiliary()) {
                 return Err(Failure::from("Use app.library_view for definition selection and navigation."));
             }
-            self.reveal_schematic_object(view, object, revision)?;
+            self.reveal_schematic_object(ctx, view, object, revision)?;
             self.finish_window_command(ctx);
             Ok(())
         }

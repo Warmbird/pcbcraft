@@ -272,6 +272,7 @@ pub fn scoped_command(id: &str) -> bool {
                 | crate::erc::RUN
                 | crate::erc::REPORT
                 | crate::schematic::overlaps::CHECK
+                | crate::schematic::search::SEARCH
         ))
         || id == PLACE_FOOTPRINT
 }
