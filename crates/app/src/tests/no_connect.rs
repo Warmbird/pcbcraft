@@ -947,10 +947,38 @@ fn marked_editor() -> Harness<'static, PcbApp> {
     h
 }
 
+/// Step the harness until the queued ERC trigger has started and finished its bounded background
+/// check, then let the modal settle.
+fn finish_erc(h: &mut Harness<'_, PcbApp>) {
+    let mut started = h.state().erc_pending();
+    for _ in 0..16 {
+        h.step();
+        if h.state().erc_pending() {
+            started = true;
+        } else if started {
+            break;
+        }
+    }
+    assert!(started && !h.state().erc_pending(), "ERC check did not start and finish within bounded test steps");
+    h.run();
+}
+
+/// Deliver a pointer click on a visible control in the very next frame, without advancing extra
+/// hover or press frames while a bounded background job is in flight.
+fn click_now(h: &mut Harness<'_, PcbApp>, label: &str) {
+    let at = h.get_by_label(label).rect().center();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+    ]);
+}
+
 /// Run ERC the way a person does: Analyze, then the ERC button.
 fn open_erc(h: &mut Harness<'_, PcbApp>) {
     click(h, "Analyze");
-    click(h, "Run electrical rules check");
+    queue_click(h, "Run electrical rules check");
+    finish_erc(h);
 }
 
 /// The ERC button runs the shared read-only check and lists the session's report: findings
@@ -1280,14 +1308,50 @@ fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
 /// publish a cancelled or stale report to `Session::erc_report()`.
 #[test]
 fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_reopened_runs() {
+    use pcbcraft_engine::{net_labels, nets};
+
     let mut h = marked_editor();
+    // Add one clean differential pair so incremental ERC runs all three bounded phases (no-connect,
+    // net-graph build, differential-pair check) and stays in flight past the modal's sizing pass.
+    for (index, name) in ["USB_P", "USB_N"].iter().enumerate() {
+        let rev = h.state().session.revision();
+        let params = json!({"name": name, "style": "local", "x_nm": (index as i64 + 2) * 25_400_000, "y_nm": 0, "expected_revision": rev});
+        h.state_mut().run(net_labels::ADD, &params);
+    }
+    let inspected = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (pos_id, neg_id) = (net_id("USB_P"), net_id("USB_N"));
+    let rev = h.state().session.revision();
+    let pair = json!({
+        "pair": "00000000-0000-0000-0000-000000009010",
+        "name": "USB",
+        "positive": pos_id,
+        "negative": neg_id,
+        "expected_revision": rev,
+    });
+    h.state_mut().session.apply(nets::CREATE_PAIR, &pair).unwrap();
+    h.run();
 
     // 1. Starting ERC does not publish synchronously on frame 1; Cancel check discards cleanly.
     h.state_mut().run_erc();
     h.step();
     assert!(h.state().erc_pending(), "ERC must remain in flight after the first bounded step");
     assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish early");
-    h.get_by_label("Cancel check").click();
+    // Frame 1 sizes the new modal; frame 2 exposes Cancel check while phase 1 keeps ERC in flight.
+    h.step();
+    assert!(h.state().erc_pending(), "ERC must remain in flight while the dialog shows Cancel check");
+    assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish before completion");
+    click_now(&mut h, "Cancel check");
     h.run();
     assert!(!h.state().erc_pending());
     assert!(h.state().session.erc_report().is_none(), "cancelled ERC must never publish");
@@ -1295,7 +1359,7 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
 
     // 2. Closing the dialog via Escape mid-run cancels the active check and never publishes.
     h.state_mut().run_erc();
-    h.step();
+    h.run_steps(2);
     assert!(h.state().erc_pending());
     h.key_press(Key::Escape);
     h.run();
@@ -1305,10 +1369,10 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
 
     // 3. Superseding an in-flight run with Run again completes with one current report.
     h.state_mut().run_erc();
-    h.step();
+    h.run_steps(2);
     assert!(h.state().erc_pending());
-    h.get_by_label("Run again").click();
-    h.run();
+    click_now(&mut h, "Run again");
+    finish_erc(&mut h);
     assert!(!h.state().erc_pending());
     let (published, status) = h.state().session.erc_report().unwrap();
     assert_eq!(status, pcbcraft_engine::erc::Status::Current);
