@@ -954,10 +954,12 @@ fn schematic_context_menus_display_remapped_no_connect_and_grab_shortcuts() {
     // Wire context menu: Grab reflects remapped SCHEMATIC_GRAB.
     {
         let mut h = harness();
+        new_project(&mut h);
+        h.set_size(egui::vec2(1400., 900.));
         let p = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
         let revision = h.state().session.revision();
         h.state_mut()
-            .run(pcbcraft_engine::DRAW_WIRE, &json!({"from":p(4, 4),"to":p(10, 4),"bends":[],"auto_heal":false,"expected_revision":revision}));
+            .run(pcbcraft_engine::DRAW_WIRE, &json!({"from":p(-4, 0),"to":p(4, 0),"bends":[],"auto_heal":false,"expected_revision":revision}));
         h.run();
         h.state_mut().keymap.bind(crate::keymap::SCHEMATIC_GRAB, "K", false).unwrap();
         let canvas = h.get_by_label("Schematic canvas").rect();
