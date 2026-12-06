@@ -824,7 +824,9 @@ fn pair_form_respects_modal_ownership_and_expires_on_revision_change() {
     let ctx = egui::Context::default();
     let refused = pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx }, &request).unwrap_err();
     assert_eq!(refused.code(), "unavailable");
-    assert!(refused.message().contains("current dialog"));
+    assert!(refused.message().contains("Differential pairs dialog is open"), "{refused}");
+    assert!(refused.message().contains("`dialog:differential_pairs:cancel`"), "{refused}");
+    assert_eq!(refused.details()["dialog"]["kind"], "differential_pairs", "{refused:?}");
     assert_eq!(h.state().session.revision(), before);
     h.state_mut().session.apply("project.rename", &json!({"name":"Newer project name"})).unwrap();
     h.run();
@@ -842,9 +844,29 @@ fn pair_editor_needs_review_mark_reviewed_and_chooser_filtering() {
     let (mut h, choices) = fixture().unwrap();
     let pair = nets::new_pair_id().unwrap();
     let (positive, negative, spare) = (choices[0].0, choices[1].0, choices[2].0);
-    let (sheet, sym0, wire1) = {
+    // Registry rows follow each net's first anchor, not creation order, so find the wire and pin
+    // of each chosen member through its own net instead of by list position.
+    let (sheet, positive_pin, negative_wire) = {
         let project = h.state().session.project().unwrap();
-        (project.sheet_target().id(), project.symbols()[0].id(), project.wires()[1].id())
+        let electrical = project.electrical_connectivity();
+        let registry = project.inspect_net_registry().unwrap();
+        let net_id = |endpoint: pcbcraft_engine::schematic::WireEndpoint| -> Option<Uuid> {
+            let name = electrical.net_name(electrical.net_index_for_endpoint(endpoint)?);
+            let rows = registry["nets"].as_array()?;
+            let mut matches = rows.iter().filter(|row| row["name"] == name.as_str());
+            let row = matches.next()?;
+            assert!(matches.next().is_none(), "fixture net names are distinct: {name}");
+            row["id"].as_str()?.parse().ok()
+        };
+        let wire_of = |net: Uuid| {
+            let mut owned = project.wires().iter().filter(|wire| wire.endpoints().into_iter().all(|end| net_id(end) == Some(net)));
+            let wire = owned.next().expect("each fixture net owns a wire");
+            assert!(owned.next().is_none(), "each fixture net owns exactly one wire");
+            wire
+        };
+        let positive_pin = wire_of(positive).endpoints()[0].inspect();
+        assert!(positive_pin["symbol"].is_string(), "fixture wires end on pins: {positive_pin}");
+        (project.sheet_target().id(), positive_pin, wire_of(negative).id())
     };
     let [extra_a, extra_b] = [0, 25_400_000].map(|x_nm| {
         let rev = h.state().session.revision();
@@ -852,15 +874,13 @@ fn pair_editor_needs_review_mark_reviewed_and_chooser_filtering() {
         assert!(h.state().message.is_none(), "{:?}", h.state().message);
         h.state().session.project().unwrap().symbols().last().unwrap().id()
     });
-    let [bridge, _] = [(sym0, extra_a), (extra_a, extra_b)].map(|(from, to)| {
-        let rev = h.state().session.revision();
-        h.state_mut().run(
-            pcbcraft_engine::CONNECT_PINS,
-            &json!({"sheet":sheet,"from":{"symbol":from,"terminal":"1"},"to":{"symbol":to,"terminal":"1"},"expected_revision":rev}),
-        );
-        assert!(h.state().message.is_none(), "{:?}", h.state().message);
-        h.state().session.project().unwrap().wires().last().unwrap().id()
-    });
+    let [bridge, _] = [(positive_pin, json!({"symbol":extra_a,"terminal":"1"})), (json!({"symbol":extra_a,"terminal":"1"}), json!({"symbol":extra_b,"terminal":"1"}))]
+        .map(|(from, to)| {
+            let rev = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::CONNECT_PINS, &json!({"sheet":sheet,"from":from,"to":to,"expected_revision":rev}));
+            assert!(h.state().message.is_none(), "{:?}", h.state().message);
+            h.state().session.project().unwrap().wires().last().unwrap().id()
+        });
     mcp(h.state_mut(), nets::CREATE_PAIR, json!({"pair":pair,"name":"Data","positive":positive,"negative":negative})).unwrap();
 
     // Removing the bridge splits positive into two meaningful nets; both original members stay live.
@@ -892,7 +912,7 @@ fn pair_editor_needs_review_mark_reviewed_and_chooser_filtering() {
 
     // Retire `negative`: NeedsReview returns, Mark reviewed is disabled, retained endpoint stays selectable.
     let rev = h.state().session.revision();
-    h.state_mut().run(pcbcraft_engine::DELETE_WIRE, &json!({"wire":wire1,"expected_revision":rev}));
+    h.state_mut().run(pcbcraft_engine::DELETE_WIRE, &json!({"wire":negative_wire,"expected_revision":rev}));
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let retired_reason = match &h.state().session.project().unwrap().differential_pairs()[0].state {
         nets::PairState::NeedsReview { reason } => reason.clone(),
