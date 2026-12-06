@@ -30,6 +30,7 @@ FORMATS = {
     "pcbcraft-symbol/6": "urn:pcbcraft:schema:symbol:6",
     "pcbcraft-symbol/7": "urn:pcbcraft:schema:symbol:7",
     "pcbcraft-symbol/8": "urn:pcbcraft:schema:symbol:8",
+    "pcbcraft-symbol/9": "urn:pcbcraft:schema:symbol:9",
     "pcbcraft-symbol/10": "urn:pcbcraft:schema:symbol:10",
     "pcbcraft-symbol/3": "urn:pcbcraft:schema:symbol:3",
     "pcbcraft-footprint/1": "urn:pcbcraft:schema:footprint:1",
@@ -39,6 +40,10 @@ FORMATS = {
     "pcbcraft-footprint/7": "urn:pcbcraft:schema:footprint:7",
     "pcbcraft-footprint/8": "urn:pcbcraft:schema:footprint:8",
     "pcbcraft-footprint/9": "urn:pcbcraft:schema:footprint:9",
+    "pcbcraft-footprint/10": "urn:pcbcraft:schema:footprint:10",
+    "pcbcraft-footprint/14": "urn:pcbcraft:schema:footprint:14",
+    "pcbcraft-footprint/15": "urn:pcbcraft:schema:footprint:15",
+    "pcbcraft-footprint/21": "urn:pcbcraft:schema:footprint:21",
     "pcbcraft-category/1": "urn:pcbcraft:schema:category:1",
     "pcbcraft-part/1": "urn:pcbcraft:schema:part:1",
     "pcbcraft-part/2": "urn:pcbcraft:schema:part:2",
@@ -103,7 +108,7 @@ def check_symbol_polarity(checks):
         "units": [{"id": "main", "drawing": [], "pins": [{"terminal": "1", "at_nm": [0, 0]}]}],
     }
     dispatcher = checks["urn:pcbcraft:schema:symbol"]
-    for revision in (*range(1, 9), 10):
+    for revision in range(1, 11):
         tag = f"pcbcraft-symbol/{revision}"
         symbol["format"] = tag
         if revision == 3:
