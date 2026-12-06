@@ -175,11 +175,22 @@ impl MapChart {
             for (diameter, points) in holes {
                 let tool = key(plating, *diameter);
                 let symbol = symbols.get(tool.as_str()).ok_or("Missing drill map chart tool")?;
-                for point in points {
-                    let output = gerber.frame.to_output(*point);
-                    let x = on_grid(output.x_nm);
-                    let y = on_grid(output.y_nm);
-                    hits.push(([x, y], Point { x_nm: point.x_nm + (x - output.x_nm), y_nm: point.y_nm - (y - output.y_nm) }, *symbol));
+                for &[a, b] in points {
+                    let (at, center) = if a == b {
+                        let output = gerber.frame.to_output(a);
+                        let x = on_grid(output.x_nm);
+                        let y = on_grid(output.y_nm);
+                        ([x, y], Point { x_nm: a.x_nm + (x - output.x_nm), y_nm: a.y_nm - (y - output.y_nm) })
+                    } else {
+                        let out_a = gerber.frame.to_output(a);
+                        let out_b = gerber.frame.to_output(b);
+                        let x = (on_grid(out_a.x_nm) + on_grid(out_b.x_nm)) / 2;
+                        let y = (on_grid(out_a.y_nm) + on_grid(out_b.y_nm)) / 2;
+                        let mid = Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: (a.y_nm + b.y_nm) / 2 };
+                        let out_mid = gerber.frame.to_output(mid);
+                        ([x, y], Point { x_nm: mid.x_nm + (x - out_mid.x_nm), y_nm: mid.y_nm - (y - out_mid.y_nm) })
+                    };
+                    hits.push((at, center, *symbol));
                 }
             }
         }
