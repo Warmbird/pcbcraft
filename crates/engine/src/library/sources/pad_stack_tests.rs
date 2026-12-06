@@ -503,7 +503,7 @@ fn polygon_pad_and_template_format_selection_coexist_cleanly() {
     wrong_format["format"] = json!("pcbcraft-footprint/10");
     assert!(read_saved(wrong_format.to_string().as_bytes()).is_err());
 
-    // Unlinking all template pads drops the format back to pcbcraft-footprint/10 for the remaining polygon pad.
+    // Unlinking all template pads returns to the current non-template write format (pcbcraft-footprint/21).
     let linked_ids: Vec<u64> = editor
         .snapshot()
         .objects
@@ -512,7 +512,7 @@ fn polygon_pad_and_template_format_selection_coexist_cleanly() {
         .collect();
     editor.execute(rev, Action::UnlinkPadStackTemplate { objects: linked_ids }).unwrap();
     let local_poly = editor.snapshot().footprint().unwrap();
-    assert_eq!(local_poly.format, "pcbcraft-footprint/10");
+    assert_eq!(local_poly.format, crate::board::definition::CURRENT_FORMAT);
 }
 
 fn c200h120_doc_rev(revision: u32, drill_nm: i64) -> String {

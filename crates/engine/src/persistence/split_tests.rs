@@ -1477,6 +1477,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         reference: None,
         reference_offset: None,
         orientation: None,
+        assembly_label: None,
     });
     ordinary_def.validate().unwrap();
 
@@ -1561,6 +1562,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         reference: None,
         reference_offset: None,
         orientation: None,
+        assembly_label: None,
     });
     padstack_def.validate().unwrap();
 

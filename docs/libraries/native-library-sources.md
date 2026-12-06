@@ -461,15 +461,15 @@ validate those files; use `library.load_source` to validate the whole source.
 
 Every footprint format this build reads is accepted, including footprints with
 plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
-stacks (`pcbcraft-footprint/9`) and named pad-stack template references
-(`pcbcraft-footprint/19`). Format `pcbcraft-footprint/7` and later accept
-any supported mix of holes and optional orientation metadata;
-`pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
-match their authored pad-stack fields, and format 19 is used only when at least
-one pad carries `pad_stack_template`. Named pad-stack templates live in
-`pad-stacks/*.json` (`pcbcraft-pad-stack/1`) and are inspectable via
-`library.search` (`kind: "pad_stack"`), `library.resolve_pad_stack` and
-`library.where_used`. An older format must match the authored
+stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`), named pad-stack template
+references (`pcbcraft-footprint/19`) and assembly label settings (`pcbcraft-footprint/21`).
+Format `pcbcraft-footprint/7` and later accept any supported mix of holes and optional orientation
+metadata; `pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must match their
+authored pad-stack fields, format 19 is used only when at least one pad carries
+`pad_stack_template`, and only `pcbcraft-footprint/21` accepts `assembly_label` (with optional
+per-layer pad stacks). Named pad-stack templates live in `pad-stacks/*.json`
+(`pcbcraft-pad-stack/1`) and are inspectable via `library.search` (`kind: "pad_stack"`),
+`library.resolve_pad_stack` and `library.where_used`. An older format must match the authored
 holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.
@@ -572,9 +572,15 @@ make a refused one loadable.
 
 ## Edit and publish native items
 
-On desktop, **New → Library** creates a native library in an unused folder and
+On desktop, **New → Library** creates a native library in a folder you choose and
 registers it after its manifest is durably written. Choose its name, portable
-library ID and license before selecting the folder. The `user` placeholder,
+library ID and license, then **Choose folder…**. Pick an existing empty folder to
+make it the library itself, or make a new folder in the picker. A folder that
+already contains anything is refused and nothing is written. If creation fails
+partway, cleanup removes the files and folders it made, including a folder it
+created, so a chosen folder is usually left empty for another try. Cleanup is best
+effort: anything another program made or replaced meanwhile is kept, and the error
+then says what remains, so that folder must be emptied before trying again. The `user` placeholder,
 `project-` IDs and bundled identities cannot be publishing destinations. External
 source manifests claiming `project-` IDs are refused; existing project-pinned
 records keep their addresses.
