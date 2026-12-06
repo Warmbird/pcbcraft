@@ -148,6 +148,7 @@ impl Ends {
     /// Index only straight track caps and through vias. The shared bounds lookup prunes
     /// unrelated copper without a net or DRC pass; standalone arc ends are outside this preview.
     fn new(board: &Board) -> Self {
+        let order = board.setup.as_ref().map(super::padstack::copper_order).unwrap_or_default();
         let copper: Vec<_> = board
             .tracks
             .iter()
@@ -160,7 +161,24 @@ impl Ends {
                     radius: track.width_nm as f64 / 2.,
                 })
             })
-            .chain(board.vias.iter().map(|via| End { kind: EndKind::Via, id: via.id, layer: None, at: via.at, radius: via.diameter_nm as f64 / 2. }))
+            .chain(board.vias.iter().flat_map(|via| {
+                if via.has_pad_stack() && !order.is_empty() {
+                    via.conductive_layer_groups(&order)
+                        .into_iter()
+                        .flat_map(move |(diameter, layers)| {
+                            layers.into_iter().map(move |layer| End {
+                                kind: EndKind::Via,
+                                id: via.id,
+                                layer: Some(layer),
+                                at: via.at,
+                                radius: diameter as f64 / 2.,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![End { kind: EndKind::Via, id: via.id, layer: None, at: via.at, radius: via.diameter_nm as f64 / 2. }]
+                }
+            }))
             .collect();
         let index = Tree::new(copper.iter().map(|end| end.contour().bounds()).collect());
         Self { copper, index }

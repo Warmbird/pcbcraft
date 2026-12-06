@@ -338,20 +338,25 @@ fn index_objects(objects: &[Object]) -> BTreeMap<(u8, String, usize), usize> {
     map
 }
 
-/// Collect per-via drill sizes keyed by via UUID string; net assignments are not geometry.
-fn via_drills(query: &ClearanceQuery) -> BTreeMap<String, i64> {
+/// Collect per-via drill sizes and pad stacks keyed by via UUID string; net assignments are not geometry.
+fn via_drills(query: &ClearanceQuery) -> BTreeMap<String, (i64, Option<crate::board::padstack::ViaPadStack>)> {
     let Some(view) = query.authority().view() else {
         return BTreeMap::new();
     };
-    view.vias().iter().map(|via| (via.id.to_string(), via.drill_nm)).collect()
+    view.vias().iter().map(|via| (via.id.to_string(), (via.drill_nm, via.pad_stack.as_deref().cloned()))).collect()
 }
 
 fn same_contour(left: &Contour, right: &Contour) -> bool {
     left == right
 }
 
-/// Compare two matched objects by geometry, layers, mechanical flag, clearance and via drill size.
-fn object_changed(before: &Object, after: &Object, before_vias: &BTreeMap<String, i64>, after_vias: &BTreeMap<String, i64>) -> bool {
+/// Compare two matched objects by geometry, layers, mechanical flag, clearance and via drill/pad-stack.
+fn object_changed(
+    before: &Object,
+    after: &Object,
+    before_vias: &BTreeMap<String, (i64, Option<crate::board::padstack::ViaPadStack>)>,
+    after_vias: &BTreeMap<String, (i64, Option<crate::board::padstack::ViaPadStack>)>,
+) -> bool {
     if !same_contour(&before.contour, &after.contour)
         || before.layers != after.layers
         || before.mechanical != after.mechanical

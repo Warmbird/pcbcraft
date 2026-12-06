@@ -346,7 +346,12 @@ impl Camera {
             .iter()
             .filter(|track| selection.tracks.contains(&track.id))
             .flat_map(|track| [track.start, track.end].into_iter().flat_map(|end| extents(end, (track.width_nm + 1) / 2)));
-        let vias = board.vias().iter().filter(|via| selection.vias.contains(&via.id)).flat_map(|via| extents(via.at, (via.diameter_nm + 1) / 2));
+        let copper_order = board.copper_order();
+        let vias = board
+            .vias()
+            .iter()
+            .filter(|via| selection.vias.contains(&via.id))
+            .flat_map(|via| extents(via.at, (via.max_copper_diameter_nm(&copper_order) + 1) / 2));
         let zones = board.zones().iter().filter(|zone| selection.zones.contains(&zone.id)).flat_map(|zone| zone.points.iter().copied());
         let drawings = board.drawings_for_ids(&selection.drawings).into_iter().flat_map(|drawing| {
             let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;

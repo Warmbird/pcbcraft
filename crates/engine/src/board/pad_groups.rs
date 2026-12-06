@@ -355,8 +355,21 @@ fn check_placed_tie(
         .iter()
         .filter(|track| touches(Some(track.layer), &Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.0)))
         .map(|track| track.id);
-    let via_contacts =
-        view.vias().iter().filter(|via| touches(None, &Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.0))).map(|via| via.id);
+    let order = view.copper_order();
+    let via_contacts = view
+        .vias()
+        .iter()
+        .filter(|via| {
+            if via.has_pad_stack() && !order.is_empty() {
+                via.conductive_layer_groups(&order).into_iter().any(|(diameter, layers)| {
+                    let contour = Contour::capsule(via.at, via.at, diameter as f64 / 2.0);
+                    layers.into_iter().any(|layer| touches(Some(layer), &contour))
+                })
+            } else {
+                touches(None, &Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.0))
+            }
+        })
+        .map(|via| via.id);
     let mut contacts: Vec<_> = track_contacts.chain(via_contacts).collect();
     for arc in view.arc_tracks() {
         if touches(Some(arc.layer), &Contour::circular(arc).map_err(|error| error.to_string())?) {

@@ -29,6 +29,7 @@ const RATED_CIRCUIT_FORMAT: &str = "pcbcraft-clipboard/9";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/11";
 const FILLED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/12";
 const TEXT_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
+const VIA_PADSTACK_FORMAT: &str = "pcbcraft-clipboard/14";
 
 /// Select the board format for the ratings and hole definitions carried by its circuits.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
@@ -476,11 +477,19 @@ impl BoardFragment {
         let legacy = legacy_format(assigned, locked, envelope.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()));
         let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
-        if text != (envelope.format == TEXT_DRAWING_FORMAT)
-            || (!text && filled != (envelope.format == FILLED_DRAWING_FORMAT))
+        let via_padstack = envelope.vias.iter().any(Via::has_pad_stack);
+        if via_padstack != (envelope.format == VIA_PADSTACK_FORMAT)
+            || (!via_padstack && text != (envelope.format == TEXT_DRAWING_FORMAT))
+            || (!via_padstack && !text && filled != (envelope.format == FILLED_DRAWING_FORMAT))
             || (!matches!(
                 envelope.format.as_str(),
-                TEXT_DRAWING_FORMAT | FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT
+                VIA_PADSTACK_FORMAT
+                    | TEXT_DRAWING_FORMAT
+                    | FILLED_DRAWING_FORMAT
+                    | NPTH_FORMAT
+                    | SLOT_FORMAT
+                    | RATED_CIRCUIT_FORMAT
+                    | RATED_SLOT_FORMAT
             ) && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
@@ -524,7 +533,7 @@ impl BoardFragment {
             }
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
         }
-        if !text && !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
+        if !via_padstack && !text && !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
         let mut owners = BTreeSet::new();
@@ -635,7 +644,9 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
+            format: if self.vias.iter().any(Via::has_pad_stack) {
+                VIA_PADSTACK_FORMAT
+            } else if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
                 TEXT_DRAWING_FORMAT
             } else if self.drawings.iter().any(|drawing| drawing.filled) {
                 FILLED_DRAWING_FORMAT

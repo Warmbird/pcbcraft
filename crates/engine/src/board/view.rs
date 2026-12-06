@@ -507,6 +507,11 @@ impl<'a> BoardView<'a> {
         self.project.board.setup.as_ref()
     }
 
+    /// Physical front-to-back copper layer identities for the addressed board, or empty when unconfigured.
+    pub fn copper_order(self) -> Vec<Uuid> {
+        self.setup().map(super::padstack::copper_order).unwrap_or_default()
+    }
+
     /// Clone an existing setup or build a disposable initial draft with the requested copper
     /// count and retained technical-layer IDs, including the virtual Board Outline's. New IDs may
     /// fail to allocate; no document changes.

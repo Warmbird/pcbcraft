@@ -357,7 +357,8 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
     let Some(affected) = same_net(view.project(), [&lands[from], &lands[to]]).await else {
         return Err(CommandError::InvalidParams("Both pads must belong to the same intended net.".into()));
     };
-    let contacts = Contacts::new(&lands, tracks, vias).await;
+    let order = view.copper_order();
+    let contacts = Contacts::new(&lands, tracks, vias, &order).await;
     let no_removals = vec![false; contacts.bounds.len()];
     let mut before = vec![None; no_removals.len()];
     let original = contacts.walk(to, &no_removals, &mut before).await;
@@ -564,7 +565,8 @@ async fn cut_frontier(original: &[usize], remove: &[bool]) -> Vec<usize> {
 
 /// Indexed contour contacts, with the same predicate and stable order as routed islands.
 struct Contacts {
-    contours: Vec<PadContour>,
+    pad_contours: Vec<PadContour>,
+    shapes: Vec<CopperShape>,
     bounds: Vec<[f64; 4]>,
     layers: Vec<Vec<Uuid>>,
     index: Index,
@@ -575,27 +577,30 @@ struct Contacts {
 impl Contacts {
     /// Project one geometry node at a time and build the hierarchy cooperatively.
     /// Store each plated pad's layer groups once, even when the board has many layers.
-    async fn new(lands: &[Land], tracks: &[Track], vias: &[Via]) -> Self {
-        let mut contours = Vec::new();
+    async fn new(lands: &[Land], tracks: &[Track], vias: &[Via], copper_order: &[Uuid]) -> Self {
+        let mut pad_contours = Vec::with_capacity(lands.len());
+        let mut shapes = Vec::new();
         let mut bounds = Vec::new();
         let mut layers = Vec::new();
         for land in lands {
             yield_unit().await;
-            contours.push(land.contour());
+            let contour = land.contour();
+            pad_contours.push(contour.clone());
+            shapes.push(CopperShape::Linear(contour));
             layers.push(land.layers.clone());
         }
         for track in tracks {
             yield_unit().await;
-            contours.push(PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.));
+            shapes.push(CopperShape::Linear(PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)));
             layers.push(vec![track.layer]);
         }
         for via in vias {
             yield_unit().await;
-            contours.push(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.));
+            shapes.push(CopperShape::via(via, copper_order));
         }
-        for contour in &contours {
+        for shape in &shapes {
             yield_unit().await;
-            bounds.push(contour.bounds());
+            bounds.push(shape.bounds());
         }
         let index = Index::new(&bounds).await;
         let mut by_pad = BTreeMap::<_, Vec<_>>::new();
@@ -612,7 +617,7 @@ impl Contacts {
             }
             pad_groups.push(group);
         }
-        Self { contours, bounds, layers, index, pads: lands.len(), pad_group, pad_groups }
+        Self { pad_contours, shapes, bounds, layers, index, pads: lands.len(), pad_group, pad_groups }
     }
 
     /// Visit the addressed land and every other projection of the same physical pad.
@@ -638,9 +643,16 @@ impl Contacts {
                 continue;
             }
             let touching = if pads_only {
-                self.layers[node].iter().any(|layer| self.layers[other].contains(layer)) && self.contours[node].overlaps(&self.contours[other])
+                self.layers[node].iter().any(|layer| self.layers[other].contains(layer))
+                    && self.pad_contours[node].overlaps(&self.pad_contours[other])
             } else {
-                node.max(other) >= self.pads && routed_contact(&self.layers, &self.bounds, &self.contours, node.max(other), node.min(other))
+                node.max(other) >= self.pads
+                    && bounds_touch(self.bounds[node], self.bounds[other])
+                    && self.shapes[node].touches_with_layers(
+                        self.layers.get(node).map(Vec::as_slice),
+                        &self.shapes[other],
+                        self.layers.get(other).map(Vec::as_slice),
+                    )
             };
             if touching {
                 result.push(other);

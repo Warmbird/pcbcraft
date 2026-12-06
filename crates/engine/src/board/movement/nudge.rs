@@ -167,6 +167,7 @@ impl TrackDrag {
     /// A fixed copper contact on one selected endpoint anchors its entire same-layer joint.
     pub fn capture(view: crate::board::view::BoardView<'_>, selected: &BTreeSet<Uuid>, grabbed: Uuid) -> Result<Self, CommandError> {
         let tracks = view.tracks();
+        let order = view.copper_order();
         let lands: Vec<_> = crate::board::track::lands(view).into_iter().map(|land| (land.contour(), land.layers)).collect();
         let stationary = StationaryTracks::new(tracks, selected)?;
         let mut members: Vec<_> = tracks
@@ -178,9 +179,10 @@ impl TrackDrag {
                 let anchors = [t.start, t.end].map(|end| {
                     lands.iter().any(|(shape, layers)| layers.contains(&t.layer) && shape.overlaps_segment(end, end, t.width_nm as f64 / 2.))
                         || view.vias().iter().any(|via| {
+                            let diameter = via.conductive_diameter_on(&order, t.layer).unwrap_or(via.diameter_nm);
                             let dx = i128::from(via.at.x_nm) - i128::from(end.x_nm);
                             let dy = i128::from(via.at.y_nm) - i128::from(end.y_nm);
-                            4 * (dx * dx + dy * dy) <= i128::from(via.diameter_nm + t.width_nm).pow(2)
+                            4 * (dx * dx + dy * dy) <= i128::from(diameter + t.width_nm).pow(2)
                         })
                 });
                 (t.clone(), neighbors, anchors)

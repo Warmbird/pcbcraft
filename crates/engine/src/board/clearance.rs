@@ -939,10 +939,10 @@ impl BoardGeometry {
     /// Keep the checked land projection and prepared arc contours together with their physical islands.
     fn physical_islands_from_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
         let lands = Self::load_validated_lands(view, load_lands)?;
-        let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+        let order = view.copper_order();
+        let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks(), copper_order: &order };
         let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
-        let (copper, members) =
-            if arcs.is_empty() { islands(items.lands, items.tracks, items.vias) } else { super::track::islands_with_arc_geoms(items, &arcs) };
+        let (copper, members) = super::track::islands_with_arc_geoms(items, &arcs);
         let merged = with_logical_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view));
         let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, arcs);
         Ok((geometry, copper, members))
@@ -1038,7 +1038,8 @@ impl BoardGeometry {
         let via_start = lands.len() + tracks.len();
         let arc_start = via_start + vias.len();
         let arc_tracks = &view.arc_tracks()[..arcs.len()];
-        let copper_items = super::track::CopperItems { lands: &lands, tracks, vias, arcs: arc_tracks };
+        let order = view.copper_order();
+        let copper_items = super::track::CopperItems { lands: &lands, tracks, vias, arcs: arc_tracks, copper_order: &order };
         let intrinsic = super::via_nets::node_membership_with_arcs(project, copper_items, &intent);
         let names: Vec<Option<String>> = members
             .iter()
@@ -1128,20 +1129,45 @@ impl BoardGeometry {
             });
         }
         let layers: Vec<_> = view.layers().into_iter().filter(|l| l.purpose == super::setup::LayerPurpose::Copper).map(|l| l.id).collect();
+        let mut extra_via_groups = Vec::new();
         for (index, via) in view.vias().iter().enumerate() {
             let island = copper.vias[&via.id];
+            let intended_nets = node_nets[lands.len() + view.tracks().len() + index].clone();
+            let net = names[island].clone();
+            let name = via.id.to_string();
+            let groups = if via.has_pad_stack() && !order.is_empty() {
+                via.conductive_layer_groups(&order)
+            } else {
+                vec![(via.diameter_nm, layers.clone())]
+            };
+            let mut group_iter = groups.into_iter();
+            let (first_diameter, first_layers) = group_iter.next().unwrap_or((via.diameter_nm, layers.clone()));
             items.push(Object {
-                name: via.id.to_string(),
+                name: name.clone(),
                 kind: ObjectKind::Via,
-                contour: Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.),
-                layers: layers.clone(),
+                contour: Contour::capsule(via.at, via.at, first_diameter as f64 / 2.),
+                layers: first_layers,
                 island,
-                intended_nets: node_nets[lands.len() + view.tracks().len() + index].clone(),
-                net: names[island].clone(),
+                intended_nets: intended_nets.clone(),
+                net: net.clone(),
                 at: via.at,
                 mechanical: false,
                 local_clearance_nm: 0,
             });
+            for (diameter, group_layers) in group_iter {
+                extra_via_groups.push(Object {
+                    name: name.clone(),
+                    kind: ObjectKind::Via,
+                    contour: Contour::capsule(via.at, via.at, diameter as f64 / 2.),
+                    layers: group_layers,
+                    island,
+                    intended_nets: intended_nets.clone(),
+                    net: net.clone(),
+                    at: via.at,
+                    mechanical: false,
+                    local_clearance_nm: 0,
+                });
+            }
         }
         for (index, (arc, geometry)) in arc_tracks.iter().zip(arcs).enumerate() {
             let island = copper.arcs[&arc.id];
@@ -1158,6 +1184,9 @@ impl BoardGeometry {
                 local_clearance_nm: 0,
             });
         }
+        // Additional conductive layer groups for per-layer vias follow copper-node indices
+        // so `items[node]` stays aligned with `members` for shorts and net rules.
+        items.extend(extra_via_groups);
         // Preserve copper-node indexing for the shorts and rules consumers. Only boards with
         // relevant definitions need a second walk over placements; this does not build views.
         if project.board.definitions.values().any(|definition| !definition.non_plated_holes.is_empty() || !definition.mechanical_slots.is_empty()) {

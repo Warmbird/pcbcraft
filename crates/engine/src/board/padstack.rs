@@ -56,6 +56,217 @@ impl CopperSelector {
     }
 }
 
+/// Physical copper layer selectors for a board-level via, in front-to-back stackup order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "side", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViaCopperSelector {
+    Front,
+    Back,
+    Inner { index: u8 },
+}
+
+impl ViaCopperSelector {
+    /// Resolve against the front-to-back physical copper order. The first inner layer is 1.
+    pub fn resolve(self, order: &[Uuid]) -> Option<Uuid> {
+        let offset = match self {
+            Self::Front => 0,
+            Self::Back => order.len().checked_sub(1)?,
+            Self::Inner { index } if index > 0 && usize::from(index) + 1 < order.len() => usize::from(index),
+            Self::Inner { .. } => return None,
+        };
+        order.get(offset).copied()
+    }
+}
+
+/// Explicit circular geometry or an explicitly absent feature for a via layer or mask face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViaLayerFeature {
+    Omitted,
+    Circle { diameter_nm: i64 },
+}
+
+/// A copper land override for one copper layer of a via.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViaCopperOverride {
+    pub layer: ViaCopperSelector,
+    pub feature: ViaLayerFeature,
+}
+
+/// Per-layer copper overrides and independent front/back solder-mask openings for a via.
+/// Unlisted copper layers inherit the via's default pad diameter. Absent mask faces remain
+/// tented (closed); an explicit `Circle` opens the solder mask on that face.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViaPadStack {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copper: Vec<ViaCopperOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub front_mask: Option<ViaLayerFeature>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub back_mask: Option<ViaLayerFeature>,
+}
+
+impl ViaPadStack {
+    /// Validate selector uniqueness and feature dimensions against a via's drill diameter.
+    /// An empty pad stack is rejected; omit `pad_stack` instead to keep uniform via encoding.
+    pub fn valid(&self, drill_nm: i64) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        self != &Self::default()
+            && self.copper.iter().all(|entry| {
+                seen.insert(entry.layer)
+                    && match entry.layer {
+                        ViaCopperSelector::Front | ViaCopperSelector::Back => true,
+                        ViaCopperSelector::Inner { index } => (1..=62).contains(&index),
+                    }
+                    && match entry.feature {
+                        ViaLayerFeature::Omitted => true,
+                        ViaLayerFeature::Circle { diameter_nm } => diameter_nm > drill_nm && diameter_nm <= super::track::MAX_VIA_DIAMETER_NM,
+                    }
+            })
+            && [self.front_mask, self.back_mask].into_iter().flatten().all(|feature| match feature {
+                ViaLayerFeature::Omitted => true,
+                ViaLayerFeature::Circle { diameter_nm } => (1..=super::track::MAX_VIA_DIAMETER_NM).contains(&diameter_nm),
+            })
+    }
+
+    /// Check that every authored copper selector resolves on `order` and at least one copper
+    /// layer retains a land (a via cannot omit copper on every layer).
+    pub fn valid_for_order(&self, order: &[Uuid]) -> bool {
+        if order.len() < 2 {
+            return false;
+        }
+        let mut omitted = std::collections::BTreeSet::new();
+        for entry in &self.copper {
+            let Some(layer) = entry.layer.resolve(order) else {
+                return false;
+            };
+            if entry.feature == ViaLayerFeature::Omitted {
+                omitted.insert(layer);
+            }
+        }
+        omitted.len() < order.len()
+    }
+
+    /// Look up any explicit copper override for `layer` against the physical copper `order`.
+    pub fn copper_override_on(&self, order: &[Uuid], layer: Uuid) -> Option<ViaLayerFeature> {
+        self.copper.iter().find(|entry| entry.layer.resolve(order) == Some(layer)).map(|entry| entry.feature)
+    }
+
+    /// Return the authored mask override for one outer surface, if any.
+    pub fn mask_for(&self, side: super::setup::Side) -> Option<ViaLayerFeature> {
+        match side {
+            super::setup::Side::Front => self.front_mask,
+            super::setup::Side::Back => self.back_mask,
+        }
+    }
+}
+
+/// Validate the JSON value passed to `pcb.set_via_pad_stack` or `pcb.add_via`'s `pad_stack`.
+pub(crate) fn valid_via_pad_stack_param(value: &serde_json::Value) -> bool {
+    serde_json::from_value::<Option<ViaPadStack>>(value.clone())
+        .is_ok_and(|stack| stack.is_none_or(|stack| stack.valid(super::track::MIN_VIA_DRILL_NM)))
+}
+
+/// JSON Schema for a nullable `ViaPadStack` command parameter.
+pub(crate) fn via_pad_stack_schema(nullable: bool) -> serde_json::Value {
+    let feature = serde_json::json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "kind": { "const": "omitted" } },
+                "required": ["kind"]
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "kind": { "const": "circle" },
+                    "diameter_nm": { "type": "integer", "minimum": 1, "maximum": super::track::MAX_VIA_DIAMETER_NM }
+                },
+                "required": ["kind", "diameter_nm"]
+            }
+        ]
+    });
+    let copper_feature = serde_json::json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "kind": { "const": "omitted" } },
+                "required": ["kind"]
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "kind": { "const": "circle" },
+                    "diameter_nm": {
+                        "type": "integer",
+                        "minimum": super::track::MIN_VIA_DRILL_NM + 1,
+                        "maximum": super::track::MAX_VIA_DIAMETER_NM
+                    }
+                },
+                "required": ["kind", "diameter_nm"]
+            }
+        ]
+    });
+    let selector = serde_json::json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "side": { "const": "front" } },
+                "required": ["side"]
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "side": { "const": "back" } },
+                "required": ["side"]
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "side": { "const": "inner" },
+                    "index": { "type": "integer", "minimum": 1, "maximum": 62 }
+                },
+                "required": ["side", "index"]
+            }
+        ]
+    });
+    let object = serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "copper": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "layer": selector,
+                        "feature": copper_feature
+                    },
+                    "required": ["layer", "feature"]
+                }
+            },
+            "front_mask": feature,
+            "back_mask": feature
+        },
+        "anyOf": [
+            { "required": ["copper"], "properties": { "copper": { "minItems": 1 } } },
+            { "required": ["front_mask"] },
+            { "required": ["back_mask"] }
+        ]
+    });
+    if nullable { serde_json::json!({"oneOf": [object, {"type": "null"}]}) } else { object }
+}
+
 /// A land or process aperture with an offset from the physical pad center.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -575,18 +786,32 @@ pub(crate) fn validate_footprint(
     Ok(())
 }
 
-/// Check compatible reusable bindings and validate board-local replacements against the pinned
-/// pad and current copper stackup. The same check serves published edits and native reopen.
+/// Check compatible reusable bindings and validate board-local replacements and via pad stacks
+/// against the pinned pads and current copper stackup. The same check serves published edits and
+/// native reopen.
 pub(crate) fn validate_board(board: &super::Board) -> Result<(), String> {
     let padstack_definitions: std::collections::BTreeSet<_> =
         board.definitions.iter().filter_map(|(key, definition)| definition.has_padstacks().then_some(key)).collect();
-    if padstack_definitions.is_empty() && board.footprints().iter().all(|footprint| footprint.pad_overrides.is_empty()) {
+    let has_via_padstacks = board.vias.iter().any(super::track::Via::has_pad_stack);
+    if padstack_definitions.is_empty() && !has_via_padstacks && board.footprints().iter().all(|footprint| footprint.pad_overrides.is_empty()) {
         return Ok(());
     }
     let order = board.setup.as_ref().map(copper_order);
     for footprint in board.footprints() {
         let has_padstacks = !padstack_definitions.is_empty() && footprint.key().is_some_and(|key| padstack_definitions.contains(&key));
         validate_footprint(board, footprint, order.as_deref(), has_padstacks)?;
+    }
+    if has_via_padstacks {
+        let Some(order) = order.as_deref() else {
+            return Err("layer-specific vias require a configured copper stackup".into());
+        };
+        for via in &board.vias {
+            if let Some(stack) = &via.pad_stack
+                && (!stack.valid(via.drill_nm) || !stack.valid_for_order(order))
+            {
+                return Err(format!("Via {} needs a compatible copper stackup", via.id));
+            }
+        }
     }
     Ok(())
 }
@@ -609,6 +834,13 @@ pub(super) fn validate_topology_change(board: &super::Board, before: &BoardSetup
                     footprint.id, pad.number
                 ));
             }
+        }
+    }
+    for via in &board.vias {
+        if let Some(stack) = &via.pad_stack
+            && (stack.copper.iter().any(|entry| entry.layer.resolve(&old) != entry.layer.resolve(&new)) || !stack.valid_for_order(&new))
+        {
+            return Err(format!("The stackup change would move or remove a copper land on via {}", via.id));
         }
     }
     Ok(())

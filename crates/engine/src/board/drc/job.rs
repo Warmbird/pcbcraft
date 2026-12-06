@@ -195,9 +195,10 @@ impl CheckJob {
                         return true;
                     }
                 }
-                let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+                let order = view.copper_order();
+                let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks(), copper_order: &order };
                 self.builder = Some(if self.arcs.is_empty() {
-                    IslandBuilder::new(items.lands, items.tracks, items.vias)
+                    IslandBuilder::with_order(items.lands, items.tracks, items.vias, &order)
                 } else {
                     IslandBuilder::with_arc_geometries(items, &self.arcs)
                 });
@@ -208,10 +209,12 @@ impl CheckJob {
                     return false;
                 }
                 if let Some(builder) = self.builder.take() {
-                    let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+                    let order = view.copper_order();
+                    let items =
+                        CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks(), copper_order: &order };
                     (self.copper, self.members) = builder.finish_with_arcs(items);
                     let builder = if self.arcs.is_empty() {
-                        IslandBuilder::pad_contacts(items.lands, items.tracks, items.vias, &self.members)
+                        IslandBuilder::with_order(items.lands, items.tracks, items.vias, &order).resume_pad_contacts(&self.members)
                     } else {
                         IslandBuilder::with_arc_geometries(items, &self.arcs).resume_pad_contacts(&self.members)
                     };
@@ -225,7 +228,9 @@ impl CheckJob {
                     return false;
                 }
                 if let Some(builder) = self.builder.take() {
-                    let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+                    let order = view.copper_order();
+                    let items =
+                        CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks(), copper_order: &order };
                     let (_, merged) = builder.finish_with_arcs(items);
                     self.geometry = Some(BoardGeometry::project_contacts(
                         view,

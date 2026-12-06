@@ -177,13 +177,13 @@ unchanged; otherwise the merge is one undo step. A report that would encode to m
 than 15 MiB is refused with `cap_exceeded` before anything changes, dry run or not, so
 the reply always fits the live editor's limit; merge fewer tracks at a time.
 
-`pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
-`via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
+`pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm`,
+`via_drill_nm` and `pad_stack` (per-layer copper land overrides and front/back solder-mask openings), in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
 `dy_nm`, keeping sizes and layers. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
-`tracks` one `width_nm`,
-and `pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`. Each is one
+`tracks` one `width_nm`, `pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`,
+and `pcb.set_via_pad_stack` sets or clears (`pad_stack: null`) per-layer copper land and solder-mask overrides on `vias`. Each is one
 undo step, checks shorts for the copper it changes, and is not an edit when nothing
 changes. Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
 and `.vias`; at least one item is required, and deleting a via keeps its tracks. A route is refused whole when a point is out of range,

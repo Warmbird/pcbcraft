@@ -948,9 +948,16 @@ pub(crate) fn joint_sizes(view: BoardView<'_>, id: Uuid, contour: &PadContour, r
     if contour.track_centerline().is_some() {
         return contour.radius * 2. >= rules.min_track_width_nm as f64;
     }
+    let order = view.copper_order();
     view.vias().binary_search_by_key(&id, |via| via.id).ok().is_some_and(|index| {
         let via = &view.vias()[index];
-        rules.validate_sizes(rules.min_track_width_nm, via.diameter_nm, via.drill_nm).is_ok()
+        if via.has_pad_stack() && !order.is_empty() {
+            via.grouped_copper_lands(&order)
+                .into_iter()
+                .all(|(diameter, _)| rules.validate_sizes(rules.min_track_width_nm, diameter, via.drill_nm).is_ok())
+        } else {
+            rules.validate_sizes(rules.min_track_width_nm, via.diameter_nm, via.drill_nm).is_ok()
+        }
     })
 }
 

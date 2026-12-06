@@ -186,46 +186,61 @@ pub(super) fn visit(
     if !visibility.vias {
         return Ok(());
     }
-    let via_faces: Vec<_> = if stack.is_empty() { vec![front, back] } else { faces.into_values().collect() };
+    let copper_order = board.copper_order();
+    let all_via_faces: Vec<_> = if stack.is_empty() { vec![front, back] } else { faces.values().copied().collect() };
 
     // Reuse the display contour of each via size. Translate every instance before clipping,
     // since overlapping or coincident drills can remove material from a neighboring land.
     let mut meshes = BTreeMap::new();
     for via in board.vias() {
         let at = board1_xy(via.at);
-        if !recesses.is_empty() {
-            for &face in &via_faces {
-                let mut copper = Regions::circle(at, via.diameter_nm)?;
-                subtract_face_openings(&mut copper, face)?;
-                visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
-            }
-            continue;
-        }
-        let dims = (via.diameter_nm, via.drill_nm);
-        let radius = via.diameter_nm as f64 * 0.5;
-        let envelope = [at[0] as f64 - radius, at[1] as f64 - radius, at[0] as f64 + radius, at[1] as f64 + radius];
-        let overlaps = nearby_drills(&drills, envelope, max_drill)
-            .any(|(point, diameter)| (*point, *diameter) != (at, via.drill_nm) && overlaps_circle(envelope, *point, *diameter));
-        let mesh = if overlaps || slots.iter().any(|(bounds, _)| overlap_bounds(envelope, *bounds)) {
-            let mut copper = Regions::circle(at, via.diameter_nm)?;
-            subtract_face_openings(&mut copper, front)?;
-            copper.display_mesh(chord_nm)?
+        let groups: Vec<(i64, Vec<Face>)> = if via.has_pad_stack() && !copper_order.is_empty() && !stack.is_empty() {
+            via.grouped_copper_lands(&copper_order)
+                .into_iter()
+                .map(|(diameter_nm, group_layers)| {
+                    let group_faces = group_layers.into_iter().filter_map(|layer| faces.get(&layer).copied()).collect();
+                    (diameter_nm, group_faces)
+                })
+                .filter(|(_, group_faces): &(i64, Vec<Face>)| !group_faces.is_empty())
+                .collect()
         } else {
-            let mesh = match meshes.entry(dims) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                    Regions::circle([0, 0], dims.0)?.boolean(&Regions::circle([0, 0], dims.1)?, Operation::Difference)?.display_mesh(chord_nm)?,
-                ),
-            };
-            let mut mesh = mesh.clone();
-            for p in &mut mesh.vertices_nm {
-                p[0] += at[0] as f64;
-                p[1] += at[1] as f64;
-            }
-            mesh
+            vec![(via.diameter_nm, all_via_faces.clone())]
         };
-        for &face in &via_faces {
-            visit_face(&mesh, face, &mut emit);
+        for (diameter_nm, via_faces) in groups {
+            if !recesses.is_empty() {
+                for &face in &via_faces {
+                    let mut copper = Regions::circle(at, diameter_nm)?;
+                    subtract_face_openings(&mut copper, face)?;
+                    visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
+                }
+                continue;
+            }
+            let dims = (diameter_nm, via.drill_nm);
+            let radius = diameter_nm as f64 * 0.5;
+            let envelope = [at[0] as f64 - radius, at[1] as f64 - radius, at[0] as f64 + radius, at[1] as f64 + radius];
+            let overlaps = nearby_drills(&drills, envelope, max_drill)
+                .any(|(point, diameter)| (*point, *diameter) != (at, via.drill_nm) && overlaps_circle(envelope, *point, *diameter));
+            let mesh = if overlaps || slots.iter().any(|(bounds, _)| overlap_bounds(envelope, *bounds)) {
+                let mut copper = Regions::circle(at, diameter_nm)?;
+                subtract_face_openings(&mut copper, front)?;
+                copper.display_mesh(chord_nm)?
+            } else {
+                let mesh = match meshes.entry(dims) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                        Regions::circle([0, 0], dims.0)?.boolean(&Regions::circle([0, 0], dims.1)?, Operation::Difference)?.display_mesh(chord_nm)?,
+                    ),
+                };
+                let mut mesh = mesh.clone();
+                for p in &mut mesh.vertices_nm {
+                    p[0] += at[0] as f64;
+                    p[1] += at[1] as f64;
+                }
+                mesh
+            };
+            for &face in &via_faces {
+                visit_face(&mesh, face, &mut emit);
+            }
         }
     }
     Ok(())

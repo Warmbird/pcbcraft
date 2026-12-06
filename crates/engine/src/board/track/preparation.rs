@@ -26,6 +26,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | RESHAPE_TRACKS
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
+            | SET_VIA_PAD_STACK
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
@@ -602,7 +603,14 @@ impl CopperEditJob {
                     }
                     if let Ok(index) = view.vias().binary_search_by_key(&id, |via| via.id) {
                         let via = &view.vias()[index];
-                        policy.via_sizes(Some(via.diameter_nm), Some(via.drill_nm))?;
+                        let order = view.copper_order();
+                        if via.has_pad_stack() && !order.is_empty() {
+                            for (diameter_nm, _) in via.grouped_copper_lands(&order) {
+                                policy.via_sizes(Some(diameter_nm), Some(via.drill_nm))?;
+                            }
+                        } else {
+                            policy.via_sizes(Some(via.diameter_nm), Some(via.drill_nm))?;
+                        }
                     }
                 }
             }
@@ -789,7 +797,8 @@ impl CopperEditJob {
                 }
                 let projected = std::mem::take(&mut self.pitch_lands);
                 projected.iter().try_for_each(Land::validate_material).map_err(CommandError::Unavailable)?;
-                self.builder = Some(IslandBuilder::new(&projected, view.tracks(), view.vias()));
+                let order = view.copper_order();
+                self.builder = Some(IslandBuilder::with_order(&projected, view.tracks(), view.vias(), &order));
                 self.lands = Some(Arc::new(projected));
             }
             1 => {
@@ -813,7 +822,8 @@ impl CopperEditJob {
                 }
                 self.lands = base.ready.clone();
                 if let (Some(lands), Some(candidate)) = (&self.lands, &self.candidate) {
-                    self.builder = Some(IslandBuilder::new(lands, &candidate.board.tracks, &candidate.board.vias));
+                    let order = candidate.board.setup.as_ref().map(crate::board::padstack::copper_order).unwrap_or_default();
+                    self.builder = Some(IslandBuilder::with_order(lands, &candidate.board.tracks, &candidate.board.vias, &order));
                 }
             }
             2 => {
@@ -829,7 +839,9 @@ impl CopperEditJob {
                     let builder = if has_placed_net_ties(candidate) {
                         let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
                         let (copper, members) = builder.finish(lands, tracks, vias);
-                        let builder = IslandBuilder::pad_contacts(lands, tracks, vias, &members).with_direct_pad_ties(lands, &ties);
+                        let order = candidate.board.setup.as_ref().map(crate::board::padstack::copper_order).unwrap_or_default();
+                        let builder =
+                            IslandBuilder::with_order(lands, tracks, vias, &order).resume_pad_contacts(&members).with_direct_pad_ties(lands, &ties);
                         self.class_islands = Some((copper, members));
                         builder
                     } else {
@@ -869,8 +881,10 @@ impl CopperEditJob {
                         || has_placed_net_ties(candidate)
                     {
                         let ties = candidate.board_view(self.context.source.target).map_or_else(DirectPadTies::default, DirectPadTies::capture);
+                        let order = candidate.board.setup.as_ref().map(crate::board::padstack::copper_order).unwrap_or_default();
                         self.builder = Some(
-                            IslandBuilder::pad_contacts(lands, &candidate.board.tracks, &candidate.board.vias, &members)
+                            IslandBuilder::with_order(lands, &candidate.board.tracks, &candidate.board.vias, &order)
+                                .resume_pad_contacts(&members)
                                 .with_direct_pad_ties(lands, &ties),
                         );
                         self.class_islands = Some((copper, members));
@@ -1790,6 +1804,7 @@ mod tests {
                 at,
                 diameter_nm: 500_000,
                 drill_nm: 300_000,
+                pad_stack: None,
                 test_points: Default::default(),
             }];
             board_data.tracks = vec![Track {

@@ -255,7 +255,8 @@ fn island_builder_with_arcs_matches_between_pairwise_and_indexed_paths() {
 
     let v = view(&s);
     let board_lands = lands(v);
-    let items = CopperItems { lands: &board_lands, tracks: v.tracks(), vias: v.vias(), arcs: v.arc_tracks() };
+    let order = v.copper_order();
+    let items = CopperItems { lands: &board_lands, tracks: v.tracks(), vias: v.vias(), arcs: v.arc_tracks(), copper_order: &order };
 
     let mut pairwise = IslandBuilder::try_with_arcs(items).unwrap().on_path(true);
     while !pairwise.step(usize::MAX) {}

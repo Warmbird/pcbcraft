@@ -94,6 +94,7 @@ pub(super) fn import<'a>(
                     at: to_point(*at),
                     diameter_nm: *diameter_nm,
                     drill_nm: *drill_nm,
+                    pad_stack: None,
                     net_assignment: None,
                     test_points: Default::default(),
                 };

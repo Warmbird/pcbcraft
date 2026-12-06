@@ -413,12 +413,16 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
         }
         by_via
     };
+    let mut seen_vias = BTreeSet::new();
     for &index in &member_items {
         let item = &geometry.items[index];
         if item.kind != ObjectKind::Via {
             continue;
         }
         let via = identity(&item.name)?;
+        if !seen_vias.insert(via) {
+            continue;
+        }
         let Some(record) = vias.get(&via) else { continue };
         if !super::via_drill_is_feasible(record.drill_nm) {
             builder.refusal("a via drill is too small for the published plating range");

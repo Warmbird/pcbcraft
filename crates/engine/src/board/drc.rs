@@ -452,31 +452,53 @@ impl BoardView<'_> {
                 });
             }
         }
+        let order = self.copper_order();
         for via in self.vias() {
             let rules = context.map_or(rules, |context| context.limits_for(&via.id.to_string(), rules));
-            for (kind, value, min, max, name) in [
-                (Kind::ViaDiameter, via.diameter_nm, rules.min_via_diameter_nm, rules.max_via_diameter_nm, "Via diameter"),
-                (Kind::ViaDrill, via.drill_nm, rules.min_via_drill_nm, rules.max_via_drill_nm, "Via drill"),
-            ] {
-                if !(min..=max).contains(&value) {
+            if !(rules.min_via_drill_nm..=rules.max_via_drill_nm).contains(&via.drill_nm) {
+                found.push(Violation {
+                    kind: Kind::ViaDrill,
+                    message: format!(
+                        "Via drill is {}, outside {} to {}",
+                        mm(via.drill_nm as f64),
+                        mm(rules.min_via_drill_nm as f64),
+                        mm(rules.max_via_drill_nm as f64)
+                    ),
+                    at: via.at,
+                    items: vec![via.id.to_string()],
+                    nets: Vec::new(),
+                });
+            }
+            let diameters: Vec<i64> = if via.has_pad_stack() && !order.is_empty() {
+                via.grouped_copper_lands(&order).into_iter().map(|(diameter, _)| diameter).collect()
+            } else {
+                vec![via.diameter_nm]
+            };
+            for diameter in diameters {
+                if !(rules.min_via_diameter_nm..=rules.max_via_diameter_nm).contains(&diameter) {
                     found.push(Violation {
-                        kind,
-                        message: format!("{name} is {}, outside {} to {}", mm(value as f64), mm(min as f64), mm(max as f64)),
+                        kind: Kind::ViaDiameter,
+                        message: format!(
+                            "Via diameter is {}, outside {} to {}",
+                            mm(diameter as f64),
+                            mm(rules.min_via_diameter_nm as f64),
+                            mm(rules.max_via_diameter_nm as f64)
+                        ),
                         at: via.at,
                         items: vec![via.id.to_string()],
                         nets: Vec::new(),
                     });
                 }
-            }
-            let ring = (via.diameter_nm - via.drill_nm) / 2;
-            if ring < rules.min_annular_ring_nm {
-                found.push(Violation {
-                    kind: Kind::AnnularRing,
-                    message: format!("Via annular ring is {}, below the {} minimum", mm(ring as f64), mm(rules.min_annular_ring_nm as f64)),
-                    at: via.at,
-                    items: vec![via.id.to_string()],
-                    nets: Vec::new(),
-                });
+                let ring = (diameter - via.drill_nm) / 2;
+                if ring < rules.min_annular_ring_nm {
+                    found.push(Violation {
+                        kind: Kind::AnnularRing,
+                        message: format!("Via annular ring is {}, below the {} minimum", mm(ring as f64), mm(rules.min_annular_ring_nm as f64)),
+                        at: via.at,
+                        items: vec![via.id.to_string()],
+                        nets: Vec::new(),
+                    });
+                }
             }
         }
     }
@@ -540,7 +562,8 @@ impl BoardView<'_> {
         lands.iter().try_for_each(Land::validate_material)?;
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let arc_geoms = arcs.iter().map(super::arc::geometry::ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
-        let items = super::track::CopperItems { lands: &lands, tracks, vias, arcs };
+        let order = self.copper_order();
+        let items = super::track::CopperItems { lands: &lands, tracks, vias, arcs, copper_order: &order };
         let (copper, members) = super::track::islands_with_arc_geoms(items, &arc_geoms);
         let members = super::track::with_logical_pad_contacts(&lands, &copper, members, &super::pad_groups::DirectPadTies::capture(self));
         let mut found = Findings::default();
@@ -621,7 +644,8 @@ impl BoardView<'_> {
                 });
             }
         }
-        let copper = super::track::CopperItems { lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks() };
+        let order = self.copper_order();
+        let copper = super::track::CopperItems { lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks(), copper_order: &order };
         self.collect_shorts(copper, members, &intent, |node| (items[node].name.clone(), items[node].at), found);
     }
 

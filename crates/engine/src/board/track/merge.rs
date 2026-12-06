@@ -122,7 +122,7 @@ impl Span {
 /// Copper that is not a track: vias on every layer and pads on their own layers. Each list is
 /// sorted by left edge and keeps its widest item, so a point query visits only nearby copper.
 struct Obstacles {
-    vias: Vec<([f64; 4], PadContour)>,
+    vias: Vec<([f64; 4], PadContour, Option<Vec<Uuid>>)>,
     via_width: f64,
     pads: Vec<([f64; 4], PadContour, Vec<Uuid>)>,
     pad_width: f64,
@@ -131,11 +131,19 @@ struct Obstacles {
 impl Obstacles {
     /// Capture the board's via and pad copper once per plan in bounded batches.
     async fn new_async(project: &Project, view: BoardView<'_>) -> Self {
+        let order = view.copper_order();
         let mut vias = Vec::with_capacity(view.vias().len());
         for via in view.vias() {
             yield_unit().await;
-            let contour = PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
-            vias.push((contour.bounds(), contour));
+            if via.has_pad_stack() && !order.is_empty() {
+                for (diameter, layers) in via.conductive_layer_groups(&order) {
+                    let contour = PadContour::capsule(via.at, via.at, diameter as f64 / 2.);
+                    vias.push((contour.bounds(), contour, Some(layers)));
+                }
+            } else {
+                let contour = PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
+                vias.push((contour.bounds(), contour, None));
+            }
         }
         vias.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
         let mut pads = Vec::new();
@@ -164,8 +172,10 @@ impl Obstacles {
         let first = self.vias.partition_point(|v| v.0[0] < x - radius - self.via_width);
         let via = self.vias[first..]
             .iter()
-            .take_while(|(bounds, _)| bounds[0] <= x + radius)
-            .any(|(bounds, contour)| reaches(bounds) && contour.overlaps_segment(at, at, radius));
+            .take_while(|(bounds, ..)| bounds[0] <= x + radius)
+            .any(|(bounds, contour, layers)| {
+                layers.as_ref().is_none_or(|layers| layers.contains(&layer)) && reaches(bounds) && contour.overlaps_segment(at, at, radius)
+            });
         let first = self.pads.partition_point(|p| p.0[0] < x - radius - self.pad_width);
         via || self.pads[first..]
             .iter()

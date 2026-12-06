@@ -3452,6 +3452,203 @@
             "minimum": 0,
             "type": "integer"
           },
+          "pad_stack": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "anyOf": [
+                  {
+                    "properties": {
+                      "copper": {
+                        "minItems": 1
+                      }
+                    },
+                    "required": [
+                      "copper"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "front_mask"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "back_mask"
+                    ]
+                  }
+                ],
+                "properties": {
+                  "back_mask": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "omitted"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "diameter_nm": {
+                            "maximum": 10000000,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "circle"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "diameter_nm"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "copper": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "feature": {
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "kind": {
+                                  "const": "omitted"
+                                }
+                              },
+                              "required": [
+                                "kind"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "diameter_nm": {
+                                  "maximum": 10000000,
+                                  "minimum": 50001,
+                                  "type": "integer"
+                                },
+                                "kind": {
+                                  "const": "circle"
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "diameter_nm"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        "layer": {
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "side": {
+                                  "const": "front"
+                                }
+                              },
+                              "required": [
+                                "side"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "side": {
+                                  "const": "back"
+                                }
+                              },
+                              "required": [
+                                "side"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "index": {
+                                  "maximum": 62,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                "side": {
+                                  "const": "inner"
+                                }
+                              },
+                              "required": [
+                                "side",
+                                "index"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "layer",
+                        "feature"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 64,
+                    "type": "array"
+                  },
+                  "front_mask": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "omitted"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "diameter_nm": {
+                            "maximum": 10000000,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "circle"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "diameter_nm"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "target": {
             "oneOf": [
               {
@@ -11489,6 +11686,234 @@
         "required": [
           "expected_revision",
           "vias"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.set_via_pad_stack": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pad_stack": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "anyOf": [
+                  {
+                    "properties": {
+                      "copper": {
+                        "minItems": 1
+                      }
+                    },
+                    "required": [
+                      "copper"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "front_mask"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "back_mask"
+                    ]
+                  }
+                ],
+                "properties": {
+                  "back_mask": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "omitted"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "diameter_nm": {
+                            "maximum": 10000000,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "circle"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "diameter_nm"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "copper": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "feature": {
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "kind": {
+                                  "const": "omitted"
+                                }
+                              },
+                              "required": [
+                                "kind"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "diameter_nm": {
+                                  "maximum": 10000000,
+                                  "minimum": 50001,
+                                  "type": "integer"
+                                },
+                                "kind": {
+                                  "const": "circle"
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "diameter_nm"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        "layer": {
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "side": {
+                                  "const": "front"
+                                }
+                              },
+                              "required": [
+                                "side"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "side": {
+                                  "const": "back"
+                                }
+                              },
+                              "required": [
+                                "side"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "index": {
+                                  "maximum": 62,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                "side": {
+                                  "const": "inner"
+                                }
+                              },
+                              "required": [
+                                "side",
+                                "index"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "layer",
+                        "feature"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 64,
+                    "type": "array"
+                  },
+                  "front_mask": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "omitted"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "diameter_nm": {
+                            "maximum": 10000000,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "circle"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "diameter_nm"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "vias": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "expected_revision",
+          "vias",
+          "pad_stack"
         ],
         "type": "object"
       }

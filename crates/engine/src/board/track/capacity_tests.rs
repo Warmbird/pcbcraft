@@ -86,6 +86,7 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
             at: at((k as i64 * 3_300_000) % (20 * MM), (k as i64 * 7 % 20) * MM + 500_000),
             diameter_nm: 600_000,
             drill_nm: 300_000,
+            pad_stack: None,
         })
         .collect();
     (lands, tracks, vias, layers)
@@ -203,6 +204,7 @@ fn board_validation_names_the_track_and_via_limits() {
         at: at(0, k as i64 * MM),
         diameter_nm: 600_000,
         drill_nm: 300_000,
+        pad_stack: None,
     };
     let mut tracks: Vec<_> = (0..=MAX_TRACKS).map(track).collect();
     let mut vias: Vec<_> = (0..=MAX_VIAS).map(via).collect();
@@ -467,6 +469,7 @@ fn classified_capacity_board(track_count: usize) -> (Project, Value, Point, [Uui
         at: sparse_point(i, -500),
         diameter_nm: DEFAULT_VIA_DIAMETER_NM,
         drill_nm: DEFAULT_VIA_DRILL_NM,
+        pad_stack: None,
         net_assignment: None,
     }));
     board.vias.sort_by_key(|via| via.id);

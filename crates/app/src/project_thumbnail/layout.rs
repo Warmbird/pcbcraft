@@ -231,11 +231,12 @@ impl Thumbnail {
                 thumb.mark(mm(footprint.position), Ink::Copper(Some(side)))?;
             }
         }
+        let copper_order = view.copper_order();
         for via in view.vias() {
             thumb.open(Opening {
                 ends: [mm(via.at); 2],
                 radius: length_mm(via.drill_nm) / 2.0,
-                via_radius: Some(length_mm(via.diameter_nm) / 2.0),
+                via_radius: Some(length_mm(via.max_copper_diameter_nm(&copper_order)) / 2.0),
             })?;
         }
         thumb.bounds.is_finite().then_some(thumb)

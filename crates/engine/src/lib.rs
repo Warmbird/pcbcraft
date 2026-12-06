@@ -53,11 +53,12 @@ pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
+pub use board::padstack::{ViaCopperOverride, ViaCopperSelector, ViaLayerFeature, ViaPadStack};
 pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
-    UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_PAD_STACK,
+    SET_VIA_SIZE, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use session_scope::{SessionScope, is_read_command};
@@ -287,6 +288,8 @@ enum ParamKind {
     NetPropertyChanges,
     ViaDiameter,
     ViaDrill,
+    /// Per-layer copper and solder-mask override stack for a through via, or null to clear.
+    ViaPadStack,
     Closed,
     Locked,
     BoardId,
@@ -500,6 +503,7 @@ impl ParamKind {
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
+            Self::ViaPadStack => board::padstack::via_pad_stack_schema(true),
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
@@ -851,6 +855,7 @@ impl ParamKind {
             Self::ViaDrill if value.as_i64().is_some_and(|n| (board::track::MIN_VIA_DRILL_NM..board::track::MAX_VIA_DIAMETER_NM).contains(&n)) => {
                 Ok(())
             }
+            Self::ViaPadStack if board::padstack::valid_via_pad_stack_param(value) => Ok(()),
             Self::ZonePoints => {
                 serde_json::from_value::<Vec<schematic::Point>>(value.clone()).map_err(|_| "must contain bounded zone vertices").and_then(|points| {
                     board::zones::validate_outline(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon")
@@ -992,6 +997,7 @@ impl ParamKind {
             Self::LayerChanges => Err("must contain layer changes with a vertex index and a copper layer UUID"),
             Self::ViaDiameter => Err("must be a via pad diameter from 50001 to 10000000 nanometers"),
             Self::ViaDrill => Err("must be a via drill from 50000 to 9999999 nanometers"),
+            Self::ViaPadStack => Err("must be null or a valid per-layer via pad stack with unique selectors and valid circular diameters"),
             Self::TrackPath => Err("must contain 2–256 bounded vertices"),
             Self::PreviousRoute => Err("must contain at most 256 bounded vertices"),
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
@@ -2773,6 +2779,12 @@ const CATALOG: &[Command] = &[
                 summary: "Via drill diameter in integer nanometers, smaller than the pad",
                 kind: ParamKind::ViaDrill,
             },
+            Param {
+                name: "pad_stack",
+                required: false,
+                summary: "Optional per-layer copper land and solder-mask overrides; omission or null uses uniform lands and tented masks",
+                kind: ParamKind::ViaPadStack,
+            },
         ],
     },
     Command {
@@ -2869,6 +2881,22 @@ const CATALOG: &[Command] = &[
                 required: true,
                 summary: "Via drill diameter in integer nanometers, smaller than the pad",
                 kind: ParamKind::ViaDrill,
+            },
+        ],
+    },
+    Command {
+        id: SET_VIA_PAD_STACK,
+        title: "Set Via Pad Stack",
+        summary: "Set or clear per-layer copper land and solder-mask overrides on addressed vias, in one undo step. Refused if changed copper would join two different nets or violate the board stackup or via rules.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "vias", required: true, summary: "Unique via UUIDs from board inspection", kind: ParamKind::TrackIds },
+            Param {
+                name: "pad_stack",
+                required: true,
+                summary: "Per-layer copper and solder-mask override stack, or null to restore uniform lands and tented masks",
+                kind: ParamKind::ViaPadStack,
             },
         ],
     },
@@ -4448,6 +4476,7 @@ impl Session {
             | SET_TRACK_WIDTH
             | SET_VIA_NET
             | SET_VIA_SIZE
+            | SET_VIA_PAD_STACK
             | DELETE_TRACKS
             | UNROUTE_CONNECTION
             | SET_COPPER_LOCKED
@@ -5104,6 +5133,7 @@ impl Session {
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
                 | SET_VIA_SIZE
+                | SET_VIA_PAD_STACK
                 | DELETE_TRACKS
                 | UNROUTE_CONNECTION
                 | SET_COPPER_LOCKED
@@ -5519,9 +5549,8 @@ impl Session {
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
             }
-            ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
-                self.edit_tracks(id, params)?
-            }
+            ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | SET_VIA_PAD_STACK
+            | DELETE_TRACKS => self.edit_tracks(id, params)?,
             "edit.undo" => self.step(false),
             "edit.redo" => self.step(true),
             _ => return Err(CommandError::Unknown(id.to_owned())),

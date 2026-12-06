@@ -978,8 +978,11 @@ impl BoardView<'_> {
                     gerber.stroke(&[track.start, track.end], track.width_nm, Some(ApertureFunction::Conductor));
                 });
             }
+            let order = super::padstack::copper_order(setup);
             for via in self.vias() {
-                gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad)));
+                if let Some(diameter) = via.copper_diameter_on(&order, layer.id) {
+                    gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], diameter, Some(ApertureFunction::ViaPad)));
+                }
             }
             pours.write(&mut gerber, layer.id, nets);
             let position = match (index, layer.side) {
@@ -1004,6 +1007,11 @@ impl BoardView<'_> {
             for (pad, placed_cardinal, ..) in &pads {
                 if let Some(land) = pad.solder_mask_opening(surface, layer) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                }
+            }
+            for via in self.vias() {
+                if let Some(diameter) = via.solder_mask_diameter_nm(surface) {
+                    gerber.stroke(&[via.at], diameter, Some(ApertureFunction::Material));
                 }
             }
             for footprint in board.footprints() {

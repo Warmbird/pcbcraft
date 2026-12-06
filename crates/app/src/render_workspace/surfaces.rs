@@ -81,6 +81,11 @@ pub(super) fn visit(
                     }
                 }
             }
+            for via in board.vias() {
+                if let Some(diameter) = via.solder_mask_diameter_nm(side) {
+                    openings.push(Regions::circle(board1_xy(via.at), diameter)?);
+                }
+            }
             for drawing in drawings.iter().filter(|drawing| {
                 selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Mask && layer.side == Some(side))
             }) {
@@ -189,8 +194,12 @@ fn visit_mask_over_copper(
         }
     }
     if selection.visibility.vias {
+        let order = board.copper_order();
         for via in board.vias() {
-            tint(Regions::circle(board1_xy(via.at), via.diameter_nm)?)?;
+            let diameter = if via.has_pad_stack() && !order.is_empty() { via.copper_diameter_on(&order, layer) } else { Some(via.diameter_nm) };
+            if let Some(diameter) = diameter {
+                tint(Regions::circle(board1_xy(via.at), diameter)?)?;
+            }
         }
     }
     if let Some(fill) = selection.fill {

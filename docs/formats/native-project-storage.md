@@ -365,6 +365,19 @@ same historical records.
 
 ### Current board records
 
+Boards with at least one via carrying a per-layer `pad_stack` use
+`pcbcraft-board/68`. Each via may optionally attach a `pad_stack` holding
+per-layer `copper` overrides (`front`, `back`, or 1-based `inner` index, each
+either `circle` with `diameter_nm > drill_nm` or `omitted`, keeping at least one
+copper land on the board's copper stackup) and optional `front_mask` /
+`back_mask` solder-mask features (`circle` for an explicit mask opening or
+`omitted` for tented; omitted or absent leaves vias tented by default). Format
+68 also accepts every format 67 record. A board whose vias carry no `pad_stack`
+keeps its earlier format, an older board header that carries a via `pad_stack`
+is refused, and format 68 without one is refused. Clipboard snippets carrying a
+via `pad_stack` use `pcbcraft-clipboard/14` with the same lazy-upgrade and
+strict-gating rule.
+
 Boards with a board-local pad override that lists
 [windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
 use `pcbcraft-board/67`. The override's `pad_stack` carries

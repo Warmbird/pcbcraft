@@ -173,10 +173,11 @@ impl RoutedNets {
         }
         let land_count = lands.len();
         let mut names = BTreeMap::new();
+        let order = view.copper_order();
         let objects = if tracks.is_empty() && vias.is_empty() {
             BTreeMap::new()
         } else {
-            let roots = IslandBuilder::new(&lands, tracks, vias).fabrication_roots();
+            let roots = IslandBuilder::with_order(&lands, tracks, vias, &order).fabrication_roots();
             let mut intents = vec![Intent::Unnamed; roots.len()];
             for (node, (&root, &member)) in roots.iter().zip(&intrinsic).enumerate() {
                 let intent = match member {

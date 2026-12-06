@@ -81,11 +81,28 @@ impl BoardView<'_> {
             return Vec::new();
         }
         let membership = self.copper_with_nets();
+        let order = self.copper_order();
         let pad_islands: BTreeSet<_> = membership.as_ref().map(|(copper, _)| copper.pads.values().copied().collect()).unwrap_or_default();
         self.vias()
             .iter()
             .map(|via| {
                 let mut value = via.inspect();
+                value["hole"] = json!({
+                    "diameter_nm": via.drill_nm,
+                    "shape": "circle",
+                    "span": "through",
+                    "plating": "plated",
+                });
+                value["resolved_lands"] = json!(
+                    via.resolved_copper_lands(&order)
+                        .into_iter()
+                        .map(|(layer, diameter_nm)| json!({"layer": layer, "shape": "circle", "diameter_nm": diameter_nm}))
+                        .collect::<Vec<_>>()
+                );
+                value["resolved_mask"] = json!({
+                    "front": via.solder_mask_diameter_nm(super::setup::Side::Front).map(|diameter_nm| json!({"shape": "circle", "diameter_nm": diameter_nm})),
+                    "back": via.solder_mask_diameter_nm(super::setup::Side::Back).map(|diameter_nm| json!({"shape": "circle", "diameter_nm": diameter_nm})),
+                });
                 value["assignment_mode"] = json!(if via.net_assignment.is_some() { "explicit" } else { "automatic" });
                 value["net_state"] = json!(via.net_assignment.map(|a| self.project().via_net_state(a)).unwrap_or("automatic"));
                 match &membership {
@@ -199,7 +216,7 @@ pub(super) fn node_membership(
     vias: &[Via],
     memberships: &Memberships,
 ) -> Vec<Option<usize>> {
-    node_membership_with_arcs(project, super::track::CopperItems { lands, tracks, vias, arcs: &[] }, memberships)
+    node_membership_with_arcs(project, super::track::CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[] }, memberships)
 }
 
 /// Resolve intrinsic net intent from schematic or board-owned assignments independently of contacts.

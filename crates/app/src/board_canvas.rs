@@ -1965,6 +1965,7 @@ fn geometry_for_box(
         })
         .map(|z| z.id)
         .collect();
+    let copper_order = project.copper_order();
     let visible_copper = project.layers().iter().any(|l| l.purpose == LayerPurpose::Copper && !state.hidden_layers.contains(&l.id.to_string()));
     let vias = project
         .vias()
@@ -1972,7 +1973,7 @@ fn geometry_for_box(
         .filter(|v| filters.vias && filters.permits_lock(v.locked) && visible_copper)
         .filter(|v| {
             let center = camera.screen(v.at, rect);
-            let radius = radius(v.diameter_nm / 2);
+            let radius = radius(v.max_copper_diameter_nm(&copper_order) / 2);
             if crossing {
                 window.clamp(center).distance(center) <= radius
             } else {

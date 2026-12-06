@@ -752,10 +752,11 @@ pub(super) fn copper_choices(
             })
             .map(|track| track.id)
     };
+    let copper_order = view.copper_order();
     view.vias()
         .iter()
         .rev()
-        .filter(move |via| kinds.via(via) && hit_via(pointer, camera, rect, via))
+        .filter(move |via| kinds.via(via) && hit_via(pointer, camera, rect, via, &copper_order, active))
         .map(|via| via.id)
         .chain(track_hits(true))
         .chain(track_hits(false))
@@ -921,9 +922,23 @@ fn hit(pointer: Pos2, camera: &Camera, rect: Rect, track: &Track) -> bool {
     pointer.distance(a + t * delta) <= (width_px(camera, rect, track.width_nm) / 2.).max(PICK_PX)
 }
 
+/// Effective 2D display and pick diameter for a via on the active copper layer.
+/// On an active copper layer with an omitted land, fall back to the plated drill barrel;
+/// when no copper layer is active, use the widest land across the stackup.
+fn via_display_diameter_nm(via: &Via, copper_order: &[Uuid], active: Option<Uuid>) -> i64 {
+    if !via.has_pad_stack() || copper_order.is_empty() {
+        return via.diameter_nm;
+    }
+    match active.and_then(|layer| via.conductive_diameter_on(copper_order, layer)) {
+        Some(diameter) => diameter,
+        None => via.max_copper_diameter_nm(copper_order),
+    }
+}
+
 /// Whether the pointer lies on a via's pad, with a minimum pick radius for small vias.
-fn hit_via(pointer: Pos2, camera: &Camera, rect: Rect, via: &Via) -> bool {
-    camera.screen(via.at, rect).distance(pointer) <= (width_px(camera, rect, via.diameter_nm) / 2.).max(PICK_PX)
+fn hit_via(pointer: Pos2, camera: &Camera, rect: Rect, via: &Via, copper_order: &[Uuid], active: Option<Uuid>) -> bool {
+    let diameter = via_display_diameter_nm(via, copper_order, active);
+    camera.screen(via.at, rect).distance(pointer) <= (width_px(camera, rect, diameter) / 2.).max(PICK_PX)
 }
 
 /// A board length in screen points at this view's zoom.
@@ -1930,6 +1945,7 @@ pub(super) fn paint(
             );
         }
     }
+    let copper_order = view.copper_order();
     let centers: std::collections::BTreeMap<_, _> = visible_moves.iter().map(|m| (m.via, m.at)).collect();
     for item in view.vias() {
         let selected = state.selected.contains(&item.id);
@@ -1938,13 +1954,14 @@ pub(super) fn paint(
         let dimmed = drag_active && displaced.is_none() && !drag_via_contacts.contains(&(center.x_nm, center.y_nm));
         let emphasized = if drag_active { dimmed.then_some(false) } else { focus.map(|focus| focus.contains_copper(&item.id)) };
         let screen = camera.screen(center, rect);
-        let radius = width_px(camera, rect, item.diameter_nm) / 2.;
+        let diameter = via_display_diameter_nm(item, &copper_order, active_layer);
+        let radius = width_px(camera, rect, diameter) / 2.;
         let drill = width_px(camera, rect, item.drill_nm) / 2.;
         labels.cover_disc(screen, radius);
         pcbcraft_chrome::board::via(&painter, screen, radius, drill, selected, displaced.is_some(), emphasized);
         let visible = view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()));
         if visible && let Some(name) = names.and_then(|names| names.get(&item.id)) {
-            labels.via(screen, width_px(camera, rect, item.diameter_nm), name, dimmed);
+            labels.via(screen, width_px(camera, rect, diameter), name, dimmed);
         }
     }
     labels
@@ -1981,10 +1998,12 @@ pub(super) fn paint_collisions(painter: &egui::Painter, rect: Rect, camera: &Cam
             }
         } else if let Ok(index) = vias.binary_search_by_key(&id, |via| via.id) {
             let via = &vias[index];
+            let copper_order = view.copper_order();
+            let diameter = via.max_copper_diameter_nm(&copper_order);
             pcbcraft_chrome::board::collision_via(
                 painter,
                 camera.screen(moved_vias.iter().find(|v| v.via == id).map_or(via.at, |v| v.at), rect),
-                width_px(camera, rect, via.diameter_nm) / 2.,
+                width_px(camera, rect, diameter) / 2.,
                 width_px(camera, rect, via.drill_nm) / 2.,
             );
         }

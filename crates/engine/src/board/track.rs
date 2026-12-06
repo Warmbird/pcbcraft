@@ -35,6 +35,8 @@ pub const RESHAPE_TRACKS: &str = "pcb.reshape_tracks";
 pub const SET_TRACK_WIDTH: &str = "pcb.set_track_width";
 /// Change the pad diameter and drill of addressed vias.
 pub const SET_VIA_SIZE: &str = "pcb.set_via_size";
+/// Set or clear per-layer copper overrides and solder-mask openings on addressed vias.
+pub const SET_VIA_PAD_STACK: &str = "pcb.set_via_pad_stack";
 /// Remove addressed track segments and vias without changing footprints or other copper.
 pub const DELETE_TRACKS: &str = "pcb.delete_tracks";
 mod unroute;
@@ -198,7 +200,8 @@ impl Track {
     }
 }
 
-/// A plated through hole whose round pad spans every copper layer of the board.
+/// A plated through hole whose round pad spans every copper layer of the board, unless a
+/// per-layer `pad_stack` overrides individual copper layers or outer solder-mask openings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Via {
@@ -212,12 +215,93 @@ pub struct Via {
     pub at: Point,
     pub diameter_nm: i64,
     pub drill_nm: i64,
+    /// Optional per-layer copper overrides and explicit front/back solder-mask openings.
+    /// Omitted on uniform tented vias to preserve legacy native board encodings.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub pad_stack: Option<Box<super::padstack::ViaPadStack>>,
     /// Authored face markings; the native board document owns their encoding.
     #[serde(skip)]
     pub test_points: super::test_points::Flags,
 }
 
 impl Via {
+    /// Whether this via carries authored per-layer copper or solder-mask overrides.
+    pub fn has_pad_stack(&self) -> bool {
+        self.pad_stack.is_some()
+    }
+
+    /// Resolve the copper land diameter on `layer` against front-to-back copper `order`.
+    /// Returns `None` when `layer` is outside `order` or explicitly omitted on that layer.
+    pub fn copper_diameter_on(&self, order: &[Uuid], layer: Uuid) -> Option<i64> {
+        if !order.contains(&layer) {
+            return None;
+        }
+        match self.pad_stack.as_deref().and_then(|stack| stack.copper_override_on(order, layer)) {
+            Some(super::padstack::ViaLayerFeature::Omitted) => None,
+            Some(super::padstack::ViaLayerFeature::Circle { diameter_nm }) => Some(diameter_nm),
+            None => Some(self.diameter_nm),
+        }
+    }
+
+    /// Resolve the physical conductive diameter on `layer`: the copper land when present,
+    /// or the plated barrel (`drill_nm`) when the land is omitted on that layer.
+    pub fn conductive_diameter_on(&self, order: &[Uuid], layer: Uuid) -> Option<i64> {
+        if !order.contains(&layer) {
+            return None;
+        }
+        Some(self.copper_diameter_on(order, layer).unwrap_or(self.drill_nm))
+    }
+
+    /// Resolve all non-omitted copper lands in physical front-to-back `order`.
+    pub fn resolved_copper_lands(&self, order: &[Uuid]) -> Vec<(Uuid, i64)> {
+        order.iter().copied().filter_map(|layer| self.copper_diameter_on(order, layer).map(|diameter| (layer, diameter))).collect()
+    }
+
+    /// Group non-omitted copper layers that share the same land diameter, preserving order.
+    pub fn grouped_copper_lands(&self, order: &[Uuid]) -> Vec<(i64, Vec<Uuid>)> {
+        let mut groups: Vec<(i64, Vec<Uuid>)> = Vec::new();
+        for (layer, diameter) in self.resolved_copper_lands(order) {
+            if let Some((_, layers)) = groups.iter_mut().find(|(d, _)| *d == diameter) {
+                layers.push(layer);
+            } else {
+                groups.push((diameter, vec![layer]));
+            }
+        }
+        groups
+    }
+
+    /// Group all copper layers in `order` by physical conductive diameter (land when present,
+    /// plated barrel `drill_nm` when the land is omitted). Uniform vias yield one group.
+    pub fn conductive_layer_groups(&self, order: &[Uuid]) -> Vec<(i64, Vec<Uuid>)> {
+        let mut groups: Vec<(i64, Vec<Uuid>)> = Vec::new();
+        for &layer in order {
+            let diameter = self.copper_diameter_on(order, layer).unwrap_or(self.drill_nm);
+            if let Some((_, layers)) = groups.iter_mut().find(|(d, _)| *d == diameter) {
+                layers.push(layer);
+            } else {
+                groups.push((diameter, vec![layer]));
+            }
+        }
+        groups
+    }
+
+    /// Resolve the solder-mask opening diameter on `side`, or `None` when the via is tented.
+    pub fn solder_mask_diameter_nm(&self, side: super::setup::Side) -> Option<i64> {
+        match self.pad_stack.as_deref().and_then(|stack| stack.mask_for(side)) {
+            Some(super::padstack::ViaLayerFeature::Circle { diameter_nm }) => Some(diameter_nm),
+            Some(super::padstack::ViaLayerFeature::Omitted) | None => None,
+        }
+    }
+
+    /// Largest resolved copper land diameter across `order`, falling back to `diameter_nm`
+    /// when `order` is empty.
+    pub fn max_copper_diameter_nm(&self, order: &[Uuid]) -> i64 {
+        if self.pad_stack.is_none() || order.is_empty() {
+            return self.diameter_nm;
+        }
+        order.iter().filter_map(|&layer| self.copper_diameter_on(order, layer)).max().unwrap_or(self.diameter_nm)
+    }
+
     /// Inspect lock state and any authored test-point marks without changing the board.
     pub fn inspect(&self) -> Value {
         let mut value = json!(self);
@@ -228,7 +312,8 @@ impl Via {
         value
     }
 
-    /// Reject nil identities, out-of-range positions, and drills that do not fit inside the pad.
+    /// Reject nil identities, out-of-range positions, invalid pad stacks, and drills that do not
+    /// fit inside the pad.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.id.is_nil()
             || self.net_assignment.is_some_and(|a| a.project.is_nil() || a.scope.id.is_nil() || a.net.is_nil())
@@ -239,6 +324,9 @@ impl Via {
             return Err(format!(
                 "a via needs a non-nil identity, a bounded position, a diameter up to {MAX_VIA_DIAMETER_NM} nm and a drill from {MIN_VIA_DRILL_NM} nm up to but smaller than its diameter"
             ));
+        }
+        if self.pad_stack.as_ref().is_some_and(|stack| !stack.valid(self.drill_nm)) {
+            return Err("a via pad stack needs unique valid layer selectors, copper diameters larger than the drill, and bounded mask openings".into());
         }
         Ok(())
     }
@@ -265,13 +353,14 @@ fn copper_layer_ids(project: &Project) -> BTreeSet<Uuid> {
 pub(crate) fn validate(project: &Project, tracks: &mut [Track], vias: &mut [Via]) -> Result<(), String> {
     validate_counts(tracks.len(), vias.len())?;
     let copper = copper_layer_ids(project);
+    let order = project.board.setup.as_ref().map(super::padstack::copper_order).unwrap_or_default();
     let mut ids = BTreeSet::new();
     for track in tracks.iter() {
         check_track(track, &copper, &mut ids)?;
     }
     check_via_layers(!vias.is_empty(), &copper)?;
     for via in vias.iter() {
-        check_via(via, &mut ids)?;
+        check_via(via, &order, &mut ids)?;
     }
     tracks.sort_by_key(|track| track.id);
     vias.sort_by_key(|via| via.id);
@@ -299,8 +388,13 @@ fn check_via_layers(any_vias: bool, copper: &BTreeSet<Uuid>) -> Result<(), Strin
 }
 
 /// Check one via of a candidate after every segment, recording its identity.
-fn check_via(via: &Via, ids: &mut BTreeSet<Uuid>) -> Result<(), String> {
+fn check_via(via: &Via, order: &[Uuid], ids: &mut BTreeSet<Uuid>) -> Result<(), String> {
     via.validate()?;
+    if let Some(stack) = &via.pad_stack
+        && !stack.valid_for_order(order)
+    {
+        return Err("via pad stack layers must match the board copper stackup and keep at least one copper land".into());
+    }
     if !ids.insert(via.id) {
         return Err("duplicate track or via identity".into());
     }
@@ -314,6 +408,7 @@ pub(super) struct CopperItems<'a> {
     pub(super) tracks: &'a [Track],
     pub(super) vias: &'a [Via],
     pub(super) arcs: &'a [ArcTrack],
+    pub(super) copper_order: &'a [Uuid],
 }
 
 /// Copper islands for one board snapshot: which pads, tracks, vias and arcs are joined by copper.
@@ -411,7 +506,8 @@ impl<'a> BoardView<'a> {
         }
         let lands = lands(self);
         lands.iter().try_for_each(Land::validate_material)?;
-        let items = CopperItems { lands: &lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks() };
+        let order = self.copper_order();
+        let items = CopperItems { lands: &lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks(), copper_order: &order };
         Ok(islands_with_arcs(items)?.0)
     }
 
@@ -454,7 +550,8 @@ impl<'a> BoardView<'a> {
         self.require_no_teardrops()?;
         let lands = lands(self);
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
-        let items = CopperItems { lands: &lands, tracks, vias, arcs };
+        let order = self.copper_order();
+        let items = CopperItems { lands: &lands, tracks, vias, arcs, copper_order: &order };
         let (copper, members) = match self.filled_zones() {
             Some(Ok(fill)) => (fill.copper.clone(), fill.members.clone()),
             _ => islands_with_arcs(items)?,
@@ -596,8 +693,16 @@ pub(super) fn pad_edit_loses_contact(before: BoardView<'_>, after: BoardView<'_>
     };
     let old = groups(before);
     let new = groups(after);
-    let builder =
-        |lands: &[Land]| IslandBuilder::try_with_arcs(CopperItems { lands, tracks: before.tracks(), vias: before.vias(), arcs: before.arc_tracks() });
+    let order = before.copper_order();
+    let builder = |lands: &[Land]| {
+        IslandBuilder::try_with_arcs(CopperItems {
+            lands,
+            tracks: before.tracks(),
+            vias: before.vias(),
+            arcs: before.arc_tracks(),
+            copper_order: &order,
+        })
+    };
     let (Ok(old_index), Ok(new_index)) = (builder(&old), builder(&new)) else { return true };
     (0..old_index.shapes.len() - old.len()).any(|other| {
         (0..old.len()).any(|pad| old_index.routed_contact(other + old.len(), pad))
@@ -616,8 +721,10 @@ pub(super) fn loses_contact(before: BoardView<'_>, after: BoardView<'_>, copper:
     {
         return true;
     }
-    let old = IslandBuilder::new(&old_lands, before.tracks(), before.vias());
-    let new = IslandBuilder::new(&new_lands, after.tracks(), after.vias());
+    let old_order = before.copper_order();
+    let new_order = after.copper_order();
+    let old = IslandBuilder::with_order(&old_lands, before.tracks(), before.vias(), &old_order);
+    let new = IslandBuilder::with_order(&new_lands, after.tracks(), after.vias(), &new_order);
     let moved: Vec<_> = old_lands
         .iter()
         .map(|land| footprints.contains(&land.key.0))
@@ -654,7 +761,7 @@ pub(super) fn loses_contact(before: BoardView<'_>, after: BoardView<'_>, copper:
 /// Union-find over lands, then tracks, then vias. Returns islands plus each island's member
 /// node indices, numbered in that order.
 pub(super) fn islands(lands: &[Land], tracks: &[Track], vias: &[Via]) -> (Copper, Vec<Vec<usize>>) {
-    let items = CopperItems { lands, tracks, vias, arcs: &[] };
+    let items = CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[] };
     build_islands(items, None).unwrap_or_default()
 }
 
@@ -738,40 +845,95 @@ thread_local! {
 /// bounding-box test rejects distant items before any contour is built.
 /// Invalid arc geometry is an error, as it is for island building.
 pub(super) fn via_touches_copper(view: BoardView<'_>, via: &Via) -> Result<bool, String> {
-    let radius = via.diameter_nm as f64 / 2.;
-    let shape = CopperShape::Linear(PadContour::capsule(via.at, via.at, radius));
+    let order = view.copper_order();
+    let shape = CopperShape::via(via, &order);
     let reach = shape.bounds();
     let near = |b: [f64; 4]| b[0] <= reach[2] && b[2] >= reach[0] && b[1] <= reach[3] && b[3] >= reach[1];
-    let segment = |a: Point, b: Point, half: f64| {
+    let segment = |a: Point, b: Point, half: f64, layer: Uuid| {
         near([a.x_nm.min(b.x_nm) as f64 - half, a.y_nm.min(b.y_nm) as f64 - half, a.x_nm.max(b.x_nm) as f64 + half, a.y_nm.max(b.y_nm) as f64 + half])
-            && CopperShape::Linear(PadContour::capsule(a, b, half)).touches(&shape)
+            && shape.touches_with_layers(None, &CopperShape::Linear(PadContour::capsule(a, b, half)), Some(&[layer]))
     };
-    if view.tracks().iter().any(|t| segment(t.start, t.end, t.width_nm as f64 / 2.))
-        || view.vias().iter().any(|v| v.id != via.id && segment(v.at, v.at, v.diameter_nm as f64 / 2.))
-        || lands_from_footprints(view.footprints_meeting(reach))
-            .iter()
-            .map(Land::contour)
-            .any(|contour| near(contour.bounds()) && CopperShape::Linear(contour).touches(&shape))
+    if view.tracks().iter().any(|t| segment(t.start, t.end, t.width_nm as f64 / 2., t.layer))
+        || view.vias().iter().any(|v| {
+            if v.id == via.id {
+                return false;
+            }
+            let other = CopperShape::via(v, &order);
+            near(other.bounds()) && shape.touches_with_layers(None, &other, None)
+        })
+        || lands_from_footprints(view.footprints_meeting(reach)).iter().any(|land| {
+            let contour = land.contour();
+            near(contour.bounds()) && shape.touches_with_layers(None, &CopperShape::Linear(contour), Some(&land.layers))
+        })
     {
         return Ok(true);
     }
     for arc in view.arc_tracks() {
-        let arc = CopperShape::Arc(ArcGeometry::from_track(arc)?);
-        if near(arc.bounds()) && arc.touches(&shape) {
+        let geom = CopperShape::Arc(ArcGeometry::from_track(arc)?);
+        if near(geom.bounds()) && shape.touches_with_layers(None, &geom, Some(&[arc.layer])) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Copper contact primitive for island building: a linear pad/track/via contour or an arc.
+/// Copper contact primitive for island building: a linear pad/track/via contour, an arc, or a
+/// via whose conductive diameter varies across copper layers.
 enum CopperShape {
     Linear(PadContour),
     Arc(ArcGeometry),
+    LayeredVia {
+        at: Point,
+        max_radius: f64,
+        groups: Vec<(PadContour, Vec<Uuid>)>,
+    },
 }
 
 impl CopperShape {
-    /// Exact contact test shared across pads, straight tracks, vias and circular arcs.
+    /// Build a via's contact shape against `order`, staying on the fast `Linear` path whenever
+    /// every copper layer shares one diameter.
+    fn via(via: &Via, order: &[Uuid]) -> Self {
+        if via.pad_stack.is_none() || order.is_empty() {
+            return Self::Linear(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.));
+        }
+        let groups = via.conductive_layer_groups(order);
+        match groups.as_slice() {
+            [] => Self::Linear(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)),
+            [(diameter, _)] => Self::Linear(PadContour::capsule(via.at, via.at, *diameter as f64 / 2.)),
+            _ => {
+                let max_radius = groups.iter().map(|(diameter, _)| *diameter).max().unwrap_or(via.diameter_nm) as f64 / 2.;
+                let contours = groups
+                    .into_iter()
+                    .map(|(diameter, layers)| (PadContour::capsule(via.at, via.at, diameter as f64 / 2.), layers))
+                    .collect();
+                Self::LayeredVia { at: via.at, max_radius, groups: contours }
+            }
+        }
+    }
+
+    /// Exact contact test shared across pads, straight tracks, vias and circular arcs, honoring
+    /// layer overlap for both uniform and per-layer vias.
+    fn touches_with_layers(&self, self_layers: Option<&[Uuid]>, other: &Self, other_layers: Option<&[Uuid]>) -> bool {
+        let shared = |a: Option<&[Uuid]>, b: Option<&[Uuid]>| match (a, b) {
+            (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
+            (None, Some(b)) | (Some(b), None) => !b.is_empty(),
+            (None, None) => true,
+        };
+        match (self, other) {
+            (Self::LayeredVia { groups, .. }, Self::LayeredVia { groups: other_groups, .. }) => groups.iter().any(|(c1, l1)| {
+                other_groups.iter().any(|(c2, l2)| l1.iter().any(|layer| l2.contains(layer)) && c1.touches(c2))
+            }),
+            (Self::LayeredVia { groups, .. }, other_shape) => groups.iter().any(|(contour, layers)| {
+                shared(Some(layers.as_slice()), other_layers) && Self::Linear(contour.clone()).touches(other_shape)
+            }),
+            (other_shape, Self::LayeredVia { groups, .. }) => groups.iter().any(|(contour, layers)| {
+                shared(self_layers, Some(layers.as_slice())) && other_shape.touches(&Self::Linear(contour.clone()))
+            }),
+            _ => shared(self_layers, other_layers) && self.touches(other),
+        }
+    }
+
+    /// Exact contact test between two non-layered primitives (or any layer of a layered via).
     fn touches(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Linear(a), Self::Linear(b)) => a.touches(b),
@@ -783,6 +945,8 @@ impl CopperShape {
                 }
             }
             (Self::Arc(a), Self::Arc(b)) => a.touches_arc(b),
+            (Self::LayeredVia { groups, .. }, other) => groups.iter().any(|(c, _)| Self::Linear(c.clone()).touches(other)),
+            (other, Self::LayeredVia { groups, .. }) => groups.iter().any(|(c, _)| other.touches(&Self::Linear(c.clone()))),
         }
     }
 
@@ -791,6 +955,10 @@ impl CopperShape {
         match self {
             Self::Linear(c) => c.bounds(),
             Self::Arc(a) => a.bounds(),
+            Self::LayeredVia { at, max_radius, .. } => {
+                let (x, y) = (at.x_nm as f64, at.y_nm as f64);
+                [x - max_radius, y - max_radius, x + max_radius, y + max_radius]
+            }
         }
     }
 
@@ -799,6 +967,7 @@ impl CopperShape {
         match self {
             Self::Linear(c) => PairBounds::from_contour(c),
             Self::Arc(a) => PairBounds::from_arc(a),
+            Self::LayeredVia { at, max_radius, .. } => PairBounds::from_contour(&PadContour::capsule(*at, *at, *max_radius)),
         }
     }
 }
@@ -848,11 +1017,16 @@ enum Nearby {
 impl IslandBuilder {
     /// Capture bounded linear primitive contours once, without evaluating any contact pairs.
     pub(super) fn new(lands: &[Land], tracks: &[Track], vias: &[Via]) -> Self {
+        Self::with_order(lands, tracks, vias, &[])
+    }
+
+    /// Capture bounded linear primitive contours once against the board's copper `order`.
+    pub(super) fn with_order(lands: &[Land], tracks: &[Track], vias: &[Via], order: &[Uuid]) -> Self {
         let shapes: Vec<_> = lands
             .iter()
             .map(|l| CopperShape::Linear(l.contour()))
             .chain(tracks.iter().map(|t| CopperShape::Linear(PadContour::capsule(t.start, t.end, t.width_nm as f64 / 2.))))
-            .chain(vias.iter().map(|v| CopperShape::Linear(PadContour::capsule(v.at, v.at, v.diameter_nm as f64 / 2.))))
+            .chain(vias.iter().map(|v| CopperShape::via(v, order)))
             .collect();
         let bounds: Vec<_> = shapes.iter().map(CopperShape::bounds).collect();
         let layers: Vec<_> = lands
@@ -886,7 +1060,7 @@ impl IslandBuilder {
             .cloned()
             .map(CopperShape::Linear)
             .chain(items.tracks.iter().map(|t| CopperShape::Linear(PadContour::capsule(t.start, t.end, t.width_nm as f64 / 2.))))
-            .chain(items.vias.iter().map(|v| CopperShape::Linear(PadContour::capsule(v.at, v.at, v.diameter_nm as f64 / 2.))))
+            .chain(items.vias.iter().map(|v| CopperShape::via(v, items.copper_order)))
             .chain(arc_geoms.iter().copied().map(CopperShape::Arc))
             .collect();
         let bounds: Vec<_> = shapes.iter().map(CopperShape::bounds).collect();
@@ -1025,13 +1199,16 @@ impl IslandBuilder {
     /// Test one routed pair in node order (`i > j`), with any via first. Pad-only pairs
     /// are checked separately by callers that need direct land overlap.
     fn routed_contact(&self, i: usize, j: usize) -> bool {
-        let layers = match (self.layers.get(i).and_then(Option::as_ref), self.layers.get(j).and_then(Option::as_ref)) {
-            (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
-            (None, Some(b)) | (Some(b), None) => !b.is_empty(),
-            (None, None) => true,
-        };
         let (a, b) = (self.bounds[i], self.bounds[j]);
-        layers && a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] && self.shapes[i].touches(&self.shapes[j])
+        a[0] <= b[2]
+            && b[0] <= a[2]
+            && a[1] <= b[3]
+            && b[1] <= a[3]
+            && self.shapes[i].touches_with_layers(
+                self.layers.get(i).and_then(Option::as_deref),
+                &self.shapes[j],
+                self.layers.get(j).and_then(Option::as_deref),
+            )
     }
 
     /// Resolve export-only contact groups. Start a fresh builder's traversal at the first pad
@@ -1044,7 +1221,7 @@ impl IslandBuilder {
 
     /// Canonicalize completed roots to the existing pad/track/via identity maps.
     pub(super) fn finish(self, lands: &[Land], tracks: &[Track], vias: &[Via]) -> (Copper, Vec<Vec<usize>>) {
-        self.finish_with_arcs(CopperItems { lands, tracks, vias, arcs: &[] })
+        self.finish_with_arcs(CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[] })
     }
 
     /// Canonicalize completed roots to pad/track/via/arc identity maps.
@@ -1188,7 +1365,8 @@ pub(crate) fn short_for_copper_edit(
         return Ok(None);
     };
     let lands = lands(view);
-    let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+    let order = view.copper_order();
+    let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks(), copper_order: &order };
     let ties = (!footprints.is_empty() || items.vias.iter().any(|v| v.net_assignment.is_some())).then(|| DirectPadTies::capture(view));
     let (_, members) = build_islands(items, ties.as_ref())?;
     Ok(short_from_members_with_arcs(project, items, &members, added, footprints))
@@ -1204,7 +1382,7 @@ fn short_from_members(
     added: &BTreeSet<Uuid>,
     footprints: &BTreeSet<String>,
 ) -> Option<(String, String)> {
-    let items = CopperItems { lands, tracks, vias, arcs: &[] };
+    let items = CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[] };
     short_from_members_with_arcs(project, items, members, added, footprints)
 }
 
@@ -1769,7 +1947,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 layer = change.layer;
                 let id = crate::fresh_id()?;
                 added.insert(id);
-                vias.push(Via { id, net_assignment: None, locked: false, at: pair[0], diameter_nm, drill_nm, test_points: Default::default() });
+                vias.push(Via { id, net_assignment: None, locked: false, at: pair[0], diameter_nm, drill_nm, pad_stack: None, test_points: Default::default() });
             }
             let id = crate::fresh_id()?;
             added.insert(id);
@@ -1779,13 +1957,15 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         if let Some(change) = changes.next() {
             let id = crate::fresh_id()?;
             added.insert(id);
-            vias.push(Via { id, net_assignment: None, locked: false, at: points[change.at], diameter_nm, drill_nm, test_points: Default::default() });
+            vias.push(Via { id, net_assignment: None, locked: false, at: points[change.at], diameter_nm, drill_nm, pad_stack: None, test_points: Default::default() });
         }
     } else if let Some(at) = via_at {
         let id = crate::fresh_id()?;
         added.insert(id);
         let explicit_diameter = params.get("via_diameter_nm").map(|_| param(params, "via_diameter_nm")).transpose()?;
         let explicit_drill = params.get("via_drill_nm").map(|_| param(params, "via_drill_nm")).transpose()?;
+        let pad_stack: Option<super::padstack::ViaPadStack> =
+            if params.get("pad_stack").is_some() { param(params, "pad_stack")? } else { None };
         let (diameter_nm, drill_nm) = match &policy {
             Some(policy) => policy.via_sizes(explicit_diameter, explicit_drill)?,
             None => (explicit_diameter.unwrap_or(effective.preferred_via_diameter_nm), explicit_drill.unwrap_or(effective.preferred_via_drill_nm)),
@@ -1797,6 +1977,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             at,
             diameter_nm,
             drill_nm,
+            pad_stack: pad_stack.map(Box::new),
             test_points: Default::default(),
         });
     } else if command == super::via_nets::SET_VIA_NET {
@@ -1879,6 +2060,17 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         let (diameter_nm, drill_nm): (i64, i64) = (param(params, "via_diameter_nm")?, param(params, "via_drill_nm")?);
         for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
             (via.diameter_nm, via.drill_nm) = (diameter_nm, drill_nm);
+        }
+        added.extend(changed);
+    } else if command == SET_VIA_PAD_STACK {
+        let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
+        if changed.is_empty() {
+            return Err(CommandError::InvalidParams("name at least one via".into()));
+        }
+        let pad_stack: Option<super::padstack::ViaPadStack> = param(params, "pad_stack")?;
+        let boxed = pad_stack.map(Box::new);
+        for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
+            via.pad_stack = boxed.clone();
         }
         added.extend(changed);
     } else {

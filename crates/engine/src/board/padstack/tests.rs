@@ -137,6 +137,7 @@ fn via_contact_prefilter_includes_wider_and_offset_padstack_lands() {
         at: Point { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm + 1_350_000 },
         diameter_nm: 600_000,
         drill_nm: 300_000,
+        pad_stack: None,
         test_points: Default::default(),
     };
     assert!(via_touches_copper(view(&session), &via).unwrap());
@@ -223,7 +224,8 @@ fn native_opposite_land_survives_offline_reopen_and_drills_once() {
     let front_track = track(front_layer, 302);
     let tracks = [back_track.clone(), front_track.clone()];
     let lands = lands(board);
-    let (copper, _) = islands_with_arcs(CopperItems { lands: &lands, tracks: &tracks, vias: &[], arcs: &[] }).unwrap();
+    let order = board.copper_order();
+    let (copper, _) = islands_with_arcs(CopperItems { lands: &lands, tracks: &tracks, vias: &[], arcs: &[], copper_order: &order }).unwrap();
     assert_eq!(copper.pads[&(footprint.id.clone(), pad.number.clone())], copper.tracks[&back_track.id]);
     assert_ne!(copper.tracks[&front_track.id], copper.tracks[&back_track.id]);
 
