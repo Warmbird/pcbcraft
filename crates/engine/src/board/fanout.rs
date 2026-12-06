@@ -3,6 +3,7 @@
 use super::{
     clearance::{ClearanceQuery, ObjectKind, ObstacleId, Overlay, index},
     drc::Outline,
+    footprint_rule_area::Restriction,
     geometry::Contour,
     track::{self, Track, Via},
     view::{BoardTarget, BoardView, CopperLayers, FootprintView, PadView},
@@ -48,6 +49,7 @@ pub enum Skip {
     UnsupportedPad,
     RuleConflict,
     CopperClearance,
+    RuleArea,
     BoardEdge,
     Capacity,
 }
@@ -291,7 +293,7 @@ impl Planner {
         let Ok((width, diameter, drill, spacing, edge)) = self.sizes(&object.name) else {
             return Ok(PadOutcome::Skipped(Skip::RuleConflict));
         };
-        let mut inside = false;
+        let mut reason = Skip::BoardEdge;
         for row in 0..3 {
             let via_at = self.frame.endpoint(pad.center, side, diameter, spacing, row);
             if !crate::wire::valid_point(&via_at) {
@@ -304,8 +306,16 @@ impl Planner {
             {
                 continue;
             }
-            inside = true;
+            if self.query.authority().restricted_area(&track, &[layer], Restriction::Tracks)?.is_some()
+                || self.query.authority().restricted_area(&via, &self.layers, Restriction::Vias)?.is_some()
+            {
+                if reason == Skip::BoardEdge {
+                    reason = Skip::RuleArea;
+                }
+                continue;
+            }
             if !self.clear(&track, &[layer], source)? || !self.clear(&via, &self.layers, source)? {
+                reason = Skip::CopperClearance;
                 continue;
             }
             // These UUIDs address only this private overlay. Selected copper gets real IDs on Apply.
@@ -320,7 +330,7 @@ impl Planner {
                 via_drill_nm: drill,
             }));
         }
-        Ok(PadOutcome::Skipped(if inside { Skip::CopperClearance } else { Skip::BoardEdge }))
+        Ok(PadOutcome::Skipped(reason))
     }
 }
 

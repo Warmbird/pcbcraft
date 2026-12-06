@@ -664,3 +664,150 @@ fn fanout_128_pad_and_4096_outline_points_uses_indexed_outline_and_bounded_steps
     )
     .unwrap();
 }
+
+/// Footprint rule areas forbidding tracks or vias cause fan-out to stagger to an outer clear row
+/// or skip with `rule_area`, leaving zero `Kind::RuleArea` DRC findings.
+#[test]
+fn fanout_respects_footprint_rule_areas_by_staggering_or_skipping() {
+    use crate::{
+        ADD_DRAWING,
+        board::{
+            footprint_rule_area::{Restriction, RuleArea},
+            padstack::CopperSelector,
+            setup::LayerPurpose,
+        },
+    };
+
+    let (mut s, footprint) = fixture(4, 2);
+    let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let pts = [
+        json!({"x_nm":-10_000_000,"y_nm":-10_000_000}),
+        json!({"x_nm":25_000_000,"y_nm":-10_000_000}),
+        json!({"x_nm":25_000_000,"y_nm":10_000_000}),
+        json!({"x_nm":-10_000_000,"y_nm":10_000_000}),
+    ];
+    apply(&mut s, ADD_DRAWING, json!({"layer":outline_layer,"points":pts,"closed":true}));
+
+    let initial = s.execute(FANOUT, &request(&s, &footprint)).unwrap();
+    let row0 = |pin: &str| -> Point { serde_json::from_value(initial["fanout"]["pads"][pin]["detail"]["via_at"].clone()).unwrap() };
+    let (p1, p2, p3, p4) = (row0("1"), row0("2"), row0("3"), row0("4"));
+    let spacing = view(&s).effective_rules().values.clearance_nm;
+    let step = DIAMETER + spacing + 2;
+    let rect = |x0, y0, x1, y1| {
+        vec![Point { x_nm: x0, y_nm: y0 }, Point { x_nm: x1, y_nm: y0 }, Point { x_nm: x1, y_nm: y1 }, Point { x_nm: x0, y_nm: y1 }]
+    };
+
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    for definition in board.definitions.values_mut() {
+        Arc::make_mut(definition).rule_areas = vec![
+            // Target-owned opposite-layer via keepout over pad 1 row 0 -> staggers pad 1 to row 1.
+            RuleArea {
+                id: "pad1-row0-vias".into(),
+                name: Some("Pad 1 row 0 via keepout".into()),
+                boundary: rect(p1.x_nm - 150_000, p1.y_nm - 150_000, p1.x_nm + 150_000, p1.y_nm + 150_000),
+                holes: Vec::new(),
+                layers: vec![CopperSelector::Opposite],
+                disallow: vec![Restriction::Vias],
+            },
+            // Target-owned mounting-layer track keepout across pad 2 exit -> blocks all 3 rows.
+            RuleArea {
+                id: "pad2-tracks".into(),
+                name: Some("Pad 2 track keepout".into()),
+                boundary: rect(p2.x_nm - 150_000, p2.y_nm - 150_000, p2.x_nm + 150_000, p2.y_nm + 150_000),
+                holes: Vec::new(),
+                layers: vec![CopperSelector::Mounting],
+                disallow: vec![Restriction::Tracks],
+            },
+            // Neighbor-owned via keepout (placed at x=+15mm) covering all 3 rows of pad 3 -> skips pad 3.
+            RuleArea {
+                id: "pad3-neighbor-vias".into(),
+                name: Some("Pad 3 neighbor via keepout".into()),
+                boundary: rect(p3.x_nm - 15_000_000 - 150_000, p3.y_nm - 2 * step - 250_000, p3.x_nm - 15_000_000 + 150_000, p3.y_nm + 150_000),
+                holes: Vec::new(),
+                layers: vec![CopperSelector::Mounting],
+                disallow: vec![Restriction::Vias],
+            },
+            // Opposite-layer tracks-only keepout under pad 4 -> does not block front track or through-via.
+            RuleArea {
+                id: "pad4-back-tracks".into(),
+                name: Some("Pad 4 opposite track keepout".into()),
+                boundary: rect(p4.x_nm - 150_000, p4.y_nm - 150_000, p4.x_nm + 150_000, p4.y_nm + 150_000),
+                holes: Vec::new(),
+                layers: vec![CopperSelector::Opposite],
+                disallow: vec![Restriction::Tracks],
+            },
+        ];
+    }
+    s.open_snapshot(Arc::new(project));
+
+    let baseline = view(&s).check_design(view(&s).effective_rules().values);
+    assert!(!baseline.violations.iter().any(|v| v.kind == Kind::RuleArea), "{baseline:?}");
+
+    let mut args = request(&s, &footprint);
+    let preview = s.execute(FANOUT, &args).unwrap();
+    let pads = &preview["fanout"]["pads"];
+    assert_eq!(pads["1"]["state"], "fanned", "{pads}");
+    assert_eq!(serde_json::from_value::<Point>(pads["1"]["detail"]["via_at"].clone()).unwrap(), Point { x_nm: p1.x_nm, y_nm: p1.y_nm - step });
+    assert_eq!(pads["2"], json!({"state":"skipped","detail":"rule_area"}));
+    assert_eq!(pads["3"], json!({"state":"skipped","detail":"rule_area"}));
+    assert_eq!(pads["4"]["state"], "fanned", "{pads}");
+    assert_eq!(serde_json::from_value::<Point>(pads["4"]["detail"]["via_at"].clone()).unwrap(), p4);
+
+    args["dry_run"] = json!(false);
+    let applied = s.execute(FANOUT, &args).unwrap();
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["fanout"], preview["fanout"]);
+    assert_eq!(view(&s).tracks().len(), 2);
+    assert_eq!(view(&s).vias().len(), 2);
+
+    let checked = view(&s).check_design(view(&s).effective_rules().values);
+    assert!(!checked.violations.iter().any(|v| v.kind == Kind::RuleArea), "{checked:?}");
+    assert_eq!(checked.violations, baseline.violations);
+    assert_eq!(checked.counts, baseline.counts);
+}
+
+/// Invalid or over-limit footprint rule-area geometry fails with `CommandError::Unavailable`
+/// without mutating board state in either preview or Apply mode.
+#[test]
+fn fanout_propagates_over_limit_footprint_rule_area_geometry() {
+    use crate::board::{
+        footprint_rule_area::{Restriction, RuleArea},
+        padstack::CopperSelector,
+    };
+
+    let (mut s, footprint) = fixture(1, 2);
+    outline(&mut s);
+    let ring: Vec<Point> = (0..250)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * f64::from(i) / 250.0;
+            Point { x_nm: (300_000.0 * angle.cos()).round() as i64, y_nm: (300_000.0 * angle.sin()).round() as i64 }
+        })
+        .collect();
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    for definition in board.definitions.values_mut() {
+        Arc::make_mut(definition).rule_areas = (0..17)
+            .map(|i| RuleArea {
+                id: format!("area-{i}"),
+                name: None,
+                boundary: ring.clone(),
+                holes: Vec::new(),
+                layers: vec![CopperSelector::Mounting],
+                disallow: vec![Restriction::Tracks],
+            })
+            .collect();
+    }
+    s.open_snapshot(Arc::new(project));
+
+    let before = s.snapshot().unwrap();
+    let state = (s.revision(), s.undo.len(), s.redo.len());
+    for dry_run in [true, false] {
+        let mut args = request(&s, &footprint);
+        args["dry_run"] = json!(dry_run);
+        let err = s.execute(FANOUT, &args).unwrap_err();
+        assert!(matches!(err, CommandError::Unavailable(ref msg) if msg.contains("keepout geometry limit")), "{err:?}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!((s.revision(), s.undo.len(), s.redo.len()), state);
+    }
+}

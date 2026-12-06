@@ -421,6 +421,7 @@ impl PcbApp {
                         Some("unsupported_pad") => "Not a supported single-layer peripheral land",
                         Some("rule_conflict") => "Conflicting nets or routing rules",
                         Some("copper_clearance") => "No clear dog-bone site",
+                        Some("rule_area") => "Blocked by a footprint rule area",
                         Some("board_edge") => "No site inside the board edge clearance",
                         Some("capacity") => "The board has no room for another track/via pair",
                         _ if outcome["state"] == "fanned" => "Ready to add one track and one through-via",
