@@ -116,6 +116,7 @@ fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
         }
         h.step();
     }
+    h.run();
     h.get_by_label("Preview gap: 500000.000 nm");
     assert_eq!(h.state().session.revision(), revision);
     click(&mut h, "Cancel");
@@ -129,6 +130,7 @@ fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
         }
         h.step();
     }
+    h.run();
     click(&mut h, "Place edge route");
     for _ in 0..60 {
         if h.state().session.revision() != revision {
@@ -136,6 +138,7 @@ fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
         }
         h.step();
     }
+    h.run();
     let b = h.state().session.project().unwrap().boards().next().unwrap();
     let track = &b.tracks()[0];
     let center_y = 500_000 + (track.width_nm + 1) / 2;

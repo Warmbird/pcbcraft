@@ -2503,6 +2503,7 @@ fn named_board_edge_route_previews_cancels_and_places_one_track() {
     for _ in 0..60 {
         h.step();
     }
+    h.run();
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Place edge route"})).unwrap_err().contains("disabled"));
     assert_eq!(h.state().session.revision(), revision);
 
@@ -2514,6 +2515,7 @@ fn named_board_edge_route_previews_cancels_and_places_one_track() {
         }
         h.step();
     }
+    h.run();
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Place edge route"})).is_ok());
     click_handle(&mut h, "button:Cancel");
     assert!(matches!(h.state().dialog, crate::Dialog::None));
@@ -2528,6 +2530,7 @@ fn named_board_edge_route_previews_cancels_and_places_one_track() {
         }
         h.step();
     }
+    h.run();
     click_handle(&mut h, "button:Place edge route");
     for _ in 0..60 {
         if h.state().session.revision() != revision {
@@ -2535,6 +2538,7 @@ fn named_board_edge_route_previews_cancels_and_places_one_track() {
         }
         h.step();
     }
+    h.run();
     assert!(matches!(h.state().dialog, crate::Dialog::None));
     let b = h.state().session.project().unwrap().boards().next().unwrap();
     assert_eq!(b.tracks().len(), 1);
