@@ -4802,8 +4802,6 @@
                       },
                       "object": {
                         "format": "uuid",
-                        "maxLength": 36,
-                        "minLength": 36,
                         "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                         "type": "string"
                       },
@@ -8623,8 +8621,6 @@
                       },
                       "object": {
                         "format": "uuid",
-                        "maxLength": 36,
-                        "minLength": 36,
                         "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                         "type": "string"
                       },
@@ -11496,6 +11492,10 @@
                         "type": "string"
                       },
                       "component": {
+                        "format": "uuid",
+                        "maxLength": 36,
+                        "minLength": 36,
+                        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                         "type": "string"
                       },
                       "definition": {
@@ -11566,6 +11566,10 @@
                     "additionalProperties": false,
                     "properties": {
                       "component": {
+                        "format": "uuid",
+                        "maxLength": 36,
+                        "minLength": 36,
+                        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                         "type": "string"
                       },
                       "manufacturer": {
