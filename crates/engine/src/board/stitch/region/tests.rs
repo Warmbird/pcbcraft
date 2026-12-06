@@ -94,8 +94,10 @@ fn vias_land_only_in_the_overlap_and_keep_the_design_check_clean() {
 #[test]
 fn blocked_sites_are_skipped_with_their_rule() {
     let (mut s, zones, _) = two_zone_fixture();
+    let other = label_target(&mut s, "OTHER");
+    let rev = s.revision();
     let blocker =
-        json!({"at":{"x_nm":10_000_000,"y_nm":10_500_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()});
+        json!({"at":{"x_nm":10_000_000,"y_nm":10_500_000},"target":other,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev});
     s.apply(crate::ADD_VIA, &blocker).unwrap();
     let foreign = view(&s).vias()[0].id;
     let result = stitch(&mut s, zones, json!({})).unwrap();
@@ -294,7 +296,8 @@ fn prepared_stitch_is_private_and_bound_to_its_opening() {
 /// The overlap grid keeps the whole via disk inside both outlines.
 #[test]
 fn overlap_sites_keep_the_disk_inside_every_outline() {
-    let zone = |points| Zone { id: Uuid::from_u128(1), layer: Uuid::from_u128(2), net: Uuid::from_u128(3), points, options: Options::default() };
+    let zone =
+        |points| Zone { id: Uuid::from_u128(1), layer: Uuid::from_u128(2), net: Uuid::from_u128(3), points, holes: Vec::new(), options: Options::default() };
     let (a, b) = (zone(rectangle(0, 0, 10, 10)), zone(rectangle(5, 0, 15, 10)));
     let collect = |zones: &[&Zone]| {
         let mut work = std::pin::pin!(overlap_sites(zones, 1_000_000, 300_000));

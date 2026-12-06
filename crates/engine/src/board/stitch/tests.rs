@@ -7,11 +7,8 @@ use crate::{
         track::tests::{routed_fixture, view},
     },
     persistence::{
-        CURRENT_BOARD_FORMAT, decode_documents,
-        documents::{
-            BOARD_ONLY_FORMAT, FILLED_DRAWING_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT,
-            ZONE_HOLES_BOARD_FORMAT,
-        },
+        BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURRENT_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
+        POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, decode_documents,
         encode_documents,
     },
     schematic::Point,
@@ -374,7 +371,7 @@ fn decode_refuses_groups_outside_their_format() {
         let err = decode_documents(&bad).unwrap_err();
         assert!(err.contains("nonempty pour_keepouts") && !err.contains("newer"), "unexpected empty pour_keepouts refusal on 77: {err}");
     }
-    for skipped_format in ["pcbcraft-board/58", "pcbcraft-board/65"] {
+    for skipped_format in ["pcbcraft-board/58", "pcbcraft-board/68"] {
         let mut skipped = value.clone();
         skipped["format"] = json!(skipped_format);
         let mut bad = plain.clone();
@@ -391,6 +388,9 @@ fn decode_refuses_groups_outside_their_format() {
         FILLED_DRAWING_BOARD_FORMAT,
         ZONE_HOLES_BOARD_FORMAT,
         POUR_KEEPOUT_BOARD_FORMAT,
+        BOARD_TEXT_FORMAT,
+        LOCAL_NETS_BOARD_FORMAT,
+        WINDOWED_PASTE_BOARD_FORMAT,
         STITCH_GROUP_BOARD_FORMAT,
     ] {
         let mut smuggled = value.clone();
