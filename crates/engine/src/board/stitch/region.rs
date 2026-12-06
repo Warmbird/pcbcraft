@@ -188,6 +188,7 @@ async fn prepare(project: &Project, target: BoardTarget, params: &Value) -> Prep
                 net_assignment: Some(address),
                 locked: false,
                 stitch_group: Some(group),
+                protection: None,
                 at,
                 diameter_nm,
                 drill_nm,

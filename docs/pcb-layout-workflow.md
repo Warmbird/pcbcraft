@@ -125,8 +125,8 @@ footprints.
 ### Check the board
 
 Choose **Analyze → DRC**. The DRC card lists findings and the canvas shows where
-they occur. Select a finding to center it, then run the check again after
-editing. The removed track from the routing exercise produces the unrouted
+they occur. Select a finding to select and frame its objects, then run the
+check again after editing; an out-of-date finding does not navigate. The removed track from the routing exercise produces the unrouted
 connection in this example.
 
 [![DRC reports one unrouted connection on the LED flasher and marks it on the board.](book/images/drc-unrouted.png)](book/images/drc-unrouted.png)
@@ -231,8 +231,9 @@ removal; boards with pad overrides use board/60, boards with board-only
 footprints use board/61, boards with filled silkscreen polygons use board/62,
 boards with authored copper-zone holes use board/63, boards with copper-pour
 keepouts use board/64, boards with board text use board/65, boards with local
-nets use board/66, boards with windowed paste openings use board/67, and boards
-with via stitch groups use board/77.
+nets use board/66, boards with windowed paste openings use board/67, boards
+with via protection use board/68, and boards with via stitch groups use
+board/77.
 Board/43 and earlier supported boards load with the option off and
 adopt board/59 on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).

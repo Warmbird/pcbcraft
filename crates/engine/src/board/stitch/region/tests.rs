@@ -233,6 +233,7 @@ fn a_truncated_design_report_refuses_stitching() {
             net_assignment: None,
             locked: false,
             stitch_group: None,
+            protection: None,
             at,
             diameter_nm: 600_000,
             drill_nm: 300_000,
