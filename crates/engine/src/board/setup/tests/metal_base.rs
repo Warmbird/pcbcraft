@@ -306,6 +306,7 @@ fn metal_base_refuses_vias_and_via_teardrops() {
         at: center,
         diameter_nm: 500_000,
         drill_nm: 300_000,
+        protection: None,
         test_points: Default::default(),
     });
     board.tracks.push(Track {
