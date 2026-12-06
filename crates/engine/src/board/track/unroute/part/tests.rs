@@ -1380,9 +1380,10 @@ fn unroute_part_supports_internal_jumper_group_pads() {
     session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
     let left = header(&mut session, 0, -20_000_000, 0);
     let right = header(&mut session, 1, 20_000_000, 0);
-    let neighbor = header(&mut session, 2, 0, 25_000_000);
-    // Net A: left.1 <-> right.1; Net B: left.3 <-> right.3; Net C: neighbor.1 <-> left.4
-    for (a, b, pin_a, pin_b) in [(&left.0, &right.0, "1", "1"), (&left.0, &right.0, "3", "3"), (&neighbor.0, &left.0, "1", "4")] {
+    let neighbor = header(&mut session, 8, 0, 25_000_000);
+    let aux = header(&mut session, 9, 40_000_000, 25_000_000);
+    // Net A: left.1 <-> right.1; Net B: left.3 <-> right.3; Net C: neighbor.1 <-> aux.1
+    for (a, b, pin_a, pin_b) in [(&left.0, &right.0, "1", "1"), (&left.0, &right.0, "3", "3"), (&neighbor.0, &aux.0, "1", "1")] {
         session
             .apply(
                 CONNECT_PINS,
