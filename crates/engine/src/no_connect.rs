@@ -24,8 +24,8 @@ const MAX_FINDINGS: usize = 256;
 mod connectivity;
 mod wire_ends;
 use connectivity::{BuiltConnectivity, ConnectivityJob, ConnectivityView};
-pub use wire_ends::{Attachment, WireAppearance, WireAttachments, WireFinding, WireMarker, WireTarget};
 use wire_ends::WireEndsJob;
+pub use wire_ends::{Attachment, WireAppearance, WireAttachments, WireFinding, WireMarker, WireTarget};
 
 /// A stable logical terminal address, independent of unit geometry and reference text.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

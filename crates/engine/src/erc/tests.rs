@@ -819,11 +819,8 @@ fn run_job_wire_ends_phase_yields_per_element_on_single_dense_sheet() {
     s.apply("project.new", &json!({})).unwrap();
     for i in 0..200i64 {
         let y = i * 2_540_000;
-        s.apply(
-            DRAW_WIRE,
-            &json!({"from":{"x_nm":0,"y_nm":y},"to":{"x_nm":10_160_000,"y_nm":y},"bends":[],"expected_revision":s.revision()}),
-        )
-        .unwrap();
+        s.apply(DRAW_WIRE, &json!({"from":{"x_nm":0,"y_nm":y},"to":{"x_nm":10_160_000,"y_nm":y},"bends":[],"expected_revision":s.revision()}))
+            .unwrap();
     }
     assert_eq!(s.project().unwrap().sheets.len(), 1);
     let expected = run(s.project().unwrap(), s.libraries(), s.revision());
