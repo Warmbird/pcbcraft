@@ -245,7 +245,6 @@ fn unconnected_v7_stacked_power_in_pins_are_not_double_reported() {
     let source = "stacked-power-test";
     let symbol_doc = json!({
         "format": crate::library::SYMBOL_FORMAT_V7,
-        "library": source,
         "id": "stacked-power",
         "revision": 1,
         "name": "Stacked power pins",
