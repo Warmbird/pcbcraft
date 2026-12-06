@@ -1292,7 +1292,7 @@ mod tests {
                 0,
                 Action::Insert {
                     primitive: Primitive::Pad {
-                        pad: RectPad {
+                        pad: Box::new(RectPad {
                             number: "3".into(),
                             center: Point { x_nm: 3_000_000, y_nm: 2_000_000 },
                             width_nm: 1_000_000,
@@ -1308,7 +1308,7 @@ mod tests {
                             pad_stack: None,
                             pad_stack_template: None,
                             process: None,
-                        },
+                        }),
                     },
                 },
             )
@@ -2493,7 +2493,7 @@ mod tests {
         for row in 0..20i64 {
             for col in 0..24i64 {
                 primitives.push(Primitive::Pad {
-                    pad: RectPad {
+                    pad: Box::new(RectPad {
                         number: "P0".into(),
                         center: Point { x_nm: (col - 12) * 1_000_000, y_nm: (row - 10) * 1_000_000 },
                         width_nm: 400_000,
@@ -2509,7 +2509,7 @@ mod tests {
                         pad_stack: None,
                         pad_stack_template: None,
                         process: None,
-                    },
+                    }),
                 });
             }
         }

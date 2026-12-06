@@ -491,7 +491,7 @@ fn polygon_pad_and_template_format_selection_coexist_cleanly() {
         ],
     )
     .unwrap();
-    let rev = editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad: poly_pad } }).unwrap();
+    let rev = editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad: Box::new(poly_pad) } }).unwrap();
     let published = editor.snapshot().footprint().unwrap();
     assert_eq!(published.format, PAD_STACK_TEMPLATE_FORMAT);
     let saved = crate::board::definition::write_saved(&published).unwrap();

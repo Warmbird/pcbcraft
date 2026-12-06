@@ -655,7 +655,7 @@ fn draft_footprint(item: &Item, work: &mut Budget) -> Result<FootprintCapture, C
     work.text(&item.library)?;
     work.text(&item.id)?;
     let pads = item.objects.iter().filter_map(|(id, primitive)| match primitive {
-        Primitive::Pad { pad } => Some((*id, pad)),
+        Primitive::Pad { pad } => Some((*id, pad.as_ref())),
         _ => None,
     });
     capture_footprint(Reference { library: item.library.clone(), id: item.id.clone(), revision: item.revision }, CaptureSource::Draft, pads, work)

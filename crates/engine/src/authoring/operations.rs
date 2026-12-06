@@ -63,7 +63,7 @@ impl Primitive {
                 .transformed(t)?,
             },
             Self::Pad { pad } => Self::Pad {
-                pad: footprint::RectPad {
+                pad: Box::new(footprint::RectPad {
                     center: t.point(pad.center)?,
                     rotation: pad.shape.transformed_rotation(pad.rotation, t),
                     shape: pad.shape.reflected_local(t),
@@ -74,8 +74,8 @@ impl Primitive {
                         land
                     }),
                     pad_stack: pad.pad_stack.as_deref().cloned().map(|stack| stack.transformed(t).map(Box::new)).transpose()?,
-                    ..pad.clone()
-                },
+                    ..pad.as_ref().clone()
+                }),
             },
             Self::NonPlatedHole { hole } => Self::NonPlatedHole { hole: footprint::CircularNpth { center: t.point(hole.center)?, ..hole.clone() } },
             Self::Outline { graphic } => Self::Outline {

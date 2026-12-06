@@ -293,7 +293,7 @@ impl Document {
         let primitive = if kind == Place::PolygonPad {
             let snapshot = self.session.snapshot();
             let number = pcbcraft_engine::authoring::next_number(&snapshot, "0")?;
-            Primitive::Pad { pad: foot::RectPad::polygon(number, &points)? }
+            Primitive::Pad { pad: Box::new(foot::RectPad::polygon(number, &points)?) }
         } else {
             graphic_object(points, closed, self.session.snapshot().kind, self.drawing_purpose, self.drawing_stroke_nm, self.drawing_fill)
         };
@@ -1465,7 +1465,7 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
             appearance: Some(Default::default()),
         },
         Place::Pad => Primitive::Pad {
-            pad: foot::RectPad {
+            pad: Box::new(foot::RectPad {
                 number,
                 center: end,
                 width_nm: 600_000,
@@ -1481,7 +1481,7 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 pad_stack: None,
                 pad_stack_template: None,
                 process: None,
-            },
+            }),
         },
         Place::Arc | Place::Polyline | Place::PolygonPad | Place::NonPlatedHole | Place::Courtyard => {
             return Err("Choose drawing geometry through its parameterized tool.".into());

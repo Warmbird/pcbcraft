@@ -137,7 +137,7 @@ pub enum Primitive {
         points: Vec<Point>,
     },
     Pad {
-        pad: footprint::RectPad,
+        pad: Box<footprint::RectPad>,
     },
     NonPlatedHole {
         hole: footprint::CircularNpth,
@@ -613,7 +613,7 @@ impl Item {
                 item.objects.insert(
                     id,
                     Primitive::Pad {
-                        pad: footprint::RectPad {
+                        pad: Box::new(footprint::RectPad {
                             number: id.to_string(),
                             center: point(x_nm, 0),
                             width_nm: 500_000,
@@ -629,7 +629,7 @@ impl Item {
                             pad_stack: None,
                             pad_stack_template: None,
                             process: None,
-                        },
+                        }),
                     },
                 );
             }
@@ -786,7 +786,7 @@ impl Item {
             .pads
             .iter()
             .cloned()
-            .map(|pad| Primitive::Pad { pad })
+            .map(|pad| Primitive::Pad { pad: Box::new(pad) })
             .chain(definition.non_plated_holes.iter().cloned().map(|hole| Primitive::NonPlatedHole { hole }))
             .chain(definition.graphics.iter().cloned().map(|graphic| Primitive::Outline { graphic }))
             .chain(definition.artwork.iter().cloned().map(|artwork| Primitive::Artwork { artwork }))
@@ -965,7 +965,7 @@ impl Item {
             for object in self.objects.values() {
                 match object {
                     Primitive::Artwork { artwork: a } => artwork.push(a.clone()),
-                    Primitive::Pad { pad } => pads.push(pad.clone()),
+                    Primitive::Pad { pad } => pads.push(pad.as_ref().clone()),
                     Primitive::NonPlatedHole { hole } => non_plated_holes.push(hole.clone()),
                     Primitive::Outline { graphic } => graphics.push(graphic.clone()),
                     Primitive::Silkscreen { path } => silkscreen.push(path.clone()),
@@ -1906,7 +1906,7 @@ mod tests {
             mirror_y: false,
         };
         let center = transform.point(pad.center).unwrap();
-        let Primitive::Pad { pad } = (Primitive::Pad { pad }).transformed(transform).unwrap() else { panic!("expected pad") };
+        let Primitive::Pad { pad } = (Primitive::Pad { pad: Box::new(pad) }).transformed(transform).unwrap() else { panic!("expected pad") };
         assert_eq!(pad.center, center);
         let stack = pad.pad_stack.unwrap();
         assert_eq!(stack.opposite_mask, Some(LayerFeature::Omitted));
