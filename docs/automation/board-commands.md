@@ -164,7 +164,10 @@ minimum; the effective size is reported in the header). Each probe-access findin
 `probe_too_close_to_part`, `probes_too_close`, `density_exceeded`) carries `x_mm`
 and `y_mm` coordinates for navigation. A probe on the bottom under a top part
 does not trigger a finding. With `allow_under_part: true`, `under_part` remains
-populated while `probe_under_part` findings are omitted.
+populated while `probe_under_part` findings are omitted. At most 1,000
+`probes_too_close` pairs are emitted per report in deterministic row-pair order;
+when additional violating pairs exist, `header.probes_too_close_truncated` is
+`true` while every row still reports its exact `nearest_probe_gap_mm`.
 
 The report header records `board_revision` (current session revision) and a
 canonical `board_digest` (SHA-256 of board inputs) so staleness can be checked
@@ -182,7 +185,11 @@ placement origin, cannot produce the report. When a marked via needs net
 resolution, both export and dry run refuse boards with more than 256 total
 pads, tracks and vias (legacy placeholders and zero-pad footprints count as one per placement). This
 bounds the report's synchronous connectivity work; pad-only reports do not apply
-that copper limit. Stored circular copper arcs or straight via teardrops also
+that copper limit. All reports (pad-only, via-only, and mixed, in both export
+and dry run) enforce a synchronous cap of at most 8,192 marked test points and a
+deterministic probe-access work budget (8,000,000 units across part-outline
+projection and spatial clearance/spacing queries), refusing boards that exceed
+either limit rather than blocking the caller. Stored circular copper arcs or straight via teardrops also
 prevent via net resolution in either mode. A purpose that does not need a via
 walk can still report from accepted pad membership.
 
