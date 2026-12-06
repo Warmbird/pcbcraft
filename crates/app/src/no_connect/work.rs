@@ -65,7 +65,7 @@ impl Queue {
     }
 
     /// Whether the active ERC job belongs to the local ERC dialog.
-    pub(super) fn running_in_dialog(&self) -> bool {
+    pub(crate) fn running_in_dialog(&self) -> bool {
         self.current.as_ref().is_some_and(|job| job.local)
     }
 

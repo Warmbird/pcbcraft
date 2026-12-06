@@ -42,7 +42,7 @@ pub(super) async fn plan_batched(registry: &Registry, networks: &[Network], batc
     }
     let mut last = used.last().copied().unwrap_or(0);
     let mut records = BTreeMap::new();
-    for record in &registry.records {
+    for record in registry.records.iter() {
         batch.item().await;
         let number = match record.generated_number {
             Some(number) => number,
@@ -51,7 +51,7 @@ pub(super) async fn plan_batched(registry: &Registry, networks: &[Network], batc
         records.insert(record.id, number);
     }
     let mut active: BTreeMap<&Anchor, &Record> = BTreeMap::new();
-    for record in &registry.records {
+    for record in registry.records.iter() {
         batch.item().await;
         if matches!(record.state, State::Active {}) {
             active.insert(&record.primary, record);

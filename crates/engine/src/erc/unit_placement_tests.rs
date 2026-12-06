@@ -186,8 +186,8 @@ fn unannotated_parts_are_checked_alone() {
     let report = findings(&s);
     assert_eq!(report.total_findings, 2);
     assert!(report.findings.iter().all(|finding| finding.rule == UNPLACED_UNIT && finding.reference == "U?"));
-    assert_eq!(report.findings[0].parts, [first.clone()]);
-    assert_eq!(report.findings[1].parts, [second.clone()]);
+    assert_eq!(report.findings[0].parts, std::slice::from_ref(&first));
+    assert_eq!(report.findings[1].parts, std::slice::from_ref(&second));
     assert_eq!(report.findings[0].key, format!("unplaced_unit/{first}/b"));
 
     // Whitespace-only reference is also unannotated; same component placing unit a twice
@@ -206,7 +206,7 @@ fn unannotated_parts_are_checked_alone() {
     let same_report = erc::run(&dup_same, s.revision()).unit_placement().unwrap().clone();
     assert_eq!(same_report.total_findings, 2);
     assert_eq!(same_report.findings[0].rule, DUPLICATE_UNIT);
-    assert_eq!(same_report.findings[0].parts, [first.clone()]);
+    assert_eq!(same_report.findings[0].parts, std::slice::from_ref(&first));
     assert_eq!(same_report.findings[0].appearances.len(), 2);
     assert_eq!(same_report.findings[1].rule, UNPLACED_UNIT);
 
@@ -349,18 +349,20 @@ fn unit_placement_scales_linearly_at_ten_thousand_parts() {
         drawing.ordinal = i;
         symbols.push(drawing);
     }
-    let start = Instant::now();
-    let mut batch = Batch::default();
-    let mut future = std::pin::pin!(check(&project, s.revision(), &mut batch));
     let mut cx = Context::from_waker(Waker::noop());
-    let mut polls = 0usize;
-    let report = loop {
-        polls += 1;
-        if let Poll::Ready(report) = future.as_mut().poll(&mut cx) {
-            break report;
-        }
+    let (report, polls, elapsed) = {
+        let start = Instant::now();
+        let mut batch = Batch::default();
+        let mut future = std::pin::pin!(check(&project, s.revision(), &mut batch));
+        let mut polls = 0usize;
+        let report = loop {
+            polls += 1;
+            if let Poll::Ready(report) = future.as_mut().poll(&mut cx) {
+                break report;
+            }
+        };
+        (report, polls, start.elapsed())
     };
-    let elapsed = start.elapsed();
     eprintln!(
         "unit_placement 10,000 multi-unit parts: total_findings={}, retained={}, polls={polls}, elapsed={elapsed:?}",
         report.total_findings,
