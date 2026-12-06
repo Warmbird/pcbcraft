@@ -11,9 +11,10 @@ pairs).
 > model, its documented rationale, and the per-net `pin_conflict` ERC rule in
 > `crates/engine/src/erc/pin_conflict.rs` (evaluated by `schematic.run_erc`).
 > Each project stores its own table and edits it with one command
-> ([below](#project-table)). The per-pin "electrical type not set" warning for
-> connected `unspecified` pins and the GUI grid editor remain follow-up work
-> under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
+> ([below](#project-table)), through MCP or the **Conflict table** tab in
+> **Analyze → ERC**. The per-pin "electrical type not set" warning for connected
+> `unspecified` pins remains follow-up work under
+> [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
 
 ## Axes and orientation
 
@@ -167,6 +168,17 @@ of `schematic.run_erc` using the project's table:
 Each project carries its own table, which starts as the default matrix above.
 ERC evaluates the project's table, so the table travels with the project file
 and not with the installation.
+
+In the schematic editor, **Analyze → ERC** includes a **Conflict table** tab
+showing the project's live 16×16 symmetric matrix. Clicking any cell cycles its
+severity (`ok` → `warning` → `error` → `ok`) through the same
+`schematic.set_erc_pin_conflict` command used by MCP, updating both symmetric
+coordinates in one undoable revision, and **Reset to defaults** restores the
+built-in matrix in one undoable step. Customized cells are marked with an accent
+border and corner dot; hovering a cell shows its canonical key, current/default
+severity and documented rationale. Choose **Run again** to refresh the ERC
+report against the updated table. GUI and MCP always read and edit the same
+effective per-project table, including saved overrides.
 
 `schematic.set_erc_pin_conflict` edits it. With `expected_revision` set to the
 current revision, pass `{"cell":"output:output","severity":"warning"}` to change

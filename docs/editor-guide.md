@@ -353,6 +353,12 @@ dialog hides its rows and says the schematic changed until you choose **Run agai
 MCP reads the same report. Pin-conflict rows show the severity, net and conflicting
 connection types, with the endpoint count and reason underneath. The report also
 includes the participating pins or interfaces; see the [conflict table](schematic/erc-pin-conflict-table.md).
+Switch to the **Conflict table** tab inside the ERC dialog to inspect or customize the
+project's 16×16 symmetric pin-type and hierarchical-interface conflict matrix: click any cell to
+cycle **ok → warning → error → ok**, use **Reset to defaults** to restore the built-in matrix,
+and choose **Run again** to refresh the report. Every edit runs through the same undoable
+`schematic.set_erc_pin_conflict` command as MCP so the UI and MCP always share the same
+effective per-project table, including saved overrides.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires

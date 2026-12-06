@@ -39,6 +39,7 @@ mod designator_locks;
 mod detached_editors;
 mod display_units;
 mod editor_views;
+mod erc_conflict_table;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
 mod footprint_assignment;

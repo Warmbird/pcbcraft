@@ -4,8 +4,8 @@
 //! A project stores only the cells that differ from the documented default
 //! [`ConflictTable`], one sorted `"<first>:<second>": "<severity>"` line per cell. A project
 //! whose table equals the defaults omits the field; resetting does not change the format.
-//! The engine and MCP edit the table through [`SET_PIN_CONFLICT`]; the GUI grid editor is
-//! follow-up work.
+//! The ERC dialog's Conflict table tab, the engine and MCP all edit the table through
+//! [`SET_PIN_CONFLICT`].
 
 use super::conflict_table::{ConflictPair, ConflictSeverity, ConflictTable};
 use crate::{CommandError, Project, Session};

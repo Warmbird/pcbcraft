@@ -175,8 +175,8 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 the no-connect check (`no_connect`) and per-net [pin-type and interface conflict check](../schematic/erc-pin-conflict-table.md)
 (`pin_conflict`, evaluated from type counts against the project's table).
 Analyze → Run electrical rules check displays pin conflicts and no-connect findings from the same report returned by the commands.
-`schematic.set_erc_pin_conflict` edits or resets that table in one undoable revision;
-customized cells travel with the project. Per-pin connected `unspecified` warnings, GUI grid editing, net-level
+`schematic.set_erc_pin_conflict` and the **Conflict table** tab in **Analyze → ERC** edit or reset that table in one undoable revision;
+customized cells travel with the project and are shared live between GUI and MCP. Per-pin connected `unspecified` warnings, net-level
 driver/power rules and incremental scheduling remain with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)

@@ -1,9 +1,9 @@
-//! Pin- and wire-attached original schematic marks and the read-only ERC report dialog.
-use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::DocumentTarget, schematic_canvas::Camera};
+//! Pin- and wire-attached original schematic marks, the ERC report dialog, and its conflict-table editor.
+use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::DocumentTarget, erc_conflict_table, schematic_canvas::Camera};
 use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
-use pcbcraft_chrome::{Tokens, controls, shell};
+use pcbcraft_chrome::{Tokens, controls, properties, shell};
 use pcbcraft_engine::{
-    Project, erc,
+    Project, SessionScope, erc,
     no_connect::{Appearance, Attachment, Report, WireAppearance},
     schematic::{Point, Shape, Terminal},
 };
@@ -24,12 +24,23 @@ impl std::fmt::Debug for CachedRows {
     }
 }
 
-/// The ERC dialog remembers the view that asked for it and caches the formatted rows for the
-/// current report snapshot. Its findings are always the session's one ERC report, the same
-/// results MCP reads, so the two cannot disagree.
+/// Active tab inside the Electrical rules check dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ErcPage {
+    #[default]
+    Report,
+    ConflictTable,
+}
+
+/// The ERC dialog remembers the view that asked for it, its active tab, any conflict-table
+/// refusal notice, and caches the formatted rows for the current report snapshot. Its findings
+/// are always the session's one ERC report and its table is always the project's live conflict
+/// table, the same state MCP reads, so the two cannot disagree.
 #[derive(Debug)]
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
+    pub(super) page: ErcPage,
+    table_error: Option<String>,
     cached: Option<CachedRows>,
     #[cfg(test)]
     pub(super) row_builds: usize,
@@ -39,6 +50,8 @@ impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
         Self {
             source,
+            page: ErcPage::Report,
+            table_error: None,
             cached: None,
             #[cfg(test)]
             row_builds: 0,
@@ -385,76 +398,146 @@ impl PcbApp {
             }
         };
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
-        let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
-            match (&ran, report) {
-                (Some((ran, _)), Some(report)) => {
-                    let rule_titles = ran.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
-                    ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
-                    ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, report.total_findings));
-                    if let Some(conflicts) = conflicts {
-                        ui.label(format!("Pin conflicts · Errors: {} · Warnings: {}", conflicts.error_count, conflicts.warning_count));
-                        if conflicts.findings.len() < conflicts.total_findings {
-                            ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
+        let mut table_action = erc_conflict_table::Action::None;
+        let read_only = self.session.scope() == SessionScope::ReadOnly;
+        let previous_page = inspection.page;
+        let width = match inspection.page {
+            ErcPage::Report => 540.,
+            ErcPage::ConflictTable => erc_conflict_table::DIALOG_WIDTH,
+        };
+        let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", width, |ui| {
+            properties::named_tabs(
+                ui,
+                &mut inspection.page,
+                &[(ErcPage::Report, "report", "Report"), (ErcPage::ConflictTable, "conflict_table", "Conflict table")],
+                "no_connect_check:page",
+            );
+            if inspection.page != previous_page {
+                inspection.table_error = None;
+            }
+            match inspection.page {
+                ErcPage::Report => {
+                    match (&ran, report) {
+                        (Some((ran, _)), Some(report)) => {
+                            let rule_titles = ran.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+                            ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
+                            ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, report.total_findings));
+                            if let Some(conflicts) = conflicts {
+                                ui.label(format!("Pin conflicts · Errors: {} · Warnings: {}", conflicts.error_count, conflicts.warning_count));
+                                if conflicts.findings.len() < conflicts.total_findings {
+                                    ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
+                                }
+                            }
+                            if ran.total_findings == 0 && report.total_markers == 0 {
+                                ui.label("No problems found.");
+                            }
+                        }
+                        (Some((ran, _)), None) => {
+                            ui.label(shell::dim("The schematic changed since this check. Run again to refresh."));
+                            ui.label(shell::dim(format!("Checked revision {} · current revision {}", ran.revision, self.session.revision())));
+                        }
+                        (None, _) => {
+                            ui.label(shell::dim("Not run"));
                         }
                     }
-                    if ran.total_findings == 0 && report.total_markers == 0 {
-                        ui.label("No problems found.");
+                    if input.is_none() {
+                        ui.label(shell::dim("Open a schematic view to navigate."));
                     }
-                }
-                (Some((ran, _)), None) => {
-                    ui.label(shell::dim("The schematic changed since this check. Run again to refresh."));
-                    ui.label(shell::dim(format!("Checked revision {} · current revision {}", ran.revision, self.session.revision())));
-                }
-                (None, _) => {
-                    ui.label(shell::dim("Not run"));
-                }
-            }
-            if input.is_none() {
-                ui.label(shell::dim("Open a schematic view to navigate."));
-            }
-            if let Some(report) = report
-                && report.truncated
-            {
-                ui.label(format!(
-                    "Showing {} marker records and {} findings.",
-                    report.markers.len() + report.wire_markers.len(),
-                    report.findings.len() + report.wire_findings.len()
-                ));
-            }
-            let count = conflict_rows.len() + rows.len();
-            let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
-            egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
-                for index in range {
-                    if let Some(finding) = conflict_rows.get(index) {
-                        let label = format!("{} · {} · {}", finding.severity.as_str(), finding.cell, finding.net);
-                        ui.add(egui::Label::new(label.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(label.as_str());
-                        let detail = format!("{} endpoints · {}", finding.total_members, finding.reason.unwrap_or("Conflicting connection types"));
-                        ui.add(egui::Label::new(detail.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(detail.as_str());
-                        continue;
+                    if let Some(report) = report
+                        && report.truncated
+                    {
+                        ui.label(format!(
+                            "Showing {} marker records and {} findings.",
+                            report.markers.len() + report.wire_markers.len(),
+                            report.findings.len() + report.wire_findings.len()
+                        ));
                     }
-                    let index = index - conflict_rows.len();
-                    let Some(Row { target, label, summary, positions, issue }) = rows.get(index) else { continue };
-                    ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
-                    ui.horizontal(|ui| {
-                        let show = input.is_some() && !positions.is_empty();
-                        if ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {label}"))).inner.clicked() {
-                            navigate = positions.first().cloned();
-                        }
-                        if !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
-                            && ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Remove marker")).inner.clicked()
-                        {
-                            remove = Some(target.clone());
+                    let count = conflict_rows.len() + rows.len();
+                    let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
+                    egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
+                        for index in range {
+                            if let Some(finding) = conflict_rows.get(index) {
+                                let label = format!("{} · {} · {}", finding.severity.as_str(), finding.cell, finding.net);
+                                ui.add(egui::Label::new(label.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(label.as_str());
+                                let reason = finding.reason.unwrap_or("Conflicting connection types");
+                                let detail = if finding.customized {
+                                    format!("{} endpoints · {reason} · Customized rule", finding.total_members)
+                                } else {
+                                    format!("{} endpoints · {reason}", finding.total_members)
+                                };
+                                ui.add(egui::Label::new(detail.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(detail.as_str());
+                                continue;
+                            }
+                            let index = index - conflict_rows.len();
+                            let Some(Row { target, label, summary, positions, issue }) = rows.get(index) else { continue };
+                            ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
+                            ui.horizontal(|ui| {
+                                let show = input.is_some() && !positions.is_empty();
+                                if ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {label}"))).inner.clicked() {
+                                    navigate = positions.first().cloned();
+                                }
+                                if !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
+                                    && ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Remove marker")).inner.clicked()
+                                {
+                                    remove = Some(target.clone());
+                                }
+                            });
                         }
                     });
+                    ui.horizontal(|ui| {
+                        rerun = ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Run again")).inner.clicked();
+                        close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
+                    });
                 }
-            });
-            ui.horizontal(|ui| {
-                rerun = ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Run again")).inner.clicked();
-                close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
-            });
+                ErcPage::ConflictTable => {
+                    let project = self.session.project();
+                    let can_edit = input.is_some() && !read_only && project.is_some();
+                    let report_stale = ran.is_some() && !current;
+                    let is_default = if let Some(project) = project {
+                        let table = project.erc_pin_conflicts();
+                        table_action = erc_conflict_table::show(ui, table, can_edit, read_only, input.is_some(), report_stale);
+                        table.is_default()
+                    } else {
+                        ui.label(shell::dim("No project open."));
+                        true
+                    };
+                    if let Some(error) = &inspection.table_error {
+                        ui.label(shell::error(error.as_str()));
+                    }
+                    ui.horizontal(|ui| {
+                        if controls::named_button(ui, can_edit && !is_default, "Reset to defaults", "erc_conflict_table:reset").clicked() {
+                            table_action = erc_conflict_table::Action::Reset;
+                        }
+                        rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_conflict_table:run_again").clicked();
+                        close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
+                    });
+                }
+            }
         });
+        match table_action {
+            erc_conflict_table::Action::SetCell(pair, next) => {
+                if let Some(source) = input {
+                    let params = json!({"cell": pair.key(), "severity": next.as_str(), "expected_revision": source.revision});
+                    self.run(erc::SET_PIN_CONFLICT, &params);
+                    inspection.table_error = self.message.take();
+                }
+                self.dialog = Dialog::NoConnects(inspection);
+                return;
+            }
+            erc_conflict_table::Action::Reset => {
+                if let Some(source) = input {
+                    self.run(erc::SET_PIN_CONFLICT, &json!({"reset": true, "expected_revision": source.revision}));
+                    inspection.table_error = self.message.take();
+                }
+                self.dialog = Dialog::NoConnects(inspection);
+                return;
+            }
+            erc_conflict_table::Action::None => {}
+        }
         if rerun && input.is_some() {
             self.run(erc::RUN, &json!({}));
+            inspection.table_error = None;
+            inspection.page = ErcPage::Report;
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }

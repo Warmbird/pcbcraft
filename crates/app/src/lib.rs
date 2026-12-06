@@ -49,6 +49,7 @@ mod editor_layout;
 mod editor_view;
 mod editor_windows;
 mod editor_workspace;
+mod erc_conflict_table;
 mod example_projects;
 mod external_clipboard;
 mod field_actions;
