@@ -994,7 +994,7 @@ fn unroute_part_assigned_via_builds_net_graph_cooperatively() {
     for index in 0..8_i64 {
         extra.push(header(&mut session, 10 + index, -120_000_000 + index * 15_000_000, -100_000_000));
     }
-    for pair in extra.chunks_exact(2) {
+    for pair in extra.as_chunks::<2>().0 {
         session
             .apply(
                 CONNECT_PINS,
@@ -1221,9 +1221,9 @@ fn unroute_part_net_tie_validation_is_cooperative_and_rejects_unauthorized_conta
 
     // Subcase B: an unrelated footprint's arm on the same net-tie board is unrouted while
     // `tie_fp`'s bridge remains fed by `lead` -> succeeds cooperatively with zero whole-board builds.
-    let second_fp = view(&session).footprint_ids().into_iter().nth(1).unwrap();
+    let second_fp = view(&session).footprint_ids().nth(1).unwrap();
     let second_pad = view(&session).footprint(&second_fp).unwrap().pads.iter().find(|p| p.net.as_deref() == Some("ACCEPTED")).unwrap().center;
-    let third_fp = view(&session).footprint_ids().into_iter().nth(2).unwrap();
+    let third_fp = view(&session).footprint_ids().nth(2).unwrap();
     let third_pad = view(&session).footprint(&third_fp).unwrap().pads.iter().find(|p| p.net.as_deref() == Some("ACCEPTED")).unwrap().center;
     let retained_before = view(&session).tracks().to_vec();
     let rail_y = second_pad.y_nm.max(third_pad.y_nm) + 4_000_000;
@@ -1317,9 +1317,7 @@ fn unroute_part_supports_internal_jumper_group_pads() {
     session.open_snapshot(Arc::new(project));
 
     let layers = copper_layers(&session);
-    let pad_center = |s: &Session, fp: &str, pad: &str| {
-        view(s).footprint(fp).unwrap().pads.into_iter().find(|p| p.number == pad).unwrap().center
-    };
+    let pad_center = |s: &Session, fp: &str, pad: &str| view(s).footprint(fp).unwrap().pads.into_iter().find(|p| p.number == pad).unwrap().center;
     let left_p1 = pad_center(&session, &left.1, "1");
     let right_p2 = pad_center(&session, &right.1, "2");
     route(&mut session, layers[0], &[left_p1, Point { x_nm: 0, y_nm: left_p1.y_nm }, Point { x_nm: 0, y_nm: right_p2.y_nm }, right_p2]).unwrap();

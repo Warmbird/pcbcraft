@@ -12,6 +12,8 @@ use std::{
 };
 use uuid::Uuid;
 
+type AcceptedBaseline<'a, 'b> = (&'a super::update::Baseline, &'b BTreeMap<(u64, &'a str), usize>);
+
 #[cfg(test)]
 std::thread_local! {
     pub(super) static FOOTPRINT_GEOMETRY_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -730,11 +732,7 @@ impl<'a> BoardView<'a> {
     }
 
     /// Resolve one placed footprint against a supplied accepted terminal index.
-    fn resolve_footprint(
-        self,
-        footprint: &'a super::Footprint,
-        accepted: Option<(&'a super::update::Baseline, &BTreeMap<(u64, &'a str), usize>)>,
-    ) -> Option<FootprintView<'a>> {
+    fn resolve_footprint(self, footprint: &'a super::Footprint, accepted: Option<AcceptedBaseline<'a, '_>>) -> Option<FootprintView<'a>> {
         #[cfg(test)]
         super::PLACEMENT_GEOMETRY_VISITS.set(super::PLACEMENT_GEOMETRY_VISITS.get() + 1);
         let reference = footprint.reference_on(self.project)?;

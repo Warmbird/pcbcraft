@@ -394,13 +394,9 @@ async fn build_membership_cooperative<'a>(
         if any_jumper_def {
             for footprint in project.board.footprints() {
                 plan_unit().await;
-                let Some(groups) = project.board.definition_for(footprint).map(|d| &d.jumper_groups).filter(|g| !g.is_empty()) else {
-                    continue;
-                };
+                let Some(groups) = project.board.definition_for(footprint).map(|d| &d.jumper_groups).filter(|g| !g.is_empty()) else { continue };
                 let terminals = footprint.terminals_by_pad();
-                let sets = super::super::pad_groups::jumper_sets(groups, |pad| {
-                    accepted.get(&(footprint.component, *terminals.get(pad)?)).copied()
-                });
+                let sets = super::super::pad_groups::jumper_sets(groups, |pad| accepted.get(&(footprint.component, *terminals.get(pad)?)).copied());
                 if !sets.is_empty() {
                     jumpers.insert(footprint.id, sets);
                 }
@@ -425,13 +421,7 @@ async fn build_membership_cooperative<'a>(
                             }
                         })
                     })
-                    .or_else(|| {
-                        jumpers
-                            .get(&pad.footprint)?
-                            .iter()
-                            .find(|set| set.pads.contains(pad.number.as_str()))
-                            .map(|set| set.net)
-                    })
+                    .or_else(|| jumpers.get(&pad.footprint)?.iter().find(|set| set.pads.contains(pad.number.as_str())).map(|set| set.net))
             })
             .or(land.role_membership);
         membership.push(net);
@@ -629,7 +619,7 @@ async fn validate_unroute_tie_contacts<'a>(
     let eval = IslandEval { project, lands, vias, via_start, contacts, ties: &ties, membership };
     let mut cand_seen = vec![false; nodes];
     let mut cand_resolved = vec![None; nodes];
-    let mut source_cache: Option<(Vec<bool>, Vec<bool>, Vec<Option<Option<usize>>>)> = None;
+    let mut source_cache: Option<IslandCache> = None;
     for (bridge_name, other_name, bridge_index, node) in touching {
         yield_unit().await;
         let approved_nets = &ties.bridges[bridge_index].member_nets;
@@ -637,13 +627,25 @@ async fn validate_unroute_tie_contacts<'a>(
         if cand_net.is_some_and(|net| approved_nets.contains(&net)) {
             continue;
         }
-        let (no_removals, src_seen, src_resolved) = source_cache.get_or_insert_with(|| (vec![false; nodes], vec![false; nodes], vec![None; nodes]));
-        let src_net = eval.resolve_logical_island(node, no_removals, src_seen, src_resolved).await;
+        let cache = source_cache.get_or_insert_with(|| IslandCache::new(nodes));
+        let src_net = eval.resolve_logical_island(node, &cache.removed, &mut cache.seen, &mut cache.resolved).await;
         if src_net.is_some_and(|net| approved_nets.contains(&net)) {
             return Err(CommandError::InvalidParams(format!("Copper {other_name} makes an unauthorized contact with net tie {bridge_name}.")));
         }
     }
     Ok(())
+}
+
+struct IslandCache {
+    removed: Vec<bool>,
+    seen: Vec<bool>,
+    resolved: Vec<Option<Option<usize>>>,
+}
+
+impl IslandCache {
+    fn new(nodes: usize) -> Self {
+        Self { removed: vec![false; nodes], seen: vec![false; nodes], resolved: vec![None; nodes] }
+    }
 }
 
 /// Find an exclusive arm on a stable shortest contact path using the resolved copper of

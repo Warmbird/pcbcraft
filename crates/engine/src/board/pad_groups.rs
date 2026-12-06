@@ -328,12 +328,8 @@ impl DirectPadTies {
         let mut next_group = 0;
         for footprint in board.footprints() {
             yield_unit().await;
-            let Some(definition) = board.definition_for(footprint).filter(|definition| !definition.net_ties.is_empty()) else {
-                continue;
-            };
-            let Some(placed) = view.resolve_footprint_with_accepted(footprint, accepted) else {
-                continue;
-            };
+            let Some(definition) = board.definition_for(footprint).filter(|definition| !definition.net_ties.is_empty()) else { continue };
+            let Some(placed) = view.resolve_footprint_with_accepted(footprint, accepted) else { continue };
             for group in &definition.net_ties {
                 yield_unit().await;
                 if connectivity::check_tie(&placed, group, &layers).is_err() {
