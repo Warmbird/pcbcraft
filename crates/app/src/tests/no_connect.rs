@@ -1433,3 +1433,124 @@ fn erc_dialog_displays_and_navigates_power_net_warnings() {
     assert!(h.query_by_label("Show +3V3").is_none(), "+3V3 is now supplied by power_out");
     h.get_by_label("Show GND");
 }
+
+/// Declaring an explicit external power source on a passive connector pin clears the rail's
+/// warning, lists the declaration with its reason in both the ERC dialog and live MCP's
+/// `schematic.erc_report`, navigates to the connector, and removes/undoes in one step.
+#[test]
+fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() {
+    use pcbcraft_engine::{CONNECT_PINS, erc};
+
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let place = |app: &mut PcbApp, def: &str, x_nm: i64| {
+        let rev = app.session.revision();
+        app.run(PLACE_SYMBOL, &json!({"definition":def,"x_nm":x_nm,"y_nm":0,"expected_revision":rev}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    };
+    let place_power = |app: &mut PcbApp, id: &str, value: &str, x_nm: i64| {
+        let def = app.session.libraries().latest_symbol("power", id).unwrap();
+        let rev = app.session.revision();
+        app.run(
+            PLACE_SYMBOL,
+            &json!({"library":"power","definition":id,"definition_revision":def.revision(),"definition_digest":pcbcraft_engine::library::sources::symbol_digest(&def).unwrap(),"value":value,"x_nm":x_nm,"y_nm":0,"expected_revision":rev}),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+    };
+    let connect = |app: &mut PcbApp, from: (usize, &str), to: (usize, &str)| {
+        let project = app.session.project().unwrap();
+        let pin = |i: usize, n: &str| project.symbols()[i].terminals().into_iter().find(|t| t.number() == n).unwrap().inspect();
+        let (a, b) = (pin(from.0, from.1), pin(to.0, to.1));
+        let rev = app.session.revision();
+        app.run(CONNECT_PINS, &json!({"from":a,"to":b,"expected_revision":rev}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    };
+
+    place(&mut app, "op-amp", 0);
+    place(&mut app, "header-4", 50_800_000);
+    place_power(&mut app, "3v3", "+3V3", 101_600_000);
+    place_power(&mut app, "gnd", "GND", 152_400_000);
+    // Wire every pin so no-connect has zero findings.
+    connect(&mut app, (0, "V+"), (1, "1"));
+    connect(&mut app, (2, "1"), (0, "V+"));
+    connect(&mut app, (0, "V-"), (1, "2"));
+    connect(&mut app, (3, "1"), (0, "V-"));
+    connect(&mut app, (0, "+"), (1, "3"));
+    connect(&mut app, (0, "-"), (1, "4"));
+    connect(&mut app, (0, "OUT"), (1, "3"));
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+
+    let connector_part = app.session.project().unwrap().symbols()[1].component_id();
+    let connector_symbol = app.session.project().unwrap().symbols()[1].id();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    // Passive connector pins alone still leave both rails warned.
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 2");
+    assert!(h.query_by_label("External power sources: 1").is_none());
+    click(&mut h, "Close");
+
+    // Declare J1 pin 1 (+3V3) and J1 pin 2 (GND) as external sources with reasons.
+    for (terminal, reason) in [("1", "bench supply"), ("2", "bench supply return")] {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            erc::power_nets::SET_EXTERNAL_SOURCE,
+            &json!({"target":{"kind":"pin","part":connector_part,"terminal":terminal},"reason":reason,"expected_revision":rev}),
+        );
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    }
+    h.run();
+
+    open_erc(&mut h);
+    let (shown, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, erc::Status::Current);
+    assert_eq!(shown.total_findings, 0);
+    assert_eq!(shown.power_nets().unwrap().total_external_sources, 2);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("External power sources: 2");
+    assert!(h.query_by_label("No problems found.").is_none(), "listed external sources keep empty-state wording hidden");
+    h.get_by_label("External supply (J1 pin 1 on +3V3): bench supply");
+    h.get_by_label("External supply (J1 pin 2 on GND): bench supply return");
+    h.get_by_label("Show J1 pin 1");
+    assert_eq!(h.query_all_by_label("Remove external source").count(), 2);
+
+    // Live MCP reads the exact same report while the dialog is open.
+    let ctx = h.ctx.clone();
+    let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
+    let read = {
+        let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+        pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap()
+    };
+    assert_eq!(read["erc_report"], serde_json::to_value(&*shown).unwrap());
+
+    // Clicking "Show J1 pin 1" closes the dialog and selects the connector symbol.
+    click(&mut h, "Show J1 pin 1");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(connector_symbol.as_str()));
+
+    // Reopen ERC and click "Remove external source" on the first row (+3V3); report goes stale,
+    // rerun brings back the +3V3 warning, and Undo restores the declaration in one step.
+    open_erc(&mut h);
+    let rev_before_remove = h.state().session.revision();
+    h.query_all_by_label("Remove external source").next().unwrap().click();
+    h.run();
+    assert_eq!(h.state().session.revision(), rev_before_remove + 1);
+    assert_eq!(h.state().session.erc_report().unwrap().1, erc::Status::Stale);
+
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("External power sources: 1");
+    h.get_by_label("Show +3V3");
+
+    click(&mut h, "Close");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("External power sources: 2");
+}

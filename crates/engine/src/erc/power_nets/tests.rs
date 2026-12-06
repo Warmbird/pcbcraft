@@ -4,10 +4,11 @@ use super::*;
 use crate::authoring::{Action, Item, Kind as ItemKind, Primitive, Session as AuthoringSession, publishing::new_library};
 use crate::erc::{REPORT, RUN, run};
 use crate::library::sources;
-use crate::persistence::encode_documents;
+use crate::nets;
+use crate::persistence::{decode_documents, decode_packed, encode, encode_documents, encode_packed};
 use crate::pin_functions;
 use crate::schematic::{AlternatePinFunction, ElectricalType, Terminal};
-use crate::{CONNECT_PINS, PLACE_SYMBOL, Session};
+use crate::{CONNECT_PINS, DELETE_SYMBOL, DELETE_WIRE, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -332,4 +333,270 @@ fn erc_run_leaves_revision_and_undo_untouched() {
     assert_eq!(result["findings"][0]["severity"], "warning");
     assert!(result["findings"][0]["message"].as_str().unwrap().contains("external-supply marker"));
     assert_eq!(result["findings"][0]["members"][0]["terminal"], "V+");
+    assert_eq!(result["external_sources"], json!([]));
+    assert_eq!(result["total_external_sources"], 0);
+}
+
+/// Done test (net target): a passive connector and ordinary power symbol alone still warn;
+/// declaring the connector net as external with reason "bench supply" clears the finding, lists
+/// the declaration in the report, saves and restores verbatim on split and packed reopen, and
+/// undoes/redoes in a single undo step.
+#[test]
+fn external_source_on_connector_net_clears_warning_roundtrips_and_undoes_in_one_step() {
+    let mut session = project();
+    place(&mut session, "op-amp", 0);
+    place(&mut session, "header-4", 50_800_000);
+    place_power(&mut session, "3v3", "+3V3", 101_600_000);
+    connect(&mut session, (0, "V+"), (1, "1"));
+    connect(&mut session, (2, "1"), (0, "V+"));
+
+    // Promote the connector rail so it has a persistent net UUID.
+    let sheet = session.project().unwrap().sheets().next().unwrap().target.sheet;
+    let anchor = pin_of(&session, 1, "1").inspect();
+    apply(&mut session, nets::PROMOTE, json!({"sheet": sheet, "anchor": anchor}));
+
+    let undriven = report(&session);
+    assert_eq!((undriven.nets_checked, undriven.total_findings, undriven.warning_count), (1, 1, 1));
+    assert_eq!(undriven.total_external_sources, 0);
+    let net_id = undriven.findings[0].net_id.expect("promoted rail carries net_id");
+    assert_eq!(undriven.findings[0].net, "+3V3");
+
+    let rev_before = session.revision();
+    let target = json!({"kind": "net", "net": net_id});
+    apply(&mut session, SET_EXTERNAL_SOURCE, json!({"target": target, "reason": "bench supply"}));
+    assert_eq!(session.revision(), rev_before + 1);
+
+    // Identical declaration is a no-op (no revision bump, no extra undo step).
+    apply(&mut session, SET_EXTERNAL_SOURCE, json!({"target": target, "reason": "bench supply"}));
+    assert_eq!(session.revision(), rev_before + 1);
+
+    let cleared = report(&session);
+    assert_eq!((cleared.nets_checked, cleared.total_findings, cleared.warning_count), (1, 0, 0));
+    assert_eq!(cleared.total_external_sources, 1);
+    assert!(!cleared.truncated);
+    let entry = &cleared.external_sources[0];
+    assert_eq!(entry.target, ExternalSourceTarget::Net { net: net_id });
+    assert_eq!(entry.reason, "bench supply");
+    assert!(entry.active);
+    assert_eq!(entry.net_id, Some(net_id));
+    assert_eq!(entry.net.as_deref(), Some("+3V3"));
+    assert_eq!(entry.appearances.len(), 1);
+    assert_eq!(entry.key, format!("power_nets/external_source/net/{net_id}"));
+    assert_eq!(session.inspect()["project"]["external_power_sources"], json!([{"target": target, "reason": "bench supply"}]));
+
+    // Running ERC through the shared command is read-only and deterministic.
+    let rev_after = session.revision();
+    let ran = session.execute(RUN, &json!({})).unwrap();
+    let again = session.execute(RUN, &json!({})).unwrap();
+    assert_eq!(serde_json::to_vec(&ran).unwrap(), serde_json::to_vec(&again).unwrap());
+    assert_eq!(session.revision(), rev_after);
+
+    // Split folder save & reopen preserves the declaration verbatim and keeps the rail cleared.
+    let saved = session.snapshot().unwrap();
+    let documents = encode_documents(saved.clone()).unwrap();
+    let project_doc: Value = serde_json::from_slice(&documents["project.json"]).unwrap();
+    assert_eq!(project_doc["external_power_sources"], json!([{"target": target, "reason": "bench supply"}]));
+    let reopened = decode_documents(&documents).unwrap();
+    assert_eq!(reopened.external_power_sources(), saved.external_power_sources());
+    let reopened_report = reopened.check_power_nets(0);
+    assert_eq!((reopened_report.total_findings, reopened_report.total_external_sources), (0, 1));
+    assert_eq!(reopened_report.external_sources[0].reason, "bench supply");
+    assert!(reopened_report.external_sources[0].active);
+
+    // Packed .pc archive save & reopen preserves it too.
+    let packed = encode_packed(saved.clone()).unwrap();
+    let unpacked = decode_packed(&packed).unwrap();
+    assert_eq!(unpacked.project.external_power_sources(), saved.external_power_sources());
+    assert_eq!(unpacked.project.check_power_nets(0).total_findings, 0);
+
+    // Legacy single-file encoder refuses rather than silently dropping the declaration.
+    assert!(encode(saved).is_err());
+
+    // One undo step removes the declaration and restores the warning; one redo restores it.
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert!(session.project().unwrap().external_power_sources().is_empty());
+    assert!(session.inspect()["project"].get("external_power_sources").is_none());
+    let undone_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let undone_doc: Value = serde_json::from_slice(&undone_docs["project.json"]).unwrap();
+    assert!(undone_doc.get("external_power_sources").is_none(), "omitted when empty");
+    assert_eq!(report(&session).total_findings, 1);
+
+    session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(report(&session).total_findings, 0);
+    assert_eq!(report(&session).total_external_sources, 1);
+}
+
+/// Done test (connector pin target): works directly on a passive connector pin without net
+/// promotion, updates reason and removes in single undo steps, and handles disconnection/deletion
+/// cleanly as an unresolved declaration that never supplies any rail.
+#[test]
+fn external_source_on_connector_pin_clears_warning_and_tracks_unresolved_lifecycle() {
+    let mut session = project();
+    place(&mut session, "op-amp", 0);
+    place(&mut session, "header-4", 50_800_000);
+    connect(&mut session, (0, "V+"), (1, "1"));
+
+    // Passive connector pin alone does not clear the warning.
+    let before = report(&session);
+    assert_eq!((before.nets_checked, before.total_findings), (1, 1));
+
+    let connector_part = session.project().unwrap().symbols()[1].component_id();
+    let pin_target = json!({"kind": "pin", "part": connector_part, "terminal": "1"});
+    apply(&mut session, SET_EXTERNAL_SOURCE, json!({"target": pin_target, "reason": "bench supply"}));
+
+    let active = report(&session);
+    assert_eq!((active.nets_checked, active.total_findings, active.total_external_sources), (1, 0, 1));
+    let entry = &active.external_sources[0];
+    assert_eq!(entry.target, ExternalSourceTarget::Pin { part: connector_part.clone(), terminal: "1".into() });
+    assert_eq!(entry.reason, "bench supply");
+    assert!(entry.active);
+    assert_eq!(entry.reference.as_deref(), Some("J1"));
+    assert!(entry.net.is_some());
+    assert_eq!(entry.appearances.len(), 1);
+
+    // Updating the reason takes one undo step.
+    apply(&mut session, SET_EXTERNAL_SOURCE, json!({"target": pin_target, "reason": "5V USB-C input"}));
+    assert_eq!(report(&session).external_sources[0].reason, "5V USB-C input");
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(report(&session).external_sources[0].reason, "bench supply");
+
+    // Round-trip through split and packed storage.
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(reopened.check_power_nets(0).total_findings, 0);
+    assert_eq!(reopened.check_power_nets(0).external_sources[0].reason, "bench supply");
+    let unpacked = decode_packed(&encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
+    assert_eq!(unpacked.project.check_power_nets(0).total_findings, 0);
+    assert!(encode(session.snapshot().unwrap()).unwrap_err().contains("external power sources"));
+
+    // Disconnecting the connector pin makes the declaration unresolved (still navigable, does not
+    // supply the rail); the op-amp V+ pin is now unwired so power_nets checks 0 nets.
+    let wire_id = session.project().unwrap().wires()[0].id();
+    apply(&mut session, DELETE_WIRE, json!({"wire": wire_id}));
+    let disconnected = report(&session);
+    assert_eq!(disconnected.total_external_sources, 1);
+    assert!(!disconnected.external_sources[0].active);
+    assert!(disconnected.external_sources[0].net.is_none());
+    assert_eq!(disconnected.external_sources[0].appearances.len(), 1, "still navigable to the placed connector pin");
+
+    // Deleting the connector leaves the project saveable and openable, reports the declaration
+    // unresolved with empty appearances, and allows explicit removal.
+    let connector_symbol = session.project().unwrap().symbols()[1].id();
+    apply(&mut session, DELETE_SYMBOL, json!({"symbol": connector_symbol}));
+    let deleted_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened_deleted = decode_documents(&deleted_docs).unwrap();
+    let deleted_report = reopened_deleted.check_power_nets(0);
+    assert_eq!(deleted_report.total_external_sources, 1);
+    assert!(!deleted_report.external_sources[0].active);
+    assert!(deleted_report.external_sources[0].reference.is_none());
+    assert!(deleted_report.external_sources[0].appearances.is_empty());
+
+    // Removing the stale declaration succeeds in one step; removing again is a no-op.
+    let rev_before_remove = session.revision();
+    apply(&mut session, SET_EXTERNAL_SOURCE, json!({"target": pin_target, "reason": null}));
+    assert_eq!(session.revision(), rev_before_remove + 1);
+    assert_eq!(report(&session).total_external_sources, 0);
+    apply(&mut session, SET_EXTERNAL_SOURCE, json!({"target": pin_target, "reason": null}));
+    assert_eq!(session.revision(), rev_before_remove + 1, "removing an absent declaration is a no-op");
+}
+
+/// Ordinary power symbols, no-connect pins, malformed reasons/targets, older project formats,
+/// positional arrays, empty/null arrays, duplicates and legacy encoders are refused cleanly.
+#[test]
+fn external_source_rejects_power_symbols_invalid_inputs_and_malformed_storage() {
+    let mut session = project();
+    place(&mut session, "op-amp", 0);
+    place(&mut session, "header-4", 50_800_000);
+    place_power(&mut session, "3v3", "+3V3", 101_600_000);
+    connect(&mut session, (0, "V+"), (1, "1"));
+    connect(&mut session, (2, "1"), (0, "V+"));
+
+    let rev = session.revision();
+    let power_part = session.project().unwrap().symbols()[2].component_id();
+    let err = session
+        .apply(
+            SET_EXTERNAL_SOURCE,
+            &json!({"target":{"kind":"pin","part":power_part,"terminal":"1"},"reason":"bench supply","expected_revision":rev}),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("Ordinary power symbols"), "{err}");
+
+    let connector_part = session.project().unwrap().symbols()[1].component_id();
+    let valid_pin = json!({"kind":"pin","part":connector_part,"terminal":"1"});
+    for bad_reason in [json!(""), json!("   "), json!(" bench "), json!("line1\nline2"), json!("a".repeat(MAX_REASON_LEN + 1))] {
+        assert!(
+            session.apply(SET_EXTERNAL_SOURCE, &json!({"target":valid_pin,"reason":bad_reason,"expected_revision":rev})).is_err(),
+            "bad reason should fail: {bad_reason}"
+        );
+    }
+    for bad_target in [
+        json!({"kind":"net","net":Uuid::nil()}),
+        json!({"kind":"net","net":Uuid::from_u128(1)}),
+        json!({"kind":"pin","part":"component-999","terminal":"1"}),
+        json!({"kind":"pin","part":connector_part,"terminal":"99"}),
+        json!(["pin", connector_part, "1"]),
+        json!({"kind":"pin","part":connector_part,"terminal":"1","extra":1}),
+    ] {
+        assert!(
+            session.apply(SET_EXTERNAL_SOURCE, &json!({"target":bad_target,"reason":"bench supply","expected_revision":rev})).is_err(),
+            "bad target should fail: {bad_target}"
+        );
+    }
+
+    // A NoConnect pin cannot declare an external power source.
+    let mut nc_sym = Item::new(ItemKind::Symbol).unwrap();
+    nc_sym.id = "nc-part".into();
+    nc_sym.name = "No-connect pin part".into();
+    let Some(Primitive::Pin { electrical_type, .. }) = nc_sym.objects.get_mut(&1) else { panic!("pin 1") };
+    *electrical_type = ElectricalType::NoConnect;
+    publish_and_place(&mut session, "nc-ext-test", nc_sym, 152_400_000);
+    let nc_part = session.project().unwrap().symbols()[3].component_id();
+    let nc_err = session
+        .apply(
+            SET_EXTERNAL_SOURCE,
+            &json!({"target":{"kind":"pin","part":nc_part,"terminal":"1"},"reason":"bench","expected_revision":session.revision()}),
+        )
+        .unwrap_err();
+    assert!(nc_err.to_string().contains("no-connect pin"), "{nc_err}");
+
+    // Storage decode checks: older format, empty array, null, positional arrays, duplicates, bad reason.
+    apply(&mut session, SET_EXTERNAL_SOURCE, json!({"target":valid_pin,"reason":"bench supply"}));
+    let valid_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let base: Value = serde_json::from_slice(&valid_docs["project.json"]).unwrap();
+
+    let mut older = base.clone();
+    older["format"] = json!("pcbcraft-project/63");
+    let mut docs = valid_docs.clone();
+    docs.insert("project.json".into(), serde_json::to_vec(&older).unwrap());
+    assert!(decode_documents(&docs).unwrap_err().contains("external_power_sources requires"));
+
+    for bad_field in [
+        json!([]),
+        json!(null),
+        json!([[{"kind":"pin","part":connector_part,"terminal":"1"}, "bench"]]),
+        json!([{"target":valid_pin,"reason":"bench"},{"target":valid_pin,"reason":"again"}]),
+        json!([{"target":valid_pin,"reason":" padded "}]),
+        json!([{"target":{"kind":"net","net":Uuid::nil()},"reason":"bench"}]),
+        json!([{"target":valid_pin,"reason":"bench","extra":true}]),
+    ] {
+        let mut mutated = base.clone();
+        mutated["external_power_sources"] = bad_field.clone();
+        let mut docs = valid_docs.clone();
+        docs.insert("project.json".into(), serde_json::to_vec(&mutated).unwrap());
+        assert!(decode_documents(&docs).is_err(), "malformed external_power_sources should fail: {bad_field}");
+    }
+}
+
+/// The project enforces the bounded declaration cap (`MAX_EXTERNAL_SOURCES`) on both storage
+/// decode and live command edits.
+#[test]
+fn external_source_enforces_declaration_cap() {
+    let records: Vec<ExternalPowerSource> = (1..=MAX_EXTERNAL_SOURCES + 1)
+        .map(|i| ExternalPowerSource { target: ExternalSourceTarget::Net { net: Uuid::from_u128(i as u128) }, reason: "bench".into() })
+        .collect();
+    assert!(read_external_sources(records).unwrap_err().contains("at most 256"));
+    let exact: Vec<ExternalPowerSource> = (1..=MAX_EXTERNAL_SOURCES)
+        .map(|i| ExternalPowerSource { target: ExternalSourceTarget::Net { net: Uuid::from_u128(i as u128) }, reason: "bench".into() })
+        .collect();
+    assert_eq!(read_external_sources(exact).unwrap().len(), MAX_EXTERNAL_SOURCES);
 }

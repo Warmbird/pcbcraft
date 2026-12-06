@@ -568,6 +568,9 @@ impl Encoder {
         if !project.output_recipes().is_empty() {
             return Err("legacy single-file encoding cannot represent output recipes; use split documents or a packed archive".into());
         }
+        if !project.external_power_sources().is_empty() {
+            return Err("legacy single-file encoding cannot represent external power sources; use split documents or a packed archive".into());
+        }
         if !project.schematic_packages.assignments.is_empty()
             || !project.board.assignments.is_empty()
             || project.board.baseline.is_some()
@@ -1134,6 +1137,7 @@ fn validate_with_hierarchy(
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        external_power_sources: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
         prefer_compact_part_groups: false,

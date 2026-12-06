@@ -339,6 +339,10 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// Persistent net or logical component pin target for an explicit external power source.
+    ExternalPowerSourceTarget,
+    /// Trimmed single-line reason for an external power source, or null to remove it.
+    ExternalPowerSourceReason,
 }
 
 impl ParamKind {
@@ -354,6 +358,10 @@ impl ParamKind {
             Self::PartTerminal => {
                 json!({"oneOf":[{"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false},{"type":"object","properties":{"junction":{"type":"string","pattern":"^junction-[1-9][0-9]*$"}},"required":["junction"],"additionalProperties":false}]})
             }
+            Self::ExternalPowerSourceTarget => {
+                json!({"oneOf":[{"type":"object","properties":{"kind":{"const":"net"},"net":{"type":"string","format":"uuid"}},"required":["kind","net"],"additionalProperties":false},{"type":"object","properties":{"kind":{"const":"pin"},"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["kind","part","terminal"],"additionalProperties":false}]})
+            }
+            Self::ExternalPowerSourceReason => json!({"type":["string","null"],"minLength":1,"maxLength":erc::power_nets::MAX_REASON_LEN}),
             Self::ExternalText => json!({"type":"string","maxLength":clipboard_text::MAX_TEXT_BYTES}),
             Self::NetlistText => {
                 json!({"type":"string","maxLength":netlist::compare::MAX_TEXT_BYTES,"description":"Netlist JSON text, at most 8 MiB when encoded as UTF-8."})
@@ -1082,6 +1090,12 @@ impl ParamKind {
             Self::LogicalPartTerminal => Err("must be a logical {part, terminal} address"),
             Self::PinFunction if value.is_null() || value.as_str().is_some_and(pin_functions::valid_name) => Ok(()),
             Self::PinFunction => Err("must be a trimmed pin function name or null"),
+            Self::ExternalPowerSourceTarget if erc::power_nets::ExternalSourceTarget::parse(value).is_some() => Ok(()),
+            Self::ExternalPowerSourceTarget => {
+                Err("must be {\"kind\":\"net\",\"net\":UUID} or {\"kind\":\"pin\",\"part\":\"component-N\",\"terminal\":\"1\"}")
+            }
+            Self::ExternalPowerSourceReason if value.is_null() || value.as_str().is_some_and(erc::power_nets::valid_reason) => Ok(()),
+            Self::ExternalPowerSourceReason => Err("must be a trimmed single-line reason of 1 to 200 characters, or null"),
             Self::ParameterValue if value.is_null() || value.as_str().is_some_and(|v| v.len() <= parameters::MAX_VALUE_LEN) => Ok(()),
             Self::ParameterText if value.as_str().is_some_and(|v| v.len() <= parameters::MAX_TEXT_LEN) => Ok(()),
             Self::BoardId | Self::SheetId | Self::NetId if value.as_str().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()) => Ok(()),
@@ -1491,6 +1505,26 @@ const CATALOG: &[Command] = &[
         title: "ERC Report",
         summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings until schematic.run_erc runs again.",
         params: &[],
+    },
+    Command {
+        id: erc::power_nets::SET_EXTERNAL_SOURCE,
+        title: "Set External Power Source",
+        summary: "Declare, update or remove an explicit external-supply marker with a reason on a persistent net or logical component pin. Supplying a reason marks the net or pin's rail as externally powered for power-net ERC; null removes an existing declaration. Undoable.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "target",
+                kind: ParamKind::ExternalPowerSourceTarget,
+                required: true,
+                summary: "Persistent net {\"kind\":\"net\",\"net\":UUID} or logical pin {\"kind\":\"pin\",\"part\":\"component-N\",\"terminal\":\"1\"}",
+            },
+            Param {
+                name: "reason",
+                kind: ParamKind::ExternalPowerSourceReason,
+                required: true,
+                summary: "Trimmed single-line reason (1–200 characters), or null to remove an existing declaration",
+            },
+        ],
     },
     Command {
         id: schematic::overlaps::CHECK,
@@ -3926,6 +3960,8 @@ pub struct Project {
     lifecycle: Arc<library::sources::lifecycle::Assessments>,
     /// Authored fabrication selections, sorted by stable recipe ID and shared by Undo.
     output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
+    /// Authored explicit external power source declarations, keyed by net UUID or logical pin.
+    external_power_sources: Arc<BTreeMap<erc::power_nets::ExternalSourceTarget, String>>,
     /// Authored part groups, independent of membership.
     part_groups: Arc<part_groups::Catalog>,
     /// Explicit part-group memberships, sorted by part instance and group; stored with the instances.
@@ -3947,6 +3983,19 @@ impl Project {
     /// The exact lifecycle assertions and project policy adopted into this snapshot.
     pub fn lifecycle(&self) -> &library::sources::lifecycle::Assessments {
         &self.lifecycle
+    }
+
+    /// Authored explicit external power source declarations, keyed by net UUID or logical pin.
+    pub fn external_power_sources(&self) -> &BTreeMap<erc::power_nets::ExternalSourceTarget, String> {
+        &self.external_power_sources
+    }
+
+    /// Authored external power source declarations as canonical `{target, reason}` records.
+    pub fn external_power_source_records(&self) -> Vec<erc::power_nets::ExternalPowerSource> {
+        self.external_power_sources
+            .iter()
+            .map(|(target, reason)| erc::power_nets::ExternalPowerSource { target: target.clone(), reason: reason.clone() })
+            .collect()
     }
 
     /// The board's validated layer catalog and uniform rigid stackup, if explicitly initialized.
@@ -4537,6 +4586,7 @@ impl Session {
             | no_connect::CHECK
             | erc::RUN
             | erc::REPORT
+            | erc::power_nets::SET_EXTERNAL_SOURCE
             | schematic::overlaps::CHECK
             | net_classes::CREATE
             | net_classes::UPDATE
@@ -4722,6 +4772,9 @@ impl Session {
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
+            if !p.external_power_sources().is_empty() {
+                inspected["external_power_sources"] = json!(p.external_power_source_records());
+            }
             if !p.net_registry.records.is_empty() {
                 inspected["net_registry"]=match p.inspect_net_registry() {
                     Ok(registry)=>registry,
@@ -5373,6 +5426,7 @@ impl Session {
                 | no_connect::CHECK
                 | erc::RUN
                 | erc::REPORT
+                | erc::power_nets::SET_EXTERNAL_SOURCE
                 | schematic::overlaps::CHECK
                 | net_classes::CREATE
                 | net_classes::UPDATE
@@ -5500,6 +5554,7 @@ impl Session {
                     assembly_profiles: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
+                    external_power_sources: Arc::default(),
                     part_groups: Arc::default(),
                     part_group_memberships: Arc::default(),
                     prefer_compact_part_groups: false,
@@ -5524,6 +5579,7 @@ impl Session {
                 self.open_project()?;
             }
             erc::RUN => self.run_erc()?,
+            erc::power_nets::SET_EXTERNAL_SOURCE => self.set_external_power_source(params)?,
             net_classes::CREATE | net_classes::UPDATE | net_classes::REMOVE => self.edit_net_class(id, params)?,
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;

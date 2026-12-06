@@ -551,6 +551,29 @@ Gerber X3 [assembly layer](../manufacturing/fabrication-mcp.md#generate-fabricat
 per populated side when `assembly_layers` is true. Export
 paths, generated files and release records are separate from the recipe.
 
+### External power sources
+
+[External power source declarations](../schematic/erc-power-nets.md#explicit-external-power-sources)
+are an optional record under `pcbcraft-project/68`. When present,
+`external_power_sources` in `project.json` is a nonempty array of at most 256
+`{target, reason}` objects, written one per line in canonical target order:
+
+- `target` is either `{"kind":"net","net":UUID}` (non-nil persistent net UUID)
+  or `{"kind":"pin","part":"component-N","terminal":"<pin>"}` (logical
+  component terminal).
+- `reason` is trimmed single-line text of 1–200 characters without control
+  characters.
+
+Targets must be unique. Positional arrays, unknown fields, explicit `null`,
+empty arrays and earlier project headers (`< 68`) are refused. When the project
+has no declarations, the field is omitted so existing `project.json` files do
+not change. Stored targets record authored intent rather than a resolved
+snapshot, so deleting a component or retiring a net does not prevent opening or
+saving; ERC lists unresolved targets with `active: false` and supplies no rail.
+The legacy single-file encoder refuses projects with external power sources
+rather than dropping them. `schematic.set_external_power_source` creates,
+updates or removes one declaration in a single Undo step.
+
 ### Assembly profiles and stack fields
 
 Project format `pcbcraft-project/36` adds a required nonempty `assembly_profiles`

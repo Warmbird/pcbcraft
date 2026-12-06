@@ -231,6 +231,8 @@ struct ProjectDocument {
     assembly_profiles: Option<crate::board::assembly_profile::Catalog>,
     #[serde(default, deserialize_with = "crate::board::output_recipe::stored_recipes")]
     output_recipes: Option<Vec<crate::board::output_recipe::Recipe>>,
+    #[serde(default, deserialize_with = "crate::erc::power_nets::stored_external_sources")]
+    external_power_sources: Option<Vec<crate::erc::power_nets::ExternalPowerSource>>,
     sheets: Vec<SheetReference>,
     components: Vec<ComponentRecord<'static>>,
 }
@@ -584,6 +586,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         );
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
+    if (!current_format && project.external_power_sources.is_some()) || project.external_power_sources.as_ref().is_some_and(Vec::is_empty) {
+        return Err(format!("{ENTRY_POINT}: external_power_sources requires {CURRENT_PROJECT_FORMAT} and a nonempty array."));
+    }
+    let external_power_sources = match project.external_power_sources.take() {
+        Some(records) => crate::erc::power_nets::read_external_sources(records).map_err(|error| format!("{ENTRY_POINT}: {error}"))?,
+        None => BTreeMap::new(),
+    };
     // The current envelope shares the project/56 vocabulary but makes locks optional.
     let layout_format = project.layout_format().to_owned();
     let incoming_format = std::mem::replace(&mut project.format, layout_format);
@@ -1086,6 +1095,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        external_power_sources: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
         prefer_compact_part_groups: compact_part_groups,
@@ -1927,6 +1937,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.parameters = Arc::new(project_parameters);
     project_data.assembly_profiles = Arc::new(profile_catalog);
     project_data.output_recipes = Arc::new(output_recipes);
+    project_data.external_power_sources = Arc::new(external_power_sources);
     if let Some(records) = instance_records {
         project_data.install_sheet_instances(records)?;
     }
@@ -2546,6 +2557,7 @@ impl DocumentsEncoder {
                     let has_profiles = !p.assembly_profiles.is_empty();
                     let recipes = p.output_recipes();
                     crate::board::output_recipe::validate_recipes(recipes, p.board_target().map(|target| target.board))?;
+                    crate::erc::power_nets::validate_external_sources(p.external_power_sources())?;
                     if p.pin_function_count() > crate::pin_functions::MAX_CHOICES {
                         return Err("Alternate pin function selection limit reached.".into());
                     }
@@ -2618,6 +2630,18 @@ impl DocumentsEncoder {
                         let mut first = true;
                         for recipe in recipes {
                             record(&mut self.bytes, &mut first, recipe)?;
+                        }
+                        self.bytes.extend_from_slice(b"\n  ],\n");
+                    }
+                    if !p.external_power_sources().is_empty() {
+                        self.bytes.extend_from_slice(b"  \"external_power_sources\": [\n");
+                        let mut first = true;
+                        for (target, reason) in p.external_power_sources() {
+                            record(
+                                &mut self.bytes,
+                                &mut first,
+                                &crate::erc::power_nets::ExternalPowerSource { target: target.clone(), reason: reason.clone() },
+                            )?;
                         }
                         self.bytes.extend_from_slice(b"\n  ],\n");
                     }

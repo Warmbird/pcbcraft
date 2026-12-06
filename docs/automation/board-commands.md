@@ -207,11 +207,24 @@ Registered rules so far:
 - `no_connect`: `result.no_connect_check` matches what
   `schematic.check_no_connects` returns under that key.
 - `power_nets`: `result.power_nets_check` reports `power_input_not_driven`
-  warnings for connected nets with `power_in` pins and no `power_out` pin
-  (ordinary power symbols label the rail without supplying it; each finding
-  names the rail, explains the external-supply marker remedy in `message` and
-  lists affected pins for navigation in both the ERC dialog and MCP)
+  warnings for connected nets with `power_in` pins and neither a `power_out`
+  pin nor an active external power source declaration (ordinary power symbols
+  and passive connector pins alone do not supply a rail; each finding names the
+  rail, explains the external-supply marker remedy in `message` and lists
+  affected pins for navigation in both the ERC dialog and MCP), and lists
+  declared external power sources in `external_sources` with
+  `total_external_sources`
   ([ERC power and ground nets](../schematic/erc-power-nets.md)).
+
+`schematic.set_external_power_source` declares, updates or removes an explicit
+external-supply marker in one undoable step. It takes `expected_revision`,
+`target` (`{"kind":"net","net":UUID}` for an active persistent net or
+`{"kind":"pin","part":"component-N","terminal":"1"}` for a placed non-power,
+non-no-connect pin) and `reason` (1–200 trimmed single-line characters, or
+`null` to remove an existing declaration). Saved declarations appear in
+`project.inspect` (`project.external_power_sources` when nonempty), persist in
+`project.json` across split and `.pc` saves, and show in both **Analyze → ERC**
+(with navigation and **Remove external source**) and `schematic.erc_report`.
 
 Two runs on one revision return identical bytes.
 

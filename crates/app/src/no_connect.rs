@@ -71,9 +71,16 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
-/// One bounded display row carries navigation and an optional no-connect marker removal target.
+/// Explicit removal action carried by one ERC report row.
+#[derive(Clone)]
+enum Removable {
+    NoConnect(Attachment),
+    ExternalPowerSource(erc::power_nets::ExternalSourceTarget),
+}
+
+/// One bounded display row carries navigation and an optional authored-marker removal target.
 struct Row {
-    removable: Option<Attachment>,
+    removable: Option<Removable>,
     label: String,
     summary: String,
     positions: Vec<Navigation>,
@@ -258,12 +265,31 @@ fn rule_label(rule: &str) -> &'static str {
     }
 }
 
-/// Append power-net findings, each naming its rail, remedy and first navigable appearance.
+/// Append power-net findings and declared external power sources, each with navigation and
+/// an explicit removal action for stored declarations.
 fn push_power_net_rows(report: &erc::power_nets::Report, rows: &mut Vec<Row>) {
-    rows.reserve(report.findings.len());
+    rows.reserve(report.findings.len() + report.external_sources.len());
     for finding in &report.findings {
         let positions = finding.members.iter().flat_map(|member| member.appearances.iter()).take(1).map(Navigation::from).collect();
         rows.push(Row { removable: None, label: finding.net.clone(), summary: finding.message.clone(), positions });
+    }
+    for entry in &report.external_sources {
+        let label = match &entry.target {
+            erc::power_nets::ExternalSourceTarget::Net { net } => entry.net.clone().unwrap_or_else(|| format!("net {net}")),
+            erc::power_nets::ExternalSourceTarget::Pin { part, terminal } => {
+                format!("{} pin {terminal}", entry.reference.as_deref().unwrap_or(part.as_str()))
+            }
+        };
+        let summary = match (&entry.target, entry.active, entry.net.as_deref()) {
+            (erc::power_nets::ExternalSourceTarget::Net { .. }, true, _) => format!("External supply ({label}): {}", entry.reason),
+            (erc::power_nets::ExternalSourceTarget::Pin { .. }, true, Some(net_name)) => {
+                format!("External supply ({label} on {net_name}): {}", entry.reason)
+            }
+            (_, true, _) => format!("External supply ({label}): {}", entry.reason),
+            (_, false, _) => format!("External supply ({label}, unresolved): {}", entry.reason),
+        };
+        let positions = entry.appearances.iter().take(1).map(Navigation::from).collect();
+        rows.push(Row { removable: Some(Removable::ExternalPowerSource(entry.target.clone())), label, summary, positions });
     }
 }
 
@@ -289,7 +315,7 @@ impl PcbApp {
             let name = references.get(target.part.as_str()).copied().unwrap_or(target.part.as_str());
             let label = format!("{name} pin {}", target.terminal);
             let summary = row_summary(&label, issue);
-            let removable = (issue != Some("unconnected_pin")).then(|| Attachment::Pin(target.clone()));
+            let removable = (issue != Some("unconnected_pin")).then(|| Removable::NoConnect(Attachment::Pin(target.clone())));
             Row { removable, label, summary, positions: appearances.iter().map(Navigation::from).collect() }
         };
         rows.reserve(report.findings.len() + report.markers.len() + report.wire_findings.len() + report.wire_markers.len());
@@ -298,13 +324,13 @@ impl PcbApp {
         rows.extend(report.wire_findings.iter().map(|finding| {
             let label = "wire end".to_owned();
             let summary = row_summary(&label, Some(finding.rule));
-            let removable = (finding.rule != "dangling_wire").then(|| Attachment::WireEnd(finding.target.clone()));
+            let removable = (finding.rule != "dangling_wire").then(|| Removable::NoConnect(Attachment::WireEnd(finding.target.clone())));
             Row { removable, label, summary, positions: vec![Navigation::from(&finding.appearance)] }
         }));
         rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| {
             let label = "wire end".to_owned();
             let summary = row_summary(&label, None);
-            let removable = Some(Attachment::WireEnd(marker.target.clone()));
+            let removable = Some(Removable::NoConnect(Attachment::WireEnd(marker.target.clone())));
             Row { removable, label, summary, positions: vec![Navigation::from(&marker.appearance)] }
         }));
     }
@@ -335,6 +361,15 @@ impl PcbApp {
         if repeat && self.message.is_none() {
             self.views.active.schematic.tool = Some(Tool::NoConnect { revision: self.session.revision() });
         }
+    }
+
+    /// Declare, update or remove one explicit external power source through the shared
+    /// revision-checked command.
+    pub(super) fn set_external_power_source(&mut self, source: ViewInput, target: erc::power_nets::ExternalSourceTarget, reason: Option<&str>) {
+        if self.views.view(source.view()).and_then(|view| view.sheet_input(&self.session)) != Some(source) {
+            return;
+        }
+        self.run(erc::power_nets::SET_EXTERNAL_SOURCE, &json!({"target":target,"reason":reason,"expected_revision":source.revision}));
     }
 
     /// Run ERC through the shared read-only command and show its report. The run changes no
@@ -391,22 +426,33 @@ impl PcbApp {
                 &[]
             }
         };
-        let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
+        let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Removable>, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match &ran {
                 Some((ran, erc::Status::Current)) => {
                     let rules = ran.rules.iter().map(|run| run.title).collect::<Vec<_>>().join(" · ");
                     let total_markers = ran.no_connect().map_or(0, |report| report.total_markers);
+                    let total_external_sources = ran.power_nets().map_or(0, |report| report.total_external_sources);
                     ui.label(shell::dim(format!("Revision {} · {rules}", ran.revision)));
                     ui.label(format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings));
-                    if ran.total_findings == 0 && total_markers == 0 {
+                    if total_external_sources > 0 {
+                        ui.label(format!("External power sources: {total_external_sources}"));
+                    }
+                    if ran.total_findings == 0 && total_markers == 0 && total_external_sources == 0 {
                         ui.label("No problems found.");
                     }
                     if ran.rules.iter().any(|run| run.truncated) {
                         let shown_markers = ran.no_connect().map_or(0, |report| report.markers.len() + report.wire_markers.len());
                         let shown_findings = ran.no_connect().map_or(0, |report| report.findings.len() + report.wire_findings.len())
                             + ran.power_nets().map_or(0, |report| report.findings.len());
-                        ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
+                        if total_external_sources > 0 {
+                            let shown_sources = ran.power_nets().map_or(0, |report| report.external_sources.len());
+                            ui.label(format!(
+                                "Showing {shown_markers} marker records, {shown_findings} findings and {shown_sources} external power sources."
+                            ));
+                        } else {
+                            ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
+                        }
                     }
                 }
                 Some((ran, erc::Status::Stale)) => {
@@ -431,10 +477,14 @@ impl PcbApp {
                         if ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {label}"))).inner.clicked() {
                             navigate = positions.first().cloned();
                         }
-                        if let Some(target) = removable
-                            && ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Remove marker")).inner.clicked()
-                        {
-                            remove = Some(target.clone());
+                        if let Some(target) = removable {
+                            let action = match target {
+                                Removable::NoConnect(_) => "Remove marker",
+                                Removable::ExternalPowerSource(_) => "Remove external source",
+                            };
+                            if ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, action)).inner.clicked() {
+                                remove = Some(target.clone());
+                            }
                         }
                     });
                 }
@@ -450,7 +500,10 @@ impl PcbApp {
             return;
         }
         if current && let (Some(source), Some(target)) = (input, remove) {
-            self.set_no_connect(source, target, false);
+            match target {
+                Removable::NoConnect(target) => self.set_no_connect(source, target, false),
+                Removable::ExternalPowerSource(target) => self.set_external_power_source(source, target, None),
+            }
             return;
         }
         if current && let (Some(source), Some(at)) = (input, navigate) {

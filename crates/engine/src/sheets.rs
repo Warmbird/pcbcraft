@@ -271,6 +271,7 @@ pub fn scoped_command(id: &str) -> bool {
                 | crate::no_connect::CHECK
                 | crate::erc::RUN
                 | crate::erc::REPORT
+                | crate::erc::power_nets::SET_EXTERNAL_SOURCE
                 | crate::schematic::overlaps::CHECK
         ))
         || id == PLACE_FOOTPRINT
