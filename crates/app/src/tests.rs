@@ -80,12 +80,27 @@ mod zoom;
 /// Compare restored authored state while preserving the allocation metadata retained by Undo.
 /// Rejected commands, cancelled gestures and no-ops must still use exact snapshot comparisons.
 pub(crate) fn assert_same_content(expected: &Arc<pcbcraft_engine::Project>, actual: &Arc<pcbcraft_engine::Project>) {
-    let mut expected = pcbcraft_engine::persistence::encode_documents(expected.without_held_ids()).unwrap();
-    let mut actual = pcbcraft_engine::persistence::encode_documents(actual.without_held_ids()).unwrap();
+    let mut expected = pcbcraft_engine::persistence::encode_documents(expected.clone()).unwrap();
+    let mut actual = pcbcraft_engine::persistence::encode_documents(actual.clone()).unwrap();
     let normalize = |documents: &mut pcbcraft_engine::persistence::Documents| {
         let mut entry: Value = serde_json::from_slice(&documents["project.json"]).unwrap();
         let watermark = entry.as_object_mut().unwrap().remove("numeric_id_high_water").and_then(|value| value.as_u64()).unwrap_or(0);
+        for component in entry.get_mut("components").and_then(Value::as_array_mut).into_iter().flatten() {
+            component.as_object_mut().unwrap().remove("uuid");
+        }
         documents.insert("project.json".into(), serde_json::to_vec(&entry).unwrap());
+        for (path, bytes) in documents.iter_mut() {
+            if !path.starts_with("sheets/") {
+                continue;
+            }
+            let mut sheet: Value = serde_json::from_slice(bytes).unwrap();
+            for list in ["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"] {
+                for record in sheet.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
+                    record.as_object_mut().unwrap().remove("uuid");
+                }
+            }
+            *bytes = serde_json::to_vec(&sheet).unwrap();
+        }
         watermark
     };
     let previous_watermark = normalize(&mut expected);

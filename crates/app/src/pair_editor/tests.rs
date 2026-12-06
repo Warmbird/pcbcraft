@@ -125,6 +125,27 @@ fn bytes(app: &PcbApp) -> Result<Documents, String> {
     encode_documents(app.session.snapshot().ok_or("project snapshot")?)
 }
 
+/// Remove optional object UUIDs from encoded documents before cloning synthetic template records.
+fn strip_object_uuids(mut documents: Documents) -> Documents {
+    for (path, bytes) in documents.iter_mut() {
+        let lists: &[&str] = if path == pcbcraft_engine::persistence::ENTRY_POINT {
+            &["components"]
+        } else if path.starts_with("sheets/") {
+            &["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"]
+        } else {
+            continue;
+        };
+        let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        for list in lists {
+            for record in value.get_mut(*list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+                record.as_object_mut().unwrap().remove("uuid");
+            }
+        }
+        *bytes = serde_json::to_vec(&value).unwrap();
+    }
+    documents
+}
+
 /// Create, update and remove through actual GUI controls and the live MCP adapter. Replay the
 /// GUI's allocated UUID in MCP to compare identity-bearing bytes after every action, then undo
 /// one deletion in each client and recover the exact bytes from immediately before deletion.
@@ -187,7 +208,7 @@ fn large_browser_pair_capacity_yields_and_cancels_during_native_save() {
 
     const EXTRA_PARTS: u64 = 1024;
     let (h, choices) = fixture().unwrap();
-    let mut docs = encode_documents(h.state().session.snapshot().unwrap().without_held_ids()).unwrap();
+    let mut docs = strip_object_uuids(bytes(h.state()).unwrap());
     let mut project: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     let sheet_path = docs.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
     let mut sheet: serde_json::Value = serde_json::from_slice(&docs[&sheet_path]).unwrap();
@@ -259,7 +280,7 @@ fn large_chooser_project() -> Arc<Project> {
     let (mut h, choices) = fixture().unwrap();
     mcp(h.state_mut(), nets::CREATE_PAIR, json!({"pair":nets::new_pair_id().unwrap(),"name":"Seed","positive":choices[0].0,"negative":choices[1].0}))
         .unwrap();
-    let mut docs = encode_documents(h.state().session.snapshot().unwrap().without_held_ids()).unwrap();
+    let mut docs = strip_object_uuids(bytes(h.state()).unwrap());
     let mut root: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     let instances_path = docs.keys().find(|path| path.ends_with("instances.json")).unwrap().clone();
     let mut instances: serde_json::Value = serde_json::from_slice(&docs[&instances_path]).unwrap();
@@ -415,7 +436,7 @@ fn large_warm_labeled_chooser_project() -> Arc<Project> {
         );
         assert!(app.message.is_none(), "{:?}", app.message);
     }
-    let mut docs = encode_documents(app.session.snapshot().unwrap().without_held_ids()).unwrap();
+    let mut docs = strip_object_uuids(bytes(&app).unwrap());
     let mut root: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     let instances_path = docs.keys().find(|path| path.ends_with("instances.json")).unwrap().clone();
     let mut instances: serde_json::Value = serde_json::from_slice(&docs[&instances_path]).unwrap();
