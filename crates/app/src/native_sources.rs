@@ -508,14 +508,14 @@ mod web {
             const slash=path.indexOf('/');
             if(slash<0)return false;
             const dir=path.slice(0,slash),name=path.slice(slash+1);
-            return /^(symbols|footprints|categories|parts|manufacturer-parts|lifecycle-assertions)$/.test(dir)
+            return /^(symbols|footprints|pad-stacks|categories|parts|manufacturer-parts|lifecycle-assertions)$/.test(dir)
               &&name.endsWith('.json')&&!name.startsWith('.')
               &&!/[/\\]|\p{Cc}/u.test(name)&&utf8.encode(name).length<=128;
           };
           for(const file of files){
             const pieces=file.webkitRelativePath.split('/');pieces.shift();const path=pieces.join('/');
             // Root notices are not native documents; preserve the native folder adapter's scope.
-            if(path!=='library.json'&&!/^(symbols|footprints|categories|parts|manufacturer-parts|lifecycle-assertions)\//.test(path))continue;
+            if(path!=='library.json'&&!/^(symbols|footprints|pad-stacks|categories|parts|manufacturer-parts|lifecycle-assertions)\//.test(path))continue;
             if(++count>maxFiles)throw Error(`Library source exceeds ${maxFiles} files`);
             if(!isDocumentPath(path)){problems.push(path+': unsupported native item path');continue;}
             if(file.size>maxFileBytes){if(path==='library.json')throw Error('Manifest exceeds 1 MiB');problems.push(path+': file exceeds 1 MiB');continue;}

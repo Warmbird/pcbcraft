@@ -441,7 +441,7 @@ or 3D model records. The manifest binds item documents to a library identity. Us
 The check reads `library.json` and decodes footprint, symbol and part
 files structurally, so it can explain defects that strict loading rejects.
 It checks path and size limits for every file, but does not parse the contents
-of `categories/*.json`, `manufacturer-parts/*.json`, `models/*.json` or
+of `pad-stacks/*.json`, `categories/*.json`, `manufacturer-parts/*.json`, `models/*.json` or
 `lifecycle-assertions/*.json`. A clean report does not
 validate those files; use `library.load_source` to validate the whole source.
 

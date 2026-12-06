@@ -1140,3 +1140,38 @@ fn assign_footprint_validates_catalog_pad_stacks_when_already_pinned_and_keeps_o
     let final_docs = encode_documents(session.snapshot().unwrap()).unwrap();
     decode_documents(&final_docs).unwrap();
 }
+
+#[test]
+fn malformed_pad_stack_rejection_diagnostic_surfaces_on_resolve() {
+    let mut bad_template: Value = serde_json::from_str(&c200h120_doc()).unwrap();
+    bad_template["drill_nm"] = json!(2_500_000);
+    let mut foreign_template: Value = serde_json::from_str(&c200h120_doc()).unwrap();
+    foreign_template["library"] = json!("other-lib");
+    foreign_template["id"] = json!("foreign-pad");
+    foreign_template["drill_nm"] = json!(2_500_000);
+
+    let documents = Documents::from([
+        ("library.json".into(), pad_stack_manifest()),
+        ("pad-stacks/c200h120-r1.json".into(), bad_template.to_string()),
+        ("pad-stacks/foreign-r1.json".into(), foreign_template.to_string()),
+        ("footprints/header-1x02-r1.json".into(), linked_footprint_doc("header-1x02", "Header 1x02", 2_540_000, 1_200_000)),
+    ]);
+    let source = NativeSource::load(&documents).unwrap();
+    let bad_key = Key { library: "padstack-demo".into(), kind: Kind::PadStack, id: "c200h120".into(), revision: 1 };
+    let rejection = source.rejection(&bad_key).expect("rejected pad-stack file diagnostic must be indexed");
+    assert!(rejection.starts_with("pad-stacks/c200h120-r1.json:"), "{rejection}");
+    let foreign_key = Key { library: "padstack-demo".into(), kind: Kind::PadStack, id: "foreign-pad".into(), revision: 1 };
+    assert!(source.rejection(&foreign_key).is_none());
+
+    let mut session = Session::default();
+    session.execute(LOAD, &json!({"source": "padstack-demo", "documents": documents})).unwrap();
+
+    let err =
+        session.execute(RESOLVE_PAD_STACK, &json!({"library": "padstack-demo", "definition": "c200h120", "definition_revision": 1})).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("Unavailable PadStack padstack-demo/c200h120 r1: pad-stacks/c200h120-r1.json:"), "{message}");
+
+    let footprint = session.libraries().footprint("padstack-demo", "header-1x02", 1).unwrap();
+    let err = session.libraries().resolve_footprint_pad_stacks(&footprint).unwrap_err();
+    assert!(err.contains("Unavailable PadStack padstack-demo/c200h120 r1: pad-stacks/c200h120-r1.json:"), "{err}");
+}

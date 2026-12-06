@@ -27,6 +27,13 @@ test('folder keeps flat lifecycle assertions and diagnoses nested ones',async()=
  assert.equal(result.documents['lifecycle-assertions/review.r1.json'],'{"state":"released"}');
  assert.deepEqual(Array.from(result.problems),['lifecycle-assertions/old/review.json: unsupported native item path']);
 });
+test('folder keeps flat pad-stacks and diagnoses nested ones',async()=>{
+ const files=[file('library.json'),file('pad-stacks/c200h120-r1.json','{"format":"pcbcraft-pad-stack/1"}'),file('pad-stacks/old/c200h120-r1.json'),file('footprints/header-1x02-r1.json','{"format":"pcbcraft-footprint/19"}')];
+ const result=await picker(files).pickLibraryFolder(8192,1048576,33554432);
+ assert.deepEqual(Object.keys(result.documents).sort(),['footprints/header-1x02-r1.json','library.json','pad-stacks/c200h120-r1.json']);
+ assert.equal(result.documents['pad-stacks/c200h120-r1.json'],'{"format":"pcbcraft-pad-stack/1"}');
+ assert.deepEqual(Array.from(result.problems),['pad-stacks/old/c200h120-r1.json: unsupported native item path']);
+});
 test('folder and bundle preflight retain caller bounds',async()=>{
  await assert.rejects(picker([file('library.json'),file('parts/a.json')]).pickLibraryFolder(1,1048576,33554432),/1 files/);
  await assert.rejects(picker([file('library.json','{}',6),file('parts/a.json','{}',6)]).pickLibraryFolder(8192,1048576,10),/source exceeds/);

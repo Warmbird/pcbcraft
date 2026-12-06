@@ -394,6 +394,9 @@ impl ParamKind {
                 "propertyNames":{"anyOf":[{"const":"library.json"},{
                     "pattern":r"^(symbols|footprints|categories|parts|manufacturer-parts|models|lifecycle-assertions)/[^./\\][^/\\]{0,122}\.json$",
                     "not":{"pattern":r"[\u0000-\u001f\u007f-\u009f]"}
+                },{
+                    "pattern":r"^pad-stacks/[^./\\][^/\\]{0,122}\.json$",
+                    "not":{"pattern":r"[\u0000-\u001f\u007f-\u009f]"}
                 }]},
                 "additionalProperties":{"type":"string","maxLength":library::sources::MAX_FILE_BYTES}
             }),

@@ -606,6 +606,7 @@ impl NativeSource {
         let kind = match path.split_once('/')?.0 {
             "symbols" => Kind::Symbol,
             "footprints" => Kind::Footprint,
+            "pad-stacks" => Kind::PadStack,
             "categories" => Kind::Category,
             "parts" => Kind::Part,
             "manufacturer-parts" => Kind::ManufacturerPart,

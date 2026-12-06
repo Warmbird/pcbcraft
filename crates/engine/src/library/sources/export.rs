@@ -28,6 +28,9 @@ impl Catalog {
             if let Some(binding) = item.symbol().and_then(|symbol| symbol.category.clone()) {
                 references.push((binding.definition, Kind::Category));
             }
+            if let Some(footprint) = item.footprint() {
+                references.extend(footprint.pad_stack_template_refs().into_iter().map(|reference| (reference, Kind::PadStack)));
+            }
             if let Some(part) = item.part() {
                 references.extend(part.symbol.iter().map(|symbol| (symbol.clone(), Kind::Symbol)));
                 references.extend(part.category.iter().map(|binding| (binding.definition.clone(), Kind::Category)));
@@ -187,5 +190,129 @@ mod tests {
         let mut catalog = Catalog::default();
         install(&mut catalog, "demo", &documents);
         assert!(catalog.export_bundle("demo").unwrap_err().contains("most Add library accepts"));
+    }
+
+    /// Footprint pad-stack template references report external libraries, other same-library
+    /// sources, unavailable/malformed templates, and conflicting template definitions.
+    #[test]
+    fn export_reports_footprint_pad_stack_template_dependencies() {
+        let manifest =
+            |id: &str, name: &str| json!({"format": "pcbcraft-library/1", "id": id, "name": name, "license": "MIT OR Apache-2.0"}).to_string();
+        let template_doc = |library: &str, drill_nm: i64| {
+            json!({
+                "format": "pcbcraft-pad-stack/1",
+                "library": library,
+                "id": "c200h120",
+                "revision": 1,
+                "name": "Circular 2.00 mm pad",
+                "license": "MIT OR Apache-2.0",
+                "source": {"kind": "original", "reference": "IPC-7351B", "locator": "c200h120"},
+                "width_nm": 2_000_000,
+                "height_nm": 2_000_000,
+                "shape": "circle",
+                "copper": "all_copper",
+                "drill_nm": drill_nm
+            })
+            .to_string()
+        };
+        let footprint_doc = |library: &str, template_library: &str| {
+            json!({
+                "format": "pcbcraft-footprint/19",
+                "library": library,
+                "id": "header-1x02",
+                "revision": 1,
+                "name": "Header 1x02",
+                "license": "MIT OR Apache-2.0",
+                "source": {"kind": "original", "reference": "Pad stack demo", "locator": "header-1x02"},
+                "pads": [{
+                    "number": "1",
+                    "center": {"x_nm": 0, "y_nm": 0},
+                    "width_nm": 2_000_000,
+                    "height_nm": 2_000_000,
+                    "rotation": 0,
+                    "shape": "circle",
+                    "copper": "all_copper",
+                    "drill_nm": 1_200_000,
+                    "pad_stack_template": {"library": template_library, "id": "c200h120", "revision": 1}
+                }],
+                "graphics": [{
+                    "purpose": "fabrication",
+                    "center": {"x_nm": 0, "y_nm": 0},
+                    "width_nm": 2_400_000,
+                    "height_nm": 2_400_000,
+                    "rotation": 0
+                }]
+            })
+            .to_string()
+        };
+
+        // Self-contained library reports no external or unavailable dependencies.
+        let mut catalog = Catalog::default();
+        let self_contained = Documents::from([
+            ("library.json".into(), manifest("boards", "Boards")),
+            ("pad-stacks/c200h120-r1.json".into(), template_doc("boards", 1_200_000)),
+            ("footprints/header-1x02-r1.json".into(), footprint_doc("boards", "boards")),
+        ]);
+        install(&mut catalog, "boards", &self_contained);
+        assert_eq!(catalog.export_bundle("boards").unwrap().report, "Exported Boards (2 items).");
+
+        // Same-library template supplied by another loaded source names that source.
+        let mut catalog = Catalog::default();
+        let boards_only = Documents::from([
+            ("library.json".into(), manifest("boards", "Boards")),
+            ("footprints/header-1x02-r1.json".into(), footprint_doc("boards", "boards")),
+        ]);
+        let extra_pads = Documents::from([
+            ("library.json".into(), manifest("boards", "Extra pad stacks")),
+            ("pad-stacks/c200h120-r1.json".into(), template_doc("boards", 1_200_000)),
+        ]);
+        install(&mut catalog, "boards", &boards_only);
+        install(&mut catalog, "extra", &extra_pads);
+        assert_eq!(catalog.export_bundle("boards").unwrap().report, "Exported Boards (1 items). Not included, install separately: Extra pad stacks.");
+
+        // Cross-library template reports install-separately, unavailable when removed, and conflict when duplicated differently.
+        let mut catalog = Catalog::default();
+        let cross_boards = Documents::from([
+            ("library.json".into(), manifest("boards", "Boards")),
+            ("footprints/header-1x02-r1.json".into(), footprint_doc("boards", "pad-lib")),
+        ]);
+        let pad_lib = Documents::from([
+            ("library.json".into(), manifest("pad-lib", "Pad Lib")),
+            ("pad-stacks/c200h120-r1.json".into(), template_doc("pad-lib", 1_200_000)),
+        ]);
+        let conflicting_pad_lib = Documents::from([
+            ("library.json".into(), manifest("pad-lib", "Pad Lib Alt")),
+            ("pad-stacks/c200h120-r1.json".into(), template_doc("pad-lib", 1_000_000)),
+        ]);
+        install(&mut catalog, "boards", &cross_boards);
+        install(&mut catalog, "pad-lib", &pad_lib);
+        assert_eq!(catalog.export_bundle("boards").unwrap().report, "Exported Boards (1 items). Not included, install separately: pad-lib.");
+
+        install(&mut catalog, "pad-lib-alt", &conflicting_pad_lib);
+        let report = catalog.export_bundle("boards").unwrap().report;
+        assert!(report.contains("install separately: pad-lib."), "{report}");
+        assert!(report.contains("Unavailable dependencies: footprints/header-1x02-r1.json: Conflicting PadStack pad-lib/c200h120 r1."), "{report}");
+
+        catalog.remove("pad-lib").unwrap();
+        catalog.remove("pad-lib-alt").unwrap();
+        let report = catalog.export_bundle("boards").unwrap().report;
+        assert!(report.contains("install separately: pad-lib."), "{report}");
+        assert!(report.contains("Unavailable dependencies: footprints/header-1x02-r1.json: Unavailable PadStack pad-lib/c200h120 r1."), "{report}");
+
+        // Malformed template in the same library surfaces its rejection diagnostic in export report.
+        let mut catalog = Catalog::default();
+        let bad_boards = Documents::from([
+            ("library.json".into(), manifest("boards", "Boards")),
+            ("pad-stacks/c200h120-r1.json".into(), template_doc("boards", 2_500_000)),
+            ("footprints/header-1x02-r1.json".into(), footprint_doc("boards", "boards")),
+        ]);
+        install(&mut catalog, "boards", &bad_boards);
+        let report = catalog.export_bundle("boards").unwrap().report;
+        assert!(
+            report.contains(
+                "Unavailable dependencies: footprints/header-1x02-r1.json: Unavailable PadStack boards/c200h120 r1: pad-stacks/c200h120-r1.json:"
+            ),
+            "{report}"
+        );
     }
 }
