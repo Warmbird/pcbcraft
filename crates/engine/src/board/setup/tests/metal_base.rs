@@ -378,10 +378,12 @@ fn metal_base_switch_refuses_back_layer_pour_keepout_and_keeps_front_keepout() {
     back_session.open_snapshot(Arc::new(with_back));
 
     let candidate = aluminium(&back_session);
+    apply(&mut back_session, crate::PREVIEW_BOARD_SETUP, json!({"setup":candidate}));
+    let preview = back_session.board_setup_preview().unwrap();
+    assert!(!preview.can_apply);
+    assert!(preview.refusal.as_ref().unwrap().message.contains("pour keepout"));
     let rev = back_session.revision();
-    for command in [crate::PREVIEW_BOARD_SETUP, SET_BOARD_SETUP] {
-        reject_because(&mut back_session, command, json!({"setup":candidate,"expected_revision":rev}), "pour keepout");
-    }
+    reject_because(&mut back_session, SET_BOARD_SETUP, json!({"setup":candidate,"expected_revision":rev}), "pour keepout");
     assert!(!back_session.project().unwrap().board_setup().unwrap().has_metal_base());
 
     let mut front_session = session(2);
