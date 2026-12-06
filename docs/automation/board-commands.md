@@ -208,7 +208,7 @@ Before the first run it returns `status: "not_run"`. After a project edit (inclu
 Undo or Redo) or a library change it returns `status: "stale"` and
 `report_revision`, with no findings.
 In both cases `rerun` names the command to run next. Closing, opening,
-creating, importing or stepping to another project discards the report. The ERC
+creating or importing a project discards the previous project's report. The ERC
 dialog shows the same report and allows live MCP to read it while the dialog is
 open; edits remain blocked by the dialog.
 

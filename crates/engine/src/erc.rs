@@ -292,9 +292,9 @@ pub fn run(project: &Project, libraries: &Catalog, revision: u64) -> Report {
 
 impl Session {
     /// The latest report of this project and its status against the current revision and
-    /// libraries, if any. Opening, creating, importing, closing or stepping to another project
-    /// discards the previous report; edits to the same project or library changes keep it, as
-    /// stale.
+    /// libraries, if any. Opening, creating, importing or undoing into another project hides any
+    /// other project's report as not run; edits to the same project or library changes keep its
+    /// last run as stale.
     pub fn erc_report(&self) -> Option<(Arc<Report>, Status)> {
         let cached = self.erc.as_ref()?;
         let project = self.project()?;

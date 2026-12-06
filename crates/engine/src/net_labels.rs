@@ -165,6 +165,11 @@ impl Project {
         graph
     }
 
+    /// Borrow the already-computed whole-project graph if warm, without triggering a cold build.
+    pub(crate) fn cached_electrical_connectivity(&self) -> Option<&Connectivity> {
+        self.named_graph.get()
+    }
+
     /// Borrow the authoritative whole-project graph for bounded read-only report preparation.
     /// The cache remains attached to this immutable project; no second graph store is created.
     pub fn borrowed_electrical_connectivity(&self) -> &Connectivity {

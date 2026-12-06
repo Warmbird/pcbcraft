@@ -21,8 +21,11 @@ pub const WIRE_BLOCKED: &str = "Remove the no-connect marker before connecting a
 /// Bound persisted intent and detailed query allocation independently of total pin count.
 pub const MAX_MARKERS: usize = 4096;
 const MAX_FINDINGS: usize = 256;
+mod connectivity;
 mod wire_ends;
+use connectivity::{BuiltConnectivity, ConnectivityJob, ConnectivityView};
 pub use wire_ends::{Attachment, WireAppearance, WireAttachments, WireFinding, WireMarker, WireTarget};
+use wire_ends::WireEndsJob;
 
 /// A stable logical terminal address, independent of unit geometry and reference text.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -184,7 +187,7 @@ impl Project {
     /// alone do not. Missing/type-changed records produce findings instead of suppressing others.
     pub fn check_no_connects(&self, revision: u64) -> Report {
         let mut locations = BTreeMap::new();
-        let graph = self.borrowed_electrical_connectivity();
+        let graph = ConnectivityView::Warm(self.borrowed_electrical_connectivity());
         // A shared symbol contact is a net even when it has no external connection.
         let wired_nets: BTreeSet<_> = self
             .sheets
@@ -200,7 +203,7 @@ impl Project {
         }
         let mut report = empty_report(self.id(), revision);
         for part in self.components.values() {
-            check_component(self, graph, &locations, &wired_nets, part, &mut report);
+            check_component(self, &graph, &locations, &wired_nets, part, &mut report);
         }
         self.check_wire_no_connects(&mut report);
         finalize_report(&mut report);
@@ -231,7 +234,7 @@ fn finalize_report(report: &mut Report) {
 /// Shared by [`Project::check_no_connects`] and [`CheckJob`] so both emit identical bytes.
 fn check_component(
     project: &Project,
-    graph: &crate::schematic::wiring::Connectivity,
+    graph: &ConnectivityView<'_>,
     locations: &BTreeMap<u64, (usize, usize)>,
     wired_nets: &BTreeSet<usize>,
     part: &crate::PartInstance,
@@ -258,7 +261,7 @@ fn check_component(
         project
             .component_terminals(component, token)
             .filter_map(|terminal| graph.net_index_for(terminal))
-            .any(|net| wired_nets.contains(&net) || !graph.net_names(net).is_empty())
+            .any(|net| wired_nets.contains(&net) || graph.is_named(net))
     };
     for (token, &expected) in &part.no_connects {
         let target = Target { part: part.id(), terminal: token.clone() };
@@ -302,34 +305,55 @@ fn check_component(
 pub(crate) struct CheckJob {
     project: Arc<Project>,
     phase: u8,
+    connectivity_job: Option<ConnectivityJob>,
+    built_connectivity: Option<BuiltConnectivity>,
     sheet_index: usize,
     symbol_index: usize,
     wire_index: usize,
     locations: BTreeMap<u64, (usize, usize)>,
     wired_nets: BTreeSet<usize>,
     last_component: Option<u64>,
-    wire_sheet_index: usize,
+    wire_ends: WireEndsJob,
     completed: usize,
     total: usize,
     report: Option<Report>,
 }
 
+fn connectivity_view<'a>(project: &'a Project, built: Option<&'a BuiltConnectivity>) -> ConnectivityView<'a> {
+    if let Some(built) = built {
+        ConnectivityView::Built(built)
+    } else if let Some(graph) = project.cached_electrical_connectivity() {
+        ConnectivityView::Warm(graph)
+    } else {
+        ConnectivityView::Warm(project.borrowed_electrical_connectivity())
+    }
+}
+
 impl CheckJob {
     pub(crate) fn new(project: Arc<Project>, revision: u64) -> Self {
-        let total = project.sheets.iter().map(|sheet| sheet.symbols.len() + sheet.wires.len() + 1).sum::<usize>()
-            + project.components.len()
-            + project.sheets.len();
+        let cold = project.cached_electrical_connectivity().is_none();
+        let sheet_work: usize = project.sheets.iter().map(|sheet| sheet.symbols.len() + sheet.wires.len() + 1).sum();
+        let wire_end_work: usize = project
+            .sheets
+            .iter()
+            .map(|sheet| {
+                sheet.wires.len() + sheet.net_labels.len() + sheet.symbols.len() + sheet.labels.len() + sheet.subsheets.len() + sheet.junctions.len() + 1
+            })
+            .sum();
+        let total = (if cold { sheet_work } else { 0 }) + sheet_work + project.components.len() + wire_end_work;
         let report = empty_report(project.id(), revision);
         Self {
             project,
-            phase: 0,
+            phase: if cold { 0 } else { 1 },
+            connectivity_job: cold.then(ConnectivityJob::default),
+            built_connectivity: None,
             sheet_index: 0,
             symbol_index: 0,
             wire_index: 0,
             locations: BTreeMap::new(),
             wired_nets: BTreeSet::new(),
             last_component: None,
-            wire_sheet_index: 0,
+            wire_ends: WireEndsJob::default(),
             completed: 0,
             total,
             report: Some(report),
@@ -344,7 +368,25 @@ impl CheckJob {
         let budget = budget.max(1);
         match self.phase {
             0 => {
-                let graph = self.project.borrowed_electrical_connectivity();
+                if self.project.cached_electrical_connectivity().is_some() {
+                    self.connectivity_job = None;
+                    self.phase = 1;
+                    return false;
+                }
+                if let Some(job) = self.connectivity_job.as_mut() {
+                    if job.step(&self.project, budget, &mut self.completed) {
+                        if let Some(finished) = self.connectivity_job.take() {
+                            self.built_connectivity = Some(finished.into_built());
+                        }
+                        self.phase = 1;
+                    }
+                } else {
+                    self.phase = 1;
+                }
+                false
+            }
+            1 => {
+                let graph = connectivity_view(&self.project, self.built_connectivity.as_ref());
                 let mut remaining = budget;
                 while remaining > 0 && self.sheet_index < self.project.sheets.len() {
                     let sheet = &self.project.sheets[self.sheet_index];
@@ -381,16 +423,16 @@ impl CheckJob {
                     remaining -= 1;
                 }
                 if self.sheet_index >= self.project.sheets.len() {
-                    self.phase = 1;
+                    self.phase = 2;
                 }
                 false
             }
-            1 => {
+            2 => {
+                let graph = connectivity_view(&self.project, self.built_connectivity.as_ref());
                 let Some(report) = self.report.as_mut() else {
-                    self.phase = 3;
+                    self.phase = 4;
                     return true;
                 };
-                let graph = self.project.borrowed_electrical_connectivity();
                 let range = match self.last_component {
                     None => self.project.components.range(..),
                     Some(last) => self.project.components.range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded)),
@@ -400,31 +442,25 @@ impl CheckJob {
                     self.last_component = Some(ordinal);
                     processed += 1;
                     self.completed += 1;
-                    check_component(&self.project, graph, &self.locations, &self.wired_nets, part, report);
+                    check_component(&self.project, &graph, &self.locations, &self.wired_nets, part, report);
                 }
                 let more = processed == budget
                     && self.last_component.is_some_and(|last| {
                         self.project.components.range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded)).next().is_some()
                     });
                 if !more {
-                    self.phase = 2;
+                    self.phase = 3;
                 }
                 false
             }
-            2 => {
+            3 => {
                 let Some(report) = self.report.as_mut() else {
-                    self.phase = 3;
+                    self.phase = 4;
                     return true;
                 };
-                let end = (self.wire_sheet_index + budget).min(self.project.sheets.len());
-                for sheet_index in self.wire_sheet_index..end {
-                    self.project.check_wire_no_connects_sheet(sheet_index, report);
-                }
-                self.completed += end - self.wire_sheet_index;
-                self.wire_sheet_index = end;
-                if self.wire_sheet_index >= self.project.sheets.len() {
+                if self.wire_ends.step(&self.project, budget, &mut self.completed, report) {
                     finalize_report(report);
-                    self.phase = 3;
+                    self.phase = 4;
                     return true;
                 }
                 false

@@ -186,82 +186,52 @@ fn close_project_discards_erc_report_before_new_project() -> Result<(), CommandE
     Ok(())
 }
 
-/// Replacing the open project directly through `project.new` or `kicad.import_schematic`, or
-/// stepping across a project boundary with Undo/Redo, discards the cached ERC report rather than
-/// surfacing another project's report as stale.
+/// Replacing the open project directly with `project.new` or `project.import_kicad_schematic`
+/// (without `close_project`) discards the previous project's ERC report instead of leaking its
+/// revision into the new project as stale.
 #[test]
-fn project_new_and_kicad_import_discard_erc_report_across_history_steps() -> Result<(), CommandError> {
-    const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
-    let assert_not_run = |s: &mut Session| -> Result<(), CommandError> {
-        let reply = s.execute(REPORT, &json!({}))?;
-        assert_eq!(reply, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
-        assert!(reply.get("report_revision").is_none());
-        assert!(s.erc_report().is_none());
-        Ok(())
-    };
+fn direct_project_new_and_kicad_import_discard_previous_erc_report() -> Result<(), CommandError> {
+    const MINIMAL_KICAD_SCH: &str = r#"(kicad_sch (version 20231120) (uuid "aaaaaaaa-0000-4000-8000-000000000000") (lib_symbols))"#;
+    let mut s = stub();
+    let ran_first = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran_first["status"], "current");
 
-    let mut s = Session::default();
-    s.execute("project.new", &json!({"name": "First"}))?;
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
+    s.execute("project.new", &json!({"name": "Replacement"}))?;
+    assert!(s.erc_report().is_none(), "project.new clears the previous project's ERC report");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
 
-    // Direct project.new without close_project discards the first project's report.
-    s.execute("project.new", &json!({"name": "Second"}))?;
-    assert_not_run(&mut s)?;
+    let ran_second = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran_second["status"], "current");
 
-    // Undo back to First discards Second's report; Redo back to Second discards First's report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.undo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    // KiCad schematic import replaces the open project and discards the previous report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.execute(crate::kicad_import::IMPORT, &json!({"name": "Imported", "text": DIVIDER}))?;
-    assert_not_run(&mut s)?;
-
-    // Undo/Redo across the import boundary also discards the cached report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.undo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    // Undoing past the initial project.new to no project and redoing back starts clean.
-    s.apply("edit.undo", &json!({}))?;
-    s.apply("edit.undo", &json!({}))?;
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.undo", &json!({}))?;
-    assert!(s.project().is_none());
-    assert!(s.erc_report().is_none());
-    s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
+    s.execute(crate::kicad_import::IMPORT, &json!({"name": "Imported", "text": MINIMAL_KICAD_SCH}))?;
+    assert!(s.erc_report().is_none(), "KiCad import clears the previous project's ERC report");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
     Ok(())
 }
 
-/// Even if a report from a different project UUID remained cached, `Session::erc_report` refuses
-/// to surface it as stale for the current project.
+/// Undoing across a project replacement never surfaces the newer project's ERC report on the
+/// restored older project; redoing back to the project that ran ERC still reports that run stale.
 #[test]
-fn erc_report_ignores_cached_report_from_another_project() -> Result<(), CommandError> {
-    let mut first = Session::default();
-    first.execute("project.new", &json!({"name": "First"}))?;
-    first.execute(RUN, &json!({}))?;
-    let foreign_report = first.erc_report().unwrap().0;
+fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(), CommandError> {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"name": "First"}))?;
+    let first_id = s.project().unwrap().id();
+    s.execute("project.new", &json!({"name": "Second"}))?;
+    let second_id = s.project().unwrap().id();
+    assert_ne!(first_id, second_id);
 
-    let mut second = Session::default();
-    second.execute("project.new", &json!({"name": "Second"}))?;
-    second.erc = Some(Cached {
-        report: foreign_report,
-        library_identity: second.libraries.cache_identity(),
-        library_generation: second.libraries.generation(),
-    });
+    let second_rev = s.revision();
+    let ran = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran["status"], "current");
 
-    assert!(second.erc_report().is_none());
-    assert_eq!(second.execute(REPORT, &json!({}))?, json!({"revision":second.revision(),"status":"not_run","rerun":RUN}));
+    s.apply("edit.undo", &json!({}))?;
+    assert_eq!(s.project().unwrap().id(), first_id);
+    assert!(s.erc_report().is_none(), "Undo into a different project must not leak the other project's report as stale");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
+
+    s.apply("edit.redo", &json!({}))?;
+    assert_eq!(s.project().unwrap().id(), second_id);
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"rerun":RUN}));
     Ok(())
 }
 
@@ -745,4 +715,131 @@ fn erc_report_command_summary_names_library_staleness() {
     assert!(summary.contains("older revision"), "{summary}");
     assert!(summary.contains("library change"), "{summary}");
     assert!(summary.contains(RUN), "{summary}");
+}
+
+/// Stepped [`RunJob`] keeps a cold `named_graph` cache cold while deriving identical connectivity
+/// across local/global labels, wire-path contacts, hierarchy pins, and dangling wire ends.
+#[test]
+fn run_job_cold_named_connectivity_and_hierarchy_matches_sync_run() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    s.apply(crate::hierarchy::CREATE_CHILD, &json!({"sheet":root.id(),"name":"Child","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}))
+        .unwrap();
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+
+    // Place resistors on root and child sheets.
+    s.apply(PLACE_SYMBOL, &json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":25_400_000,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"sheet":child.id(),"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+
+    // Wire pin 1 of R1 out to a dangling end, and drop a global label on the wire midpoint.
+    let r1_pin1 = s.project().unwrap().symbols()[0].terminals()[0];
+    let r1_pin1_at = s.project().unwrap().symbols()[0].pins()[0];
+    s.apply(
+        DRAW_WIRE,
+        &json!({"sheet":root.id(),"from":r1_pin1.inspect(),"to":{"x_nm":r1_pin1_at.x_nm - 25_400_000,"y_nm":r1_pin1_at.y_nm},"bends":[],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet":root.id(),"name":"SIG_GLOBAL","style":"global","x_nm":r1_pin1_at.x_nm - 12_700_000,"y_nm":r1_pin1_at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    // Put a matching global label directly on child R3 pin 1 and a local label on R2 pin 1.
+    let child_pin1_at = s.project().unwrap().for_sheet(child).unwrap().symbols()[0].pins()[0];
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet":child.id(),"name":"SIG_GLOBAL","style":"global","x_nm":child_pin1_at.x_nm,"y_nm":child_pin1_at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let r2_pin1_at = s.project().unwrap().symbols()[1].pins()[0];
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet":root.id(),"name":"SIG_LOCAL","style":"local","x_nm":r2_pin1_at.x_nm,"y_nm":r2_pin1_at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    // Add a hierarchical label on child R3 pin 2 and wire a dangling stub on child, marking one end.
+    let child_pin2_at = s.project().unwrap().for_sheet(child).unwrap().symbols()[0].pins()[1];
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet":child.id(),"name":"PORT_OUT","direction":"output","x_nm":child_pin2_at.x_nm,"y_nm":child_pin2_at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        DRAW_WIRE,
+        &json!({"sheet":child.id(),"from":{"x_nm":25_400_000,"y_nm":25_400_000},"to":{"x_nm":50_800_000,"y_nm":25_400_000},"bends":[],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let wire_target = s.project().unwrap().for_sheet(child).unwrap().wire_end_targets().next().unwrap().0;
+    s.apply(no_connect::SET, &json!({"target":wire_target,"marked":true,"expected_revision":s.revision()})).unwrap();
+
+    // Clone into a fresh snapshot with a guaranteed-cold named_graph cache.
+    let mut cold_project = (*s.snapshot().unwrap()).clone();
+    cold_project.named_graph = Arc::default();
+    s.open_snapshot(Arc::new(cold_project));
+    assert!(s.project().unwrap().cached_electrical_connectivity().is_none(), "named_graph must start cold");
+
+    let mut expected_snapshot = (*s.snapshot().unwrap()).clone();
+    expected_snapshot.named_graph = Arc::default();
+    let expected = run(&expected_snapshot, s.libraries(), s.revision());
+    let expected_bytes = serde_json::to_vec(&expected).unwrap();
+
+    for budget in [1usize, 7, 256] {
+        let mut job = s.erc_run_job().unwrap();
+        let mut steps = 0usize;
+        while !job.step(budget) {
+            steps += 1;
+            assert!(
+                s.project().unwrap().cached_electrical_connectivity().is_none(),
+                "budget={budget} step={steps}: RunJob must never trigger a cold OnceLock build"
+            );
+            assert!(steps < 5000, "budget={budget}: cold RunJob must finish in bounded steps");
+        }
+        assert!(s.project().unwrap().cached_electrical_connectivity().is_none());
+        let stepped = job.take_report().unwrap();
+        assert_eq!(serde_json::to_vec(&stepped).unwrap(), expected_bytes, "cold budget={budget} must match sync run");
+    }
+
+    // Warming named_graph and stepping again must still emit identical bytes.
+    let _ = s.project().unwrap().borrowed_electrical_connectivity();
+    assert!(s.project().unwrap().cached_electrical_connectivity().is_some());
+    let mut warm_job = s.erc_run_job().unwrap();
+    while !warm_job.step(7) {}
+    assert_eq!(serde_json::to_vec(&warm_job.take_report().unwrap()).unwrap(), expected_bytes);
+}
+
+/// Wire-end no-connect checking is budgeted per element rather than per sheet: even on a single
+/// sheet with hundreds of wires and junctions, `step(256)` yields across multiple batches.
+#[test]
+fn run_job_wire_ends_phase_yields_per_element_on_single_dense_sheet() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for i in 0..200i64 {
+        let y = i * 2_540_000;
+        s.apply(
+            DRAW_WIRE,
+            &json!({"from":{"x_nm":0,"y_nm":y},"to":{"x_nm":10_160_000,"y_nm":y},"bends":[],"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    assert_eq!(s.project().unwrap().sheets.len(), 1);
+    let expected = run(s.project().unwrap(), s.libraries(), s.revision());
+    let mut job = s.erc_run_job().unwrap();
+    let mut no_connect_steps = 0usize;
+    let mut total_steps = 0usize;
+    while !job.step(256) {
+        total_steps += 1;
+        if job.progress().stage == NO_CONNECT.title {
+            no_connect_steps += 1;
+        }
+        assert!(total_steps < 100);
+    }
+    // Warm graph: phase 1 (201 units -> 1 step), phase 2 (0 components -> 1 step),
+    // phase 3 WireEndsJob (200 wires + 400 junctions + 1 sheet = 601 units -> 3 steps) => >= 4 steps.
+    assert!(no_connect_steps >= 4, "single dense sheet must yield across element-budgeted wire-end steps (got {no_connect_steps})");
+    let stepped = job.take_report().unwrap();
+    assert_eq!(serde_json::to_vec(&stepped).unwrap(), serde_json::to_vec(&expected).unwrap());
 }

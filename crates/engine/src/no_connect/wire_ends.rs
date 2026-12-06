@@ -190,9 +190,13 @@ impl Project {
         let Some(sheet) = self.sheets.get(sheet_index) else { return };
         let sheet_target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
         let mut degree = BTreeMap::new();
-        for end in sheet.wires.iter().flat_map(|wire| wire.endpoints()) {
-            if let WireEndpoint::Junction(id) = end {
-                *degree.entry(id).or_insert(0usize) += 1;
+        let mut owners = BTreeMap::new();
+        for wire in sheet.wires.iter() {
+            for end in wire.endpoints() {
+                if let WireEndpoint::Junction(id) = end {
+                    *degree.entry(id).or_insert(0usize) += 1;
+                    owners.entry(id).or_insert_with(|| wire.id());
+                }
             }
         }
         let named: BTreeSet<(i64, i64)> = sheet
@@ -210,47 +214,8 @@ impl Project {
             .chain(sheet.subsheets.iter().flat_map(|block| self.sheet_pins(block).map(|pin| pin.at)))
             .map(|at| (at.x_nm, at.y_nm))
             .collect();
-        let mut owners = BTreeMap::new();
-        for wire in sheet.wires.iter() {
-            for end in wire.endpoints() {
-                if let WireEndpoint::Junction(id) = end {
-                    owners.entry(id).or_insert_with(|| wire.id());
-                }
-            }
-        }
         for (&id, &at) in sheet.junctions.iter() {
-            let marked = sheet.no_connect_ends.contains(&id);
-            let free = degree.get(&id) == Some(&1);
-            let dangling = free && !named.contains(&(at.x_nm, at.y_nm));
-            if !marked && !dangling {
-                continue;
-            }
-            let Some(wire) = owners.get(&id) else { continue };
-            let target = WireTarget { junction: format!("junction-{id}") };
-            let appearance = WireAppearance { sheet: sheet_target, wire: wire.clone(), at };
-            let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
-            if marked {
-                report.total_markers += 1;
-                if report.markers.len() + report.wire_markers.len() < MAX_FINDINGS {
-                    report.wire_markers.push(WireMarker {
-                        target: target.clone(),
-                        appearance: appearance.clone(),
-                        issues: rule.into_iter().collect(),
-                    });
-                }
-            }
-            if let Some(rule) = rule {
-                report.total_findings += 1;
-                if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
-                    report.wire_findings.push(WireFinding {
-                        key: format!("{rule}/{}", target.junction),
-                        rule,
-                        severity: if marked { "error" } else { "warning" },
-                        target,
-                        appearance,
-                    });
-                }
-            }
+            check_wire_junction(sheet, sheet_target, &degree, &owners, &named, id, at, report);
         }
     }
 
@@ -260,6 +225,202 @@ impl Project {
         for sheet_index in 0..self.sheets.len() {
             self.check_wire_no_connects_sheet(sheet_index, report);
         }
+    }
+}
+
+/// Evaluate one wire junction's no-connect marker or dangling-wire status.
+/// Shared by [`Project::check_wire_no_connects_sheet`] and [`WireEndsJob`] so sync and stepped
+/// runs emit identical records in ascending junction-ID order.
+#[allow(clippy::too_many_arguments)]
+fn check_wire_junction(
+    sheet: &crate::sheets::SchematicSheet,
+    sheet_target: SheetTarget,
+    degree: &BTreeMap<u64, usize>,
+    owners: &BTreeMap<u64, String>,
+    named: &BTreeSet<(i64, i64)>,
+    id: u64,
+    at: Point,
+    report: &mut Report,
+) {
+    let marked = sheet.no_connect_ends.contains(&id);
+    let free = degree.get(&id) == Some(&1);
+    let dangling = free && !named.contains(&(at.x_nm, at.y_nm));
+    if !marked && !dangling {
+        return;
+    }
+    let Some(wire) = owners.get(&id) else { return };
+    let target = WireTarget { junction: format!("junction-{id}") };
+    let appearance = WireAppearance { sheet: sheet_target, wire: wire.clone(), at };
+    let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
+    if marked {
+        report.total_markers += 1;
+        if report.markers.len() + report.wire_markers.len() < MAX_FINDINGS {
+            report.wire_markers.push(WireMarker { target: target.clone(), appearance: appearance.clone(), issues: rule.into_iter().collect() });
+        }
+    }
+    if let Some(rule) = rule {
+        report.total_findings += 1;
+        if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
+            report.wire_findings.push(WireFinding {
+                key: format!("{rule}/{}", target.junction),
+                rule,
+                severity: if marked { "error" } else { "warning" },
+                target,
+                appearance,
+            });
+        }
+    }
+}
+
+/// Element-budgeted wire-end and wire no-connect checker across all sheets.
+/// Each [`Self::step`] processes at most `budget` wires, labels, symbols, subsheets, junctions,
+/// or sheet advances, emitting bytes identical to [`Project::check_wire_no_connects`].
+#[derive(Default)]
+pub(super) struct WireEndsJob {
+    sheet_index: usize,
+    subphase: u8,
+    wire_index: usize,
+    net_label_index: usize,
+    symbol_index: usize,
+    label_index: usize,
+    subsheet_index: usize,
+    last_junction: Option<u64>,
+    degree: BTreeMap<u64, usize>,
+    owners: BTreeMap<u64, String>,
+    named: BTreeSet<(i64, i64)>,
+}
+
+impl WireEndsJob {
+    pub(super) fn step(&mut self, project: &Project, budget: usize, completed: &mut usize, report: &mut Report) -> bool {
+        let mut remaining = budget.max(1);
+        while remaining > 0 && self.sheet_index < project.sheets.len() {
+            let sheet = &project.sheets[self.sheet_index];
+            match self.subphase {
+                0 => {
+                    if self.wire_index < sheet.wires.len() {
+                        let end = (self.wire_index + remaining).min(sheet.wires.len());
+                        for wire in &sheet.wires[self.wire_index..end] {
+                            for endpoint in wire.endpoints() {
+                                if let WireEndpoint::Junction(id) = endpoint {
+                                    *self.degree.entry(id).or_insert(0usize) += 1;
+                                    self.owners.entry(id).or_insert_with(|| wire.id());
+                                }
+                            }
+                        }
+                        let processed = end - self.wire_index;
+                        self.wire_index = end;
+                        *completed += processed;
+                        remaining -= processed;
+                    } else {
+                        self.subphase = 1;
+                    }
+                }
+                1 => {
+                    if self.net_label_index < sheet.net_labels.len() {
+                        let end = (self.net_label_index + remaining).min(sheet.net_labels.len());
+                        for label in &sheet.net_labels[self.net_label_index..end] {
+                            if label.style.contact() {
+                                self.named.insert((label.at.x_nm, label.at.y_nm));
+                            }
+                        }
+                        let processed = end - self.net_label_index;
+                        self.net_label_index = end;
+                        *completed += processed;
+                        remaining -= processed;
+                    } else {
+                        self.subphase = 2;
+                    }
+                }
+                2 => {
+                    if self.symbol_index < sheet.symbols.len() {
+                        let end = (self.symbol_index + remaining).min(sheet.symbols.len());
+                        for symbol in &sheet.symbols[self.symbol_index..end] {
+                            if let Some(number) = symbol.definition.power_terminal()
+                                && let Some(index) = symbol.unit_definition().pin_index(number)
+                                && project.component(symbol).is_some()
+                                && let Some(&at) = symbol.pins().get(index)
+                            {
+                                self.named.insert((at.x_nm, at.y_nm));
+                            }
+                        }
+                        let processed = end - self.symbol_index;
+                        self.symbol_index = end;
+                        *completed += processed;
+                        remaining -= processed;
+                    } else {
+                        self.subphase = 3;
+                    }
+                }
+                3 => {
+                    if self.label_index < sheet.labels.len() {
+                        let end = (self.label_index + remaining).min(sheet.labels.len());
+                        for label in &sheet.labels[self.label_index..end] {
+                            self.named.insert((label.at.x_nm, label.at.y_nm));
+                        }
+                        let processed = end - self.label_index;
+                        self.label_index = end;
+                        *completed += processed;
+                        remaining -= processed;
+                    } else {
+                        self.subphase = 4;
+                    }
+                }
+                4 => {
+                    if self.subsheet_index < sheet.subsheets.len() {
+                        let end = (self.subsheet_index + remaining).min(sheet.subsheets.len());
+                        for block in &sheet.subsheets[self.subsheet_index..end] {
+                            for pin in project.sheet_pins(block) {
+                                self.named.insert((pin.at.x_nm, pin.at.y_nm));
+                            }
+                        }
+                        let processed = end - self.subsheet_index;
+                        self.subsheet_index = end;
+                        *completed += processed;
+                        remaining -= processed;
+                    } else {
+                        self.subphase = 5;
+                    }
+                }
+                5 => {
+                    let sheet_target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
+                    let range = match self.last_junction {
+                        None => sheet.junctions.range(..),
+                        Some(last) => sheet.junctions.range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded)),
+                    };
+                    let mut processed = 0usize;
+                    for (&id, &at) in range.take(remaining) {
+                        self.last_junction = Some(id);
+                        processed += 1;
+                        check_wire_junction(sheet, sheet_target, &self.degree, &self.owners, &self.named, id, at, report);
+                    }
+                    *completed += processed;
+                    remaining -= processed;
+                    let more = processed > 0
+                        && self.last_junction.is_some_and(|last| {
+                            sheet.junctions.range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded)).next().is_some()
+                        });
+                    if !more {
+                        self.sheet_index += 1;
+                        self.subphase = 0;
+                        self.wire_index = 0;
+                        self.net_label_index = 0;
+                        self.symbol_index = 0;
+                        self.label_index = 0;
+                        self.subsheet_index = 0;
+                        self.last_junction = None;
+                        self.degree.clear();
+                        self.owners.clear();
+                        self.named.clear();
+                        if remaining > 0 {
+                            remaining -= 1;
+                            *completed += 1;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        self.sheet_index >= project.sheets.len()
     }
 }
 

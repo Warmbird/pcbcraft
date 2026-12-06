@@ -6505,7 +6505,6 @@ impl Session {
     fn publish_change_checked<E>(&mut self, project: Arc<Project>, highest: u64, check: impl FnOnce(&Self) -> Result<(), E>) -> Result<(), E> {
         let update_plan = self.update_plan.take();
         let setup_preview = self.setup_preview.take();
-        let erc = if self.project.as_ref().is_none_or(|old| !old.same_document(&project)) { self.erc.take() } else { None };
         let redo = std::mem::take(&mut self.redo);
         let revision = self.revision;
         let previous = self.project.replace(project);
@@ -6519,9 +6518,6 @@ impl Session {
             self.redo = redo;
             self.update_plan = update_plan;
             self.setup_preview = setup_preview;
-            if erc.is_some() {
-                self.erc = erc;
-            }
             return Err(error);
         }
         if self.undo.len() > MAX_HISTORY {
@@ -6571,8 +6567,6 @@ impl Session {
                 {
                     let project = Project::with_allocation_watermark(project.clone(), previous.numeric_id_high_water);
                     self.project = Some(Project::with_assembly_profile_watermarks(project, previous));
-                } else {
-                    self.erc = None;
                 }
                 to.push(HistoryEntry::Project(prior));
                 self.revision += 1;

@@ -386,6 +386,11 @@ impl ErcRunner {
     pub(crate) fn row_build_count(&self) -> usize {
         self.row_builds
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_rows(&self) -> bool {
+        self.cached_rows.is_some()
+    }
 }
 
 /// Build all dialog rows once for one published ERC report using indexed component lookups.

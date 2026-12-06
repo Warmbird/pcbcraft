@@ -296,7 +296,6 @@ impl PcbApp {
         let running = self.erc.pending();
         let ran = self.session.erc_report();
         let current = !running && ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
-        let report_revision = ran.as_ref().map(|(ran, _)| ran.revision);
         let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report);
         if let Some(report) = current_report {
             self.erc.ensure_rows(&self.session, report);
@@ -315,7 +314,7 @@ impl PcbApp {
                 }
                 ui.horizontal(|ui| {
                     cancel_run = controls::button(ui, "Cancel check").clicked();
-                    close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
+                    close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
                 });
                 return;
             }
@@ -359,24 +358,17 @@ impl PcbApp {
             let count = rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
-                let revision = report_revision.unwrap_or_default();
                 for index in range {
                     let Some(Row { target, summary, show_label, position, removable }) = rows.get(index) else { continue };
                     ui.add(egui::Label::new(summary.as_str()).truncate());
                     ui.horizontal(|ui| {
                         let show = input.is_some() && position.is_some();
-                        if controls::named_button(ui, show, show_label.as_str(), format!("erc_report:report:{revision}:row:{index}:show")).clicked() {
+                        if ui.add_enabled_ui(show, |ui| controls::button(ui, show_label.as_str())).inner.clicked() {
                             navigate = position.clone();
                         }
                         if *removable
                             && let Some(target) = target
-                            && controls::named_button(
-                                ui,
-                                input.is_some(),
-                                "Remove marker",
-                                format!("erc_report:report:{revision}:row:{index}:remove"),
-                            )
-                            .clicked()
+                            && ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Remove marker")).inner.clicked()
                         {
                             remove = Some(target.clone());
                         }
@@ -384,8 +376,8 @@ impl PcbApp {
                 }
             });
             ui.horizontal(|ui| {
-                rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_report:run_again").clicked();
-                close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
+                rerun = ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Run again")).inner.clicked();
+                close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
         });
         if close || closing {

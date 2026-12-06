@@ -1094,10 +1094,13 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     ] {
         let error = call(&mut h, command, params).unwrap_err();
         assert_eq!(error.code(), "unavailable");
-        assert!(error.message().starts_with("The Electrical rules check dialog is open in window 0;"), "{command}: {error}");
-        assert_eq!(error.details()["blocker"], "dialog", "{command}: {error:?}");
-        assert_eq!(error.details()["dialog"]["kind"], "erc_report", "{command}: {error:?}");
-        assert_eq!(error.details()["dialog"]["dismiss"], "erc_report:close", "{command}: {error:?}");
+        assert_eq!(
+            error.message(),
+            format!(
+                "The Electrical rules check dialog is open in window 0; close it (`dialog:no_connect_check:close`) or finish it before running `{command}`"
+            ),
+            "{command}"
+        );
     }
     assert_eq!(h.state().session.revision(), shown.revision);
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "the modal still prevents a rerun");
@@ -1134,8 +1137,6 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     let error = call(&mut h, erc::REPORT, json!({})).unwrap_err();
     assert_eq!(error.code(), "unavailable");
     assert!(error.message().starts_with("The About PCBCraft dialog is open in window 0;"), "{error}");
-    assert_eq!(error.details()["blocker"], "dialog", "{error:?}");
-    assert_eq!(error.details()["dialog"]["kind"], "about", "{error:?}");
 }
 
 /// Releasing the source view's input (focus, layout or host changes do this) at an unchanged
@@ -1383,6 +1384,7 @@ fn erc_dialog_caches_rows_across_frames_and_avoids_rescanning() {
     h.get_by_label("Showing 0 marker records and 512 findings.");
     let builds_after_publish = h.state().erc.row_build_count();
     assert_eq!(builds_after_publish, 1, "rows must be constructed once per published report");
+    assert!(h.state().erc.has_cached_rows());
     for _ in 0..5 {
         h.step();
     }
@@ -1398,6 +1400,24 @@ fn erc_dialog_caches_rows_across_frames_and_avoids_rescanning() {
     h.step();
     assert_eq!(h.state().erc.row_build_count(), builds_after_publish + 1, "a new report snapshot at the same revision must rebuild cached rows");
     assert_eq!(Arc::strong_count(&report), 1, "rebuilding cached rows must release the prior Arc");
+
+    // Editing the project makes the report stale and drops cached rows; Run again rebuilds once.
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "the stale ERC dialog stays open");
+    assert!(!h.state().erc.has_cached_rows(), "a stale report must drop cached rows");
+    assert_eq!(h.state().erc.row_build_count(), builds_after_publish + 1);
+
+    click(&mut h, "Run again");
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "the refreshed ERC dialog stays open");
+    assert!(h.state().erc.has_cached_rows(), "Run again must repopulate cached rows");
+    assert_eq!(h.state().erc.row_build_count(), builds_after_publish + 2, "Run again must rebuild cached rows once for the fresh report");
+
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().erc.row_build_count(), builds_after_publish + 2, "steady-state frames after Run again must reuse cached rows");
 }
 
 /// Removing a source after assigning its footprint leaves the pinned footprint resolved with no
