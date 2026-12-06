@@ -174,9 +174,10 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         }
     }
     check_via_layers(!kept_vias.is_empty(), &copper).map_err(invalid)?;
+    let order = source.setup.as_ref().map(super::padstack::copper_order).unwrap_or_default();
     for via in &kept_vias {
         candidate_unit().await;
-        check_via(via, &mut ids).map_err(invalid)?;
+        check_via(via, &order, &mut ids).map_err(invalid)?;
     }
     // Like `validate`, store the candidate in ID order.
     if !ordered {

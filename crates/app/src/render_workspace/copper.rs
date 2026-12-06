@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(order.len(), 4);
         let [front, inner1, inner2, back] = [order[0], order[1], order[2], order[3]];
 
-        let mut by_layer: BTreeMap<uuid::Uuid, Vec<[Vec3; 3]>> = BTreeMap::new();
+        let mut by_layer: std::collections::BTreeMap<uuid::Uuid, Vec<[Vec3; 3]>> = std::collections::BTreeMap::new();
         visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, points| {
             if let Some(layer) = layer {
                 by_layer.entry(layer).or_default().push(points);

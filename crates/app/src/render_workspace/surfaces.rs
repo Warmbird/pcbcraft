@@ -469,8 +469,8 @@ mod tests {
         visit(
             board,
             1_600_000,
-            crate::render_workspace::copper::RASTER_OFFSET_MM,
-            Detail { chord_nm: crate::render_workspace::copper::CHORD_NM, footprint_references: false, board_silkscreen: false },
+            copper::RASTER_OFFSET_MM,
+            Detail::STANDARD,
             Selection {
                 layers: u128::MAX,
                 visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
