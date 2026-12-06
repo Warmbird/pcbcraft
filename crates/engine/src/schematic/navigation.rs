@@ -53,8 +53,7 @@ pub fn locate_destination(project: &Project, uuid: uuid::Uuid) -> Option<Destina
 /// Retained for callers that restrict resolution to those three object kinds.
 pub fn locate(project: &Project, uuid: uuid::Uuid) -> Option<(SheetTarget, Point)> {
     let destination = locate_destination(project, uuid)?;
-    matches!(destination.target, Target::Symbol(_) | Target::NetLabel(_) | Target::Port(_))
-        .then_some((destination.sheet, destination.at))
+    matches!(destination.target, Target::Symbol(_) | Target::NetLabel(_) | Target::Port(_)).then_some((destination.sheet, destination.at))
 }
 
 /// Resolve any live schematic target (including counter-addressed free text notes) on its sheet
@@ -112,10 +111,7 @@ mod tests {
             locate_destination(project, net_id),
             Some(Destination { sheet, target: Target::NetLabel(net.object_id()), at: Point { x_nm: 1_270_000, y_nm: 0 } })
         );
-        assert_eq!(
-            locate_destination(project, port_id),
-            Some(Destination { sheet, target: Target::Port(port.id), at: port_point })
-        );
+        assert_eq!(locate_destination(project, port_id), Some(Destination { sheet, target: Target::Port(port.id), at: port_point }));
         assert_eq!(
             locate_object(project, sheet, &Target::Text(note_id.clone())),
             Some(Destination { sheet, target: Target::Text(note_id.clone()), at: note_point })

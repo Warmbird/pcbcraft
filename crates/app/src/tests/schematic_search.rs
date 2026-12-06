@@ -38,9 +38,7 @@ fn twelve_10k_across_three_sheets() -> (PcbApp, Vec<SheetTarget>, Vec<PlacedResi
             let x_nm = (column as i64 + 1) * 15_240_000;
             let y_nm = (row as i64 - 1) * 10_160_000;
             let revision = app.session.revision();
-            app.session
-                .apply(PLACE_RESISTOR, &json!({"sheet":sheet.id(),"x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision}))
-                .unwrap();
+            app.session.apply(PLACE_RESISTOR, &json!({"sheet":sheet.id(),"x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision})).unwrap();
             let view = app.session.project().unwrap().for_sheet(sheet).unwrap();
             let symbol = view.symbols().last().unwrap();
             let reference = view.reference(symbol);
@@ -59,10 +57,7 @@ fn twelve_10k_across_three_sheets() -> (PcbApp, Vec<SheetTarget>, Vec<PlacedResi
         // Add one non-matching distractor per sheet.
         let revision = app.session.revision();
         app.session
-            .apply(
-                PLACE_RESISTOR,
-                &json!({"sheet":sheet.id(),"x_nm":-20_320_000,"y_nm":row as i64 * 5_080_000,"expected_revision":revision}),
-            )
+            .apply(PLACE_RESISTOR, &json!({"sheet":sheet.id(),"x_nm":-20_320_000,"y_nm":row as i64 * 5_080_000,"expected_revision":revision}))
             .unwrap();
         let view = app.session.project().unwrap().for_sheet(sheet).unwrap();
         let symbol = view.symbols().last().unwrap();
@@ -107,10 +102,7 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
     assert_eq!(history["can_undo"], true);
     assert_eq!(history["can_redo"], true);
 
-    let mut h = Harness::builder()
-        .with_size(egui::vec2(1400.0, 900.0))
-        .with_max_steps(40)
-        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     let ctx = h.ctx.clone();
     let live = |app: &mut PcbApp, method: &str, params: Value| {
         pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &json!({"method":method,"params":params}))
@@ -163,11 +155,7 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
         let expected_sheet_target = hit.sheet_target(&before);
         let active_sheet = h.state().views.active.target();
         assert_eq!(active_sheet, Some(DocumentTarget::Sheet(expected_sheet_target)), "hit {index} should switch to its sheet");
-        assert_eq!(
-            h.state().views.active.schematic.selection.symbols,
-            BTreeSet::from([hit.object_id.clone()]),
-            "hit {index} should select symbol"
-        );
+        assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([hit.object_id.clone()]), "hit {index} should select symbol");
 
         let inspection = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
         let active_view_id = h.state().views.active.id().0;
@@ -184,10 +172,7 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
     // Stepping Previous returns to hit 10 cleanly.
     h.get_by_label("Previous").click();
     h.run();
-    assert_eq!(
-        h.state().views.active.schematic.selection.symbols,
-        BTreeSet::from([gui_report.hits[10].object_id.clone()])
-    );
+    assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([gui_report.hits[10].object_id.clone()]));
 
     // Close the search dialog before calling live MCP (live dispatch refuses engine.execute while a modal dialog is open).
     h.get_by_label("Close").click();
@@ -203,11 +188,7 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
     assert_eq!(live_mcp_json, gui_json);
 
     let mut headless_mcp = pcbcraft_mcp::Headless::with_scope(SessionScope::ReadOnly, Some(Arc::clone(&before)));
-    let headless_reply = pcbcraft_mcp::call_tool(
-        &mut headless_mcp,
-        "execute",
-        &json!({"command":SEARCH,"params":{"query":"10k"}}),
-    );
+    let headless_reply = pcbcraft_mcp::call_tool(&mut headless_mcp, "execute", &json!({"command":SEARCH,"params":{"query":"10k"}}));
     let mut headless_normalized = mcp_tool_json(&headless_reply);
     // Headless opened a fresh snapshot at revision 0; compare everything except revision.
     let mut gui_normalized = gui_json.clone();
@@ -239,9 +220,7 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
 
     // Sheet 1 (Main): symbol with hidden manufacturer + MPN containing SHARED_TOKEN.
     let rev = app.session.revision();
-    app.session
-        .apply(PLACE_RESISTOR, &json!({"sheet":main_sheet.id(),"x_nm":10_160_000,"y_nm":5_080_000,"expected_revision":rev}))
-        .unwrap();
+    app.session.apply(PLACE_RESISTOR, &json!({"sheet":main_sheet.id(),"x_nm":10_160_000,"y_nm":5_080_000,"expected_revision":rev})).unwrap();
     let main_view = app.session.project().unwrap().for_sheet(main_sheet).unwrap();
     let main_sym_uuid = main_view.inspect_schematic()["symbols"][0]["uuid"].as_str().unwrap().to_owned();
     let main_comp_id = main_view.symbols()[0].component_id();
@@ -277,19 +256,12 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
 
     // Sheet 2 (Power): 10k resistor + net label + free text note containing SHARED_TOKEN.
     let rev = app.session.revision();
-    app.session
-        .apply(PLACE_RESISTOR, &json!({"sheet":power_sheet.id(),"x_nm":12_700_000,"y_nm":0,"expected_revision":rev}))
-        .unwrap();
-    let power_sym_uuid = app.session.project().unwrap().for_sheet(power_sheet).unwrap().inspect_schematic()["symbols"][0]["uuid"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    app.session.apply(PLACE_RESISTOR, &json!({"sheet":power_sheet.id(),"x_nm":12_700_000,"y_nm":0,"expected_revision":rev})).unwrap();
+    let power_sym_uuid =
+        app.session.project().unwrap().for_sheet(power_sheet).unwrap().inspect_schematic()["symbols"][0]["uuid"].as_str().unwrap().to_owned();
     let rev = app.session.revision();
     app.session
-        .apply(
-            SET_SYMBOL_FIELDS,
-            &json!({"sheet":power_sheet.id(),"symbol":power_sym_uuid,"reference":"R201","value":"10k","expected_revision":rev}),
-        )
+        .apply(SET_SYMBOL_FIELDS, &json!({"sheet":power_sheet.id(),"symbol":power_sym_uuid,"reference":"R201","value":"10k","expected_revision":rev}))
         .unwrap();
     let rev = app.session.revision();
     app.session
@@ -325,10 +297,7 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
     let before = app.session.snapshot().unwrap();
     let revision = app.session.revision();
 
-    let mut h = Harness::builder()
-        .with_size(egui::vec2(1400.0, 900.0))
-        .with_max_steps(40)
-        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.state_mut().home = false;
     h.run();
 

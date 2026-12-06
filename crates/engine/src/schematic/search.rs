@@ -278,26 +278,14 @@ impl<'a> Candidate<'a> {
         }
         for (source, label, name) in &self.authored_net_names {
             if !name.is_empty() && contains(name) {
-                details.push(MatchDetail {
-                    source: (*source).into(),
-                    field_id: None,
-                    label: (*label).into(),
-                    value: name.clone(),
-                    hidden: false,
-                });
+                details.push(MatchDetail { source: (*source).into(), field_id: None, label: (*label).into(), value: name.clone(), hidden: false });
             }
         }
         if let Some((source, label, text)) = self.direct_text
             && !text.is_empty()
             && contains(text)
         {
-            details.push(MatchDetail {
-                source: source.into(),
-                field_id: None,
-                label: label.into(),
-                value: text.to_owned(),
-                hidden: false,
-            });
+            details.push(MatchDetail { source: source.into(), field_id: None, label: label.into(), value: text.to_owned(), hidden: false });
         }
         details
     }
@@ -348,13 +336,10 @@ impl<'a> Candidate<'a> {
                 let is_equal = self.kind.as_str() == target;
                 let matched = if eq { is_equal } else { !is_equal };
                 if matched && eq {
-                    push_unique(matches, MatchDetail {
-                        source: "kind".into(),
-                        field_id: None,
-                        label: "Kind".into(),
-                        value: self.kind.as_str().into(),
-                        hidden: false,
-                    });
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "kind".into(), field_id: None, label: "Kind".into(), value: self.kind.as_str().into(), hidden: false },
+                    );
                 }
                 matched
             }
@@ -364,31 +349,31 @@ impl<'a> Candidate<'a> {
                 let is_equal = self.sheet_name == target || sheet_uuid == target;
                 let matched = if eq { is_equal } else { !is_equal };
                 if matched && eq {
-                    push_unique(matches, MatchDetail {
-                        source: "sheet".into(),
-                        field_id: None,
-                        label: "Sheet".into(),
-                        value: self.sheet_name.into(),
-                        hidden: false,
-                    });
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "sheet".into(), field_id: None, label: "Sheet".into(), value: self.sheet_name.into(), hidden: false },
+                    );
                 }
                 matched
             }
             TextField::PartReference => {
-                let is_equal = if self.references.is_empty() {
-                    target.is_empty()
-                } else {
-                    self.references.iter().any(|reference| reference == target)
-                };
+                let is_equal =
+                    if self.references.is_empty() { target.is_empty() } else { self.references.iter().any(|reference| reference == target) };
                 let matched = if eq { is_equal } else { !is_equal };
-                if matched && eq && let Some(reference) = self.references.first() {
-                    push_unique(matches, MatchDetail {
-                        source: "designator".into(),
-                        field_id: Some("reference".into()),
-                        label: "Reference".into(),
-                        value: reference.clone(),
-                        hidden: self.reference_hidden,
-                    });
+                if matched
+                    && eq
+                    && let Some(reference) = self.references.first()
+                {
+                    push_unique(
+                        matches,
+                        MatchDetail {
+                            source: "designator".into(),
+                            field_id: Some("reference".into()),
+                            label: "Reference".into(),
+                            value: reference.clone(),
+                            hidden: self.reference_hidden,
+                        },
+                    );
                 }
                 matched
             }
@@ -397,85 +382,64 @@ impl<'a> Candidate<'a> {
                 let is_equal = actual == target;
                 let matched = if eq { is_equal } else { !is_equal };
                 if matched && eq && !actual.is_empty() {
-                    push_unique(matches, MatchDetail {
-                        source: "value".into(),
-                        field_id: Some("value".into()),
-                        label: "Value".into(),
-                        value: actual.into(),
-                        hidden: self.value_hidden,
-                    });
+                    push_unique(
+                        matches,
+                        MatchDetail {
+                            source: "value".into(),
+                            field_id: Some("value".into()),
+                            label: "Value".into(),
+                            value: actual.into(),
+                            hidden: self.value_hidden,
+                        },
+                    );
                 }
                 matched
             }
             TextField::Footprint => {
-                let is_equal = if self.footprint_names.is_empty() {
-                    target.is_empty()
-                } else {
-                    self.footprint_names.iter().any(|name| name == target)
-                };
+                let is_equal =
+                    if self.footprint_names.is_empty() { target.is_empty() } else { self.footprint_names.iter().any(|name| name == target) };
                 let matched = if eq { is_equal } else { !is_equal };
-                if matched && eq && let Some(footprint) = self.footprint_names.first() {
-                    push_unique(matches, MatchDetail {
-                        source: "footprint".into(),
-                        field_id: None,
-                        label: "Footprint".into(),
-                        value: footprint.clone(),
-                        hidden: true,
-                    });
+                if matched
+                    && eq
+                    && let Some(footprint) = self.footprint_names.first()
+                {
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "footprint".into(), field_id: None, label: "Footprint".into(), value: footprint.clone(), hidden: true },
+                    );
                 }
                 matched
             }
             TextField::PartGroup => {
-                let is_equal = if self.part_groups.is_empty() {
-                    target.is_empty()
-                } else {
-                    self.part_groups.contains(&target)
-                };
+                let is_equal = if self.part_groups.is_empty() { target.is_empty() } else { self.part_groups.contains(&target) };
                 let matched = if eq { is_equal } else { !is_equal };
                 if matched && eq && !target.is_empty() {
-                    push_unique(matches, MatchDetail {
-                        source: "part_group".into(),
-                        field_id: None,
-                        label: "Part group".into(),
-                        value: target.into(),
-                        hidden: false,
-                    });
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "part_group".into(), field_id: None, label: "Part group".into(), value: target.into(), hidden: false },
+                    );
                 }
                 matched
             }
             TextField::Net => {
-                let is_equal = if self.nets.is_empty() {
-                    target.is_empty()
-                } else {
-                    self.nets.contains(target)
-                };
+                let is_equal = if self.nets.is_empty() { target.is_empty() } else { self.nets.contains(target) };
                 let matched = if eq { is_equal } else { !is_equal };
                 if matched && eq && !target.is_empty() {
-                    push_unique(matches, MatchDetail {
-                        source: "net".into(),
-                        field_id: None,
-                        label: "Net".into(),
-                        value: target.into(),
-                        hidden: false,
-                    });
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "net".into(), field_id: None, label: "Net".into(), value: target.into(), hidden: false },
+                    );
                 }
                 matched
             }
             TextField::NetClass => {
-                let is_equal = if self.net_classes.is_empty() {
-                    target.is_empty()
-                } else {
-                    self.net_classes.contains(target)
-                };
+                let is_equal = if self.net_classes.is_empty() { target.is_empty() } else { self.net_classes.contains(target) };
                 let matched = if eq { is_equal } else { !is_equal };
                 if matched && eq && !target.is_empty() {
-                    push_unique(matches, MatchDetail {
-                        source: "net_class".into(),
-                        field_id: None,
-                        label: "Net class".into(),
-                        value: target.into(),
-                        hidden: false,
-                    });
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "net_class".into(), field_id: None, label: "Net class".into(), value: target.into(), hidden: false },
+                    );
                 }
                 matched
             }
@@ -484,21 +448,10 @@ impl<'a> Candidate<'a> {
                 if let Some((source, label, text)) = self.direct_text
                     && text == target
                 {
-                    found = Some(MatchDetail {
-                        source: source.into(),
-                        field_id: None,
-                        label: label.into(),
-                        value: text.into(),
-                        hidden: false,
-                    });
+                    found = Some(MatchDetail { source: source.into(), field_id: None, label: label.into(), value: text.into(), hidden: false });
                 } else if let Some((source, label, name)) = self.authored_net_names.iter().find(|(_, _, name)| name == target) {
-                    found = Some(MatchDetail {
-                        source: (*source).into(),
-                        field_id: None,
-                        label: (*label).into(),
-                        value: name.clone(),
-                        hidden: false,
-                    });
+                    found =
+                        Some(MatchDetail { source: (*source).into(), field_id: None, label: (*label).into(), value: name.clone(), hidden: false });
                 } else if self.references.iter().any(|r| r == target) {
                     found = Some(MatchDetail {
                         source: "designator".into(),
@@ -540,14 +493,20 @@ impl<'a> Candidate<'a> {
         let actual = field.map_or("", |f| f.value);
         let is_equal = actual == target;
         let matched = if eq { is_equal } else { !is_equal };
-        if matched && eq && let Some(field) = field {
-            push_unique(matches, MatchDetail {
-                source: "field".into(),
-                field_id: Some(field.id.into()),
-                label: field.name.into(),
-                value: field.value.into(),
-                hidden: field.hidden,
-            });
+        if matched
+            && eq
+            && let Some(field) = field
+        {
+            push_unique(
+                matches,
+                MatchDetail {
+                    source: "field".into(),
+                    field_id: Some(field.id.into()),
+                    label: field.name.into(),
+                    value: field.value.into(),
+                    hidden: field.hidden,
+                },
+            );
         }
         matched
     }
@@ -571,13 +530,10 @@ impl<'a> Candidate<'a> {
             Comparison::GreaterOrEqual => ord != Ordering::Less,
         };
         if matched {
-            push_unique(matches, MatchDetail {
-                source: "property".into(),
-                field_id: None,
-                label: property.into(),
-                value: normalized.value().into(),
-                hidden: false,
-            });
+            push_unique(
+                matches,
+                MatchDetail { source: "property".into(), field_id: None, label: property.into(), value: normalized.value().into(), hidden: false },
+            );
         }
         matched
     }
@@ -655,11 +611,7 @@ impl Project {
         let assignments = self.effective_package_assignments();
         let part_group_names: BTreeMap<Uuid, &str> = self.part_groups().groups.iter().map(|group| (group.id, group.name.as_str())).collect();
         let class_names: BTreeMap<Uuid, &str> = self.net_classes().definitions.iter().map(|def| (def.id, def.name.as_str())).collect();
-        let classified_terminals = if class_names.is_empty() {
-            BTreeMap::new()
-        } else {
-            self.classified_terminals().unwrap_or_default()
-        };
+        let classified_terminals = if class_names.is_empty() { BTreeMap::new() } else { self.classified_terminals().unwrap_or_default() };
         let net_class_names_by_net: BTreeMap<Uuid, Vec<&str>> = if classified_terminals.is_empty() {
             BTreeMap::new()
         } else {
@@ -668,11 +620,7 @@ impl Project {
                 .iter()
                 .filter(|record| !record.class_bindings.is_empty())
                 .map(|record| {
-                    let names = record
-                        .class_bindings
-                        .iter()
-                        .filter_map(|binding| class_names.get(&binding.class).copied())
-                        .collect();
+                    let names = record.class_bindings.iter().filter_map(|binding| class_names.get(&binding.class).copied()).collect();
                     (record.id, names)
                 })
                 .collect()
@@ -757,10 +705,8 @@ impl Project {
                     }
                 }
 
-                let part_groups: Vec<&str> = self
-                    .groups_of_part_instance(symbol.component)
-                    .filter_map(|group_id| part_group_names.get(&group_id).copied())
-                    .collect();
+                let part_groups: Vec<&str> =
+                    self.groups_of_part_instance(symbol.component).filter_map(|group_id| part_group_names.get(&group_id).copied()).collect();
 
                 let mut nets = BTreeSet::new();
                 let mut net_classes = BTreeSet::new();
@@ -787,11 +733,7 @@ impl Project {
                     }
                 }
 
-                let label = if display_val.is_empty() {
-                    display_ref.clone()
-                } else {
-                    format!("{display_ref} · {display_val}")
-                };
+                let label = if display_val.is_empty() { display_ref.clone() } else { format!("{display_ref} · {display_val}") };
                 let mut numbers = BTreeMap::new();
                 numbers.insert("x_nm", symbol.position.x_nm.to_string());
                 numbers.insert("y_nm", symbol.position.y_nm.to_string());
@@ -969,15 +911,7 @@ impl Project {
             }
         }
 
-        Ok(Report {
-            revision,
-            query: trimmed.to_owned(),
-            mode: request.mode,
-            parsed_mode,
-            total_hits,
-            truncated: total_hits > hits.len(),
-            hits,
-        })
+        Ok(Report { revision, query: trimmed.to_owned(), mode: request.mode, parsed_mode, total_hits, truncated: total_hits > hits.len(), hits })
     }
 }
 

@@ -283,11 +283,12 @@ fn previous_split_folder_opens_previews_and_saves_in_place() {
 /// entry point and sheets, including IDs allocated by this open.
 fn expected_saved_layout(documents: Documents, opened: &Arc<pcbcraft_engine::Project>) -> Documents {
     let mut migrated = pcbcraft_engine::persistence::migrate_board_layout(documents, ".").unwrap();
+    migrated.retain(|name, _| !name.contains("/starter/"));
     let snapshot = Arc::new(opened.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
     let path = snapshot.board_document_path().unwrap();
     let encoded = encode_documents(snapshot).unwrap();
     for (name, bytes) in encoded {
-        if name == ENTRY_POINT || name == path || name.starts_with("sheets/") {
+        if name == ENTRY_POINT || name == path || name.starts_with("sheets/") || name.contains("/basic-components/") {
             migrated.insert(name, bytes);
         }
     }

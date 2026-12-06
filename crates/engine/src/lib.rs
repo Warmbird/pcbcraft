@@ -816,19 +816,13 @@ impl ParamKind {
             Self::PinTableDelimiter if value.as_str().and_then(authoring::pin_table::Delimiter::parse).is_some() => Ok(()),
             Self::PinTableDelimiter => Err("must be auto, comma, tab or semicolon"),
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
-            Self::SchematicSearchQuery
-                if value.as_str().is_some_and(|text| !text.trim().is_empty() && text.len() <= query::MAX_QUERY_BYTES) =>
-            {
+            Self::SchematicSearchQuery if value.as_str().is_some_and(|text| !text.trim().is_empty() && text.len() <= query::MAX_QUERY_BYTES) => {
                 Ok(())
             }
             Self::SchematicSearchQuery => Err("must be non-empty UTF-8 text of at most 16384 bytes"),
             Self::SchematicSearchMode if matches!(value.as_str(), Some("auto" | "text" | "query")) => Ok(()),
             Self::SchematicSearchMode => Err("must be auto, text or query"),
-            Self::SchematicSearchLimit
-                if value.as_u64().is_some_and(|n| (1..=schematic::search::MAX_RESULTS as u64).contains(&n)) =>
-            {
-                Ok(())
-            }
+            Self::SchematicSearchLimit if value.as_u64().is_some_and(|n| (1..=schematic::search::MAX_RESULTS as u64).contains(&n)) => Ok(()),
             Self::SchematicSearchLimit => Err("must be an integer from 1 through 1000"),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),

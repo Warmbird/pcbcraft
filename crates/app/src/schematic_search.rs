@@ -82,12 +82,7 @@ impl Search {
         if fresh {
             return;
         }
-        let request = Request {
-            query: self.query.clone(),
-            mode: self.mode,
-            case_sensitive: self.case_sensitive,
-            limit: MAX_RESULTS,
-        };
+        let request = Request { query: self.query.clone(), mode: self.mode, case_sensitive: self.case_sensitive, limit: MAX_RESULTS };
         let outcome = project.search_schematic(revision, &request).map_err(|err| err.to_string());
         let hit_count = outcome.as_ref().map_or(0, |report| report.hits.len());
         if hit_count == 0 || self.selected >= hit_count {
@@ -117,13 +112,11 @@ impl Search {
 fn format_matches(matches: &[MatchDetail]) -> String {
     matches
         .iter()
-        .map(|detail| {
-            if detail.hidden {
-                format!("{} (hidden): {}", detail.label, detail.value)
-            } else {
-                format!("{}: {}", detail.label, detail.value)
-            }
-        })
+        .map(
+            |detail| {
+                if detail.hidden { format!("{} (hidden): {}", detail.label, detail.value) } else { format!("{}: {}", detail.label, detail.value) }
+            },
+        )
         .collect::<Vec<_>>()
         .join(" · ")
 }
@@ -162,12 +155,8 @@ impl PcbApp {
         let project = self.session.snapshot().ok_or_else(|| "No project is open.".to_owned())?;
         let dest = navigation::locate_object(&project, hit.sheet_target(&project), &hit.target)
             .ok_or_else(|| "This search hit no longer exists in the schematic.".to_owned())?;
-        let target_view = self
-            .search_destination_view(source)
-            .ok_or_else(|| "Open a schematic view to jump to search hits.".to_owned())?;
-        let opened = self
-            .jump_to_schematic_destination(ctx, target_view, &dest, true)
-            .map_err(|err| err.to_string())?;
+        let target_view = self.search_destination_view(source).ok_or_else(|| "Open a schematic view to jump to search hits.".to_owned())?;
+        let opened = self.jump_to_schematic_destination(ctx, target_view, &dest, true).map_err(|err| err.to_string())?;
         if let Some(host) = self.views.owner(opened) {
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
         }
@@ -180,11 +169,7 @@ impl PcbApp {
         let revision = self.session.revision();
         search.refresh(&project, revision);
 
-        let mode_options = [
-            ("auto", "Auto (query or text)".to_owned()),
-            ("text", "Plain text".to_owned()),
-            ("query", "Object query".to_owned()),
-        ];
+        let mode_options = [("auto", "Auto (query or text)".to_owned()), ("text", "Plain text".to_owned()), ("query", "Object query".to_owned())];
         let mut mode_key = search.mode.as_str().to_owned();
         let mut jump_index = None::<usize>;
         let mut step_delta = 0isize;
@@ -228,12 +213,7 @@ impl PcbApp {
                     .enumerate()
                     .map(|(index, hit)| TableEntry {
                         key: format!("{}:{}", hit.sheet, hit.object_id),
-                        cells: vec![
-                            hit.sheet_name.clone(),
-                            hit.kind.display_name().to_owned(),
-                            hit.label.clone(),
-                            format_matches(&hit.matches),
-                        ],
+                        cells: vec![hit.sheet_name.clone(), hit.kind.display_name().to_owned(), hit.label.clone(), format_matches(&hit.matches)],
                         selected: index == search.selected,
                         branch: None,
                         nested: false,

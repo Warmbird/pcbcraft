@@ -44,9 +44,9 @@ fn fixture() -> Result<Fixture, String> {
     let registry = project.inspect_net_registry()?;
     let choices: Vec<_> =
         crate::board_net_choice::net_choices(&registry, |anchor| pcbcraft_engine::nets::Anchor::from_command_value(project, anchor).ok())
-        .into_iter()
-        .filter_map(|c| c.id.map(|id| (id, choice_label(&c.label, id))))
-        .collect();
+            .into_iter()
+            .filter_map(|c| c.id.map(|id| (id, choice_label(&c.label, id))))
+            .collect();
     assert_eq!(choices.len(), 3);
     Ok((h, choices))
 }
@@ -187,7 +187,7 @@ fn large_browser_pair_capacity_yields_and_cancels_during_native_save() {
 
     const EXTRA_PARTS: u64 = 1024;
     let (h, choices) = fixture().unwrap();
-    let mut docs = bytes(h.state()).unwrap();
+    let mut docs = encode_documents(h.state().session.snapshot().unwrap().without_held_ids()).unwrap();
     let mut project: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     let sheet_path = docs.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
     let mut sheet: serde_json::Value = serde_json::from_slice(&docs[&sheet_path]).unwrap();
@@ -259,7 +259,7 @@ fn large_chooser_project() -> Arc<Project> {
     let (mut h, choices) = fixture().unwrap();
     mcp(h.state_mut(), nets::CREATE_PAIR, json!({"pair":nets::new_pair_id().unwrap(),"name":"Seed","positive":choices[0].0,"negative":choices[1].0}))
         .unwrap();
-    let mut docs = bytes(h.state()).unwrap();
+    let mut docs = encode_documents(h.state().session.snapshot().unwrap().without_held_ids()).unwrap();
     let mut root: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     let instances_path = docs.keys().find(|path| path.ends_with("instances.json")).unwrap().clone();
     let mut instances: serde_json::Value = serde_json::from_slice(&docs[&instances_path]).unwrap();
@@ -415,7 +415,7 @@ fn large_warm_labeled_chooser_project() -> Arc<Project> {
         );
         assert!(app.message.is_none(), "{:?}", app.message);
     }
-    let mut docs = bytes(&app).unwrap();
+    let mut docs = encode_documents(app.session.snapshot().unwrap().without_held_ids()).unwrap();
     let mut root: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     let instances_path = docs.keys().find(|path| path.ends_with("instances.json")).unwrap().clone();
     let mut instances: serde_json::Value = serde_json::from_slice(&docs[&instances_path]).unwrap();

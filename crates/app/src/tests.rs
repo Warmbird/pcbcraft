@@ -80,8 +80,8 @@ mod zoom;
 /// Compare restored authored state while preserving the allocation metadata retained by Undo.
 /// Rejected commands, cancelled gestures and no-ops must still use exact snapshot comparisons.
 pub(crate) fn assert_same_content(expected: &Arc<pcbcraft_engine::Project>, actual: &Arc<pcbcraft_engine::Project>) {
-    let mut expected = pcbcraft_engine::persistence::encode_documents(expected.clone()).unwrap();
-    let mut actual = pcbcraft_engine::persistence::encode_documents(actual.clone()).unwrap();
+    let mut expected = pcbcraft_engine::persistence::encode_documents(expected.without_held_ids()).unwrap();
+    let mut actual = pcbcraft_engine::persistence::encode_documents(actual.without_held_ids()).unwrap();
     let normalize = |documents: &mut pcbcraft_engine::persistence::Documents| {
         let mut entry: Value = serde_json::from_slice(&documents["project.json"]).unwrap();
         let watermark = entry.as_object_mut().unwrap().remove("numeric_id_high_water").and_then(|value| value.as_u64()).unwrap_or(0);

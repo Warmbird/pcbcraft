@@ -1831,10 +1831,7 @@ impl PcbApp {
             .ok_or_else(|| CommandError::Unavailable("The destination sheet could not be opened in this pane.".into()))?;
         self.select_schematic_target(view_id, &dest.target);
         let project = self.views.view(view_id).and_then(|view| view.snapshot(&self.session));
-        let view = self
-            .views
-            .view_mut(view_id)
-            .ok_or_else(|| CommandError::Unavailable("The destination view is unavailable.".into()))?;
+        let view = self.views.view_mut(view_id).ok_or_else(|| CommandError::Unavailable("The destination view is unavailable.".into()))?;
         view.camera.request_center(dest.at);
         if frame && let Some(project) = project {
             let bounds = crate::window_commands::schematic_selection_bounds(
