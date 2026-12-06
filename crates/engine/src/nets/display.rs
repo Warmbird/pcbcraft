@@ -61,12 +61,8 @@ async fn sheet_paths_batched(project: &Project, batch: &mut crate::erc::Batch) -
 /// Derive all primary names together so qualification is project-wide, before sheet projection.
 /// Stored net numbers own generated names. Legacy graphs project the same numbers that their
 /// next topology transaction will adopt, without mutating the document during inspection.
-pub(crate) fn assign(project: &Project, graph: &mut Connectivity) {
-    crate::erc::finish(assign_batched(project, graph, &mut crate::erc::Batch::default()));
-}
-
-/// Resumable batched equivalent of [`assign`] so cold ERC preparation and lazy conflict naming
-/// yield at cooperative batch boundaries without blocking browser frames or cancellation.
+/// Yields at cooperative batch boundaries so cold ERC preparation and lazy conflict naming
+/// do not block browser frames or cancellation.
 pub(crate) async fn assign_batched(project: &Project, graph: &mut Connectivity, batch: &mut crate::erc::Batch) {
     let sheet_paths = sheet_paths_batched(project, batch).await;
     let mut endpoints = BTreeMap::new();

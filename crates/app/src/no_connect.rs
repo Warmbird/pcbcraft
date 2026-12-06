@@ -12,12 +12,19 @@ use std::{cell::OnceCell, collections::HashMap, sync::Arc, time::Duration};
 
 pub(crate) mod work;
 
-/// Cached resolved pin row labels for one immutable ERC report so visible rows look up each
-/// component once via keyed lookup and unchanged repaints do zero component lookups.
-#[derive(Debug)]
+/// Cached resolved pin row labels for one immutable ERC report and project snapshot so visible
+/// rows look up each component once via keyed lookup and unchanged repaints do zero component
+/// lookups.
 struct CachedPinLabels {
     report: Arc<erc::Report>,
+    project: Option<Arc<Project>>,
     labels: HashMap<usize, String>,
+}
+
+impl std::fmt::Debug for CachedPinLabels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedPinLabels").field("revision", &self.report.revision).field("labels", &self.labels.len()).finish()
+    }
 }
 
 /// The ERC dialog remembers the view that asked for it and the lazy visible-row label cache for
@@ -27,11 +34,23 @@ struct CachedPinLabels {
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
     cached: Option<CachedPinLabels>,
+    #[cfg(test)]
+    pub(super) row_builds: usize,
 }
 
 impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
-        Self { source, cached: None }
+        Self {
+            source,
+            cached: None,
+            #[cfg(test)]
+            row_builds: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cached_rows(&self) -> bool {
+        self.cached.is_some()
     }
 }
 
@@ -590,15 +609,17 @@ impl PcbApp {
     }
 
     /// Present the report without recomputing it. A stale report shows no rows and asks for
-    /// a rerun. Show, Remove marker and Run again require current sheet input from the source
-    /// view or, failing that, the active view. The report stays visible without sheet input.
-    /// Only the explicit Remove marker action can edit the document, with a revision check.
+    /// a rerun. Show, Remove marker and Run again require current sheet input, preferring the
+    /// source view, then the active view, then another open schematic. The report stays visible
+    /// without sheet input. Only the explicit Remove marker action can edit the document, with
+    /// a revision check.
     pub(super) fn show_erc_report(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>, ran: Option<(&Arc<erc::Report>, erc::Status)>) {
         let input = self
             .views
             .view(inspection.source.view())
             .and_then(|view| view.sheet_input(&self.session))
-            .or_else(|| self.views.active.sheet_input(&self.session));
+            .or_else(|| self.views.active.sheet_input(&self.session))
+            .or_else(|| self.views.hosts.values().find_map(|host| host.layout.find_view(&mut |id| self.views.view(id)?.sheet_input(&self.session))));
         if let Some(source) = input {
             inspection.source = source;
         }
@@ -630,11 +651,23 @@ impl PcbApp {
         let rows = no_connect.map(PinRow::for_report).unwrap_or_default();
         let references = ReferenceRows::new(ref_report);
         let multi_unit = MultiUnitRows::new(multi_unit_report);
+        let snapshot = self.session.snapshot();
         match current_arc {
             Some(arc) => {
-                let reuse = inspection.cached.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.report, arc));
+                let reuse = inspection.cached.as_ref().is_some_and(|cached| {
+                    Arc::ptr_eq(&cached.report, arc)
+                        && match (&cached.project, &snapshot) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                });
                 if !reuse {
-                    inspection.cached = Some(CachedPinLabels { report: Arc::clone(arc), labels: HashMap::new() });
+                    inspection.cached = Some(CachedPinLabels { report: Arc::clone(arc), project: snapshot.clone(), labels: HashMap::new() });
+                    #[cfg(test)]
+                    {
+                        inspection.row_builds += 1;
+                    }
                 }
             }
             None => inspection.cached = None,
@@ -728,7 +761,7 @@ impl PcbApp {
             });
             ui.horizontal(|ui| {
                 rerun = controls::named_button(ui, input.is_some() && !self.erc_jobs.busy(), "Run again", "erc_report:run_again").clicked();
-                close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
+                close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
         });
         if rerun && input.is_some() {
