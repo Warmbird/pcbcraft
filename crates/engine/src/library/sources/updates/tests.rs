@@ -659,7 +659,7 @@ fn adoption_of_one_instance_keeps_the_other_on_its_original_revision() {
     place(&mut session, &key);
     let before = session.snapshot().unwrap();
     let original = encode_documents(before.clone()).unwrap();
-    let ids: Vec<_> = before.components().map(|component| component.id()).collect();
+    let ids = instance_uuids(&before);
     let mut params = json!({"instances":[ids[0]],"expected_revision":session.revision()});
     let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
     assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
@@ -687,7 +687,7 @@ fn adoption_refuses_a_generic_part_whose_dependencies_change() {
     documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
     session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
     let before = session.snapshot().unwrap();
-    let instance = before.components().next().unwrap().id();
+    let instance = instance_uuids(&before)[0];
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
     assert_eq!(report["outdated_instances"], json!([instance]));
     let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
@@ -742,7 +742,7 @@ fn adoption_refuses_an_instance_with_a_manufacturer_selection() {
     let before = session.snapshot().unwrap();
     let instance = before.components().next().unwrap();
     assert!(instance.part.as_ref().unwrap().manufacturer.is_some());
-    let instance = instance.id();
+    let instance = instance_uuids(&before)[0];
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
     assert_eq!(report["outdated_instances"], json!([instance]));
     let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();

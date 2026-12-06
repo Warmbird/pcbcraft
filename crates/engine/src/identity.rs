@@ -385,6 +385,9 @@ impl Project {
             return Ok(());
         };
         if !self.saves_object_ids() {
+            if self.component_id_edits.is_empty() && Arc::ptr_eq(&self.sheets, &previous.sheets) {
+                return Ok(());
+            }
             return self.initialize_object_ids();
         }
         let mut delta = KeyDelta::default();
@@ -770,12 +773,18 @@ pub(crate) fn without_object_uuids(mut value: Value) -> Value {
     value
 }
 
-/// Collect `schema` and, through `anyOf` and `oneOf`, every alternative it allows.
+/// Collect `schema` and, through `anyOf`, `oneOf`, `allOf`, `if` and `then`, every alternative
+/// or conditional branch it allows.
 fn alternatives_of<'a>(schema: &'a Value, into: &mut Vec<&'a Value>) {
     into.push(schema);
-    for key in ["anyOf", "oneOf"] {
+    for key in ["anyOf", "oneOf", "allOf"] {
         for alternative in schema.get(key).and_then(Value::as_array).into_iter().flatten() {
             alternatives_of(alternative, into);
+        }
+    }
+    for key in ["if", "then"] {
+        if let Some(branch) = schema.get(key).filter(|value| value.is_object()) {
+            alternatives_of(branch, into);
         }
     }
 }
