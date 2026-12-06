@@ -269,7 +269,7 @@ fn missing_outline_refuses_stitching_as_unavailable() {
 fn inner_layer_foreign_zone_disconnect_is_prevented() {
     let (mut s, zones, copper, vcc_target) = four_layer_fixture();
     // Connect the two VCC pads at (4, 6) mm and (16, 6) mm with through-vias to a narrow
-    // 1.0 mm-tall In1.Cu VCC zone strip spanning x = [3..17] mm, y = [5.5..6.5] mm.
+    // 0.9 mm-tall In1.Cu VCC zone strip centered on the y = 6.3 mm stitch row ([5.85..6.75] mm).
     let fps: Vec<_> = view(&s).footprints().map(|fp| fp.id.clone()).collect();
     let lands = crate::board::track::lands_from_footprints(view(&s).footprints());
     for fp_id in [&fps[2], &fps[3]] {
@@ -281,18 +281,19 @@ fn inner_layer_foreign_zone_disconnect_is_prevented() {
         .unwrap();
     }
     let vcc_strip = vec![
-        Point { x_nm: 2_000_000, y_nm: 5_500_000 },
-        Point { x_nm: 18_000_000, y_nm: 5_500_000 },
-        Point { x_nm: 18_000_000, y_nm: 6_500_000 },
-        Point { x_nm: 2_000_000, y_nm: 6_500_000 },
+        Point { x_nm: 2_000_000, y_nm: 5_850_000 },
+        Point { x_nm: 18_000_000, y_nm: 5_850_000 },
+        Point { x_nm: 18_000_000, y_nm: 6_750_000 },
+        Point { x_nm: 2_000_000, y_nm: 6_750_000 },
     ];
     let solid = Options { connection: crate::board::zones::Connection::Solid, ..Default::default() };
     s.apply(ADD_ZONE, &json!({"layer":copper[1],"target":vcc_target,"points":vcc_strip,"options":solid,"expected_revision":s.revision()})).unwrap();
     let baseline = view(&s).check_design(view(&s).effective_rules().values);
     let baseline_unconnected = baseline.counts.get(&Kind::Unconnected).copied().unwrap_or(0);
+    assert_eq!(baseline_unconnected, 0, "baseline VCC strip should connect both VCC pads: {baseline:#?}");
 
-    // Grid aligns directly on y = 6_000_000 nm (-4_000_000 + 300_000 + ... -> use y = 6_300_000
-    // or pitch 2_000_000 so a row lands at y = 6_300_000 inside [5.5..6.5], carving a 1.0 mm cutout!).
+    // Grid origin y0 = -4.0 + 0.3 = -3.7 mm; with pitch 2.0 mm a row lands at y = 6.3 mm, whose
+    // 0.5 mm clearance cutout ([5.8..6.8] mm) completely severs the [5.85..6.75] mm VCC strip.
     let result = stitch(&mut s, zones, json!({"pitch_nm":2_000_000})).unwrap();
     let report = &result["stitching"];
     assert!(report["placed"].as_u64().unwrap() > 0, "{report:#}");
