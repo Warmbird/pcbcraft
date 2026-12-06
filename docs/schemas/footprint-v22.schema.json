@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:pcbcraft:schema:footprint:19",
-  "title": "PCBcraft footprint definition with named pad-stack template references",
-  "description": "Footprint format 19: the format 15 vocabulary plus named pad-stack template references. A format 19 definition has at least one pad referencing a named pad-stack template library item.",
+  "$id": "urn:pcbcraft:schema:footprint:22",
+  "title": "PCBcraft canonical published footprint definition, format 22",
+  "description": "Footprint format 22: the format 21 vocabulary (including format 14 records, optional separate paste openings, per-layer pad stacks in place of legacy opposite-face copper, and optional assembly label settings) plus named pad-stack template references. A format 22 definition has at least one pad referencing a named pad-stack template library item.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,7 +18,7 @@
   ],
   "properties": {
     "format": {
-      "const": "pcbcraft-footprint/19"
+      "const": "pcbcraft-footprint/22"
     },
     "library": {
       "$ref": "urn:pcbcraft:schema:footprint:14#/properties/library"
@@ -70,7 +70,8 @@
         "required": [
           "pad_stack_template"
         ]
-      }
+      },
+      "description": "Format 21 pads plus optional named pad-stack template references, with at least one template-linked pad. A per-layer pad stack carries any opposite-face land; legacy opposite_copper is not written."
     },
     "user_layers": {
       "$ref": "urn:pcbcraft:schema:footprint:14#/properties/user_layers"
@@ -110,6 +111,9 @@
     },
     "rule_areas": {
       "$ref": "urn:pcbcraft:schema:footprint:14#/properties/rule_areas"
+    },
+    "assembly_label": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/assembly_label"
     }
   },
   "dependentRequired": {
@@ -171,9 +175,6 @@
         },
         "machining": {
           "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/machining_operations"
-        },
-        "opposite_copper": {
-          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/land"
         },
         "pad_stack": {
           "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad_stack"
@@ -251,22 +252,6 @@
                 "const": 0
               }
             }
-          }
-        },
-        {
-          "not": {
-            "required": [
-              "pad_stack",
-              "opposite_copper"
-            ]
-          }
-        },
-        {
-          "not": {
-            "required": [
-              "pad_stack_template",
-              "opposite_copper"
-            ]
           }
         },
         {

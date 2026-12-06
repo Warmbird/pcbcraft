@@ -16,7 +16,7 @@ commands that respect this flag. The historical format-15
 placement schema below remains frozen and does not accept this newer field.
 
 Historical board format 15 adds local reference position and print overrides.
-These fields are optional in current boards. New footprint exports and publications use `pcbcraft-footprint/21` for any supported
+These fields are optional in current boards. New footprint exports and publications use `pcbcraft-footprint/21` for non-template footprints and `pcbcraft-footprint/22` when any pad references a named pad-stack template, for any supported
 mix of pads and holes, with or without an [assembly orientation](#assembly-orientation)
 statement or [assembly label](#assembly-label) settings. Published and project-pinned revisions retain their
 original formats and addresses.
@@ -33,8 +33,8 @@ original formats and addresses.
 | Historical footprint definition with polygon pads | `pcbcraft-footprint/10` | [Format 10 schema](../schemas/footprint-v10.schema.json) |
 | Historical footprint definition with user-layer artwork and other extended records | `pcbcraft-footprint/14` | [Format 14 schema](../schemas/footprint-v14.schema.json) |
 | Historical format 14 definition with windowed paste openings | `pcbcraft-footprint/15` | [Format 15 schema](../schemas/footprint-v15.schema.json) |
-| Footprint definition with named pad-stack template references | `pcbcraft-footprint/19` | [Format 19 schema](../schemas/footprint-v19.schema.json) |
 | Current write format for any non-template footprint, including the format 14 records and windowed paste openings, with optional assembly label settings | `pcbcraft-footprint/21` | [Format 21 schema](../schemas/footprint-v21.schema.json) |
+| Footprint definition with named pad-stack template references (format 21 vocabulary plus `pad_stack_template`) | `pcbcraft-footprint/22` | [Format 22 schema](../schemas/footprint-v22.schema.json) |
 | Named pad-stack template library item | `pcbcraft-pad-stack/1` | [Pad-stack v1 schema](../schemas/pad-stack-v1.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
@@ -110,14 +110,14 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `name`, `license` | Nonempty trimmed strings, at most 200 UTF-8 bytes each | Display name and license declaration |
 | `source` | Required `kind`, `reference`, `locator` strings | Provenance, preserved when pinned |
 | `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole in formats 4 and 6; a non-plated hole or an `artwork` or `silkscreen` entry in format 7; and in formats 14 and 21 any of those or a mechanical slot, outline cutout or segment, rule area, reference image, `layer_artwork` entry or visible field with a layer | Physical lands with optional plated circular or obround holes |
-| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5 through 10, 14, 15 and 21, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
+| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5 through 10, 14, 15, 21 and 22, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
 | `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
 | `silkscreen` | Optional 1…64 centerline paths | Physical paths checked against solder-mask openings on the board |
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
-| `orientation` | Optional in formats 7 through 10, 14, 15 and 21; forbidden in earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
-| `assembly_label` | Optional record, format 21 only | Assembly label settings; see [Assembly label](#assembly-label) |
+| `orientation` | Optional in formats 7 through 10, 14, 15, 21 and 22; forbidden in earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
+| `assembly_label` | Optional record, formats 21 and 22 only | Assembly label settings; see [Assembly label](#assembly-label) |
 
 Source strings are nonempty, trimmed and free of control characters. Their UTF-8
 byte limits are 64 for `kind`, 2,048 for `reference` and 1,024 for `locator`.
@@ -127,7 +127,7 @@ Pad numbers and mapping identifiers retain their spelling, including `01`.
 They contain 1…8 ASCII letters, digits, `+`, `-` or `_`. The
 [footprint guide](footprint-library.md#definition-and-placement-contract)
 defines the existing land shapes, copper bindings and drill relationships.
-In formats 5 through 10, 14, 15 and 21 a pad may use `plated_slot` in place of `drill_nm`, only with
+In formats 5 through 10, 14, 15, 21 and 22 a pad may use `plated_slot` in place of `drill_nm`, only with
 `copper: "all_copper"`. Its anchor is the pad centre. `width_nm` is the finished
 opening width and `length_nm` is the full end-to-end length, including both
 round caps. Both use the existing footprint dimension bounds and length must be
@@ -170,7 +170,7 @@ A `non_plated_holes` entry has exactly `center` and `diameter_nm` (1…100,000,0
 The array implies a non-plated through hole with no copper land. It has no pad
 number and does not participate in terminal mappings or connectivity. Footprint
 rotation and side changes transform its center. Removing the last non-plated
-hole omits the array from the next format-21 export.
+hole omits the array from the next format-21 or format-22 export.
 
 ## Coordinates and generated reference
 
@@ -269,7 +269,7 @@ its physical mode and does not restore an editor-only label.
 ## Assembly label
 
 Every footprint has an assembly label: the component designator, which a
-fabrication or assembly drawing can show inside the part body. Format 21 stores
+fabrication or assembly drawing can show inside the part body. Formats 21 and 22 store
 its settings in an optional `assembly_label` record. The record is omitted when
 every setting is the default, and an empty record is refused.
 
@@ -373,7 +373,7 @@ change an existing adoption.
 
 IPC-7351 section 7.3.1 asks that a device's orientation and polarity be defined in
 the CAD data, and section 16 defines placement rotations from the library's zero
-component orientation. Formats 7 through 10, 14, 15 and 21 can state both in `orientation`:
+component orientation. Formats 7 through 10, 14, 15, 21 and 22 can state both in `orientation`:
 
 | Field | Type and constraint | Meaning |
 | --- | --- | --- |
@@ -384,7 +384,7 @@ component orientation. Formats 7 through 10, 14, 15 and 21 can state both in `or
 The object is closed to unknown fields, `null` is refused for each field and for the
 object, and `pin_1` must name an existing pad. The editor does not keep the statement
 yet, so it declines to open or fork a definition that has one instead of dropping it;
-a format-7, format-8, format-9, format-10, format-14 or format-21 definition without a statement opens normally.
+a format-7, format-8, format-9, format-10, format-14, format-15, format-21 or format-22 definition without a statement opens normally.
 Symbols and parts carry no orientation data.
 
 Whether a part shows its orientation on the board is derived from geometry, not
@@ -427,7 +427,7 @@ coordinates and a boundary stroke.
 
 ## Per-layer pad stacks
 
-Formats 9, 10, 14, 15 and 21 accept a `pad_stack` record on a pad. Copper entries select mounting,
+Formats 9, 10, 14, 15, 21 and 22 accept a `pad_stack` record on a pad. Copper entries select mounting,
 opposite, or an inner layer numbered from 1 starting at the mounting face.
 An unlisted layer inherits the shared land. Each entry either supplies a shape
 and an offset in footprint-local nanometers or explicitly omits the land.
@@ -439,7 +439,7 @@ openings. An omitted opening closes the derived aperture, and an unspecified
 opening uses the usual pad-derived geometry. PCB Layout uses board-local Pad
 Properties overrides keyed by the placed footprint and pad number. Footprint
 Editor changes define reusable defaults. Several paste openings on one face,
-for a windowed thermal-pad stencil, need format 15 or 21; see
+for a windowed thermal-pad stencil, need format 15, 21 or 22; see
 [windowed paste openings](footprint-schema-v14.md#windowed-paste-openings).
 
 ## Semantic validation
@@ -461,9 +461,9 @@ other fields or project state.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
-- An `orientation` statement appears only in footprint formats 7 through 10, 14, 15 and 21, and its
+- An `orientation` statement appears only in footprint formats 7 through 10, 14, 15, 21 and 22, and its
   `pin_1`, when given, names one of the definition's pads.
-- An `assembly_label` record appears only in footprint format 21, omits empty
+- An `assembly_label` record appears only in footprint formats 21 and 22, omits empty
   settings, and keeps `stroke_width_nm` at most half `height_nm`.
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.
@@ -488,7 +488,7 @@ the default reference offset and subsequent exports retain its new revision.
 
 ## Compatibility and versioning
 
-Formats 1, 4, 5, 6, 7, 8, 9, 10 and 14 remain readable; pinned copies and bundled library
+Formats 1, 4, 5, 6, 7, 8, 9, 10, 14 and 15 remain readable; pinned copies and bundled library
 definitions keep their published format and bytes. Format 1 accepts surface and
 round plated lands. Format 4 requires a circular non-plated hole and excludes
 plated slots. Format 5 requires at least one plated slot and permits circular
@@ -501,11 +501,17 @@ user-layer artwork and the other extended records, and format 15 is format 14 wi
 [windowed paste openings](footprint-schema-v14.md#windowed-paste-openings) on at least
 one pad. Format 21 carries every format 14 record, optional windowed paste openings,
 polygon geometry, optional per-layer pad stacks, `orientation` and `assembly_label`
-settings in one write format. Only formats 7 through 10, 14, 15 and 21
-accept `orientation`, and only format 21 accepts `assembly_label`. The exporter
-writes format 21 for every new or forked footprint, upgrading any legacy
-opposite-face land into `pad_stack`, even after a slot, non-plated hole or label
-setting is removed. New exports require a reader that supports format 21.
+settings in one non-template write format. Format 22 extends format 21 with named
+pad-stack template references (`pad_stack_template`) and requires at least one
+template-linked pad; like format 21, it uses per-layer pad stacks in place of legacy
+`opposite_copper` and permits optional `assembly_label` settings. Only formats 7
+through 10, 14, 15, 21 and 22 accept `orientation`, and only formats 21 and 22 accept
+`assembly_label`. The exporter writes format 21 for every new or forked non-template
+footprint and format 22 when any pad references a named pad-stack template, upgrading
+any legacy opposite-face land into `pad_stack`, even after a slot, non-plated hole or
+label setting is removed. Unlinking the last pad-stack template returns the next export
+to format 21. New exports require a reader that supports format 21 (or format 22 for
+template-linked footprints).
 
 The `reference_offset` extension follows the existing format-1 optional field
 convention. Earlier binaries reject unknown fields and cannot read definitions

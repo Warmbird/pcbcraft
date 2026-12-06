@@ -217,7 +217,7 @@ mod tests {
         };
         let footprint_doc = |library: &str, template_library: &str| {
             json!({
-                "format": "pcbcraft-footprint/19",
+                "format": crate::board::definition::PAD_STACK_TEMPLATE_FORMAT,
                 "library": library,
                 "id": "header-1x02",
                 "revision": 1,

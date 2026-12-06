@@ -125,7 +125,7 @@ that centered rectangle at its separately calculated height.
 
 An exposed thermal pad usually needs a windowed stencil: several smaller paste
 openings with webs between them instead of one opening over the whole land.
-In `pcbcraft-footprint/15` and `pcbcraft-footprint/21`, a pad's `pad_stack` can list them as `mounting_paste_openings` and
+In `pcbcraft-footprint/15`, `pcbcraft-footprint/21` and `pcbcraft-footprint/22`, a pad's `pad_stack` can list them as `mounting_paste_openings` and
 `opposite_paste_openings`. Each list holds 2 to 64 openings in the same
 `geometry` and `offset` form as a single `mounting_paste` shape, with the
 offset measured from the pad centre in footprint-local nanometres. The
@@ -160,7 +160,8 @@ it can describe a change to them.
 
 Historical `pcbcraft-footprint/15` keeps every format 14 feature and
 requires a list. New and forked definitions are written as
-[`pcbcraft-footprint/21`](footprint-schema.md), where the lists are optional;
+[`pcbcraft-footprint/21`](footprint-schema.md) (or `pcbcraft-footprint/22` when any pad
+references a named pad-stack template), where the lists are optional;
 existing files keep their format and bytes. The reader refuses a list under
 format 14 or earlier, and refuses format 15 without one. Editor drafts with a list use
 `pcbcraft-library-item/11`. A board-local **Pad Properties** override carries

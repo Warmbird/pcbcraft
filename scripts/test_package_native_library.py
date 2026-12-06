@@ -36,7 +36,7 @@ class PackageNativeLibraryTests(unittest.TestCase):
             root = Path(temporary)
             documents = {
                 "library.json": '{"format":"pcbcraft-library/1"}\n',
-                "footprints/r0603.json": '{"format":"pcbcraft-footprint/19"}\n',
+                "footprints/r0603.json": '{"format":"pcbcraft-footprint/22"}\n',
                 "pad-stacks/smd-0603.r1.json": '{"format":"pcbcraft-pad-stack/1"}\n',
             }
             for path, text in documents.items():

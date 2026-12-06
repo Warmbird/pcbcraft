@@ -1175,3 +1175,135 @@ fn malformed_pad_stack_rejection_diagnostic_surfaces_on_resolve() {
     let err = session.libraries().resolve_footprint_pad_stacks(&footprint).unwrap_err();
     assert!(err.contains("Unavailable PadStack padstack-demo/c200h120 r1: pad-stacks/c200h120-r1.json:"), "{err}");
 }
+
+#[test]
+fn template_footprint_supports_assembly_label_round_trip_authoring_and_publish() {
+    use crate::board::{
+        definition::{AssemblyLabel, CURRENT_FORMAT, write_saved},
+        reference::Size,
+    };
+    use crate::schematic::Point;
+
+    assert_eq!(PAD_STACK_TEMPLATE_FORMAT, "pcbcraft-footprint/22");
+    let label = AssemblyLabel {
+        position: Some(Point { x_nm: 300_000, y_nm: -200_000 }),
+        rotation: Some(90),
+        size: Some(Size { height_nm: 800_000, stroke_width_nm: 120_000 }),
+    };
+
+    // 1. Native codec round-trip with both pad_stack_template and custom assembly_label.
+    let base = read_saved(linked_footprint_doc("header-1x02", "Header 1x02", 2_540_000, 1_200_000).as_bytes()).unwrap();
+    let mut labelled = (*base).clone();
+    labelled.assembly_label = Some(label);
+    labelled.validate().unwrap();
+    let bytes = write_saved(&labelled).unwrap();
+    let reopened = read_saved(&bytes).unwrap();
+    assert_eq!(*reopened, labelled);
+    assert_eq!(write_saved(&reopened).unwrap(), bytes);
+    let raw: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(raw["format"], json!(PAD_STACK_TEMPLATE_FORMAT));
+    assert_eq!(raw["assembly_label"]["rotation"], json!(90));
+
+    // Legacy opposite_copper is rejected on format 22 even on a non-template pad (matching format 21).
+    let mut with_legacy_opposite = raw.clone();
+    with_legacy_opposite["pads"][1].as_object_mut().unwrap().remove("pad_stack_template");
+    with_legacy_opposite["pads"][1]["opposite_copper"] = json!({
+        "width_nm": 2_200_000,
+        "height_nm": 2_200_000,
+        "rotation": 0,
+        "shape": "circle"
+    });
+    assert_eq!(read_saved(with_legacy_opposite.to_string().as_bytes()).unwrap_err(), "footprint format does not match its authored pad stack");
+
+    // Format 21 rejects pad_stack_template, format 22 requires at least one template pad, and format 19 is unsupported.
+    let mut as_v21 = raw.clone();
+    as_v21["format"] = json!(CURRENT_FORMAT);
+    assert_eq!(read_saved(as_v21.to_string().as_bytes()).unwrap_err(), "footprint format does not match its pad-stack template references");
+    let mut no_template = raw.clone();
+    for pad in no_template["pads"].as_array_mut().unwrap() {
+        pad.as_object_mut().unwrap().remove("pad_stack_template");
+    }
+    assert_eq!(read_saved(no_template.to_string().as_bytes()).unwrap_err(), "footprint format does not match its pad-stack template references");
+    let mut retired_v19 = raw;
+    retired_v19["format"] = json!("pcbcraft-footprint/19");
+    assert_eq!(read_saved(retired_v19.to_string().as_bytes()).unwrap_err(), "unsupported footprint format pcbcraft-footprint/19");
+
+    // 2. Authoring Session Action::Metadata sets assembly_label on a template-linked footprint and publishes cleanly.
+    let draft = DraftItem::edit_footprint(&base).unwrap();
+    let mut editor = AuthoringSession::new(draft, false).unwrap();
+    let rev = editor
+        .execute(
+            editor.revision(),
+            Action::Metadata {
+                name: base.name.clone(),
+                license: base.license.clone(),
+                source: base.source.reference.clone(),
+                reference_prefix: String::new(),
+                default_value: String::new(),
+                symbol_settings: None,
+                footprint_reference: None,
+                assembly_label: Some(Box::new(Some(label))),
+            },
+        )
+        .unwrap();
+    let edited_fp = editor.snapshot().footprint().unwrap();
+    assert_eq!(edited_fp.format, PAD_STACK_TEMPLATE_FORMAT);
+    assert_eq!(edited_fp.assembly_label, Some(label));
+    let exported = editor.snapshot().export_native().unwrap();
+    assert_eq!(exported["format"], json!(PAD_STACK_TEMPLATE_FORMAT));
+    assert_eq!(exported["assembly_label"]["rotation"], json!(90));
+
+    let mut session = Session::default();
+    let prepared = session
+        .execute(
+            PREPARE_PUBLICATION,
+            &json!({
+                "item": editor.snapshot(),
+                "documents": {
+                    "library.json": pad_stack_manifest(),
+                    "pad-stacks/c200h120-r1.json": c200h120_doc_rev(1, 1_200_000)
+                },
+                "base_revision": 1
+            }),
+        )
+        .unwrap();
+    let published_text = prepared["documents"].as_object().unwrap().values().next().unwrap().as_str().unwrap();
+    let published = read_saved(published_text.as_bytes()).unwrap();
+    assert_eq!(published.format, PAD_STACK_TEMPLATE_FORMAT);
+    assert_eq!(published.assembly_label, Some(label));
+    assert_eq!(published.pad_stack_template_refs().len(), 1);
+
+    // Unlinking all template pads while keeping custom assembly_label returns to format 21.
+    let linked_ids: Vec<u64> = editor
+        .snapshot()
+        .objects
+        .iter()
+        .filter_map(|(&id, p)| matches!(p, Primitive::Pad { pad } if pad.pad_stack_template.is_some()).then_some(id))
+        .collect();
+    editor.execute(rev, Action::UnlinkPadStackTemplate { objects: linked_ids }).unwrap();
+    let unlinked = editor.snapshot().footprint().unwrap();
+    assert_eq!(unlinked.format, CURRENT_FORMAT);
+    assert_eq!(unlinked.assembly_label, Some(label));
+
+    // Resetting assembly_label on a template-linked footprint keeps format 22 and omits assembly_label.
+    let draft2 = DraftItem::edit_footprint(&published).unwrap();
+    let mut editor2 = AuthoringSession::new(draft2, false).unwrap();
+    editor2
+        .execute(
+            editor2.revision(),
+            Action::Metadata {
+                name: published.name.clone(),
+                license: published.license.clone(),
+                source: published.source.reference.clone(),
+                reference_prefix: String::new(),
+                default_value: String::new(),
+                symbol_settings: None,
+                footprint_reference: None,
+                assembly_label: Some(Box::new(None)),
+            },
+        )
+        .unwrap();
+    let reset = editor2.snapshot().footprint().unwrap();
+    assert_eq!(reset.format, PAD_STACK_TEMPLATE_FORMAT);
+    assert_eq!(reset.assembly_label, None);
+}

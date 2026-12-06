@@ -470,13 +470,14 @@ validate those files; use `library.load_source` to validate the whole source.
 
 Every footprint format this build reads is accepted, including footprints with
 plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
-stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`), named pad-stack template
-references (`pcbcraft-footprint/19`) and assembly label settings (`pcbcraft-footprint/21`).
+stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`), assembly label
+settings (`pcbcraft-footprint/21`) and named pad-stack template references
+(`pcbcraft-footprint/22`).
 Format `pcbcraft-footprint/7` and later accept any supported mix of holes and optional orientation
 metadata; `pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must match their
-authored pad-stack fields, format 19 is used only when at least one pad carries
-`pad_stack_template`, and only `pcbcraft-footprint/21` accepts `assembly_label` (with optional
-per-layer pad stacks). Named pad-stack templates live in `pad-stacks/*.json`
+authored pad-stack fields, formats 21 and 22 accept `assembly_label` (with optional
+per-layer pad stacks and without legacy `opposite_copper`), and format 22 is used only when at
+least one pad carries `pad_stack_template`. Named pad-stack templates live in `pad-stacks/*.json`
 (`pcbcraft-pad-stack/1`) and are inspectable via `library.search` (`kind: "pad_stack"`),
 `library.resolve_pad_stack` and `library.where_used`. An older format must match the authored
 holes. Part documents and

@@ -543,6 +543,42 @@ class Footprint14CandidateTests(unittest.TestCase):
         result = self.check(document)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_format_22_composes_pad_stack_templates_with_assembly_label_and_format_21_rules(self):
+        """Format 22 extends format 21 with pad_stack_template, optional assembly_label/windows, and no opposite_copper."""
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        window = {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"},
+                  "offset": {"x_nm": -130000, "y_nm": 0}}
+        document["format"] = "pcbcraft-footprint/22"
+        document["pads"][0]["pad_stack_template"] = {"library": "padstack-demo", "id": "smd-0402", "revision": 1}
+        document["pads"][1]["pad_stack"] = {
+            "mounting_paste_openings": [window, dict(window, offset={"x_nm": 130000, "y_nm": 0})],
+        }
+        document["orientation"] = {"polarized": True, "pin_1": document["pads"][0]["number"], "zero": "ipc-7351"}
+        document["assembly_label"] = {
+            "position": {"x_nm": 200000, "y_nm": -100000},
+            "rotation": 90,
+            "size": {"height_nm": 800000, "stroke_width_nm": 120000},
+        }
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        # Format 21 forbids pad_stack_template.
+        self.assertNotEqual(self.check(dict(document, format="pcbcraft-footprint/21"), enable=False).returncode, 0)
+
+        # Format 22 requires at least one template-linked pad.
+        no_template = copy.deepcopy(document)
+        del no_template["pads"][0]["pad_stack_template"]
+        self.assertNotEqual(self.check(no_template, enable=False).returncode, 0)
+
+        # Format 22 forbids legacy opposite_copper on every pad (matching format 21).
+        legacy_opposite = copy.deepcopy(document)
+        legacy_opposite["pads"][1].pop("pad_stack", None)
+        legacy_opposite["pads"][1]["opposite_copper"] = {"width_nm": 300000, "height_nm": 300000, "rotation": 0, "shape": "rectangle"}
+        self.assertNotEqual(self.check(legacy_opposite, enable=False).returncode, 0)
+
+        # Invalid assembly_label is rejected under format 22.
+        self.assertNotEqual(self.check(dict(document, assembly_label={}), enable=False).returncode, 0)
+
     def test_candidate_rejects_invalid_bindings_and_manufacturing_intent(self):
         """Catch malformed layer, pad, asset and hole records before native adoption."""
         for edit, message in [

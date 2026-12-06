@@ -168,7 +168,8 @@ The [footprint format specification](footprint-schema.md) defines field ownershi
 reference defaults and overrides, coordinate transforms and compatibility, with
 machine-readable schemas for canonical definitions and physical placements.
 
-New exports and published revisions use `pcbcraft-footprint/21`, which supports
+New exports and published revisions use `pcbcraft-footprint/21` (or
+`pcbcraft-footprint/22` when any pad references a named pad-stack template), which supports
 all of the pad, hole and per-layer pad-stack types below, the extended geometry
 and records of the [format 14 contract](footprint-schema-v14.md), such as
 concave pads, non-plated slots and user-layer artwork, plus optional assembly
@@ -232,7 +233,7 @@ legacy definitions. These fields were introduced in `pcbcraft-footprint/1`. Old 
 will reject unknown fields/shapes rather than silently dropping them. Later
 authored fields take a new format instead: `pcbcraft-footprint/7` adds the optional
 [assembly orientation](footprint-schema.md#assembly-orientation) statement, and the earlier formats refuse it.
-`pcbcraft-footprint/21` retains orientation and adds optional [assembly label settings](footprint-schema.md#assembly-label).
+`pcbcraft-footprint/21` retains orientation and adds optional [assembly label settings](footprint-schema.md#assembly-label), and `pcbcraft-footprint/22` extends format 21 with named pad-stack template references.
 
 Placement supplies the built-in definition ID and an explicit `mapping` object
 from symbol terminal ID to one pad-number string or a nonempty list of pad-number

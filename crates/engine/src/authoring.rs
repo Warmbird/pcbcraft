@@ -1037,7 +1037,7 @@ impl Item {
             let definition = footprint::FootprintDefinition {
                 // Every non-template footprint the editor writes is a new revision in the current
                 // format, including a fork of a footprint saved in an earlier one. Footprints with
-                // named pad-stack templates use format 19. Existing files keep their format.
+                // named pad-stack templates use format 22. Existing files keep their format.
                 format: format.into(),
                 library: self.library.clone(),
                 id: self.id.clone(),

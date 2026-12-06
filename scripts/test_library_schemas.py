@@ -65,9 +65,10 @@ class LibrarySchemaTests(unittest.TestCase):
         polygon_pad_stack = {**record, "copper": "component_side", "shape": polygon_shape}
         self.assertTrue(validator.is_valid(polygon_pad_stack), "component_side polygon pad-stack template")
         self.assertFalse(validator.is_valid({**polygon_pad_stack, "corner_radius_nm": 1}), "polygon template forbids nonzero corner_radius_nm")
-        fp19_validator = self.checks[checker.FORMATS["pcbcraft-footprint/19"]]
-        fp19_record = {
-            "format": "pcbcraft-footprint/19",
+        self.assertNotIn("pcbcraft-footprint/19", checker.FORMATS)
+        fp22_validator = self.checks[checker.FORMATS["pcbcraft-footprint/22"]]
+        fp22_record = {
+            "format": "pcbcraft-footprint/22",
             "library": "padstack-demo",
             "id": "mixed-poly-template",
             "revision": 1,
@@ -97,9 +98,31 @@ class LibrarySchemaTests(unittest.TestCase):
             ],
             "graphics": [],
         }
-        self.assertTrue(fp19_validator.is_valid(fp19_record), "footprint/19 accepts polygon pads with template references")
+        self.assertTrue(fp22_validator.is_valid(fp22_record), "footprint/22 accepts polygon pads with template references")
+        custom_label = {
+            "position": {"x_nm": 300000, "y_nm": -200000},
+            "rotation": 90,
+            "size": {"height_nm": 800000, "stroke_width_nm": 120000},
+        }
+        self.assertTrue(
+            fp22_validator.is_valid({**fp22_record, "assembly_label": custom_label}),
+            "footprint/22 accepts template references alongside custom assembly_label",
+        )
+        for bad_label in ({}, {"rotation": 360}, {"text": "R1"}):
+            self.assertFalse(
+                fp22_validator.is_valid({**fp22_record, "assembly_label": bad_label}),
+                f"footprint/22 rejects invalid assembly_label {bad_label}",
+            )
+        with_opposite = copy.deepcopy(fp22_record)
+        with_opposite["pads"][1]["opposite_copper"] = {"width_nm": 1000000, "height_nm": 1000000, "rotation": 0, "shape": "rectangle"}
+        self.assertFalse(fp22_validator.is_valid(with_opposite), "footprint/22 forbids legacy opposite_copper on any pad")
+        without_template = copy.deepcopy(fp22_record)
+        del without_template["pads"][0]["pad_stack_template"]
+        self.assertFalse(fp22_validator.is_valid(without_template), "footprint/22 requires at least one pad_stack_template")
+        fp21_validator = self.checks[checker.FORMATS["pcbcraft-footprint/21"]]
+        self.assertFalse(fp21_validator.is_valid({**fp22_record, "format": "pcbcraft-footprint/21"}), "footprint/21 forbids pad_stack_template")
         fp10_validator = self.checks[checker.FORMATS["pcbcraft-footprint/10"]]
-        self.assertFalse(fp10_validator.is_valid({**fp19_record, "format": "pcbcraft-footprint/10"}), "footprint/10 forbids pad_stack_template")
+        self.assertFalse(fp10_validator.is_valid({**fp22_record, "format": "pcbcraft-footprint/10"}), "footprint/10 forbids pad_stack_template")
 
     def test_pad_stack_name_and_license_bounds_match_engine(self):
         validator = self.checks[checker.FORMATS["pcbcraft-pad-stack/1"]]

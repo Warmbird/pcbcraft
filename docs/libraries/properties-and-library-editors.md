@@ -163,7 +163,8 @@ value it replaced. **Reset assembly label** returns
 every setting to its default. The canvas previews `REF` at the resolved
 position, rotation and size on the fabrication layer. The settings are an
 optional record: changing them leaves the authoring format unchanged, and
-exports write [`pcbcraft-footprint/21`](footprint-schema.md#assembly-label).
+exports write [`pcbcraft-footprint/21`](footprint-schema.md#assembly-label)
+(or `pcbcraft-footprint/22` when any pad references a named pad-stack template).
 Live MCP sets them with the `app.library_edit` `metadata` action's optional
 `assembly_label` member. Omitting it keeps the current settings, while `null`
 or `{}` resets them to the defaults. An object sets the settings with the members
@@ -237,7 +238,8 @@ confirm a durable editor save, so they retain the unsaved state.
 
 Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
-[`pcbcraft-footprint/21`](footprint-schema.md) for footprints, including after
+[`pcbcraft-footprint/21`](footprint-schema.md) for non-template footprints (or
+`pcbcraft-footprint/22` when any pad references a named pad-stack template), including after
 optional records are removed. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
