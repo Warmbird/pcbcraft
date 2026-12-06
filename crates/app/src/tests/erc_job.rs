@@ -4,6 +4,15 @@
 use super::*;
 use pcbcraft_engine::erc;
 
+/// Click a visible button in one frame, as a native click arrives, so an in-flight two-step
+/// incremental ERC job cannot finish during the harness's separate hover frame before press.
+fn step_click(h: &mut Harness<'_, PcbApp>, label: &str) {
+    let at = h.get_by_label(label).rect().center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([egui::Event::PointerMoved(at), button(true), button(false)]);
+    h.step();
+}
+
 /// A schematic of `parts` resistors on a grid, each with one pin wired to an open end, built
 /// through the shared commands: two findings per part.
 fn large_editor(parts: usize) -> Harness<'static, PcbApp> {
@@ -103,8 +112,7 @@ fn close_button_cancels_rerun_keeps_previous_report_and_clears_notice_on_close()
     assert!(h.get_by_label("Run again").accesskit_node().is_disabled());
     assert!(h.get_by_label("Show R1 pin 2").accesskit_node().is_disabled(), "row actions wait for the run to finish");
 
-    h.get_by_label("Close").click();
-    h.step();
+    step_click(&mut h, "Close");
     assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "first Close cancels instead of closing");
     assert_eq!(h.state().erc.pending(), None);
     h.run();

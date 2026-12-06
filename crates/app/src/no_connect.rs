@@ -400,6 +400,9 @@ impl PcbApp {
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
         let pending = self.erc.pending();
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
+            if ui.is_sizing_pass() {
+                ctx.request_discard("erc dialog sizing pass");
+            }
             if let Some(revision) = pending {
                 let progress = self.erc.progress();
                 ui.label(shell::dim(match progress {
@@ -469,6 +472,21 @@ impl PcbApp {
                 rerun = controls::named_button(ui, input.is_some() && pending.is_none(), "Run again", "erc_report:run_again").clicked();
                 close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
+            // Modal centering uses the previous pass's measured size; settle height changes
+            // (such as the checking status line appearing or clearing) in the same frame.
+            let height = ui.min_rect().height();
+            let height_id = ui.make_persistent_id("erc_dialog_height");
+            let previous = ui.data(|data| data.get_temp::<f32>(height_id));
+            ui.data_mut(|data| data.insert_temp(height_id, height));
+            if !ui.is_sizing_pass()
+                && !close
+                && !rerun
+                && navigate.is_none()
+                && remove.is_none()
+                && previous.is_some_and(|previous| (previous - height).abs() >= 1.0)
+            {
+                ctx.request_discard("erc dialog height changed");
+            }
         });
         if pending.is_some() && (close || closing) {
             // The first Close or Escape stops the run; the dialog stays to say so.
