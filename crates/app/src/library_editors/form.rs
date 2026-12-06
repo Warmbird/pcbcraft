@@ -918,7 +918,7 @@ mod assembly_label_form_tests {
         let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
         session.execute(session.revision(), Action::Delete { objects: vec![1, 2, 3] }).unwrap();
         let pad = |number: &str, x_nm: i64, width_nm: i64| Primitive::Pad {
-            pad: RectPad {
+            pad: Box::new(RectPad {
                 number: number.into(),
                 center: Point { x_nm, y_nm: 0 },
                 width_nm,
@@ -932,8 +932,9 @@ mod assembly_label_form_tests {
                 machining: Vec::new(),
                 opposite_copper: None,
                 pad_stack: None,
+                pad_stack_template: None,
                 process: None,
-            },
+            }),
         };
         session.execute(session.revision(), Action::Insert { primitive: pad("1", 99_000_000, 200_000) }).unwrap();
         session.execute(session.revision(), Action::Insert { primitive: pad("2", 100_000_000, 10_000_000) }).unwrap();
