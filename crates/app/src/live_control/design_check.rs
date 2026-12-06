@@ -183,6 +183,7 @@ mod tests {
                 body: json!({"method":method,"params":args}),
                 deadline: Instant::now() + Duration::from_secs(2),
                 reply,
+                session_id: 42,
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: Arc::new(RequestAuthority::default()),
             };

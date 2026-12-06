@@ -805,7 +805,8 @@ to see the accepted parameters. Pass those inspected values to `execute`:
 Replace the symbol ID placeholder and example revision `1` with the values from
 inspection. Keep the revision as a JSON number, without quotes.
 In the live editor the resistor and attached wire move, the project becomes
-unsaved, and GUI **Undo**/**Redo** use the same history. Inspect after each step
+unsaved, and GUI **Undo**/**Redo** use the same history. Open **File → Undo
+History** to see the latest edit and its MCP session label. Inspect after each step
 to verify the result. If another edit changed the revision, inspect again before
 retrying. The live editor runs the same project commands as a headless session.
 For a long board design check, the [design check job](mcp.md#design-check-progress-and-cancellation)
