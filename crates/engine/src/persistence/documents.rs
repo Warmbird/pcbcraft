@@ -1214,7 +1214,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (!supports_via_protection && has_via_protection) || (board.format == VIA_PROTECTION_BOARD_FORMAT && !has_via_protection) {
-        return Err("board.json: via protection requires board format 68, and format 68 requires a via protection or board default".into());
+        return Err("board.json: via protection requires board format 68 or later, and format 68 requires a via protection or board default".into());
     }
     let supports_windowed_paste = supports_via_protection || board.format == WINDOWED_PASTE_BOARD_FORMAT;
     let has_windowed_paste =
@@ -3863,9 +3863,10 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Via protection needs the newest header and a
-/// windowed pad override the one before it, so placement facts are always read; metered writers supply them from their existing
-/// footprint pass.
+/// header needs keeps its earlier format and bytes. A pinned fabrication profile selects the
+/// newest header directly before consulting placement facts; otherwise placement facts are read
+/// (metered writers supply them from their existing footprint pass) alongside via protection and
+/// the remaining board record checks.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     if board.fabrication_profile.is_some() {
         return FABRICATION_PROFILE_BOARD_FORMAT;
