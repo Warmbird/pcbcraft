@@ -1574,7 +1574,7 @@ fn shared_net_findings_share_max_findings_bound_and_deterministic_order() {
     assert_eq!(dp.findings.len() + dp.polarity_findings.len() + dp.shared_net_findings.len(), MAX_FINDINGS);
     assert_eq!(dp.total_findings, (MAX_FINDINGS - 2) + 5);
     assert!(dp.truncated);
-    let mut expected_nets = vec![usb.positive, sh0, sh1, sh2, sh3];
+    let mut expected_nets = [usb.positive, sh0, sh1, sh2, sh3];
     expected_nets.sort();
     assert_eq!(dp.shared_net_findings.iter().map(|f| f.net).collect::<Vec<_>>(), expected_nets[..2]);
 
