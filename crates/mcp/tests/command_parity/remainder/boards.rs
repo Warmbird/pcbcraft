@@ -16,11 +16,16 @@ pub(super) fn profile_fixture() -> Session {
 /// Match each fresh layer, dielectric and stack identity by its authored role in the setup.
 fn new_setup(before: &Value, after: &Value) -> Value {
     let setup = &after["project"]["board"]["setup"];
+    let outline_before = before["project"]["boards"][0]["layers"][0]["id"].as_str().unwrap();
     let mut layers = setup["layers"].as_array().unwrap().iter().collect::<Vec<_>>();
     layers.sort_by_key(|layer| layer["name"].as_str().unwrap());
     let mut ids = FreshIds::new(before);
     for layer in layers {
-        ids.bind(&layer["id"]);
+        if layer["purpose"] == "outline" {
+            assert_eq!(layer["id"], outline_before);
+        } else {
+            ids.bind(&layer["id"]);
+        }
     }
     ids.bind(&setup["stackup"]["id"]);
     for stratum in setup["stackup"]["strata"].as_array().unwrap() {
@@ -97,6 +102,7 @@ pub(super) fn run(cases: &mut Cases) {
         let outline = &board["layers"][0];
         assert_eq!(outline["purpose"], "outline");
         assert_eq!(outline["name"], "Board Outline");
+        assert_eq!(after["next"]["command"], "pcb.initialize_board_setup");
         ids.bind(&outline["id"]);
         ids.canonical(after)
     });

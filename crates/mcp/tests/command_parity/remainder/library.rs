@@ -1,4 +1,4 @@
-use super::{Cases, Pair, Session, Value, exact, json, project, seed};
+use super::{Cases, Pair, Session, Value, exact, json, new_objects, project, seed};
 
 /// Existing synthetic native documents exercise the same validation and resolution as a client.
 fn source() -> Value {
@@ -81,7 +81,7 @@ pub(super) fn run(cases: &mut Cases) {
     let mut request = placement.clone();
     request["expected_revision"] = before["revision"].clone();
     let reply = super::execute(&mut pair, "schematic.place_part", [&request, &request]);
-    let placed = super::check_edit(&mut pair, &before, "schematic.place_part", reply, exact);
+    let placed = super::check_edit(&mut pair, &before, "schematic.place_part", reply, new_objects);
     assert_eq!(placed["project"]["components"][0]["part"]["manufacturer"]["mpn"], "TEST-R100M-0603");
     cases.record("schematic.place_part");
 
@@ -104,8 +104,12 @@ pub(super) fn run(cases: &mut Cases) {
         "definition_digest":found[0]["digest"],"unit":"b","x_nm":25_400_000,"y_nm":0}),
     );
     let component = &first["project"]["schematic"]["symbols"][1]["component_id"];
-    let second =
-        cases.edit(&s, "schematic.place_unit", json!({"component":component,"unit":"a","x_nm":50_800_000,"y_nm":0,"expected_revision":null}), exact);
+    let second = cases.edit(
+        &s,
+        "schematic.place_unit",
+        json!({"component":component,"unit":"a","x_nm":50_800_000,"y_nm":0,"expected_revision":null}),
+        new_objects,
+    );
     assert_eq!(second["project"]["components"].as_array().unwrap().len(), 2);
     assert_eq!(second["project"]["schematic"]["symbols"][2]["component_id"], *component);
 }

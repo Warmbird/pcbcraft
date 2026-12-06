@@ -283,6 +283,17 @@ fn paged_inspection_live_and_headless_parity() {
     let live_tracks = call_editor(&mut live, &json!({"method":"project.inspect_page","params":{"kind":"track"}})).unwrap();
     assert_eq!(headless_tracks, live_tracks);
     assert_eq!(headless_tracks["board"], board["id"]);
-    assert_eq!(headless_tracks["items"], before["project"]["boards"][0]["tracks"]);
+    let mut expected_tracks = before["project"]["boards"][0]["tracks"].clone();
+    for track in expected_tracks.as_array_mut().unwrap() {
+        let track = track.as_object_mut().unwrap();
+        assert_eq!(
+            (&track["net"], &track["net_id"], &track["net_status"], &track["connected_to_pad"]),
+            (&Value::Null, &Value::Null, &json!("none"), &json!(false))
+        );
+        for derived in ["net", "net_id", "net_status", "connected_to_pad"] {
+            track.remove(derived);
+        }
+    }
+    assert_eq!(headless_tracks["items"], expected_tracks);
     assert_eq!(before, headless.call("project.inspect", json!({})).unwrap());
 }

@@ -13,11 +13,13 @@ use pcbcraft_chrome::menu::{MenuIcon, MenuItem};
 use pcbcraft_engine::Session;
 use pcbcraft_storage::command_recording::{Capture, Recording};
 
+type SaveJob = (Weak<Recording>, Receiver<Result<bool, String>>);
+
 #[derive(Debug, Default)]
 pub(super) struct Recorder {
     capture: Option<Arc<Capture>>,
     pending: Option<Arc<Recording>>,
-    job: Option<(Weak<Recording>, Receiver<Result<bool, String>>)>,
+    job: Option<SaveJob>,
 }
 
 impl Recorder {
@@ -72,7 +74,7 @@ impl Recorder {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("The command recording save stopped unexpectedly.".into()),
         };
-        let Some((saving, _)) = self.job.take() else { return None };
+        let (saving, _) = self.job.take()?;
         match result {
             Ok(true) => {
                 if saving.upgrade().is_some_and(|saved| self.pending.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, &saved))) {
