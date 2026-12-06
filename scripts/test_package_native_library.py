@@ -30,6 +30,22 @@ class PackageNativeLibraryTests(unittest.TestCase):
                 self.assertEqual(bundle["format"], "pcbcraft-library-bundle/1")
                 self.assertEqual(bundle["documents"], documents)
 
+    def test_pad_stacks_are_packaged_with_footprints(self):
+        """Named pad-stack templates under pad-stacks/ travel in the bundle with footprints."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            documents = {
+                "library.json": '{"format":"pcbcraft-library/1"}\n',
+                "footprints/r0603.json": '{"format":"pcbcraft-footprint/19"}\n',
+                "pad-stacks/smd-0603.r1.json": '{"format":"pcbcraft-pad-stack/1"}\n',
+            }
+            for path, text in documents.items():
+                (root / path).parent.mkdir(exist_ok=True)
+                (root / path).write_bytes(text.encode("utf-8"))
+            bundle = json.loads(packager.bundle(root))
+            self.assertEqual(bundle["format"], "pcbcraft-library-bundle/1")
+            self.assertEqual(bundle["documents"], documents)
+
     def test_assertion_filenames_match_native_bundle_path_limits(self):
         """Use the actual packager at the UTF-8 byte boundary and reject a hidden assertion."""
         with tempfile.TemporaryDirectory() as temporary:

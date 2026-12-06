@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 
 # Flat native directories, including publisher lifecycle assertions, in the source loader's order.
-DIRECTORIES = ("symbols", "footprints", "categories", "parts", "manufacturer-parts", "lifecycle-assertions")
+DIRECTORIES = ("symbols", "footprints", "pad-stacks", "categories", "parts", "manufacturer-parts", "lifecycle-assertions")
 
 
 def is_document_name(name: str) -> bool:
