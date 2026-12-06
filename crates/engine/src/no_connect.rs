@@ -337,7 +337,13 @@ impl CheckJob {
             .sheets
             .iter()
             .map(|sheet| {
-                sheet.wires.len() + sheet.net_labels.len() + sheet.symbols.len() + sheet.labels.len() + sheet.subsheets.len() + sheet.junctions.len() + 1
+                sheet.wires.len()
+                    + sheet.net_labels.len()
+                    + sheet.symbols.len()
+                    + sheet.labels.len()
+                    + sheet.subsheets.len()
+                    + sheet.junctions.len()
+                    + 1
             })
             .sum();
         let total = (if cold { sheet_work } else { 0 }) + sheet_work + project.components.len() + wire_end_work;
