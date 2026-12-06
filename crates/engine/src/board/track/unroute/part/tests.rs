@@ -1020,22 +1020,25 @@ fn unroute_part_assigned_via_builds_net_graph_cooperatively() {
     session.apply(SET_VIA_NET, &json!({"vias":[anchor_via],"target":target,"expected_revision":session.revision()})).unwrap();
 
     // Verify cooperative intent memberships match synchronous `accepted_net_memberships` exactly.
-    let project = session.project().unwrap();
-    let expected_intent = project.accepted_net_memberships();
-    let accepted = project.board.baseline.as_ref().map(|b| b.terminal_net_index());
-    let mut intent_future = Box::pin(project.board_intent_memberships_cooperative(accepted.as_ref()));
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut intent_steps = 0usize;
-    let cooperative_intent = loop {
-        match intent_future.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(memberships) => break memberships,
-            std::task::Poll::Pending => intent_steps += 1,
-        }
+    let intent_steps = {
+        let project = session.project().unwrap();
+        let expected_intent = project.accepted_net_memberships();
+        let accepted = project.board.baseline.as_ref().map(|b| b.terminal_net_index());
+        let mut intent_future = Box::pin(project.board_intent_memberships_cooperative(accepted.as_ref()));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut intent_steps = 0usize;
+        let cooperative_intent = loop {
+            match intent_future.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(memberships) => break memberships,
+                std::task::Poll::Pending => intent_steps += 1,
+            }
+        };
+        assert_eq!(cooperative_intent.ids, expected_intent.ids);
+        assert_eq!(cooperative_intent.names, expected_intent.names);
+        let symbols = project.symbols().len();
+        assert!(intent_steps > symbols * 2, "cooperative net intent must yield across GraphBuilder and anchors: {intent_steps} <= {}", symbols * 2);
+        intent_steps
     };
-    assert_eq!(cooperative_intent.ids, expected_intent.ids);
-    assert_eq!(cooperative_intent.names, expected_intent.names);
-    let symbols = project.symbols().len();
-    assert!(intent_steps > symbols * 2, "cooperative net intent must yield across GraphBuilder and anchors: {intent_steps} <= {}", symbols * 2);
 
     args["expected_revision"] = json!(session.revision());
     args["dry_run"] = json!(true);
@@ -1216,20 +1219,17 @@ fn unroute_part_net_tie_validation_is_cooperative_and_rejects_unauthorized_conta
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
 
-    // Subcase B: another footprint on the same net feeds the bridge-touching track, while an
-    // unrelated footprint's arm is unrouted -> succeeds cooperatively with zero whole-board builds.
+    // Subcase B: an unrelated footprint's arm on the same net-tie board is unrouted while
+    // `tie_fp`'s bridge remains fed by `lead` -> succeeds cooperatively with zero whole-board builds.
     let second_fp = view(&session).footprint_ids().into_iter().nth(1).unwrap();
     let second_pad = view(&session).footprint(&second_fp).unwrap().pads.iter().find(|p| p.net.as_deref() == Some("ACCEPTED")).unwrap().center;
     let third_fp = view(&session).footprint_ids().into_iter().nth(2).unwrap();
     let third_pad = view(&session).footprint(&third_fp).unwrap().pads.iter().find(|p| p.net.as_deref() == Some("ACCEPTED")).unwrap().center;
-    let rail_y = second_pad.y_nm + 4_000_000;
-    route(&mut session, layer, &[second_pad, point(second_pad.x_nm, rail_y), point(third_pad.x_nm, rail_y), third_pad]).unwrap();
     let retained_before = view(&session).tracks().to_vec();
-    let arm_tip_y = third_pad.y_nm + 6_000_000;
-    route(&mut session, layer, &[third_pad, point(third_pad.x_nm, arm_tip_y), point(second_pad.x_nm, arm_tip_y)]).unwrap();
-    let stub_tracks: Vec<_> = view(&session).tracks().iter().filter(|t| !retained_before.contains(t)).map(|t| t.id).collect();
-    // Lock the bridge feeder so only `third_fp`'s arm on the third_pad side is removed while
-    // `lead` keeps feeding the bridge.
+    let rail_y = second_pad.y_nm.max(third_pad.y_nm) + 4_000_000;
+    route(&mut session, layer, &[second_pad, point(second_pad.x_nm, rail_y), point(third_pad.x_nm, rail_y), third_pad]).unwrap();
+    let arm_tracks: Vec<_> = view(&session).tracks().iter().filter(|t| !retained_before.contains(t)).map(|t| t.id).collect();
+    assert_eq!(arm_tracks.len(), 3);
     let before_bytes = encode_documents(session.snapshot().unwrap()).unwrap();
     let mut safe_args = json!({"board":board,"footprint":third_fp,"expected_revision":session.revision(),"dry_run":true});
     WHOLE_BOARD_ISLANDS.set(0);
@@ -1250,8 +1250,8 @@ fn unroute_part_net_tie_validation_is_cooperative_and_rejects_unauthorized_conta
     let (_, preview) = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
     let preview = preview.unwrap();
     let removed_tracks = preview["removed_by_net"][0]["tracks"].as_array().unwrap();
-    assert!(!removed_tracks.is_empty());
-    assert!(stub_tracks.iter().all(|id| removed_tracks.contains(&json!(id))));
+    assert_eq!(removed_tracks.len(), arm_tracks.len());
+    assert!(arm_tracks.iter().all(|id| removed_tracks.contains(&json!(id))));
     safe_args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_PART, &safe_args).unwrap();
     assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
@@ -1299,8 +1299,10 @@ fn unroute_part_supports_internal_jumper_group_pads() {
             b.assignments.get_mut(&comp).unwrap().mapping.remove("2");
         }
         for fp in &mut b.footprints {
-            if fp.id == right_fp.id || fp.id == other_fp.id {
-                fp.mapping.remove("2");
+            if (fp.id == right_fp.id || fp.id == other_fp.id)
+                && let Some(mapping) = &mut fp.mapping
+            {
+                mapping.remove("2");
             }
         }
         // Attach a jumper group ["1", "2"] to `right`'s definition (no overrides/padstacks/pad copper).
@@ -1319,8 +1321,7 @@ fn unroute_part_supports_internal_jumper_group_pads() {
     };
     let left_p1 = pad_center(&session, &left.1, "1");
     let right_p2 = pad_center(&session, &right.1, "2");
-    let mid = Point { x_nm: (left_p1.x_nm + right_p2.x_nm) / 2, y_nm: right_p2.y_nm };
-    route(&mut session, layers[0], &[left_p1, Point { x_nm: left_p1.x_nm, y_nm: mid.y_nm }, mid, right_p2]).unwrap();
+    route(&mut session, layers[0], &[left_p1, Point { x_nm: 0, y_nm: left_p1.y_nm }, Point { x_nm: 0, y_nm: right_p2.y_nm }, right_p2]).unwrap();
     let expected_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
     assert_eq!(expected_tracks.len(), 3);
 
@@ -1353,9 +1354,9 @@ fn unroute_part_supports_internal_jumper_group_pads() {
         .apply(SET_PAD_PROPERTIES, &json!({"footprint":right.1,"pad":"2","properties":props,"expected_revision":session.revision()}))
         .unwrap();
     session.apply(DELETE_TRACKS, &json!({"board":board,"tracks":expected_tracks,"expected_revision":session.revision()})).unwrap();
-    route(&mut session, layers[1], &[left_p1, Point { x_nm: left_p1.x_nm, y_nm: right_p2.y_nm }, right_p2]).unwrap();
+    route(&mut session, layers[1], &[left_p1, Point { x_nm: 0, y_nm: left_p1.y_nm }, Point { x_nm: 0, y_nm: right_p2.y_nm }, right_p2]).unwrap();
     let back_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
-    assert_eq!(back_tracks.len(), 2);
+    assert_eq!(back_tracks.len(), 3);
     let before_b = encode_documents(session.snapshot().unwrap()).unwrap();
     args["expected_revision"] = json!(session.revision());
     args["dry_run"] = json!(true);
@@ -1398,8 +1399,10 @@ fn unroute_part_supports_internal_jumper_group_pads() {
         let neighbor_fp = b.footprints().iter().find(|f| format!("footprint-{}", f.id) == neighbor.1).unwrap().clone();
         b.assignments.get_mut(&neighbor_fp.component).unwrap().mapping.remove("2");
         for fp in &mut b.footprints {
-            if fp.id == neighbor_fp.id {
-                fp.mapping.remove("2");
+            if fp.id == neighbor_fp.id
+                && let Some(mapping) = &mut fp.mapping
+            {
+                mapping.remove("2");
             }
         }
         let key = neighbor_fp.key().unwrap();
@@ -1413,22 +1416,24 @@ fn unroute_part_supports_internal_jumper_group_pads() {
     let neighbor_p2 = pad_center(&session, &neighbor.1, "2");
     let left_p3 = pad_center(&session, &left.1, "3");
     let right_p3 = pad_center(&session, &right.1, "3");
-    // Route Net A from left.1 to right.1, and tap a shorting track to neighbor's unmapped jumper pad "2" (Net C).
-    let tap = Point { x_nm: neighbor_p2.x_nm, y_nm: left_p1.y_nm };
+    // Route Net A from left.1 to right.1, and tap a shorting track around to neighbor's unmapped
+    // jumper pad "2" (Net C) from the side so it does not pass through neighbor's pad "1".
+    let tap = Point { x_nm: 5_000_000, y_nm: left_p1.y_nm };
+    let elbow = Point { x_nm: 5_000_000, y_nm: neighbor_p2.y_nm };
     route(&mut session, layers[0], &[left_p1, right_p1]).unwrap();
-    // Inject the shorting track directly into the board snapshot (routing command refuses shorts).
+    // Inject the shorting segments directly into the board snapshot (routing command refuses shorts).
     let mut project = session.snapshot().unwrap().as_ref().clone();
     let width_nm = view(&session).tracks()[0].width_nm;
-    let short_track = Track { id: Uuid::from_u128(0xc0ff), locked: false, layer: layers[0], width_nm, start: tap, end: neighbor_p2 };
     let b = Arc::make_mut(&mut project.board);
-    b.tracks.push(short_track.clone());
+    b.tracks.push(Track { id: Uuid::from_u128(0xc0ff), locked: false, layer: layers[0], width_nm, start: tap, end: elbow });
+    b.tracks.push(Track { id: Uuid::from_u128(0xc100), locked: false, layer: layers[0], width_nm, start: elbow, end: neighbor_p2 });
     b.tracks.sort_by_key(|t| t.id);
     session.open_snapshot(Arc::new(project));
     // Route valid Net B from left.3 to right.3 on Back layer.
     route(&mut session, layers[1], &[left_p3, right_p3]).unwrap();
     let net_b_track = view(&session).tracks().iter().find(|t| t.layer == layers[1]).unwrap().id;
     let retained: Vec<_> = view(&session).tracks().iter().filter(|t| t.id != net_b_track).cloned().collect();
-    assert_eq!(retained.len(), 2);
+    assert_eq!(retained.len(), 3);
 
     let mut args = json!({"board":board,"footprint":right.1,"expected_revision":session.revision(),"dry_run":true});
     let preview = session.execute(UNROUTE_PART, &args).unwrap();

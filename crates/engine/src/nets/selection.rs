@@ -259,7 +259,7 @@ impl Project {
             let mut electrical_net = None;
             for anchor in anchors {
                 yield_unit().await;
-                let mut electrical_for_anchor = || endpoint(self, anchor).and_then(|end| electrical.net_index_for_endpoint(end));
+                let electrical_for_anchor = || endpoint(self, anchor).and_then(|end| electrical.net_index_for_endpoint(end));
                 let first_lookup = if electrical_net.is_none() {
                     let found = electrical_for_anchor();
                     electrical_net = found;
