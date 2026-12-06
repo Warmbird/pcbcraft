@@ -1,7 +1,7 @@
 //! Session-owned authority for bounded, nonpersistent board-update previews.
 
 use super::{
-    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_selected_candidate, preview,
+    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_selected_candidate, preview_for_board,
     selection::Selection,
 };
 use crate::{CommandError, Project, Session};
@@ -53,7 +53,8 @@ pub struct BoardUpdatePreview<'a> {
     pub changes: &'a Preview,
     /// Choices aligned with component changes, removed nets and added nets, in that order.
     pub change_choices: &'a [ChangeChoice],
-    /// True when blockers are empty, including a no-op. Views use `changes.is_noop()`
+    /// True when no package choice or placed-pad override blocks the update,
+    /// including a no-op. Views use `changes.is_noop()`
     /// separately when displaying whether there is anything to accept.
     pub can_apply: bool,
     #[serde(rename = "component_details")]
@@ -169,7 +170,7 @@ impl Session {
             ));
         };
         let proposed = Baseline::proposed(&snapshot, &Baseline::current_choices(&snapshot), source).map_err(CommandError::InvalidParams)?;
-        let changes = preview(&accepted, &proposed).map_err(CommandError::InvalidParams)?;
+        let changes = preview_for_board(&snapshot.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
         let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
         let plan = CachedPlan {
             token: crate::fresh_id()?,
@@ -217,8 +218,8 @@ impl Session {
                 }
             }
         } else {
-            if !plan.changes.blockers.is_empty() {
-                return Err(CommandError::Unavailable("resolve the preview's board update blockers and preview again".into()));
+            if let Some(blocker) = plan.changes.blockers.first() {
+                return Err(CommandError::Unavailable(blocker.refusal("resolve the preview's board update blockers and preview again")));
             }
             if plan.changes.is_noop() {
                 self.update_plan = None;
