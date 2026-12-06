@@ -30,10 +30,11 @@ The dialog has an Options section above one scrollable **Changes to Be Applied**
 report. Errors, warnings, actions and infos have independent Show filters;
 unfiltered totals remain visible even when errors are hidden. Uncheck a change
 to leave it for the next review. Rows that would leave invalid connections or
-mappings if separated share a checkbox choice. Missing packages skip the
-affected changes without blocking independent checked changes. A checked removal
-of a locked footprint refuses the whole update and names the footprint; uncheck
-it to apply the rest. A package replacement keeps the footprint's lock.
+mappings if separated share a checkbox choice. Missing packages and pad-override
+conflicts skip the affected changes without blocking independent checked changes;
+**Update PCB** stays enabled while at least one unblocked change remains checked.
+A checked removal of a locked footprint refuses the whole update and names the
+footprint; uncheck it to apply the rest. A package replacement keeps the footprint's lock.
 Missing-package errors provide **Assign footprint**. To highlight affected parts
 without changing the plan, use **Reveal affected parts** on a selectable row or
 activate the message on other rows. **Copy report** copies the complete report,
@@ -90,7 +91,7 @@ Ordinary project inspection includes a smaller cached-preview summary.
 `change_choices` parallels `changes.components`, then `changes.removed_nets`, then
 `changes.added_nets`. Each entry has a positive `id` valid only within this plan;
 rows with the same ID are one choice. A `blocked_by` component ID links to a
-blocker in the report, such as a missing package.
+blocker in the report, such as a missing package or pad-override conflict.
 Nets compare by membership, authored names, origin and the name the board shows.
 A baseline saved before `/4` shows each net under its smallest authored name, so a
 named net whose membership is unchanged is not proposed again after reopening.
@@ -121,10 +122,14 @@ net names or origins before selecting individual changes again. For MCP, omit
 Update PCB keeps a placed-pad override when a newer revision of the same
 footprint leaves the pad definition, its terminal assignment, and footprint
 process defaults unchanged. The preview lists overrides that cannot carry
-forward and disables **Update PCB**. Reset the listed overrides in **Pad Properties**
-and preview again. MCP clients receive the same conflicts in
-`changes.blockers` as `pad_override_conflict` entries with the component and
-footprint IDs and the affected pad numbers.
+forward as blockers, marks only the affected component's choice group as
+blocked, and skips it during selective Apply while keeping **Update PCB**
+enabled for any independent checked changes; **Update PCB** is disabled only
+when no unblocked checked choices remain, and a full `pcb.apply_update` without
+`exclude_changes` is refused. Reset the listed overrides in **Pad Properties**
+and preview again to apply the affected replacement. MCP clients receive the
+same conflicts in `changes.blockers` as `pad_override_conflict` entries with the
+component and footprint IDs and the affected pad numbers.
 
 `pcb.cancel_update` takes `plan_token` and revokes only that runtime preview.
 There is one cached plan per session. A new preview replaces its predecessor;
@@ -185,8 +190,10 @@ and undoable; accepted history and its package assets remain until reconciled.
 
 ## Reveal parts from the review
 
-Activate a change message to highlight its affected symbols and existing
-footprints in open editors without selecting them for editing. Connection
+Use **Reveal affected parts** on a selectable change row, or activate the
+message on non-selectable rows, to highlight the affected symbols and existing
+footprints in open editors without selecting them for editing; clicking a
+selectable change row's text toggles its checkbox instead. Connection
 messages reveal the parts at their ends, not the net itself. A proposed
 addition has no board geometry before it is placed. Another schematic pane
 can reveal the owning sheet; the pane that opened the review stays on its
