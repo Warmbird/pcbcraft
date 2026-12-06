@@ -535,7 +535,9 @@ impl Edit {
                 seen.insert(key, (path, wire.ordinal));
             }
         }
-        Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|w| !remove.contains(&w.ordinal));
+        if !remove.is_empty() {
+            Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|w| !remove.contains(&w.ordinal));
+        }
         Ok(())
     }
 

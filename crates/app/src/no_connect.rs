@@ -289,8 +289,13 @@ pub(super) fn paint_erc_markers(
             tip_rect = to_global * tip_rect;
         }
         egui::Tooltip::always_open(ui.ctx().clone(), canvas.layer_id, canvas.id, egui::PopupAnchor::ParentRect(tip_rect)).show(|ui| {
-            ui.set_max_width(ui.spacing().tooltip_width);
-            ui.add(egui::Label::new(tip_label));
+            let max_width = ui.spacing().tooltip_width;
+            ui.set_max_width(max_width);
+            let color = ui.visuals().text_color();
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let galley = ui.painter().layout(tip_label, font, color, max_width);
+            let (_, rect) = ui.allocate_space(galley.size());
+            ui.painter().galley(rect.min, galley, color);
         });
     }
 }

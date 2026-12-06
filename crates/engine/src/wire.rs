@@ -177,8 +177,12 @@ impl Project {
                 _ => None,
             })
             .collect();
-        Arc::make_mut(&mut self.sheet_mut().junctions).retain(|id, _| used.contains(id));
-        Arc::make_mut(&mut self.sheet_mut().no_connect_ends).retain(|id| used.contains(id));
+        if self.junctions.keys().any(|id| !used.contains(id)) {
+            Arc::make_mut(&mut self.sheet_mut().junctions).retain(|id, _| used.contains(id));
+        }
+        if self.no_connect_ends.iter().any(|id| !used.contains(id)) {
+            Arc::make_mut(&mut self.sheet_mut().no_connect_ends).retain(|id| used.contains(id));
+        }
     }
 }
 

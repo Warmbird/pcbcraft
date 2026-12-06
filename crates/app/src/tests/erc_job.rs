@@ -22,7 +22,7 @@ fn large_editor(parts: usize) -> Harness<'static, PcbApp> {
         app.run(pcbcraft_engine::DRAW_WIRE, &json!({"from":pin.inspect(),"to":to,"bends":[],"expected_revision":app.session.revision()}));
         assert!(app.message.is_none(), "{:?}", app.message);
     }
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     h
 }
@@ -36,6 +36,14 @@ fn erc_job_cancels_on_escape_discards_on_edit_and_matches_the_command() {
     let mut h = large_editor(300);
     let before = h.state().session.snapshot().unwrap();
     let revision = h.state().session.revision();
+
+    // Size the modal once before starting the single-frame run so egui's initial Area sizing
+    // pass (which is invisible and emits no AccessKit nodes) does not hide the first checking frame.
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.run();
+    h.state_mut().dialog = Dialog::None;
+    h.run();
 
     h.state_mut().run_erc();
     assert_eq!(h.state().erc.pending(), Some(revision), "the run is captured, not evaluated, on the input path");
@@ -105,7 +113,15 @@ fn close_button_cancels_rerun_keeps_previous_report_and_clears_notice_on_close()
     assert!(h.get_by_label("Run again").accesskit_node().is_disabled());
     assert!(h.get_by_label("Show R1 pin 2").accesskit_node().is_disabled(), "row actions wait for the run to finish");
 
-    h.get_by_label("Close").click();
+    // Deliver hover, press and release in one frame as a native click arrives; `Node::click()`
+    // + `step()` splits them across three frames, letting the two-step incremental job finish
+    // on the hover frame before the button press lands.
+    let close = h.get_by_label("Close").rect().center();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(close),
+        egui::Event::PointerButton { pos: close, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        egui::Event::PointerButton { pos: close, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+    ]);
     h.step();
     assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "first Close cancels instead of closing");
     assert_eq!(h.state().erc.pending(), None);
@@ -146,7 +162,7 @@ fn live_editor() -> Harness<'static, PcbApp> {
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     h
 }
@@ -379,13 +395,14 @@ fn live_erc_markers_do_not_block_q_wire_hover_or_idle_tooltips() {
     h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":rev}));
     let pin1 = h.state().session.project().unwrap().symbols()[0].terminals()[0];
     let pin1_at = h.state().session.project().unwrap().terminal_position(pin1).unwrap();
-    let wire_end = pcbcraft_engine::schematic::Point { x_nm: pin1_at.x_nm - 5_080_000, y_nm: pin1_at.y_nm };
+    let pin2_at = h.state().session.project().unwrap().symbols()[0].pins()[1];
+    let bend = pcbcraft_engine::schematic::Point { x_nm: pin1_at.x_nm, y_nm: pin1_at.y_nm + 5_080_000 };
+    let wire_end = pcbcraft_engine::schematic::Point { x_nm: pin2_at.x_nm, y_nm: bend.y_nm };
     let rev = h.state().session.revision();
-    h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &json!({"from":pin1.inspect(),"to":wire_end,"bends":[],"expected_revision":rev}));
+    h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &json!({"from":pin1.inspect(),"to":wire_end,"bends":[bend],"expected_revision":rev}));
     h.run();
 
     let canvas = h.get_by_label("Schematic canvas").rect();
-    let pin2_at = h.state().session.project().unwrap().symbols()[0].pins()[1];
     let pin2_screen = h.state().views.active.camera.screen(pin2_at, canvas);
     let wire_end_screen = h.state().views.active.camera.screen(wire_end, canvas);
     let pin_tip = "ERC: R1 pin 2 · Unconnected pin";
@@ -519,8 +536,11 @@ fn live_erc_does_not_schedule_for_auxiliary_or_board_only_views_when_dialog_clos
     assert_eq!(h.state().session.erc_report().unwrap().1, erc::Status::Stale);
 
     // Definition panes are likewise excluded from schematic view detection.
-    h.state_mut().views.active.library = None;
-    h.state_mut().views.active.definition = Some(1);
+    {
+        let app = h.state_mut();
+        app.views.active.library = None;
+        app.new_library_item(pcbcraft_engine::authoring::Kind::Symbol);
+    }
     assert!(!h.state().views.has_schematic_view());
     h.run();
     assert_eq!(h.state().erc.pending(), None, "auxiliary Definition pane does not schedule Live ERC");

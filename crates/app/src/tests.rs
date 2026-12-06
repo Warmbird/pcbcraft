@@ -1061,8 +1061,11 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     assert!(h.state().preferences.auto_heal_wires);
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    assert_eq!(h.get_by_label("Auto-heal wires").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
-    h.get_by_label("Auto-heal wires").click();
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
     h.run();
     assert!(!h.state().preferences.auto_heal_wires);
     click(&mut h, "Cancel");
@@ -1070,7 +1073,7 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
 
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    h.get_by_label("Auto-heal wires").click();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
     h.run();
     click(&mut h, "Apply");
     click(&mut h, "Restore page defaults");
@@ -1107,8 +1110,8 @@ fn schematic_live_erc_preferences_share_the_menu_setting() {
     assert!(h.state().preferences.live_erc);
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    assert_eq!(h.get_by_label("Live ERC").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
-    h.get_by_label("Live ERC").click();
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Live ERC").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Live ERC").click();
     h.run();
     assert!(!h.state().preferences.live_erc);
     click(&mut h, "Cancel");
@@ -1116,7 +1119,7 @@ fn schematic_live_erc_preferences_share_the_menu_setting() {
 
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    h.get_by_label("Live ERC").click();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Live ERC").click();
     h.run();
     click(&mut h, "Apply");
     click(&mut h, "Restore page defaults");
