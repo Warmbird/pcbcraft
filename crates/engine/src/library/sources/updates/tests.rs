@@ -404,7 +404,16 @@ fn adoption_keeps_electrical_identity_and_unchanged_board_inputs() {
     assert_eq!(old_nets.unconnected, new_nets.unconnected);
     assert_eq!(report["revision"], preview["revision"].as_u64().unwrap() + 1);
     let adopted_bytes = encode_documents(after.clone()).unwrap();
-    let (general, _) = Session::prepare_change_from_snapshot(Some(&before), false, after.as_ref().clone(), crate::Project::reconcile_nets).unwrap();
+    let (general, _) = Session::prepare_change_from_snapshot(
+        Some(&before),
+        preview["revision"].as_u64().unwrap(),
+        false,
+        crate::board::relations::RelationStage::Outer,
+        after.as_ref().clone(),
+        crate::Project::reconcile_nets,
+        |_| Ok(()),
+    )
+    .unwrap();
     assert_eq!(encode_documents(Arc::new(general)).unwrap(), adopted_bytes);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
