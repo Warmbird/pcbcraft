@@ -1752,7 +1752,8 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs and the ignored inspection-only arc record fields.
+/// contracts to be optional ECO inputs, the ignored inspection-only arc record fields, and
+/// optional annotation preview options (which raised the command API version from 1 to 2).
 /// The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
@@ -1776,11 +1777,16 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
-    assert_eq!(base["command_api_version"], current["command_api_version"]);
+    assert_eq!(base["command_api_version"], json!(1));
+    assert_eq!(current["command_api_version"], json!(2));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            crate::annotation::PREVIEW => {
+                // Optional ordering, renumbering, and per-sheet numbering options (API v2).
+                assert!(props.remove("options").is_some());
+            }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
             }
