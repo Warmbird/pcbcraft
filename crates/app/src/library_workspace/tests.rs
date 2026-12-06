@@ -472,12 +472,13 @@ fn browser_adoption_yields_between_frames_at_the_selection_limit() {
     let job = session.prepare_library_adoption(sources::PREVIEW_ADOPTION, params.clone()).unwrap();
     let mut pending = crate::adoption_work::BrowserPreparation::start(0, job);
     assert!(pending.poll(0).is_none());
-    for frame in 1..=16 {
+    const YIELDING_FRAMES: u64 = (4096 / sources::WORK_BUDGET) as u64;
+    for frame in 1..=YIELDING_FRAMES {
         for _ in 0..3 {
             assert!(pending.poll(frame).is_none(), "unexpected result in frame {frame}");
         }
     }
-    assert!(matches!(pending.poll(17), Some(Err(pcbcraft_engine::CommandError::Unavailable(_)))));
+    assert!(matches!(pending.poll(YIELDING_FRAMES + 1), Some(Err(pcbcraft_engine::CommandError::Unavailable(_)))));
     assert!(matches!(session.execute(sources::PREVIEW_ADOPTION, &params), Err(pcbcraft_engine::CommandError::Unavailable(_))));
     assert_eq!(session.inspect(), initial);
 }
@@ -1257,6 +1258,7 @@ fn collapsing_split_pane_cancels_pending_library_apply_without_publishing_on_res
     let lib_view = h.state().views.active.id();
     h.state_mut().split_editors(&ctx, true);
     let other = h.state().views.hosts[&h.state().views.main].layout.views().into_iter().find(|id| *id != lib_view).unwrap();
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view": other.0, "workspace": "schematic"})).unwrap();
     h.state_mut().activate_editor(&ctx, lib_view);
     h.run();
 
@@ -1386,7 +1388,7 @@ fn browser_editor_discovery_preview_and_apply_yield_across_frames_on_open_projec
         "reference_prefix": "U",
         "default_value": "IC",
         "terminals": terminals,
-        "units": [{"id": "A", "drawing": drawing, "pins": pins}]
+        "units": [{"id": "a", "drawing": drawing, "pins": pins}]
     });
     let pads: Vec<Value> = (1..=64)
         .map(|i| {
@@ -1394,7 +1396,7 @@ fn browser_editor_discovery_preview_and_apply_yield_across_frames_on_open_projec
                 "number": i.to_string(),
                 "center": {"x_nm": (i as i64) * 1_000_000, "y_nm": 0},
                 "width_nm": 400_000,
-                "height_nm": 800_000,
+                "height_nm": 400_000,
                 "rotation": 0,
                 "shape": "circle",
                 "copper": "component_side"

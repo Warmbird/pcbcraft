@@ -1171,7 +1171,7 @@ fn large_polyline_symbol_json(id: &str, revision: u32, name: &str, polylines: us
         "reference_prefix": "U",
         "default_value": "BIG",
         "terminals": [{"id": "1", "name": "A", "electrical_type": "passive"}],
-        "units": [{"id": "A", "drawing": drawing, "pins": [{"terminal": "1", "at_nm": [0, 0]}]}]
+        "units": [{"id": "a", "drawing": drawing, "pins": [{"terminal": "1", "at_nm": [0, 0]}]}]
     })
 }
 
@@ -1268,7 +1268,7 @@ fn adoption_and_discovery_bound_and_cancel_cold_multipackage_part_and_large_symb
         "reference_prefix": "U",
         "default_value": "IC",
         "terminals": terminals,
-        "units": [{"id": "A", "drawing": drawing, "pins": pins}]
+        "units": [{"id": "a", "drawing": drawing, "pins": pins}]
     });
     let pads: Vec<Value> = (1..=64)
         .map(|i| {
@@ -1276,7 +1276,7 @@ fn adoption_and_discovery_bound_and_cancel_cold_multipackage_part_and_large_symb
                 "number": i.to_string(),
                 "center": {"x_nm": (i as i64) * 1_000_000, "y_nm": 0},
                 "width_nm": 400_000,
-                "height_nm": 800_000,
+                "height_nm": 400_000,
                 "rotation": 0,
                 "shape": "circle",
                 "copper": "component_side"

@@ -464,7 +464,14 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
         let request = json!({"command":command,"params":{}});
         headless.call("engine.execute", request.clone()).unwrap();
         call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
-        assert_eq!(headless.call("project.inspect", json!({})).unwrap(), editor.session.inspect());
+        let mut headless_inspect = headless.call("project.inspect", json!({})).unwrap();
+        let mut live_inspect = editor.session.inspect();
+        // The live session retains its earlier local history entry beneath the adoption edit.
+        assert_eq!(headless_inspect["can_undo"], command == "edit.redo");
+        assert_eq!(live_inspect["can_undo"], true);
+        headless_inspect.as_object_mut().unwrap().remove("can_undo");
+        live_inspect.as_object_mut().unwrap().remove("can_undo");
+        assert_eq!(headless_inspect, live_inspect);
     }
 }
 
