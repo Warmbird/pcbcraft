@@ -1,10 +1,13 @@
 //! Session-owned authority for bounded, nonpersistent board-update previews.
 
 use super::{
-    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_selected_candidate, preview, relink,
-    selection::Selection,
+    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_selected_candidate, preview_for_board,
+    relink, selection::Selection,
 };
-use crate::{CommandError, Project, Session};
+use crate::{
+    CommandError, Project, Session,
+    board::relations::{self, Base, Disclosure, Prepared, RelationInput, ReviewSlot},
+};
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
 use std::{
@@ -26,17 +29,23 @@ pub const MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
 /// One session-local capability. It is deliberately absent from project codecs.
 #[derive(Debug)]
 pub(crate) struct CachedPlan {
-    token: Uuid,
-    revision: u64,
-    opening: u64,
-    snapshot: Arc<Project>,
-    // Compared in the proposed ID space; original authority stays in snapshot.
+    base: Base,
+    // Compared in the proposed ID space; original authority stays in base.snapshot.
     accepted: Arc<Baseline>,
     proposed: Baseline,
     has_relinks: bool,
     changes: Preview,
     selection: Selection,
     removal_safety: RemovalSafety,
+    payload: Payload,
+}
+
+#[derive(Debug)]
+enum Payload {
+    Blocked,
+    NoOp,
+    LegacyLazy,
+    Checked { prepared: Prepared, intent_digest: String },
 }
 
 /// Complete bounded review information without duplicating the whole project inspection.
@@ -56,16 +65,63 @@ pub struct BoardUpdatePreview<'a> {
     pub changes: &'a Preview,
     /// Choices aligned with component changes, removed nets and added nets, in that order.
     pub change_choices: &'a [ChangeChoice],
-    /// True when row blockers are empty, including a no-op. Removal confirmation
-    /// and whether anything is selected are separate Apply checks.
+    /// True when no package choice or placed-pad override blocks the update,
+    /// including a no-op. Removal confirmation, whether anything is selected,
+    /// and `changes.is_noop()` are separate checks.
     pub can_apply: bool,
     /// Threshold and unblocked removal count for this immutable plan, before exclusions.
     pub removal_safety: &'a RemovalSafety,
     #[serde(rename = "component_details")]
     details: ComponentDetails<'a>,
+    /// Optional complete detail for relation-aware updates (omitted on legacy/no-detail reviews).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relation_detail: Option<&'a Disclosure>,
+    /// Certificate of the checked candidate, present only when relation-aware preparation occurred.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_digest: Option<&'a str>,
+    /// Digest of the typed choices bound to this checked candidate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intent_digest: Option<&'a str>,
 }
 
 impl<'a> BoardUpdatePreview<'a> {
+    /// Borrow the mandatory native fields, independently of any physical candidate.
+    fn native(
+        base: &Base,
+        accepted: &'a Baseline,
+        proposed: &'a Baseline,
+        changes: &'a Preview,
+        change_choices: &'a [ChangeChoice],
+        removal_safety: &'a RemovalSafety,
+    ) -> Self {
+        Self {
+            plan_token: base.token,
+            revision: base.revision,
+            project: proposed.project,
+            board: proposed.board,
+            source: &proposed.source,
+            changes,
+            change_choices,
+            can_apply: changes.blockers.is_empty(),
+            removal_safety,
+            details: ComponentDetails { proposed: &proposed.components, accepted: &accepted.components, changes: &changes.components },
+            relation_detail: None,
+            candidate_digest: None,
+            intent_digest: None,
+        }
+    }
+
+    /// Size the complete engine reply before installing authority; never truncate report rows.
+    fn check_bound(self) -> Result<(), CommandError> {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            revision: u64,
+            board_update_preview: BoardUpdatePreview<'a>,
+        }
+        serde_json::to_writer(ReportSize { bytes: 0 }, &Envelope { revision: self.revision, board_update_preview: self })
+            .map_err(|error| CommandError::Unavailable(format!("board update preview is too large to review: {error}")))
+    }
+
     /// Resolve stable part metadata from this captured plan, including parts
     /// removed from the current schematic. It is safe to use for review labels.
     pub fn component(&self, id: u64) -> Option<&'a PartInstanceState> {
@@ -146,15 +202,13 @@ impl Serialize for ComponentDetails<'_> {
 impl CachedPlan {
     /// Require the exact immutable opening/input, not merely coincident UUIDs or revisions.
     fn matches(&self, session: &Session) -> bool {
-        self.revision == session.revision
-            && self.opening == session.history_root_revision
-            && session.project.as_ref().is_some_and(|project| Arc::ptr_eq(project, &self.snapshot))
+        self.base.matches(session)
     }
 
     /// Build the selected input, reversing only the skipped pairs. Changed nets
     /// touching a pair share its choice; unchanged nets can retain either address.
     fn accept_relinks(&self, excluded: &BTreeSet<u32>) -> Result<Option<Project>, String> {
-        let accepted = self.snapshot.board.baseline.as_deref().ok_or("relinked update requires the original accepted board baseline")?;
+        let accepted = self.base.snapshot.board.baseline.as_deref().ok_or("relinked update requires the original accepted board baseline")?;
         let mut recovered = BTreeMap::new();
         let mut skipped = BTreeMap::new();
         for (row, change) in self.changes.components.iter().enumerate() {
@@ -170,31 +224,44 @@ impl CachedPlan {
         let Some(mut selected) = selected else { return Ok(None) };
         let preserve_intent = !skipped.is_empty() || selected != self.proposed;
         relink::remap(&mut selected, &skipped);
-        apply_selected_candidate(&self.snapshot, accepted, &selected, preserve_intent, &recovered).map(Some)
+        apply_selected_candidate(&self.base.snapshot, accepted, &selected, preserve_intent, &recovered).map(Some)
     }
 
     /// Borrow the complete report for size checking or explicit preview inspection.
     fn report(&self) -> BoardUpdatePreview<'_> {
-        BoardUpdatePreview {
-            plan_token: self.token,
-            revision: self.revision,
-            project: self.proposed.project,
-            board: self.proposed.board,
-            source: &self.proposed.source,
-            changes: &self.changes,
-            change_choices: &self.selection.choices,
-            can_apply: self.changes.blockers.is_empty(),
-            removal_safety: &self.removal_safety,
-            details: ComponentDetails { proposed: &self.proposed.components, accepted: &self.accepted.components, changes: &self.changes.components },
+        let mut report =
+            BoardUpdatePreview::native(&self.base, &self.accepted, &self.proposed, &self.changes, &self.selection.choices, &self.removal_safety);
+        if let Payload::Checked { prepared, intent_digest } = &self.payload {
+            report.relation_detail = (!prepared.disclosure.is_empty()).then_some(&prepared.disclosure);
+            report.candidate_digest = prepared.digest.as_deref();
+            report.intent_digest = Some(intent_digest);
         }
+        report
     }
 }
 
 impl Session {
+    /// Borrow only the current ECO tag of the common review slot.
+    fn eco_plan(&self) -> Option<&CachedPlan> {
+        match &self.update_plan {
+            Some(ReviewSlot::Eco(plan)) if plan.matches(self) => Some(plan),
+            _ => None,
+        }
+    }
+
     /// Borrow a current typed review for native UI. The returned view cannot
     /// outlive its session borrow; Apply still validates the opaque token again.
     pub fn cached_board_update(&self) -> Option<BoardUpdatePreview<'_>> {
-        self.update_plan.as_ref().filter(|plan| plan.matches(self)).map(CachedPlan::report)
+        self.eco_plan().map(CachedPlan::report)
+    }
+
+    /// Expose the retained Arc to exact-candidate tests, not to the public command API.
+    #[cfg(test)]
+    pub(crate) fn checked_eco_candidate(&self) -> Option<&Arc<crate::Project>> {
+        match &self.eco_plan()?.payload {
+            Payload::Checked { prepared, .. } => Some(&prepared.snapshot),
+            _ => None,
+        }
     }
 
     /// Inspect the current bounded review report. Cached data is runtime-only;
@@ -206,8 +273,8 @@ impl Session {
     /// Publish a small preview summary in ordinary inspection, avoiding repeated
     /// full net membership responses after unrelated inspect operations.
     pub fn board_update_summary(&self) -> Option<Value> {
-        let plan = self.update_plan.as_ref().filter(|plan| plan.matches(self))?;
-        Some(json!({"plan_token":plan.token,"board":plan.proposed.board,"revision":plan.revision,
+        let plan = self.eco_plan()?;
+        Some(json!({"plan_token":plan.base.token,"board":plan.proposed.board,"revision":plan.base.revision,
             "component_changes":plan.changes.components.len(),"removed_nets":plan.changes.removed_nets.len(),
             "added_nets":plan.changes.added_nets.len(),"blockers":plan.changes.blockers,"can_apply":plan.changes.blockers.is_empty()}))
     }
@@ -217,6 +284,13 @@ impl Session {
     pub(crate) fn preview_board_update(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+        let target = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let choices = relations::choices(params.get("remap_choices"))?;
+        let relink_by_designator = match params.get("relink_by_designator") {
+            None => false,
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(_) => return Err(CommandError::InvalidParams("`relink_by_designator` must be a boolean".into())),
+        };
         let source = super::capture_source(&snapshot)?;
         let mut accepted = if let Some(baseline) = &snapshot.board.baseline {
             Arc::clone(baseline)
@@ -228,11 +302,6 @@ impl Session {
                 "Initialize the existing board's accepted baseline before previewing changes; its earlier accepted history is unavailable.".into(),
             ));
         };
-        let relink_by_designator = match params.get("relink_by_designator") {
-            None => false,
-            Some(Value::Bool(enabled)) => *enabled,
-            Some(_) => return Err(CommandError::InvalidParams("`relink_by_designator` must be a boolean".into())),
-        };
         let mut desired = Baseline::current_choices(&snapshot);
         let recovered =
             if relink_by_designator && !accepted.components.is_empty() { relink::pairs(&snapshot, &accepted, &mut desired) } else { BTreeMap::new() };
@@ -241,49 +310,87 @@ impl Session {
         if has_relinks {
             relink::remap(Arc::make_mut(&mut accepted), &recovered);
         }
-        let mut changes = preview(&accepted, &proposed).map_err(CommandError::InvalidParams)?;
+        let mut changes = preview_for_board(&snapshot.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
         changes
             .components
             .extend(recovered.iter().map(|(&previous_part_instance, &component)| ComponentChange::Relinked { previous_part_instance, component }));
         let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
         let removal_safety = RemovalSafety::new(accepted.components.len(), &changes, &selection);
-        let plan = CachedPlan {
-            token: crate::fresh_id()?,
-            revision: self.revision,
-            opening: self.history_root_revision,
-            snapshot,
-            accepted,
-            proposed,
-            has_relinks,
-            changes,
-            selection,
-            removal_safety,
+        #[cfg(test)]
+        relations::probes::hit(relations::probes::Op::EcoDiff);
+        let base = Base::new(self, snapshot.clone(), target)?;
+        #[cfg(test)]
+        relations::probes::hit(relations::probes::Op::NativeReportBound);
+        BoardUpdatePreview::native(&base, &accepted, &proposed, &changes, &selection.choices, &removal_safety).check_bound()?;
+        let payload = if !changes.blockers.is_empty() {
+            Payload::Blocked
+        } else if changes.is_noop() {
+            if !choices.is_empty() {
+                return Err(CommandError::InvalidParams("a no-op board update cannot stage remaps".into()));
+            }
+            Payload::NoOp
+        } else if snapshot.board.relations.is_none() && choices.is_empty() {
+            Payload::LegacyLazy
+        } else {
+            use sha2::{Digest, Sha256};
+            let intent = serde_json::to_vec(&json!({
+                "project": target.project,
+                "board": target.board,
+                "source": proposed.source,
+                "relink_by_designator": relink_by_designator,
+                "choices": choices,
+            }))
+            .map_err(relations::commands::invalid)?;
+            let next = if has_relinks {
+                let original = snapshot
+                    .board
+                    .baseline
+                    .as_deref()
+                    .ok_or_else(|| CommandError::InvalidParams("relinked update requires the original accepted board baseline".into()))?;
+                apply_selected_candidate(&snapshot, original, &proposed, false, &recovered).map_err(CommandError::InvalidParams)?
+            } else {
+                apply_candidate(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?.0
+            };
+            let prepared = self.prepare_with(next, &RelationInput { review: true, choices, ..RelationInput::default() })?;
+            Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) }
         };
-        serde_json::to_writer(ReportSize { bytes: 0 }, &plan.report())
-            .map_err(|error| CommandError::Unavailable(format!("board update preview is too large to review: {error}")))?;
-        self.update_plan = Some(plan);
+        let plan = CachedPlan { base, accepted, proposed, has_relinks, changes, selection, removal_safety, payload };
+        if matches!(&plan.payload, Payload::Checked { .. }) {
+            #[cfg(test)]
+            relations::probes::hit(relations::probes::Op::CheckedReportBound);
+            plan.report().check_bound()?;
+            #[cfg(test)]
+            relations::probes::hit(relations::probes::Op::RetainChecked);
+        }
+        self.update_plan = Some(ReviewSlot::Eco(Box::new(plan)));
         Ok(())
     }
 
-    /// Validate the capability, exclusions and mass-removal confirmation before building
-    /// a physical candidate. A missing confirmation leaves the current plan usable.
+    /// Validate the exact review, exclusions, removal confirmation and relation consents.
+    /// Full checked Apply publishes only its retained candidate; LegacyLazy and subset Apply
+    /// derive and verify a fresh physical candidate. Missing confirmations keep the plan usable.
     pub(crate) fn apply_board_update(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let token = plan_token(params)?;
-        let plan = self
-            .update_plan
-            .as_ref()
-            .filter(|plan| plan.token == token)
-            .ok_or_else(|| CommandError::Unavailable("unknown or replaced board update preview; preview again".into()))?;
-        if !plan.matches(self) {
-            self.update_plan = None;
+        let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let Some(ReviewSlot::Eco(plan)) = &self.update_plan else {
+            return Err(CommandError::Unavailable("unknown or replaced board update preview; preview again".into()));
+        };
+        if plan.base.token != token {
+            return Err(CommandError::Unavailable("unknown or replaced board update preview; preview again".into()));
+        }
+        if !plan.matches(self) || plan.base.target != target {
             return Err(CommandError::Unavailable("board update preview is stale; preview again".into()));
         }
         let excluded = params.get("exclude_changes").map(excluded_changes).transpose()?;
         if let Some(excluded) = &excluded {
             plan.selection.validate_excluded(excluded).map_err(CommandError::InvalidParams)?;
         } else if !plan.changes.blockers.is_empty() {
-            return Err(CommandError::Unavailable("resolve the preview's board update blockers and preview again".into()));
+            let refusal = plan.changes.blockers.first().map_or_else(
+                || "resolve the preview's package blockers and preview again".to_owned(),
+                |blocker| blocker.refusal("resolve the preview's package blockers and preview again"),
+            );
+            return Err(CommandError::Unavailable(refusal));
         }
         let safety = &plan.removal_safety;
         let removals = excluded.as_ref().map_or(safety.unblocked_removals, |ids| safety.selected_removals(ids));
@@ -293,34 +400,80 @@ impl Session {
                 safety.accepted_parts, safety.limit
             )));
         }
-        let next = if plan.has_relinks {
-            let empty = BTreeSet::new();
-            let Some(next) = plan.accept_relinks(excluded.as_ref().unwrap_or(&empty)).map_err(CommandError::InvalidParams)? else {
+        let all_selected = match &excluded {
+            None => true,
+            Some(excluded) => plan.changes.blockers.is_empty() && (0..plan.selection.choices.len()).all(|row| plan.selection.includes(row, excluded)),
+        };
+        if all_selected {
+            match &plan.payload {
+                Payload::Blocked => {
+                    let refusal = plan.changes.blockers.first().map_or_else(
+                        || "resolve the preview's package blockers and preview again".to_owned(),
+                        |blocker| blocker.refusal("resolve the preview's package blockers and preview again"),
+                    );
+                    return Err(CommandError::Unavailable(refusal));
+                }
+                Payload::Checked { prepared, .. } => {
+                    prepared.disclosure.consent(params, true)?;
+                    let Some(ReviewSlot::Eco(plan)) = self.update_plan.take() else {
+                        return Err(relations::commands::stale());
+                    };
+                    let Payload::Checked { prepared, .. } = plan.payload else {
+                        return Err(relations::commands::stale());
+                    };
+                    self.publish(prepared);
+                }
+                Payload::LegacyLazy => {
+                    Disclosure::default().consent(params, true)?;
+                    if plan.base.snapshot.board.relations.is_some() {
+                        return Err(relations::commands::stale());
+                    }
+                    let next = if plan.has_relinks {
+                        let Some(next) = plan.accept_relinks(&BTreeSet::new()).map_err(CommandError::InvalidParams)? else {
+                            self.update_plan = None;
+                            return Ok(());
+                        };
+                        next
+                    } else {
+                        apply_candidate(&plan.base.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?.0
+                    };
+                    #[cfg(test)]
+                    relations::probes::hit(relations::probes::Op::CandidateEncode);
+                    crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+                    self.change_checked_board_size(next)?;
+                }
+                Payload::NoOp => {
+                    Disclosure::default().consent(params, true)?;
+                    self.update_plan = None;
+                }
+            }
+        } else if let Some(excluded) = &excluded {
+            Disclosure::default().consent(params, true)?;
+            let next = if plan.has_relinks {
+                plan.accept_relinks(excluded).map_err(CommandError::InvalidParams)?
+            } else {
+                let selected =
+                    plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, excluded).map_err(CommandError::InvalidParams)?;
+                match selected {
+                    Some(selected) if selected == plan.proposed => {
+                        Some(apply_candidate(&plan.base.snapshot, &plan.accepted, &selected).map_err(CommandError::InvalidParams)?.0)
+                    }
+                    Some(selected) => Some(
+                        apply_selected_candidate(&plan.base.snapshot, &plan.accepted, &selected, true, &BTreeMap::new())
+                            .map_err(CommandError::InvalidParams)?,
+                    ),
+                    None => None,
+                }
+            };
+            let Some(next) = next else {
                 self.update_plan = None;
                 return Ok(());
             };
-            Ok(next)
-        } else if let Some(excluded) = &excluded {
-            let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, excluded).map_err(CommandError::InvalidParams)?;
-            match selected {
-                Some(selected) if selected == plan.proposed => apply_candidate(&plan.snapshot, &plan.accepted, &selected).map(|(next, _)| next),
-                Some(selected) => apply_selected_candidate(&plan.snapshot, &plan.accepted, &selected, true, &BTreeMap::new()),
-                None => {
-                    self.update_plan = None;
-                    return Ok(());
-                }
-            }
-        } else {
-            if plan.changes.is_noop() {
-                self.update_plan = None;
-                return Ok(());
-            }
-            apply_candidate(&plan.snapshot, &plan.accepted, &plan.proposed).map(|(next, _)| next)
+            #[cfg(test)]
+            relations::probes::hit(relations::probes::Op::CandidateEncode);
+            crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+            self.change_checked_board_size(next)?;
         }
-        .map_err(CommandError::InvalidParams)?;
-        let (next, highest) = self.prepare_change_with_board_check(next, false)?;
-        crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
-        self.commit_change(next, highest);
         Ok(())
     }
 
@@ -328,7 +481,7 @@ impl Session {
     /// client's newer preview or make an authored edit appear undone.
     pub(crate) fn cancel_board_update(&mut self, params: &Value) -> Result<(), CommandError> {
         let token = plan_token(params)?;
-        if !self.update_plan.as_ref().is_some_and(|plan| plan.token == token) {
+        if !self.eco_plan().is_some_and(|plan| plan.base.token == token) {
             return Err(CommandError::Unavailable("unknown or replaced board update preview".into()));
         }
         self.update_plan = None;
