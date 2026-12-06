@@ -13228,6 +13228,7 @@
                   ],
                   "type": "object"
                 },
+                "connected_to_pad": {},
                 "direction": {
                   "enum": [
                     "clockwise",
@@ -13255,6 +13256,7 @@
                   ],
                   "type": "object"
                 },
+                "geometry_error": {},
                 "id": {
                   "format": "uuid",
                   "type": "string"
@@ -13263,6 +13265,9 @@
                   "format": "uuid",
                   "type": "string"
                 },
+                "net": {},
+                "net_id": {},
+                "net_status": {},
                 "start": {
                   "additionalProperties": false,
                   "properties": {
