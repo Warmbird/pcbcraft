@@ -205,7 +205,10 @@ fn reveal_schematic_objects_across_three_sheets_preserves_history() {
         modal_error.message(),
         "The About PCBCraft dialog is open in window 0; close it (`dialog:about:close`) or finish it before running `view.reveal_schematic_object`"
     );
-    assert_eq!(*modal_error.details(), json!({}));
+    assert_eq!(
+        *modal_error.details(),
+        json!({"blocker":"dialog","dialog":{"dismiss":"dialog:about:close","kind":"about","title":"About PCBCraft","window":0}})
+    );
     assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), before_modal);
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), revision);
