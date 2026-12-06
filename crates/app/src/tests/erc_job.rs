@@ -317,8 +317,8 @@ fn live_erc_isolates_markers_by_sheet_and_falls_back_on_global_net() {
 
     // Global net label crosses sheet boundaries: falls back to full run in background.
     let full_before = h.state().erc.live_runs().full;
-    let pin = h.state().session.project().unwrap().sheet_view(second).unwrap().symbols()[0].terminals()[0];
-    let at = h.state().session.project().unwrap().sheet_view(second).unwrap().terminal_position(pin).unwrap();
+    let pin = h.state().session.project().unwrap().for_sheet(second).unwrap().symbols()[0].terminals()[0];
+    let at = h.state().session.project().unwrap().for_sheet(second).unwrap().terminal_position(pin).unwrap();
     let rev = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::net_labels::ADD,

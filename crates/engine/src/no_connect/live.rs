@@ -195,7 +195,7 @@ pub(super) fn assemble<'a>(
                 });
             }
             PartEntry::MarkerFinding { rule, component, terminal } => {
-                report.record_finding(*rule, || {
+                report.record_finding(rule, || {
                     (Target { part: format!("component-{component}"), terminal: terminal.clone() }, cache.resolve(*component, terminal))
                 });
             }

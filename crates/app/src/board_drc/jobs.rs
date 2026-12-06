@@ -27,7 +27,9 @@ impl Authority for pcbcraft_engine::erc::Source {
 /// Engine work shared by checker, routing and schematic queues; hosts retain publication authority.
 pub(crate) trait Work: Send + 'static {
     type Output: Send + 'static;
-    type Source: Authority;
+    type Source: Clone + Send + 'static;
+    #[cfg(any(target_arch = "wasm32", test))]
+    const BROWSER_BATCH: usize = 256;
     fn source(&self) -> &Self::Source;
     fn progress(&self) -> CheckProgress;
     fn step(&mut self, budget: usize) -> bool;
@@ -179,6 +181,29 @@ impl Work for pcbcraft_engine::board::route::PlanningJob {
     }
 }
 
+impl Work for pcbcraft_engine::nets::PairEditJob {
+    type Output = Result<pcbcraft_engine::nets::PreparedPairEdit, pcbcraft_engine::CommandError>;
+    type Source = pcbcraft_engine::nets::PairEditSource;
+    #[cfg(any(target_arch = "wasm32", test))]
+    const BROWSER_BATCH: usize = 8;
+    fn source(&self) -> &Self::Source {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        if let Some(completed) = self.document_work_done() {
+            CheckProgress { stage: "Encoding native pair documents", completed, total: completed + 1 }
+        } else {
+            CheckProgress { stage: "Checking pair registry capacity", completed: 0, total: 1 }
+        }
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+}
+
 /// One immutable checker request tagged with its owner's publication generation.
 pub(crate) struct Request<J: Work = CheckJob> {
     pub id: u64,
@@ -295,23 +320,27 @@ impl<J: Work> Queue<J> {
         }
         self.active.as_ref().filter(|running| running.id() == Some(id)).and_then(Running::progress)
     }
-    /// Reject edits/reopen independently of which view currently has focus.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn authority_current(&self, session: &pcbcraft_engine::Session) -> bool {
-        self.pending
-            .as_ref()
-            .map(|r| r.job.source())
-            .or_else(|| self.active.as_ref().and_then(Running::source))
-            .is_some_and(|s| s.is_current(session))
-    }
-    /// Only current captured work may continue against the displayed board.
-    pub fn current(&self, session: &pcbcraft_engine::Session, target: Option<pcbcraft_engine::board::view::BoardTarget>) -> bool {
-        let source = self.pending.as_ref().map(|r| r.job.source()).or_else(|| self.active.as_ref().and_then(Running::source));
-        source.is_some_and(|s| s.board() == target && s.is_current(session))
+    /// Authority for the latest request, whether executing or queued.
+    pub fn source(&self) -> Option<&J::Source> {
+        self.pending.as_ref().map(|r| r.job.source()).or_else(|| self.active.as_ref().and_then(Running::source))
     }
     /// The retained queue has capacity two, including the executing request.
     pub fn busy(&self) -> bool {
         self.active.is_some() || self.pending.is_some()
+    }
+}
+impl<J: Work> Queue<J>
+where
+    J::Source: Authority,
+{
+    /// Reject edits/reopen independently of which view currently has focus.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn authority_current(&self, session: &pcbcraft_engine::Session) -> bool {
+        self.source().is_some_and(|s| s.is_current(session))
+    }
+    /// Only current captured work may continue against the displayed board.
+    pub fn current(&self, session: &pcbcraft_engine::Session, target: Option<pcbcraft_engine::board::view::BoardTarget>) -> bool {
+        self.source().is_some_and(|s| s.board() == target && s.is_current(session))
     }
 }
 #[cfg(any(target_arch = "wasm32", all(test, not(feature = "performance-harness"))))]
@@ -326,7 +355,7 @@ enum Running<J: Work> {
 }
 #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
 impl<J: Work> Running<J> {
-    /// Captured snapshot authority of the active runner.
+    /// Returns the selected backend's captured source, or `None` after the incremental request is consumed.
     fn source(&self) -> Option<&J::Source> {
         match self {
             Self::Incremental(running) => running.source(),
@@ -351,7 +380,7 @@ impl<J: Work> Running<J> {
             Self::Native(running) => running.progress(),
         }
     }
-    /// Poll the active runner for at most one terminal completion.
+    /// Polls the selected backend, returning `None` while pending or the terminal completion when ready.
     fn poll(&mut self) -> Option<Completion<J::Output, J::Source>> {
         match self {
             Self::Incremental(running) => running.poll(),
@@ -453,7 +482,7 @@ mod incremental {
                 }
             }
             let request = self.request.as_mut()?;
-            if !self.canceled && !request.job.step_reporting(256, &mut |_| {}) {
+            if !self.canceled && !request.job.step_reporting(J::BROWSER_BATCH, &mut |_| {}) {
                 return None;
             }
             let mut request = self.request.take()?;
