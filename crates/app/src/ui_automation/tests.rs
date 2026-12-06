@@ -3174,8 +3174,12 @@ fn named_erc_running_dialog_dismiss_cancels_and_preserves_prior_report() {
 
     // 1. Start Run again and verify both running-state handles exist and `erc_report:cancel` keeps the dialog open.
     command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"erc_report:run_again"}})).unwrap();
-    assert_eq!(finish(&mut h)["state"], "completed");
-    h.step();
+    let clicked = finish(&mut h);
+    assert_eq!(clicked["state"], "completed", "{clicked}");
+    // Let the centered modal settle after shrinking from the report view to the running view.
+    for _ in 0..3 {
+        h.step();
+    }
     assert!(h.state().erc_jobs.busy(), "ERC rerun must still be in progress");
     assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
     h.get_by_label("Running electrical rules check…");
@@ -3191,7 +3195,8 @@ fn named_erc_running_dialog_dismiss_cancels_and_preserves_prior_report() {
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"dialog:no_connect_check:close"})).is_ok());
 
     command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"erc_report:cancel"}})).unwrap();
-    assert_eq!(finish(&mut h)["state"], "completed");
+    let clicked = finish(&mut h);
+    assert_eq!(clicked["state"], "completed", "{clicked}");
     h.run();
     assert!(!h.state().erc_jobs.busy(), "erc_report:cancel must cancel the running job");
     assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)), "erc_report:cancel must keep the dialog open");
@@ -3202,8 +3207,11 @@ fn named_erc_running_dialog_dismiss_cancels_and_preserves_prior_report() {
 
     // 2. Start Run again and dismiss the running modal through its reported `dialog.dismiss` handle.
     command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"erc_report:run_again"}})).unwrap();
-    assert_eq!(finish(&mut h)["state"], "completed");
-    h.step();
+    let clicked = finish(&mut h);
+    assert_eq!(clicked["state"], "completed", "{clicked}");
+    for _ in 0..3 {
+        h.step();
+    }
     assert!(h.state().erc_jobs.busy(), "ERC rerun must still be in progress");
     h.get_by_label("Running electrical rules check…");
 
@@ -3211,7 +3219,8 @@ fn named_erc_running_dialog_dismiss_cancels_and_preserves_prior_report() {
     assert_eq!(dismiss, "dialog:no_connect_check:close");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":dismiss})).is_ok());
     command(&mut h, "ui.click", json!({"window":0,"target":{"handle":dismiss}})).unwrap();
-    assert_eq!(finish(&mut h)["state"], "completed");
+    let clicked = finish(&mut h);
+    assert_eq!(clicked["state"], "completed", "{clicked}");
     h.run();
     assert!(matches!(h.state().dialog, crate::Dialog::None), "dialog.dismiss must close the running ERC dialog");
     assert!(!h.state().erc_jobs.busy(), "dialog.dismiss must cancel the active ERC job");
