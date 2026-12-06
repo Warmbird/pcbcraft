@@ -16,6 +16,7 @@ use std::sync::Arc;
 pub mod conflict_table;
 pub mod pin_conflict;
 pub mod project_table;
+pub mod unspecified_pin;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 pub use project_table::SET_PIN_CONFLICT;
 
@@ -44,9 +45,12 @@ impl Rule {
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
 /// The per-net pin-type and hierarchical-interface conflict rule.
 pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-type and interface conflicts", evaluate: pin_conflict_rule };
+/// The per-pin rule flagging connected component pins whose electrical type is `unspecified`.
+pub const UNSPECIFIED_PIN: Rule =
+    Rule { id: unspecified_pin::RULE_ID, title: "Connected pin electrical type not set", evaluate: unspecified_pin_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, PIN_CONFLICT];
+static RULES: &[Rule] = &[NO_CONNECT, PIN_CONFLICT, UNSPECIFIED_PIN];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -63,6 +67,11 @@ fn pin_conflict_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::PinConflictCheck(project.check_pin_conflicts_with_table(revision, project.erc_pin_conflicts()))
 }
 
+/// Evaluate connected component pins whose effective electrical type is `unspecified`.
+fn unspecified_pin_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::UnspecifiedPinCheck(project.check_unspecified_pins(revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +80,8 @@ pub enum RuleResult {
     NoConnectCheck(no_connect::Report),
     /// The per-net pin-type and hierarchical-interface conflict report.
     PinConflictCheck(pin_conflict::Report),
+    /// The per-pin report of connected `unspecified` pins.
+    UnspecifiedPinCheck(unspecified_pin::Report),
 }
 
 impl RuleResult {
@@ -79,6 +90,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::PinConflictCheck(report) => report.total_findings,
+            Self::UnspecifiedPinCheck(report) => report.total_findings,
         }
     }
 
@@ -87,6 +99,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
             Self::PinConflictCheck(report) => report.truncated,
+            Self::UnspecifiedPinCheck(report) => report.truncated,
         }
     }
 
@@ -94,7 +107,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::PinConflictCheck(_) => None,
+            Self::PinConflictCheck(_) | Self::UnspecifiedPinCheck(_) => None,
         }
     }
 
@@ -102,7 +115,15 @@ impl RuleResult {
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         match self {
             Self::PinConflictCheck(report) => Some(report),
-            Self::NoConnectCheck(_) => None,
+            Self::NoConnectCheck(_) | Self::UnspecifiedPinCheck(_) => None,
+        }
+    }
+
+    /// This result as the connected-unspecified-pin report, when it is that rule's result.
+    pub fn unspecified_pin(&self) -> Option<&unspecified_pin::Report> {
+        match self {
+            Self::UnspecifiedPinCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::PinConflictCheck(_) => None,
         }
     }
 }
@@ -152,6 +173,11 @@ impl Report {
     /// The pin-conflict rule's report.
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         self.rules.iter().find_map(|run| run.result.pin_conflict())
+    }
+
+    /// The connected-unspecified-pin rule's report.
+    pub fn unspecified_pin(&self) -> Option<&unspecified_pin::Report> {
+        self.rules.iter().find_map(|run| run.result.unspecified_pin())
     }
 }
 

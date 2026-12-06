@@ -351,7 +351,9 @@ an X does not start a wire. Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
 MCP reads the same report. Pin-conflict rows show the severity, net and conflicting
-connection types, with the endpoint count and reason underneath. The report also
+connection types, with the endpoint count and reason underneath. Connected
+`unspecified` pins each appear as one "Electrical type not set" warning row with
+**Show** navigation to the pin. The report also
 includes the participating pins or interfaces; see the [conflict table](schematic/erc-pin-conflict-table.md).
 See the [identity and storage contract](schematic/no-connect-markers.md).
 

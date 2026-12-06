@@ -558,6 +558,95 @@ fn erc_pin_conflict_table_edit_saves_reopens_and_undoes_through_mcp() {
     assert_eq!(saved_entry(&s), default_entry);
 }
 
+/// Connected `unspecified` pins report one "electrical type not set" warning per connected pin
+/// through `schematic.run_erc` and `schematic.erc_report`, with zero pairwise `unspecified`
+/// warnings in `pin_conflict` and zero warnings for unconnected `unspecified` pins.
+#[test]
+fn erc_unspecified_pin_warnings_report_one_per_connected_pin_over_mcp() {
+    use pcbcraft_engine::{erc, library};
+    let execute = |s: &mut Session, command: &str, params: Value| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":params,"inspect":false})).unwrap()
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let symbol = json!({
+        "format": "pcbcraft-symbol/1",
+        "id": "mcp-tri-uns",
+        "revision": 1,
+        "name": "MCP Tri Unspecified",
+        "reference_prefix": "U",
+        "default_value": "TRI",
+        "terminals": [
+            {"id": "1", "electrical_type": "unspecified"},
+            {"id": "2", "electrical_type": "unspecified"},
+            {"id": "3", "electrical_type": "unspecified"}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -2_540_000], "max_nm": [2_540_000, 2_540_000]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [0, -1_270_000]},
+                {"terminal": "2", "at_nm": [0, 0]},
+                {"terminal": "3", "at_nm": [0, 1_270_000]}
+            ]
+        }]
+    });
+    s.execute(
+        library::sources::LOAD,
+        &json!({
+            "source": "mcp-erc-uns",
+            "documents": {
+                "library.json": r#"{"format":"pcbcraft-library/1","id":"mcp-erc-uns","name":"MCP ERC unspecified","license":"MIT OR Apache-2.0"}"#,
+                "symbols/mcp-tri-uns.json": symbol.to_string(),
+            }
+        }),
+    )
+    .unwrap();
+    let definition = s.libraries().symbol("mcp-erc-uns", "mcp-tri-uns", 1).unwrap();
+    let digest = library::sources::symbol_digest(&definition).unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"mcp-erc-uns","definition":"mcp-tri-uns","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"op-amp","x_nm":50_800_000,"y_nm":-25_400_000,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":50_800_000,"y_nm":25_400_000,"expected_revision":s.revision()})).unwrap();
+
+    let (u1_p1, u1_p2, op_out, op_in, r1_p1) = {
+        let project = s.project().unwrap();
+        let pin = |sym: usize, num: &str| project.symbols()[sym].terminals().into_iter().find(|t| t.number() == num).unwrap().inspect();
+        (pin(0, "1"), pin(0, "2"), pin(1, "OUT"), pin(1, "+"), pin(2, "1"))
+    };
+    // Connect U1 pin 1 to multiple peers (op-amp OUT + non-inverting input); connect U1 pin 2 to resistor; leave U1 pin 3 unconnected.
+    s.apply(CONNECT_PINS, &json!({"from":u1_p1,"to":op_out.clone(),"expected_revision":s.revision()})).unwrap();
+    s.apply(CONNECT_PINS, &json!({"from":op_out,"to":op_in,"expected_revision":s.revision()})).unwrap();
+    s.apply(CONNECT_PINS, &json!({"from":u1_p2,"to":r1_p1,"expected_revision":s.revision()})).unwrap();
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = execute(&mut s, erc::RUN, json!({}));
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(execute(&mut s, erc::REPORT, json!({})), ran);
+
+    assert_eq!(ran["erc_report"]["rules"][1]["result"]["pin_conflict_check"]["total_findings"], 0);
+    let rule = &ran["erc_report"]["rules"][2];
+    assert_eq!(rule["rule"], "unspecified_pin");
+    assert_eq!(rule["title"], "Connected pin electrical type not set");
+    assert_eq!(rule["total_findings"], 2);
+    let check = &rule["result"]["unspecified_pin_check"];
+    assert_eq!(check["warning_count"], 2);
+    assert_eq!(check["truncated"], false);
+    let findings = check["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2);
+    assert_eq!(findings[0]["severity"], "warning");
+    assert_eq!(findings[0]["reference"], "U1");
+    assert_eq!(findings[0]["target"]["terminal"], "1");
+    assert_eq!(findings[1]["severity"], "warning");
+    assert_eq!(findings[1]["reference"], "U1");
+    assert_eq!(findings[1]["target"]["terminal"], "2");
+}
+
 /// Replacing the open project over MCP via `project.new` or `project.import_kicad_schematic`
 /// discards the previous project's ERC report so `schematic.erc_report` returns `not_run`.
 #[test]

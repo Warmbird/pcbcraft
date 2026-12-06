@@ -357,7 +357,9 @@ impl PcbApp {
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
         let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
         let conflicts = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.pin_conflict());
+        let unspecified = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.unspecified_pin());
         let conflict_rows = conflicts.map_or(&[][..], |conflicts| conflicts.findings.as_slice());
+        let unspecified_rows = unspecified.map_or(&[][..], |unspecified| unspecified.findings.as_slice());
         let snapshot = self.session.snapshot();
         let rows: &[Row] = match (ran.as_ref().filter(|_| current), report) {
             (Some((ran_report, _)), Some(nc_report)) => {
@@ -397,6 +399,12 @@ impl PcbApp {
                             ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
                         }
                     }
+                    if let Some(unspecified) = unspecified {
+                        ui.label(format!("Unspecified pins · Warnings: {}", unspecified.warning_count));
+                        if unspecified.findings.len() < unspecified.total_findings {
+                            ui.label(format!("Showing {} of {} unspecified pins.", unspecified.findings.len(), unspecified.total_findings));
+                        }
+                    }
                     if ran.total_findings == 0 && report.total_markers == 0 {
                         ui.label("No problems found.");
                     }
@@ -421,7 +429,7 @@ impl PcbApp {
                     report.findings.len() + report.wire_findings.len()
                 ));
             }
-            let count = conflict_rows.len() + rows.len();
+            let count = conflict_rows.len() + unspecified_rows.len() + rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 for index in range {
@@ -433,6 +441,21 @@ impl PcbApp {
                         continue;
                     }
                     let index = index - conflict_rows.len();
+                    if let Some(finding) = unspecified_rows.get(index) {
+                        let pin_label = format!("{} pin {}", finding.reference, finding.target.terminal);
+                        let summary = format!("{} · {pin_label} · Electrical type not set · {}", finding.severity.as_str(), finding.net);
+                        ui.push_id(("unspecified_pin", finding.key.as_str()), |ui| {
+                            ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
+                            ui.horizontal(|ui| {
+                                let show = input.is_some() && !finding.appearances.is_empty();
+                                if ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {pin_label}"))).inner.clicked() {
+                                    navigate = finding.appearances.first().map(Navigation::from);
+                                }
+                            });
+                        });
+                        continue;
+                    }
+                    let index = index - unspecified_rows.len();
                     let Some(Row { target, label, summary, positions, issue }) = rows.get(index) else { continue };
                     ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
                     ui.horizontal(|ui| {

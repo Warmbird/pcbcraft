@@ -8,11 +8,11 @@ plus the 5 hierarchical sheet interface directions from
 pairs).
 
 > **Scope and status:** This document defines the default conflict table data
-> model, its documented rationale, and the per-net `pin_conflict` ERC rule in
-> `crates/engine/src/erc/pin_conflict.rs` (evaluated by `schematic.run_erc`).
-> Each project stores its own table and edits it with one command
-> ([below](#project-table)). The per-pin "electrical type not set" warning for
-> connected `unspecified` pins and the GUI grid editor remain follow-up work
+> model, its documented rationale, the per-net `pin_conflict` ERC rule in
+> `crates/engine/src/erc/pin_conflict.rs`, and the per-pin `unspecified_pin`
+> ERC rule in `crates/engine/src/erc/unspecified_pin.rs` (both evaluated by
+> `schematic.run_erc`). Each project stores its own table and edits it with one
+> command ([below](#project-table)). The GUI grid editor remains follow-up work
 > under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
 
 ## Axes and orientation
@@ -129,7 +129,8 @@ constrain a net by themselves.
 `unspecified` carries no pairwise warnings in the default matrix and is `ok`
 against every connection kind except `no_connect` (wiring a `no_connect` pin is
 an `error`, listed below). Connected `unspecified` pins instead receive one
-"electrical type not set" warning per pin from a separate ERC rule.
+"electrical type not set" warning per pin from the dedicated
+[`unspecified_pin`](#connected-unspecified-pins-unspecified_pin) ERC rule.
 
 ### No-connect pins (`no_connect`)
 
@@ -161,6 +162,28 @@ of `schematic.run_erc` using the project's table:
   group produces one finding naming the table cell, severity, exact per-kind
   counts and a deterministic bounded sample of participating pins/interfaces
   with navigable appearances.
+
+## Connected unspecified pins (`unspecified_pin`)
+
+The `unspecified_pin` rule in `crates/engine/src/erc/unspecified_pin.rs` runs
+as part of `schematic.run_erc` and reports one `warning` ("electrical type not
+set") for each connected component pin whose effective electrical type is
+`unspecified`:
+
+- **One warning per connected pin:** two connected `unspecified` pins on the
+  same part produce two warnings; one connected `unspecified` pin wired to
+  multiple peers produces one warning; unconnected `unspecified` pins (bare or
+  no-connect marked) produce none. Warnings are never aggregated per part
+  definition and never duplicated per pair.
+- **Effective types and power symbols:** each pin resolves its selected
+  alternate pin function (or primary function when unselected), skips
+  power-behavior symbol terminals, and deduplicates repeated logical terminal
+  appearances on multi-unit parts into one finding carrying all navigable
+  appearances.
+- **Bounded, deterministic and read-only:** reports count every connected
+  `unspecified` pin (`total_findings` / `warning_count`) and retain up to `256`
+  detailed findings in deterministic logical-pin order without mutating the
+  project.
 
 ## Project table
 
@@ -204,7 +227,8 @@ separate ERC rules:
 
 - **Unset pin electrical types:** `unspecified` has no pairwise warnings;
   reporting one "electrical type not set" warning per connected `unspecified`
-  pin is a separate per-pin rule.
+  pin is handled by the separate [`unspecified_pin`](#connected-unspecified-pins-unspecified_pin)
+  rule.
 
 - **Undriven nets:** multiple `input` pins on a net are `ok` pairwise; whether
   the net has at least one driving source is a net-level rule.

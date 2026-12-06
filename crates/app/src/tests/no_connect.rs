@@ -969,7 +969,9 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Pin-type and interface conflicts"));
+    h.get_by_label(&format!(
+        "Revision {revision} · No-connect and unconnected pins · Pin-type and interface conflicts · Connected pin electrical type not set"
+    ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1006,7 +1008,10 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     let (ran, _) = h.state().session.erc_report().unwrap();
     let conflicts = ran.pin_conflict().unwrap();
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
-    h.get_by_label(&format!("Revision {} · No-connect and unconnected pins · Pin-type and interface conflicts", ran.revision));
+    h.get_by_label(&format!(
+        "Revision {} · No-connect and unconnected pins · Pin-type and interface conflicts · Connected pin electrical type not set",
+        ran.revision
+    ));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
     h.get_by_label(&label);
     h.get_by_label("Pin conflicts · Errors: 1 · Warnings: 0");
@@ -1014,6 +1019,121 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     h.state_mut().run("project.rename", &json!({"name":"Changed"}));
     h.run();
     assert!(h.query_by_label(&label).is_none());
+    h.get_by_label("The schematic changed since this check. Run again to refresh.");
+}
+
+/// Connected `unspecified` pins appear in the ERC dialog (one warning per connected pin, none for
+/// unconnected pins), support read-only Show navigation, agree with live MCP, and disappear once
+/// the schematic changes.
+#[test]
+fn erc_dialog_shows_and_navigates_connected_unspecified_pins() {
+    use pcbcraft_engine::{erc, library};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let symbol = json!({
+        "format": "pcbcraft-symbol/1",
+        "id": "tri-uns-ui",
+        "revision": 1,
+        "name": "Tri Unspecified",
+        "reference_prefix": "U",
+        "default_value": "TRI",
+        "terminals": [
+            {"id": "1", "electrical_type": "unspecified"},
+            {"id": "2", "electrical_type": "unspecified"},
+            {"id": "3", "electrical_type": "unspecified"}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -2_540_000], "max_nm": [2_540_000, 2_540_000]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [0, -1_270_000]},
+                {"terminal": "2", "at_nm": [0, 0]},
+                {"terminal": "3", "at_nm": [0, 1_270_000]}
+            ]
+        }]
+    });
+    app.session
+        .execute(
+            library::sources::LOAD,
+            &json!({
+                "source": "erc-ui-uns",
+                "documents": {
+                    "library.json": r#"{"format":"pcbcraft-library/1","id":"erc-ui-uns","name":"ERC UI unspecified","license":"MIT OR Apache-2.0"}"#,
+                    "symbols/tri-uns-ui.json": symbol.to_string(),
+                }
+            }),
+        )
+        .unwrap();
+    let definition = app.session.libraries().symbol("erc-ui-uns", "tri-uns-ui", 1).unwrap();
+    let digest = library::sources::symbol_digest(&definition).unwrap();
+    app.run(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "erc-ui-uns",
+            "definition": "tri-uns-ui",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "x_nm": 0,
+            "y_nm": 0,
+            "expected_revision": app.session.revision()
+        }),
+    );
+    for y_nm in [-10_160_000, 10_160_000] {
+        app.run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 50_800_000, "y_nm": y_nm, "expected_revision": app.session.revision()}));
+    }
+    let (u1_p1, r1_p1, u1_p2, r2_p1) = {
+        let project = app.session.project().unwrap();
+        let pin = |sym: usize, num: &str| project.symbols()[sym].terminals().into_iter().find(|t| t.number() == num).unwrap().inspect();
+        (pin(0, "1"), pin(1, "1"), pin(0, "2"), pin(2, "1"))
+    };
+    app.run(pcbcraft_engine::CONNECT_PINS, &json!({"from": u1_p1, "to": r1_p1, "expected_revision": app.session.revision()}));
+    app.run(pcbcraft_engine::CONNECT_PINS, &json!({"from": u1_p2, "to": r2_p1, "expected_revision": app.session.revision()}));
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    open_erc(&mut h);
+
+    let (ran, _) = h.state().session.erc_report().unwrap();
+    let unspecified = ran.unspecified_pin().unwrap();
+    assert_eq!((unspecified.total_findings, unspecified.warning_count), (2, 2));
+    assert_eq!(ran.pin_conflict().unwrap().total_findings, 0);
+    h.get_by_label("Unspecified pins · Warnings: 2");
+    h.get_by_label("Pin conflicts · Errors: 0 · Warnings: 0");
+    let row1 = format!("warning · U1 pin 1 · Electrical type not set · {}", unspecified.findings[0].net);
+    let row2 = format!("warning · U1 pin 2 · Electrical type not set · {}", unspecified.findings[1].net);
+    h.get_by_label(&row1);
+    h.get_by_label(&row2);
+    h.get_by_label("Show U1 pin 1");
+    h.get_by_label("Show U1 pin 2");
+
+    // Live MCP reads the exact same report without rerunning.
+    let ctx = h.ctx.clone();
+    let read = {
+        let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
+        let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+        pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap()
+    };
+    assert_eq!(read["erc_report"]["rules"][2]["rule"], "unspecified_pin");
+    assert_eq!(read["erc_report"]["rules"][2]["result"]["unspecified_pin_check"]["warning_count"], 2);
+
+    // Show navigates to U1 read-only.
+    click(&mut h, "Show U1 pin 1");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(before.symbols()[0].id().as_str()));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+
+    // Reopen and edit: stale state hides the unspecified-pin rows.
+    open_erc(&mut h);
+    h.get_by_label(&row1);
+    h.state_mut().run("project.rename", &json!({"name": "Changed"}));
+    h.run();
+    assert!(h.query_by_label(&row1).is_none());
+    assert!(h.query_by_label("Unspecified pins · Warnings: 2").is_none());
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
 }
 
@@ -1100,7 +1220,13 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {} · {}", read["revision"], erc::NO_CONNECT.title, erc::PIN_CONFLICT.title));
+    h.get_by_label(&format!(
+        "Revision {} · {} · {} · {}",
+        read["revision"],
+        erc::NO_CONNECT.title,
+        erc::PIN_CONFLICT.title,
+        erc::UNSPECIFIED_PIN.title
+    ));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);

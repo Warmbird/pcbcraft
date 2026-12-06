@@ -212,6 +212,12 @@ The registered rules are:
   project's [pin-type conflict table](../schematic/erc-pin-conflict-table.md)
   (edited or reset with `schematic.set_erc_pin_conflict`), with exact totals
   and bounded participating-endpoint lists.
+- `unspecified_pin`: `result.unspecified_pin_check` reports one "electrical
+  type not set" warning per connected component pin whose effective electrical
+  type is `unspecified` (respecting alternate pin functions, excluding
+  power-behavior symbol terminals, deduplicating multi-unit logical terminals),
+  with exact totals and up to 256 detailed findings carrying navigable
+  appearances.
 
 Two runs on one revision return identical bytes.
 
