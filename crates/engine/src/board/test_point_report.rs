@@ -235,7 +235,7 @@ fn via_nets(view: BoardView<'_>, pad_net: impl Fn(Pad) -> Option<usize>) -> BTre
     let via_start = lands.len() + view.tracks().len();
     let nets: Vec<_> = lands.iter().map(|land| Pad::parse(&land.key.0, &land.key.1).and_then(&pad_net)).collect();
     let mut result = BTreeMap::new();
-    for island in track::with_pad_contacts(&lands, &copper, members) {
+    for island in track::with_logical_pad_contacts(&lands, &copper, members, &super::pad_groups::DirectPadTies::capture(view)) {
         let mut assigned = island.iter().filter_map(|&node| nets.get(node).copied().flatten());
         let Some(first) = assigned.next() else { continue };
         let net = if assigned.any(|other| other != first) { ViaNet::Ambiguous } else { ViaNet::Assigned(first) };

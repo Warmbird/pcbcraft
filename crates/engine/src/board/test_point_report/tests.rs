@@ -553,12 +553,25 @@ fn report_density_exceeded() {
         mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
     }
 
+    // Board Y grows downward while the output frame is Y-up, so positive board Y under BoardZero
+    // maps to negative output Y in [-10, 0) mm and buckets at cell_origin (0, -10) mm.
     let output =
         session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","max_probes_per_cm2":10.0,"density_cell_mm":10.0})).unwrap();
     let findings: Vec<_> = output["test_points"]["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "density_exceeded").collect();
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0]["count"], 12);
     assert_eq!(findings[0]["limit"], 10.0);
+    assert_eq!(findings[0]["cell_origin"]["x_mm"], "0.000000");
+    assert_eq!(findings[0]["cell_origin"]["y_mm"], "-10.000000");
+
+    // Moving the placement origin below the vias flips output Y positive into [0, 10) mm,
+    // bucketing the same 12 probes at cell_origin (0, 0) mm.
+    apply(&mut session, SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"point","x_nm":0,"y_nm":10_000_000}}));
+    let shifted =
+        session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","max_probes_per_cm2":10.0,"density_cell_mm":10.0})).unwrap();
+    let findings: Vec<_> = shifted["test_points"]["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "density_exceeded").collect();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["count"], 12);
     assert_eq!(findings[0]["cell_origin"]["x_mm"], "0.000000");
     assert_eq!(findings[0]["cell_origin"]["y_mm"], "0.000000");
 }
