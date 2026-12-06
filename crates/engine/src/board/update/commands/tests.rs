@@ -378,7 +378,7 @@ fn selective_apply_rejects_duplicate_exclude_changes_without_cached_plan() {
     let revision = session.revision();
     let snapshot = session.snapshot().unwrap();
     assert!(session.cached_board_update().is_none());
-    let token = Uuid::new_v4().to_string();
+    let token = Uuid::from_u128(1).to_string();
     let error = session.apply(APPLY_UPDATE, &json!({"plan_token":token,"exclude_changes":[1, 1],"expected_revision":revision})).unwrap_err();
     assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
     assert!(error.to_string().contains("unique positive board update change IDs"), "{error}");
@@ -493,7 +493,7 @@ fn selective_apply_protects_locked_footprint_and_accepts_independent_change() {
     assert_eq!(report["changes"]["blockers"], json!([{"kind":"missing_package","component":missing}]));
     let revision = session.revision();
     let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
-    assert!(refusal.to_string().contains("board update blockers"));
+    assert!(refusal.to_string().contains("package blockers"));
     assert_eq!(session.revision(), revision);
     assert_eq!(report["removal_safety"]["unblocked_removals"], 1, "the locked removal is checked, not blocked");
     let before = session.snapshot().unwrap();
@@ -543,8 +543,8 @@ fn selective_apply_preserves_locked_board_only_footprint() {
     let mut session = initialized();
     let mut snapshot = session.project().unwrap().clone();
     let package = crate::board::definition::basic_components("resistor-0402").unwrap();
-    let board_only_id = snapshot.board.footprints().iter().map(|footprint| footprint.id).max().unwrap_or(0) + 1;
-    let mut board_only = crate::board::Footprint::default_for(board_only_id, 0, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 }, 1);
+    let board_only_id = snapshot.highest_id() + 1;
+    let mut board_only = crate::board::Footprint::new(board_only_id, 0, 1, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 });
     board_only.board_reference = Some("H1".into());
     board_only.library = Some(package.library.clone());
     board_only.definition = package.id.clone();
@@ -558,6 +558,7 @@ fn selective_apply_preserves_locked_board_only_footprint() {
         board.definitions.insert(package.key(), package);
         board.append_saved(board_only).unwrap();
     }
+    snapshot.numeric_id_high_water = snapshot.numeric_id_high_water.map(|high| high.max(board_only_id));
     let bytes = encode_documents(Arc::new(snapshot)).unwrap();
     session.open_snapshot(decode_documents(&bytes).unwrap());
 
@@ -1018,11 +1019,29 @@ fn failed_candidate_validation_is_atomic_and_uninitialized_legacy_is_explicit() 
     let report = plan(&mut session);
     let snapshot = session.snapshot().unwrap();
     let revision = session.revision();
-    let proposed = &mut session.update_plan.as_mut().unwrap().proposed;
-    proposed.components.values_mut().next().unwrap().package.as_mut().unwrap().mapping.insert("1".into(), "INVALID".into());
-    assert!(session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).is_err());
+    let Some(ReviewSlot::Eco(plan)) = session.update_plan.as_mut() else { panic!("missing native ECO preview") };
+    assert!(matches!(plan.payload, Payload::LegacyLazy));
+    plan.proposed.components.values_mut().next().unwrap().package.as_mut().unwrap().mapping.insert("1".into(), "INVALID".into());
+    assert!(session.checked_eco_candidate().is_none());
+    let Some(ReviewSlot::Eco(plan)) = &session.update_plan else { panic!("missing captured inputs") };
+    let native = apply_candidate(&snapshot, &plan.accepted, &plan.proposed).unwrap_err();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let history = (session.undo.len(), session.redo.len());
+    use crate::board::relations::{
+        probes::{Op, trace},
+        tests::Observe,
+    };
+    let observer: Arc<Observe> = Arc::default();
+    session.observe_edits(Some(observer.clone()));
+    let (result, ops) = trace(|| session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})));
+    assert_eq!(ops, [Op::BuildEco]);
+    assert_eq!(result.unwrap_err().to_string(), native);
     assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert!(observer.0.lock().unwrap().is_empty());
+    assert!(session.checked_eco_candidate().is_none());
 }
 
 /// Counting serialization stops before oversized complete reports can be cached.
