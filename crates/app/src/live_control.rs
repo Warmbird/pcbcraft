@@ -279,7 +279,7 @@ impl Request {
     /// A request as an authenticated peer sends it, with the receiver its answer goes to.
     pub(super) fn local(body: Value, deadline: Instant, generation: u64) -> (Self, Receiver<Value>) {
         let (reply, response) = mpsc::sync_channel(1);
-        (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()) }, response)
+        (Request { body, deadline, reply, generation, session_id: 42, authority: Arc::new(RequestAuthority::default()) }, response)
     }
 }
 
@@ -728,6 +728,7 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Cancelled, "Design check request expired")));
             return;
         }
+        self.retire_check_ticket();
         if self.remote_check.ticketed.is_some() {
             request.answer(Err(pcbcraft_mcp::design_check::busy()));
             return;

@@ -207,7 +207,7 @@ impl Session {
 
     /// Identity of the currently active board-update preview, for summary cache invalidation.
     pub(crate) fn board_update_plan_token(&self) -> Option<Uuid> {
-        self.update_plan.as_ref().filter(|plan| plan.matches(self)).map(|plan| plan.token)
+        self.eco_plan().map(|plan| plan.base.token)
     }
 
     /// Publish a small preview summary in ordinary inspection, avoiding repeated

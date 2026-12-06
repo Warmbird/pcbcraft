@@ -413,9 +413,11 @@ terminal field and pass the sheet UUID separately when required. For
 "symbol":..., "terminal":...}` with the page's `project`, the item's `sheet`,
 and the two endpoint fields. Pass the page's `revision` as `expected_revision`.
 
-`kind: "track"` returns board track records; `kind: "via"` returns authored via
-records without resolving physical connectivity. These are collection filters,
-not general query expressions.
+`kind: "track"` and `kind: "via"` return the same routed board track and via
+records as `inspect_project`, with physical copper-island connectivity resolved
+(`net`, `net_id`, `net_status`, and `connected_to_pad`, or `geometry_error`, plus
+`assignment_mode`, `net_state`, `protection`, and `effective_protection` on
+vias). These are collection filters, not general query expressions.
 
 `page_size` defaults to 1,000 and accepts 1 through 5,000. The byte limit can
 make a page shorter. For the first page, omit `cursor` from the MCP tool call;
@@ -527,7 +529,8 @@ time remaining. Keep the ticket private to the client that started the check.
 Call with `{"action":"poll","job":"<ticket>"}` for progress or the final
 `state: "completed"` response with `revision` and `design_check`. A headless
 poll keeps checking for up to a quarter of a second, finishing the batch it is
-in, then returns progress; the desktop runs the check on its checker worker.
+in, then returns progress; the desktop runs the check on its checker worker and
+answers each `start`, `poll` and `cancel` call within the ordinary command wait.
 Call with `{"action":"cancel","job":"<ticket>"}` to discard unfinished work
 or an uncollected report. Cancellation returns the tool error `cancelled` and
 no report. It does not edit the design, add an undo entry or write project files.
