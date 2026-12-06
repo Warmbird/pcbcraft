@@ -40,7 +40,7 @@ pub(crate) fn command_id(params: &Value) -> Result<&str, Failure> {
 }
 
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
-/// `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
+/// `project.inspect_page`, `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
 pub trait Backend {
     /// Run an engine or project operation and return its result or a coded tool error.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure>;
@@ -266,6 +266,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             }
         }
         "project.inspect" => Ok(session.inspect()),
+        "project.inspect_page" => session.inspect_page(params).map_err(Failure::from),
         "project.cross_probe" => cross_probe(session, params),
         "project.resolve_counterparts" => {
             let source = pcbcraft_engine::board::correspondence::Source::parse(&params["source"])
