@@ -396,6 +396,7 @@ fn place_label(session: &mut Session, sheet: SheetTarget, endpoint: WireEndpoint
 /// Build a synthetic five-resistor circuit with two 3-pin named nets on non-overlapping rows:
 /// - `NET_A`: R1.1, R2.2, R3.2
 /// - `NET_B`: R1.2, R4.1, R5.1
+///
 /// Returns `(session, root_sheet, r1_id, wire_r1_1, wire_r1_2, r2_symbol, r4_symbol, r1_symbol)`.
 fn two_net_fixture() -> (Session, SheetTarget, String, String, String, String, String, String) {
     let mut session = Session::default();
