@@ -1152,7 +1152,7 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     assert_eq!(unmarked.pins()[0].differential_polarity, None);
 }
 
-/// Polarity in a standalone source requires `pcbcraft-symbol/10` (versions 1-8 refuse it) even if
+/// Polarity in a standalone source requires `pcbcraft-symbol/10` (versions 1-9 refuse it) even if
 /// its only appearance is in an inactive unit, retains version-8 500 mm reach, and unmarked
 /// editor exports retain their legacy formats without adding polarity fields.
 #[test]

@@ -152,23 +152,24 @@ the file and the reason; the rest of the library still loads.
 
 The native parser and placement commands support:
 
-- **Up to 1,024 logical terminals**, each appearing in at least one unit. Formats 6–8 and 10 also allow zero terminals. The
+- **Up to 1,024 logical terminals**, each appearing in at least one unit. Formats 6–10 also allow zero terminals. The
   legacy two-pad footprint only maps symbols with exactly pins `"1"` and `"2"`.
   [Physical footprints](footprint-library.md) validate complete terminal and pad coverage
   with exclusive pad ownership. Multiple pads may map to one terminal, and other
   pads can be explicitly unconnected;
   the starter NPN uses three SOT-23 pads.
-- **1 to 32 units in formats 4–8 and 10**, including shared supply-terminal appearances.
+- **1 to 32 units in formats 4–10**, including shared supply-terminal appearances.
   Each unit is placed once per part, and units on different sheets retain one
   reference, Value and physical package. Formats 1–3 retain one unit and therefore hold at most 441 terminals. See the
   [multi-unit contract](symbol-schema.md#multiple-schematic-units).
 - **Pin positions.** Formats 1–5 use the 1.27 mm grid within 12.7 mm of the
   symbol origin on each axis. Formats 6 and 7 store exact nanometer coordinates
   within 100 mm of the origin. Format 7 allows distinct terminals to share a
-  contact in the same unit. Formats 8 and 10 extend the range of pins, pin leads
-  and drawings to 500 mm, with format 10 retaining exact coordinates and shared
-  contacts while adding optional explicit differential polarity. A placement must
-  keep its pins within the sheet bounds.
+  contact in the same unit. Formats 8–10 extend the range of pins, pin leads
+  and drawings to 500 mm, with format 10 retaining exact coordinates, shared
+  contacts and format 9's optional `source` provenance while adding optional
+  explicit differential polarity. A placement must keep its pins within the
+  sheet bounds.
 
 ## Native sources
 

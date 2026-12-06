@@ -715,7 +715,7 @@ pub(crate) struct SavedSymbol<'a> {
     defaults: Option<&'a Defaults>,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'a parts::CategoryBinding>,
-    /// Per-symbol provenance; only `pcbcraft-symbol/9` carries it, so older copies keep their bytes.
+    /// Per-symbol provenance; only `pcbcraft-symbol/9` and `pcbcraft-symbol/10` carry it, so older copies keep their bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a crate::board::definition::Source>,
     terminals: Vec<SavedTerminal<'a>>,
