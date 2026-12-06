@@ -145,6 +145,11 @@ impl Startup {
         }
     }
 
+    /// True while the recovery dialog is showing the discard confirmation instead of its main footer.
+    pub(crate) fn confirming_discard(&self) -> bool {
+        self.confirm.is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_dir(&mut self, dir: PathBuf) {
         self.dir = Some(dir);
