@@ -641,112 +641,162 @@ impl<'a> BoardView<'a> {
         'a: 's,
     {
         let mut placements = placements.peekable();
-        let accepted = placements.peek().and(self.project.board.baseline.as_ref()).map(|baseline| (baseline, baseline.terminal_net_index()));
-        placements.filter_map(move |footprint| {
-            #[cfg(test)]
-            super::PLACEMENT_GEOMETRY_VISITS.set(super::PLACEMENT_GEOMETRY_VISITS.get() + 1);
-            let reference = footprint.reference_on(self.project)?;
-            let definition = self.project.board.definition_for(footprint);
-            let value = footprint.display_value(self.project);
-            let pins = footprint.terminals_by_pad();
-            let jumpers =
-                definition.filter(|definition| !definition.jumper_groups.is_empty() && self.has_accepted_connectivity()).and_then(|definition| {
-                    let (_, index) = accepted.as_ref()?;
-                    Some(super::pad_groups::jumper_sets(&definition.jumper_groups, |pad| index.get(&(footprint.component, *pins.get(pad)?)).copied()))
-                });
-            let live = footprint.schematic_owner().filter(|_| accepted.is_none()).map(|owner| self.project.first_component_terminals(owner));
-            #[cfg(test)]
-            FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
-            let paths = graphics(self.project, footprint, reference, &value);
-            let mut placed = FootprintView {
-                board: self.target,
-                id: format!("footprint-{}", footprint.id),
-                component: footprint.schematic_owner().map(|owner| format!("component-{owner}")).unwrap_or_default(),
-                reference: reference.into(),
-                value,
-                definition: footprint.definition.as_str().into(),
-                position: Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
-                rotation: footprint.rotation,
-                pads: footprint
-                    .projected_pads(definition)
-                    .map(|(pad, center, physical)| {
-                        let copper = physical.map(|p| rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation));
-                        let analytic = physical.and_then(|p| p.land().analytic_at(center, footprint.rotation, footprint.bottom));
-                        let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
-                        let stack = physical
-                            .and_then(|physical| {
-                                let membership = copper_layers.as_ref()?;
-                                let stack = resolve_pad_stack(footprint, physical, membership);
-                                let definition = definition?;
-                                let authored = if footprint.pad_overrides.contains_key(&physical.number) {
-                                    definition
-                                        .pads
-                                        .iter()
-                                        .find(|candidate| candidate.number == physical.number)
-                                        .and_then(|candidate| candidate.process)
-                                } else {
-                                    physical.process
-                                };
-                                let process = authored.unwrap_or_default().inherit(definition.process.unwrap_or_default());
-                                with_derived_apertures(stack, footprint, physical, membership, process)
-                            })
-                            .map(Box::new);
-                        let graph = || self.project.borrowed_electrical_connectivity();
-                        let net_membership = pins
-                            .get(pad.as_str())
-                            .and_then(|&pin| {
-                                if let Some((_, index)) = &accepted {
-                                    index.get(&(footprint.component, pin)).copied()
-                                } else {
-                                    graph().net_index_for(*live.as_ref()?.get(pin)?)
-                                }
-                            })
-                            .or_else(|| jumpers.as_ref()?.iter().find(|set| set.pads.contains(pad.as_str())).map(|set| set.net));
-                        let net = net_membership.and_then(|index| {
-                            if let Some((baseline, _)) = &accepted { baseline.net_name(index) } else { Some(graph().net_name(index)) }
-                        });
-                        let local = self.project.board.local_nets.pad(super::Pad { board: None, footprint: footprint.id, number: pad });
-                        let (net_membership, net) = local.map_or((net_membership, net), |(member, name)| (Some(member), Some(name.to_owned())));
-                        PadView {
-                            number: pad.as_str().to_owned(),
-                            center,
-                            copper,
-                            size_nm: physical.map_or((0, 0), |p| (p.width_nm, p.height_nm)),
-                            copper_layers,
-                            stack,
-                            cardinal: physical.is_some_and(|pad| pad.rotation.is_multiple_of(90)),
-                            shape: physical.map_or(super::definition::PadShape::Rectangle, |p| {
-                                if p.shape.is_polygon() { p.land().place(p.center, &|point| footprint.point(point)).shape } else { p.shape.clone() }
-                            }),
-                            analytic,
-                            corner_radius_nm: physical.map_or(0, |p| p.corner_radius_nm),
-                            drill_nm: physical.and_then(|p| p.drill_nm),
-                            plated_slot: physical
-                                .and_then(|p| p.plated_slot)
-                                .and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
-                            through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
-                            net,
-                            net_membership,
-                        }
-                    })
-                    .collect(),
-                non_plated_holes: self.project.board.definition_for(footprint).into_iter().flat_map(|d| footprint.non_plated_holes(d)).collect(),
-                mechanical_slots: definition.into_iter().flat_map(|d| footprint.mechanical_slots(d)).map(|(_, slot)| slot).collect(),
-                graphics: paths.physical,
-                user_graphics: paths.user,
-                physical_reference: definition
-                    .is_some_and(|d| d.reference.is_some() || footprint.reference_text.as_ref().is_some_and(|text| text.visible == Some(true))),
-                reference_offset: footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET),
-                reference_text: footprint.reference_text.clone(),
-                reference_appearance: super::reference::Resolved::new(definition, reference, self.silkscreen(), footprint.reference_text.as_ref()),
-                pending_removal: footprint.pending_removal(self.project),
-                bottom: footprint.bottom,
-                locked: footprint.locked,
-                pad_copper_error: None,
-            };
-            placed.pad_copper_error = attach_pad_copper(&mut placed).err();
-            Some(placed)
-        })
+        let accepted = placements.peek().and(self.project.board.baseline.as_deref()).map(|baseline| (baseline, baseline.terminal_net_index()));
+        placements.filter_map(move |footprint| self.resolve_footprint(footprint, accepted.as_ref().map(|(baseline, index)| (*baseline, index))))
+    }
+
+    /// Resolve one placement using a caller-supplied accepted terminal index, avoiding a
+    /// synchronous whole-board baseline scan during cooperative edits.
+    pub(super) fn resolve_footprint_with_accepted(
+        self,
+        footprint: &'a super::Footprint,
+        accepted: Option<&BTreeMap<(u64, &'a str), usize>>,
+    ) -> Option<FootprintView<'a>> {
+        self.resolve_footprint(footprint, self.project.board.baseline.as_deref().zip(accepted))
+    }
+
+    /// Resolve one physical definition pad's copper geometry (including overrides and padstack
+    /// layers) without consulting board-wide net indices or generating footprint graphics.
+    pub(super) fn resolve_copper_pad(
+        self,
+        footprint: &super::Footprint,
+        definition: &super::definition::FootprintDefinition,
+        pad: &super::definition::RectPad,
+    ) -> Option<PadView> {
+        let number = crate::schematic::PinNumber::new(&pad.number)?;
+        let effective = footprint.pad_overrides.get(&pad.number).unwrap_or(pad);
+        let center = footprint.point(pad.center);
+        Some(self.resolve_pad_view(footprint, Some(definition), (number, center, Some(effective)), (None, None)))
+    }
+
+    /// Merge pad-owned copper artwork onto one footprint's resolved copper pads without
+    /// generating silkscreen graphics or rebuilding board-wide net indices.
+    pub(super) fn attach_footprint_pad_copper(
+        self,
+        footprint: &super::Footprint,
+        definition: &super::definition::FootprintDefinition,
+        pads: &mut [PadView],
+    ) -> Result<(), String> {
+        let Some(reference) = footprint.reference_on(self.project) else { return Ok(()) };
+        let value = footprint.display_value(self.project);
+        let paths = user_graphics(self.project, footprint, Some(definition), reference, &value);
+        attach_pad_copper_to_pads(reference, pads, &paths)
+    }
+
+    /// Resolve one pad's physical copper geometry and derived aperture stack.
+    fn resolve_pad_view(
+        self,
+        footprint: &super::Footprint,
+        definition: Option<&super::definition::FootprintDefinition>,
+        (pad, center, physical): (crate::schematic::PinNumber, Point, Option<&super::definition::RectPad>),
+        (net, net_membership): (Option<String>, Option<usize>),
+    ) -> PadView {
+        let copper = physical.map(|p| rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation));
+        let analytic = physical.and_then(|p| p.land().analytic_at(center, footprint.rotation, footprint.bottom));
+        let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
+        let stack = physical
+            .and_then(|physical| {
+                let membership = copper_layers.as_ref()?;
+                let stack = resolve_pad_stack(footprint, physical, membership);
+                let definition = definition?;
+                let authored = if footprint.pad_overrides.contains_key(&physical.number) {
+                    definition.pads.iter().find(|candidate| candidate.number == physical.number).and_then(|candidate| candidate.process)
+                } else {
+                    physical.process
+                };
+                let process = authored.unwrap_or_default().inherit(definition.process.unwrap_or_default());
+                with_derived_apertures(stack, footprint, physical, membership, process)
+            })
+            .map(Box::new);
+        PadView {
+            number: pad.as_str().to_owned(),
+            center,
+            copper,
+            size_nm: physical.map_or((0, 0), |p| (p.width_nm, p.height_nm)),
+            copper_layers,
+            stack,
+            cardinal: physical.is_some_and(|pad| pad.rotation.is_multiple_of(90)),
+            shape: physical.map_or(super::definition::PadShape::Rectangle, |p| {
+                if p.shape.is_polygon() { p.land().place(p.center, &|point| footprint.point(point)).shape } else { p.shape.clone() }
+            }),
+            analytic,
+            corner_radius_nm: physical.map_or(0, |p| p.corner_radius_nm),
+            drill_nm: physical.and_then(|p| p.drill_nm),
+            plated_slot: physical.and_then(|p| p.plated_slot).and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
+            through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
+            net,
+            net_membership,
+        }
+    }
+
+    /// Resolve one placed footprint against a supplied accepted terminal index.
+    fn resolve_footprint(
+        self,
+        footprint: &'a super::Footprint,
+        accepted: Option<(&'a super::update::Baseline, &BTreeMap<(u64, &'a str), usize>)>,
+    ) -> Option<FootprintView<'a>> {
+        #[cfg(test)]
+        super::PLACEMENT_GEOMETRY_VISITS.set(super::PLACEMENT_GEOMETRY_VISITS.get() + 1);
+        let reference = footprint.reference_on(self.project)?;
+        let definition = self.project.board.definition_for(footprint);
+        let value = footprint.display_value(self.project);
+        let pins = footprint.terminals_by_pad();
+        let jumpers =
+            definition.filter(|definition| !definition.jumper_groups.is_empty() && self.has_accepted_connectivity()).and_then(|definition| {
+                let (_, index) = accepted?;
+                Some(super::pad_groups::jumper_sets(&definition.jumper_groups, |pad| index.get(&(footprint.component, *pins.get(pad)?)).copied()))
+            });
+        let live = footprint.schematic_owner().filter(|_| accepted.is_none()).map(|owner| self.project.first_component_terminals(owner));
+        #[cfg(test)]
+        FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
+        let paths = graphics(self.project, footprint, reference, &value);
+        let mut placed = FootprintView {
+            board: self.target,
+            id: format!("footprint-{}", footprint.id),
+            component: footprint.schematic_owner().map(|owner| format!("component-{owner}")).unwrap_or_default(),
+            reference: reference.into(),
+            value,
+            definition: footprint.definition.as_str().into(),
+            position: Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
+            rotation: footprint.rotation,
+            pads: footprint
+                .projected_pads(definition)
+                .map(|(pad, center, physical)| {
+                    let graph = || self.project.borrowed_electrical_connectivity();
+                    let net_membership = pins
+                        .get(pad.as_str())
+                        .and_then(|&pin| {
+                            if let Some((_, index)) = accepted {
+                                index.get(&(footprint.component, pin)).copied()
+                            } else {
+                                graph().net_index_for(*live.as_ref()?.get(pin)?)
+                            }
+                        })
+                        .or_else(|| jumpers.as_ref()?.iter().find(|set| set.pads.contains(pad.as_str())).map(|set| set.net));
+                    let net = net_membership.and_then(|index| {
+                        if let Some((baseline, _)) = accepted { baseline.net_name(index) } else { Some(graph().net_name(index)) }
+                    });
+                    let local = self.project.board.local_nets.pad(super::Pad { board: None, footprint: footprint.id, number: pad });
+                    let (net_membership, net) = local.map_or((net_membership, net), |(member, name)| (Some(member), Some(name.to_owned())));
+                    self.resolve_pad_view(footprint, definition, (pad, center, physical), (net, net_membership))
+                })
+                .collect(),
+            non_plated_holes: self.project.board.definition_for(footprint).into_iter().flat_map(|d| footprint.non_plated_holes(d)).collect(),
+            mechanical_slots: definition.into_iter().flat_map(|d| footprint.mechanical_slots(d)).map(|(_, slot)| slot).collect(),
+            graphics: paths.physical,
+            user_graphics: paths.user,
+            physical_reference: definition
+                .is_some_and(|d| d.reference.is_some() || footprint.reference_text.as_ref().is_some_and(|text| text.visible == Some(true))),
+            reference_offset: footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET),
+            reference_text: footprint.reference_text.clone(),
+            reference_appearance: super::reference::Resolved::new(definition, reference, self.silkscreen(), footprint.reference_text.as_ref()),
+            pending_removal: footprint.pending_removal(self.project),
+            bottom: footprint.bottom,
+            locked: footprint.locked,
+            pad_copper_error: None,
+        };
+        placed.pad_copper_error = attach_pad_copper(&mut placed).err();
+        Some(placed)
     }
 
     /// Inspect the same names used by physical pads and copper, with aliases and typed
@@ -878,20 +928,24 @@ impl<'a> BoardView<'a> {
 /// Compile each pad's additional copper with its placed land before it reaches
 /// routing, connectivity, clearance or fabrication. Keep original lands for apertures.
 fn attach_pad_copper(placed: &mut FootprintView<'_>) -> Result<(), String> {
+    attach_pad_copper_to_pads(&placed.reference, &mut placed.pads, &placed.user_graphics)
+}
+
+fn attach_pad_copper_to_pads(reference: &str, pads: &mut [PadView], user_graphics: &[UserGraphicView]) -> Result<(), String> {
     use super::user_artwork::CopperOwner;
     use pcbcraft_geometry::planar::Regions;
 
     let mut overlays = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for path in &placed.user_graphics {
+    for path in user_graphics {
         if let Some(CopperOwner::Pad { number }) = &path.copper_owner {
             overlays.entry((number.as_str(), path.layer)).or_default().push(path);
         }
     }
     let mut resolved = Vec::new();
     for ((number, layer), outlines) in overlays {
-        let error = |reason: &str| format!("Copper artwork on {} pad {number}: {reason}", placed.reference);
-        let index = placed.pads.iter().position(|pad| pad.number == number).ok_or_else(|| error("the owner pad is missing."))?;
-        let base = placed.pads[index].copper_land_on(layer).ok_or_else(|| error("the owner pad has no land on this copper layer."))?;
+        let error = |reason: &str| format!("Copper artwork on {reference} pad {number}: {reason}");
+        let index = pads.iter().position(|pad| pad.number == number).ok_or_else(|| error("the owner pad is missing."))?;
+        let base = pads[index].copper_land_on(layer).ok_or_else(|| error("the owner pad has no land on this copper layer."))?;
         let mut material = vec![if let Some(material) = base.analytic_material() {
             material.clone()
         } else {
@@ -910,7 +964,7 @@ fn attach_pad_copper(placed: &mut FootprintView<'_>) -> Result<(), String> {
         resolved.push((index, layer, base, copper));
     }
     for (index, layer, base, copper) in resolved {
-        let stack = placed.pads[index].stack.get_or_insert_with(Default::default);
+        let stack = pads[index].stack.get_or_insert_with(Default::default);
         stack.aperture_copper.push((layer, base));
         if let Some((_, land)) = stack.copper.iter_mut().find(|(id, _)| *id == layer) {
             *land = Some(copper);

@@ -102,7 +102,7 @@ impl Session {
 /// does not send a candidate for publication. No connectivity work runs during publication.
 async fn prepare(project: &Project, target: BoardTarget, params: &Value) -> Prepared {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-    let Cut { tracks, vias, unrouted } = plan(view, &params["from"], &params["to"]).await?;
+    let Cut { tracks, vias, unrouted, lands, contacts } = plan(view, &params["from"], &params["to"]).await?;
     let mut removed = Map::new();
     for (key, ids) in [("tracks", &tracks), ("vias", &vias)] {
         let mut report_ids = Vec::new();
@@ -120,12 +120,8 @@ async fn prepare(project: &Project, target: BoardTarget, params: &Value) -> Prep
     report.insert("removed".into(), Value::Object(removed));
     report.insert("requested".into(), json!({"from":params["from"],"to":params["to"]}));
     report.insert("unrouted".into(), Value::Array(unrouted));
-    if let Some(candidate) = &candidate
-        && super::has_placed_net_ties(candidate)
-    {
-        let view = candidate.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let geometry = crate::board::clearance::BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
-        super::validate_tie_contacts(project, target, &geometry, &BTreeSet::new(), &BTreeSet::new())?;
+    if candidate.is_some() {
+        validate_unroute_tie_contacts(view, &lands, &contacts, None, None, (&tracks, &vias)).await?;
     }
     Ok((candidate.filter(|_| !dry_run), Value::Object(report)))
 }
@@ -280,42 +276,17 @@ struct Cut {
     tracks: Vec<Uuid>,
     vias: Vec<Uuid>,
     unrouted: Vec<Value>,
+    lands: Vec<Land>,
+    contacts: Contacts,
 }
 
 /// Project placed footprints' physical lands one footprint and one pad per unit, skipping
-/// graphics and display net names. Pads with layer-specific lands, overrides, or compound
-/// copper use the board view's resolved split-layer projections, including plated barrels
-/// where a land is omitted.
+/// graphics, display net names, and board-wide baseline scans. Pads with layer-specific
+/// lands, overrides, or compound copper resolve per pad and attach pad-owned copper artwork
+/// per footprint, preserving split-layer projections and plated barrels where a land is omitted.
 async fn project_lands(view: BoardView<'_>) -> Result<Vec<Land>, CommandError> {
     let mut lands = Vec::new();
     let project = view.project();
-    let mut projection_ids = BTreeSet::new();
-    for footprint in project.board.footprints() {
-        plan_unit().await;
-        if !footprint.pad_overrides.is_empty()
-            || project
-                .board
-                .definition_for(footprint)
-                .is_some_and(|definition| definition.has_padstacks() || super::super::pad_groups::has_pad_copper(definition))
-        {
-            projection_ids.insert(format!("footprint-{}", footprint.id));
-        }
-    }
-    let mut resolved = BTreeMap::new();
-    if !projection_ids.is_empty() {
-        for footprint in view.footprints_for_ids(&projection_ids) {
-            plan_unit().await;
-            if let Some(error) = footprint.pad_copper_error {
-                return Err(CommandError::Unavailable(error));
-            }
-            let mut projected = Vec::new();
-            for pad in footprint.pads {
-                plan_unit().await;
-                projected.extend(super::split_lands(&footprint.id, pad));
-            }
-            resolved.insert(footprint.id, projected);
-        }
-    }
     for footprint in project.board.footprints() {
         plan_unit().await;
         // Match the resolved footprint view, but skip graphics and unused display-net names.
@@ -324,11 +295,25 @@ async fn project_lands(view: BoardView<'_>) -> Result<Vec<Land>, CommandError> {
         }
         let Some(definition) = project.board.definition_for(footprint) else { continue };
         let id = format!("footprint-{}", footprint.id);
-        if let Some(projected) = resolved.remove(&id) {
-            for land in projected {
+        let has_pad_copper = super::super::pad_groups::has_pad_copper(definition);
+        if !footprint.pad_overrides.is_empty() || definition.has_padstacks() || has_pad_copper {
+            let mut pads = Vec::with_capacity(definition.pads.len());
+            for pad in &definition.pads {
                 plan_unit().await;
-                land.validate_material().map_err(CommandError::Unavailable)?;
-                lands.push(land);
+                if let Some(resolved) = view.resolve_copper_pad(footprint, definition, pad) {
+                    pads.push(resolved);
+                }
+            }
+            if has_pad_copper {
+                plan_unit().await;
+                view.attach_footprint_pad_copper(footprint, definition, &mut pads).map_err(CommandError::Unavailable)?;
+            }
+            for pad in pads {
+                for land in super::split_lands(&id, pad) {
+                    plan_unit().await;
+                    land.validate_material().map_err(CommandError::Unavailable)?;
+                    lands.push(land);
+                }
             }
             continue;
         }
@@ -338,7 +323,7 @@ async fn project_lands(view: BoardView<'_>) -> Result<Vec<Land>, CommandError> {
             let number = number.as_str();
             let CopperLayers::Resolved { layers, .. } = CopperLayers::resolve(view.setup(), pad.copper, footprint.bottom) else { continue };
             let center = footprint.point(pad.center);
-            lands.push(Land {
+            let land = Land {
                 key: (id.clone(), number.to_owned()),
                 corners: rectangle_points(footprint, pad.center, pad.width_nm, pad.height_nm, pad.rotation),
                 layers,
@@ -352,10 +337,312 @@ async fn project_lands(view: BoardView<'_>) -> Result<Vec<Land>, CommandError> {
                 analytic: pad.land().analytic_at(center, footprint.rotation, footprint.bottom),
                 corner_radius_nm: pad.corner_radius_nm,
                 size_nm: (pad.width_nm, pad.height_nm),
-            });
+            };
+            land.validate_material().map_err(CommandError::Unavailable)?;
+            lands.push(land);
         }
     }
     Ok(lands)
+}
+
+/// Build the accepted baseline terminal-to-net index one net and one terminal per unit.
+async fn build_accepted_cooperative(project: &Project) -> Option<BTreeMap<(u64, &str), usize>> {
+    let baseline = project.board.baseline.as_ref()?;
+    let mut index = BTreeMap::new();
+    for (net_index, net) in baseline.nets.iter().enumerate() {
+        plan_unit().await;
+        for terminal in &net.terminals {
+            plan_unit().await;
+            index.insert((terminal.component, terminal.terminal.as_str()), net_index);
+        }
+    }
+    Some(index)
+}
+
+/// Resolve intrinsic pad, track, and via net memberships cooperatively, including internal
+/// jumper-group pads (even on omitted-land plated barrels) and active explicit via intent.
+async fn build_membership_cooperative<'a>(
+    view: BoardView<'a>,
+    lands: &[Land],
+    accepted: Option<&BTreeMap<(u64, &'a str), usize>>,
+) -> (Vec<Option<usize>>, crate::board::via_nets::Memberships) {
+    let project = view.project();
+    let (tracks, vias) = (view.tracks(), view.vias());
+    let local = &project.board.local_nets;
+    let mut has_assigned_via = false;
+    for via in vias {
+        plan_unit().await;
+        if via.net_assignment.is_some() {
+            has_assigned_via = true;
+            break;
+        }
+    }
+    let intent = if has_assigned_via { project.board_intent_memberships_cooperative(accepted).await } else { Default::default() };
+    let mut jumpers = BTreeMap::new();
+    if let Some(accepted) = accepted
+        && view.has_accepted_connectivity()
+    {
+        let mut any_jumper_def = false;
+        for definition in project.board.definitions.values() {
+            plan_unit().await;
+            if !definition.jumper_groups.is_empty() {
+                any_jumper_def = true;
+                break;
+            }
+        }
+        if any_jumper_def {
+            for footprint in project.board.footprints() {
+                plan_unit().await;
+                let Some(groups) = project.board.definition_for(footprint).map(|d| &d.jumper_groups).filter(|g| !g.is_empty()) else {
+                    continue;
+                };
+                let terminals = footprint.terminals_by_pad();
+                let sets = super::super::pad_groups::jumper_sets(groups, |pad| {
+                    accepted.get(&(footprint.component, *terminals.get(pad)?)).copied()
+                });
+                if !sets.is_empty() {
+                    jumpers.insert(footprint.id, sets);
+                }
+            }
+        }
+    }
+    let graph = accepted.is_none().then(|| project.borrowed_electrical_connectivity());
+    let mut membership = Vec::with_capacity(lands.len() + tracks.len() + vias.len());
+    for land in lands {
+        plan_unit().await;
+        let net = super::super::Pad::parse(&land.key.0, &land.key.1)
+            .and_then(|pad| {
+                local
+                    .pad(pad)
+                    .map(|(member, _)| member)
+                    .or_else(|| {
+                        project.board.component_pin_for(pad).and_then(|(component, terminal)| {
+                            if let Some(accepted) = accepted {
+                                accepted.get(&(component, terminal)).copied()
+                            } else {
+                                graph?.net_index_for(project.component_terminal(component, terminal)?)
+                            }
+                        })
+                    })
+                    .or_else(|| {
+                        jumpers
+                            .get(&pad.footprint)?
+                            .iter()
+                            .find(|set| set.pads.contains(pad.number.as_str()))
+                            .map(|set| set.net)
+                    })
+            })
+            .or(land.role_membership);
+        membership.push(net);
+    }
+    if local.is_empty() {
+        membership.resize(lands.len() + tracks.len(), None);
+    } else {
+        for track in tracks {
+            plan_unit().await;
+            membership.push(local.copper(track.id));
+        }
+    }
+    for via in vias {
+        plan_unit().await;
+        let net = if let Some(address) = via.net_assignment {
+            (project.via_net_state(address) == "active").then(|| intent.ids.get(&address.net).copied()).flatten()
+        } else {
+            local.copper(via.id)
+        };
+        membership.push(net);
+    }
+    (membership, intent)
+}
+
+async fn has_placed_net_ties_cooperative(project: &Project) -> bool {
+    let board = &project.board;
+    let mut any_def = false;
+    for definition in board.definitions.values() {
+        yield_unit().await;
+        if !definition.net_ties.is_empty() {
+            any_def = true;
+            break;
+        }
+    }
+    if !any_def {
+        return false;
+    }
+    for footprint in board.footprints() {
+        yield_unit().await;
+        if board.definition_for(footprint).is_some_and(|definition| !definition.net_ties.is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
+struct IslandEval<'a> {
+    project: &'a Project,
+    lands: &'a [Land],
+    vias: &'a [Via],
+    via_start: usize,
+    contacts: &'a Contacts,
+    ties: &'a DirectPadTies,
+    membership: &'a [Option<usize>],
+}
+
+impl IslandEval<'_> {
+    /// Walk one logical island (routed contacts plus non-exempt direct pad contacts) under
+    /// `remove`, caching its cleanly resolved singleton net (or `None` when empty, conflicting,
+    /// or containing a non-active assigned via) for every visited node.
+    async fn resolve_logical_island(
+        &self,
+        start: usize,
+        remove: &[bool],
+        seen: &mut [bool],
+        resolved: &mut [Option<Option<usize>>],
+    ) -> Option<usize> {
+        if let Some(cached) = resolved[start] {
+            return cached;
+        }
+        seen[start] = true;
+        let mut queue = vec![start];
+        let mut cursor = 0;
+        let mut single_net: Option<usize> = None;
+        let mut conflict = false;
+        let mut unresolved_via = false;
+        while let Some(&node) = queue.get(cursor) {
+            yield_unit().await;
+            cursor += 1;
+            if let Some(net) = self.membership.get(node).copied().flatten() {
+                match single_net {
+                    None => single_net = Some(net),
+                    Some(existing) if existing != net => conflict = true,
+                    Some(_) => {}
+                }
+            }
+            if let Some(via) = node.checked_sub(self.via_start).and_then(|index| self.vias.get(index))
+                && via.net_assignment.is_some_and(|address| self.project.via_net_state(address) != "active")
+            {
+                unresolved_via = true;
+            }
+            for neighbor in self.contacts.contacts(node, false).await {
+                yield_unit().await;
+                if !remove[neighbor] && !seen[neighbor] {
+                    seen[neighbor] = true;
+                    queue.push(neighbor);
+                }
+            }
+            if node < self.lands.len() {
+                for neighbor in self.contacts.contacts(node, true).await {
+                    yield_unit().await;
+                    if !seen[neighbor]
+                        && !allows_direct_pad_tie(self.ties.member(&self.lands[node].key), self.ties.member(&self.lands[neighbor].key))
+                    {
+                        seen[neighbor] = true;
+                        queue.push(neighbor);
+                    }
+                }
+            }
+        }
+        let result = (!conflict && !unresolved_via).then_some(single_net).flatten();
+        for node in queue {
+            yield_unit().await;
+            resolved[node] = Some(result);
+        }
+        result
+    }
+}
+
+/// Cooperatively reject a copper deletion that causes any retained track or via touching a
+/// placed net-tie bridge to lose its previously approved singleton member-net ownership.
+async fn validate_unroute_tie_contacts<'a>(
+    view: BoardView<'a>,
+    lands: &[Land],
+    contacts: &Contacts,
+    accepted: Option<&BTreeMap<(u64, &'a str), usize>>,
+    membership: Option<&[Option<usize>]>,
+    (removed_tracks, removed_vias): (&[Uuid], &[Uuid]),
+) -> Result<(), CommandError> {
+    let project = view.project();
+    if !has_placed_net_ties_cooperative(project).await {
+        return Ok(());
+    }
+    let owned_accepted = if accepted.is_none() { build_accepted_cooperative(project).await } else { None };
+    let accepted = accepted.or(owned_accepted.as_ref());
+    let ties = DirectPadTies::capture_cooperative(view, accepted).await;
+    if ties.bridges.is_empty() {
+        return Ok(());
+    }
+    let (tracks, vias) = (view.tracks(), view.vias());
+    let pads = lands.len();
+    let via_start = pads + tracks.len();
+    let nodes = via_start + vias.len();
+    let mut removed_track_ids = BTreeSet::new();
+    for &id in removed_tracks {
+        yield_unit().await;
+        removed_track_ids.insert(id);
+    }
+    let mut removed_via_ids = BTreeSet::new();
+    for &id in removed_vias {
+        yield_unit().await;
+        removed_via_ids.insert(id);
+    }
+    let mut removed = vec![false; nodes];
+    for (index, track) in tracks.iter().enumerate() {
+        yield_unit().await;
+        if removed_track_ids.contains(&track.id) {
+            removed[pads + index] = true;
+        }
+    }
+    for (index, via) in vias.iter().enumerate() {
+        yield_unit().await;
+        if removed_via_ids.contains(&via.id) {
+            removed[via_start + index] = true;
+        }
+    }
+    let copper_layers: Vec<_> =
+        view.layers().into_iter().filter(|layer| layer.purpose == super::super::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let mut touching = Vec::new();
+    for (bridge_index, bridge) in ties.bridges.iter().enumerate() {
+        yield_unit().await;
+        let contour = PadContour::polygon(bridge.points.clone().into(), 0);
+        for node in contacts.index.query(contour.bounds()).await {
+            yield_unit().await;
+            if node < pads || removed[node] {
+                continue;
+            }
+            let shares_layer = if node < via_start { tracks[node - pads].layer == bridge.layer } else { copper_layers.contains(&bridge.layer) };
+            if !shares_layer {
+                continue;
+            }
+            let gap = contour.clearance_gap(&contacts.contours[node], contour.gap(&contacts.contours[node]), 0.0);
+            if gap <= 0.0 {
+                let other_name = if node < via_start { tracks[node - pads].id.to_string() } else { vias[node - via_start].id.to_string() };
+                touching.push((bridge.name.as_str(), other_name, bridge_index, node));
+            }
+        }
+    }
+    if touching.is_empty() {
+        return Ok(());
+    }
+    touching.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let owned_membership = if membership.is_none() { Some(build_membership_cooperative(view, lands, accepted).await.0) } else { None };
+    let membership = membership.or(owned_membership.as_deref()).unwrap_or(&[]);
+    let eval = IslandEval { project, lands, vias, via_start, contacts, ties: &ties, membership };
+    let mut cand_seen = vec![false; nodes];
+    let mut cand_resolved = vec![None; nodes];
+    let mut source_cache: Option<(Vec<bool>, Vec<bool>, Vec<Option<Option<usize>>>)> = None;
+    for (bridge_name, other_name, bridge_index, node) in touching {
+        yield_unit().await;
+        let approved_nets = &ties.bridges[bridge_index].member_nets;
+        let cand_net = eval.resolve_logical_island(node, &removed, &mut cand_seen, &mut cand_resolved).await;
+        if cand_net.is_some_and(|net| approved_nets.contains(&net)) {
+            continue;
+        }
+        let (no_removals, src_seen, src_resolved) = source_cache.get_or_insert_with(|| (vec![false; nodes], vec![false; nodes], vec![None; nodes]));
+        let src_net = eval.resolve_logical_island(node, no_removals, src_seen, src_resolved).await;
+        if src_net.is_some_and(|net| approved_nets.contains(&net)) {
+            return Err(CommandError::InvalidParams(format!("Copper {other_name} makes an unauthorized contact with net tie {bridge_name}.")));
+        }
+    }
+    Ok(())
 }
 
 /// Find an exclusive arm on a stable shortest contact path using the resolved copper of
@@ -534,7 +821,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
         }
     }
     let unrouted = airwire_delta(view, &contacts, &lands, (from, to), &affected, &no_removals, &mut before).await;
-    Ok(Cut { tracks: track_ids, vias: via_ids, unrouted })
+    Ok(Cut { tracks: track_ids, vias: via_ids, unrouted, lands, contacts })
 }
 
 /// Search only for the two mapped terminals; the accepted baseline keeps last-match precedence.

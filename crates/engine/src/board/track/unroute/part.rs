@@ -26,6 +26,18 @@ impl Session {
     }
 }
 
+struct Planned<'a> {
+    report: Vec<NetRemoval>,
+    context: Option<PartContext<'a>>,
+}
+
+struct PartContext<'a> {
+    lands: Vec<Land>,
+    contacts: Contacts,
+    accepted: Option<BTreeMap<(u64, &'a str), usize>>,
+    membership: Vec<Option<usize>>,
+}
+
 /// Validate the same prospective deletion for preview and apply. Only apply returns a candidate.
 /// Planning yields per footprint, pad, membership, contact, and traversal step, as pad-to-pad unroute does.
 pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Value) -> Prepared {
@@ -34,7 +46,7 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
     if !view.placement(footprint).is_some_and(|placement| placement.reference_on(project).is_some()) {
         return Err(CommandError::NotFound("Unknown placed footprint on the addressed board.".into()));
     }
-    let report = plan(view, footprint).await?;
+    let Planned { report, context } = plan(view, footprint).await?;
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let mut candidate = None;
     if !report.is_empty() {
@@ -52,13 +64,19 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
             }
         }
         candidate = delete_candidate(project, &tracks, &vias).await?;
-    }
-    if let Some(candidate) = &candidate
-        && super::has_placed_net_ties(candidate)
-    {
-        let view = candidate.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let geometry = crate::board::clearance::BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
-        super::validate_tie_contacts(project, target, &geometry, &BTreeSet::new(), &BTreeSet::new())?;
+        if candidate.is_some()
+            && let Some(context) = &context
+        {
+            validate_unroute_tie_contacts(
+                view,
+                &context.lands,
+                &context.contacts,
+                context.accepted.as_ref(),
+                Some(&context.membership),
+                (&tracks, &vias),
+            )
+            .await?;
+        }
     }
     Ok((candidate.filter(|_| !dry_run), json!({"dry_run":dry_run,"footprint":footprint,"removed_by_net":report})))
 }
@@ -66,72 +84,16 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
 /// Resolve by intrinsic membership, never by the display name, and only walk islands
 /// reached from the part's assigned pads. An overlapping land or conflicting intent
 /// makes an island ambiguous; leave that island alone without blocking other nets.
-async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, CommandError> {
+async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, CommandError> {
     let lands = project_lands(view).await?;
     let (tracks, vias) = (view.tracks(), view.vias());
     if tracks.is_empty() && vias.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Planned { report: Vec::new(), context: None });
     }
     let project = view.project();
     let local = &project.board.local_nets;
-    let accepted = if let Some(baseline) = &project.board.baseline {
-        let mut index = BTreeMap::new();
-        for (net_index, net) in baseline.nets.iter().enumerate() {
-            plan_unit().await;
-            for terminal in &net.terminals {
-                plan_unit().await;
-                index.insert((terminal.component, terminal.terminal.as_str()), net_index);
-            }
-        }
-        Some(index)
-    } else {
-        None
-    };
-    let mut has_assigned_via = false;
-    for via in vias {
-        plan_unit().await;
-        if via.net_assignment.is_some() {
-            has_assigned_via = true;
-            break;
-        }
-    }
-    let intent = if has_assigned_via { project.board_intent_memberships_cooperative(accepted.as_ref()).await } else { Default::default() };
-    let graph = accepted.is_none().then(|| project.borrowed_electrical_connectivity());
-    let mut membership = Vec::with_capacity(lands.len() + tracks.len() + vias.len());
-    for land in &lands {
-        plan_unit().await;
-        let net = super::super::super::Pad::parse(&land.key.0, &land.key.1)
-            .and_then(|pad| {
-                local.pad(pad).map(|(member, _)| member).or_else(|| {
-                    project.board.component_pin_for(pad).and_then(|(component, terminal)| {
-                        if let Some(accepted) = &accepted {
-                            accepted.get(&(component, terminal)).copied()
-                        } else {
-                            graph?.net_index_for(project.component_terminal(component, terminal)?)
-                        }
-                    })
-                })
-            })
-            .or(land.role_membership);
-        membership.push(net);
-    }
-    if local.is_empty() {
-        membership.resize(lands.len() + tracks.len(), None);
-    } else {
-        for track in tracks {
-            plan_unit().await;
-            membership.push(local.copper(track.id));
-        }
-    }
-    for via in vias {
-        plan_unit().await;
-        let net = if let Some(address) = via.net_assignment {
-            (project.via_net_state(address) == "active").then(|| intent.ids.get(&address.net).copied()).flatten()
-        } else {
-            local.copper(via.id)
-        };
-        membership.push(net);
-    }
+    let accepted = build_accepted_cooperative(project).await;
+    let (membership, intent) = build_membership_cooperative(view, &lands, accepted.as_ref()).await;
     let pads = lands.len();
     let via_start = pads + tracks.len();
     let nodes = membership.len();
@@ -147,7 +109,7 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, C
         }
     }
     if !any_selected {
-        return Ok(Vec::new());
+        return Ok(Planned { report: Vec::new(), context: None });
     }
     let contacts = Contacts::new(&lands, tracks, vias).await;
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
@@ -232,7 +194,8 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, C
         group.vias.sort_unstable();
         groups.push(group);
     }
-    Ok(groups)
+    let context = (!groups.is_empty()).then_some(PartContext { lands, contacts, accepted, membership });
+    Ok(Planned { report: groups, context })
 }
 
 /// Strict pad overlap on a shared layer makes membership ambiguous, so the island is left alone.

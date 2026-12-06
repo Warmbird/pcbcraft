@@ -214,9 +214,15 @@ impl Project {
         if self.net_registry.records.is_empty() {
             return result;
         }
-        yield_unit().await;
-        let Ok(graph) = Graph::build(self) else { return result };
-        yield_unit().await;
+        let mut builder = super::graph::GraphBuilder::default();
+        let graph = loop {
+            yield_unit().await;
+            match builder.step(self) {
+                Ok(Some(graph)) => break graph,
+                Ok(None) => {}
+                Err(_) => return result,
+            }
+        };
         let electrical = self.borrowed_electrical_connectivity();
         let mut active = BTreeMap::new();
         for record in self.net_registry.records.iter() {
@@ -250,28 +256,35 @@ impl Project {
             let Some(network) = graph.network(&record.primary) else { continue };
             let anchors = &graph.networks[network].anchors;
             let mut raw = BTreeSet::new();
+            let mut electrical_net = None;
             for anchor in anchors {
                 yield_unit().await;
+                let mut electrical_for_anchor = || endpoint(self, anchor).and_then(|end| electrical.net_index_for_endpoint(end));
+                let first_lookup = if electrical_net.is_none() {
+                    let found = electrical_for_anchor();
+                    electrical_net = found;
+                    Some(found)
+                } else {
+                    None
+                };
                 if anchor.kind != AnchorKind::Terminal {
                     continue;
                 }
                 let member = if let Some(accepted) = accepted {
                     accepted.get(&(anchor.object, anchor.terminal.as_str())).copied()
                 } else {
-                    endpoint(self, anchor).and_then(|end| electrical.net_index_for_endpoint(end))
+                    first_lookup.unwrap_or_else(electrical_for_anchor)
                 };
                 if let Some(member) = member {
                     raw.insert(member);
                 }
             }
-            let alias = raw
-                .first()
-                .copied()
-                .filter(|member| raw.len() == 1 && accepted.is_none_or(|_| accepted_ids.get(member) == Some(&BTreeSet::from([Some(record.id)]))));
+            let alias = raw.first().copied().filter(|member| {
+                raw.len() == 1
+                    && accepted.is_none_or(|_| accepted_ids.get(member).is_some_and(|ids| ids.len() == 1 && ids.contains(&Some(record.id))))
+            });
             let member = alias.unwrap_or(base + offset);
-            let name = anchors
-                .iter()
-                .find_map(|a| electrical.net_index_for_endpoint(endpoint(self, a)?))
+            let name = electrical_net
                 .map(|n| electrical.net_name(n))
                 .unwrap_or_else(|| record.generated_number.map(super::numbering::name).unwrap_or_else(|| "Unresolved net".into()));
             let name = alias.and_then(|n| self.board.baseline.as_ref()?.net_name(n)).unwrap_or(name);
