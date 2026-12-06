@@ -1790,6 +1790,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
             }
+            board::arc::SET_ARCS => {
+                let arc_props = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in board::arc::INSPECTION_ONLY_FIELDS {
+                    assert!(arc_props.remove(field).is_some());
+                }
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
