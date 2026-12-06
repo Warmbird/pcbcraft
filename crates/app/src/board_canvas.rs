@@ -503,8 +503,8 @@ pub(super) fn show(
         reference_pick,
         ..Interaction::default()
     };
-    if !extend_selection && (edge.consumed || route.consumed || zone.consumed) && (!state.selection.is_empty() || state.reference.selected.is_some())
-    {
+    let clear_selection = edge.consumed || (route.consumed && !route.keep_selection) || zone.consumed;
+    if !extend_selection && clear_selection && (!state.selection.is_empty() || state.reference.selected.is_some()) {
         out.selection = Some(BTreeSet::new());
     }
     if zone.consumed && !extend_selection {

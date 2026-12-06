@@ -174,6 +174,11 @@ impl Preparation {
     pub(super) fn committing(&self) -> bool {
         self.wanted.as_ref().is_some_and(|w| w.commit)
     }
+    /// Fan-out preview and application target the selected footprint, so preparing one must not
+    /// clear the board's footprint selection while the canvas blocks other gestures.
+    pub(super) fn preserves_selection(&self) -> bool {
+        self.wanted.as_ref().is_some_and(|w| w.commit && w.key.command == FANOUT)
+    }
     /// Only a prepared result for the current request may contribute drag geometry.
     pub(super) fn drag_displacements(&self) -> (&[Replacement], &[ViaMove]) {
         self.ready

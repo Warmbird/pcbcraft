@@ -307,6 +307,7 @@ impl Default for State {
 #[derive(Default)]
 pub(super) struct Interaction {
     pub(super) consumed: bool,
+    pub(super) keep_selection: bool,
     pub(super) command: Option<Command>,
     pub(super) switch_layer: Option<String>,
     pub(super) error: Option<String>,
@@ -1086,6 +1087,7 @@ pub(super) fn interact(
     // a Delete pressed while another gesture owned input from deleting on a later frame.
     let KeyRequests { delete, posture, backspace, finish, via, via_side, move_copper, select_connected, drag_segment } = state.take_key_requests();
     if state.preparation.committing() || state.planning.committing() {
+        let keep_selection = state.preparation.preserves_selection() && !state.planning.committing();
         if finish || response.double_clicked() {
             state.planning.finish_pending_vertex();
         }
@@ -1093,6 +1095,7 @@ pub(super) fn interact(
             state.escape();
         }
         out.consumed = true;
+        out.keep_selection = keep_selection;
         return out;
     }
     state.committed_move = None;

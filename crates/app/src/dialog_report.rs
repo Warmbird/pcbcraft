@@ -188,11 +188,9 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
         #[cfg(not(target_arch = "wasm32"))]
-        Dialog::FanoutPreview(_) => (
-            "peripheral_fanout_preview",
-            Some("Peripheral Fan-Out Preview"),
-            fixed(dialog_target!("peripheral_fanout_preview", "close")),
-        ),
+        Dialog::FanoutPreview(_) => {
+            ("peripheral_fanout_preview", Some("Peripheral Fan-Out Preview"), fixed(dialog_target!("peripheral_fanout_preview", "close")))
+        }
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
         Dialog::Pairs(_) => ("differential_pairs", Some("Differential pairs"), fixed(dialog_target!("differential_pairs", "cancel"))),
