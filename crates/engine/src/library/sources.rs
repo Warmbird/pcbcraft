@@ -50,18 +50,7 @@ pub const PREVIEW_ADOPTION: &str = "library.preview_adoption";
 pub const APPLY_ADOPTION: &str = "library.apply_adoption";
 
 const ADOPTION_INSTANCES: Param =
-    Param { name: "instances", summary: "Unique part instance IDs from available revisions", required: true, kind: ParamKind::AdoptionIds };
-
-/// Canonical decimal u64: 1–19 digits, or a 20-digit prefix strictly below MAX, or MAX.
-pub(crate) fn adoption_ids_schema() -> Value {
-    let pattern = concat!(
-        "^component-([1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|",
-        "18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|",
-        "18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|",
-        "18446744073709550[0-9]{3}|18446744073709551[0-5][0-9]{2}|1844674407370955160[0-9]|1844674407370955161[0-4]|18446744073709551615)$"
-    );
-    json!({"type":"array","minItems":1,"maxItems":crate::MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":pattern}})
-}
+    Param { name: "instances", summary: "Unique part instance IDs from available revisions", required: true, kind: ParamKind::PartIds };
 
 /// List the current project's actual uses of one exact native item revision.
 pub const WHERE_USED: &str = "library.where_used";
@@ -215,73 +204,13 @@ pub(super) async fn same_saved_symbol_cooperative(a: &SymbolDefinition, b: &Symb
     true
 }
 
-/// Cooperative footprint comparison across pads, holes, graphics, artwork and silkscreen.
-pub(super) async fn same_footprint_cooperative(a: &FootprintDefinition, b: &FootprintDefinition, meter: &WorkMeter) -> bool {
-    if std::ptr::eq(a, b) {
-        meter.charge(1).await;
-        return true;
-    }
-    meter.charge(1).await;
-    if a.format != b.format
-        || a.library != b.library
-        || a.id != b.id
-        || a.revision != b.revision
-        || a.name != b.name
-        || a.license != b.license
-        || a.source != b.source
-        || a.reference != b.reference
-        || a.reference_offset != b.reference_offset
-        || a.orientation != b.orientation
-        || a.pads.len() != b.pads.len()
-        || a.non_plated_holes.len() != b.non_plated_holes.len()
-        || a.graphics.len() != b.graphics.len()
-        || a.artwork.len() != b.artwork.len()
-        || a.silkscreen.len() != b.silkscreen.len()
-    {
+/// Cooperative slice equality in bounded 32-item batches.
+async fn same_slice_cooperative<T: PartialEq>(a: &[T], b: &[T], meter: &WorkMeter) -> bool {
+    if a.len() != b.len() {
         return false;
     }
     let mut pending = 0usize;
-    for (x, y) in a.pads.iter().zip(&b.pads) {
-        if x != y {
-            return false;
-        }
-        pending += 1;
-        if pending >= 32 {
-            meter.charge(pending).await;
-            pending = 0;
-        }
-    }
-    for (x, y) in a.non_plated_holes.iter().zip(&b.non_plated_holes) {
-        if x != y {
-            return false;
-        }
-        pending += 1;
-        if pending >= 32 {
-            meter.charge(pending).await;
-            pending = 0;
-        }
-    }
-    for (x, y) in a.graphics.iter().zip(&b.graphics) {
-        if x != y {
-            return false;
-        }
-        pending += 1;
-        if pending >= 32 {
-            meter.charge(pending).await;
-            pending = 0;
-        }
-    }
-    for (x, y) in a.artwork.iter().zip(&b.artwork) {
-        if x != y {
-            return false;
-        }
-        pending += 1;
-        if pending >= 32 {
-            meter.charge(pending).await;
-            pending = 0;
-        }
-    }
-    for (x, y) in a.silkscreen.iter().zip(&b.silkscreen) {
+    for (x, y) in a.iter().zip(b) {
         if x != y {
             return false;
         }
@@ -295,6 +224,78 @@ pub(super) async fn same_footprint_cooperative(a: &FootprintDefinition, b: &Foot
         meter.charge(pending).await;
     }
     true
+}
+
+/// Cooperative footprint comparison across all fields, pads, holes, graphics, artwork and silkscreen.
+pub(super) async fn same_footprint_cooperative(a: &FootprintDefinition, b: &FootprintDefinition, meter: &WorkMeter) -> bool {
+    if std::ptr::eq(a, b) {
+        meter.charge(1).await;
+        return true;
+    }
+    meter.charge(1).await;
+    let FootprintDefinition {
+        format: _,
+        library: _,
+        id: _,
+        revision: _,
+        name: _,
+        license: _,
+        source: _,
+        pads: _,
+        non_plated_holes: _,
+        mechanical_slots: _,
+        user_layers: _,
+        layer_artwork: _,
+        fields: _,
+        process: _,
+        net_ties: _,
+        jumper_groups: _,
+        rule_areas: _,
+        assets: _,
+        imported_body_models: _,
+        reference_images: _,
+        outline_cutouts: _,
+        outline_segments: _,
+        graphics: _,
+        artwork: _,
+        silkscreen: _,
+        reference: _,
+        reference_offset: _,
+        assembly_label: _,
+        orientation: _,
+    } = a;
+    if a.format != b.format
+        || a.library != b.library
+        || a.id != b.id
+        || a.revision != b.revision
+        || a.name != b.name
+        || a.license != b.license
+        || a.source != b.source
+        || a.process != b.process
+        || a.reference != b.reference
+        || a.reference_offset != b.reference_offset
+        || a.assembly_label != b.assembly_label
+        || a.orientation != b.orientation
+    {
+        return false;
+    }
+    same_slice_cooperative(&a.pads, &b.pads, meter).await
+        && same_slice_cooperative(&a.non_plated_holes, &b.non_plated_holes, meter).await
+        && same_slice_cooperative(&a.mechanical_slots, &b.mechanical_slots, meter).await
+        && same_slice_cooperative(&a.user_layers, &b.user_layers, meter).await
+        && same_slice_cooperative(&a.layer_artwork, &b.layer_artwork, meter).await
+        && same_slice_cooperative(&a.fields, &b.fields, meter).await
+        && same_slice_cooperative(&a.net_ties, &b.net_ties, meter).await
+        && same_slice_cooperative(&a.jumper_groups, &b.jumper_groups, meter).await
+        && same_slice_cooperative(&a.rule_areas, &b.rule_areas, meter).await
+        && same_slice_cooperative(&a.assets, &b.assets, meter).await
+        && same_slice_cooperative(&a.imported_body_models, &b.imported_body_models, meter).await
+        && same_slice_cooperative(&a.reference_images, &b.reference_images, meter).await
+        && same_slice_cooperative(&a.outline_cutouts, &b.outline_cutouts, meter).await
+        && same_slice_cooperative(&a.outline_segments, &b.outline_segments, meter).await
+        && same_slice_cooperative(&a.graphics, &b.graphics, meter).await
+        && same_slice_cooperative(&a.artwork, &b.artwork, meter).await
+        && same_slice_cooperative(&a.silkscreen, &b.silkscreen, meter).await
 }
 
 /// Cooperative part comparison without cloning; optionally ignores `name` and `revision` for adoption checks.

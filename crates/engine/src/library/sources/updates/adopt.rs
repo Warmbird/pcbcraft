@@ -270,7 +270,7 @@ impl AdoptionJob {
         let mut unique = BTreeSet::new();
         for param in command.params {
             let Some(value) = crate::declared_value(command, param, given)? else { continue };
-            if matches!(param.kind, ParamKind::AdoptionIds) {
+            if matches!(param.kind, ParamKind::PartIds) {
                 let invalid = || CommandError::InvalidParams("`instances` must contain unique component IDs within the symbol limit".into());
                 let rows = value.as_array().filter(|rows| (1..=crate::MAX_SYMBOLS).contains(&rows.len())).ok_or_else(invalid)?;
                 for row in rows {
