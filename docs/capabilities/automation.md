@@ -21,6 +21,8 @@
   permission modes and approvals.
 - **File → Undo History** identifies the local MCP session or Assistant conversation for each
   live authored edit, without storing that attribution in the project.
+- Desktop [command recording](../automation/command-recording.md) exports supported edits for
+  verified headless replay on the original project.
 - Endpoint keys in the system keychain.
 - Read-only `project.export_netlist` writes the schematic's components, logical terminals and nets
   across all sheets as a deterministic [JSON netlist](../formats/netlist-format.md), `project.compare_netlist`

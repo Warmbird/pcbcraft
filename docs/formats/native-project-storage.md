@@ -43,6 +43,10 @@ assign numbers to legacy nets. See
 
 ## File encodings and save behavior
 
+[Command recordings](../automation/command-recording.md) are separate JSON exports, not project
+files or crash recovery journals. Replay writes the existing portable archive
+format after verifying the output against the recording's SHA-256 hash.
+
 The working form is a project folder with a plain UTF-8 JSON `project.json` entry
 point. Desktop New Project defaults to this form. A project's first Save asks
 for a new folder, suggesting the project's name; one still named Untitled takes

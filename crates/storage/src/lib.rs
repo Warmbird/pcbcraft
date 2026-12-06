@@ -11,6 +11,7 @@ use std::{
 };
 
 mod bound;
+pub mod command_recording;
 pub mod conversion;
 mod folder;
 pub mod layout;

@@ -1296,7 +1296,7 @@ fn escape_and_opening_a_dialog_cancel_the_placement_preview() {
 }
 
 /// Locate the actual canvas center after the surrounding workspace panels have laid out.
-fn canvas_center(harness: &Harness<'_, PcbApp>) -> egui::Pos2 {
+pub(super) fn canvas_center(harness: &Harness<'_, PcbApp>) -> egui::Pos2 {
     harness.get_by_label("Schematic canvas").rect().center()
 }
 

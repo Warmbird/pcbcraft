@@ -69,6 +69,17 @@ pub trait EditObserver: Send + Sync + std::fmt::Debug {
     fn committed(&self, edit: CommittedEdit);
 }
 
+/// Receives opt-in command recording events without an owned journal payload. Like
+/// [`EditObserver`], callbacks run on the publishing thread and must return quickly.
+pub trait CommandRecordingObserver: Send + Sync + std::fmt::Debug {
+    /// The base project at attachment, or a later opening or save metadata adoption.
+    fn opened(&self, project: Arc<Project>);
+
+    /// An authored command changed the project. Inspect borrowed inputs before retaining
+    /// anything; `None` withholds source text for whole-file imports.
+    fn committed(&self, command: &str, params: Option<&Value>, revision: u64);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +100,110 @@ mod tests {
             self.0.lock().unwrap().push((edit.command, edit.revision));
             self.1.lock().unwrap().push(edit.params);
         }
+    }
+
+    /// Recording must see the original selection buffer in either observer configuration.
+    /// Recovery still owns an independent copy and redacts imported text.
+    #[test]
+    fn command_recording_borrows_committed_params() -> Result<(), crate::CommandError> {
+        #[derive(Debug)]
+        struct Probe {
+            address: usize,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl CommandRecordingObserver for Probe {
+            fn opened(&self, _: Arc<Project>) {}
+
+            fn committed(&self, command: &str, params: Option<&Value>, _: u64) {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if command == crate::kicad_import::IMPORT {
+                    assert!(params.is_none());
+                } else {
+                    let tracks = params.and_then(|params| params["tracks"].as_array()).unwrap();
+                    assert_eq!(tracks.len(), 32_768);
+                    assert_eq!(tracks.as_ptr().addr(), self.address, "publish must borrow the prepared selection, not clone it");
+                }
+            }
+        }
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Fixture"}))?;
+        let tracks: Vec<_> = (1..=32_768).map(|id| json!(uuid::Uuid::from_u128(id))).collect();
+        let address = tracks.as_ptr().addr();
+        let params = Value::Object(serde_json::Map::from_iter([("tracks".into(), Value::Array(tracks))]));
+        let probe = Arc::new(Probe { address, calls: 0.into() });
+        session.observe_command_recording(Some(probe.clone()));
+        session.report_committed(crate::MERGE_TRACKS, &params);
+        session.report_committed(crate::MERGE_TRACKS, &params);
+
+        let recovery = Arc::new(Log::default());
+        session.observe_edits(Some(recovery.clone()));
+        session.report_committed(crate::MERGE_TRACKS, &params);
+        session.report_committed(crate::kicad_import::IMPORT, &json!({"text":"abc"}));
+        assert_eq!(probe.calls.load(std::sync::atomic::Ordering::Relaxed), 4);
+        let retained = recovery.1.lock().unwrap();
+        assert_eq!(retained[0], params);
+        assert_ne!(retained[0]["tracks"].as_array().unwrap().as_ptr().addr(), address);
+        assert_eq!(retained[1]["text"], json!({"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "bytes":3}));
+        Ok(())
+    }
+
+    /// Closing a project detaches command recording without disturbing the edit observer.
+    #[test]
+    fn closing_project_detaches_command_recording_observer() -> Result<(), crate::CommandError> {
+        #[derive(Debug, Default)]
+        struct Counter {
+            opens: std::sync::atomic::AtomicUsize,
+            commits: std::sync::atomic::AtomicUsize,
+        }
+        impl CommandRecordingObserver for Counter {
+            fn opened(&self, _: Arc<Project>) {
+                self.opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            fn committed(&self, _: &str, _: Option<&Value>, _: u64) {
+                self.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"First"}))?;
+        let recovery = Arc::new(Log::default());
+        let recording = Arc::new(Counter::default());
+        session.observe_edits(Some(recovery.clone()));
+        session.observe_command_recording(Some(recording.clone()));
+        assert_eq!(recording.opens.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        session.close_project();
+        session.apply("project.new", &json!({"name":"Second"}))?;
+        session.apply("project.rename", &json!({"name":"Second Renamed"}))?;
+
+        assert_eq!(recording.opens.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(recording.commits.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(recovery.0.lock().unwrap().iter().any(|(command, _)| command == "project.rename"));
+        Ok(())
+    }
+
+    /// A detached replay preserves the revision used for validation, while excluding prior undo
+    /// history and refusing invalid base revisions.
+    #[test]
+    fn replay_starts_at_the_captured_revision_without_earlier_history() {
+        let mut live = Session::default();
+        live.apply("project.new", &json!({"name":"Fixture"})).unwrap();
+        live.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":live.revision()})).unwrap();
+        live.apply("project.rename", &json!({"name":"Base"})).unwrap();
+        let base = live.snapshot().unwrap();
+        let symbol = base.symbols()[0].id();
+        let revision = live.revision();
+        assert!(Session::for_replay(base.clone(), 1).unwrap_err().to_string().contains("base revision"));
+        assert!(Session::for_replay(base.clone(), u64::MAX).unwrap_err().to_string().contains("base revision"));
+        let mut detached = Session::for_replay(base, revision).unwrap();
+        assert_eq!(detached.revision(), revision);
+        assert!(!detached.available("edit.undo"));
+        let params = json!({"symbol":symbol,"x_nm":2_540_000,"y_nm":0,"expected_revision":revision});
+        assert_eq!(detached.apply(crate::MOVE_SYMBOL, &params).unwrap(), live.apply(crate::MOVE_SYMBOL, &params).unwrap());
+        assert_eq!(
+            crate::persistence::encode_documents(detached.snapshot().unwrap()).unwrap(),
+            crate::persistence::encode_documents(live.snapshot().unwrap()).unwrap()
+        );
     }
 
     /// Remote Undo/Redo moves the original metadata; reopening clears it and a no-op cannot tag

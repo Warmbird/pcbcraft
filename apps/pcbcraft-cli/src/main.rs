@@ -21,6 +21,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         at DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli replay SOURCE COMMANDS_JSON DESTINATION.pc
+                        Replay a command recording on its original project and write a new archive.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -47,6 +49,7 @@ fn main() -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
+        [command, source, recording, destination] if command == "replay" => replay(Path::new(source), Path::new(recording), Path::new(destination)),
         [command, flag, port, options @ ..] if command == "mcp" && flag == "--connect" => match connect_options(options) {
             Some((token_file, wait)) => connect_editor(port, token_file, wait).and_then(|backend| serve(Box::new(backend))),
             None => Err(format!("unrecognized --connect options\n{}", usage())),
@@ -145,6 +148,13 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<std::sync::Arc<pcbcr
     project.map_err(|error| format!("could not open {}: {error}", path.display()))
 }
 
+/// Replay on a detached project and announce the destination only after successful validation and publication.
+fn replay(source: &Path, recording: &Path, destination: &Path) -> Result<(), String> {
+    pcbcraft_storage::command_recording::replay_file(source, recording, destination)?;
+    println!("Replayed project written to {}", destination.display());
+    Ok(())
+}
+
 /// `--connect`'s optional `--token-file FILE` and `--wait SECONDS`, each at most once; `None`
 /// for anything else.
 fn connect_options(options: &[OsString]) -> Option<(Option<&Path>, Option<u64>)> {
@@ -203,6 +213,13 @@ mod tests {
             assert_eq!(headless_options(&options(bad)), None, "{bad:?}");
         }
         assert_eq!(connect_options(&options(&["--read-only"])), None);
+    }
+
+    /// The CLI refuses a non-archive destination before trying to read inputs or write output.
+    #[test]
+    fn replay_requires_a_new_native_archive_path() {
+        let failure = replay(Path::new("not-opened.pc"), Path::new("not-read.json"), Path::new("result.json")).unwrap_err();
+        assert_eq!(failure, "Choose a new .pc archive as the replay destination.");
     }
 
     /// Connect takes a token file and a wait once each.

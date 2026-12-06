@@ -814,6 +814,10 @@ reports progress and lets you cancel without writing the project.
 For a large project, use [paged inspection](mcp.md#inspecting-large-projects)
 to get terminal addresses, tracks or vias without returning the whole project.
 
+To reuse a sequence of supported edits, save the original project and use
+**File → Start Command Recording** on desktop. See
+[command recording](automation/command-recording.md) for export and headless replay into a new archive.
+
 To check existing part pins against native libraries already loaded in the session,
 call `execute` with:
 

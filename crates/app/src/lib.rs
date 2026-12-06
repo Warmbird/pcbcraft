@@ -36,6 +36,8 @@ mod board_workspace;
 mod board_zones;
 mod canvas_camera;
 mod clipboard;
+#[cfg(not(target_arch = "wasm32"))]
+mod command_recording;
 mod component_table;
 mod definition_graphics;
 mod editor_layout;
@@ -374,6 +376,8 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
     files: project_files::ProjectFiles,
+    #[cfg(not(target_arch = "wasm32"))]
+    command_recording: command_recording::Recorder,
     file_notice: Option<String>,
     preferences: Preferences,
     board_appearance: board_appearance::Appearance,
@@ -882,6 +886,10 @@ impl PcbApp {
 
         if !self.home {
             self.undo_history_menu(ui);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(error) = self.command_recording.menu(&mut self.session, ui) {
+                self.message = Some(error);
+            }
             let tabs = self.arrangements.tabs();
             if let Some(intent) = pcbcraft_chrome::arrangements::menu(ui, &tabs, self.arrangements.active()) {
                 self.arrangement_intent(ui.ctx(), intent);
@@ -3014,6 +3022,13 @@ impl PcbApp {
         self.poll_manufacturing(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_render(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(result) = self.command_recording.poll() {
+            match result {
+                Ok(()) => self.file_notice = Some("Command recording saved".into()),
+                Err(error) => self.message = Some(error),
+            }
+        }
         // The desktop command line's open starts once, before this frame's poll can report it.
         #[cfg(not(target_arch = "wasm32"))]
         self.begin_startup_open(ctx);

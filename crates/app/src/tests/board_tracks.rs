@@ -2886,6 +2886,49 @@ fn modify_menu_merges_selected_straight_run_in_one_undo_step() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A large selection still commits with recovery Off, even after it invalidates recording.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recording_refuses_large_merge_selection_with_recovery_off() {
+    use std::time::{Duration, Instant};
+
+    let mut h = routable();
+    assert_eq!(h.state().preferences.autosave_minutes, 0);
+    assert!(h.state().recovery_entry().is_none());
+    let top = layer_named(&h, "Top");
+    for run in 0..4 {
+        let y = 20_000_000 + 2_000_000 * run;
+        let points: Vec<_> = (0..=250).map(|i| Point { x_nm: i * 500_000, y_nm: y }).collect();
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+    }
+    let segments = tracks(&h);
+    assert_eq!(segments.len(), 1_000);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.command_recording.start(&mut app.session);
+    for attempt in 0..2 {
+        if attempt != 0 {
+            app.run("edit.undo", &Value::Null);
+            assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks(), segments);
+        }
+        app.views.active.board.tracks.selected = segments.iter().map(|track| track.id).collect();
+        let revision = app.session.revision();
+        app.merge_selected_tracks();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.session.revision() == revision && app.message.is_none() && Instant::now() < deadline {
+            app.poll_copper_preparations(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(app.session.revision(), revision + 1, "merge {attempt} must publish: {:?}", app.message);
+        assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 4);
+    }
+    let error = app.command_recording.stop(&mut app.session).unwrap_err();
+    assert_eq!(error, "Command `pcb.merge_tracks` is not supported in a recording.");
+    assert!(app.recovery_entry().is_none());
+}
+
 /// Merge Tracks is enabled only by two selected track segments: a selected via or a stale id
 /// never counts as the second one.
 #[test]

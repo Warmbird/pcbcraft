@@ -82,6 +82,8 @@ const MAX_REFERENCE_NUMBER: usize = 1_000_000;
 const MAX_OBJECT_ID: u64 = i64::MAX as u64;
 /// Longest project name, in characters.
 const MAX_NAME: usize = 200;
+/// Longest project name, in characters.
+pub const MAX_PROJECT_NAME_CHARS: usize = MAX_NAME;
 const NET_NAME: Param =
     Param { name: "name", kind: ParamKind::Text, required: true, summary: "Case-sensitive electrical net name (1–200 characters)." };
 const NET_STYLE: Param = Param {
@@ -3865,6 +3867,8 @@ pub struct Session {
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.
     observer: Option<Arc<dyn edits::EditObserver>>,
+    /// Opt-in command recording is independent of the host's ordinary edit observer.
+    recording_observer: Option<Arc<dyn edits::CommandRecordingObserver>>,
 }
 
 impl Default for Session {
@@ -3888,6 +3892,7 @@ impl Default for Session {
             annotation_preview: None,
             defer_net_reconciliation: false,
             observer: None,
+            recording_observer: None,
         }
     }
 }
@@ -3915,6 +3920,28 @@ impl Session {
         self.observer = observer;
     }
 
+    /// Attach or detach opt-in command recording without changing the ordinary edit observer.
+    pub fn observe_command_recording(&mut self, observer: Option<Arc<dyn edits::CommandRecordingObserver>>) {
+        if let (Some(observer), Some(project)) = (&observer, &self.project) {
+            observer.opened(project.clone());
+        }
+        self.recording_observer = observer;
+    }
+
+    /// Start a detached command replay on a validated snapshot at its captured runtime revision.
+    /// Recording begins a new undo history but preserves the revision used to allocate object
+    /// IDs and validate command parameters. Reject revisions outside the project's usable range.
+    pub fn for_replay(project: Arc<Project>, revision: u64) -> Result<Self, CommandError> {
+        if revision == 0 || revision < project.highest_id() || revision > MAX_OBJECT_ID {
+            return Err(CommandError::InvalidParams("recording base revision is outside the project's usable range".into()));
+        }
+        let mut session = Self::default();
+        session.open_snapshot(project);
+        session.revision = revision;
+        session.history_root_revision = revision;
+        Ok(session)
+    }
+
     /// Adopt a validated project as a new history root. Advance past its highest stored ID
     /// so old revision checks fail and newly created objects cannot reuse loaded IDs. Record the
     /// new root revision even when reopening the same snapshot, so views can reset local state.
@@ -3935,8 +3962,13 @@ impl Session {
         self.undo.clear();
         self.redo.clear();
         self.local_history_step = None;
-        if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
-            observer.replaced(project.clone());
+        if let Some(project) = &self.project {
+            if let Some(observer) = &self.observer {
+                observer.replaced(project.clone());
+            }
+            if let Some(recording) = &self.recording_observer {
+                recording.opened(project.clone());
+            }
         }
     }
 
@@ -3955,6 +3987,7 @@ impl Session {
         self.undo.clear();
         self.redo.clear();
         self.local_history_step = None;
+        self.recording_observer = None;
         self.clearance_cache = std::sync::Mutex::new(None);
         self.inspection_opening = OnceLock::new();
         self.inspection_summary_cache = std::sync::Mutex::new(None);
@@ -4633,7 +4666,11 @@ impl Session {
         if let Some(label) = self.current_edit_label() {
             label.title = command(id).map_or("Edit", |command| command.title);
         }
-        if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
+        let Some(project) = &self.project else { return };
+        if let Some(recording) = &self.recording_observer {
+            recording.committed(id, (id != kicad_import::IMPORT).then_some(params), self.revision);
+        }
+        if let Some(observer) = &self.observer {
             let mut params = params.clone();
             if id == kicad_import::IMPORT
                 && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
@@ -4644,10 +4681,15 @@ impl Session {
         }
     }
 
-    /// Tell the edit observer that the current project is a new base for later edits.
+    /// Tell the edit observers that the current project is a new base for later edits.
     fn report_opened(&self) {
-        if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
-            observer.opened(project.clone());
+        if let Some(project) = &self.project {
+            if let Some(observer) = &self.observer {
+                observer.opened(project.clone());
+            }
+            if let Some(recording) = &self.recording_observer {
+                recording.opened(project.clone());
+            }
         }
     }
 
@@ -5959,18 +6001,23 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
     Ok(())
 }
 
-fn name_param(params: &Value) -> Result<String, CommandError> {
-    let name = params["name"].as_str().unwrap_or_default().trim();
+/// Validate and trim a project name using the same contract as `project.rename`.
+pub fn normalize_project_name(raw: &str) -> Result<&str, CommandError> {
+    let name = raw.trim();
     if name.is_empty() {
         return Err(CommandError::InvalidParams("the name can't be empty".to_owned()));
     }
-    if name.chars().count() > MAX_NAME {
+    if name.len() > MAX_NAME * 4 || name.chars().count() > MAX_NAME {
         return Err(CommandError::InvalidParams(format!("the name can't be longer than {MAX_NAME} characters")));
     }
     if name.chars().any(char::is_control) {
         return Err(CommandError::InvalidParams("the name can't contain control characters".to_owned()));
     }
-    Ok(name.to_owned())
+    Ok(name)
+}
+
+fn name_param(params: &Value) -> Result<String, CommandError> {
+    normalize_project_name(params["name"].as_str().unwrap_or_default()).map(str::to_owned)
 }
 
 #[cfg(test)]

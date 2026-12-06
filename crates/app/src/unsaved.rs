@@ -197,6 +197,8 @@ impl PcbApp {
     fn unload_project(&mut self) {
         self.checkpoint_arrangements();
         self.arrangements.release_project();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.command_recording.clear_for_closed_project(&mut self.session);
         self.session.close_project();
         self.files.release_project();
         self.views.bind_opened_project(&self.session);
