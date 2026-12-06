@@ -72,15 +72,16 @@ impl Session {
         Ok(json!({"revision":self.revision(),"ipc2581":export(setup, timestamp)?}))
     }
 
-    /// Review an IPC stack while allowing a live transport to check its complete reply before
-    /// replacing the session's current setup preview. A rejected reply leaves authority intact.
+    /// Review an IPC stack while allowing a live transport to check its complete reply and
+    /// authorize publication before replacing the session's current setup preview. A rejected
+    /// reply or refused authorization leaves prior authority intact.
     /// Hosts may call this directly, so it applies the session's command scope itself, before
     /// reading any parameter.
-    pub fn preview_stackup_ipc2581_with_reply_check(
+    pub fn preview_stackup_ipc2581_with_reply_check<E: From<CommandError>>(
         &mut self,
         params: &Value,
-        check_reply: impl FnOnce(&Value) -> Result<(), CommandError>,
-    ) -> Result<Value, CommandError> {
+        check_reply: impl FnOnce(&Value) -> Result<(), E>,
+    ) -> Result<Value, E> {
         self.authorize_command(PREVIEW_STACKUP_IPC2581)?;
         self.refuse_stale(PREVIEW_STACKUP_IPC2581, params)?;
         self.validate_project_command(PREVIEW_STACKUP_IPC2581, params)?;

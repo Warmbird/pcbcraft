@@ -130,6 +130,70 @@ fn live_stack_review_checks_complete_frame_before_replacing_authority() {
     editor.0.execute(CANCEL_BOARD_SETUP_PREVIEW, &json!({"plan_token":token})).unwrap();
 }
 
+/// Live IPC-2581 preview requires host commit authorization after reply-size checks; a refused
+/// or oversized request cannot install a preview or clobber an existing valid token.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_stack_review_requires_commit_authorization_before_replacing_authority() {
+    use crate::{
+        Failure,
+        live::{call_editor, call_editor_with_commit_limit, call_editor_with_package_commit, success_reply},
+    };
+    use pcbcraft_engine::{CANCEL_BOARD_SETUP_PREVIEW, error_codes::ErrorCode};
+
+    let mut session = fixture();
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let exported = session.execute(EXPORT_STACKUP_IPC2581, &json!({"timestamp":"2026-01-01T00:00:00Z"})).unwrap();
+    let mut editor = OpenEditor(session);
+    let request = json!({"method":"engine.execute","params":{"command":PREVIEW_STACKUP_IPC2581,"params":{"xml":exported["ipc2581"]["xml"],"expected_revision":revision},"inspect":false}});
+
+    let denied_empty = call_editor_with_package_commit(&mut editor, &request, || {
+        Err(Failure::new(ErrorCode::Cancelled, "Edit request expired or disconnected before publication"))
+    })
+    .unwrap_err();
+    assert_eq!(denied_empty.code(), ErrorCode::Cancelled.as_str());
+    assert!(editor.0.board_setup_preview().is_none());
+
+    let prior = call_editor(&mut editor, &request).unwrap();
+    let prior_token = prior["board_setup_preview"]["plan_token"].clone();
+    let size = serde_json::to_vec(&success_reply(&request, prior)).unwrap().len();
+
+    let oversized =
+        call_editor_with_commit_limit(&mut editor, &request, size - 1, || panic!("oversized preview requested commit authority")).unwrap_err();
+    assert_eq!(oversized.code(), ErrorCode::Unavailable.as_str());
+    assert!(oversized.message().contains("live reply byte limit"));
+    assert_eq!(json!(editor.0.board_setup_preview().unwrap().plan_token), prior_token);
+
+    let denied = call_editor_with_package_commit(&mut editor, &request, || {
+        Err(Failure::new(ErrorCode::Cancelled, "Edit request expired or disconnected before publication"))
+    })
+    .unwrap_err();
+    assert_eq!(denied.code(), ErrorCode::Cancelled.as_str());
+    assert_eq!(json!(editor.0.board_setup_preview().unwrap().plan_token), prior_token);
+
+    let stale = json!({"method":"engine.execute","params":{"command":PREVIEW_STACKUP_IPC2581,"params":{"xml":exported["ipc2581"]["xml"],"expected_revision":revision - 1},"inspect":false}});
+    let stale_err =
+        call_editor_with_package_commit(&mut editor, &stale, || panic!("stale IPC-2581 preview requested commit authority")).unwrap_err();
+    assert_eq!(stale_err.code(), ErrorCode::StaleRevision.as_str());
+    assert_eq!(json!(editor.0.board_setup_preview().unwrap().plan_token), prior_token);
+
+    let mut authorized = false;
+    let published = call_editor_with_commit_limit(&mut editor, &request, size, || {
+        authorized = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(authorized);
+    let new_token = published["board_setup_preview"]["plan_token"].clone();
+    assert_ne!(new_token, prior_token);
+    assert_eq!(json!(editor.0.board_setup_preview().unwrap().plan_token), new_token);
+    assert_eq!(editor.0.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &editor.0.snapshot().unwrap()));
+    editor.0.execute(CANCEL_BOARD_SETUP_PREVIEW, &json!({"plan_token":new_token})).unwrap();
+    assert!(editor.0.board_setup_preview().is_none());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct OpenEditor(Session);
 #[cfg(not(target_arch = "wasm32"))]

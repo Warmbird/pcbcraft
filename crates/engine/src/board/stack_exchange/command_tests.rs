@@ -282,7 +282,7 @@ fn read_only_sessions_review_stacks_on_every_path_but_cannot_adopt() {
     let direct = reader
         .preview_stackup_ipc2581_with_reply_check(&params, |_| {
             checked = true;
-            Ok(())
+            Ok::<(), CommandError>(())
         })
         .unwrap_or_else(|error| panic!("{error}"));
     assert!(checked, "the direct path checks its reply");
@@ -332,4 +332,48 @@ fn exchange_command_schemas_publish_and_enforce_bounds() {
     let oversized_xml = "x".repeat(super::MAX_XML_BYTES + 1);
     let over_xml = session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml":oversized_xml,"expected_revision":revision})).unwrap_err();
     assert!(matches!(over_xml, CommandError::InvalidParams(_)), "{over_xml:?}");
+}
+
+/// A host commit gate refusal preserves empty or prior preview authority, and invalid/stale
+/// requests fail before reaching the gate.
+#[test]
+fn ipc2581_preview_commit_gate_only_publishes_authorized_previews() {
+    #[derive(Debug, PartialEq)]
+    enum HostError {
+        Command(CommandError),
+        Refused,
+    }
+    impl From<CommandError> for HostError {
+        fn from(error: CommandError) -> Self {
+            Self::Command(error)
+        }
+    }
+
+    let mut session = fixture();
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let inspection = session.inspect();
+    let xml = thicker(&exported(&mut session));
+    let params = json!({"xml":xml,"expected_revision":revision});
+
+    assert_eq!(session.preview_stackup_ipc2581_with_reply_check(&params, |_| Err(HostError::Refused)), Err(HostError::Refused));
+    assert!(session.board_setup_preview().is_none());
+
+    let prior = preview(&mut session, &xml);
+    assert_eq!(session.preview_stackup_ipc2581_with_reply_check(&params, |_| Err(HostError::Refused)), Err(HostError::Refused));
+    assert_eq!(json!(session.board_setup_preview().unwrap()), prior["board_setup_preview"]);
+
+    let stale = json!({"xml":xml,"expected_revision":revision - 1});
+    let no_gate = |_: &Value| -> Result<(), HostError> { panic!("unexpected host authorization") };
+    assert_eq!(
+        session.preview_stackup_ipc2581_with_reply_check(&stale, no_gate),
+        Err(HostError::Command(CommandError::StaleRevision { current: revision }))
+    );
+    assert_eq!(json!(session.board_setup_preview().unwrap()), prior["board_setup_preview"]);
+
+    let reply = session.preview_stackup_ipc2581_with_reply_check(&params, |_| Ok::<(), HostError>(())).unwrap();
+    assert_ne!(reply["board_setup_preview"]["plan_token"], prior["board_setup_preview"]["plan_token"]);
+    assert_eq!(json!(session.board_setup_preview().unwrap()), reply["board_setup_preview"]);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(session.inspect(), inspection);
 }

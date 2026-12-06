@@ -102,9 +102,17 @@ with no weight. Repeated references across layers reuse that result rather than
 rescanning its properties. The import-local cache has at most one entry per
 referenced specification and is not retained in the setup, preview or Undo.
 
-Raw XML is limited to 16 MiB; the MCP server separately caps the entire encoded
-JSON request at 16 MiB, so framing and escaping can reduce usable XML size. Parsed
-XML has a 250,000-node budget. If the whole document reaches that node limit, a streaming fallback
+Raw XML is limited to 16 MiB. Transport request limits apply separately:
+
+- A live editor `pcb.preview_stackup_ipc2581` request must fit in the **64 KiB**
+  authenticated first frame, including the credential, envelope and JSON
+  escaping (the 16 MiB live setup upload path applies only to
+  `pcb.preview_board_setup` and `pcb.set_board_setup`). For larger XML files,
+  use a headless MCP session or Board setup **Profiles** import.
+- Headless MCP over stdio caps the entire encoded JSON request line at **16 MiB**,
+  including framing and JSON escaping, which can reduce usable XML size.
+
+Parsed XML has a 250,000-node budget. If the whole document reaches that node limit, a streaming fallback
 validates the complete XML and discards only same-namespace `CadData/Step`
 subtrees before parsing the retained stack. The fallback bounds retained bytes,
 nesting and namespace count. DTDs, malformed XML (including in omitted geometry),
@@ -112,8 +120,9 @@ ambiguous definitions, unresolved references, unsupported units and precision lo
 are refused. The reader checks material names before copying and caps aggregate
 UTF-8 material-name text retained in transient reports at 2 MiB. The engine
 bounds the serialized preview result to 16 MiB; the live editor additionally
-checks the complete 16 MiB success frame before publishing the new token.
-A failed import or oversized review retains prior preview authority. Parsing and
+checks the complete 16 MiB success frame and host commit authorization before
+publishing the new token. A failed import, oversized review or expired/disconnected
+live request retains prior preview authority. Parsing and
 serialization perform no filesystem or network access; clients own XML transport.
 
 ## Verification and extension boundary

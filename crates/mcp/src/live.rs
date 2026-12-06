@@ -349,8 +349,10 @@ pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Fa
 }
 
 /// Dispatch through the same live policy, letting the host authorize effectful package completion,
-/// bulk component edits and compact Board Setup Apply after preparation. Previews and no-ops do
-/// not invoke the supplied authorization.
+/// bulk component edits, Board Setup Apply (when editing or clearing a staged preview), and
+/// Board Setup or IPC-2581 preview publication after preparation and reply-size checks. Dry runs
+/// and no-ops that neither edit the project nor change the staged setup preview do not invoke
+/// the supplied authorization.
 pub fn call_editor_with_package_commit(
     editor: &mut dyn Editor,
     request: &Value,
@@ -364,10 +366,10 @@ pub(crate) fn call_editor_with_reply_limit(editor: &mut dyn Editor, request: &Va
     call_editor_with_commit_limit(editor, request, reply_limit, || Ok(()))
 }
 
-/// Dispatch live commands, authorizing only effectful package completions and bulk component
-/// edits after their framed replies fit `reply_limit`. An IPC-2581 preview must also fit
-/// before replacing the staged preview, but does not require commit authorization.
-fn call_editor_with_commit_limit(
+/// Dispatch live commands, enforcing `reply_limit` and host `authorize` before publishing
+/// effectful package completions, bulk component edits, Board Setup Apply (when editing or
+/// clearing a staged preview), and Board Setup or IPC-2581 setup previews.
+pub(crate) fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -401,12 +403,10 @@ fn call_editor_with_commit_limit(
             }
             if id == pcbcraft_engine::PREVIEW_STACKUP_IPC2581 {
                 check_deferred_version(id, params)?;
-                return editor
-                    .session()
-                    .preview_stackup_ipc2581_with_reply_check(&params["params"], |result| {
-                        check_execute_reply_size(request, result, reply_limit).map_err(pcbcraft_engine::CommandError::Unavailable)
-                    })
-                    .map_err(Failure::from);
+                return editor.session().preview_stackup_ipc2581_with_reply_check(&params["params"], |result| {
+                    check_execute_reply_size(request, result, reply_limit)?;
+                    authorize()
+                });
             }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES) {
                 check_deferred_version(id, params)?;
