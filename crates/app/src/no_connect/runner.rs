@@ -33,7 +33,7 @@ struct Completion {
 /// One in-flight ERC run: incremental in tests/WASM, background worker thread on native desktop.
 enum Running {
     Incremental {
-        request: Option<Request>,
+        request: Option<Box<Request>>,
         canceled: bool,
     },
     #[cfg(not(target_arch = "wasm32"))]
@@ -233,7 +233,7 @@ impl ErcRunner {
                 self.active = Some(spawn_native(request, wake)?);
             }
         } else {
-            self.active = Some(Running::Incremental { request: Some(request), canceled: false });
+            self.active = Some(Running::Incremental { request: Some(Box::new(request)), canceled: false });
         }
         Ok(())
     }
@@ -373,7 +373,7 @@ impl ErcRunner {
     }
 
     /// Borrow the currently cached dialog rows without reallocating or scanning components.
-    pub(crate) fn cached_rows(&self) -> &[Row] {
+    pub(super) fn cached_rows(&self) -> &[Row] {
         self.cached_rows.as_ref().map_or(&[], |cached| cached.rows.as_slice())
     }
 

@@ -1094,7 +1094,10 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     ] {
         let error = call(&mut h, command, params).unwrap_err();
         assert_eq!(error.code(), "unavailable");
-        assert!(error.message().starts_with("Finish the current dialog or file operation"), "{command}: {error}");
+        assert!(error.message().starts_with("The Electrical rules check dialog is open in window 0;"), "{command}: {error}");
+        assert_eq!(error.details()["blocker"], "dialog", "{command}: {error:?}");
+        assert_eq!(error.details()["dialog"]["kind"], "erc_report", "{command}: {error:?}");
+        assert_eq!(error.details()["dialog"]["dismiss"], "erc_report:close", "{command}: {error:?}");
     }
     assert_eq!(h.state().session.revision(), shown.revision);
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "the modal still prevents a rerun");
@@ -1130,7 +1133,9 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     h.state_mut().dialog = Dialog::About;
     let error = call(&mut h, erc::REPORT, json!({})).unwrap_err();
     assert_eq!(error.code(), "unavailable");
-    assert!(error.message().starts_with("Finish the current dialog or file operation"), "{error}");
+    assert!(error.message().starts_with("The About PCBCraft dialog is open in window 0;"), "{error}");
+    assert_eq!(error.details()["blocker"], "dialog", "{error:?}");
+    assert_eq!(error.details()["dialog"]["kind"], "about", "{error:?}");
 }
 
 /// Releasing the source view's input (focus, layout or host changes do this) at an unchanged
@@ -1250,7 +1255,8 @@ fn erc_dialog_cancellation_and_stale_changes_do_not_publish() {
     // 1. Cancel check button cancels mid-flight without publishing.
     h.state_mut().run_erc();
     assert!(h.state().erc.pending());
-    h.step();
+    // Lay out the newly opened modal before querying its controls while the check is still in flight.
+    h.run_steps(2);
     assert!(h.state().erc.pending());
     h.get_by_label("Running electrical rules check…");
     h.get_by_label("Cancel check").click();
@@ -1312,7 +1318,8 @@ fn erc_runner_native_worker_cancels_and_never_publishes_stale_work() {
             )
             .unwrap();
     }
-    let mut runner = crate::no_connect::ErcRunner { use_native: true, ..Default::default() };
+    let mut runner = crate::no_connect::ErcRunner::default();
+    runner.use_native = true;
 
     // Cancel immediately after spawning on a background thread; draining must never publish.
     runner.start(&session, None).unwrap();
@@ -1488,4 +1495,46 @@ fn erc_dialog_long_unresolved_footprint_truncates_inside_dialog_width() {
     h.run_steps(3);
     assert_eq!(text_shapes(&h, short_label, true), 0, "short ERC row must not be elided");
     assert_eq!(text_shapes(&h, short_label, false), 1, "hovering a non-elided ERC row must not open a redundant tooltip");
+}
+
+/// Long ERC finding summaries that truncate in a narrow dialog reveal their full text on hover.
+#[test]
+fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
+    let mut h = editor(300., true);
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let revision = h.state().session.revision();
+    let long_ref = "CONNECTOR_MAIN_BOARD_HEADER_0001";
+    h.state_mut()
+        .run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":long_ref,"value":"Header","expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+
+    h.state_mut().run_erc();
+    h.run();
+
+    let summary = format!("{long_ref} pin 1 · Unconnected pin");
+    let painted_full = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && !glyphs.galley.elided))
+            .count()
+    };
+    let painted_truncated = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && glyphs.galley.elided))
+    };
+    assert!(painted_truncated(&h), "long finding summary should truncate in the narrow dialog");
+    assert_eq!(painted_full(&h), 0, "full untruncated summary is not painted before hover");
+
+    let row_label = h.get_by_label(summary.as_str()).rect();
+    h.hover_at(row_label.center());
+    h.run_steps(3);
+    assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
 }
