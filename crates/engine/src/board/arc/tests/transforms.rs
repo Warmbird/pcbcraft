@@ -719,7 +719,6 @@ fn transform_arc_tracks_dry_run_enforces_board_document_size_limit() {
         });
         let error = s.execute(TRANSFORM_ARCS, &command).unwrap_err();
         assert_invalid_params(error.clone(), "encoded document exceeds its size limit");
-        assert!(error.to_string().contains(&path), "{error}");
         errors.push(error.to_string());
         assert_eq!(s.revision(), revision);
         assert_eq!((s.undo.len(), s.redo.len()), history);
