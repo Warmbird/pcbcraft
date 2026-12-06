@@ -2053,7 +2053,7 @@ fn drc_finding_selects_and_frames_its_objects_in_the_owning_view_only() {
     assert_eq!(state(&h), before, "selecting a finding edits nothing");
 
     add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
-    assert!(h.query_by_label_contains("out of date").is_some());
+    assert!(h.query_by_label("The board changed since this check. Run again to refresh.").is_some());
     h.state_mut().views.active.camera.center_on(far);
     h.run();
     let camera = |h: &Harness<'_, PcbApp>| (h.state().views.active.camera.center(), h.state().views.active.camera.zoom());

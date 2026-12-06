@@ -30,6 +30,8 @@ pub(super) struct View {
     #[cfg(test)]
     report_visits: usize,
     #[cfg(test)]
+    report_step_visits: Vec<usize>,
+    #[cfg(test)]
     adoption_steps: usize,
     #[cfg(test)]
     adoption_step_work: Vec<(usize, usize)>,
@@ -115,6 +117,8 @@ impl View {
             #[cfg(test)]
             report_visits: 0,
             #[cfg(test)]
+            report_step_visits: Vec::new(),
+            #[cfg(test)]
             adoption_steps: 0,
             #[cfg(test)]
             adoption_step_work: Vec::new(),
@@ -181,6 +185,7 @@ impl View {
                 #[cfg(test)]
                 {
                     self.report_visits += _visits;
+                    self.report_step_visits.push(_visits);
                 }
                 if done {
                     self.warnings = warnings;
@@ -388,7 +393,7 @@ mod tests {
     use super::*;
     use crate::{
         parts_browser::Placement,
-        tests::{click, click_canvas_at, harness},
+        tests::{click, click_canvas_at, harness, queue_click},
     };
     use egui_kittest::kittest::Queryable;
     use pcbcraft_engine::{
@@ -456,9 +461,10 @@ mod tests {
         view
     }
 
-    fn open(h: &mut egui_kittest::Harness<'_, PcbApp>) {
+    fn open(h: &mut egui_kittest::Harness<'_, PcbApp>) -> usize {
         click(h, "File");
-        click(h, "Project Lifecycle…");
+        queue_click(h, "Project Lifecycle…");
+        h.run() as usize
     }
 
     fn finish(h: &mut egui_kittest::Harness<'_, PcbApp>) {
@@ -625,14 +631,17 @@ mod tests {
         click(&mut h, "Choose workspace");
         click(&mut h, "PCB Layout");
 
-        open(&mut h);
+        let open_frames = open(&mut h);
         assert!(view(&h).warnings.is_empty());
-        assert!(view(&h).report_visits <= REPORT_ROWS_PER_FRAME);
+        assert!(view(&h).report_step_visits.iter().all(|&n| n <= REPORT_ROWS_PER_FRAME));
+        assert!(view(&h).report_visits <= open_frames * REPORT_ROWS_PER_FRAME && view(&h).report_visits < PARTS);
         let visits = view(&h).report_visits;
-        h.run();
+        assert_eq!(h.run(), 1);
         assert_eq!(view(&h).report_visits, visits + REPORT_ROWS_PER_FRAME);
-        click(&mut h, "Refresh");
-        assert!(view(&h).report_visits <= REPORT_ROWS_PER_FRAME);
+        queue_click(&mut h, "Refresh");
+        let refresh_frames = h.run() as usize;
+        assert!(view(&h).report_step_visits.iter().all(|&n| n <= REPORT_ROWS_PER_FRAME));
+        assert!(view(&h).report_visits <= refresh_frames * REPORT_ROWS_PER_FRAME && view(&h).report_visits < PARTS);
         assert!(view(&h).warnings.is_empty());
         let snapshot = h.state().session.snapshot().unwrap();
         let revision = h.state().session.revision();
@@ -652,9 +661,10 @@ mod tests {
             // checkbox path is exercised separately in the four-state editor test.
             let Dialog::ProjectLifecycle(open_view) = &mut h.state_mut().dialog else { panic!("expected lifecycle dialog") };
             open_view.draft.as_mut().unwrap().policy.as_mut().unwrap().states[63].on_place = OnPlace::Allow;
-            click(h, "Adopt assertion and placement policy");
+            queue_click(h, "Adopt assertion and placement policy");
+            let adopt_frames = h.run() as usize;
             assert!(matches!(&view(h).pending, Some(Pending::Adopt(_))));
-            assert!(view(h).adoption_steps <= 1);
+            assert!(view(h).adoption_steps <= adopt_frames);
         };
         change_policy(&mut h);
         assert_eq!(h.state().session.revision(), revision);
