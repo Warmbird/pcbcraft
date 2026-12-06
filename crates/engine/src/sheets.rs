@@ -289,6 +289,7 @@ impl Session {
             revision: self.revision,
             history_root_revision: self.history_root_revision,
             defer_net_reconciliation: true,
+            relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
         };
         let placed = transaction.apply_inner(id, params)?;
