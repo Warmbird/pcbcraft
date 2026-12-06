@@ -466,6 +466,7 @@ fn selective_apply_preserves_locked_board_only_footprint() {
         board.definitions.insert(package.key(), package);
         board.append_saved(board_only).unwrap();
     }
+    snapshot.numeric_id_high_water = Some(snapshot.allocation_high_water());
     let bytes = encode_documents(Arc::new(snapshot)).unwrap();
     session.open_snapshot(decode_documents(&bytes).unwrap());
 
