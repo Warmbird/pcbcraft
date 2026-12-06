@@ -268,6 +268,8 @@ fn show_multi_unit_row(
     row: MultiUnitRow<'_>,
     sheet_name: impl FnOnce(SheetTarget) -> Option<String>,
     can_show: bool,
+    revision: u64,
+    index: usize,
 ) -> Option<Navigation> {
     match row {
         MultiUnitRow::Finding(finding) => {
@@ -304,8 +306,8 @@ fn show_multi_unit_row(
             let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
             let location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
             report_label(ui, location.clone());
-            let show = ui.add_enabled_ui(can_show, |ui| controls::button(ui, format!("Show {}", at.symbol)));
-            if show.inner.on_hover_text(location).clicked() {
+            let handle = format!("erc_report:report:{revision}:row:{index}:show");
+            if controls::named_button(ui, can_show, format!("Show {}", at.symbol), handle).on_hover_text(location).clicked() {
                 return Some(Navigation::from(at));
             }
         }
@@ -320,6 +322,8 @@ fn show_reference_row(
     row: ReferenceRow<'_>,
     sheet_name: impl FnOnce(SheetTarget) -> Option<String>,
     can_show: bool,
+    revision: u64,
+    index: usize,
 ) -> Option<Navigation> {
     match row {
         ReferenceRow::Finding(finding) => {
@@ -337,8 +341,8 @@ fn show_reference_row(
             let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
             let location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
             report_label(ui, location.clone());
-            let show = ui.add_enabled_ui(can_show, |ui| controls::button(ui, format!("Show {}", at.symbol)));
-            if show.inner.on_hover_text(location).clicked() {
+            let handle = format!("erc_report:report:{revision}:row:{index}:show");
+            if controls::named_button(ui, can_show, format!("Show {}", at.symbol), handle).on_hover_text(location).clicked() {
                 return Some(Navigation::from(at));
             }
         }
@@ -625,18 +629,22 @@ impl PcbApp {
         }
         let running = self.erc_jobs.running_in_dialog();
         if running {
-            let mut cancel = false;
+            let (mut cancel, mut close) = (false, false);
             let dismissed = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
                 ui.label("Running electrical rules check…");
-                cancel = controls::named_button(ui, true, "Cancel", "erc_report:cancel").clicked();
+                ui.horizontal(|ui| {
+                    cancel = controls::named_button(ui, true, "Cancel", "erc_report:cancel").clicked();
+                    close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
+                });
             });
-            if cancel || dismissed {
+            let closing = close || dismissed;
+            if cancel || closing {
                 self.erc_jobs.cancel_dialog();
                 ctx.request_repaint();
             } else {
                 ctx.request_repaint_after(Duration::from_millis(8));
             }
-            if !dismissed {
+            if !closing {
                 self.dialog = Dialog::NoConnects(inspection);
             }
             return;
@@ -725,7 +733,7 @@ impl PcbApp {
                         if let Some(row) = references.get(index) {
                             let action = ui.push_id(index, |ui| {
                                 ui.set_min_height(row_height);
-                                show_reference_row(ui, row, sheet_name, input.is_some())
+                                show_reference_row(ui, row, sheet_name, input.is_some(), revision, index)
                             });
                             if let Some(target) = action.inner {
                                 navigate = Some(target);
@@ -738,7 +746,7 @@ impl PcbApp {
                         if let Some(row) = multi_unit.get(offset) {
                             let action = ui.push_id(index, |ui| {
                                 ui.set_min_height(row_height);
-                                show_multi_unit_row(ui, row, sheet_name, input.is_some())
+                                show_multi_unit_row(ui, row, sheet_name, input.is_some(), revision, index)
                             });
                             if let Some(target) = action.inner {
                                 navigate = Some(target);

@@ -2757,6 +2757,378 @@ fn named_erc_ribbon_and_dialog_workflow() {
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
+/// Reference designator appearance rows in the ERC dialog publish the same revision-scoped
+/// `erc_report:report:REVISION:row:INDEX:show` handles as pin rows using the unified row index,
+/// while header and claimant rows publish no handles and reference rows never offer `:remove`.
+#[test]
+fn named_erc_reference_designator_rows_publish_revision_scoped_handles() {
+    use pcbcraft_engine::{PLACE_SYMBOL, SET_SYMBOL_FIELDS, erc};
+
+    let mut h = ready();
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_160_000,"y_nm":0,"expected_revision":rev})).unwrap();
+    let (part1, part2, sym2, value2) = {
+        let project = h.state().session.project().unwrap();
+        let symbols = project.symbols();
+        assert_eq!(symbols.len(), 2);
+        (symbols[0].component_id(), symbols[1].component_id(), symbols[1].id(), project.value(&symbols[1]).to_owned())
+    };
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":sym2,"reference":"R1","value":value2,"expected_revision":rev})).unwrap();
+    h.run();
+
+    let rev0 = h.state().session.revision();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:ERC");
+    finish_erc(&mut h);
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, erc::Status::Current);
+    let refs = report.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, 1);
+    assert_eq!(refs.findings[0].rule, erc::references::DUPLICATE_REFERENCE);
+    assert_eq!(refs.findings[0].appearances.len(), 2);
+    assert_eq!(refs.findings[0].parts.len(), 2);
+
+    // Rows 0..5: 0 = finding header, 1..=2 = appearances, 3..=4 = claimants; row 5 = first pin row.
+    h.get_by_label("R1 (2 parts) · Duplicate reference designator");
+    h.get_by_label(&format!("Claimant: {part1}"));
+    h.get_by_label(&format!("Claimant: {part2}"));
+
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for expected in [
+        format!("erc_report:report:{rev0}:row:1:show"),
+        format!("erc_report:report:{rev0}:row:2:show"),
+        format!("erc_report:report:{rev0}:row:5:show"),
+        "erc_report:run_again".into(),
+    ] {
+        assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":expected})).is_ok(), "ambiguous or disabled {expected}");
+    }
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"dialog:no_connect_check:close"})).is_ok());
+    for non_button in [0, 3, 4] {
+        assert!(!names.contains(&format!("erc_report:report:{rev0}:row:{non_button}:show").as_str()), "row {non_button} has no show: {names:?}");
+        assert!(!names.contains(&format!("erc_report:report:{rev0}:row:{non_button}:remove").as_str()), "row {non_button} has no remove: {names:?}");
+    }
+    for appearance in [1, 2] {
+        assert!(
+            !names.contains(&format!("erc_report:report:{rev0}:row:{appearance}:remove").as_str()),
+            "reference row {appearance} has no remove: {names:?}"
+        );
+    }
+
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    click_handle(&mut h, &format!("erc_report:report:{rev0}:row:2:show"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym2.as_str()));
+    assert_eq!(h.state().session.revision(), rev0);
+
+    h.state_mut().session.apply("project.rename", &json!({"name":"Changed"})).unwrap();
+    let rev1 = h.state().session.revision();
+    assert_eq!(rev1, rev0 + 1);
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = crate::Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.run();
+    let stale_rows = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:report:"})).unwrap();
+    assert!(stale_rows["handles"].as_array().unwrap().is_empty(), "{stale_rows}");
+
+    click_handle(&mut h, "erc_report:run_again");
+    finish_erc(&mut h);
+    assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "current");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev0}:row:1:show")})).is_err());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev1}:row:1:show")})).is_ok());
+
+    click_handle(&mut h, "dialog:no_connect_check:close");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
+
+/// Multi-unit consistency appearance rows publish revision-scoped
+/// `erc_report:report:REVISION:row:INDEX:show` handles in the unified row order, while finding
+/// headers and multi-part `Part:` rows publish no buttons and no multi-unit row offers `:remove`.
+#[test]
+fn named_erc_multi_unit_consistency_rows_publish_revision_scoped_handles() {
+    use crate::editor_view::DocumentTarget;
+    use pcbcraft_engine::{PLACE_UNIT, SET_SYMBOL_FIELDS, erc, net_labels};
+
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    h.state_mut().run("project.new", &json!({}));
+    h.state_mut().run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"mu-auto","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let main = h.state().session.project().unwrap().sheet_target();
+    let rev = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"sheet":main.id(),"x_nm":0,"y_nm":0,"expected_revision":rev}));
+    let sym_a = h.state().session.project().unwrap().symbols()[0].clone();
+    let part_id = sym_a.component_id();
+
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":rev}));
+    let second = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let rev = h.state().session.revision();
+    h.state_mut().run(PLACE_UNIT, &json!({"sheet":second.id(),"component":part_id,"unit":"b","x_nm":0,"y_nm":0,"expected_revision":rev}));
+    let sym_b = h.state().session.project().unwrap().for_sheet(second).unwrap().symbols()[0].clone();
+
+    let pin_a = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .for_sheet(main)
+        .unwrap()
+        .terminal_position(sym_a.terminals().into_iter().find(|t| t.number() == "3").unwrap())
+        .unwrap();
+    let pin_b = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .for_sheet(second)
+        .unwrap()
+        .terminal_position(sym_b.terminals().into_iter().find(|t| t.number() == "3").unwrap())
+        .unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        net_labels::ADD,
+        &json!({"sheet":main.id(),"name":"VCC","style":"global","x_nm":pin_a.x_nm,"y_nm":pin_a.y_nm,"expected_revision":rev}),
+    );
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        net_labels::ADD,
+        &json!({"sheet":second.id(),"name":"GND","style":"global","x_nm":pin_b.x_nm,"y_nm":pin_b.y_nm,"expected_revision":rev}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    // Part A: single-part shared_pin_net_conflict across two sheets (rows 0..3: header + 2 appearances; row 3 = first pin row).
+    let rev0 = h.state().session.revision();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:ERC");
+    finish_erc(&mut h);
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+
+    h.get_by_label("U1 pin 3 (GND, VCC) · Shared pin wired to conflicting nets");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for expected in [
+        format!("erc_report:report:{rev0}:row:1:show"),
+        format!("erc_report:report:{rev0}:row:2:show"),
+        format!("erc_report:report:{rev0}:row:3:show"),
+        "erc_report:run_again".into(),
+    ] {
+        assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":expected})).is_ok(), "ambiguous or disabled {expected}");
+    }
+    assert!(!names.contains(&format!("erc_report:report:{rev0}:row:0:show").as_str()), "multi-unit header has no show: {names:?}");
+    assert!(!names.contains(&format!("erc_report:report:{rev0}:row:0:remove").as_str()), "multi-unit header has no remove: {names:?}");
+    for appearance in [1, 2] {
+        assert!(
+            !names.contains(&format!("erc_report:report:{rev0}:row:{appearance}:remove").as_str()),
+            "multi-unit appearance row {appearance} has no remove: {names:?}"
+        );
+    }
+
+    click_handle(&mut h, &format!("erc_report:report:{rev0}:row:2:show"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_b.id().as_str()));
+    assert_eq!(h.state().session.revision(), rev0);
+
+    h.state_mut().session.apply("project.rename", &json!({"name":"Changed"})).unwrap();
+    let rev1 = h.state().session.revision();
+    assert_eq!(rev1, rev0 + 1);
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = crate::Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.run();
+    let stale_rows = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:report:"})).unwrap();
+    assert!(stale_rows["handles"].as_array().unwrap().is_empty(), "{stale_rows}");
+
+    click_handle(&mut h, "erc_report:run_again");
+    finish_erc(&mut h);
+    assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "current");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev0}:row:1:show")})).is_err());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev1}:row:1:show")})).is_ok());
+    click_handle(&mut h, "dialog:no_connect_check:close");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+
+    // Part B: multi-part unit_value_mismatch exercises unified indexing after reference rows and
+    // verifies `MultiUnitRow::Part` rows render without `:show` or `:remove` handles.
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    h.state_mut().run("project.new", &json!({}));
+    h.state_mut().run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"mu-auto-parts","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let main = h.state().session.project().unwrap().sheet_target();
+    let rev = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"sheet":main.id(),"x_nm":0,"y_nm":0,"expected_revision":rev}));
+    let rev = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"sheet":main.id(),"x_nm":25_400_000,"y_nm":0,"expected_revision":rev}));
+    let (part1, sym1, part2, sym2) = {
+        let project = h.state().session.project().unwrap();
+        let symbols = project.symbols();
+        assert_eq!(symbols.len(), 2);
+        (symbols[0].component_id(), symbols[0].id(), symbols[1].component_id(), symbols[1].id())
+    };
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":sym1,"reference":"U1","value":"TL072","expected_revision":rev})).unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":sym2,"reference":"U1","value":"NE5532","expected_revision":rev})).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    let rev2 = h.state().session.revision();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:ERC");
+    finish_erc(&mut h);
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+
+    // Rows 0..5 = duplicate_reference (header, 2 appearances, 2 claimants).
+    // Rows 5..10 = unit_value_mismatch (5 = header, 6..=7 = appearances, 8..=9 = Part rows).
+    command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":format!("erc_report:report:{rev2}:row:1:show")},"delta_x":0,"delta_y":-360}))
+        .unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+
+    h.get_by_label(&format!("Part: {part1}"));
+    h.get_by_label(&format!("Part: {part2}"));
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:report:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for expected in [format!("erc_report:report:{rev2}:row:6:show"), format!("erc_report:report:{rev2}:row:7:show")] {
+        assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":expected})).is_ok(), "ambiguous or disabled {expected}");
+    }
+    for non_button in [5, 8, 9] {
+        assert!(!names.contains(&format!("erc_report:report:{rev2}:row:{non_button}:show").as_str()), "row {non_button} has no show: {names:?}");
+        assert!(!names.contains(&format!("erc_report:report:{rev2}:row:{non_button}:remove").as_str()), "row {non_button} has no remove: {names:?}");
+    }
+    for appearance in [6, 7] {
+        assert!(
+            !names.contains(&format!("erc_report:report:{rev2}:row:{appearance}:remove").as_str()),
+            "multi-unit appearance row {appearance} has no remove: {names:?}"
+        );
+    }
+
+    click_handle(&mut h, &format!("erc_report:report:{rev2}:row:7:show"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym2.as_str()));
+    assert_eq!(h.state().session.revision(), rev2);
+}
+
+/// While ERC is running in the dialog, `editor.inspect` advertises `dialog:no_connect_check:close`
+/// and that exact control resolves via `ui.at` alongside `erc_report:cancel`. Clicking
+/// `erc_report:cancel` cancels the run while keeping the dialog open on the prior report; clicking
+/// the advertised `dialog.dismiss` target cancels the run and closes the dialog without mutating
+/// the project or replacing the prior report.
+#[test]
+fn named_erc_running_dialog_dismiss_cancels_and_preserves_prior_report() {
+    use pcbcraft_engine::{clipboard, erc, schematic::GRID_NM};
+    use std::sync::Arc;
+
+    let mut h = ready();
+    for axis in 0..2 {
+        for size in [1, 2, 4, 8] {
+            let symbols: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+            let rev = h.state().session.revision();
+            let clip = h
+                .state_mut()
+                .session
+                .execute(clipboard::COPY, &json!({"items":{"symbols":symbols,"wires":[]},"expected_revision":rev}))
+                .unwrap()["clipboard"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let step = size * 12 * GRID_NM;
+            let (x, y) = if axis == 0 { (step, 0) } else { (0, step) };
+            let rev = h.state().session.revision();
+            h.state_mut().session.apply(clipboard::PASTE, &json!({"text":clip,"x_nm":x,"y_nm":y,"expected_revision":rev})).unwrap();
+        }
+    }
+    assert_eq!(h.state().session.project().unwrap().components().count(), 256);
+    h.run();
+
+    let before_snapshot = h.state().session.snapshot().unwrap();
+    let before_doc = document_state(&h);
+
+    // Complete one ERC run first so a prior report exists.
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:ERC");
+    finish_erc(&mut h);
+    let (first_report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, erc::Status::Current);
+
+    // 1. Start Run again and verify both running-state handles exist and `erc_report:cancel` keeps the dialog open.
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"erc_report:run_again"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.step();
+    assert!(h.state().erc_jobs.busy(), "ERC rerun must still be in progress");
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    h.get_by_label("Running electrical rules check…");
+
+    let dialog = inspected_dialog(&h);
+    assert_eq!(
+        dialog,
+        json!({"kind": "no_connect_check", "title": "Electrical rules check", "window": 0, "dismiss": "dialog:no_connect_check:close"})
+    );
+    let refused = refusal(&mut h, "project.rename", json!({"name": "Blocked"}));
+    assert!(refused.to_string().contains("dialog:no_connect_check:close"), "{refused}");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"erc_report:cancel"})).is_ok());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"dialog:no_connect_check:close"})).is_ok());
+
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"erc_report:cancel"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert!(!h.state().erc_jobs.busy(), "erc_report:cancel must cancel the running job");
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)), "erc_report:cancel must keep the dialog open");
+    let (after_cancel, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, erc::Status::Current);
+    assert!(Arc::ptr_eq(&first_report, &after_cancel), "erc_report:cancel must preserve the prior report");
+    assert_eq!(document_state(&h), before_doc);
+
+    // 2. Start Run again and dismiss the running modal through its reported `dialog.dismiss` handle.
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"erc_report:run_again"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.step();
+    assert!(h.state().erc_jobs.busy(), "ERC rerun must still be in progress");
+    h.get_by_label("Running electrical rules check…");
+
+    let dismiss = inspected_dialog(&h)["dismiss"].as_str().unwrap().to_owned();
+    assert_eq!(dismiss, "dialog:no_connect_check:close");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":dismiss})).is_ok());
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":dismiss}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::None), "dialog.dismiss must close the running ERC dialog");
+    assert!(!h.state().erc_jobs.busy(), "dialog.dismiss must cancel the active ERC job");
+    assert!(inspected_dialog(&h).is_null());
+    for _ in 0..8 {
+        h.step();
+    }
+    let (after_dismiss, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, erc::Status::Current);
+    assert!(Arc::ptr_eq(&first_report, &after_dismiss), "dismissing a running ERC dialog must preserve the prior report");
+    assert!(Arc::ptr_eq(&before_snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(document_state(&h), before_doc);
+}
+
 /// Differential pairs exposes stable named targets for its Rules entry point, choosers, and actions.
 #[test]
 fn named_differential_pairs_create_and_remove_through_live_targets() {
