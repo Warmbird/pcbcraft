@@ -142,6 +142,9 @@ impl ArcTrack {
 
     /// Apply the shared clipboard quarter-turn rotation and translation from `anchor` to `at`.
     pub fn transformed(&self, anchor: Point, at: Point, turns: u8) -> Result<Self, CommandError> {
+        if ![anchor, at, self.center, self.start, self.end].iter().all(crate::wire::valid_point) {
+            return Err(CommandError::InvalidParams("arc transform exceeds coordinate bounds".into()));
+        }
         let next = Self {
             center: crate::clipboard::transformed(self.center, anchor, at, turns)?,
             start: crate::clipboard::transformed(self.start, anchor, at, turns)?,
@@ -332,9 +335,12 @@ impl Session {
         let dry_run = params["dry_run"].as_bool().unwrap_or(false);
         let diff =
             json!({"board":target.board,"before":before,"after":arcs,"changed":changed,"dry_run":dry_run,"geometry_supported":arcs.is_empty()});
-        if changed && !dry_run {
+        if changed {
             let next = crate::clipboard::validate_candidate(next)?;
-            self.change(next)?;
+            let (prepared, highest) = self.prepare_change(next)?;
+            if !dry_run {
+                self.publish_prepared_change(prepared, highest);
+            }
         }
         Ok(json!({"revision":self.revision(),"arc_tracks":diff}))
     }

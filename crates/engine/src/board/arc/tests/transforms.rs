@@ -217,6 +217,7 @@ fn clipboard_copy_cut_paste_rotate_arcs_exact_format_14() {
         ("pcbcraft-clipboard/9", "pinned footprint holes or device supply ranges"),
         ("pcbcraft-clipboard/11", "pinned footprint holes or device supply ranges"),
         ("pcbcraft-clipboard/12", "unsupported board clipboard format"),
+        ("pcbcraft-clipboard/13", "unsupported board clipboard format"),
     ] {
         let mut bad = envelope.clone();
         bad["format"] = json!(wrong);
@@ -524,4 +525,259 @@ fn clipboard_combines_arcs_and_filled_silkscreen_in_format_14() {
     s.apply(PASTE, &json!({"board": target.board, "text": text, "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": s.revision()})).unwrap();
     assert_eq!(view(&s).drawings().iter().filter(|d| d.filled).count(), 2);
     assert_eq!(view(&s).arc_tracks().len(), 2);
+}
+
+/// Editable text drawings combine with circular copper arcs (and filled silkscreen) under
+/// pcbcraft-clipboard/14, while copying text drawings without arcs on an arc board keeps
+/// pcbcraft-clipboard/13 and rejects mismatched /12, /13 and /14 envelopes.
+#[test]
+fn clipboard_combines_arcs_and_text_drawings_in_format_14() {
+    let paste_desc = crate::catalog().iter().find(|c| c.id == PASTE).unwrap().to_json();
+    let text_summary = paste_desc["params"]["properties"]["text"]["description"].as_str().unwrap();
+    assert!(text_summary.contains("/13") && text_summary.contains("/14"), "{text_summary}");
+
+    let (mut s, arc) = fixture();
+    let target = view(&s).target;
+    let silk = view(&s)
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(crate::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    let anchor = Point { x_nm: 18_000_000, y_nm: 18_000_000 };
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "board": target.board,
+            "layer": silk,
+            "points": [anchor],
+            "closed": false,
+            "stroke_nm": 150_000,
+            "text": {
+                "content": "R1-ARC",
+                "height_nm": 1_000_000,
+                "width_nm": 1_000_000,
+                "rotation_mdeg": 0,
+                "horizontal": "start",
+                "vertical": "top",
+                "mirrored": false
+            },
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let label = view(&s).drawings().into_iter().find(|d| d.text.is_some()).unwrap();
+    let polygon = [[20_000_000, 20_000_000], [23_000_000, 20_000_000], [23_000_000, 22_000_000], [20_000_000, 22_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"board": target.board, "layer": silk, "points": polygon, "closed": true, "filled": true, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let filled = view(&s).drawings().into_iter().find(|d| d.filled).unwrap();
+    s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&arc))).unwrap();
+
+    // Copying text-only (or text + filled without arcs) on an arc board keeps /13 and omits arcs.
+    for drawings in [vec![label.id], vec![label.id, filled.id]] {
+        let selection = BoardSelection { drawings: drawings.into_iter().collect(), ..Default::default() };
+        let copied = s.execute(COPY, &json!({"board": target.board, "items": selection, "expected_revision": s.revision()})).unwrap();
+        let text = copied["clipboard"].as_str().unwrap();
+        let envelope: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(envelope["format"], "pcbcraft-clipboard/13");
+        assert!(envelope.get("arcs").is_none());
+        assert_eq!(BoardFragment::from_text(text).unwrap().to_text().unwrap(), text);
+
+        for (wrong, expected_reason) in
+            [("pcbcraft-clipboard/14", "circular copper arcs"), ("pcbcraft-clipboard/12", "unsupported board clipboard format")]
+        {
+            let mut bad = envelope.clone();
+            bad["format"] = json!(wrong);
+            assert_invalid_params(BoardFragment::from_text(&bad.to_string()).unwrap_err(), expected_reason);
+        }
+    }
+
+    // Copying text + arc (and text + filled + arc) uses /14, rejects /13 and /12, and pastes cleanly.
+    for (drawings, expected_filled_delta) in [(vec![label.id], 0usize), (vec![label.id, filled.id], 1usize)] {
+        let before_texts = view(&s).drawings().iter().filter(|d| d.text.is_some()).count();
+        let before_filled = view(&s).drawings().iter().filter(|d| d.filled).count();
+        let before_arcs = view(&s).arc_tracks().len();
+        let combined = BoardSelection { drawings: drawings.into_iter().collect(), arcs: [arc.id].into(), ..Default::default() };
+        let copied = s.execute(COPY, &json!({"board": target.board, "items": combined, "expected_revision": s.revision()})).unwrap();
+        let text = copied["clipboard"].as_str().unwrap();
+        let envelope: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(envelope["format"], "pcbcraft-clipboard/14");
+        assert_eq!(BoardFragment::from_text(text).unwrap().to_text().unwrap(), text);
+
+        for (wrong, expected_reason) in [
+            ("pcbcraft-clipboard/13", "unsupported board clipboard format"),
+            ("pcbcraft-clipboard/12", "unsupported board clipboard format"),
+            ("pcbcraft-clipboard/1", "circular copper arcs"),
+        ] {
+            let mut bad = envelope.clone();
+            bad["format"] = json!(wrong);
+            assert_invalid_params(BoardFragment::from_text(&bad.to_string()).unwrap_err(), expected_reason);
+        }
+        let mut no_arcs_v14 = envelope.clone();
+        no_arcs_v14["arcs"] = json!([]);
+        assert_invalid_params(BoardFragment::from_text(&no_arcs_v14.to_string()).unwrap_err(), "circular copper arcs");
+
+        let at = Point { x_nm: 35_000_000 + (expected_filled_delta as i64) * 15_000_000, y_nm: 35_000_000 };
+        s.apply(
+            PASTE,
+            &json!({"board": target.board, "text": text, "x_nm": at.x_nm, "y_nm": at.y_nm, "rotation": 90, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+        assert_eq!(view(&s).drawings().iter().filter(|d| d.text.is_some()).count(), before_texts + 1);
+        assert_eq!(view(&s).drawings().iter().filter(|d| d.filled).count(), before_filled + expected_filled_delta);
+        assert_eq!(view(&s).arc_tracks().len(), before_arcs + 1);
+        assert!(view(&s).drawings().iter().any(|d| d.text.as_ref().is_some_and(|t| t.content == "R1-ARC" && t.rotation_mdeg == 90_000)));
+    }
+}
+
+/// Direct Rust callers passing extreme or out-of-bounds coordinates to `ArcTrack::transformed`
+/// receive `InvalidParams` instead of overflowing or wrapping `i64` arithmetic.
+#[test]
+fn arc_transformed_rejects_out_of_bounds_points_without_overflow() {
+    let (_, arc) = fixture();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let out_of_bounds = [
+        Point { x_nm: i64::MIN, y_nm: 0 },
+        Point { x_nm: i64::MAX, y_nm: 0 },
+        Point { x_nm: 0, y_nm: i64::MIN },
+        Point { x_nm: 0, y_nm: i64::MAX },
+        Point { x_nm: crate::MAX_CENTER_NM + 1, y_nm: 0 },
+        Point { x_nm: 0, y_nm: -crate::MAX_CENTER_NM - 1 },
+    ];
+    for bad in out_of_bounds {
+        for turns in 0u8..4 {
+            assert_invalid_params(arc.transformed(bad, origin, turns).unwrap_err(), "coordinate bounds");
+            assert_invalid_params(arc.transformed(origin, bad, turns).unwrap_err(), "coordinate bounds");
+            let mut bad_center = arc.clone();
+            bad_center.center = bad;
+            assert_invalid_params(bad_center.transformed(origin, origin, turns).unwrap_err(), "coordinate bounds");
+            let mut bad_start = arc.clone();
+            bad_start.start = bad;
+            assert_invalid_params(bad_start.transformed(origin, origin, turns).unwrap_err(), "coordinate bounds");
+            let mut bad_end = arc.clone();
+            bad_end.end = bad;
+            assert_invalid_params(bad_end.transformed(origin, origin, turns).unwrap_err(), "coordinate bounds");
+        }
+    }
+}
+
+/// `pcb.transform_arc_tracks` enforces the 16 MiB native board document limit on `dry_run: true`
+/// identically to `dry_run: false`, without mutating revision, history or saved bytes.
+#[test]
+fn transform_arc_tracks_dry_run_enforces_board_document_size_limit() {
+    use crate::persistence::MAX_DOCUMENT_BYTES;
+
+    let (mut s, mut arc) = fixture();
+    arc.center = Point { x_nm: 0, y_nm: 0 };
+    arc.start = Point { x_nm: 1_000_000, y_nm: 0 };
+    arc.end = Point { x_nm: 0, y_nm: 1_000_000 };
+    s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&arc))).unwrap();
+
+    let mut project = s.project().unwrap().clone();
+    let path = project.board_document_path().unwrap();
+    let board = project.board_target().unwrap().board;
+    let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
+    let baseline = Arc::make_mut(Arc::make_mut(&mut project.board).baseline.as_mut().unwrap());
+    let nets: Vec<_> = baseline.nets.iter_mut().filter(|net| net.terminals.len() >= 2).take(2).collect();
+    let mut nets: [&mut crate::board::update::NetState; 2] = nets.try_into().unwrap();
+    let suffix = "🟦".repeat(185);
+    let mut remaining = MAX_DOCUMENT_BYTES - bytes - 10;
+    for i in 0.. {
+        let net = &mut nets[i % 2];
+        let name = format!("arc-budget-{i:05}-{suffix}");
+        let framing = if net.names.is_empty() { 2 } else { 3 };
+        if remaining < name.len() + framing {
+            if remaining >= 4 {
+                let len = remaining - framing - 1;
+                net.names.push(format!("z{}{}", "🟦".repeat(len / 4), "x".repeat(len % 4)));
+            }
+            break;
+        }
+        remaining -= name.len() + framing;
+        net.names.push(name);
+    }
+    let saved = encode_documents(Arc::new(project)).unwrap();
+    assert!((10..16).contains(&(MAX_DOCUMENT_BYTES - saved[&path].len())), "headroom={}", MAX_DOCUMENT_BYTES - saved[&path].len());
+
+    s.open_snapshot(decode_documents(&saved).unwrap());
+    let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
+    let mut errors = Vec::new();
+    for dry_run in [true, false] {
+        let command = json!({
+            "board": board,
+            "expected_revision": revision,
+            "arcs": [arc.id],
+            "dx_nm": 100_000_000,
+            "dy_nm": -100_000_000,
+            "dry_run": dry_run
+        });
+        let error = s.execute(TRANSFORM_ARCS, &command).unwrap_err();
+        assert_invalid_params(error.clone(), "16 MiB limit");
+        errors.push(error.to_string());
+        assert_eq!(s.revision(), revision);
+        assert_eq!((s.undo.len(), s.redo.len()), history);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    }
+    assert_eq!(errors[0], errors[1]);
+}
+
+/// Arc ID parameters in `pcb.transform_arc_tracks` and `BoardSelection` (`items.arcs`) publish
+/// canonical non-nil UUID schemas and reject nil and non-canonical UUID spellings at runtime.
+#[test]
+fn arc_id_commands_and_schemas_require_canonical_non_nil_uuids() {
+    let expected_schema = crate::canonical_non_nil_uuid_schema();
+    let transform_schema = crate::catalog().iter().find(|c| c.id == TRANSFORM_ARCS).unwrap().to_json();
+    assert_eq!(transform_schema["params"]["properties"]["arcs"]["items"], expected_schema);
+    for command_id in [COPY, CUT, DELETE, MOVE_ITEMS] {
+        let described = crate::catalog().iter().find(|c| c.id == command_id).unwrap().to_json();
+        assert_eq!(described["params"]["properties"]["items"]["properties"]["arcs"]["items"], expected_schema, "{command_id}");
+    }
+
+    let (mut s, arc) = fixture();
+    s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&arc))).unwrap();
+    let board = view(&s).target.board;
+    let revision = s.revision();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    let canonical = arc.id.hyphenated().to_string();
+    let bad_spellings = [
+        Uuid::nil().hyphenated().to_string(),
+        canonical.to_ascii_uppercase(),
+        format!("{{{canonical}}}"),
+        arc.id.simple().to_string(),
+        format!("urn:uuid:{canonical}"),
+        format!("{canonical}\n"),
+    ];
+    for bad in &bad_spellings {
+        assert!(BoardSelection::parse(&json!({"arcs": [bad]})).is_none(), "BoardSelection::parse accepted {bad:?}");
+        for dry_run in [false, true] {
+            let err = s
+                .execute(
+                    TRANSFORM_ARCS,
+                    &json!({"board": board, "expected_revision": revision, "arcs": [bad], "dx_nm": 1_000_000, "dry_run": dry_run}),
+                )
+                .unwrap_err();
+            assert_invalid_params(err, "unique non-nil arc UUIDs");
+        }
+        for command_id in [COPY, CUT, DELETE] {
+            let err = s.execute(command_id, &json!({"board": board, "expected_revision": revision, "items": {"arcs": [bad]}})).unwrap_err();
+            assert_invalid_params(err, "board object ID");
+        }
+        let err = s
+            .execute(
+                MOVE_ITEMS,
+                &json!({"board": board, "expected_revision": revision, "items": {"arcs": [bad]}, "dx_nm": 1_000_000, "dy_nm": 0}),
+            )
+            .unwrap_err();
+        assert_invalid_params(err, "board object ID");
+    }
+    assert!(BoardSelection::parse(&json!({"arcs": [canonical, canonical]})).is_none());
+    assert_eq!(BoardSelection::parse(&json!({"arcs": [canonical]})).unwrap().arcs, BTreeSet::from([arc.id]));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }

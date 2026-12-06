@@ -444,3 +444,59 @@ fn circular_export_groups_arcs_once_across_sixty_four_copper_layers() {
     let expected_xs: Vec<i64> = (0..(MAX_ARCS / 64)).map(|slot| ((slot * 64 + target_index) as i64) * 1_000).collect();
     assert_eq!(read.arcs.iter().map(|arc| arc.center.x_nm).collect::<Vec<_>>(), expected_xs);
 }
+
+/// Fabrication export fails closed instead of silently dropping an arc whose layer is outside
+/// the board setup's emitted copper layers (both non-setup UUIDs and non-copper setup layers).
+#[test]
+fn circular_export_refuses_arc_on_non_setup_or_non_copper_layer() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let top = copper_layers(&s)[0];
+    let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    let unknown = Uuid::from_u128(0xdead_beef);
+    let board = view(&s).target.board;
+    let base_snapshot = s.snapshot().unwrap();
+
+    for (label, bad_layer) in [("non-setup layer", unknown), ("non-copper setup layer", silk)] {
+        let mut project = base_snapshot.as_ref().clone();
+        let bad_arc = ArcTrack {
+            id: Uuid::from_u128(0xbad_a2c),
+            layer: bad_layer,
+            width_nm: 200_000,
+            center: p(0, 0),
+            start: p(5_000_000, 0),
+            end: p(0, 5_000_000),
+            direction: Direction::Clockwise,
+        };
+        std::sync::Arc::make_mut(&mut project.board).arcs = vec![bad_arc.clone()];
+        s.open_snapshot(std::sync::Arc::new(project));
+
+        let revision = s.revision();
+        let history = (s.undo.len(), s.redo.len());
+        let addressed = json!({"board": board});
+        let error = view(&s).fabrication_outputs().unwrap_err();
+        assert!(error.contains(&bad_arc.id.to_string()) && error.contains("copper layers"), "{label}: {error}");
+
+        let archive = s.export_fabrication_archive(&addressed).unwrap_err();
+        assert!(matches!(&archive, CommandError::Unavailable(_)), "{label}: {archive:?}");
+        assert!(archive.to_string().contains(&bad_arc.id.to_string()), "{label}: {archive}");
+        assert_eq!(s.execute(EXPORT_FABRICATION, &addressed).unwrap_err().to_string(), archive.to_string());
+        assert_eq!(s.apply(EXPORT_FABRICATION, &addressed).unwrap_err().to_string(), archive.to_string());
+
+        let selected = json!({
+            "board": board,
+            "configuration": {
+                "name": "TopCopperOnly",
+                "board": board,
+                "units": "mm",
+                "file_stem": "top",
+                "gerber_layers": [top],
+                "drill": false
+            }
+        });
+        let recipe_err = s.export_fabrication(&selected).unwrap_err();
+        assert!(recipe_err.to_string().contains(&bad_arc.id.to_string()), "{label}: {recipe_err}");
+        assert_eq!(s.revision(), revision);
+        assert_eq!((s.undo.len(), s.redo.len()), history);
+    }
+}

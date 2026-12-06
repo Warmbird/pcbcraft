@@ -75,10 +75,11 @@ on arc boards: that mode only checks contacts between pads, straight tracks and
 vias. `pcb.paste` takes the clipboard `text` and a destination, with optional quarter-turn
 `rotation`; it has no `items` argument. Board clipboard fragments with circular
 arcs use `pcbcraft-clipboard/14`, which can also carry filled silkscreen
-drawings. Combining arcs with pinned non-plated holes, plated slots or device
-supply ranges in one fragment is refused. Fragments without arcs keep their
-existing clipboard format (including `pcbcraft-clipboard/12` for filled
-silkscreen) and omit `arcs`.
+drawings and editable text drawings. Combining arcs with pinned non-plated
+holes, plated slots or device supply ranges in one fragment is refused.
+Fragments without arcs keep their existing clipboard format (including
+`pcbcraft-clipboard/12` for filled silkscreen and `pcbcraft-clipboard/13`
+for editable text drawings) and omit `arcs`.
 
 ## Supported and unsupported consumers
 

@@ -564,17 +564,25 @@ fn take_arc_export_visits() -> usize {
 }
 
 /// Partition UUID-ordered circular tracks by copper layer once per export, preserving per-layer
-/// UUID order so copper emission never rescans all arcs for each selected layer.
-fn group_arcs_by_layer<'a>(arcs: &'a [ArcTrack], selection: Selection<'_>) -> BTreeMap<Uuid, Vec<&'a ArcTrack>> {
+/// UUID order so copper emission never rescans all arcs for each selected layer. Fail closed if
+/// any arc references a layer outside the board setup's emitted copper layers.
+fn group_arcs_by_layer<'a>(
+    arcs: &'a [ArcTrack],
+    selection: Selection<'_>,
+    emitted_copper: &BTreeSet<Uuid>,
+) -> Result<BTreeMap<Uuid, Vec<&'a ArcTrack>>, String> {
     let mut by_layer: BTreeMap<Uuid, Vec<&'a ArcTrack>> = BTreeMap::new();
     for arc in arcs {
         #[cfg(test)]
         ARC_EXPORT_VISITS.with(|count| count.set(count.get() + 1));
+        if !emitted_copper.contains(&arc.layer) {
+            return Err(format!("Circular copper arc {} is on a layer outside the board setup's copper layers.", arc.id));
+        }
         if selection.layer(arc.layer) {
             by_layer.entry(arc.layer).or_default().push(arc);
         }
     }
-    by_layer
+    Ok(by_layer)
 }
 
 /// Check that each vertex stays clear of every nonincident edge under Gerber §4.14.2.
@@ -1012,7 +1020,9 @@ impl BoardView<'_> {
         if let Some(message) = pads.iter().find_map(|(pad, ..)| pad.aperture_error()) {
             return Err(format!("Cannot resolve pad process opening: {message}"));
         }
-        let arcs_by_layer = if has_copper { group_arcs_by_layer(self.arc_tracks(), selection) } else { BTreeMap::new() };
+        let emitted_copper: BTreeSet<uuid::Uuid> = order.iter().copied().filter(|id| copper.iter().any(|layer| layer.id == *id)).collect();
+        let arcs_by_layer =
+            if selection.0.is_none() || has_copper { group_arcs_by_layer(self.arc_tracks(), selection, &emitted_copper)? } else { BTreeMap::new() };
         let process_graphics: Vec<_> = if board.definitions.values().any(|definition| {
             definition.layer_artwork.iter().any(|item| {
                 matches!(

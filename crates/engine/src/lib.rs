@@ -352,7 +352,7 @@ impl ParamKind {
                 "tracks":{"type":"array","maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":ParamKind::DrawingId.schema()},
                 "vias":{"type":"array","maxItems":board::track::MAX_VIAS,"uniqueItems":true,"items":ParamKind::DrawingId.schema()},
                 "zones":{"type":"array","maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":ParamKind::DrawingId.schema()},
-                "arcs":{"type":"array","maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":ParamKind::DrawingId.schema()}
+                "arcs":{"type":"array","maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()}
             },"additionalProperties":false}),
             Self::SchematicPasteTargets => {
                 json!({"type":"object","maxProperties":sheets::MAX_SHEETS,"additionalProperties":{"type":"object","properties":{"sheet":ParamKind::SheetId.schema(),"at":ParamKind::Point.schema()},"required":["sheet","at"],"additionalProperties":false}})
@@ -453,7 +453,7 @@ impl ParamKind {
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
             Self::ArcIds => {
-                json!({"type":"array","minItems":1,"maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":Self::DrawingId.schema()})
+                json!({"type":"array","minItems":1,"maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()})
             }
             Self::TeardropEdits => board::teardrop::schema(),
             Self::PreviousRoute => {
@@ -885,9 +885,7 @@ impl ParamKind {
                     let mut unique = std::collections::BTreeSet::new();
                     !ids.is_empty()
                         && ids.len() <= board::arc::MAX_ARCS
-                        && ids.iter().all(|id| {
-                            id.as_str().and_then(|text| uuid::Uuid::parse_str(text).ok()).is_some_and(|uuid| !uuid.is_nil() && unique.insert(uuid))
-                        })
+                        && ids.iter().all(|id| id.as_str().and_then(parse_canonical_non_nil_uuid).is_some_and(|uuid| unique.insert(uuid)))
                 })
                 .map(|_| ())
                 .ok_or("must contain 1–4096 unique non-nil arc UUIDs"),
@@ -1165,6 +1163,19 @@ impl ParamKind {
 /// Canonical RFC 4122 UUID schema that rejects the all-zero nil UUID.
 pub(crate) fn non_nil_uuid_schema() -> Value {
     json!({"type":"string","format":"uuid","not":{"const":uuid::Uuid::nil()}})
+}
+
+/// Canonical lowercase hyphenated non-nil UUID schema; one spelling per UUID keeps JSON Schema
+/// `uniqueItems` aligned with decoded UUID uniqueness.
+pub(crate) fn canonical_non_nil_uuid_schema() -> Value {
+    let mut schema = non_nil_uuid_schema();
+    schema["pattern"] = json!("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])");
+    schema
+}
+
+/// Parse a canonical lowercase hyphenated non-nil UUID string.
+pub(crate) fn parse_canonical_non_nil_uuid(text: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(text).ok().filter(|id| !id.is_nil() && id.hyphenated().to_string() == text)
 }
 
 /// Publish the strict bounded point representation used by free wire endpoints and bends.
@@ -1533,7 +1544,7 @@ const CATALOG: &[Command] = &[
                 name: "text",
                 required: true,
                 kind: ParamKind::ClipboardText,
-                summary: "Native board clipboard UTF-8 envelope: /1, /2, /3, /4, /7, /8, /9, /11, /12 or /14",
+                summary: "Native board clipboard UTF-8 envelope: /1, /2, /3, /4, /7, /8, /9, /11, /12, /13 or /14",
             },
             Param {
                 name: "reuse_components",
@@ -6278,6 +6289,7 @@ impl Session {
         source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
             && (!project.board.tracks.is_empty()
                 || !project.board.vias.is_empty()
+                || !project.board.arcs.is_empty()
                 || !project.board.assignments.is_empty()
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
                 || project.board.has_test_points())

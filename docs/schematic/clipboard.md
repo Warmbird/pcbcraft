@@ -313,9 +313,11 @@ part of the pinned device definition.
 
 Board fragments carrying [circular copper arcs](../pcb/circular-copper-records.md)
 use `pcbcraft-clipboard/14`, which can also carry track/via locks, explicit
-via assignments, and filled silkscreen drawings. Combining arcs with any of the
-pinned features in the table is refused. Fragments with filled silkscreen
-drawings and no arcs keep `pcbcraft-clipboard/12`. Engine and MCP paste rotate
+via assignments, filled silkscreen drawings, and editable text drawings.
+Combining arcs with any of the pinned features in the table is refused.
+Fragments with editable text drawings and no arcs keep
+`pcbcraft-clipboard/13`; fragments with filled silkscreen drawings and neither
+text drawings nor arcs keep `pcbcraft-clipboard/12`. Engine and MCP paste rotate
 arcs in exact integer quarter turns; PCB Layout renders arc boards view-only
 (without canvas picking or editing), and boards with both arcs and teardrops
 show an unsupported-geometry notice.
