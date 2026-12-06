@@ -235,12 +235,18 @@ mod erc_runner {
     }
 }
 
-/// Cached row metadata for one immutable ERC report so consecutive frames of the same
-/// report reuse the prepared rows without re-querying components.
-#[derive(Debug)]
+/// Cached formatted rows for one immutable ERC report and project snapshot so consecutive frames
+/// reuse the prepared rows without re-querying components.
 struct CachedRows {
     report: Arc<erc::Report>,
+    project: Option<Arc<Project>>,
     rows: Vec<Row>,
+}
+
+impl std::fmt::Debug for CachedRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedRows").field("revision", &self.report.revision).field("rows", &self.rows.len()).finish()
+    }
 }
 
 /// The ERC dialog remembers the view that asked for it and the row cache for the current
@@ -250,11 +256,23 @@ struct CachedRows {
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
     cached: Option<CachedRows>,
+    #[cfg(test)]
+    pub(super) row_builds: usize,
 }
 
 impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
-        Self { source, cached: None }
+        Self {
+            source,
+            cached: None,
+            #[cfg(test)]
+            row_builds: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cached_rows(&self) -> bool {
+        self.cached.is_some()
     }
 }
 
@@ -283,6 +301,7 @@ impl From<&WireAppearance> for Navigation {
 struct Row {
     target: Attachment,
     label: String,
+    summary: String,
     positions: Vec<Navigation>,
     issue: Option<&'static str>,
 }
@@ -485,29 +504,37 @@ impl PcbApp {
     /// Merge pin, wire-end and other pin-rule report records without hiding any addressed finding.
     fn no_connect_rows(&self, erc_report: &erc::Report, report: &Report) -> Vec<Row> {
         let project = self.session.project();
+        let row_summary = |label: &str, issue: Option<&'static str>| format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label));
         let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue| {
             let name = project.and_then(|p| component_reference(p, &target.part)).unwrap_or(target.part.as_str());
-            Row {
-                target: Attachment::Pin(target.clone()),
-                label: format!("{name} pin {}", target.terminal),
-                positions: appearances.iter().map(Navigation::from).collect(),
-                issue,
-            }
+            let label = format!("{name} pin {}", target.terminal);
+            let summary = row_summary(&label, issue);
+            Row { target: Attachment::Pin(target.clone()), label, summary, positions: appearances.iter().map(Navigation::from).collect(), issue }
         };
         let mut rows = report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))).collect::<Vec<_>>();
         rows.extend(erc_report.pin_findings().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
         rows.extend(report.markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| pin_row(&marker.target, &marker.appearances, None)));
-        rows.extend(report.wire_findings.iter().map(|finding| Row {
-            target: Attachment::WireEnd(finding.target.clone()),
-            label: "wire end".into(),
-            positions: vec![Navigation::from(&finding.appearance)],
-            issue: Some(finding.rule),
+        rows.extend(report.wire_findings.iter().map(|finding| {
+            let label = "wire end".to_owned();
+            let summary = row_summary(&label, Some(finding.rule));
+            Row {
+                target: Attachment::WireEnd(finding.target.clone()),
+                label,
+                summary,
+                positions: vec![Navigation::from(&finding.appearance)],
+                issue: Some(finding.rule),
+            }
         }));
-        rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| Row {
-            target: Attachment::WireEnd(marker.target.clone()),
-            label: "wire end".into(),
-            positions: vec![Navigation::from(&marker.appearance)],
-            issue: None,
+        rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| {
+            let label = "wire end".to_owned();
+            let summary = row_summary(&label, None);
+            Row {
+                target: Attachment::WireEnd(marker.target.clone()),
+                label,
+                summary,
+                positions: vec![Navigation::from(&marker.appearance)],
+                issue: None,
+            }
         }));
         rows
     }
@@ -596,15 +623,16 @@ impl PcbApp {
     /// Shared modal chrome shows the session's ERC report. Rows and wording follow only the
     /// report's status, as MCP's `schematic.erc_report` does: a report from an older revision
     /// shows no rows and asks for a rerun. Show, Remove marker and Run again require current
-    /// sheet input from the source view or, failing that, the active view. The report stays visible
-    /// even when neither can supply sheet input. Navigation focuses the target host; nothing here
+    /// sheet input, preferring the source, then the active view, then another open schematic.
+    /// The report stays visible even with no sheet input. Navigation focuses the target host; nothing here
     /// edits the document except the explicit Remove marker action, an ordinary revision-checked edit.
     pub(super) fn no_connect_dialog(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>) {
         let input = self
             .views
             .view(inspection.source.view())
             .and_then(|view| view.sheet_input(&self.session))
-            .or_else(|| self.views.active.sheet_input(&self.session));
+            .or_else(|| self.views.active.sheet_input(&self.session))
+            .or_else(|| self.views.hosts.values().find_map(|host| host.layout.find_view(&mut |id| self.views.view(id)?.sheet_input(&self.session))));
         if let Some(source) = input {
             inspection.source = source;
         }
@@ -616,12 +644,24 @@ impl PcbApp {
         let report_revision = ran.as_ref().map(|(ran, _)| ran.revision);
         let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report.as_ref());
         let report = current_report.and_then(|report| report.no_connect());
+        let snapshot = self.session.snapshot();
         let rows: &[Row] = match (busy, ran.as_ref().filter(|_| current), report) {
             (false, Some((ran, _)), Some(report)) => {
-                let reuse = inspection.cached.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.report, ran));
+                let reuse = inspection.cached.as_ref().is_some_and(|cached| {
+                    Arc::ptr_eq(&cached.report, ran)
+                        && match (&cached.project, &snapshot) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                });
                 if !reuse {
                     let rows = self.no_connect_rows(ran, report);
-                    inspection.cached = Some(CachedRows { report: Arc::clone(ran), rows });
+                    inspection.cached = Some(CachedRows { report: Arc::clone(ran), project: snapshot.clone(), rows });
+                    #[cfg(test)]
+                    {
+                        inspection.row_builds += 1;
+                    }
                 }
                 inspection.cached.as_ref().map_or(&[][..], |cached| cached.rows.as_slice())
             }
@@ -673,9 +713,8 @@ impl PcbApp {
                 egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                     let revision = report_revision.unwrap_or_default();
                     for index in range {
-                        let Some(Row { target, label, positions, issue }) = rows.get(index) else { continue };
-                        let text = format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label));
-                        ui.add(egui::Label::new(&text).truncate().show_tooltip_when_elided(false)).on_hover_text(text);
+                        let Some(Row { target, label, summary, positions, issue }) = rows.get(index) else { continue };
+                        ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
                         ui.horizontal(|ui| {
                             let show = input.is_some() && !positions.is_empty();
                             if controls::named_button(ui, show, format!("Show {label}"), format!("erc_report:report:{revision}:row:{index}:show"))
