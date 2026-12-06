@@ -486,8 +486,9 @@ pub enum Action {
         source: String,
         reference_prefix: String,
         default_value: String,
+        /// Boxed so this rare edit does not enlarge every action.
         #[serde(default)]
-        symbol_settings: Option<SymbolSettings>,
+        symbol_settings: Option<Box<SymbolSettings>>,
         #[serde(default)]
         footprint_reference: Option<FootprintReferenceSettings>,
         /// Omission preserves the assembly label settings; an explicit null resets them to the defaults.
@@ -1497,7 +1498,7 @@ impl Session {
                         next.source = source;
                         next.reference_prefix = reference_prefix;
                         next.default_value = default_value;
-                        if let Some(settings) = symbol_settings {
+                        if let Some(settings) = symbol_settings.map(|settings| *settings) {
                             if next.kind != Kind::Symbol {
                                 return Err("Symbol settings require a symbol document.".into());
                             }
