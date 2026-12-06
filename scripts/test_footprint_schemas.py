@@ -591,6 +591,37 @@ class Footprint14CandidateTests(unittest.TestCase):
                 edit(document)
                 self.assertIn(message, self.check(document).stderr)
 
+    def test_format_22_cli_checker_runs_candidate_semantic_checks(self):
+        """Format 22 runs validate_candidate semantic and cross-reference checks through the CLI."""
+        full = self.example()
+        base = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        base["pads"][0]["core_contact"] = True
+        base.update(
+            format="pcbcraft-footprint/22",
+            orientation={"polarized": True, "pin_1": base["pads"][0]["number"], "zero": "ipc-7351"},
+            user_layers=full["user_layers"],
+            fields=full["fields"],
+            layer_artwork=full["layer_artwork"][:2],
+            net_ties=[{"id": "bond", "pads": ["1", "2"]}],
+            mechanical_slots=full["mechanical_slots"],
+        )
+        ok = self.check(base, enable=False)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        for edit, message in [
+            (lambda doc: doc["orientation"].update(pin_1="99"), "orientation pin_1 does not name a pad"),
+            (lambda doc: doc["user_layers"].pop(0), "unknown footprint user layer"),
+            (lambda doc: doc.pop("fields"), "unknown footprint field"),
+            (lambda doc: doc["pads"].append(dict(doc["pads"][0])), "physical pad IDs"),
+            (lambda doc: doc["net_ties"][0]["pads"].append("99"), "net ties must reference existing pads"),
+            (lambda doc: doc["mechanical_slots"][0].update(length_nm=200000), "slot length"),
+        ]:
+            with self.subTest(message=message):
+                document = copy.deepcopy(base)
+                edit(document)
+                result = self.check(document, enable=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

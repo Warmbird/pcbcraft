@@ -72,7 +72,12 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
             fmt = value.get("format") if isinstance(value, dict) else None
             validator = (by_format.get(fmt, legacy) if isinstance(fmt, str) else legacy) if is_definition else placement
             validator.validate(value)
-            if isinstance(value, dict) and value.get("format") in ("pcbcraft-footprint/14", "pcbcraft-footprint/15", "pcbcraft-footprint/21"):
+            if isinstance(value, dict) and value.get("format") in (
+                "pcbcraft-footprint/14",
+                "pcbcraft-footprint/15",
+                "pcbcraft-footprint/21",
+                "pcbcraft-footprint/22",
+            ):
                 validate_candidate(value)
         except (OSError, ValueError, ValidationError) as error:
             raise ValueError(f"{path}: {error}") from error
@@ -92,7 +97,7 @@ def unique_ids(document: dict, field: str) -> dict:
 
 
 def validate_candidate(document: dict) -> None:
-    """Check cross-references and dimensional relationships in a format-14, format-15 or format-21 definition."""
+    """Check cross-references and dimensional relationships in a format-14, format-15, format-21 or format-22 definition."""
     layers = unique_ids(document, "user_layers")
     fields = unique_ids(document, "fields")
     assets = unique_ids(document, "assets")

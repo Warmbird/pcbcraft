@@ -1752,12 +1752,13 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs.
+/// contracts to be optional ECO inputs and additive metal-base stackup schemas. The fixture is
+/// the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
     let frozen = include_bytes!("base-command-contracts.json");
-    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "34976d6b19cbefad4e267bc6d1f20376d509c415d1ed2402c4ecbd3ccaa3a135");
+    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "f7777bc639423be298bc4de8facc46a8496a9e0e4af71284570953ec1c509f12");
     let base: Value = serde_json::from_slice(frozen).unwrap();
     let current: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
     let described: Vec<_> = crate::CATALOG.iter().map(crate::Command::to_json).collect();
@@ -1786,6 +1787,24 @@ fn a_eco_compat_exact_base_command_contracts() {
             update::APPLY_UPDATE => {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+            }
+            crate::board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+                let strata = props["setup"]["properties"]["stackup"]["properties"]["strata"]["items"]["oneOf"].as_array_mut().unwrap();
+                let metal_base = strata.pop().unwrap();
+                let thermal_dielectric = strata.pop().unwrap();
+                assert_eq!(thermal_dielectric["properties"]["kind"]["const"], "thermal_dielectric");
+                assert_eq!(metal_base["properties"]["kind"]["const"], "metal_base");
+                if name == crate::INITIALIZE_BOARD_SETUP {
+                    let copper_layers = props["copper_layers"].as_object_mut().unwrap();
+                    assert_eq!(copper_layers.insert("minimum".into(), json!(2)), Some(json!(1)));
+                    assert!(copper_layers.insert("multipleOf".into(), json!(2)).is_none());
+                }
+            }
+            crate::board::arc::SET_ARCS => {
+                let arc_props = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["connected_to_pad", "geometry_error", "net", "net_id", "net_status"] {
+                    assert_eq!(arc_props.remove(field), Some(json!({})));
+                }
             }
             _ => {}
         }

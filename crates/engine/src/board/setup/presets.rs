@@ -212,7 +212,17 @@ impl BoardSetup {
             },
         };
         let bottom_id = crate::fresh_id()?;
-        let bottom_name = if self.layers.iter().any(|l| l.name.eq_ignore_ascii_case("Bottom")) { "Bottom copper" } else { "Bottom" }.to_owned();
+        let name_taken = |candidate: &str| self.layers.iter().any(|l| l.name.eq_ignore_ascii_case(candidate));
+        let bottom_name = if !name_taken("Bottom") {
+            "Bottom".to_owned()
+        } else if !name_taken("Bottom copper") {
+            "Bottom copper".to_owned()
+        } else {
+            (2u32..)
+                .map(|index| format!("Bottom copper {index}"))
+                .find(|candidate| !name_taken(candidate))
+                .ok_or_else(|| CommandError::InvalidParams("could not allocate a unique bottom copper layer name".into()))?
+        };
         let mut layers = self.layers.clone();
         layers.push(Layer { id: bottom_id, name: bottom_name, purpose: LayerPurpose::Copper, side: Some(Side::Back) });
         let strata = vec![

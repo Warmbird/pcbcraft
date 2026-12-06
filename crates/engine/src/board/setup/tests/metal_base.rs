@@ -406,3 +406,185 @@ fn metal_base_switch_refuses_back_layer_pour_keepout_and_keeps_front_keepout() {
     assert_eq!(reopened.board.pour_keepouts[0].layers, vec![front]);
     assert_eq!(persistence::encode_documents(reopened).unwrap(), saved);
 }
+
+/// Single-copper metal-base boards have no opposite copper layer: `CopperSelector::Opposite`
+/// must not resolve to front copper and is refused on pad edits, native reload, and setup switch.
+#[test]
+fn metal_base_refuses_opposite_copper_selector_on_edit_load_and_setup_switch() {
+    use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES};
+    use crate::schematic::Point;
+
+    let front = Uuid::from_u128(730);
+    let back = Uuid::from_u128(731);
+    assert_eq!(CopperSelector::Mounting.resolve(&[front], false), Some(front));
+    assert_eq!(CopperSelector::Opposite.resolve(&[front], false), None);
+    assert_eq!(CopperSelector::Opposite.resolve(&[front], true), None);
+    assert_eq!(CopperSelector::Opposite.resolve(&[front, back], false), Some(back));
+    assert_eq!(CopperSelector::Opposite.resolve(&[front, back], true), Some(front));
+
+    let mut s = session(2);
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = s.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+    apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    let footprint_id = s.inspect()["project"]["board"]["footprints"][0]["id"].as_str().unwrap().to_owned();
+    let before = s.snapshot().unwrap();
+    let view = before.board_view(before.board_target().unwrap()).unwrap();
+    let default_pad = view.pad_properties(&footprint_id, "1").unwrap().default.clone();
+    let mut enlarged = default_pad.land();
+    enlarged.width_nm += 200_000;
+    enlarged.height_nm += 200_000;
+
+    for feature in [LayerFeature::Shape { land: OffsetLand { geometry: enlarged, offset: Point { x_nm: 0, y_nm: 0 } } }, LayerFeature::Omitted] {
+        let mut with_opposite = default_pad.clone();
+        with_opposite.pad_stack =
+            Some(Box::new(PadStack { copper: vec![CopperOverride { layer: CopperSelector::Opposite, feature }], ..PadStack::default() }));
+        let revision = s.revision();
+        let can_undo = s.inspect()["can_undo"].clone();
+        reject_because(
+            &mut s,
+            SET_PAD_PROPERTIES,
+            json!({"footprint":footprint_id,"pad":"1","properties":with_opposite,"expected_revision":revision}),
+            "compatible copper stackup",
+        );
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+        assert_eq!(s.inspect()["can_undo"], can_undo);
+    }
+
+    let mut saved = persistence::encode_documents(before.clone()).unwrap();
+    let path = persistence::test_board_path(&saved);
+    let mut board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    let mut opposite_override = default_pad;
+    opposite_override.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    board["footprints"][0]["pad_overrides"] = json!({"1": opposite_override});
+    saved.insert(path, serde_json::to_vec(&board).unwrap());
+    refused_because(&saved, "compatible copper stackup");
+
+    let mut rigid = session(2);
+    apply(&mut rigid, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = rigid.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+    apply(&mut rigid, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    let fp_id = rigid.inspect()["project"]["board"]["footprints"][0]["id"].as_str().unwrap().to_owned();
+    let rigid_snap = rigid.snapshot().unwrap();
+    let mut pad = rigid_snap.board_view(rigid_snap.board_target().unwrap()).unwrap().pad_properties(&fp_id, "1").unwrap().default.clone();
+    pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    apply(&mut rigid, SET_PAD_PROPERTIES, json!({"footprint":fp_id,"pad":"1","properties":pad}));
+    let before_switch = rigid.snapshot().unwrap();
+    let switch_rev = rigid.revision();
+    let switch_undo = rigid.inspect()["can_undo"].clone();
+    let al_candidate = aluminium(&rigid);
+    reject_because(
+        &mut rigid,
+        SET_BOARD_SETUP,
+        json!({"setup":al_candidate,"resolve_existing_footprints":true,"expected_revision":switch_rev}),
+        "move a copper land",
+    );
+    assert_eq!(rigid.revision(), switch_rev);
+    assert!(Arc::ptr_eq(&rigid.snapshot().unwrap(), &before_switch));
+    assert_eq!(rigid.inspect()["can_undo"], switch_undo);
+}
+
+/// Legacy `opposite_copper` and `PlatedPadStack::resolve` must never alias the single front
+/// copper layer on a 1-copper metal-base board.
+#[test]
+fn metal_base_refuses_legacy_opposite_copper_and_plated_padstack_never_aliases_front() {
+    use crate::board::definition::PadShape;
+    use crate::board::padstack::{LandGeometry, PlatedPadStack, SET_PAD_PROPERTIES};
+    use crate::board::view::{CopperLayers, opposite_land};
+    use crate::schematic::Point;
+
+    let mut s = session(2);
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    let metal_setup = s.snapshot().unwrap().board_setup().unwrap().clone();
+    let front_id = metal_setup.copper_stack().next().unwrap().layer;
+
+    let center = Point { x_nm: 0, y_nm: 0 };
+    let front_land = LandGeometry { width_nm: 1_500_000, height_nm: 1_500_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+    let opp_land = LandGeometry { width_nm: 2_400_000, height_nm: 2_400_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
+    let with_opposite = PlatedPadStack::new(center, front_land.clone(), Some(opp_land), 800_000).unwrap();
+    assert!(with_opposite.resolve(&metal_setup, Point { x_nm: 1_000_000, y_nm: 0 }, 0, false).unwrap_err().contains("two copper layers"));
+    let default_only = PlatedPadStack::new(center, front_land, None, 800_000).unwrap();
+    let resolved = default_only.resolve(&metal_setup, Point { x_nm: 1_000_000, y_nm: 0 }, 0, false).unwrap();
+    assert_eq!(resolved.copper_layers(), &[front_id]);
+    assert_eq!(resolved.copper_land_on(front_id).unwrap().size_nm, (1_500_000, 1_500_000));
+
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = s.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+    apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    let footprint_id = s.inspect()["project"]["board"]["footprints"][0]["id"].as_str().unwrap().to_owned();
+    let before = s.snapshot().unwrap();
+    let default_pad = before.board_view(before.board_target().unwrap()).unwrap().pad_properties(&footprint_id, "1").unwrap().default.clone();
+    let mut legacy = default_pad;
+    let mut opp = legacy.land();
+    opp.width_nm += 200_000;
+    opp.height_nm += 200_000;
+    legacy.opposite_copper = Some(opp);
+
+    let layers = CopperLayers::resolve(Some(&metal_setup), legacy.copper, false);
+    assert!(opposite_land(&before.board.footprints()[0], &legacy, &layers).is_none());
+
+    let revision = s.revision();
+    let can_undo = s.inspect()["can_undo"].clone();
+    reject_because(
+        &mut s,
+        SET_PAD_PROPERTIES,
+        json!({"footprint":footprint_id,"pad":"1","properties":legacy,"expected_revision":revision}),
+        "compatible copper stackup",
+    );
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    assert_eq!(s.inspect()["can_undo"], can_undo);
+
+    let mut saved = persistence::encode_documents(before.clone()).unwrap();
+    let path = persistence::test_board_path(&saved);
+    let mut board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    board["footprints"][0]["pad_overrides"] = json!({"1": legacy});
+    saved.insert(path, serde_json::to_vec(&board).unwrap());
+    refused_because(&saved, "compatible copper stackup");
+
+    let mut rigid = session(2);
+    apply(&mut rigid, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = rigid.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+    apply(&mut rigid, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    let fp_id = rigid.inspect()["project"]["board"]["footprints"][0]["id"].as_str().unwrap().to_owned();
+    apply(&mut rigid, SET_PAD_PROPERTIES, json!({"footprint":fp_id,"pad":"1","properties":legacy}));
+    let before_switch = rigid.snapshot().unwrap();
+    let switch_rev = rigid.revision();
+    let switch_undo = rigid.inspect()["can_undo"].clone();
+    let al_candidate = aluminium(&rigid);
+    reject_because(
+        &mut rigid,
+        SET_BOARD_SETUP,
+        json!({"setup":al_candidate,"resolve_existing_footprints":true,"expected_revision":switch_rev}),
+        "move a copper land",
+    );
+    assert_eq!(rigid.revision(), switch_rev);
+    assert!(Arc::ptr_eq(&rigid.snapshot().unwrap(), &before_switch));
+    assert_eq!(rigid.inspect()["can_undo"], switch_undo);
+}
+
+/// Switching from metal-base back to rigid picks a guaranteed-unique back copper layer name
+/// even when technical layers already occupy `"Bottom"`, `"Bottom copper"`, and numbered variants.
+#[test]
+fn with_rigid_picks_unique_bottom_copper_name_when_bottom_names_are_taken() {
+    let al = BoardSetup::new_board_draft(2).unwrap().with_metal_base(BaseMetal::Aluminium).unwrap();
+    let mut layers = al.layers().to_vec();
+    for (offset, name) in ["Bottom", "bottom copper", "Bottom copper 2"].into_iter().enumerate() {
+        layers.push(Layer { id: Uuid::from_u128(740 + offset as u128), name: name.into(), purpose: LayerPurpose::User, side: None });
+    }
+    let occupied = BoardSetup::try_from(SetupRecords { materials: al.materials().to_vec(), layers, stackup: al.stackup().clone() }).unwrap();
+    let rigid = occupied.with_rigid().unwrap();
+    assert!(!rigid.has_metal_base());
+    assert_eq!(rigid.copper_layer_count(), 2);
+    let back = rigid.layers().iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap();
+    assert_eq!(back.name, "Bottom copper 3");
+}
