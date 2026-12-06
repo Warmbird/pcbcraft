@@ -234,7 +234,8 @@ Mixed Delete and Cut are one undo step and retain schematic components.
 Track/via lock flags survive Copy, Duplicate and Paste on the new object IDs.
 Existing source copper remains protected, and Cut/Delete refuse the whole
 selection if removing a locked track or via would be required. Without circular
-arcs, filled silkscreen drawings, pinned holes or slots, or device supply ranges,
+arcs, editable text or filled silkscreen drawings, pinned holes or slots, or
+device supply ranges,
 board fragments with locked copper use `pcbcraft-clipboard/3`; fragments with
 explicit via targets use `pcbcraft-clipboard/4` and can also carry copper locks.
 A board fragment whose circuit embeds a rated schematic fragment uses the board
