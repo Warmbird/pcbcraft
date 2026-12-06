@@ -390,8 +390,9 @@ fn batched_net_names_bounds_wide_rail_active_numbers_and_mid_display_discard() {
     }
     let first_at = {
         let p = s.project().unwrap();
-        let sym = &p.for_sheet(root).unwrap().symbols()[0];
-        p.for_sheet(root).unwrap().terminal_position(sym.terminals()[0]).unwrap()
+        let sheet = p.for_sheet(root).unwrap();
+        let sym = &sheet.symbols()[0];
+        sheet.terminal_position(sym.terminals()[0]).unwrap()
     };
     let rail_y = first_at.y_nm;
     let gnd_def = s.libraries().latest_symbol("power", "gnd").unwrap();
@@ -447,7 +448,8 @@ fn batched_net_names_bounds_wide_rail_active_numbers_and_mid_display_discard() {
         apply(&mut s, PLACE_RESISTOR, json!({"sheet": generated.id(), "x_nm": 120 * G, "y_nm": y}));
         apply(&mut s, PLACE_RESISTOR, json!({"sheet": generated.id(), "x_nm": 140 * G, "y_nm": y}));
         let p = s.project().unwrap();
-        let syms = p.for_sheet(generated).unwrap().symbols();
+        let sheet = p.for_sheet(generated).unwrap();
+        let syms = sheet.symbols();
         let left = syms[syms.len() - 2].terminals()[1].inspect();
         let right = syms[syms.len() - 1].terminals()[0].inspect();
         wire(&mut s, generated, &left, &right);

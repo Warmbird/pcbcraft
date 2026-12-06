@@ -630,7 +630,7 @@ impl NetNamesWork {
     async fn plan_numbers(&mut self, project: &Project, meter: &Meter) {
         self.numbered_valid = false;
         let mut ok = true;
-        for record in &project.net_registry.records {
+        for record in project.net_registry.records.iter() {
             meter.visit().await;
             if let Some(number) = observe(record).generated_number
                 && (number == 0 || !self.used_numbers.insert(number))
@@ -643,7 +643,7 @@ impl NetNamesWork {
             return;
         }
         let mut last = self.used_numbers.last().copied().unwrap_or(0);
-        for record in &project.net_registry.records {
+        for record in project.net_registry.records.iter() {
             meter.visit().await;
             let record = observe(record);
             let number = match record.generated_number {
@@ -757,7 +757,7 @@ impl NetNamesWork {
                     self.display_endpoints.insert(WireEndpoint::Terminal(terminal), (anchor, sheet_path.clone()));
                 }
             }
-            for (&id, _) in sheet.junctions.iter() {
+            for &id in sheet.junctions.keys() {
                 meter.visit().await;
                 let end = WireEndpoint::Junction(observe(id));
                 self.display_endpoints.entry(end).or_insert_with(|| {

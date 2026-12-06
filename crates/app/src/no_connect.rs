@@ -284,25 +284,42 @@ impl Rows {
 #[derive(Debug)]
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
-    rows: Option<(Arc<erc::Report>, Rows)>,
+    rows: Option<(Arc<erc::Report>, Arc<Project>, Rows)>,
+    #[cfg(test)]
+    pub(super) row_builds: usize,
 }
 
 impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
-        Self { source, rows: None }
+        Self {
+            source,
+            rows: None,
+            #[cfg(test)]
+            row_builds: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cached_rows(&self) -> bool {
+        self.rows.is_some()
     }
 
     /// Keep a report-specific projection of the visible lists; reruns at the same revision
-    /// still get a fresh cache, keyed by report identity rather than revision alone.
-    fn rows(&mut self, report: Option<&Arc<erc::Report>>, project: Option<&Project>) -> Option<&Rows> {
+    /// still get a fresh cache, keyed by report and project snapshot identity.
+    fn rows(&mut self, report: Option<&Arc<erc::Report>>, project: Option<Arc<Project>>) -> Option<&Rows> {
         let Some((report, project)) = report.zip(project) else {
             self.rows = None;
             return None;
         };
-        if !self.rows.as_ref().is_some_and(|(previous, _)| Arc::ptr_eq(previous, report)) {
-            self.rows = Some((Arc::clone(report), Rows::new(report, project)));
+        if !self.rows.as_ref().is_some_and(|(previous, prev_project, _)| Arc::ptr_eq(previous, report) && Arc::ptr_eq(prev_project, &project)) {
+            let built = Rows::new(report, &project);
+            self.rows = Some((Arc::clone(report), project, built));
+            #[cfg(test)]
+            {
+                self.row_builds += 1;
+            }
         }
-        self.rows.as_ref().map(|(_, rows)| rows)
+        self.rows.as_ref().map(|(_, _, rows)| rows)
     }
 }
 
@@ -770,15 +787,16 @@ impl PcbApp {
     /// Shared modal chrome shows the session's ERC report. Rows and wording follow only the
     /// report's status, as MCP's `schematic.erc_report` does: a report from an older revision
     /// shows no rows and asks for a rerun. Show, Remove marker and Run again require current
-    /// sheet input from the source view or, failing that, the active view. The report stays visible
-    /// even when neither can supply sheet input. Navigation focuses the target host; nothing here
+    /// sheet input, preferring the source, then the active view, then another open schematic.
+    /// The report stays visible even with no sheet input. Navigation focuses the target host; nothing here
     /// edits the document except the explicit Remove marker action, an ordinary revision-checked edit.
     pub(super) fn no_connect_dialog(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>) {
         let input = self
             .views
             .view(inspection.source.view())
             .and_then(|view| view.sheet_input(&self.session))
-            .or_else(|| self.views.active.sheet_input(&self.session));
+            .or_else(|| self.views.active.sheet_input(&self.session))
+            .or_else(|| self.views.hosts.values().find_map(|host| host.layout.find_view(&mut |id| self.views.view(id)?.sheet_input(&self.session))));
         if let Some(source) = input {
             inspection.source = source;
         }
@@ -792,7 +810,7 @@ impl PcbApp {
         let current_report = current_arc.map(Arc::as_ref);
         let report = current_report.and_then(|report| report.no_connect());
         let names = current_report.and_then(|report| report.net_names());
-        let cached = inspection.rows(current_arc, self.session.project());
+        let cached = inspection.rows(current_arc, self.session.snapshot());
         let name_index = cached.and_then(|rows| rows.names.as_ref());
         let rows: &[Row] = cached.map_or(&[][..], |rows| rows.pins.as_slice());
         let (mut navigate, mut remove, mut close, mut rerun, mut cancel) = (None::<Navigation>, None::<Attachment>, false, false, false);
@@ -896,7 +914,7 @@ impl PcbApp {
                 } else {
                     rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_report:run_again").clicked();
                 }
-                close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
+                close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
         });
         if cancel {
