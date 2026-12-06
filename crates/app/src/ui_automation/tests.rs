@@ -2171,7 +2171,8 @@ fn named_update_pcb_selective_choices_toggle_and_respect_blockers() {
             assign(&mut h, r2.clone());
         }
     }
-    h.state_mut().views.sync(&h.state().session);
+    let app = h.state_mut();
+    app.views.sync(&app.session);
     h.run();
 
     let view = h.state().views.active.id();

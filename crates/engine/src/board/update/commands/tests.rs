@@ -287,7 +287,7 @@ fn selective_apply_rejects_duplicate_exclude_changes_without_cached_plan() {
     let revision = session.revision();
     let snapshot = session.snapshot().unwrap();
     assert!(session.cached_board_update().is_none());
-    let token = Uuid::new_v4().to_string();
+    let token = crate::fresh_id().unwrap().to_string();
     let error = session.apply(APPLY_UPDATE, &json!({"plan_token":token,"exclude_changes":[1, 1],"expected_revision":revision})).unwrap_err();
     assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
     assert!(error.to_string().contains("unique positive board update change IDs"), "{error}");
@@ -452,7 +452,7 @@ fn selective_apply_preserves_locked_board_only_footprint() {
     let mut snapshot = session.project().unwrap().clone();
     let package = crate::board::definition::basic_components("resistor-0402").unwrap();
     let board_only_id = snapshot.board.footprints().iter().map(|footprint| footprint.id).max().unwrap_or(0) + 1;
-    let mut board_only = crate::board::Footprint::default_for(board_only_id, 0, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 }, 1);
+    let mut board_only = crate::board::Footprint::new(board_only_id, 0, 1, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 });
     board_only.board_reference = Some("H1".into());
     board_only.library = Some(package.library.clone());
     board_only.definition = package.id.clone();
