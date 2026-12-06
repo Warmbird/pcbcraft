@@ -82,6 +82,7 @@ fn swap_units_keeps_quad_netlist_except_for_ownership() {
     for (old, new) in before.net_registry.records.iter().zip(after.net_registry.records.iter()) {
         assert_eq!((old.id, old.generated_number, &old.class_bindings), (new.id, new.generated_number, &new.class_bindings));
     }
+    assert!(after.net_registry.has_records_proof(&after));
     assert_eq!(before.board.baseline, after.board.baseline);
     assert_eq!(before.board.footprints(), after.board.footprints());
     apply(&mut session, PREVIEW_UPDATE, json!({}));
@@ -366,4 +367,65 @@ fn swap_units_is_refused_in_a_read_only_session() {
     }
     assert_eq!(reader.inspect(), before);
     assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+}
+
+/// Both unchanged-registry paths in `rekey_nets` (unwired swaps and label-anchored wired swaps)
+/// refresh `net_records_proof` on the published snapshot so differential-pair commands stay live.
+#[test]
+fn swap_units_preserves_net_records_proof_for_pair_edits() {
+    for wired in [false, true] {
+        let mut session = quad();
+        let [a, b] = pair(&mut session);
+        let pin = |symbol: &SymbolPlacement, number: &str| symbol.terminals().into_iter().find(|t| t.number() == number).unwrap();
+        let p_a = session.project().unwrap().terminal_position(pin(&a, "5")).unwrap();
+        let p_b = session.project().unwrap().terminal_position(pin(&b, "7")).unwrap();
+        apply(&mut session, crate::net_labels::ADD, json!({"name":"SIG_P","style":"local","x_nm":p_a.x_nm,"y_nm":p_a.y_nm + 50_800_000}));
+        apply(&mut session, crate::net_labels::ADD, json!({"name":"SIG_N","style":"local","x_nm":p_b.x_nm,"y_nm":p_b.y_nm + 50_800_000}));
+        if wired {
+            let labels: Vec<u64> = session.project().unwrap().net_labels().iter().map(|label| label.id).collect();
+            assert_eq!(labels.len(), 2);
+            apply(
+                &mut session,
+                DRAW_WIRE,
+                json!({"from":{"net_label":format!("net-label-{}", labels[0])},"to":{"symbol":a.id(),"terminal":"5"},"bends":[]}),
+            );
+            apply(
+                &mut session,
+                DRAW_WIRE,
+                json!({"from":{"net_label":format!("net-label-{}", labels[1])},"to":{"symbol":b.id(),"terminal":"7"},"bends":[]}),
+            );
+        }
+        let before = session.snapshot().unwrap();
+        assert_eq!(before.net_registry.records.len(), 2);
+        assert!(before.net_registry.records.iter().all(|record| record.primary.kind == nets::AnchorKind::Label && record.fallbacks.is_empty()));
+        let graph = before.electrical_connectivity();
+        assert_eq!(graph.net_index_for(pin(&a, "5")).is_some(), wired);
+        assert_eq!(graph.net_index_for(pin(&b, "7")).is_some(), wired);
+
+        let mut request = params(&session, &a, &b);
+        request["dry_run"] = json!(false);
+        session.execute(SWAP_UNITS, &request).unwrap();
+
+        let after = session.snapshot().unwrap();
+        assert!(Arc::ptr_eq(&before.net_registry, &after.net_registry));
+        assert!(!Arc::ptr_eq(&before.sheets, &after.sheets));
+        assert!(!Arc::ptr_eq(&before.units, &after.units));
+        assert!(after.net_registry.has_records_proof(&after));
+
+        let pair_id = nets::new_pair_id().unwrap();
+        let mut create = json!({
+            "pair": pair_id,
+            "name": "USB_D",
+            "positive": after.net_registry.records[0].id,
+            "negative": after.net_registry.records[1].id,
+            "expected_revision": session.revision(),
+            "dry_run": true,
+        });
+        session.execute(nets::CREATE_PAIR, &create).unwrap();
+        create["dry_run"] = json!(false);
+        session.execute(nets::CREATE_PAIR, &create).unwrap();
+        let paired = session.snapshot().unwrap();
+        assert_eq!(paired.differential_pairs().len(), 1);
+        assert_eq!(paired.differential_pairs()[0].id, pair_id);
+    }
 }

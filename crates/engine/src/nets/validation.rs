@@ -516,7 +516,7 @@ impl Registry {
     }
 
     /// Check for evidence that this exact non-pair graph/registry input was validated.
-    pub(super) fn has_records_proof(&self, project: &Project) -> bool {
+    pub(crate) fn has_records_proof(&self, project: &Project) -> bool {
         project.net_records_proof.contains(&RecordsProof::new(self, project))
     }
 

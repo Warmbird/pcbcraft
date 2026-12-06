@@ -224,6 +224,9 @@ impl Project {
             }
         }
         if anchors.iter().all(|(source, target)| *source == *target) {
+            if !self.net_registry.records.is_empty() {
+                self.net_registry.validate_records_against(self, &new).map_err(CommandError::InvalidParams)?;
+            }
             return Ok(());
         }
         before.net_registry.validate(before).map_err(CommandError::InvalidParams)?;
@@ -251,6 +254,8 @@ impl Project {
             self.net_registry = Arc::new(registry);
             self.invalidate_net_presentation();
             self.net_registry.validate(self).map_err(CommandError::InvalidParams)?;
+        } else if !self.net_registry.records.is_empty() {
+            self.net_registry.validate_records_against(self, &new).map_err(CommandError::InvalidParams)?;
         }
         Ok(())
     }
