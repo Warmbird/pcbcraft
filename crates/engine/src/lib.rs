@@ -5109,6 +5109,10 @@ impl Session {
             }
             return Ok(json!({"revision":self.revision,"pin_function_change":report}));
         }
+        if id == SET_BOARD_SETUP {
+            self.apply_board_setup_with_commit(params, || Ok(()))?;
+            return Ok(self.inspect());
+        }
         if id == PREVIEW_BOARD_SETUP {
             return self.preview_board_setup_with_commit(params, || Ok(()));
         }

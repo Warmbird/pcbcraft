@@ -139,7 +139,7 @@ fn schematic_at_the_symbol_and_wire_limits_saves_and_reloads() {
         bends: Some(Vec::new()),
     });
     oversized.numeric_id_high_water = Some(first_id + 2);
-    let oversized_documents = encode_documents(Arc::new(oversized)).unwrap();
+    let oversized_documents = encode_documents(Arc::new(oversized).without_held_ids()).unwrap();
     let error = decode_documents(&oversized_documents).unwrap_err();
     assert!(error.contains("symbol or wire limit"), "{error}");
 

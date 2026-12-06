@@ -1923,7 +1923,8 @@ mod regeneration {
         let (mut session, intent) = checked_site();
         let source = session.project().unwrap();
         let nets = source.inspect_net_registry().unwrap();
-        let (mut project, address) = source.with_via_target(&json!({"kind":"derived","anchor":nets["nets"][0]["anchor"]})).unwrap();
+        let anchor = crate::nets::Anchor::from_command_value(source, &nets["nets"][0]["anchor"]).unwrap();
+        let (mut project, address) = source.with_via_target(&json!({"kind":"derived","anchor":anchor})).unwrap();
         let retired =
             State::Retired { snapshot: crate::board::update::capture_source(&project).unwrap(), reason: Retirement::Removed, successors: Vec::new() };
         let registry = Arc::make_mut(&mut project.net_registry);

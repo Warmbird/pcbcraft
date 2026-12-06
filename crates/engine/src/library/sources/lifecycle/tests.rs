@@ -294,8 +294,9 @@ fn lifecycle_file_is_optional_under_the_current_header_and_refused_under_older_o
     assert!(decode_documents(&overlay).unwrap_err().contains("unknown field `content_format`"));
     // Unshipped numbers are not board-folder formats, so the board-folder registry refuses
     // this project's layout_root before the envelope check names the format.
+    let plain = encode_documents(decode_documents(&before).unwrap().without_held_ids()).unwrap();
     for unshipped in ["pcbcraft-project/58", "pcbcraft-project/64"] {
-        let header = edit_project_header(&before, |header| header["format"] = json!(unshipped));
+        let header = edit_project_header(&plain, |header| header["format"] = json!(unshipped));
         let error = decode_documents(&header).unwrap_err();
         assert!(error.contains("layout_root requires a supported board-folder project format"), "{unshipped}: {error}");
     }

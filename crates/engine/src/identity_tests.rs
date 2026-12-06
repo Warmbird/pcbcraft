@@ -1194,7 +1194,7 @@ fn published_uuid_spelling_corpus_matches_runtime() {
 /// one that holds no schema, so no handle can sit where the walk does not look.
 #[test]
 fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
-    const FOLLOWED: &[&str] = &["properties", "additionalProperties", "items", "anyOf", "oneOf"];
+    const FOLLOWED: &[&str] = &["properties", "additionalProperties", "items", "anyOf", "oneOf", "allOf", "then"];
     const NO_SCHEMA: &[&str] = &[
         "type",
         "description",
@@ -1205,6 +1205,7 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
         "const",
         "required",
         "default",
+        "examples",
         "minimum",
         "maximum",
         "exclusiveMinimum",
@@ -1218,9 +1219,10 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
         "minProperties",
         "maxProperties",
     ];
-    // Keywords whose contents cannot place a value: `not` only excludes values and
-    // `dependentRequired` lists parameter names.
-    const NO_HANDLE: &[&str] = &["not", "dependentRequired"];
+    // Keywords whose contents cannot place a value: `not` only excludes values, `if` is a guard
+    // condition, `dependentRequired` lists parameter names, and `propertyNames` constrains object
+    // keys rather than handle values.
+    const NO_HANDLE: &[&str] = &["not", "if", "dependentRequired", "propertyNames"];
     /// Collect the keywords of `schema` and of every schema nested in it.
     fn keywords(schema: &Value, into: &mut BTreeSet<String>) {
         let Value::Object(object) = schema else { return };
@@ -1234,7 +1236,7 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
                         continue;
                     }
                 }
-                ("enum" | "const" | "required" | "default", _) => {}
+                ("enum" | "const" | "required" | "default" | "examples", _) => {}
                 (key, _) if NO_HANDLE.contains(&key) => {}
                 _ => keywords(value, into),
             }
