@@ -441,9 +441,8 @@ impl Project {
                         let pin = part.definition.pins().iter().find(|pin| pin.number == *terminal)?;
                         self.effective_pin(part, pin).0.map(str::to_owned)
                     });
-                    let resolution = ordinal
-                        .and_then(|id| declared_pins.get(&(id, terminal.as_str())).copied())
-                        .and_then(|slot| pin_resolutions.get(slot));
+                    let resolution =
+                        ordinal.and_then(|id| declared_pins.get(&(id, terminal.as_str())).copied()).and_then(|slot| pin_resolutions.get(slot));
                     let appearances = resolution.map_or_else(Vec::new, |res| res.appearances.clone());
                     let (active, net_id, net_name) = if let Some(net_index) = resolution.and_then(|res| res.net_index) {
                         nets.entry(net_index).or_default().supplied = true;
@@ -556,7 +555,9 @@ impl Session {
     pub(crate) fn set_external_power_source(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let target = ExternalSourceTarget::parse(&params["target"]).ok_or_else(|| {
-            CommandError::InvalidParams("Expected a net {\"kind\":\"net\",\"net\":UUID} or pin {\"kind\":\"pin\",\"part\",\"terminal\"} target.".into())
+            CommandError::InvalidParams(
+                "Expected a net {\"kind\":\"net\",\"net\":UUID} or pin {\"kind\":\"pin\",\"part\",\"terminal\"} target.".into(),
+            )
         })?;
         let reason = if params["reason"].is_null() {
             None
