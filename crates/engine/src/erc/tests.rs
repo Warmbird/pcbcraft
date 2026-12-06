@@ -476,14 +476,14 @@ fn ambiguous_and_merged_pair_members_report_missing_member_errors() {
     let snapshot = crate::board::update::capture_source(s.project().unwrap()).unwrap();
 
     let mut merged = s.project().unwrap().clone();
-    let neg_rec = Arc::make_mut(&mut merged.net_registry).records.iter_mut().find(|r| r.id == pair.negative).unwrap();
+    let neg_rec = Arc::make_mut(&mut Arc::make_mut(&mut merged.net_registry).records).iter_mut().find(|r| r.id == pair.negative).unwrap();
     neg_rec.state = State::Retired { snapshot: snapshot.clone(), reason: Retirement::Merged, successors: vec![branch_id] };
     let dp = run(&merged, s.revision()).differential_pair().unwrap().clone();
     assert_eq!(dp.total_findings, 1);
     assert_eq!(dp.findings[0].member_state, MemberState::RetiredMerged);
 
     let mut ambiguous = s.project().unwrap().clone();
-    let neg_rec = Arc::make_mut(&mut ambiguous.net_registry).records.iter_mut().find(|r| r.id == pair.negative).unwrap();
+    let neg_rec = Arc::make_mut(&mut Arc::make_mut(&mut ambiguous.net_registry).records).iter_mut().find(|r| r.id == pair.negative).unwrap();
     neg_rec.state = State::Ambiguous { snapshot, branches: vec![branch_id] };
     let dp = run(&ambiguous, s.revision()).differential_pair().unwrap().clone();
     assert_eq!(dp.total_findings, 1);
@@ -501,13 +501,14 @@ fn differential_pair_erc_is_deterministic_and_bounded_at_max_findings() {
     let pair_count = MAX_FINDINGS / 2 + 2;
     let expected_findings = pair_count * 2;
     let registry = Arc::make_mut(&mut project.net_registry);
-    registry.records.clear();
+    let records = Arc::make_mut(&mut registry.records);
+    records.clear();
     let mut pairs = Vec::with_capacity(pair_count);
     for index in 0..pair_count {
         let positive = Uuid::from_u128(50_000 + (index * 2) as u128);
         let negative = Uuid::from_u128(50_001 + (index * 2) as u128);
         for (offset, id) in [(0u32, positive), (1u32, negative)] {
-            registry.records.push(Record {
+            records.push(Record {
                 id,
                 generated_number: Some(100 + (index * 2) as u32 + offset),
                 state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
@@ -522,7 +523,7 @@ fn differential_pair_erc_is_deterministic_and_bounded_at_max_findings() {
             state: PairState::Active {},
         }));
     }
-    registry.records.sort_by_key(|r| r.id);
+    records.sort_by_key(|r| r.id);
     registry.pairs = Arc::new(pairs);
     project.net_registry.validate_pairs().unwrap();
 
@@ -548,13 +549,14 @@ fn differential_pair_erc_exact_cap_256_untruncated_and_257_truncated() {
 
     let build_pairs = |project: &mut Project, both_missing_pairs: usize, extra_one_missing: bool| {
         let registry = Arc::make_mut(&mut project.net_registry);
-        registry.records.clear();
+        let records = Arc::make_mut(&mut registry.records);
+        records.clear();
         let mut pairs = Vec::with_capacity(both_missing_pairs + usize::from(extra_one_missing));
         for index in 0..both_missing_pairs {
             let positive = Uuid::from_u128(60_000 + (index * 2) as u128);
             let negative = Uuid::from_u128(60_001 + (index * 2) as u128);
             for (offset, id) in [(0u32, positive), (1u32, negative)] {
-                registry.records.push(Record {
+                records.push(Record {
                     id,
                     generated_number: Some(200 + (index * 2) as u32 + offset),
                     state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
@@ -571,8 +573,8 @@ fn differential_pair_erc_exact_cap_256_untruncated_and_257_truncated() {
         }
         if extra_one_missing {
             let missing_neg = Uuid::from_u128(70_001);
-            registry.records.push(active_pos.clone());
-            registry.records.push(Record {
+            records.push(active_pos.clone());
+            records.push(Record {
                 id: missing_neg,
                 generated_number: Some(9_999),
                 state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
@@ -586,7 +588,7 @@ fn differential_pair_erc_exact_cap_256_untruncated_and_257_truncated() {
                 state: PairState::Active {},
             }));
         }
-        registry.records.sort_by_key(|r| r.id);
+        records.sort_by_key(|r| r.id);
         registry.pairs = Arc::new(pairs);
         project.net_registry.validate_pairs().unwrap();
     };
@@ -696,7 +698,8 @@ fn differential_pair_erc_large_interfaces_and_full_registry_avoid_nested_scans()
     let active_template = full_project.net_registry.record(pair.positive).unwrap().clone();
     let retired_template = full_project.net_registry.record(pair.negative).unwrap().clone();
     let registry = Arc::make_mut(&mut full_project.net_registry);
-    registry.records.clear();
+    let records = Arc::make_mut(&mut registry.records);
+    records.clear();
     let mut pairs = Vec::with_capacity(crate::nets::MAX_PAIRS);
     for index in 0..crate::nets::MAX_PAIRS {
         let positive = Uuid::from_u128(100_000 + (index * 2) as u128);
@@ -706,13 +709,13 @@ fn differential_pair_erc_large_interfaces_and_full_registry_avoid_nested_scans()
         } else {
             State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() }
         };
-        registry.records.push(Record {
+        records.push(Record {
             id: positive,
             generated_number: Some(1 + (index * 2) as u32),
             state: pos_state,
             ..(if index == 0 { active_template.clone() } else { retired_template.clone() })
         });
-        registry.records.push(Record {
+        records.push(Record {
             id: negative,
             generated_number: Some(2 + (index * 2) as u32),
             state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
@@ -726,7 +729,7 @@ fn differential_pair_erc_large_interfaces_and_full_registry_avoid_nested_scans()
             state: PairState::Active {},
         }));
     }
-    registry.records.sort_by_key(|r| r.id);
+    records.sort_by_key(|r| r.id);
     registry.pairs = Arc::new(pairs);
     assert_eq!(full_project.net_registry.records.len(), crate::nets::MAX_RECORDS);
     assert_eq!(full_project.net_registry.pairs.len(), crate::nets::MAX_PAIRS);
