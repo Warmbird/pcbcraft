@@ -38,8 +38,8 @@ fn erc_job_cancels_on_escape_discards_on_edit_and_matches_the_command() {
     h.state_mut().run_erc();
     assert_eq!(h.state().erc.pending(), Some(revision), "the run is captured, not evaluated, on the input path");
     assert!(h.state().session.erc_report().is_none());
-    // Step frame by frame: tests run one batch of snapshot work per frame.
-    h.step();
+    // First frame sizes the new modal; second paints it and runs one bounded step.
+    h.run_steps(2);
     assert_eq!(h.state().erc.pending(), Some(revision), "one frame does one bounded step");
     h.get_by_label_contains(&format!("Checking revision {revision}"));
     assert!(h.get_by_label("Run again").accesskit_node().is_disabled(), "one run at a time");

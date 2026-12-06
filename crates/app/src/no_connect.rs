@@ -359,16 +359,23 @@ impl PcbApp {
         };
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
         let pending = self.erc.pending();
+        let mut sizing = false;
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
-            if let Some(revision) = pending {
-                let progress = self.erc.progress();
-                ui.label(shell::dim(match progress {
-                    Some(p) => format!("Checking revision {revision} · {} {}/{}", p.stage, p.completed, p.total),
-                    None => format!("Checking revision {revision}"),
-                }));
-            } else if let Some(notice) = self.erc.notice() {
-                ui.label(shell::dim(notice));
-            }
+            sizing = ui.is_sizing_pass() || !ui.is_visible();
+            // Reserve a steady status line so starting, canceling or finishing a run does not
+            // resize and re-center the modal under the pointer.
+            let status_height = ui.text_style_height(&egui::TextStyle::Body);
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), status_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if let Some(revision) = pending {
+                    let progress = self.erc.progress();
+                    ui.label(shell::dim(match progress {
+                        Some(p) => format!("Checking revision {revision} · {} {}/{}", p.stage, p.completed, p.total),
+                        None => format!("Checking revision {revision}"),
+                    }));
+                } else if let Some(notice) = self.erc.notice() {
+                    ui.label(shell::dim(notice));
+                }
+            });
             match (&ran, report) {
                 (Some((ran, _)), Some(report)) => {
                     ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
@@ -431,6 +438,9 @@ impl PcbApp {
                 close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
             });
         });
+        if sizing {
+            self.erc.defer_sizing_pass();
+        }
         if pending.is_some() && (close || closing) {
             // The first Close or Escape stops the run; the dialog stays to say so.
             self.erc.cancel();
