@@ -68,7 +68,8 @@ fn place_regulator(session: &mut Session, x_nm: i64) {
     editor
         .execute(
             editor.revision(),
-            Action::Insert {
+            Action::Replace {
+                object: 3,
                 primitive: Primitive::Pin {
                     number: "2".into(),
                     name: Some("VOUT".into()),
