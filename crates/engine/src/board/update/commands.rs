@@ -1,7 +1,7 @@
 //! Session-owned authority for bounded, nonpersistent board-update previews.
 
 use super::{
-    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_selected_candidate, preview,
+    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_selected_candidate, preview_for_board,
     selection::Selection,
 };
 use crate::{CommandError, Project, Session};
@@ -54,8 +54,9 @@ pub struct BoardUpdatePreview<'a> {
     pub changes: &'a Preview,
     /// Choices aligned with component changes, removed nets and added nets, in that order.
     pub change_choices: &'a [ChangeChoice],
-    /// True when row blockers are empty, including a no-op. Removal confirmation
-    /// and whether anything is selected are separate Apply checks.
+    /// True when no package choice or placed-pad override blocks the update,
+    /// including a no-op. Removal confirmation and whether anything is selected
+    /// are separate Apply checks.
     pub can_apply: bool,
     /// Threshold and unblocked removal count for this immutable plan, before exclusions.
     pub removal_safety: &'a RemovalSafety,
@@ -205,7 +206,7 @@ impl Session {
             ));
         };
         let proposed = Baseline::proposed(&snapshot, &Baseline::current_choices(&snapshot), source).map_err(CommandError::InvalidParams)?;
-        let changes = preview(&accepted, &proposed).map_err(CommandError::InvalidParams)?;
+        let changes = preview_for_board(&snapshot.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
         let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
         let removal_safety = RemovalSafety::new(accepted.components.len(), &changes, &selection);
         let plan = CachedPlan {
@@ -242,8 +243,8 @@ impl Session {
         let excluded = params.get("exclude_changes").map(excluded_changes).transpose()?;
         if let Some(excluded) = &excluded {
             plan.selection.validate_excluded(excluded).map_err(CommandError::InvalidParams)?;
-        } else if !plan.changes.blockers.is_empty() {
-            return Err(CommandError::Unavailable("resolve the preview's board update blockers and preview again".into()));
+        } else if let Some(blocker) = plan.changes.blockers.first() {
+            return Err(CommandError::Unavailable(blocker.refusal("resolve the preview's board update blockers and preview again")));
         }
         let safety = &plan.removal_safety;
         let removals = excluded.as_ref().map_or(safety.unblocked_removals, |ids| safety.selected_removals(ids));
