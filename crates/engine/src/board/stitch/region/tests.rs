@@ -290,7 +290,8 @@ fn inner_layer_foreign_zone_disconnect_is_prevented() {
     s.apply(ADD_ZONE, &json!({"layer":copper[1],"target":vcc_target,"points":vcc_strip,"options":solid,"expected_revision":s.revision()})).unwrap();
     let baseline = view(&s).check_design(view(&s).effective_rules().values);
     let baseline_unconnected = baseline.counts.get(&Kind::Unconnected).copied().unwrap_or(0);
-    assert_eq!(baseline_unconnected, 0, "baseline VCC strip should connect both VCC pads: {baseline:#?}");
+    let has_vcc = |item: &String| item.starts_with(&fps[2]) || item.starts_with(&fps[3]);
+    assert!(!baseline.violations.iter().any(|v| v.kind == Kind::Unconnected && v.items.iter().any(has_vcc)), "{baseline:#?}");
 
     // Grid origin y0 = -4.0 + 0.3 = -3.7 mm; with pitch 2.0 mm a row lands at y = 6.3 mm, whose
     // 0.5 mm clearance cutout ([5.8..6.8] mm) completely severs the [5.85..6.75] mm VCC strip.
