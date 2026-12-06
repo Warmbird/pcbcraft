@@ -1037,7 +1037,7 @@ fn append_filler_symbols(project: &mut Project, template: &crate::SymbolDefiniti
         .max(components.keys().next_back().copied().unwrap_or(0))
         .max(placements.iter().map(|p| p.ordinal).max().unwrap_or(0))
         + 1;
-    let mut next_ref = components.values().map(|c| c.reference_number).max().unwrap_or(0) + 1;
+    let base_ref = components.values().map(|c| c.reference_number).max().unwrap_or(0) + 1;
     for index in 0..count {
         let definition = Arc::new(crate::SymbolDefinition {
             provenance: template.provenance.clone(),
@@ -1057,8 +1057,7 @@ fn append_filler_symbols(project: &mut Project, template: &crate::SymbolDefiniti
         let comp_id = next_id;
         let sym_id = next_id + 1;
         next_id += 2;
-        let ref_num = next_ref;
-        next_ref += 1;
+        let ref_num = base_ref + index;
         let mut component = base_component.clone();
         component.definition = definition.clone();
         component.ordinal = comp_id;
@@ -1200,7 +1199,7 @@ fn adoption_enforces_native_total_byte_limit_in_preview_and_apply() {
     place(&mut session, &key);
     place(&mut session, &key);
 
-    let mut project = (*session.snapshot().unwrap()).clone();
+    let project = (*session.snapshot().unwrap()).clone();
     let template = project.components.values().next().unwrap().definition.clone();
     let base_saved = encode_documents(Arc::new(project.clone())).unwrap();
     let base_bytes: usize = base_saved.values().map(Vec::len).sum();

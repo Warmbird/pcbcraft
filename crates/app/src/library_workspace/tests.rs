@@ -1531,9 +1531,9 @@ fn adoption_review_virtualizes_large_candidate_and_change_lists() {
     let template_component = project["components"][0].clone();
     let template_symbol = sheet["symbols"][0].clone();
     let prefix = template_component["reference"].as_str().unwrap().trim_end_matches(|c: char| c.is_ascii_digit()).to_owned();
+    let mut next_id = project["numeric_id_high_water"].as_u64().unwrap_or(100).max(100);
     let components = project["components"].as_array_mut().unwrap();
     let symbols = sheet["symbols"].as_array_mut().unwrap();
-    let mut next_id = project["numeric_id_high_water"].as_u64().unwrap_or(100).max(100);
     for ordinal in 2..=4096u64 {
         let comp_id = next_id;
         let sym_id = next_id + 1;
