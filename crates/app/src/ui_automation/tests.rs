@@ -2965,10 +2965,8 @@ fn named_erc_multi_unit_consistency_rows_publish_revision_scoped_handles() {
         .terminal_position(sym_b.terminals().into_iter().find(|t| t.number() == "3").unwrap())
         .unwrap();
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        net_labels::ADD,
-        &json!({"sheet":main.id(),"name":"VCC","style":"global","x_nm":pin_a.x_nm,"y_nm":pin_a.y_nm,"expected_revision":rev}),
-    );
+    h.state_mut()
+        .run(net_labels::ADD, &json!({"sheet":main.id(),"name":"VCC","style":"global","x_nm":pin_a.x_nm,"y_nm":pin_a.y_nm,"expected_revision":rev}));
     let rev = h.state().session.revision();
     h.state_mut().run(
         net_labels::ADD,
