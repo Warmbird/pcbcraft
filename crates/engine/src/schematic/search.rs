@@ -429,7 +429,7 @@ impl<'a> Candidate<'a> {
                 let is_equal = if self.part_groups.is_empty() {
                     target.is_empty()
                 } else {
-                    self.part_groups.iter().any(|group| *group == target)
+                    self.part_groups.contains(&target)
                 };
                 let matched = if eq { is_equal } else { !is_equal };
                 if matched && eq && !target.is_empty() {
@@ -724,9 +724,9 @@ impl Project {
                 if base_ref != display_ref {
                     references.push(base_ref);
                 }
-                let reference_hidden = !symbol.field_layout.get("reference").map_or(true, |layout| layout.visible);
+                let reference_hidden = symbol.field_layout.get("reference").is_some_and(|layout| !layout.visible);
                 let display_val = projected.display_value(symbol);
-                let value_hidden = !symbol.field_layout.get("value").map_or(true, |layout| layout.visible);
+                let value_hidden = symbol.field_layout.get("value").is_some_and(|layout| !layout.visible);
 
                 let fields: Vec<SymbolField<'_>> = component
                     .map(|part| {
@@ -737,7 +737,7 @@ impl Project {
                                 id: id.as_str(),
                                 name: field.name.as_str(),
                                 value: field.value.as_str(),
-                                hidden: !symbol.field_layout.get(id.as_str()).map_or(false, |layout| layout.visible),
+                                hidden: !symbol.field_layout.get(id.as_str()).is_some_and(|layout| layout.visible),
                             })
                             .collect()
                     })

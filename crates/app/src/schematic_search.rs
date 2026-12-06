@@ -90,9 +90,7 @@ impl Search {
         };
         let outcome = project.search_schematic(revision, &request).map_err(|err| err.to_string());
         let hit_count = outcome.as_ref().map_or(0, |report| report.hits.len());
-        if hit_count == 0 {
-            self.selected = 0;
-        } else if self.selected >= hit_count {
+        if hit_count == 0 || self.selected >= hit_count {
             self.selected = 0;
         }
         self.cached = Some(Cached {
