@@ -479,12 +479,13 @@ fn browser_adoption_yields_between_frames_at_the_selection_limit() {
     let job = session.prepare_library_adoption(sources::PREVIEW_ADOPTION, params.clone()).unwrap();
     let mut pending = crate::adoption_work::BrowserPreparation::start(0, job);
     assert!(pending.poll(0).is_none());
-    for frame in 1..=16 {
+    let frames = (4096 / sources::WORK_BUDGET) as u64;
+    for frame in 1..=frames {
         for _ in 0..3 {
             assert!(pending.poll(frame).is_none(), "unexpected result in frame {frame}");
         }
     }
-    assert!(matches!(pending.poll(17), Some(Err(pcbcraft_engine::CommandError::Unavailable(_)))));
+    assert!(matches!(pending.poll(frames + 1), Some(Err(pcbcraft_engine::CommandError::Unavailable(_)))));
     assert!(matches!(session.execute(sources::PREVIEW_ADOPTION, &params), Err(pcbcraft_engine::CommandError::Unavailable(_))));
     assert_eq!(session.inspect(), initial);
 }
@@ -912,13 +913,23 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     assert!(h.query_by_label("Choose folder…").is_none());
     assert!(!h.state().library_sources.busy());
     // The caption and command fallback follow the same row style and Escape behavior.
+    // This path is the `add_library` dialog that inspection reports. It is an action menu, so
+    // it names no dismiss target: Escape closes it and leaves the project as it was (#797).
+    let (revision, project) = (h.state().session.revision(), h.state().session.inspect());
     click(&mut h, "Sources menu");
     h.get_all_by_label("Add library").last().unwrap().click();
     h.run();
     h.get_by_label("Choose folder…");
+    let report = h.state().dialog_report().expect("the menu is reported while open");
+    assert_eq!((report.kind, report.dismiss.clone()), ("add_library", None));
+    let refusal = crate::dialog_report::Blocker::Dialog(report).message("view.fit");
+    assert!(refusal.contains("Press Escape to close the Add Library menu"), "{refusal}");
     h.key_press(egui::Key::Escape);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().dialog_report().is_none());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), project);
 }
 
 /// Read-only cameras own wheel and drag only over their canvas, remain independent,
@@ -1254,6 +1265,9 @@ fn collapsing_split_pane_cancels_pending_library_apply_without_publishing_on_res
     let lib_view = h.state().views.active.id();
     h.state_mut().split_editors(&ctx, true);
     let other = h.state().views.hosts[&h.state().views.main].layout.views().into_iter().find(|id| *id != lib_view).unwrap();
+    h.state_mut().activate_editor(&ctx, other);
+    h.state_mut().enter_workspace(&ctx, "schematic", Placement::Here).unwrap();
+    h.state_mut().finish_view_actions(&ctx);
     h.state_mut().activate_editor(&ctx, lib_view);
     h.run();
 
@@ -1383,7 +1397,7 @@ fn browser_editor_discovery_preview_and_apply_yield_across_frames_on_open_projec
         "reference_prefix": "U",
         "default_value": "IC",
         "terminals": terminals,
-        "units": [{"id": "A", "drawing": drawing, "pins": pins}]
+        "units": [{"id": "a", "drawing": drawing, "pins": pins}]
     });
     let pads: Vec<Value> = (1..=64)
         .map(|i| {
@@ -1391,7 +1405,7 @@ fn browser_editor_discovery_preview_and_apply_yield_across_frames_on_open_projec
                 "number": i.to_string(),
                 "center": {"x_nm": (i as i64) * 1_000_000, "y_nm": 0},
                 "width_nm": 400_000,
-                "height_nm": 800_000,
+                "height_nm": 400_000,
                 "rotation": 0,
                 "shape": "circle",
                 "copper": "component_side"
@@ -1528,9 +1542,9 @@ fn adoption_review_virtualizes_large_candidate_and_change_lists() {
     let template_component = project["components"][0].clone();
     let template_symbol = sheet["symbols"][0].clone();
     let prefix = template_component["reference"].as_str().unwrap().trim_end_matches(|c: char| c.is_ascii_digit()).to_owned();
+    let mut next_id = project["numeric_id_high_water"].as_u64().unwrap_or(100).max(100);
     let components = project["components"].as_array_mut().unwrap();
     let symbols = sheet["symbols"].as_array_mut().unwrap();
-    let mut next_id = project["numeric_id_high_water"].as_u64().unwrap_or(100).max(100);
     for ordinal in 2..=4096u64 {
         let comp_id = next_id;
         let sym_id = next_id + 1;
@@ -1770,22 +1784,80 @@ fn successful_workspace_switch_replaces_an_old_library_notice() {
 #[allow(clippy::unwrap_used)]
 fn delete_part_tooltip_names_the_refusal() {
     let (_temp, mut app, key) = crate::native_sources::items::tests::fixture();
-    assert_eq!(app.delete_part_refusal(true, true), None);
-    assert!(app.delete_part_refusal(false, true).unwrap().contains("Wait"));
-    assert!(app.delete_part_refusal(true, false).unwrap().contains("writable folder library"));
+    assert_eq!(app.delete_item_refusal(DeleteTool::Part, true, true), None);
+    assert!(app.delete_item_refusal(DeleteTool::Part, false, true).unwrap().contains("Wait"));
+    assert!(app.delete_item_refusal(DeleteTool::Part, true, false).unwrap().contains("writable folder library"));
     let record = app.session.libraries().item(&key).unwrap().part().unwrap();
     let id =
         app.library_editors.open_part(pcbcraft_engine::part_authoring::Record::Part((*record).clone()), true, Some("deletable-item".into())).unwrap();
-    assert!(app.delete_part_refusal(true, true).unwrap().contains("authoring tab"));
+    assert!(app.delete_item_refusal(DeleteTool::Part, true, true).unwrap().contains("authoring tab"));
     app.library_editors.close_part(id, false).unwrap();
-    assert_eq!(app.delete_part_refusal(true, true), None);
+    assert_eq!(app.delete_item_refusal(DeleteTool::Part, true, true), None);
     // Browse keeps its selection while an unrelated draft is shown in the pane.
     app.views.active.library.as_mut().unwrap().part_document = Some(u64::MAX);
-    assert!(app.delete_part_refusal(true, true).unwrap().contains("in Browse"));
+    assert!(app.delete_item_refusal(DeleteTool::Part, true, true).unwrap().contains("in Browse"));
     app.views.active.library.as_mut().unwrap().part_document = None;
-    assert_eq!(app.delete_part_refusal(true, true), None);
+    assert_eq!(app.delete_item_refusal(DeleteTool::Part, true, true), None);
     app.views.active.library.as_mut().unwrap().selected = None;
-    assert!(app.delete_part_refusal(true, true).unwrap().contains("symbols and footprints are kept"));
+    assert!(app.delete_item_refusal(DeleteTool::Part, true, true).unwrap().contains("symbols and footprints are kept"));
+}
+
+/// Delete symbol enables only for an idle, writable symbol selection in Browse with no open
+/// document or part draft using it, and its tooltips never repeat a Delete part tooltip (#707).
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn delete_symbol_tooltip_names_the_refusal() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    assert_eq!(app.delete_item_refusal(DeleteTool::Symbol, true, true), None);
+    assert!(app.delete_item_refusal(DeleteTool::Part, true, true).unwrap().contains("generic or orderable part"));
+    for (idle, editable) in [(false, true), (true, false)] {
+        let symbol = app.delete_item_refusal(DeleteTool::Symbol, idle, editable).unwrap();
+        assert!(symbol.starts_with("Delete symbol"), "{symbol}");
+        assert_ne!(Some(symbol), app.delete_item_refusal(DeleteTool::Part, idle, editable));
+    }
+    let reference = pcbcraft_engine::library::parts::Reference { library: key.library.clone(), id: key.id.clone(), revision: 1 };
+    let draft = app.library_editors.open_part(pcbcraft_engine::part_authoring::Record::new_part(Some(reference)).unwrap(), false, None).unwrap();
+    assert!(app.delete_item_refusal(DeleteTool::Symbol, true, true).unwrap().contains("part drafts"));
+    app.library_editors.close_part(draft, true).unwrap();
+    app.views.active.library.as_mut().unwrap().selected = None;
+    assert!(app.delete_item_refusal(DeleteTool::Symbol, true, true).unwrap().contains("Select a symbol"));
+}
+
+/// The New and Item ribbon tools still open what they did before the tools were addressed by
+/// group and index (#707). Library and Export open native file dialogs and are left out.
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn ribbon_new_and_item_tools_open_their_documents() {
+    let opened = |label: &str| {
+        let (_temp, app, _) = crate::native_sources::items::tests::symbol_fixture();
+        let mut h =
+            Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., 1000.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        h.get_by_label(label).click();
+        h.run();
+        let app = h.state();
+        let active = app.library_editors.active;
+        (
+            app.message.clone(),
+            active.and_then(|_| app.library_editors.active_kind()),
+            active.and_then(|id| app.library_editors.published_drawing(id)),
+            app.library_editors.parts.len(),
+        )
+    };
+    let (message, kind, _, _) = opened("New symbol");
+    assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Symbol)));
+    let (message, kind, _, _) = opened("New footprint");
+    assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Footprint)));
+    let (message, _, _, parts) = opened("New generic part");
+    assert_eq!((message, parts), (None, 1));
+    let (message, kind, published, _) = opened("Edit published item");
+    assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Symbol)));
+    assert!(published.is_some(), "Edit keeps the published identity");
+    let (message, kind, published, _) = opened("Edit a copy under a new identity");
+    assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Symbol)));
+    assert!(published.is_none(), "Edit copy starts a new identity");
 }
 
 /// Sources and catalog shortcuts use the same successful navigation boundary as the

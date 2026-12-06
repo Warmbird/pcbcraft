@@ -3,6 +3,8 @@ mod deletion;
 mod export;
 pub mod inventory;
 pub mod lifecycle;
+mod read_symbol;
+mod reference_images;
 mod updates;
 pub mod where_used;
 use super::parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference};
@@ -48,18 +50,7 @@ pub const PREVIEW_ADOPTION: &str = "library.preview_adoption";
 pub const APPLY_ADOPTION: &str = "library.apply_adoption";
 
 const ADOPTION_INSTANCES: Param =
-    Param { name: "instances", summary: "Unique part instance IDs from available revisions", required: true, kind: ParamKind::AdoptionIds };
-
-/// Canonical decimal u64: 1–19 digits, or a 20-digit prefix strictly below MAX, or MAX.
-pub(crate) fn adoption_ids_schema() -> Value {
-    let pattern = concat!(
-        "^component-([1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|",
-        "18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|",
-        "18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|",
-        "18446744073709550[0-9]{3}|18446744073709551[0-5][0-9]{2}|1844674407370955160[0-9]|1844674407370955161[0-4]|18446744073709551615)$"
-    );
-    json!({"type":"array","minItems":1,"maxItems":crate::MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":pattern}})
-}
+    Param { name: "instances", summary: "Unique part instance IDs from available revisions", required: true, kind: ParamKind::PartIds };
 
 /// List the current project's actual uses of one exact native item revision.
 pub const WHERE_USED: &str = "library.where_used";
@@ -67,6 +58,9 @@ pub const WHERE_USED: &str = "library.where_used";
 pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
+/// Read one symbol definition's pins, drawings and default fields from a loaded library record
+/// or a placed symbol's pinned definition, without editing the project.
+pub const READ_SYMBOL: &str = "library.read_symbol";
 /// Normalize typed quantity input into the canonical base-unit representation.
 pub const PARSE_QUANTITY: &str = "library.parse_quantity";
 /// Prepare validated native revision documents; only a host can confirm a durable publication.
@@ -113,6 +107,7 @@ fn same_symbol_header(a: &SymbolDefinition, b: &SymbolDefinition, compare_proven
         && a.behavior == b.behavior
         && a.defaults == b.defaults
         && a.category == b.category
+        && a.source == b.source
 }
 
 fn same_saved_terminal(a: &crate::schematic::PinDefinition, b: &crate::schematic::PinDefinition) -> bool {
@@ -210,86 +205,143 @@ pub(super) async fn same_saved_symbol_cooperative(a: &SymbolDefinition, b: &Symb
     true
 }
 
-/// Cooperative footprint comparison across pads, holes, graphics, artwork and silkscreen.
+async fn same_slice_cooperative<T: PartialEq>(a: &[T], b: &[T], pending: &mut usize, meter: &WorkMeter) -> bool {
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            return false;
+        }
+        *pending += 1;
+        if *pending >= 32 {
+            meter.charge(*pending).await;
+            *pending = 0;
+        }
+    }
+    true
+}
+
+/// Cooperative footprint comparison across all footprint fields.
 pub(super) async fn same_footprint_cooperative(a: &FootprintDefinition, b: &FootprintDefinition, meter: &WorkMeter) -> bool {
     if std::ptr::eq(a, b) {
         meter.charge(1).await;
         return true;
     }
     meter.charge(1).await;
-    if a.format != b.format
-        || a.library != b.library
-        || a.id != b.id
-        || a.revision != b.revision
-        || a.name != b.name
-        || a.license != b.license
-        || a.source != b.source
-        || a.reference != b.reference
-        || a.reference_offset != b.reference_offset
-        || a.orientation != b.orientation
-        || a.pads.len() != b.pads.len()
-        || a.non_plated_holes.len() != b.non_plated_holes.len()
-        || a.graphics.len() != b.graphics.len()
-        || a.artwork.len() != b.artwork.len()
-        || a.silkscreen.len() != b.silkscreen.len()
+    let FootprintDefinition {
+        format: af,
+        library: al,
+        id: ai,
+        revision: ar,
+        name: an,
+        license: ali,
+        source: aso,
+        pads: ap,
+        non_plated_holes: anh,
+        mechanical_slots: ams,
+        user_layers: aul,
+        layer_artwork: ala,
+        fields: afi,
+        process: apr,
+        net_ties: ant,
+        jumper_groups: ajg,
+        rule_areas: ara,
+        assets: aas,
+        imported_body_models: aibm,
+        reference_images: ari,
+        outline_cutouts: aoc,
+        outline_segments: aos,
+        graphics: ag,
+        artwork: aar,
+        silkscreen: asi,
+        reference: aref,
+        reference_offset: aro,
+        assembly_label: aal,
+        orientation: aor,
+    } = a;
+    let FootprintDefinition {
+        format: bf,
+        library: bl,
+        id: bi,
+        revision: br,
+        name: bn,
+        license: bli,
+        source: bso,
+        pads: bp,
+        non_plated_holes: bnh,
+        mechanical_slots: bms,
+        user_layers: bul,
+        layer_artwork: bla,
+        fields: bfi,
+        process: bpr,
+        net_ties: bnt,
+        jumper_groups: bjg,
+        rule_areas: bra,
+        assets: bas,
+        imported_body_models: bibm,
+        reference_images: bri,
+        outline_cutouts: boc,
+        outline_segments: bos,
+        graphics: bg,
+        artwork: bar,
+        silkscreen: bsi,
+        reference: bref,
+        reference_offset: bro,
+        assembly_label: bal,
+        orientation: bor,
+    } = b;
+    if af != bf
+        || al != bl
+        || ai != bi
+        || ar != br
+        || an != bn
+        || ali != bli
+        || aso != bso
+        || apr != bpr
+        || aref != bref
+        || aro != bro
+        || aal != bal
+        || aor != bor
+        || ap.len() != bp.len()
+        || anh.len() != bnh.len()
+        || ams.len() != bms.len()
+        || aul.len() != bul.len()
+        || ala.len() != bla.len()
+        || afi.len() != bfi.len()
+        || ant.len() != bnt.len()
+        || ajg.len() != bjg.len()
+        || ara.len() != bra.len()
+        || aas.len() != bas.len()
+        || aibm.len() != bibm.len()
+        || ari.len() != bri.len()
+        || aoc.len() != boc.len()
+        || aos.len() != bos.len()
+        || ag.len() != bg.len()
+        || aar.len() != bar.len()
+        || asi.len() != bsi.len()
     {
         return false;
     }
     let mut pending = 0usize;
-    for (x, y) in a.pads.iter().zip(&b.pads) {
-        if x != y {
-            return false;
-        }
-        pending += 1;
-        if pending >= 32 {
-            meter.charge(pending).await;
-            pending = 0;
-        }
-    }
-    for (x, y) in a.non_plated_holes.iter().zip(&b.non_plated_holes) {
-        if x != y {
-            return false;
-        }
-        pending += 1;
-        if pending >= 32 {
-            meter.charge(pending).await;
-            pending = 0;
-        }
-    }
-    for (x, y) in a.graphics.iter().zip(&b.graphics) {
-        if x != y {
-            return false;
-        }
-        pending += 1;
-        if pending >= 32 {
-            meter.charge(pending).await;
-            pending = 0;
-        }
-    }
-    for (x, y) in a.artwork.iter().zip(&b.artwork) {
-        if x != y {
-            return false;
-        }
-        pending += 1;
-        if pending >= 32 {
-            meter.charge(pending).await;
-            pending = 0;
-        }
-    }
-    for (x, y) in a.silkscreen.iter().zip(&b.silkscreen) {
-        if x != y {
-            return false;
-        }
-        pending += 1;
-        if pending >= 32 {
-            meter.charge(pending).await;
-            pending = 0;
-        }
-    }
-    if pending > 0 {
+    let equal = same_slice_cooperative(ap, bp, &mut pending, meter).await
+        && same_slice_cooperative(anh, bnh, &mut pending, meter).await
+        && same_slice_cooperative(ams, bms, &mut pending, meter).await
+        && same_slice_cooperative(aul, bul, &mut pending, meter).await
+        && same_slice_cooperative(ala, bla, &mut pending, meter).await
+        && same_slice_cooperative(afi, bfi, &mut pending, meter).await
+        && same_slice_cooperative(ant, bnt, &mut pending, meter).await
+        && same_slice_cooperative(ajg, bjg, &mut pending, meter).await
+        && same_slice_cooperative(ara, bra, &mut pending, meter).await
+        && same_slice_cooperative(aas, bas, &mut pending, meter).await
+        && same_slice_cooperative(aibm, bibm, &mut pending, meter).await
+        && same_slice_cooperative(ari, bri, &mut pending, meter).await
+        && same_slice_cooperative(aoc, boc, &mut pending, meter).await
+        && same_slice_cooperative(aos, bos, &mut pending, meter).await
+        && same_slice_cooperative(ag, bg, &mut pending, meter).await
+        && same_slice_cooperative(aar, bar, &mut pending, meter).await
+        && same_slice_cooperative(asi, bsi, &mut pending, meter).await;
+    if equal && pending > 0 {
         meter.charge(pending).await;
     }
-    true
+    equal
 }
 
 /// Cooperative part comparison without cloning; optionally ignores `name` and `revision` for adoption checks.
@@ -414,7 +466,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 16] = [
+pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -521,6 +573,22 @@ pub(crate) const COMMANDS: [Command; 16] = [
             Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition", summary: "Exact native part identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition_revision", summary: "Pinned part revision", required: true, kind: ParamKind::DefinitionRevision },
+        ],
+    },
+    Command {
+        id: READ_SYMBOL,
+        title: "Read symbol definition",
+        summary: "Return one symbol's pins, drawings and default fields in nanometres, by library record or placed symbol. No project edit.",
+        params: &[
+            Param { name: "library", summary: "Exact library identity; use with definition", required: false, kind: ParamKind::LibrarySource },
+            Param { name: "definition", summary: "Exact native symbol identity", required: false, kind: ParamKind::LibrarySource },
+            Param { name: "definition_revision", summary: "Exact symbol revision", required: false, kind: ParamKind::DefinitionRevision },
+            Param {
+                name: "symbol",
+                summary: "Placed symbol ID; reads the definition pinned in the project instead",
+                required: false,
+                kind: ParamKind::SymbolId,
+            },
         ],
     },
     Command {
@@ -868,8 +936,12 @@ pub struct NativeSource {
     items: Vec<Item>,
     assertions: Vec<(String, Arc<lifecycle::Assertion>)>,
     problems: Vec<String>,
+    /// Identities declared by item files that failed validation, with their file diagnostic,
+    /// so exact resolution can say why a revision is unavailable instead of only that it is.
+    rejected: Vec<(Key, String)>,
     /// The original text, kept so the whole library can be exported unchanged.
     documents: Documents,
+    reference_images: BTreeMap<String, Arc<[u8]>>,
 }
 impl NativeSource {
     /// Stable manifest identity, including for sources with no valid item documents.
@@ -905,7 +977,9 @@ impl NativeSource {
             items: Vec::new(),
             assertions: Vec::new(),
             problems: Vec::new(),
+            rejected: Vec::new(),
             documents: documents.clone(),
+            reference_images: BTreeMap::new(),
         };
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
             if path.starts_with("lifecycle-assertions/") {
@@ -918,10 +992,44 @@ impl NativeSource {
             }
             match source.parse_item(path, text) {
                 Ok(item) => source.items.push(item),
-                Err(error) => source.problems.push(format!("{path}: {error}")),
+                Err(error) => {
+                    let problem = format!("{path}: {error}");
+                    if let Some(key) = source.declared_key(path, text) {
+                        source.rejected.push((key, problem.clone()));
+                    }
+                    source.problems.push(problem);
+                }
             }
         }
         Ok(source)
+    }
+
+    /// Read the identity a refused item file declares, without validating anything else.
+    /// Returns `None` when the directory is not an item kind or the JSON lacks a string `id`
+    /// and a 32-bit `revision`. The manifest library is used, as for accepted items; a file
+    /// naming another library is never keyed under it.
+    fn declared_key(&self, path: &str, text: &str) -> Option<Key> {
+        let kind = match path.split_once('/')?.0 {
+            "symbols" => Kind::Symbol,
+            "footprints" => Kind::Footprint,
+            "categories" => Kind::Category,
+            "parts" => Kind::Part,
+            "manufacturer-parts" => Kind::ManufacturerPart,
+            "models" => Kind::Model,
+            _ => return None,
+        };
+        let value: Value = serde_json::from_str(text).ok()?;
+        if value.get("library").is_some_and(|library| library.as_str() != Some(self.library.as_str())) {
+            return None;
+        }
+        let id = value.get("id")?.as_str()?.to_owned();
+        let revision = u32::try_from(value.get("revision")?.as_u64()?).ok()?;
+        Some(Key { library: self.library.clone(), kind, id, revision })
+    }
+
+    /// The file diagnostic of a refused item file that declared exactly `key`, if any.
+    pub fn rejection(&self, key: &Key) -> Option<&str> {
+        self.rejected.iter().find(|(rejected, _)| rejected == key).map(|(_, problem)| problem.as_str())
     }
 
     /// Read a browser-uploadable bundle using the same bounded document loader as desktop folders.
@@ -1187,7 +1295,24 @@ impl Catalog {
         self.index
             .get(&key)
             .and_then(|(source, index)| self.sources.get(source).and_then(|source| source.items.get(*index)))
-            .ok_or_else(|| format!("Unavailable {kind:?} {}/{} r{}.", reference.library, reference.id, reference.revision))
+            .ok_or_else(|| self.unavailable_reason(&key))
+    }
+
+    /// Explain why an exact revision is not in the index. When an enabled, available source
+    /// holds a file that declared this identity but failed validation, the message carries that
+    /// file's diagnostic (for example a non-canonical quantity); otherwise it only names the
+    /// missing revision.
+    fn unavailable_reason(&self, key: &Key) -> String {
+        let missing = format!("Unavailable {:?} {}/{} r{}", key.kind, key.library, key.id, key.revision);
+        let reason = self
+            .sources
+            .iter()
+            .filter(|(id, _)| !self.unavailable.contains(*id) && !self.disabled_builtin.contains(*id))
+            .find_map(|(_, source)| source.rejection(key));
+        match reason {
+            Some(reason) => format!("{missing}: {reason}"),
+            None => format!("{missing}."),
+        }
     }
 
     /// Resolve a category and reject conflicting meanings for shared namespaced field identities.
@@ -1218,10 +1343,7 @@ impl Catalog {
     pub fn resolve_part(&self, reference: &Reference) -> Result<&ResolvedPart, String> {
         reference.validate()?;
         let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
-        let cache = self
-            .resolved_parts
-            .get(&key)
-            .ok_or_else(|| format!("Unavailable Part {}/{} r{}.", reference.library, reference.id, reference.revision))?;
+        let cache = self.resolved_parts.get(&key).ok_or_else(|| self.unavailable_reason(&key))?;
         cache.get_or_init(|| self.resolve_part_uncached(reference)).as_ref().map_err(Clone::clone)
     }
 
@@ -1337,7 +1459,9 @@ impl Catalog {
                 items: Vec::new(),
                 assertions: Vec::new(),
                 problems: vec![error],
+                rejected: Vec::new(),
                 documents: Documents::new(),
+                reference_images: BTreeMap::new(),
             });
             // Embedded registrations are bounded by this repository's delivery adapter.
             let source_id = format!("bundled-{id}");
@@ -1862,6 +1986,7 @@ impl Session {
                 };
                 self.libraries.resolve_part(&reference).map(|part| part.inspect()).map_err(CommandError::InvalidParams)
             }
+            READ_SYMBOL => self.read_symbol(params),
             SEARCH => {
                 let query = params["query"].as_str().unwrap_or_default().trim().to_lowercase();
                 let kind = params

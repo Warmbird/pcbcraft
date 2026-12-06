@@ -438,7 +438,7 @@ mod tests {
                        "change":{"reason":"other","note":note(i)}})
             })
             .collect();
-        let mut harness = Harness::builder().with_size(egui::vec2(1600., 900.)).build_ui_state(
+        let mut harness = Harness::builder().with_size(egui::vec2(1600., 900.)).with_context_setup(pcbcraft_chrome::install).build_ui_state(
             |ui, (report, page): &mut (Value, usize)| {
                 show_changes(ui, "library-adoption-preview-rows", report, page);
                 let _ = controls::button(ui, "Apply reviewed updates");

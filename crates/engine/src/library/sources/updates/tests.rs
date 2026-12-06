@@ -404,7 +404,16 @@ fn adoption_keeps_electrical_identity_and_unchanged_board_inputs() {
     assert_eq!(old_nets.unconnected, new_nets.unconnected);
     assert_eq!(report["revision"], preview["revision"].as_u64().unwrap() + 1);
     let adopted_bytes = encode_documents(after.clone()).unwrap();
-    let (general, _) = Session::prepare_change_from_snapshot(Some(&before), false, after.as_ref().clone(), crate::Project::reconcile_nets).unwrap();
+    let (general, _) = Session::prepare_change_from_snapshot(
+        Some(&before),
+        preview["revision"].as_u64().unwrap(),
+        false,
+        crate::board::relations::RelationStage::Outer,
+        after.as_ref().clone(),
+        crate::Project::reconcile_nets,
+        |_| Ok(()),
+    )
+    .unwrap();
     assert_eq!(encode_documents(Arc::new(general)).unwrap(), adopted_bytes);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
@@ -1137,8 +1146,8 @@ fn append_filler_symbols(project: &mut Project, template: &crate::SymbolDefiniti
         .max(components.keys().next_back().copied().unwrap_or(0))
         .max(placements.iter().map(|p| p.ordinal).max().unwrap_or(0))
         + 1;
-    let mut next_ref = components.values().map(|c| c.reference_number).max().unwrap_or(0) + 1;
-    for index in 0..count {
+    let base_ref = components.values().map(|c| c.reference_number).max().unwrap_or(0) + 1;
+    for (index, ref_num) in (base_ref..).enumerate().take(count) {
         let definition = Arc::new(crate::SymbolDefinition {
             provenance: template.provenance.clone(),
             library: "filler-lib".into(),
@@ -1149,6 +1158,7 @@ fn append_filler_symbols(project: &mut Project, template: &crate::SymbolDefiniti
             behavior: template.behavior.clone(),
             defaults: template.defaults.clone(),
             category: template.category.clone(),
+            source: template.source.clone(),
             reference_prefix: template.reference_prefix.clone(),
             value: template.value.clone(),
             pins: template.pins.clone(),
@@ -1157,8 +1167,6 @@ fn append_filler_symbols(project: &mut Project, template: &crate::SymbolDefiniti
         let comp_id = next_id;
         let sym_id = next_id + 1;
         next_id += 2;
-        let ref_num = next_ref;
-        next_ref += 1;
         let mut component = base_component.clone();
         component.definition = definition.clone();
         component.ordinal = comp_id;
@@ -1272,7 +1280,7 @@ fn large_polyline_symbol_json(id: &str, revision: u32, name: &str, polylines: us
         "reference_prefix": "U",
         "default_value": "BIG",
         "terminals": [{"id": "1", "name": "A", "electrical_type": "passive"}],
-        "units": [{"id": "A", "drawing": drawing, "pins": [{"terminal": "1", "at_nm": [0, 0]}]}]
+        "units": [{"id": "a", "drawing": drawing, "pins": [{"terminal": "1", "at_nm": [0, 0]}]}]
     })
 }
 
@@ -1369,7 +1377,7 @@ fn adoption_and_discovery_bound_and_cancel_cold_multipackage_part_and_large_symb
         "reference_prefix": "U",
         "default_value": "IC",
         "terminals": terminals,
-        "units": [{"id": "A", "drawing": drawing, "pins": pins}]
+        "units": [{"id": "a", "drawing": drawing, "pins": pins}]
     });
     let pads: Vec<Value> = (1..=64)
         .map(|i| {
@@ -1377,7 +1385,7 @@ fn adoption_and_discovery_bound_and_cancel_cold_multipackage_part_and_large_symb
                 "number": i.to_string(),
                 "center": {"x_nm": (i as i64) * 1_000_000, "y_nm": 0},
                 "width_nm": 400_000,
-                "height_nm": 800_000,
+                "height_nm": 400_000,
                 "rotation": 0,
                 "shape": "circle",
                 "copper": "component_side"
@@ -1446,7 +1454,8 @@ fn adoption_and_discovery_bound_and_cancel_cold_multipackage_part_and_large_symb
 
     docs_r1.insert("parts/wide-part-r2.json".into(), part_r2.to_string());
     let docs_r2 = docs_r1;
-    session.execute(LOAD, &json!({"source":"coop","documents":docs_r2})).unwrap();
+    let source_r2 = Arc::new(crate::library::sources::NativeSource::load(&docs_r2).unwrap());
+    session.install_library_source("coop", source_r2.clone()).unwrap();
     // Warm r1 so cooperative work immediately enters cold multi-package validation of r2.
     session.libraries().resolve_part(&r1_ref).unwrap();
     assert!(!session.libraries().part_is_cached(&r2_ref));
@@ -1483,7 +1492,7 @@ fn adoption_and_discovery_bound_and_cancel_cold_multipackage_part_and_large_symb
     assert_eq!(report["outdated_instances"], json!([instance]));
 
     // 2. Reload source so r2 is cold again; Preview yields mid-part and cancel leaves cache cold.
-    session.execute(LOAD, &json!({"source":"coop","documents":docs_r2})).unwrap();
+    session.install_library_source("coop", source_r2).unwrap();
     session.libraries().resolve_part(&r1_ref).unwrap();
     assert!(!session.libraries().part_is_cached(&r2_ref));
     let state = AdoptionState::capture(&session);
