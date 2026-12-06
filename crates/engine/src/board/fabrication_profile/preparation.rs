@@ -51,6 +51,7 @@ impl Session {
         Ok(ProfileJob {
             source: Source {
                 fill_authority: snapshot.fill_authority(),
+                fill_slot_stamp: None,
                 snapshot,
                 session: self.clearance_identity.clone(),
                 opening: self.history_root_revision(),
