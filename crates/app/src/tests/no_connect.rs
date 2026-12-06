@@ -1033,11 +1033,8 @@ fn erc_dialog_large_repaint_only_resolves_visible_pin_rows() {
     let first_lookups = ERC_ROW_COMPONENT_LOOKUPS.get();
     assert!((1..=32).contains(&first_lookups), "rendered a bounded visible slice, but resolved {first_lookups} pin rows");
     ERC_ROW_COMPONENT_LOOKUPS.set(0);
-    let t0 = std::time::Instant::now();
     h.step();
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let second_lookups = ERC_ROW_COMPONENT_LOOKUPS.get();
-    eprintln!("M6_ERC_DIALOG_REPAINT symbols=1024 first_lookups={first_lookups} second_lookups={second_lookups} elapsed_ms={elapsed_ms:.3}");
     assert_eq!(second_lookups, 0, "unchanged repaint reuses cached visible row labels");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }

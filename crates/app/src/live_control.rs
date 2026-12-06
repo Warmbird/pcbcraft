@@ -38,9 +38,10 @@ pub(crate) use connection_file::restrict_to_user;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long the copied-configuration endpoint waits for a design check, prepared copper edit,
-/// footprint revision or package completion. These run on a background worker while the window
-/// keeps responding, so they are not held to [`EDITOR_TIMEOUT`] (#794).
+/// How long the copied-configuration endpoint waits for a design check, electrical rules check,
+/// prepared copper edit, footprint revision, pair edit or package completion. These run on a
+/// background worker while the window keeps responding, so they are not held to
+/// [`EDITOR_TIMEOUT`] (#794).
 const DEFERRED_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 /// The `--wait` written into the copied configuration. It outlasts [`DEFERRED_JOB_TIMEOUT`] so the
 /// endpoint's typed expiry reply reaches the client before the client gives up.
@@ -386,7 +387,7 @@ fn check_pair_reply_size(reply: &Value) -> Result<(), Failure> {
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    is_design_check(body) || is_copper_job(body) || is_package_completion(body) || is_pair_job(body)
+    defer_erc(body) || is_design_check(body) || is_copper_job(body) || is_package_completion(body) || is_pair_job(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -1753,6 +1754,40 @@ mod tests {
         let other = json!({"method":"engine.execute","params":{"command":"project.rename","params":{"name":"x"}}});
         assert!(!is_deferred_job(&other));
         assert_eq!(waits.for_request(&other), waits.command);
+    }
+
+    /// `schematic.run_erc` runs on the ERC background worker and gets the deferred wait, whereas
+    /// `schematic.erc_report` reads the cached report immediately under the short command wait.
+    #[test]
+    fn erc_run_is_a_deferred_job() {
+        let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(30) };
+        let run = json!({"method": "engine.execute", "params": {"command": pcbcraft_engine::erc::RUN, "params": {}}});
+        assert!(defer_erc(&run));
+        assert!(is_deferred_job(&run));
+        assert_eq!(waits.for_request(&run), waits.deferred);
+
+        let report = json!({"method": "engine.execute", "params": {"command": pcbcraft_engine::erc::REPORT, "params": {}}});
+        assert!(!defer_erc(&report));
+        assert!(!is_deferred_job(&report));
+        assert_eq!(waits.for_request(&report), waits.command);
+    }
+
+    /// An expired live `schematic.run_erc` request gets a typed `cancelled` reply with
+    /// `details.wait_s` and cannot publish after its deadline.
+    #[test]
+    fn expired_live_erc_run_gets_a_typed_reply() -> io::Result<()> {
+        let waits = Waits { command: Duration::from_millis(200), deferred: Duration::from_secs(1) };
+        let endpoint = LiveControl::start_with_waits(&egui::Context::default(), waits)?;
+        let run = json!({"method": "engine.execute", "params": {"command": pcbcraft_engine::erc::RUN, "params": {}}});
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, run, Duration::from_secs(10))?;
+        let request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let reply = client.receive(4096)?.expect("an expired ERC run must get a reply");
+        assert_eq!(reply["code"], "cancelled");
+        assert_eq!(reply["details"]["wait_s"], 1);
+        assert!(reply["error"].as_str().unwrap().contains(pcbcraft_engine::erc::RUN));
+        assert!(request.expired());
+        assert!(!request.authority.grant_commit(request.deadline + Duration::from_secs(60)), "an expired ERC run must not publish");
+        Ok(())
     }
 
     /// An expired deferred job gets a typed `cancelled` reply; an expired ordinary request, which

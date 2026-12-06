@@ -792,44 +792,31 @@ fn erc_large_schematic_scale_timings() {
     use std::{
         future::Future,
         task::{Context, Poll, Waker},
-        time::Instant,
     };
 
-    let measure = |label: &str, session: &Session| {
+    let measure = |session: &Session| {
         let input = session.prepare_erc(&json!({})).unwrap();
         let mut fut = std::pin::pin!(input.compute());
         let mut cx = Context::from_waker(Waker::noop());
-        let mut batches_us = Vec::new();
-        let start = Instant::now();
+        let mut batches = 0usize;
         let prepared = loop {
-            let t0 = Instant::now();
             let poll = fut.as_mut().poll(&mut cx);
-            batches_us.push(t0.elapsed().as_micros());
+            batches += 1;
             if let Poll::Ready(prepared) = poll {
                 break prepared;
             }
         };
-        let total_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let max_batch_ms = batches_us.iter().copied().max().unwrap_or(0) as f64 / 1000.0;
-        batches_us.sort_unstable();
-        let p95_idx = ((batches_us.len().saturating_sub(1)) * 95) / 100;
-        let p95_batch_ms = batches_us.get(p95_idx).copied().unwrap_or(0) as f64 / 1000.0;
-        eprintln!(
-            "M6_ERC_BENCH case={label} total_ms={total_ms:.3} batches={} max_batch_ms={max_batch_ms:.3} p95_batch_ms={p95_batch_ms:.3} findings={}",
-            batches_us.len(),
-            prepared.report.total_findings,
-        );
-        (prepared, batches_us.len())
+        (prepared, batches)
     };
 
     let labeled = scaled_labeled_project(4, 1, true, false);
     assert_eq!(labeled.project().unwrap().components().count(), 1024);
     assert!(labeled.project().unwrap().named_graph.get().is_none());
-    let (cold_1k, cold_1k_batches) = measure("1024_labeled_4sheets_cold", &labeled);
+    let (cold_1k, cold_1k_batches) = measure(&labeled);
     assert!(cold_1k_batches > 10);
     // Warm the project's named_graph cache and measure warm batched ERC.
     let _ = labeled.project().unwrap().borrowed_electrical_connectivity();
-    let (warm_1k, warm_1k_batches) = measure("1024_labeled_4sheets_warm", &labeled);
+    let (warm_1k, warm_1k_batches) = measure(&labeled);
     assert!(warm_1k_batches > 10);
     assert_eq!(serde_json::to_value(&cold_1k.report).unwrap(), serde_json::to_value(&warm_1k.report).unwrap());
 
@@ -843,19 +830,19 @@ fn erc_large_schematic_scale_timings() {
         names.extend(project.for_sheet(sheet.target).unwrap().net_labels().iter().map(|label| label.name.clone()));
     }
     assert_eq!(names.len(), 1024, "every label must carry its own net name");
-    let (cold_distinct, cold_distinct_batches) = measure("1024_labels_1024_nets_4sheets_cold", &distinct);
+    let (cold_distinct, cold_distinct_batches) = measure(&distinct);
     assert!(cold_distinct_batches > 10);
     let _ = distinct.project().unwrap().borrowed_electrical_connectivity();
-    let (warm_distinct, _) = measure("1024_labels_1024_nets_4sheets_warm", &distinct);
+    let (warm_distinct, _) = measure(&distinct);
     assert_eq!(serde_json::to_value(&cold_distinct.report).unwrap(), serde_json::to_value(&warm_distinct.report).unwrap());
 
     let large = scaled_labeled_project(4, 4, false, false);
     assert_eq!(large.project().unwrap().components().count(), 4096);
     assert!(large.project().unwrap().named_graph.get().is_none());
-    let (cold_4k, cold_4k_batches) = measure("4096_symbols_4sheets_cold", &large);
+    let (cold_4k, cold_4k_batches) = measure(&large);
     assert!(cold_4k_batches > 10);
     let _ = large.project().unwrap().borrowed_electrical_connectivity();
-    let (warm_4k, warm_4k_batches) = measure("4096_symbols_4sheets_warm", &large);
+    let (warm_4k, warm_4k_batches) = measure(&large);
     assert!(warm_4k_batches > 10);
     assert_eq!(serde_json::to_value(&cold_4k.report).unwrap(), serde_json::to_value(&warm_4k.report).unwrap());
 }
