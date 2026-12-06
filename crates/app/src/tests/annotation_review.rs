@@ -70,6 +70,18 @@ fn open(h: &mut Harness<'_, PcbApp>) {
     h.get_by_label("Annotate Schematic");
 }
 
+/// Scroll a review text field into view, focus it by clicking, replace its contents and settle.
+fn replace_text_field(h: &mut Harness<'_, PcbApp>, label: &str, text: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.key_press(Key::Backspace);
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).type_text(text);
+    h.run();
+}
+
 /// Opening previews the whole project without an edit; the scope switch re-previews one
 /// sheet. Apply renames every proposal as one edit and one Undo restores all designators.
 #[test]
@@ -291,19 +303,11 @@ fn annotate_options_renumber_and_sheet_numbering_apply_as_one_undo_step() {
     click(&mut h, "Sheet numbering");
     let start_label = format!("Start number for {}", sheets.other);
     let suffix_label = format!("Designator suffix for {}", sheets.other);
-    h.get_by_label(&start_label).click();
-    h.run();
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num3);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
-    h.run();
+    replace_text_field(&mut h, &start_label, "300");
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
     h.get_by_label("Settings changed. Preview again before annotating.");
 
-    h.get_by_label(&suffix_label).click();
-    h.run();
-    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::B);
-    h.run();
+    replace_text_field(&mut h, &suffix_label, "B");
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
 
     click(&mut h, "Preview again");
@@ -329,20 +333,13 @@ fn annotate_invalid_start_and_start_collision_block_apply() {
     open(&mut h);
     click(&mut h, "Sheet numbering");
     let start_label = format!("Start number for {}", sheets.shown);
-    h.get_by_label(&start_label).click();
-    h.run();
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
-    h.run();
+    replace_text_field(&mut h, &start_label, "0");
     click(&mut h, "Preview again");
     h.get_by_label(&format!("Enter a positive whole-number start for {}.", sheets.shown));
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
 
     // Replacing 0 with 1 collides with kept R1 on the shown sheet while renumber is off.
-    h.get_by_label(&start_label).click();
-    h.run();
-    h.key_press(Key::Backspace);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num1);
-    h.run();
+    replace_text_field(&mut h, &start_label, "1");
     click(&mut h, "Preview again");
     h.get_by_label(&format!("{}: the requested start would use R1, which is already reserved.", sheets.shown));
     h.get_by_label("Fix the errors listed below before annotating.");
@@ -383,13 +380,8 @@ fn annotation_dialog_saves_ranges_and_protects_the_unsaved_draft() {
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
     click(&mut h, "Close");
     click(&mut h, "Keep editing");
-    for (label, keys) in [("First number", [Key::Num1, Key::Num0, Key::Num0]), ("Last number", [Key::Num1, Key::Num9, Key::Num9])] {
-        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).click();
-        h.run();
-        for key in keys {
-            h.key_press_modifiers(egui::Modifiers::NONE, key);
-        }
-        h.run();
+    for (label, value) in [("First number", "100"), ("Last number", "199")] {
+        replace_text_field(&mut h, label, value);
     }
     click(&mut h, "Save sheet ranges");
     assert_eq!(h.state().session.revision(), revision + 1);
@@ -504,10 +496,7 @@ fn board_annotation_cancel_protects_board_options() {
                 h.run();
                 click(&mut h, "Bottom only");
             }
-            "prefix" => {
-                h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Prefix starts (e.g. R=100, C=200)").type_text("R=100");
-                h.run();
-            }
+            "prefix" => replace_text_field(&mut h, "Prefix starts (e.g. R=100, C=200)", "R=100"),
             _ => click(&mut h, "Renumber all unlocked part instances"),
         }
         click(&mut h, "Close");
@@ -529,8 +518,7 @@ fn board_annotation_dialog_closes_edited_options_after_project_change() {
         h.state_mut().start_new_project_in(Workspace::Board);
         h.run();
         open_board_annotation(&mut h);
-        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Prefix starts (e.g. R=100, C=200)").type_text("R=100");
-        h.run();
+        replace_text_field(&mut h, "Prefix starts (e.g. R=100, C=200)", "R=100");
         if trigger_confirm {
             click(&mut h, "Close");
             h.get_by_label("Discard annotation");
