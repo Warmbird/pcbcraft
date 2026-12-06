@@ -4,14 +4,14 @@ use super::{
 };
 use crate::board::{
     arc::{ArcTrack, Direction, SET_ARCS},
-    padstack::{PadStack, SET_PAD_PROPERTIES},
+    padstack::{LayerFeature, SET_PAD_PROPERTIES},
     teardrop::{Length as TeardropLength, Parameters as TeardropParameters, Record as TeardropRecord},
     track::tests::{copper_layers, route, routed_fixture, view},
     via_nets::SET_VIA_NET,
 };
 use crate::{
-    ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL,
-    SET_FOOTPRINT_TRANSFORM, SessionScope, nets::NetAddress, persistence::encode_documents, schematic::GRID_NM,
+    APPLY_UPDATE, ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL,
+    PREVIEW_UPDATE, SET_FOOTPRINT_TRANSFORM, SessionScope, nets::NetAddress, persistence::encode_documents, schematic::GRID_NM,
 };
 use std::{cell::Cell, sync::Arc};
 
@@ -281,6 +281,12 @@ fn header(session: &mut Session, index: i64, x_nm: i64, y_nm: i64) -> (String, S
         "definition_revision":1,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"},"expected_revision":session.revision()}),
         )
         .unwrap();
+    if session.project().unwrap().board.baseline.is_some() {
+        let preview = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision()})).unwrap();
+        session
+            .apply(APPLY_UPDATE, &json!({"plan_token":preview["board_update_preview"]["plan_token"],"expected_revision":session.revision()}))
+            .unwrap();
+    }
     session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x_nm,"y_nm":y_nm,"expected_revision":session.revision()})).unwrap();
     (symbol, view(session).footprint_ids().last().unwrap())
 }
@@ -462,7 +468,7 @@ fn target_for_member(session: &Session, member: usize) -> Value {
     for row in project.inspect_net_registry().unwrap()["nets"].as_array().unwrap() {
         let target = json!({"kind": "derived", "anchor": row["anchor"]});
         if let Ok((promoted, address)) = project.with_via_target(&target)
-            && promoted.board_intent_memberships().ids.get(&address.net) == Some(&member)
+            && promoted.accepted_net_memberships().ids.get(&address.net) == Some(&member)
         {
             return target;
         }
@@ -559,53 +565,101 @@ fn unroute_part_readonly_session_refuses_without_mutation() {
     assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
 }
 
-/// Layer-specific plated pads (padstacks) and per-instance pad overrides are refused cleanly
-/// in preview, apply, and resumable preparation with snapshot, revision, and Undo unchanged.
+/// Per-instance pad overrides and omitted-land plated barrels follow resolved per-layer
+/// copper in preview, apply, and resumable preparation with exact Undo restoration.
 #[test]
-fn unroute_part_refuses_padstacks_and_pad_overrides_without_edit() {
-    // Per-instance pad override through the shared pad-properties command.
-    let TwoNets { mut session, mut args, .. } = two_nets();
+fn unroute_part_supports_pad_overrides_and_omitted_land_barrels() {
+    // Subcase A: per-instance pad override on the selected footprint.
+    let TwoNets { mut session, mut args, tee_net, second_net, trunk, arm, branch_via, junction_via, isolated_via, second } = two_nets();
     let fp = args["footprint"].as_str().unwrap().to_owned();
     let mut props = view(&session).pad_properties(&fp, "1").unwrap().default.clone();
     props.width_nm += 100_000;
     session.apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"1","properties":props,"expected_revision":session.revision()})).unwrap();
-    let before = session.snapshot().unwrap();
-    let before_docs = encode_documents(before.clone()).unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
     let revision = session.revision();
-    let undo_len = session.undo.len();
     args["expected_revision"] = json!(revision);
-    for dry_run in [true, false] {
-        args["dry_run"] = json!(dry_run);
-        let err = session.execute(UNROUTE_PART, &args).unwrap_err();
-        assert!(matches!(err, CommandError::Unavailable(_)) && err.to_string().contains("layer-specific plated pads"), "{err:?}");
-    }
+    args["dry_run"] = json!(true);
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    let groups = preview["removed_by_net"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    let group = |net| groups.iter().find(|group| group["net"] == json!(net)).unwrap();
+    assert_eq!(group(tee_net), &json!({"net":tee_net,"name":"ACCEPTED","tracks":[arm],"vias":[branch_via]}));
+    assert_eq!(group(second_net)["tracks"], json!(second));
+    assert_eq!(group(second_net)["vias"], json!([]));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     let mut job = session.prepare_copper_edit(UNROUTE_PART, &args).unwrap();
     while !job.step(64) {}
-    let err = job.take_result().err().unwrap();
-    assert!(matches!(err, CommandError::Unavailable(_)) && err.to_string().contains("layer-specific plated pads"), "{err:?}");
-    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-    assert_eq!(session.revision(), revision);
-    assert_eq!(session.undo.len(), undo_len);
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_docs);
+    let (_, prepared_report) = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
+    assert_eq!(prepared_report.unwrap()["removed_by_net"], preview["removed_by_net"]);
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(session.revision(), revision + 1);
+    assert_eq!(view(&session).tracks().iter().map(|t| t.id).collect::<Vec<_>>(), [trunk]);
+    assert_eq!(view(&session).vias().iter().map(|v| v.id).collect::<BTreeSet<_>>(), BTreeSet::from([junction_via, isolated_via]));
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 
-    // Pinned footprint definition carrying a padstack.
-    let TwoNets { mut session, mut args, .. } = two_nets();
-    let mut project = session.snapshot().unwrap().as_ref().clone();
-    let board = Arc::make_mut(&mut project.board);
-    let definition = Arc::make_mut(board.definitions.values_mut().next().unwrap());
-    definition.pads[0].pad_stack = Some(Box::new(PadStack::default()));
-    session.open_snapshot(Arc::new(project));
-    let before = session.snapshot().unwrap();
-    let revision = session.revision();
-    args["expected_revision"] = json!(revision);
-    for dry_run in [true, false] {
-        args["dry_run"] = json!(dry_run);
-        let err = session.execute(UNROUTE_PART, &args).unwrap_err();
-        assert!(matches!(err, CommandError::Unavailable(_)) && err.to_string().contains("layer-specific plated pads"), "{err:?}");
+    // Subcase B: omitted copper land on one layer of a retained plated pad still bridges
+    // Front and Back at that junction through its plated barrel.
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    let headers: Vec<_> = [(-20_000_000, 0), (0, 0), (20_000_000, 0), (0, -30_000_000)]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (x, y))| header(&mut session, index as i64, x, y))
+        .collect();
+    let board = view(&session).target.board;
+    session
+        .apply(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"board":board,"footprint":headers[3].1,"x_nm":0,"y_nm":-30_000_000,"rotation":180,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let mut props = view(&session).pad_properties(&headers[1].1, "1").unwrap().effective.clone();
+    props.adopt_legacy_stack();
+    props.pad_stack.as_mut().unwrap().copper[0].feature = LayerFeature::Omitted;
+    session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":headers[1].1,"pad":"1","properties":props,"expected_revision":session.revision()}))
+        .unwrap();
+    for other in [0, 2, 3] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":headers[1].0,"terminal":"1"},"to":{"symbol":headers[other].0,"terminal":"1"},
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
     }
-    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-    assert_eq!(session.revision(), revision);
-    assert!(session.undo.is_empty());
+    session.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let layers = copper_layers(&session);
+    assert!(view(&session).footprint(&headers[1].1).unwrap().pads.iter().find(|p| p.number == "1").unwrap().copper_land_on(layers[1]).is_none());
+    let pin = |index: usize| view(&session).footprint(&headers[index].1).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap().center;
+    let [a, junction, b, selected] = [0, 1, 2, 3].map(pin);
+    route(&mut session, layers[0], &[a, junction]).unwrap();
+    route(&mut session, layers[1], &[junction, b]).unwrap();
+    let retained = view(&session).tracks().to_vec();
+    for layer in layers {
+        route(&mut session, layer, &[selected, junction]).unwrap();
+    }
+    assert!(view(&session).ratsnest().unwrap().lines.is_empty());
+    let arms: Vec<_> = view(&session).tracks().iter().filter(|track| !retained.contains(track)).map(|track| track.id).collect();
+    assert_eq!(arms.len(), 2);
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut args = json!({"board":board,"footprint":headers[3].1,"expected_revision":session.revision(),"dry_run":true});
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    let groups = preview["removed_by_net"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["tracks"], json!(arms));
+    assert_eq!(groups[0]["vias"], json!([]));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(view(&session).tracks(), retained);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// A Back-layer arm tapping a retained Front trunk through an automatic via is removed

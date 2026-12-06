@@ -38,9 +38,27 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let mut candidate = None;
     if !report.is_empty() {
-        let tracks: Vec<_> = report.iter().flat_map(|net| net.tracks.iter().copied()).collect();
-        let vias: Vec<_> = report.iter().flat_map(|net| net.vias.iter().copied()).collect();
+        let mut tracks = Vec::new();
+        let mut vias = Vec::new();
+        for group in &report {
+            yield_unit().await;
+            for &id in &group.tracks {
+                yield_unit().await;
+                tracks.push(id);
+            }
+            for &id in &group.vias {
+                yield_unit().await;
+                vias.push(id);
+            }
+        }
         candidate = delete_candidate(project, &tracks, &vias).await?;
+    }
+    if let Some(candidate) = &candidate
+        && super::has_placed_net_ties(candidate)
+    {
+        let view = candidate.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let geometry = crate::board::clearance::BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+        super::validate_tie_contacts(project, target, &geometry, &BTreeSet::new(), &BTreeSet::new())?;
     }
     Ok((candidate.filter(|_| !dry_run), json!({"dry_run":dry_run,"footprint":footprint,"removed_by_net":report})))
 }
@@ -49,12 +67,13 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
 /// reached from the part's assigned pads. An overlapping land or conflicting intent
 /// makes an island ambiguous; leave that island alone without blocking other nets.
 async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, CommandError> {
-    let lands = project_lands(view, "Unroute part does not yet support layer-specific plated pads.").await?;
+    let lands = project_lands(view).await?;
     let (tracks, vias) = (view.tracks(), view.vias());
     if tracks.is_empty() && vias.is_empty() {
         return Ok(Vec::new());
     }
     let project = view.project();
+    let local = &project.board.local_nets;
     let accepted = if let Some(baseline) = &project.board.baseline {
         let mut index = BTreeMap::new();
         for (net_index, net) in baseline.nets.iter().enumerate() {
@@ -81,24 +100,36 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, C
     let mut membership = Vec::with_capacity(lands.len() + tracks.len() + vias.len());
     for land in &lands {
         plan_unit().await;
-        let net = super::super::super::Pad::parse(&land.key.0, &land.key.1).and_then(|pad| project.board.component_pin_for(pad)).and_then(
-            |(component, terminal)| {
-                if let Some(accepted) = &accepted {
-                    accepted.get(&(component, terminal)).copied()
-                } else {
-                    graph?.net_index_for(project.component_terminal(component, terminal)?)
-                }
-            },
-        );
+        let net = super::super::super::Pad::parse(&land.key.0, &land.key.1)
+            .and_then(|pad| {
+                local.pad(pad).map(|(member, _)| member).or_else(|| {
+                    project.board.component_pin_for(pad).and_then(|(component, terminal)| {
+                        if let Some(accepted) = &accepted {
+                            accepted.get(&(component, terminal)).copied()
+                        } else {
+                            graph?.net_index_for(project.component_terminal(component, terminal)?)
+                        }
+                    })
+                })
+            })
+            .or(land.role_membership);
         membership.push(net);
     }
-    membership.resize(lands.len() + tracks.len(), None);
+    if local.is_empty() {
+        membership.resize(lands.len() + tracks.len(), None);
+    } else {
+        for track in tracks {
+            plan_unit().await;
+            membership.push(local.copper(track.id));
+        }
+    }
     for via in vias {
         plan_unit().await;
-        let net = via
-            .net_assignment
-            .filter(|&address| project.via_net_state(address) == "active")
-            .and_then(|address| intent.ids.get(&address.net).copied());
+        let net = if let Some(address) = via.net_assignment {
+            (project.via_net_state(address) == "active").then(|| intent.ids.get(&address.net).copied()).flatten()
+        } else {
+            local.copper(via.id)
+        };
         membership.push(net);
     }
     let pads = lands.len();
@@ -136,9 +167,9 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, C
     let no_removals = vec![false; nodes];
     let mut protected = vec![false; nodes];
     let mut report = BTreeMap::new();
-    for root in (0..pads).filter(|&node| selected(node)) {
+    for root in 0..pads {
         yield_unit().await;
-        if seen.get_mut(root).map(|seen| std::mem::replace(seen, true)) != Some(false) {
+        if !selected(root) || seen.get_mut(root).map(|seen| std::mem::replace(seen, true)) != Some(false) {
             continue;
         }
         let mut island = contacts.walk_from(vec![root], |_, node| seen.get_mut(node).is_some_and(|seen| !std::mem::replace(seen, true))).await;
@@ -164,8 +195,13 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, C
             continue;
         }
         let mut cut = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
-        let survivors =
-            island.iter().copied().filter(|node| !cut.contains(node) && (protected.get(*node) == Some(&true) || !selected(*node))).collect();
+        let mut survivors = Vec::new();
+        for &node in &island {
+            yield_unit().await;
+            if !cut.contains(&node) && (protected.get(node) == Some(&true) || !selected(node)) {
+                survivors.push(node);
+            }
+        }
         // Automatic vias on an arm can still be attached to copper that stays, even
         // indirectly through another via. Only delete vias that lose those contacts.
         contacts.walk_from(survivors, |_, via| via >= via_start && cut.remove(&via)).await;
@@ -173,7 +209,7 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, C
             yield_unit().await;
             let group = report.entry(net).or_insert_with(|| NetRemoval {
                 net,
-                name: intent.names.get(&net).cloned().or_else(|| {
+                name: local.name(net).map(str::to_owned).or_else(|| intent.names.get(&net).cloned()).or_else(|| {
                     if let Some(baseline) = &project.board.baseline {
                         baseline.net_name(net)
                     } else {
@@ -189,21 +225,21 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, C
             }
         }
     }
-    Ok(report
-        .into_values()
-        .map(|mut group| {
-            group.tracks.sort_unstable();
-            group.vias.sort_unstable();
-            group
-        })
-        .collect())
+    let mut groups = Vec::with_capacity(report.len());
+    for mut group in report.into_values() {
+        yield_unit().await;
+        group.tracks.sort_unstable();
+        group.vias.sort_unstable();
+        groups.push(group);
+    }
+    Ok(groups)
 }
 
 /// Strict pad overlap on a shared layer makes membership ambiguous, so the island is left alone.
 async fn overlaps_pad(contacts: &Contacts, island: &[usize], pads: usize) -> bool {
-    for &node in island.iter().filter(|&&node| node < pads) {
+    for &node in island {
         yield_unit().await;
-        if !contacts.contacts(node, true).await.is_empty() {
+        if node < pads && !contacts.contacts(node, true).await.is_empty() {
             return true;
         }
     }
@@ -222,13 +258,21 @@ async fn reserve_paths(
     parent: &mut [Option<usize>],
     protected: &mut [bool],
 ) -> bool {
-    let mut anchors = island.iter().copied().filter(|&node| anchor(node));
-    let Some(root) = anchors.next() else { return true };
+    let mut anchors = Vec::new();
+    for &node in island {
+        yield_unit().await;
+        if anchor(node) {
+            anchors.push(node);
+        }
+    }
+    let Some(&root) = anchors.first() else { return true };
     let Some(mark) = protected.get_mut(root) else { return false };
     *mark = true;
-    let Some(first) = anchors.next() else { return true };
+    if anchors.len() < 2 {
+        return true;
+    }
     contacts.walk(root, no_removals, parent).await;
-    for mut node in std::iter::once(first).chain(anchors) {
+    for mut node in anchors.into_iter().skip(1) {
         loop {
             match protected.get(node) {
                 Some(true) => break,
@@ -260,8 +304,13 @@ async fn exclusive_arms(
 ) -> BTreeSet<usize> {
     let pads = lands.len();
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
-    let via = |node: usize| node.checked_sub(pads + tracks.len()).and_then(|index| vias.get(index));
-    let mut candidates: BTreeSet<_> = island.iter().copied().filter(|&node| protected.get(node) == Some(&false)).collect();
+    let mut candidates = BTreeSet::new();
+    for &node in island {
+        yield_unit().await;
+        if protected.get(node) == Some(&false) {
+            candidates.insert(node);
+        }
+    }
     let mut cut = BTreeSet::new();
     while let Some(root) = candidates.pop_first() {
         yield_unit().await;
@@ -275,11 +324,33 @@ async fn exclusive_arms(
             })
             .await;
         let needs_junction = boundary.len() > 1 || boundary.first_key_value().is_some_and(|(&node, _)| track(node).is_some());
-        if needs_junction && !one_junction(lands, tracks, vias, &boundary).await {
+        if needs_junction && !one_junction(contacts, lands, tracks, vias, &boundary).await {
             continue;
         }
-        if branch.iter().copied().any(&selected) || boundary.keys().copied().any(&selected) {
-            cut.extend(branch.into_iter().filter(|&node| node >= pads));
+        let mut touches_selected = false;
+        for &node in &branch {
+            yield_unit().await;
+            if selected(node) {
+                touches_selected = true;
+                break;
+            }
+        }
+        if !touches_selected {
+            for &node in boundary.keys() {
+                yield_unit().await;
+                if selected(node) {
+                    touches_selected = true;
+                    break;
+                }
+            }
+        }
+        if touches_selected {
+            for node in branch {
+                yield_unit().await;
+                if node >= pads {
+                    cut.insert(node);
+                }
+            }
         }
     }
     cut
@@ -287,7 +358,7 @@ async fn exclusive_arms(
 
 /// Certify every boundary edge at one centerline/center site. Adjacency alone is
 /// insufficient: adjacent retained items can still be contacted at different sites.
-async fn one_junction(lands: &[Land], tracks: &[Track], vias: &[Via], boundary: &BTreeMap<usize, Vec<usize>>) -> bool {
+async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], vias: &[Via], boundary: &BTreeMap<usize, Vec<usize>>) -> bool {
     let track = |node: usize| node.checked_sub(lands.len()).and_then(|index| tracks.get(index));
     let via = |node: usize| node.checked_sub(lands.len() + tracks.len()).and_then(|index| vias.get(index));
     let mut site = None;
@@ -296,22 +367,41 @@ async fn one_junction(lands: &[Land], tracks: &[Track], vias: &[Via], boundary: 
     let mut retained_plated_layers = BTreeSet::new();
     let mut retained_via = false;
     for (&node, hits) in boundary {
+        yield_unit().await;
         let trunk = track(node);
         let pad = lands.get(node);
         let junction = via(node);
         let center = pad.map(|land| land.center).or_else(|| junction.map(|via| via.at));
         retained_via |= junction.is_some();
-        if let Some(here) = pad.map(|land| land.layers.as_slice()).or_else(|| trunk.map(|track| std::slice::from_ref(&track.layer))) {
-            retained_layers.insert(here);
-            // A projected pad with multiple resolved layers transports copper between them.
-            if pad.is_some() && here.len() > 1 {
-                retained_plated_layers.insert(here);
+        let here = if pad.is_some() {
+            let mut pad_layers = Vec::new();
+            for other in contacts.pad_nodes(node) {
+                yield_unit().await;
+                if let Some(land) = lands.get(other) {
+                    for &layer in &land.layers {
+                        if !pad_layers.contains(&layer) {
+                            pad_layers.push(layer);
+                        }
+                    }
+                }
             }
+            pad_layers.sort_unstable();
+            Some(pad_layers)
+        } else {
+            trunk.map(|track| vec![track.layer])
+        };
+        if let Some(here) = here {
             if let Some(common) = &mut layers {
                 common.retain(|layer| here.contains(layer));
             } else {
-                layers = Some(here.to_vec());
+                layers = Some(here.clone());
             }
+            // A projected pad with multiple resolved layers (including split-layer lands and
+            // omitted-land barrels of the same physical pad) transports copper between them.
+            if pad.is_some() && here.len() > 1 {
+                retained_plated_layers.insert(here.clone());
+            }
+            retained_layers.insert(here);
         }
         for &hit in hits {
             yield_unit().await;
