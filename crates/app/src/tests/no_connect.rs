@@ -1812,11 +1812,12 @@ fn erc_dialog_run_and_rerun_schedule_repaints_while_running() {
     app.run_erc(&ctx);
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400., 900.));
     for pass in 0..2 {
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             if let Dialog::NoConnects(inspection) = std::mem::replace(&mut app.dialog, Dialog::None) {
                 app.show_erc_report(ui.ctx(), inspection, None);
             }
         });
+        output.textures_delta.clear();
         assert!(
             output.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= Duration::from_millis(8),
             "show_erc_report pass {pass} must schedule a repaint while running even without poll_erc"

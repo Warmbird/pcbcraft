@@ -380,7 +380,6 @@ mod native {
     mod tests {
         use super::*;
         use crate::live_control::{ErcRequest, LiveControl, Request, RequestAuthority};
-        use pcbcraft_engine::Session;
         use serde_json::json;
         use std::{
             pin::Pin,
@@ -454,9 +453,7 @@ mod native {
                 .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}))
                 .unwrap();
             let snapshot = app.session.snapshot().unwrap();
-            let mut headless = Session::default();
-            headless.open_snapshot(snapshot.clone());
-            let expected = headless.execute(erc::RUN, &json!({})).unwrap();
+            let expected = serde_json::to_value(erc::run(&snapshot, app.session.revision())).unwrap();
 
             // 1. Real end-to-end desktop worker run publishes the exact same report as headless.
             let input = app.session.prepare_erc(&json!({})).unwrap();
@@ -472,7 +469,7 @@ mod native {
             }
             let (first_report, status) = app.session.erc_report().unwrap();
             assert_eq!(status, erc::Status::Current);
-            assert_eq!(serde_json::to_value(&*first_report).unwrap(), expected["erc_report"]);
+            assert_eq!(serde_json::to_value(&*first_report).unwrap(), expected);
 
             // 2. Cancelling a mid-batch local desktop worker frees busy() immediately so Run again
             // queues behind the retiring thread instead of failing with Busy.
@@ -580,7 +577,8 @@ mod native {
                 .unwrap();
 
             // 1. `run_erc` inside a UI pass schedules an immediate repaint and wires `notify = Some(ctx)`.
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| app.run_erc(ui.ctx()));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.run_erc(ui.ctx()));
+            output.textures_delta.clear();
             assert_eq!(
                 output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
                 Duration::ZERO,
@@ -598,7 +596,8 @@ mod native {
             // 2. When a desktop worker completes off-thread after a frame ends, `notify.request_repaint()`
             // invokes the context's repaint callback without any UI input arriving.
             let wake_ctx = egui::Context::default();
-            let _ = wake_ctx.run_ui(egui::RawInput::default(), |_| {});
+            let mut wake_init = wake_ctx.run_ui(egui::RawInput::default(), |_| {});
+            wake_init.textures_delta.clear();
             let (wake_tx, wake_rx) = mpsc::channel();
             wake_ctx.set_request_repaint_callback(move |info| {
                 let _ = wake_tx.send(info.delay);
