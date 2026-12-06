@@ -298,7 +298,7 @@ fn pinning_does_not_mutate_board_data_and_coexists_with_existing_features() {
         ..crate::board::rules::Values::default()
     };
     session.apply(SET_RULES, &json!({"board": board, "expected_revision": session.revision(), "rules": rules})).unwrap();
-    let copper_id = session.project().unwrap().board_setup().unwrap().layers()[0].id;
+    let copper_id = session.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
     let mut with_keepout = Project::clone(session.project().unwrap());
     Arc::make_mut(&mut with_keepout.board).pour_keepouts.push(PourKeepout {
         name: "Antenna Keepout".into(),
