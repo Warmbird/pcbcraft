@@ -2967,7 +2967,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: GLOSS_TRACKS,
         title: "Gloss Tracks",
-        summary: "Pull-tight gloss addressed track segments in the same homotopy class, keeping 45° postures and clearance, in one undo step. Locked segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
+        summary: "Pull-tight gloss selected tracks. Keeps homotopy, 45° postures, clearance, locked segments, and junction/via/pad ends in one undo step; dry_run previews the full diff.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
@@ -2985,7 +2985,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: RETRACE_TRACKS,
         title: "Retrace Tracks",
-        summary: "Reapply preferred track widths without moving selected centerlines, reporting every narrowing and optional widening step. Supports dry run and one undo step.",
+        summary: "Reapply preferred widths to selected tracks. Keeps centerlines fixed, reports every narrowing and optional widening step, and supports dry_run and one undo step.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
@@ -3008,7 +3008,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CLIP_DANGLING_TRACKS,
         title: "Clip Dangling Track Ends",
-        summary: "Remove selected straight free-end tracks in one undo step without disconnecting surviving copper, or preview the same diff.",
+        summary: "Remove selected dangling straight tracks. Preserves surviving copper connectivity, supports dry_run preview, and applies in one undo step.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
