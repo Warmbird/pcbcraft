@@ -752,6 +752,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         );
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
+    // Object UUIDs are optional records of the current envelope and its sheets: all or none.
+    let identified = all_or_none(&saved_uuids, ENTRY_POINT)?;
+    if identified.is_some_and(|with| with && !current_format) {
+        let _ = project.registry()?;
+        return Err(format!("{ENTRY_POINT}: component uuids require {CURRENT_PROJECT_FORMAT}"));
+    }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
     let layout_format = project.layout_format().to_owned();
     let incoming_format = std::mem::replace(&mut project.format, layout_format);
@@ -884,11 +890,6 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err(format!("{ENTRY_POINT}: extended package mappings are not allowed in {incoming_format}."));
     }
     let (mut registrations, storage_layout) = project.registry()?;
-    // Object UUIDs are optional records of the current envelope and its sheets: all or none.
-    let identified = all_or_none(&saved_uuids, ENTRY_POINT)?;
-    if identified.is_some_and(|with| with && !current_format) {
-        return Err(format!("{ENTRY_POINT}: component uuids require {CURRENT_PROJECT_FORMAT}"));
-    }
     if !output_recipes.is_empty() {
         let board = registrations.as_ref().and_then(|records| records.first()).map(|record| record.id);
         crate::board::output_recipe::validate_recipes(&output_recipes, board).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
