@@ -3,6 +3,21 @@ use super::*;
 use crate::{SET_FOOTPRINT_TRANSFORM, board::drc::tests::outline, board::setup::profile::SetupProfile};
 use std::sync::Arc;
 
+/// Like `reject_because`, asserting `CommandError::Unavailable` with a matching diagnostic.
+fn reject_unavailable(s: &mut Session, command: &str, params: Value, reason: &str) {
+    let snapshot = s.snapshot().unwrap();
+    let state = s.inspect();
+    let saved = persistence::encode_documents(snapshot.clone()).unwrap();
+    let error = s.apply(command, &params).expect_err(&format!("accepted {params}"));
+    assert!(
+        matches!(&error, CommandError::Unavailable(message) if message.contains(reason)),
+        "{params}: expected Unavailable naming {reason:?}, got {error:?}"
+    );
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!(s.inspect(), state);
+    assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
 /// Replace the candidate's back copper with a physical substrate. Report values are illustrative
 /// synthetic inputs, not standards limits or manufacturing specifications.
 pub(crate) fn aluminium(s: &Session) -> Value {
@@ -481,15 +496,18 @@ fn metal_base_refuses_opposite_copper_selector_on_edit_load_and_setup_switch() {
     let switch_rev = rigid.revision();
     let switch_undo = rigid.inspect()["can_undo"].clone();
     let al_candidate = aluminium(&rigid);
-    reject_because(
+    let al_setup: BoardSetup = serde_json::from_value(al_candidate.clone()).unwrap();
+    reject_unavailable(
         &mut rigid,
         SET_BOARD_SETUP,
         json!({"setup":al_candidate,"resolve_existing_footprints":true,"expected_revision":switch_rev}),
-        "move a copper land",
+        "compatible retained surface identities",
     );
     assert_eq!(rigid.revision(), switch_rev);
     assert!(Arc::ptr_eq(&rigid.snapshot().unwrap(), &before_switch));
     assert_eq!(rigid.inspect()["can_undo"], switch_undo);
+    let err = crate::board::padstack::validate_topology_change(&before_switch.board, before_switch.board_setup().unwrap(), &al_setup).unwrap_err();
+    assert!(err.contains("move a copper land"), "{err}");
 }
 
 /// Legacy `opposite_copper` and `PlatedPadStack::resolve` must never alias the single front
@@ -561,15 +579,18 @@ fn metal_base_refuses_legacy_opposite_copper_and_plated_padstack_never_aliases_f
     let switch_rev = rigid.revision();
     let switch_undo = rigid.inspect()["can_undo"].clone();
     let al_candidate = aluminium(&rigid);
-    reject_because(
+    let al_setup: BoardSetup = serde_json::from_value(al_candidate.clone()).unwrap();
+    reject_unavailable(
         &mut rigid,
         SET_BOARD_SETUP,
         json!({"setup":al_candidate,"resolve_existing_footprints":true,"expected_revision":switch_rev}),
-        "move a copper land",
+        "compatible retained surface identities",
     );
     assert_eq!(rigid.revision(), switch_rev);
     assert!(Arc::ptr_eq(&rigid.snapshot().unwrap(), &before_switch));
     assert_eq!(rigid.inspect()["can_undo"], switch_undo);
+    let err = crate::board::padstack::validate_topology_change(&before_switch.board, before_switch.board_setup().unwrap(), &al_setup).unwrap_err();
+    assert!(err.contains("move a copper land"), "{err}");
 }
 
 /// Switching from metal-base back to rigid picks a guaranteed-unique back copper layer name
