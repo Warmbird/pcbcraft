@@ -1039,10 +1039,21 @@ fn append_filler_symbols(project: &mut Project, template: &crate::SymbolDefiniti
         + 1;
     let mut next_ref = components.values().map(|c| c.reference_number).max().unwrap_or(0) + 1;
     for index in 0..count {
-        let mut definition = template.clone();
-        definition.library = "filler-lib".into();
-        definition.id = format!("filler-{index}");
-        let definition = Arc::new(definition);
+        let definition = Arc::new(crate::SymbolDefinition {
+            provenance: template.provenance.clone(),
+            library: "filler-lib".into(),
+            id: format!("filler-{index}"),
+            name: template.name.clone(),
+            revision: template.revision,
+            format_version: template.format_version,
+            behavior: template.behavior.clone(),
+            defaults: template.defaults.clone(),
+            category: template.category.clone(),
+            reference_prefix: template.reference_prefix.clone(),
+            value: template.value.clone(),
+            pins: template.pins.clone(),
+            units: template.units.clone(),
+        });
         let comp_id = next_id;
         let sym_id = next_id + 1;
         next_id += 2;
@@ -1081,7 +1092,7 @@ fn adoption_enforces_native_document_count_limit_in_preview_and_apply() {
     place(&mut session, &key);
     place(&mut session, &key);
     let mut project = (*session.snapshot().unwrap()).clone();
-    let template = (*project.components.values().next().unwrap().definition).clone();
+    let template = project.components.values().next().unwrap().definition.clone();
     let base_docs = encode_documents(Arc::new(project.clone())).unwrap().len();
     append_filler_symbols(&mut project, &template, MAX_DOCUMENTS - base_docs);
     let padded = Arc::new(project);
@@ -1190,7 +1201,7 @@ fn adoption_enforces_native_total_byte_limit_in_preview_and_apply() {
     place(&mut session, &key);
 
     let mut project = (*session.snapshot().unwrap()).clone();
-    let template = (*project.components.values().next().unwrap().definition).clone();
+    let template = project.components.values().next().unwrap().definition.clone();
     let base_saved = encode_documents(Arc::new(project.clone())).unwrap();
     let base_bytes: usize = base_saved.values().map(Vec::len).sum();
     let sym_bytes = base_saved.iter().find(|(path, _)| path.starts_with("library/symbols/")).map(|(_, bytes)| bytes.len()).unwrap();
