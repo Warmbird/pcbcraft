@@ -136,10 +136,16 @@ fn transient_property_budget_has_an_exact_boundary() {
         assert!(imported.warnings.iter().any(|w| w.contains("reported, not stored")));
         let original = &setup.materials()[0];
         assert_eq!(imported.setup.materials().iter().find(|m| m.id == original.id).unwrap(), original);
-        assert_eq!(imported.setup.materials().len(), if split { 3 } else { 2 });
-        for material in imported.setup.materials().iter().filter(|m| m.id != original.id) {
-            assert!(material.dielectric.is_empty());
-            assert!(material.tg.is_empty());
+        // Distinct foreign spec IDs contribute separate reports, but both name the same core stock.
+        assert_eq!(imported.setup.materials().len(), 2);
+        let stock = imported.setup.materials().iter().find(|m| m.id != original.id).unwrap();
+        assert_eq!(stock.name, original.name);
+        assert!(stock.dielectric.is_empty());
+        assert!(stock.tg.is_empty());
+        for stratum in &imported.setup.stackup().strata {
+            if let Stratum::Dielectric { construction, .. } = stratum {
+                assert!(matches!(construction, Some(Construction::Core { material: Some(reference), .. }) if *reference == stock.reference()));
+            }
         }
         assert!(
             matches!(import(setup, &candidate(8190), None), Err(CommandError::InvalidParams(message)) if message.contains("material properties exceed the review budget"))
