@@ -18,15 +18,19 @@ enum Effect {
     Edits,
 }
 
-fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+fn tool_with_schema(name: &str, title: &str, desc: &str, input_schema: Value, effect: Effect) -> Value {
     let read_only = matches!(effect, Effect::ReadOnly);
     json!({
         "name": name,
         "title": title,
         "description": desc,
-        "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false},
+        "inputSchema": input_schema,
         "annotations": {"title": title, "readOnlyHint": read_only, "destructiveHint": !read_only, "idempotentHint": read_only, "openWorldHint": false},
     })
+}
+
+fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+    tool_with_schema(name, title, desc, json!({"type": "object", "properties": props, "required": required, "additionalProperties": false}), effect)
 }
 
 /// Every tool, as `tools/list` gives them.
@@ -55,6 +59,14 @@ pub fn tool_definitions() -> Vec<Value> {
             json!({"command": {"type": "string"}, "params": {"type": "object"}, "inspect": {"type": "boolean", "default": true}, "version": {"type": "integer", "minimum": 1}}),
             &["command"],
             Effect::Edits,
+        ),
+        #[cfg(not(target_arch = "wasm32"))]
+        tool_with_schema(
+            crate::design_check::METHOD,
+            "Run a cancellable PCB design check",
+            "Start pcb.check_design with optional command params, then poll or cancel with the returned job ticket. Poll reports the current stage or the finished design_check. Nothing is saved or edited.",
+            crate::design_check::input_schema(),
+            Effect::ReadOnly,
         ),
         tool(
             "cross_probe",
@@ -240,6 +252,8 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
             return describe_command(backend, args["command"].as_str().unwrap_or_default()).unwrap_or_else(|error| failure(&error));
         }
         "execute" => return execute(backend, args),
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::design_check::METHOD => backend.call(crate::design_check::METHOD, args.clone()),
         "cross_probe" => backend.call("project.cross_probe", args.clone()),
         "resolve_counterparts" => backend.call("project.resolve_counterparts", args.clone()),
         "inspect_project" => backend.call("project.inspect", json!({})),
