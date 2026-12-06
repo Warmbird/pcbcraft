@@ -1,5 +1,5 @@
 //! Remove definite physical leaves without modifying surviving copper.
-use super::{CLIP_DANGLING_TRACKS, CLIP_REPORT_MAX_BYTES, Copper, IslandBuilder, Land, Track, Via, lands, merge::report_fits, protect_locked};
+use super::{CLIP_REPORT_MAX_BYTES, Copper, IslandBuilder, Land, Track, Via, lands, merge::report_fits, protect_locked};
 use crate::{
     CommandError, Project, Session,
     board::{
@@ -254,7 +254,7 @@ async fn prepare(
         drop.iter().filter_map(|id| view.tracks().binary_search_by_key(id, |track| track.id).ok().map(|pos| view.tracks()[pos].inspect())).collect();
     let locked: Vec<_> = selected
         .iter()
-        .filter(|id| view.tracks().binary_search_by_key(id, |track| track.id).ok().is_some_and(|pos| view.tracks()[pos].locked))
+        .filter(|id| view.tracks().binary_search_by_key(*id, |track| track.id).ok().is_some_and(|pos| view.tracks()[pos].locked))
         .copied()
         .collect();
     let report = json!({"board":target.board,"before":before,"after":[],"removed":drop,"locked_count":locked.len(),"locked":locked,"changed":!drop.is_empty()});

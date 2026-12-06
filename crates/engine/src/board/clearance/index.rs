@@ -169,6 +169,7 @@ mod tests {
                     at: start,
                     island: i,
                     net: None,
+                    local_clearance_nm: 0,
                     mechanical: false,
                 }
             })

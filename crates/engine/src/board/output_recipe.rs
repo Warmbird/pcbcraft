@@ -47,6 +47,8 @@ const RECIPE_NAME_PATTERN: &str =
     "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])";
 /// Lowercase ASCII file stem with interior hyphens only.
 const FILE_STEM_PATTERN: &str = "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])";
+#[cfg(test)]
+use crate::LOWERCASE_UUID_PATTERN as LAYER_ID_PATTERN;
 /// The desired output units, not the units of authored board coordinates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", try_from = "String")]
