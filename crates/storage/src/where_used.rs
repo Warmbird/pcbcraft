@@ -1,7 +1,7 @@
 //! Bounded native I/O for exact where-used across an explicit, request-local selection.
 
 use crate::{
-    bound::{Directory, file_identity},
+    bound::{Directory, file_filesystem_identity},
     folder,
 };
 use pcbcraft_engine::{
@@ -264,7 +264,7 @@ impl Target {
     fn identity(&self) -> Result<Identity, String> {
         match self {
             Self::Folder { root, .. } => root.filesystem_identity().map(Identity::Folder),
-            Self::Archive(file) => file_identity(file).map(Identity::Archive),
+            Self::Archive(file) => file_filesystem_identity(file).map(Identity::Archive),
         }
         .map_err(|error| error.to_string())
     }
