@@ -151,6 +151,7 @@ impl crate::Session {
         let effective = snapshot.board_view(target)?.effective_rules();
         Some(Job::new(Source {
             fill_authority: snapshot.fill_authority(),
+            fill_slot_stamp: None,
             snapshot,
             session: self.clearance_identity.clone(),
             opening: self.history_root_revision(),

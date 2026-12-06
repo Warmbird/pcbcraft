@@ -330,7 +330,7 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 refresh = controls::button(ui, "Refresh").clicked();
-                close = controls::button(ui, "Close").clicked();
+                close = controls::named_button(ui, true, "Close", crate::dialog_target!("project_lifecycle", "close")).clicked();
             });
         });
         if dismissed || close {
@@ -390,7 +390,7 @@ mod tests {
         parts_browser::Placement,
         tests::{click, click_canvas_at, harness},
     };
-    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::kittest::Queryable;
     use pcbcraft_engine::{
         authoring::{
             Item, Kind,
