@@ -50,7 +50,7 @@ the Assistant owns input. Board-specific additions:
 
 The shared chords from the schematic inventory's
 [application table](../schematic/keyboard-shortcuts.md#application-and-edit-keys) apply to a
-focused board view: New/Open/Save/Preferences/Quit, Undo/Redo, the clipboard
+focused board view: New/Open/Save/Preferences/Quit, **Ctrl+K** command search, Undo/Redo, the clipboard
 chords, **N**/**Shift+N** grid stepping, **Ctrl+U** units and **Esc** on Home.
 Board differences:
 
@@ -76,6 +76,7 @@ shared focus gates still apply.
 | Ctrl+Shift+M | Measure | Same transform gate; starts the distance ruler and drops other gestures |
 | PageUp / PageDown | Front / back layer | Switches the active layer. Mid-route, with the pointer on the canvas, they instead drop a via and continue on that side. Physical Ctrl still counts while routing — Ctrl+PageUp/PageDown work then |
 | + / − | Next / previous layer | Shift+= also counts as +. These two use unmodified keys only — Ctrl+= does nothing even while routing |
+| Backtick | Highlight net | Hover a visible pad, track or via to highlight the net in PCB and schematic panes. Press Escape while idle or Backtick over empty canvas to clear. |
 
 ## Selection and editing keys
 
@@ -90,7 +91,7 @@ shared focus gates still apply.
 | R / Shift+R | Rotate 90° | Rotates the hovered or single-selected footprint, or the active move/placement preview, counterclockwise and clockwise. The board has no mirror keys |
 | F | Flip side | Moves the hovered or single-selected footprint (or move draft) to the opposite board side |
 | U | Select connected copper | Seeds from copper under the pointer, or selected copper when no copper is hovered, including when the pointer is outside the canvas; expands to the connected set allowed by visibility and selection filters |
-| D | Drag track segment | Requires a track under the pointer (not over a footprint); moves the segment, click commits |
+| D | Drag track segment | Picks up a segment or its selected connected group on one layer and stretches the attached legs. Click to place. Choose a policy under **Dragging existing tracks** in Router Settings |
 | ` (backtick) | Highlight net | Highlights the net under the pointer, respecting copper-layer visibility; over empty space it clears the highlight |
 | Esc | Cancel | Order: a pending DRC job first, then movement, measure, tracks, zones, drawing, a move draft, reference drag, placement preview, box selection, then the selection itself; panels, popups and dialogs come earlier still |
 | Right-click | Cancel / menu | Cancels an in-progress gesture; on an idle canvas opens the clipboard context menu |

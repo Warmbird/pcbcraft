@@ -56,21 +56,21 @@ fn aluminium_single_copper_saves_reopens_and_undoes() {
     let saved = persistence::encode_documents(project.clone()).unwrap();
     let path = persistence::test_board_path(&saved);
     let text = std::str::from_utf8(&saved[&path]).unwrap();
-    assert!(text.contains("\"format\": \"pcbcraft-board/60\""), "{text}");
+    assert!(text.contains("\"format\": \"pcbcraft-board/69\""), "{text}");
     assert!(text.contains("\"kind\":\"metal_base\""), "{text}");
     let reopened = persistence::decode_documents(&saved).unwrap();
     assert_eq!(reopened.board_setup(), Some(installed));
     assert_eq!(persistence::encode_documents(reopened).unwrap(), saved);
 
     let mut downgraded = saved.clone();
-    downgraded.insert(path, text.replace("pcbcraft-board/60", persistence::CURRENT_BOARD_FORMAT).into_bytes());
-    refused_because(&downgraded, "metal-base construction requires board format 60");
+    downgraded.insert(path, text.replace("pcbcraft-board/69", persistence::CURRENT_BOARD_FORMAT).into_bytes());
+    refused_because(&downgraded, "metal-base construction requires board format 69");
     let mut upgraded = before.clone();
     let old_path = persistence::test_board_path(&upgraded);
     let old_text = std::str::from_utf8(&upgraded[&old_path]).unwrap();
     assert!(old_text.contains(persistence::CURRENT_BOARD_FORMAT));
-    upgraded.insert(old_path, old_text.replace(persistence::CURRENT_BOARD_FORMAT, "pcbcraft-board/60").into_bytes());
-    refused_because(&upgraded, "format 60 requires a metal base");
+    upgraded.insert(old_path, old_text.replace(persistence::CURRENT_BOARD_FORMAT, "pcbcraft-board/69").into_bytes());
+    refused_because(&upgraded, "format 69 requires a metal base");
 
     let profile = SetupProfile::new("Synthetic aluminium".into(), installed.clone(), Default::default()).unwrap();
     let profile_bytes = profile.encode().unwrap();
@@ -236,19 +236,19 @@ fn metal_base_guarded_surfaces_and_outputs() {
     let locked = persistence::encode_documents(Arc::new(locked)).unwrap();
     let path = persistence::test_board_path(&locked);
     let board: Value = serde_json::from_slice(&locked[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/60");
+    assert_eq!(board["format"], "pcbcraft-board/69");
     assert_eq!(board["setup"]["stackup"]["strata"][2]["kind"], "metal_base");
     let mut mismatched = locked.clone();
     let mut alternate = board;
     for header in [persistence::CURRENT_BOARD_FORMAT, "pcbcraft-board/35"] {
         alternate["format"] = json!(header);
         mismatched.insert(path.clone(), serde_json::to_vec(&alternate).unwrap());
-        refused_because(&mismatched, "metal-base construction requires board format 60");
+        refused_because(&mismatched, "metal-base construction requires board format 69");
     }
     alternate["format"] = json!("pcbcraft-board/34");
     alternate.as_object_mut().unwrap().remove("arcs");
     mismatched.insert(path, serde_json::to_vec(&alternate).unwrap());
-    refused_because(&mismatched, "metal-base construction requires board format 60");
+    refused_because(&mismatched, "metal-base construction requires board format 69");
     let loaded = persistence::decode_documents(&locked).unwrap();
     assert!(loaded.board.footprints()[0].locked);
     assert_eq!(loaded.board.arcs.len(), 1);
@@ -290,6 +290,7 @@ fn metal_base_refuses_vias_and_via_teardrops() {
         id: Uuid::from_u128(710),
         net_assignment: None,
         locked: false,
+        protection: None,
         at: center,
         diameter_nm: 500_000,
         drill_nm: 300_000,
@@ -313,14 +314,14 @@ fn metal_base_refuses_vias_and_via_teardrops() {
     let saved = persistence::encode_documents(Arc::new(drop)).unwrap();
     let path = persistence::test_board_path(&saved);
     let mut board: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/60");
+    assert_eq!(board["format"], "pcbcraft-board/69");
     assert_eq!(board["teardrops"], json!([record]));
     refused_because(&saved, "via teardrops are not supported on a single-copper metal-base board");
     let mut mismatched = saved.clone();
     board["format"] = json!(persistence::CURRENT_BOARD_FORMAT);
     mismatched.insert(path.clone(), serde_json::to_vec(&board).unwrap());
-    refused_because(&mismatched, "metal-base construction requires board format 60");
-    board["format"] = json!("pcbcraft-board/60");
+    refused_because(&mismatched, "metal-base construction requires board format 69");
+    board["format"] = json!("pcbcraft-board/69");
     board.as_object_mut().unwrap().remove("teardrops");
     mismatched.insert(path, serde_json::to_vec(&board).unwrap());
     refused_because(&mismatched, "vias need at least two copper layers in the board setup");
