@@ -7,6 +7,7 @@
 
 use crate::{
     Project, SheetTarget,
+    net_labels::Style,
     schematic::{Connectivity, Point, WireEndpoint},
 };
 use serde::Serialize;
@@ -86,7 +87,11 @@ pub(super) fn authored_names(project: &Project) -> BTreeMap<WireEndpoint, (Strin
     for sheet in project.sheets() {
         let Some(own) = project.for_sheet(sheet.target) else { continue };
         for label in own.net_labels() {
-            let source = if label.style.global() { Source::Global } else { Source::Local };
+            let source = match label.style {
+                Style::Local => Source::Local,
+                Style::Global => Source::Global,
+                Style::Bus => continue,
+            };
             let placement = Placement { source, sheet: sheet.target, object: label.object_id(), at: label.at };
             names.insert(WireEndpoint::NetLabel(label.id), (label.name.clone(), placement));
         }
