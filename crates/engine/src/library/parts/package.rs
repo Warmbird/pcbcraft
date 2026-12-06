@@ -51,6 +51,7 @@ impl Package {
         Ok(())
     }
     /// Require the exact footprint, every logical terminal and every physical pad, without inference.
+    /// A terminal or pad mismatch names the missing and unknown IDs, so callers can correct the map.
     pub fn validate_definitions(&self, symbol: &SymbolDefinition, footprint: &crate::board::definition::FootprintDefinition) -> Result<(), String> {
         let terminals: BTreeSet<&str> = symbol.pins.iter().map(|pin| pin.number.as_str()).collect();
         self.validate_with_terminals(&terminals, footprint)
@@ -135,18 +136,21 @@ impl Package {
         if self.footprint != (Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision }) {
             return Err("Package footprint identity/revision does not match.".into());
         }
-        if self.mapping.len() != terminals.len() {
-            return Err("Package must map every symbol terminal exactly once.".into());
-        }
+        let mut mapped = BTreeSet::new();
         for terminal in self.mapping.keys() {
-            if !terminals.contains(terminal.as_str()) {
-                return Err("Package must map every symbol terminal exactly once.".into());
-            }
+            mapped.insert(terminal.as_str());
             pending += 1;
             if pending >= 32 {
                 meter.charge(pending).await;
                 pending = 0;
             }
+        }
+        if pending > 0 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+        if mapped != *terminals {
+            return Err(format!("Package must map every symbol terminal exactly once{}.", mismatch("terminal", terminals, &mapped)));
         }
         let mut footprint_pads = BTreeSet::new();
         for pad in &footprint.pads {
@@ -161,8 +165,35 @@ impl Package {
             meter.charge(pending).await;
         }
         if pads != footprint_pads {
-            return Err("Package must account for every footprint pad, mapped or explicitly unconnected.".into());
+            return Err(format!(
+                "Package must account for every footprint pad, mapped or explicitly unconnected{}.",
+                mismatch("pad", &footprint_pads, &pads)
+            ));
         }
         Ok(())
     }
+}
+
+/// Most IDs named in one mismatch message; the rest are summarized by count.
+const MAX_NAMED_IDS: usize = 8;
+
+/// Describe how `given` differs from `expected` as "; missing <kind> …; unknown <kind> …",
+/// naming at most [`MAX_NAMED_IDS`] IDs per list in natural order. Equal sets give "".
+fn mismatch(kind: &str, expected: &BTreeSet<&str>, given: &BTreeSet<&str>) -> String {
+    let mut text = String::new();
+    for (label, ids) in [("missing", expected.difference(given)), ("unknown", given.difference(expected))] {
+        let mut ids: Vec<&str> = ids.copied().collect();
+        if ids.is_empty() {
+            continue;
+        }
+        ids.sort_by(|a, b| crate::authoring::natural_cmp(a, b));
+        let more = ids.len().saturating_sub(MAX_NAMED_IDS);
+        ids.truncate(MAX_NAMED_IDS);
+        let plural = if ids.len() + more == 1 { "" } else { "s" };
+        text.push_str(&format!("; {label} {kind}{plural} {}", ids.join(", ")));
+        if more > 0 {
+            text.push_str(&format!(" and {more} more"));
+        }
+    }
+    text
 }
