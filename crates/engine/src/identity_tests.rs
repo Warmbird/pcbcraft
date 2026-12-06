@@ -919,7 +919,7 @@ fn malformed_saved_object_ids_are_refused() {
     repeated.insert(sheet.clone(), text.replacen(field, &format!("{field},{field}"), 1).into_bytes());
     assert!(decode_documents(&repeated).unwrap_err().contains("duplicate field `uuid`"));
     // Component UUIDs require the current project format.
-    let error = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/25"));
+    let error = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/63"));
     let component_requirement = format!("component uuids require {}", persistence::CURRENT_PROJECT_FORMAT);
     assert!(error.contains(&component_requirement), "{error}");
     let project_id = project.id.to_string();
