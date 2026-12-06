@@ -1710,17 +1710,21 @@ fn named_metal_base_board_setup_switches_edits_and_undoes() {
     };
 
     for (width, compact, theme) in [(1600., false, crate::ThemeChoice::Dark), (700., true, crate::ThemeChoice::Light)] {
-        let mut h = ready_board();
+        let mut h = ready();
         h.set_size(egui::vec2(width, 1050.));
         h.state_mut().preferences.theme = theme;
-        let session = &mut h.state_mut().session;
-        session
-            .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
-            .unwrap();
-        let revision = session.revision();
-        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        h.state_mut().run("project.new", &json!({"create_board":true}));
+        let revision = h.state().session.revision();
+        h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+        let ctx = h.ctx.clone();
         let view = h.state().views.active.id().0;
+        h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+        h.state_mut().browser.open = false;
         h.run();
+        assert!(h.state().session.project().unwrap().board_setup().is_some());
+        let revision = h.state().session.revision();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let view = h.state().views.active.id().0;
 
         click_handle(&mut h, &format!("board_layers:{view}:setup"));
         if compact {

@@ -593,14 +593,12 @@ impl BoardSetup {
     }
 
     /// Explicit pad-resolution consent permits membership changes only when retained layer IDs
-    /// keep their roles/sides and surviving physical surface IDs stay bound (front copper only when
-    /// adopting a single-copper metal-base stackup, which has no back copper). Drawing validation
-    /// separately rejects removing occupied graphic layers; footprints retain their immutable definitions.
+    /// keep their roles/sides and both physical surface IDs survive. Drawing validation separately
+    /// rejects removing occupied graphic layers; footprints retain their immutable definitions.
     fn compatible_bindings(&self, other: &Self) -> bool {
-        let surface = |side: Option<Side>| if other.has_metal_base() { side == Some(Side::Front) } else { side.is_some() };
         self.layers
             .iter()
-            .filter(|l| l.purpose == LayerPurpose::Copper && surface(l.side))
+            .filter(|l| l.purpose == LayerPurpose::Copper && l.side.is_some())
             .all(|l| other.layers.iter().any(|n| n.id == l.id && n.purpose == l.purpose && n.side == l.side))
             && self.layers.iter().all(|l| other.layers.iter().find(|n| n.id == l.id).is_none_or(|n| n.purpose == l.purpose && n.side == l.side))
     }
@@ -952,6 +950,7 @@ impl Session {
             crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut project.board.vias.clone())
                 .map_err(CommandError::InvalidParams)?;
             crate::board::arc::validate(&project, &project.board.arcs).map_err(CommandError::InvalidParams)?;
+            crate::board::zones::validate_pour_keepouts(&project).map_err(CommandError::InvalidParams)?;
             return Ok(Some(project));
         }
         Ok(None)
