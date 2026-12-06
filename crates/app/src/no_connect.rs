@@ -484,15 +484,17 @@ impl PcbApp {
     }
 
     /// Present the report without recomputing it. A stale report shows no rows and asks for
-    /// a rerun. Show, Remove marker and Run again require current sheet input from the source
-    /// view or, failing that, the active view. The report stays visible without sheet input.
-    /// Only the explicit Remove marker action can edit the document, with a revision check.
+    /// a rerun. Show, Remove marker and Run again require current sheet input, preferring the
+    /// source, then the active view, then another open schematic. The report stays visible
+    /// without sheet input. Only the explicit Remove marker action can edit the document, with
+    /// a revision check.
     pub(super) fn show_erc_report(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>, ran: Option<(&Arc<erc::Report>, erc::Status)>) {
         let input = self
             .views
             .view(inspection.source.view())
             .and_then(|view| view.sheet_input(&self.session))
-            .or_else(|| self.views.active.sheet_input(&self.session));
+            .or_else(|| self.views.active.sheet_input(&self.session))
+            .or_else(|| self.views.hosts.values().find_map(|host| host.layout.find_view(&mut |id| self.views.view(id)?.sheet_input(&self.session))));
         if let Some(source) = input {
             inspection.source = source;
         }

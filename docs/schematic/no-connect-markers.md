@@ -108,7 +108,7 @@ dismiss the dialog (Escape or Close) to cancel the check and close it without re
 report. Cold connectivity-graph preparation yields in the same cancellable batches as rule
 evaluation. Changing or reopening the project prevents an in-flight run from replacing that
 report. A check does not start on its own when you edit. The report does not claim the complete type-conflict or power-driver checks
-tracked by #47.
+tracked by #47, or incremental scheduling under #245/#243.
 Marking a wire end suppresses only that endpoint's `dangling_wire` warning;
 `no_connect_not_dangling` reports retained connected ends from older projects. Normal netlist inspection
 and physical board DRC continue to describe the actual connectivity.
