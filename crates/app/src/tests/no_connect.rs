@@ -12,7 +12,7 @@ fn editor(width: f32, dark: bool) -> Harness<'static, PcbApp> {
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
-    let mut h = Harness::builder().with_size(egui::vec2(width, 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_size(egui::vec2(width, 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     h
 }
@@ -1038,7 +1038,7 @@ fn erc_dialog_empty_state_says_no_problems_found() {
     app.parts.open = false;
     app.properties_open = false;
     app.run("project.new", &json!({}));
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     h.get_by_label("No-connect markers: 0 · Findings: 0");
@@ -1088,7 +1088,13 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     ] {
         let error = call(&mut h, command, params).unwrap_err();
         assert_eq!(error.code(), "unavailable");
-        assert!(error.message().starts_with("Finish the current dialog or file operation"), "{command}: {error}");
+        assert_eq!(
+            error.message(),
+            format!(
+                "The Electrical rules check dialog is open in window 0; close it (`dialog:no_connect_check:close`) or finish it before running `{command}`"
+            ),
+            "{command}"
+        );
     }
     assert_eq!(h.state().session.revision(), shown.revision);
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "the modal still prevents a rerun");
@@ -1104,7 +1110,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(rerun["erc_report"], serde_json::to_value(&*latest).unwrap());
     assert_eq!(rerun["erc_report"], read["erc_report"], "same revision, same bytes");
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(Arc::ptr_eq(&latest, &h.state().session.erc_report().unwrap().0), "showing the dialog reads, it does not rerun");
@@ -1115,7 +1121,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     let stale = call(&mut h, erc::REPORT, json!({})).unwrap();
     assert_eq!(stale, json!({"revision":h.state().session.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
     h.get_by_label("Run again");
@@ -1124,7 +1130,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     h.state_mut().dialog = Dialog::About;
     let error = call(&mut h, erc::REPORT, json!({})).unwrap_err();
     assert_eq!(error.code(), "unavailable");
-    assert!(error.message().starts_with("Finish the current dialog or file operation"), "{error}");
+    assert!(error.message().starts_with("The About PCBCraft dialog is open in window 0;"), "{error}");
 }
 
 /// Releasing the source view's input (focus, layout or host changes do this) at an unchanged
@@ -1196,7 +1202,7 @@ fn erc_dialog_not_run_state_offers_run_again() {
     let mut h = marked_editor();
     assert!(h.state().session.erc_report().is_none());
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
     h.get_by_label("Not run");
     assert!(h.query_by_label_contains("No-connect markers").is_none());
@@ -1210,10 +1216,7 @@ fn erc_dialog_not_run_state_offers_run_again() {
 /// declared USB pair when only USB_P remains in the schematic.
 #[test]
 fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
-    use pcbcraft_engine::{
-        erc, net_labels,
-        persistence::{ENTRY_POINT, decode_documents, encode_documents},
-    };
+    use pcbcraft_engine::{erc, net_labels, nets};
     let mut app = PcbApp::default();
     app.parts.open = false;
     app.properties_open = false;
@@ -1237,21 +1240,21 @@ fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
     let pos_id = net_id("USB_P");
     let neg_id = net_id("USB_N");
     let neg_label = app.session.project().unwrap().net_labels()[1].object_id();
-    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
-    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
-    entry["format"] = json!("pcbcraft-project/45");
-    entry["schematic_instances"]["net_registry"]["pairs"] = json!([{
-        "id": "00000000-0000-0000-0000-000000009000",
-        "positive": pos_id,
-        "negative": neg_id,
-        "name": "USB"
-    }]);
-    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
-    app.session.open_snapshot(decode_documents(&docs).unwrap());
+    let rev = app.session.revision();
+    app.run(
+        nets::CREATE_PAIR,
+        &json!({
+            "pair": "00000000-0000-0000-0000-000000009000",
+            "name": "USB",
+            "positive": pos_id,
+            "negative": neg_id,
+            "expected_revision": rev
+        }),
+    );
     let rev = app.session.revision();
     app.run(net_labels::DELETE, &json!({"id":neg_label,"expected_revision":rev}));
 
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     let revision = h.state().session.revision();
@@ -1281,7 +1284,13 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
     h.step();
     assert!(h.state().erc_pending(), "ERC must remain in flight after the first bounded step");
     assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish early");
+    // Hold the remaining worker batch while the newly opened modal lays out and handles the click.
+    h.state_mut().pause_erc_queue(true);
+    h.step();
     h.get_by_label("Cancel check").click();
+    h.run_steps(2);
+    assert!(!h.state().erc_pending(), "Cancel check must cancel before the worker drains");
+    h.state_mut().pause_erc_queue(false);
     h.run();
     assert!(!h.state().erc_pending());
     assert!(h.state().session.erc_report().is_none(), "cancelled ERC must never publish");
@@ -1291,7 +1300,12 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
     h.state_mut().run_erc();
     h.step();
     assert!(h.state().erc_pending());
+    h.state_mut().pause_erc_queue(true);
     h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!h.state().erc_pending());
+    h.state_mut().pause_erc_queue(false);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(!h.state().erc_pending());
@@ -1301,7 +1315,12 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
     h.state_mut().run_erc();
     h.step();
     assert!(h.state().erc_pending());
+    h.state_mut().pause_erc_queue(true);
+    h.step();
     h.get_by_label("Run again").click();
+    h.run_steps(2);
+    assert!(h.state().erc_pending(), "superseded ERC rerun must still be in flight");
+    h.state_mut().pause_erc_queue(false);
     h.run();
     assert!(!h.state().erc_pending());
     let (published, status) = h.state().session.erc_report().unwrap();
@@ -1313,8 +1332,7 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
     h.state_mut().run_erc();
     h.step();
     assert!(h.state().erc_pending());
-    let before_edit = h.state().session.revision();
-    h.state_mut().run("project.rename", &json!({"name":"Edited mid-ERC","expected_revision":before_edit}));
+    h.state_mut().run("project.rename", &json!({"name":"Edited mid-ERC"}));
     h.run();
     assert!(!h.state().erc_pending());
     let (after_edit, after_edit_status) = h.state().session.erc_report().unwrap();
@@ -1339,8 +1357,7 @@ fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
     use pcbcraft_engine::{
         erc,
         library::sources::{Documents, LOAD as LOAD_LIBRARY_SOURCE, symbol_digest},
-        net_labels,
-        persistence::{ENTRY_POINT, decode_documents, encode_documents},
+        net_labels, nets,
     };
     let manifest = json!({
         "format": "pcbcraft-library/1",
@@ -1411,19 +1428,19 @@ fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
     };
     let pos_id = net_id("USB_P");
     let neg_id = net_id("USB_N");
-    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
-    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
-    // Keep the current format; legacy project/45 cannot contain modern pinned symbols.
-    entry["schematic_instances"]["net_registry"]["pairs"] = json!([{
-        "id": "00000000-0000-0000-0000-000000009100",
-        "positive": pos_id,
-        "negative": neg_id,
-        "name": "USB"
-    }]);
-    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
-    app.session.open_snapshot(decode_documents(&docs).unwrap());
+    let rev = app.session.revision();
+    app.run(
+        nets::CREATE_PAIR,
+        &json!({
+            "pair": "00000000-0000-0000-0000-000000009100",
+            "name": "USB",
+            "positive": pos_id,
+            "negative": neg_id,
+            "expected_revision": rev
+        }),
+    );
 
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     let revision = h.state().session.revision();
@@ -1440,4 +1457,100 @@ fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
 
     click(&mut h, "Show U1 pin 2");
     assert!(h.state().views.active.schematic.selection.symbols.contains(&symbol_id));
+}
+
+/// The ERC dialog resolves component references via a single index pass and caches the built rows
+/// for the current report snapshot: steady-state frames do not rebuild rows, edits drop the cache,
+/// and Run again rebuilds it once for the new report.
+#[test]
+fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for index in 0..200 {
+        let revision = app.session.revision();
+        app.run(
+            PLACE_SYMBOL,
+            &json!({"definition":"header-4","x_nm":(index % 20) * 40_000_000,"y_nm":(index / 20) * 40_000_000,"expected_revision":revision}),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    assert_eq!(inspection.row_builds, 1);
+    assert!(inspection.has_cached_rows());
+    h.get_by_label("No-connect markers: 0 · Findings: 800");
+    h.get_by_label("J1 pin 1 · Unconnected pin");
+
+    for _ in 0..5 {
+        h.run();
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog stays open") };
+    assert_eq!(inspection.row_builds, 1, "steady-state frames reuse cached rows without rebuilding");
+
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the stale ERC dialog stays open") };
+    assert!(!inspection.has_cached_rows(), "a stale report drops cached rows");
+    assert_eq!(inspection.row_builds, 1);
+
+    click(&mut h, "Run again");
+    h.run();
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    assert!(inspection.has_cached_rows());
+    assert_eq!(inspection.row_builds, 2, "Run again rebuilds cached rows once for the fresh report");
+
+    for _ in 0..3 {
+        h.run();
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    assert_eq!(inspection.row_builds, 2);
+}
+
+/// Long ERC finding summaries that truncate in a narrow dialog reveal their full text on hover.
+#[test]
+fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
+    let mut h = editor(300., true);
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let revision = h.state().session.revision();
+    let long_ref = "CONNECTOR_MAIN_BOARD_HEADER_0001";
+    h.state_mut()
+        .run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":long_ref,"value":"Header","expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+
+    h.state_mut().run_erc();
+    h.run();
+
+    let summary = format!("{long_ref} pin 1 · Unconnected pin");
+    let painted_full = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && !glyphs.galley.elided))
+            .count()
+    };
+    let painted_truncated = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && glyphs.galley.elided))
+    };
+    assert!(painted_truncated(&h), "long finding summary should truncate in the narrow dialog");
+    assert_eq!(painted_full(&h), 0, "full untruncated summary is not painted before hover");
+
+    let row_label = h.get_by_label(summary.as_str()).rect();
+    h.hover_at(row_label.center());
+    h.run_steps(3);
+    assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
 }

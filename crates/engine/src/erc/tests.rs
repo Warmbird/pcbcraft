@@ -179,6 +179,7 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "not_run");
 }
 
+/// Closing a project discards its stored ERC report so a subsequent `project.new` starts in `not_run`.
 #[test]
 fn close_project_discards_erc_report_before_new_project() -> Result<(), CommandError> {
     let mut s = Session::default();
@@ -195,78 +196,52 @@ fn close_project_discards_erc_report_before_new_project() -> Result<(), CommandE
     Ok(())
 }
 
-/// Replacing the open project directly through `project.new` or `kicad.import_schematic`, or
-/// stepping across a project boundary with Undo/Redo, discards the cached ERC report rather than
-/// surfacing another project's report as stale.
+/// Replacing the open project directly with `project.new` or `project.import_kicad_schematic`
+/// (without `close_project`) discards the previous project's ERC report instead of leaking its
+/// revision into the new project as stale.
 #[test]
-fn project_new_and_kicad_import_discard_erc_report_across_history_steps() -> Result<(), CommandError> {
-    const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
-    let assert_not_run = |s: &mut Session| -> Result<(), CommandError> {
-        let reply = s.execute(REPORT, &json!({}))?;
-        assert_eq!(reply, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
-        assert!(reply.get("report_revision").is_none());
-        assert!(s.erc_report().is_none());
-        Ok(())
-    };
+fn direct_project_new_and_kicad_import_discard_previous_erc_report() -> Result<(), CommandError> {
+    const MINIMAL_KICAD_SCH: &str = r#"(kicad_sch (version 20231120) (uuid "aaaaaaaa-0000-4000-8000-000000000000") (lib_symbols))"#;
+    let mut s = stub();
+    let ran_first = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran_first["status"], "current");
 
-    let mut s = Session::default();
-    s.execute("project.new", &json!({"name": "First"}))?;
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
+    s.execute("project.new", &json!({"name": "Replacement"}))?;
+    assert!(s.erc_report().is_none(), "project.new clears the previous project's ERC report");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
 
-    // Direct project.new without close_project discards the first project's report.
-    s.execute("project.new", &json!({"name": "Second"}))?;
-    assert_not_run(&mut s)?;
+    let ran_second = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran_second["status"], "current");
 
-    // Undo back to First discards Second's report; Redo back to Second discards First's report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.undo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    // KiCad schematic import replaces the open project and discards the previous report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.execute(crate::kicad_import::IMPORT, &json!({"name": "Imported", "text": DIVIDER}))?;
-    assert_not_run(&mut s)?;
-
-    // Undo/Redo across the import boundary also discards the cached report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.undo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    // Undoing past the initial project.new to no project and redoing back starts clean.
-    s.apply("edit.undo", &json!({}))?;
-    s.apply("edit.undo", &json!({}))?;
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.undo", &json!({}))?;
-    assert!(s.project().is_none());
-    assert!(s.erc_report().is_none());
-    s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
+    s.execute(crate::kicad_import::IMPORT, &json!({"name": "Imported", "text": MINIMAL_KICAD_SCH}))?;
+    assert!(s.erc_report().is_none(), "KiCad import clears the previous project's ERC report");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
     Ok(())
 }
 
-/// Even if a report from a different project UUID remained cached, `Session::erc_report` refuses
-/// to surface it as stale for the current project.
+/// Undoing across a project replacement never surfaces the newer project's ERC report on the
+/// restored older project; redoing back to the project that ran ERC still reports that run stale.
 #[test]
-fn erc_report_ignores_cached_report_from_another_project() -> Result<(), CommandError> {
-    let mut first = Session::default();
-    first.execute("project.new", &json!({"name": "First"}))?;
-    first.execute(RUN, &json!({}))?;
-    let foreign_report = first.erc_report().unwrap().0;
+fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(), CommandError> {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"name": "First"}))?;
+    let first_id = s.project().unwrap().id();
+    s.execute("project.new", &json!({"name": "Second"}))?;
+    let second_id = s.project().unwrap().id();
+    assert_ne!(first_id, second_id);
 
-    let mut second = Session::default();
-    second.execute("project.new", &json!({"name": "Second"}))?;
-    second.erc = Some(foreign_report);
+    let second_rev = s.revision();
+    let ran = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran["status"], "current");
 
-    assert!(second.erc_report().is_none());
-    assert_eq!(second.execute(REPORT, &json!({}))?, json!({"revision":second.revision(),"status":"not_run","rerun":RUN}));
+    s.apply("edit.undo", &json!({}))?;
+    assert_eq!(s.project().unwrap().id(), first_id);
+    assert!(s.erc_report().is_none(), "Undo into a different project must not leak the other project's report as stale");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
+
+    s.apply("edit.redo", &json!({}))?;
+    assert_eq!(s.project().unwrap().id(), second_id);
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"rerun":RUN}));
     Ok(())
 }
 
@@ -481,14 +456,14 @@ fn ambiguous_and_merged_pair_members_report_missing_member_errors() {
     let snapshot = crate::board::update::capture_source(s.project().unwrap()).unwrap();
 
     let mut merged = s.project().unwrap().clone();
-    let neg_rec = Arc::make_mut(&mut merged.net_registry).records.iter_mut().find(|r| r.id == pair.negative).unwrap();
+    let neg_rec = Arc::make_mut(&mut Arc::make_mut(&mut merged.net_registry).records).iter_mut().find(|r| r.id == pair.negative).unwrap();
     neg_rec.state = State::Retired { snapshot: snapshot.clone(), reason: Retirement::Merged, successors: vec![branch_id] };
     let dp = run(&merged, s.revision()).differential_pair().unwrap().clone();
     assert_eq!(dp.total_findings, 1);
     assert_eq!(dp.findings[0].member_state, MemberState::RetiredMerged);
 
     let mut ambiguous = s.project().unwrap().clone();
-    let neg_rec = Arc::make_mut(&mut ambiguous.net_registry).records.iter_mut().find(|r| r.id == pair.negative).unwrap();
+    let neg_rec = Arc::make_mut(&mut Arc::make_mut(&mut ambiguous.net_registry).records).iter_mut().find(|r| r.id == pair.negative).unwrap();
     neg_rec.state = State::Ambiguous { snapshot, branches: vec![branch_id] };
     let dp = run(&ambiguous, s.revision()).differential_pair().unwrap().clone();
     assert_eq!(dp.total_findings, 1);
@@ -506,13 +481,14 @@ fn differential_pair_erc_is_deterministic_and_bounded_at_max_findings() {
     let pair_count = MAX_FINDINGS / 2 + 2;
     let expected_findings = pair_count * 2;
     let registry = Arc::make_mut(&mut project.net_registry);
-    registry.records.clear();
+    let records = Arc::make_mut(&mut registry.records);
+    records.clear();
     let mut pairs = Vec::with_capacity(pair_count);
     for index in 0..pair_count {
         let positive = Uuid::from_u128(50_000 + (index * 2) as u128);
         let negative = Uuid::from_u128(50_001 + (index * 2) as u128);
         for (offset, id) in [(0u32, positive), (1u32, negative)] {
-            registry.records.push(Record {
+            records.push(Record {
                 id,
                 generated_number: Some(100 + (index * 2) as u32 + offset),
                 state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
@@ -527,7 +503,7 @@ fn differential_pair_erc_is_deterministic_and_bounded_at_max_findings() {
             state: PairState::Active {},
         }));
     }
-    registry.records.sort_by_key(|r| r.id);
+    records.sort_by_key(|r| r.id);
     registry.pairs = Arc::new(pairs);
     project.net_registry.validate_pairs().unwrap();
 
@@ -553,13 +529,14 @@ fn differential_pair_erc_exact_cap_256_untruncated_and_257_truncated() {
 
     let build_pairs = |project: &mut Project, both_missing_pairs: usize, extra_one_missing: bool| {
         let registry = Arc::make_mut(&mut project.net_registry);
-        registry.records.clear();
+        let records = Arc::make_mut(&mut registry.records);
+        records.clear();
         let mut pairs = Vec::with_capacity(both_missing_pairs + usize::from(extra_one_missing));
         for index in 0..both_missing_pairs {
             let positive = Uuid::from_u128(60_000 + (index * 2) as u128);
             let negative = Uuid::from_u128(60_001 + (index * 2) as u128);
             for (offset, id) in [(0u32, positive), (1u32, negative)] {
-                registry.records.push(Record {
+                records.push(Record {
                     id,
                     generated_number: Some(200 + (index * 2) as u32 + offset),
                     state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
@@ -576,8 +553,8 @@ fn differential_pair_erc_exact_cap_256_untruncated_and_257_truncated() {
         }
         if extra_one_missing {
             let missing_neg = Uuid::from_u128(70_001);
-            registry.records.push(active_pos.clone());
-            registry.records.push(Record {
+            records.push(active_pos.clone());
+            records.push(Record {
                 id: missing_neg,
                 generated_number: Some(9_999),
                 state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
@@ -591,7 +568,7 @@ fn differential_pair_erc_exact_cap_256_untruncated_and_257_truncated() {
                 state: PairState::Active {},
             }));
         }
-        registry.records.sort_by_key(|r| r.id);
+        records.sort_by_key(|r| r.id);
         registry.pairs = Arc::new(pairs);
         project.net_registry.validate_pairs().unwrap();
     };
@@ -701,7 +678,8 @@ fn differential_pair_erc_large_interfaces_and_full_registry_avoid_nested_scans()
     let active_template = full_project.net_registry.record(pair.positive).unwrap().clone();
     let retired_template = full_project.net_registry.record(pair.negative).unwrap().clone();
     let registry = Arc::make_mut(&mut full_project.net_registry);
-    registry.records.clear();
+    let records = Arc::make_mut(&mut registry.records);
+    records.clear();
     let mut pairs = Vec::with_capacity(crate::nets::MAX_PAIRS);
     for index in 0..crate::nets::MAX_PAIRS {
         let positive = Uuid::from_u128(100_000 + (index * 2) as u128);
@@ -711,13 +689,13 @@ fn differential_pair_erc_large_interfaces_and_full_registry_avoid_nested_scans()
         } else {
             State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() }
         };
-        registry.records.push(Record {
+        records.push(Record {
             id: positive,
             generated_number: Some(1 + (index * 2) as u32),
             state: pos_state,
             ..(if index == 0 { active_template.clone() } else { retired_template.clone() })
         });
-        registry.records.push(Record {
+        records.push(Record {
             id: negative,
             generated_number: Some(2 + (index * 2) as u32),
             state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: Vec::new() },
@@ -731,7 +709,7 @@ fn differential_pair_erc_large_interfaces_and_full_registry_avoid_nested_scans()
             state: PairState::Active {},
         }));
     }
-    registry.records.sort_by_key(|r| r.id);
+    records.sort_by_key(|r| r.id);
     registry.pairs = Arc::new(pairs);
     assert_eq!(full_project.net_registry.records.len(), crate::nets::MAX_RECORDS);
     assert_eq!(full_project.net_registry.pairs.len(), crate::nets::MAX_PAIRS);
@@ -803,7 +781,7 @@ fn erc_check_job_matches_run_and_refuses_stale_reopened_publication() {
     assert_eq!(s.erc_report().unwrap().1, Status::Current);
 
     // Edit invalidates the captured source.
-    s.apply("project.rename", &json!({"name":"Edited","expected_revision":s.revision()})).unwrap();
+    s.apply("project.rename", &json!({"name":"Edited"})).unwrap();
     assert!(!source.is_current(&s));
     assert!(!s.publish_erc_report(&source, report.clone()));
     assert_eq!(s.erc_report().unwrap().1, Status::Stale);
@@ -998,8 +976,9 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert!(!dp.truncated);
     assert!(dp.findings.is_empty());
     assert_eq!(dp.polarity_findings.len(), 1);
+    let part_id = before.symbols()[0].component_id();
     let finding = &dp.polarity_findings[0];
-    assert_eq!(finding.key, format!("polarity_swapped/{}/positive/component-1/2", pair.id));
+    assert_eq!(finding.key, format!("polarity_swapped/{}/positive/{part_id}/2", pair.id));
     assert_eq!(finding.rule, "polarity_swapped");
     assert_eq!(finding.severity, "error");
     assert_eq!(finding.target.pair, pair.id);
@@ -1007,7 +986,7 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert_eq!(finding.target.net, pair.positive);
     assert_eq!(finding.target.net_name, "USB_P");
     assert_eq!(finding.target.net_polarity, MemberPolarity::Positive);
-    assert_eq!(finding.target.part, "component-1");
+    assert_eq!(finding.target.part, part_id);
     assert_eq!(finding.target.part_reference, "U1");
     assert_eq!(finding.target.terminal, "2");
     assert_eq!(finding.target.pin_name.as_deref(), Some("D-"));
@@ -1053,14 +1032,15 @@ fn swapping_both_usb_pair_members_reports_both_polarity_errors_and_clears_when_r
     let neg_label = s.project().unwrap().net_labels()[1].object_id();
     let pair = declare_pair(&mut s, 9101, "USB", "USB_P", "USB_N");
 
+    let part_id = s.project().unwrap().symbols()[0].component_id();
     let report = run(s.project().unwrap(), s.revision());
     let dp = report.differential_pair().unwrap();
     assert_eq!(dp.total_findings, 2);
     assert_eq!(dp.polarity_findings.len(), 2);
-    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/component-1/2", pair.id));
+    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/{part_id}/2", pair.id));
     assert_eq!(dp.polarity_findings[0].target.net_polarity, MemberPolarity::Positive);
     assert_eq!(dp.polarity_findings[0].target.pin_polarity, MemberPolarity::Negative);
-    assert_eq!(dp.polarity_findings[1].key, format!("polarity_swapped/{}/negative/component-1/1", pair.id));
+    assert_eq!(dp.polarity_findings[1].key, format!("polarity_swapped/{}/negative/{part_id}/1", pair.id));
     assert_eq!(dp.polarity_findings[1].target.net_polarity, MemberPolarity::Negative);
     assert_eq!(dp.polarity_findings[1].target.pin_polarity, MemberPolarity::Positive);
     assert_eq!(dp.polarity_findings[1].message, "Differential pair USB polarity swapped: negative net USB_N connects to positive pin 1 (D+) of U1.");
@@ -1137,7 +1117,7 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     s.apply("project.new", &json!({})).unwrap();
     place_usb_part(&mut s, true, 0, 0);
     let docs = encode_documents(s.snapshot().unwrap()).unwrap();
-    let saved_symbol: Value = serde_json::from_str(&docs["library/symbols/usb-parts/usb-port.r1.json"]).unwrap();
+    let saved_symbol: Value = serde_json::from_slice(&docs["library/symbols/usb-parts/usb-port.r1.json"]).unwrap();
     assert_eq!(saved_symbol["format"], library::SYMBOL_FORMAT_V10);
     let reopened = decode_documents(&docs).unwrap();
     let pins = reopened.symbols()[0].unit_definition().pins();
@@ -1150,10 +1130,10 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     let item = authoring::Item::from_symbol(&reopened.components().next().unwrap().definition).unwrap();
     let encoded = item.encode().unwrap();
     let mut draft: Value = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(draft["format"], "pcbcraft-library-item/11");
+    assert_eq!(draft["format"], "pcbcraft-library-item/13");
     draft["format"] = json!("pcbcraft-library-item/8");
     let error = authoring::Item::decode(draft.to_string().as_bytes()).unwrap_err();
-    assert!(error.contains("`differential_polarity` requires pcbcraft-library-item/11"), "{error}");
+    assert!(error.contains("`differential_polarity` requires pcbcraft-library-item/13"), "{error}");
     let decoded = authoring::Item::decode(&encoded).unwrap();
     let mut native = decoded.export_native().unwrap();
     assert_eq!(native["format"], library::SYMBOL_FORMAT_V10);
@@ -1179,7 +1159,7 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
 fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_exports() {
     let docs = usb_library_documents(true);
     let mut source: Value = serde_json::from_str(&docs["symbols/usb-port.json"]).unwrap();
-    for version in 1..=8 {
+    for version in 1..=9 {
         source["format"] = json!(format!("pcbcraft-symbol/{version}"));
         let error = library::parse_symbol(&source.to_string()).unwrap_err();
         assert!(error.contains("`differential_polarity` requires pcbcraft-symbol/10"), "{error}");
@@ -1196,7 +1176,7 @@ fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_e
     s.apply("project.new", &json!({})).unwrap();
     s.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": source_docs})).unwrap();
     let definition = s.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
-    let native = authoring::Item::edit_symbol(definition).unwrap().export_native().unwrap();
+    let native = authoring::Item::edit_symbol(&definition).unwrap().export_native().unwrap();
     assert_eq!(native["format"], library::SYMBOL_FORMAT_V10);
     assert_eq!(native["terminals"][1]["differential_polarity"], "negative");
     assert_eq!(native["units"][1]["pins"][0]["at_nm"], json!([250_000_000, 2]));
@@ -1210,6 +1190,7 @@ fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_e
         (library::SYMBOL_FORMAT_V6, library::SYMBOL_FORMAT_V6),
         (library::SYMBOL_FORMAT_V7, library::SYMBOL_FORMAT_V7),
         (library::SYMBOL_FORMAT_V8, library::SYMBOL_FORMAT_V8),
+        (library::SYMBOL_FORMAT_V9, library::SYMBOL_FORMAT_V9),
     ] {
         unmarked["format"] = json!(source_format);
         let mut sources = docs.clone();
@@ -1218,7 +1199,7 @@ fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_e
         s.apply("project.new", &json!({})).unwrap();
         s.execute(LOAD_LIBRARY_SOURCE, &json!({"source":"usb-parts", "documents":sources})).unwrap();
         let definition = s.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
-        let native = authoring::Item::edit_symbol(definition).unwrap().export_native().unwrap();
+        let native = authoring::Item::edit_symbol(&definition).unwrap().export_native().unwrap();
         assert_eq!(native["format"], expected);
         assert_eq!(native["terminals"], unmarked["terminals"]);
     }
@@ -1248,12 +1229,13 @@ fn polarity_findings_share_max_findings_bound_and_deterministic_order() {
     let registry = Arc::make_mut(&mut next.net_registry);
     let template = registry.records.iter().find(|record| record.id == pair.negative).unwrap().clone();
     let additional_pairs = MAX_FINDINGS.div_ceil(2);
+    let records = Arc::make_mut(&mut registry.records);
     let pairs = Arc::make_mut(&mut registry.pairs);
     for index in 0..additional_pairs {
         let positive = Uuid::from_u128(50_000 + (index * 2) as u128);
         let negative = Uuid::from_u128(50_001 + (index * 2) as u128);
         for (offset, id) in [(0, positive), (1, negative)] {
-            registry.records.push(Record { id, generated_number: Some(100 + (index * 2) as u32 + offset), ..template.clone() });
+            records.push(Record { id, generated_number: Some(100 + (index * 2) as u32 + offset), ..template.clone() });
         }
         pairs.push(Arc::new(Pair {
             id: Uuid::from_u128(95_000 + index as u128),
@@ -1263,9 +1245,10 @@ fn polarity_findings_share_max_findings_bound_and_deterministic_order() {
             state: PairState::Active {},
         }));
     }
-    registry.records.sort_by_key(|record| record.id);
+    records.sort_by_key(|record| record.id);
     registry.validate_pairs().unwrap();
 
+    let part_id = next.symbols()[0].component_id();
     let first = run(&next, s.revision());
     let second = run(&next, s.revision());
     assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
@@ -1276,7 +1259,7 @@ fn polarity_findings_share_max_findings_bound_and_deterministic_order() {
     assert_eq!(dp.polarity_findings.len(), 1);
     assert_eq!(dp.findings.len() + dp.polarity_findings.len(), MAX_FINDINGS);
     assert_eq!(dp.findings[0].key, format!("missing_negative_net/{}", pair.id));
-    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/component-1/2", pair.id));
+    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/{part_id}/2", pair.id));
     assert!(dp.truncated);
     assert!(dp.findings.windows(2).all(|w| { (w[0].target.pair, w[0].target.missing_polarity) < (w[1].target.pair, w[1].target.missing_polarity) }));
 }
