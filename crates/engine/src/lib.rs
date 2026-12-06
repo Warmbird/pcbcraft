@@ -3576,7 +3576,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: net_classes::SET_PAIR_CLASS,
         title: "Set Differential Pair Class",
-        summary: "Create or replace a class and its pair UUID membership, with optional dimensions and a net-class reference.",
+        summary: "Create or replace a pair class. Sets pair UUID membership, optional dimensions, and a net-class reference.",
         params: &[
             PAIR_REVISION,
             Param { name: "class", kind: ParamKind::PairId, required: true, summary: "New or existing pair-class UUID" },
@@ -3608,13 +3608,13 @@ const CATALOG: &[Command] = &[
     Command {
         id: net_classes::REMOVE_PAIR_CLASS,
         title: "Remove Differential Pair Class",
-        summary: "Remove a class without removing its pairs or member nets.",
+        summary: "Remove a pair class. Keeps its pairs and member nets.",
         params: &[PAIR_REVISION, Param { name: "class", kind: ParamKind::PairId, required: true, summary: "Existing pair-class UUID" }, PAIR_DRY_RUN],
     },
     Command {
         id: net_classes::RESOLVE_PAIR_CLASS,
         title: "Resolve Differential Pair Classes",
-        summary: "Return contributing pair classes, winning dimensions and conflicts without applying rules.",
+        summary: "Resolve pair classes, dimensions, and conflicts. Does not apply rules.",
         params: &[
             PAIR_REVISION,
             PAIR_ID,
@@ -3654,13 +3654,13 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::REMOVE_PAIR,
         title: "Remove Differential Pair",
-        summary: "Remove one relationship and its class memberships without changing either member net.",
+        summary: "Remove a differential pair. Clears its class memberships without changing either member net.",
         params: &[PAIR_REVISION, PAIR_ID, PAIR_DRY_RUN],
     },
     Command {
         id: nets::PROPOSE_PAIRS,
         title: "Review Differential Pair Suggestions",
-        summary: "List pairs and skipped nets from literal name suffixes without changing the project.",
+        summary: "Propose pairs from literal net suffixes. Read-only; lists candidate pairs and skipped nets.",
         params: &[
             PAIR_REVISION,
             Param {
