@@ -1259,6 +1259,8 @@ fn collapsing_split_pane_cancels_pending_library_apply_without_publishing_on_res
     h.state_mut().split_editors(&ctx, true);
     let other = h.state().views.hosts[&h.state().views.main].layout.views().into_iter().find(|id| *id != lib_view).unwrap();
     h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view": other.0, "workspace": "schematic"})).unwrap();
+    h.state_mut().finish_view_actions(&ctx);
+    assert!(h.state().views.view(other).unwrap().library.is_none());
     h.state_mut().activate_editor(&ctx, lib_view);
     h.run();
 

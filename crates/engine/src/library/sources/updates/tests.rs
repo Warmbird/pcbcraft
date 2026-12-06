@@ -5,7 +5,7 @@ use crate::{
         Item as Draft, Kind as DraftKind,
         publishing::{new_library, prepare},
     },
-    library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, Documents, LOAD, PREVIEW_ADOPTION, REMOVE, symbol_digest},
+    library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, Documents, LOAD, NativeSource, PREVIEW_ADOPTION, REMOVE, symbol_digest},
     persistence::{decode_documents, encode_documents},
 };
 use std::sync::{Arc, atomic::AtomicBool};
@@ -1345,7 +1345,7 @@ fn adoption_and_discovery_bound_and_cancel_cold_multipackage_part_and_large_symb
 
     docs_r1.insert("parts/wide-part-r2.json".into(), part_r2.to_string());
     let docs_r2 = docs_r1;
-    session.execute(LOAD, &json!({"source":"coop","documents":docs_r2})).unwrap();
+    session.install_library_source("coop", Arc::new(NativeSource::load(&docs_r2).unwrap())).unwrap();
     // Warm r1 so cooperative work immediately enters cold multi-package validation of r2.
     session.libraries().resolve_part(&r1_ref).unwrap();
     assert!(!session.libraries().part_is_cached(&r2_ref));
@@ -1382,7 +1382,7 @@ fn adoption_and_discovery_bound_and_cancel_cold_multipackage_part_and_large_symb
     assert_eq!(report["outdated_instances"], json!([instance]));
 
     // 2. Reload source so r2 is cold again; Preview yields mid-part and cancel leaves cache cold.
-    session.execute(LOAD, &json!({"source":"coop","documents":docs_r2})).unwrap();
+    session.install_library_source("coop", Arc::new(NativeSource::load(&docs_r2).unwrap())).unwrap();
     session.libraries().resolve_part(&r1_ref).unwrap();
     assert!(!session.libraries().part_is_cached(&r2_ref));
     let state = AdoptionState::capture(&session);
