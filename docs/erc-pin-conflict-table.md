@@ -2,9 +2,9 @@
 
 This reference defines the symmetric default pin-type and hierarchical-interface
 conflict table in `crates/engine/src/erc/conflict_table.rs`. It covers all 11
-component pin electrical types from the [symbol library format](symbol-library.md)
+component pin electrical types from the [symbol library format](libraries/symbol-library.md)
 plus the 5 hierarchical sheet interface directions from
-[hierarchical sheets](hierarchical-sheets.md) (16 connection kinds, 136 unordered
+[hierarchical sheets](schematic/hierarchical-sheets.md) (16 connection kinds, 136 unordered
 pairs).
 
 > **Scope and status:** This document defines the default conflict table data
@@ -172,4 +172,4 @@ rules:
   supply declaration is a net-level rule.
 - **Intentional unused pins:** user-placed no-connect markers on unused pins and
   dangling wires are checked by the existing
-  [no-connect markers check](no-connect-markers.md).
+  [no-connect markers check](schematic/no-connect-markers.md).

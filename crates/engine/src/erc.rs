@@ -158,7 +158,7 @@ pub enum Status {
 
 impl Report {
     /// Current only for the same project at the same revision. Session revisions never repeat,
-    /// so an edit, Undo or Redo after the run always makes it stale.
+    /// so a project edit, or an Undo or Redo of one, after the run always makes it stale.
     pub fn status(&self, project: uuid::Uuid, revision: u64) -> Status {
         if self.project == project && self.revision == revision { Status::Current } else { Status::Stale }
     }
@@ -193,11 +193,15 @@ pub fn run(project: &Project, revision: u64) -> Report {
 }
 
 impl Session {
-    /// The latest report of this opening and its status against the current project, if any.
-    /// Opening a project discards the previous opening's report; edits keep it, as stale.
+    /// The latest report of this project and its status against the current revision, if any.
+    /// Opening, creating, importing or undoing into another project hides any other project's
+    /// report as not run; edits to the same project keep its last run as stale.
     pub fn erc_report(&self) -> Option<(Arc<Report>, Status)> {
         let report = self.erc.clone()?;
         let project = self.project()?;
+        if report.project != project.id() {
+            return None;
+        }
         let status = report.status(project.id(), self.revision());
         Some((report, status))
     }

@@ -16,13 +16,13 @@ changes the project, its revision or its undo history.
 ## Supply identity
 
 Supply identity comes only from the electrical type each pin declares in its
-library definition ([symbol library format](symbol-library.md)), never from a
+library definition ([symbol library format](libraries/symbol-library.md)), never from a
 symbol's drawing or display name:
 
 - a `power_in` pin consumes a supply;
 - a `power_out` pin, such as a regulator output, supplies its net;
 - a power symbol (a definition with an explicit power behavior, named by its
-  component's Value, see [net labels](net-labels.md)) declares the global supply
+  component's Value, see [net labels](schematic/net-labels.md)) declares the global supply
   of the net it sits on. Its own terminal counts as the supply, not as a
   consumer, even though bundled power symbols declare it `power_in`.
 
@@ -34,7 +34,7 @@ shows it) and every `power_in` pin on it, each with the places it is drawn.
 A logical pin drawn on several units of one part is listed once.
 
 A `power_in` pin that is on no net at all is left to the
-[no-connect check](no-connect-markers.md), which reports it as unconnected.
+[no-connect check](schematic/no-connect-markers.md), which reports it as unconnected.
 
 ## `shorted_supplies` (error)
 
@@ -45,7 +45,7 @@ the net in `members`, each with its `supply` name. Several symbols of one
 supply name on a net are not a short.
 
 Supply names are compared as written: `GND` and `gnd` are different names here
-(see [net labels](net-labels.md) for how names join nets). Two `power_out` pins
+(see [net labels](schematic/net-labels.md) for how names join nets). Two `power_out` pins
 on one net are already an error in the
 [pin-type conflict table](erc-pin-conflict-table.md), so this check reads
 power symbols only.
