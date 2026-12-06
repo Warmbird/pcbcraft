@@ -161,6 +161,8 @@ impl Work for pcbcraft_engine::board::route::PlanningJob {
 impl Work for pcbcraft_engine::erc::CheckJob {
     type Output = pcbcraft_engine::erc::Report;
     type Source = pcbcraft_engine::erc::CheckSource;
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    const BROWSER_BATCH: usize = 4;
     fn source(&self) -> &Self::Source {
         self.source()
     }
