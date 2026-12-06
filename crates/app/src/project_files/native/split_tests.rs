@@ -948,7 +948,7 @@ fn metal_base_reopens_current_and_preserves_board_bytes_on_schematic_save() {
     for target in [&root, &archive] {
         let reopened = load(target).unwrap();
         assert!(!reopened.target.needs_upgrade(), "current metal-base project at {target:?}");
-        assert_eq!(reopened.target.documents.as_ref().unwrap()[&board_path], original[&board_path]);
+        assert_eq!(reopened.target.documents().unwrap()[&board_path], original[&board_path]);
         let snapshot = reopened.snapshot.clone();
         save_target(snapshot.clone(), Some(&snapshot), reopened.target, &mut |_| panic!("unchanged Save must not stage")).unwrap();
 
@@ -962,7 +962,7 @@ fn metal_base_reopens_current_and_preserves_board_bytes_on_schematic_save() {
         let saved = load(target).unwrap();
         assert!(!saved.target.needs_upgrade());
         assert_eq!(saved.snapshot.sheets().count(), previous.sheets().count() + 1);
-        assert_eq!(saved.target.documents.as_ref().unwrap()[&board_path], original[&board_path]);
+        assert_eq!(saved.target.documents().unwrap()[&board_path], original[&board_path]);
     }
 }
 
