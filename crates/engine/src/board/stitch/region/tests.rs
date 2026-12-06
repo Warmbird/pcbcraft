@@ -592,3 +592,28 @@ fn overlap_sites_keep_the_disk_inside_every_filled_zone() {
     assert!(filtered.len() < sites.len());
     assert!(!filtered.contains(&Point { x_nm: 7_300_000, y_nm: 5_300_000 }));
 }
+
+/// `pcb.stitch_zones` publishes non-nil UUID schemas for both `group` and `zones[]`, matching
+/// runtime validation.
+#[test]
+fn stitch_zones_schema_excludes_nil_uuid() {
+    let expected = crate::non_nil_uuid_schema();
+    let params = crate::command(STITCH_ZONES).unwrap().to_json()["params"].clone();
+    let mut group_schema = params["properties"]["group"].clone();
+    group_schema.as_object_mut().unwrap().remove("description");
+    assert_eq!(group_schema, expected, "pcb.stitch_zones `group` schema should exclude the nil UUID");
+    assert_eq!(params["properties"]["zones"]["items"], expected, "pcb.stitch_zones `zones[]` items should exclude the nil UUID");
+}
+
+/// Committing `pcb.stitch_zones` retains the session's shared fill-cache slot so unfilling
+/// pours after stitching stays unfilled across `edit.undo`.
+#[test]
+fn stitching_keeps_shared_fill_cache_across_undo() {
+    let (mut s, zones, _) = two_zone_fixture();
+    let result = stitch(&mut s, zones, json!({})).unwrap();
+    assert!(result["stitching"]["placed"].as_u64().unwrap() > 0);
+    s.execute(crate::UNFILL_ZONES, &json!({"board":view(&s).target.board})).unwrap();
+    assert!(!view(&s).zone_fill_enabled());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(!view(&s).zone_fill_enabled(), "undoing stitch_zones must not clear session-wide unfill_zones");
+}

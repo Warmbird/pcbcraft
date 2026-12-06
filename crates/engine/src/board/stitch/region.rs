@@ -629,7 +629,7 @@ async fn prepare(
     }
 
     let mut skipped = Vec::new();
-    let next = if placed.is_empty() {
+    let mut next = if placed.is_empty() {
         (*project).clone()
     } else {
         // Verify the baseline board first so incomplete/truncated boards fail closed before
@@ -736,6 +736,8 @@ async fn prepare(
     };
 
     let dry_run = params["dry_run"].as_bool().unwrap_or(false);
+    // Keep the live session's shared fill cache and memo when committing (only trials are isolated).
+    next.board_fill = project.board_fill.clone();
     // Report in scan order, independent of the random IDs or the DRC pass that found each site.
     skipped.sort_by_key(|(at, _)| (at.y_nm, at.x_nm));
     let skipped: Vec<_> = skipped.into_iter().map(|(at, rule)| json!({"at": at, "rule": rule})).collect();

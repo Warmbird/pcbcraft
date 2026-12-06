@@ -178,8 +178,15 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
     let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
     has_format(ENTRY_POINT, CURRENT_PROJECT_FORMAT)
         && snapshot.board_document_path().is_none_or(|path| {
-            let has_stitch_groups = snapshot.board.vias.iter().any(|via| via.stitch_group.is_some());
-            let format = board_write_format(&snapshot.board, has_stitch_groups, || {
+            let (mut has_stitch_groups, mut has_via_protection) = (false, false);
+            for via in &snapshot.board.vias {
+                has_stitch_groups |= via.stitch_group.is_some();
+                has_via_protection |= via.protection.is_some();
+                if has_stitch_groups {
+                    break;
+                }
+            }
+            let format = board_write_format(&snapshot.board, has_stitch_groups, has_via_protection, || {
                 let mut placements = BoardPlacementFormat::default();
                 for footprint in snapshot.board.footprints() {
                     placements.observe(footprint);
@@ -1192,10 +1199,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
     let supports_stitch_groups = board.format == STITCH_GROUP_BOARD_FORMAT;
-    if !supports_stitch_groups && board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some())) {
+    let has_stitch_groups = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some()));
+    if !supports_stitch_groups && has_stitch_groups {
         return Err(format!("board.json: via stitch groups require board format {STITCH_GROUP_BOARD_FORMAT}."));
     }
-    if board.setup.is_none() && board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some())) {
+    if board.setup.is_none() && has_stitch_groups {
         return Err("board.json: via stitch groups require a board setup.".into());
     }
     let supports_via_protection = supports_stitch_groups || board.format == VIA_PROTECTION_BOARD_FORMAT;
@@ -2965,8 +2973,9 @@ impl DocumentsEncoder {
                 }
                 31 => {
                     if self.board_checks.step(&self.project)? {
+                        let checks = &self.board_checks;
                         let format =
-                            board_write_format(&self.project.board, self.board_checks.has_stitch_groups, || self.board_checks.placement_format);
+                            board_write_format(&self.project.board, checks.has_stitch_groups, checks.has_via_protection, || checks.placement_format);
                         board_metadata_header(&mut self.bytes, &self.project, format)?;
                         if self.project.board.relations.is_some() {
                             self.bytes.write_all(b"  \"relations\": {\n    \"relations\": [\n").map_err(|error| error.to_string())?;
@@ -3486,9 +3495,9 @@ impl BoardSizeCheck {
                     }
                 }
                 SIZE_HEADER => {
-                    let format = *self
-                        .format
-                        .get_or_insert_with(|| board_write_format(board, self.checks.has_stitch_groups, || self.checks.placement_format));
+                    let stitch = self.checks.has_stitch_groups;
+                    let protection = self.checks.has_via_protection;
+                    let format = *self.format.get_or_insert_with(|| board_write_format(board, stitch, protection, || self.checks.placement_format));
                     let done = self.header.step(&mut self.bytes, project, format)?;
                     self.unit(&mut budget);
                     if done {
@@ -3788,6 +3797,7 @@ struct BoardChecks {
     definition_cursor: Option<crate::board::definition::Key>,
     padstack_definitions: BTreeSet<crate::board::definition::Key>,
     has_stitch_groups: bool,
+    has_via_protection: bool,
     placement_format: BoardPlacementFormat,
 }
 
@@ -3810,16 +3820,22 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Metered writers supply stitch-group and
+/// header needs keeps its earlier format and bytes. Metered writers supply via-feature and
 /// placement facts from their existing via and footprint passes without rescanning.
-fn board_write_format(board: &Board, has_stitch_groups: bool, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
+fn board_write_format(
+    board: &Board,
+    has_stitch_groups: bool,
+    has_via_protection: bool,
+    placement_format: impl FnOnce() -> BoardPlacementFormat,
+) -> &'static str {
     if has_stitch_groups {
         return STITCH_GROUP_BOARD_FORMAT;
     }
+    if board.via_protection.is_some() || has_via_protection {
+        return VIA_PROTECTION_BOARD_FORMAT;
+    }
     let placements = placement_format();
-    if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
-        VIA_PROTECTION_BOARD_FORMAT
-    } else if placements.has_windowed_overrides {
+    if placements.has_windowed_overrides {
         WINDOWED_PASTE_BOARD_FORMAT
     } else if !board.local_nets.is_empty() {
         LOCAL_NETS_BOARD_FORMAT
@@ -3892,7 +3908,7 @@ impl BoardChecks {
                     self.advance();
                     if !self.needs_copper_ids(board) {
                         // Only arc and teardrop checks use copper identities; skip tracks, and skip
-                        // vias too when none are present to carry stitch groups.
+                        // vias too when none are present to carry stitch groups or via protection.
                         self.phase = if board.vias.is_empty() { 7 } else { 3 };
                     }
                 }
@@ -3913,6 +3929,7 @@ impl BoardChecks {
                     if needs_copper_ids {
                         self.copper_ids.insert(via.id);
                     }
+                    self.has_via_protection |= via.protection.is_some();
                     if via.stitch_group.is_some() {
                         if board.setup.is_none() {
                             return Err("board.json: via stitch groups require a board setup.".into());

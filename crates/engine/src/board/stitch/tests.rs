@@ -9,7 +9,7 @@ use crate::{
     persistence::{
         BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURRENT_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
         POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
-        decode_documents, encode_documents,
+        decode_documents, encode_documents, has_current_write_formats,
     },
     schematic::Point,
 };
@@ -111,6 +111,7 @@ fn boards_without_groups_keep_current_format_and_step_down_on_clear() {
     let mut s = routed_fixture();
     let vias = place_vias(&mut s, 3, 0);
     let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(has_current_write_formats(&plain, &s.snapshot().unwrap()));
     let (path, mut board) = board_document(&plain);
     assert_eq!(board["format"], CURRENT_BOARD_FORMAT);
     assert!(plain.values().all(|bytes| !String::from_utf8_lossy(bytes).contains("stitch_group")));
@@ -126,6 +127,8 @@ fn boards_without_groups_keep_current_format_and_step_down_on_clear() {
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": Uuid::from_u128(9)})).unwrap();
     let grouped = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_document(&grouped).1["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(has_current_write_formats(&grouped, &s.snapshot().unwrap()));
+    assert!(!has_current_write_formats(&plain, &s.snapshot().unwrap()));
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
 }
@@ -309,29 +312,75 @@ fn stitch_groups_coexist_with_pour_keepouts() {
     assert_eq!(board_document(&after_remove).1["format"], POUR_KEEPOUT_BOARD_FORMAT);
 }
 
-/// Format 77 carries stitch groups together with format 68 via protection, and steps back
-/// down to 68 when the last stitch group is cleared or removed.
+/// Format 77 carries stitch groups together with format 67 windowed paste overrides, and steps
+/// back down to 67 when the last stitch group is cleared or removed.
 #[test]
-fn stitch_groups_coexist_with_via_protection() {
+fn stitch_groups_coexist_with_windowed_paste_overrides() {
+    use crate::board::definition::PadShape;
+    use crate::board::padstack::{LandGeometry, OffsetLand, PadStack, SET_PAD_PROPERTIES};
+
     let mut s = routed_fixture();
     let vias = place_vias(&mut s, 2, 0);
-    let group = Uuid::from_u128(0x6877);
-
-    run(&mut s, crate::board::via_protection::SET_VIA_PROTECTION, json!({"board_default": true, "protection": "tented"})).unwrap();
-    run(&mut s, crate::board::via_protection::SET_VIA_PROTECTION, json!({"vias": [vias[0]], "protection": "plugged"})).unwrap();
-    let with_protection = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(board_document(&with_protection).1["format"], VIA_PROTECTION_BOARD_FORMAT);
+    let group = Uuid::from_u128(0x6777);
+    let fp_id = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
+    let mut windowed = view(&s).pad_properties(&fp_id, "1").unwrap().default.clone();
+    let openings: Vec<OffsetLand> = [(-130_000, -130_000), (130_000, -130_000), (-130_000, 130_000), (130_000, 130_000)]
+        .map(|(x_nm, y_nm)| OffsetLand {
+            geometry: LandGeometry { width_nm: 200_000, height_nm: 200_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+            offset: Point { x_nm, y_nm },
+        })
+        .into();
+    windowed.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: openings, ..PadStack::default() }));
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint": fp_id, "pad": "1", "properties": windowed})).unwrap();
+    let with_windowed = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&with_windowed).1["format"], WINDOWED_PASTE_BOARD_FORMAT);
+    assert!(has_current_write_formats(&with_windowed, &s.snapshot().unwrap()));
 
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
     let combined = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_document(&combined).1["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(has_current_write_formats(&combined, &s.snapshot().unwrap()));
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
-    assert_eq!(reopened.board.via_protection, Some(crate::board::via_protection::ViaProtection::Tented));
-    assert_eq!(
-        reopened.board.vias.iter().find(|via| via.id == vias[0]).and_then(|via| via.protection),
-        Some(crate::board::via_protection::ViaProtection::Plugged)
-    );
+    assert!(reopened.board.footprints()[0].pad_overrides["1"].has_paste_openings());
+
+    s.open_snapshot(reopened);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
+    let stepped_down = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&stepped_down).1["format"], WINDOWED_PASTE_BOARD_FORMAT);
+    assert_eq!(stepped_down, with_windowed);
+
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
+    let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&after_remove).1["format"], WINDOWED_PASTE_BOARD_FORMAT);
+}
+
+/// Format 77 carries stitch groups together with format 68 via protection (both per-via
+/// protection and board default), and steps back down to 68 when the last stitch group is cleared
+/// or removed.
+#[test]
+fn stitch_groups_coexist_with_via_protection() {
+    use crate::board::via_protection::{SET_VIA_PROTECTION, ViaProtection};
+
+    let mut s = routed_fixture();
+    let vias = place_vias(&mut s, 2, 0);
+    let group = Uuid::from_u128(0x6877);
+
+    run(&mut s, SET_VIA_PROTECTION, json!({"board_default": true, "protection": "filled"})).unwrap();
+    run(&mut s, SET_VIA_PROTECTION, json!({"vias": [vias[0]], "protection": "plugged"})).unwrap();
+    let with_protection = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&with_protection).1["format"], VIA_PROTECTION_BOARD_FORMAT);
+    assert!(has_current_write_formats(&with_protection, &s.snapshot().unwrap()));
+
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&combined).1["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(has_current_write_formats(&combined, &s.snapshot().unwrap()));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    assert_eq!(reopened.board.via_protection, Some(ViaProtection::Filled));
+    assert_eq!(reopened.board.vias.iter().find(|via| via.id == vias[0]).unwrap().protection, Some(ViaProtection::Plugged));
 
     s.open_snapshot(reopened);
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
@@ -363,6 +412,9 @@ fn decode_refuses_groups_outside_their_format() {
         FILLED_DRAWING_BOARD_FORMAT,
         ZONE_HOLES_BOARD_FORMAT,
         POUR_KEEPOUT_BOARD_FORMAT,
+        BOARD_TEXT_FORMAT,
+        LOCAL_NETS_BOARD_FORMAT,
+        WINDOWED_PASTE_BOARD_FORMAT,
         VIA_PROTECTION_BOARD_FORMAT,
     ] {
         let mut smuggled = value.clone();
@@ -372,9 +424,8 @@ fn decode_refuses_groups_outside_their_format() {
         bad.insert(key.clone(), serde_json::to_vec(&smuggled).unwrap());
         assert!(matches!(decode_documents(&bad), Err(error) if error.contains("via stitch groups require board format")), "{format}");
     }
-    // Format 62 without filled drawings, format 63 without zone holes, and format 64 without pour
-    // keepouts keep their own refusals (not reported as newer than 77), and skipped formats 58 and
-    // 65 stay unsupported.
+    // Older feature formats without their required record keep their own refusals (not reported as
+    // newer than 77), and skipped formats 58 and 69 stay unsupported.
     {
         let mut bare_filled = value.clone();
         bare_filled["format"] = json!(FILLED_DRAWING_BOARD_FORMAT);
@@ -400,6 +451,38 @@ fn decode_refuses_groups_outside_their_format() {
         assert!(err.contains("format 64 requires a pour keepout") && !err.contains("newer"), "unexpected format 64 refusal: {err}");
     }
     {
+        let mut bare_text = value.clone();
+        bare_text["format"] = json!(BOARD_TEXT_FORMAT);
+        let mut bad = plain.clone();
+        bad.insert(key.clone(), serde_json::to_vec(&bare_text).unwrap());
+        let err = decode_documents(&bad).unwrap_err();
+        assert!(err.contains("format 65 requires a text drawing") && !err.contains("newer"), "unexpected format 65 refusal: {err}");
+    }
+    {
+        let mut bare_local_nets = value.clone();
+        bare_local_nets["format"] = json!(LOCAL_NETS_BOARD_FORMAT);
+        let mut bad = plain.clone();
+        bad.insert(key.clone(), serde_json::to_vec(&bare_local_nets).unwrap());
+        let err = decode_documents(&bad).unwrap_err();
+        assert!(err.contains("format 66 requires a nonempty local net table") && !err.contains("newer"), "unexpected format 66 refusal: {err}");
+    }
+    {
+        let mut bare_windowed = value.clone();
+        bare_windowed["format"] = json!(WINDOWED_PASTE_BOARD_FORMAT);
+        let mut bad = plain.clone();
+        bad.insert(key.clone(), serde_json::to_vec(&bare_windowed).unwrap());
+        let err = decode_documents(&bad).unwrap_err();
+        assert!(err.contains("format 67 requires one") && !err.contains("newer"), "unexpected format 67 refusal: {err}");
+    }
+    {
+        let mut bare_protection = value.clone();
+        bare_protection["format"] = json!(VIA_PROTECTION_BOARD_FORMAT);
+        let mut bad = plain.clone();
+        bad.insert(key.clone(), serde_json::to_vec(&bare_protection).unwrap());
+        let err = decode_documents(&bad).unwrap_err();
+        assert!(err.contains("format 68 requires a via protection") && !err.contains("newer"), "unexpected format 68 refusal: {err}");
+    }
+    {
         let mut empty_keepouts = value.clone();
         empty_keepouts["format"] = json!(STITCH_GROUP_BOARD_FORMAT);
         empty_keepouts["pour_keepouts"] = json!([]);
@@ -407,6 +490,15 @@ fn decode_refuses_groups_outside_their_format() {
         bad.insert(key.clone(), serde_json::to_vec(&empty_keepouts).unwrap());
         let err = decode_documents(&bad).unwrap_err();
         assert!(err.contains("nonempty pour_keepouts") && !err.contains("newer"), "unexpected empty pour_keepouts refusal on 77: {err}");
+    }
+    {
+        let mut empty_local_nets = value.clone();
+        empty_local_nets["format"] = json!(STITCH_GROUP_BOARD_FORMAT);
+        empty_local_nets["local_nets"] = json!([]);
+        let mut bad = plain.clone();
+        bad.insert(key.clone(), serde_json::to_vec(&empty_local_nets).unwrap());
+        let err = decode_documents(&bad).unwrap_err();
+        assert!(err.contains("local net table") && !err.contains("newer"), "unexpected empty local_nets refusal on 77: {err}");
     }
     for skipped_format in ["pcbcraft-board/58", "pcbcraft-board/69"] {
         let mut skipped = value.clone();
@@ -480,23 +572,26 @@ fn refused_readonly_and_unchanged_requests_leave_history_alone() {
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a})).unwrap();
     let snapshot = s.snapshot().unwrap();
     let revision = s.revision();
-    for (command, params, expect_not_found) in [
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": Uuid::nil()}), false),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias}), false),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": false}), false),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": false}), false),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": true}), false),
-        (SET_VIA_STITCH_GROUP, json!({"vias": [], "group": group_a}), false),
-        (SET_VIA_STITCH_GROUP, json!({"vias": [Uuid::from_u128(1)], "group": group_a}), false),
-        (SET_VIA_STITCH_GROUP, json!({"vias": [vias[0], vias[0]], "group": group_a}), false),
-        (REMOVE_STITCH_GROUP, json!({"group": Uuid::from_u128(78)}), true),
-        (REMOVE_STITCH_GROUP, json!({"group": Uuid::nil()}), false),
+    enum Expected {
+        Invalid,
+        NotFound,
+    }
+    for (command, params, expected) in [
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": Uuid::nil()}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": false}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": false}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": true}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": [], "group": group_a}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": [Uuid::from_u128(1)], "group": group_a}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": [vias[0], vias[0]], "group": group_a}), Expected::Invalid),
+        (REMOVE_STITCH_GROUP, json!({"group": Uuid::from_u128(78)}), Expected::NotFound),
+        (REMOVE_STITCH_GROUP, json!({"group": Uuid::nil()}), Expected::Invalid),
     ] {
         let error = run(&mut s, command, params.clone()).unwrap_err();
-        if expect_not_found {
-            assert!(matches!(error, CommandError::NotFound(_)), "{command} {params} -> {error:?}");
-        } else {
-            assert!(matches!(error, CommandError::InvalidParams(_)), "{command} {params} -> {error:?}");
+        match expected {
+            Expected::Invalid => assert!(matches!(error, CommandError::InvalidParams(_)), "{command} {params} -> {error:?}"),
+            Expected::NotFound => assert!(matches!(error, CommandError::NotFound(_)), "{command} {params} -> {error:?}"),
         }
         assert_eq!(s.revision(), revision);
         assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
@@ -694,4 +789,50 @@ fn metered_board_checks_detect_stitch_groups_incrementally() {
     let expected_err = encode_documents(missing_setup.clone()).unwrap_err();
     assert!(expected_err.contains("via stitch groups require a board setup"));
     assert_eq!(crate::persistence::check_board_document_size(&missing_setup).unwrap_err(), expected_err);
+}
+
+/// Both stitch-group commands publish the non-nil UUID schema for `group`, matching runtime checks.
+#[test]
+fn stitch_group_command_schemas_reject_nil_uuid() {
+    let expected = crate::non_nil_uuid_schema();
+    for id in [SET_VIA_STITCH_GROUP, REMOVE_STITCH_GROUP] {
+        let described = crate::command(id).unwrap().to_json();
+        let mut group_schema = described["params"]["properties"]["group"].clone();
+        group_schema.as_object_mut().unwrap().remove("description");
+        assert_eq!(group_schema, expected, "{id} `group` schema should exclude the nil UUID");
+    }
+}
+
+/// `pcb.set_via_stitch_group` publishes the mutually exclusive choice between `group` and
+/// `clear: true`, matching the runtime `InvalidParams` checks.
+#[test]
+fn set_via_stitch_group_schema_requires_group_or_clear_true() {
+    let params = crate::command(SET_VIA_STITCH_GROUP).unwrap().to_json()["params"].clone();
+    let expected = json!([
+        {"required": ["group"], "not": {"required": ["clear"]}},
+        {"required": ["clear"], "properties": {"clear": {"const": true}}, "not": {"required": ["group"]}},
+    ]);
+    assert_eq!(params["oneOf"], expected);
+    assert!(crate::command(REMOVE_STITCH_GROUP).unwrap().to_json()["params"].get("oneOf").is_none());
+
+    let matches_branch = |branch: &Value, candidate: &Value| {
+        let obj = candidate.as_object().unwrap();
+        let req_ok = branch["required"].as_array().is_none_or(|keys| keys.iter().all(|k| obj.contains_key(k.as_str().unwrap())));
+        let not_ok = branch["not"]["required"].as_array().is_none_or(|keys| !keys.iter().all(|k| obj.contains_key(k.as_str().unwrap())));
+        let props_ok = branch["properties"].as_object().is_none_or(|p| p.iter().all(|(k, r)| obj.get(k).is_none_or(|v| v == &r["const"])));
+        req_ok && not_ok && props_ok
+    };
+    let branches = params["oneOf"].as_array().unwrap();
+    let group = Uuid::from_u128(77);
+    for (candidate, expected_valid) in [
+        (json!({"group": group}), true),
+        (json!({"clear": true}), true),
+        (json!({}), false),
+        (json!({"clear": false}), false),
+        (json!({"group": group, "clear": true}), false),
+        (json!({"group": group, "clear": false}), false),
+    ] {
+        let matched = branches.iter().filter(|branch| matches_branch(branch, &candidate)).count();
+        assert_eq!(matched == 1, expected_valid, "{candidate} matched {matched} branch(es)");
+    }
 }

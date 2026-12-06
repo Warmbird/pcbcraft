@@ -393,7 +393,9 @@ impl BoardFragment {
     /// component scope. Circuit fragments retain source sheet identities; no flattening is implicit.
     /// Selections containing zones and boards with unsupported copper are refused in full.
     /// Cut also refuses marked test points and vias with their own protection, which no board
-    /// clipboard format carries; Copy drops via protection instead.
+    /// clipboard format carries; Copy drops via protection instead. Via stitch-group membership is
+    /// not carried by the clipboard format and is cleared for both Copy and Cut, so Cut loses
+    /// stitch-group membership.
     pub fn capture(project: &Project, selection: &BoardSelection, cut: bool) -> Result<Self, CommandError> {
         if !selection.zones.is_empty() {
             return Err(invalid("Zone clipboard copying is not supported yet. Deselect zones before copying or cutting."));
@@ -405,9 +407,7 @@ impl BoardFragment {
             project.board.footprints().iter().filter(|f| selection.footprints.contains(&format!("footprint-{}", f.id))).cloned().collect();
         let drawings: Vec<_> = view.drawings().into_iter().filter(|d| selection.drawings.contains(&d.id)).collect();
         let tracks: Vec<_> = view.tracks().iter().filter(|t| selection.tracks.contains(&t.id)).cloned().collect();
-        // Stitch groups name vias on their own board; a copy starts outside any group.
-        let mut vias: Vec<_> =
-            view.vias().iter().filter(|v| selection.vias.contains(&v.id)).map(|v| Via { stitch_group: None, ..v.clone() }).collect();
+        let mut vias: Vec<_> = view.vias().iter().filter(|v| selection.vias.contains(&v.id)).cloned().collect();
         if selection.is_empty()
             || footprints.len() != selection.footprints.len()
             || drawings.len() != selection.drawings.len()
@@ -422,9 +422,11 @@ impl BoardFragment {
         if cut && vias.iter().any(|via| via.protection.is_some()) {
             return Err(invalid("Cut would discard via protection. Use Move to relocate protected vias."));
         }
-        // No board clipboard format carries via protection yet: copies follow the destination's
-        // board default rather than writing a field older readers would refuse.
+        // No board clipboard format carries stitch groups or via protection yet: copies start
+        // outside any group and follow the destination's board default rather than writing fields
+        // older readers would refuse.
         for via in &mut vias {
+            via.stitch_group = None;
             via.protection = None;
         }
         let components: BTreeSet<_> = footprints.iter().filter_map(Footprint::schematic_owner).collect();
@@ -773,6 +775,7 @@ impl BoardFragment {
 
     /// Construct one complete candidate, optionally deferring the expensive copper check for a
     /// preview. Preview snapshots cannot be submitted as project mutations by a caller.
+    /// Pasted vias are placed outside any stitch group (`stitch_group` is cleared on each copy).
     fn build(
         &self,
         destination: &Project,

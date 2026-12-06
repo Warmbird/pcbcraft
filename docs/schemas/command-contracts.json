@@ -12690,6 +12690,9 @@
           },
           "group": {
             "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
             "type": "string"
           }
         },
@@ -15326,6 +15329,33 @@
     "pcb.set_via_stitch_group": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "required": [
+                "clear"
+              ]
+            },
+            "required": [
+              "group"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "group"
+              ]
+            },
+            "properties": {
+              "clear": {
+                "const": true
+              }
+            },
+            "required": [
+              "clear"
+            ]
+          }
+        ],
         "properties": {
           "board": {
             "format": "uuid",
@@ -15340,6 +15370,9 @@
           },
           "group": {
             "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
             "type": "string"
           },
           "vias": {
@@ -15632,6 +15665,9 @@
           },
           "group": {
             "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
             "type": "string"
           },
           "pitch_nm": {
@@ -15652,6 +15688,9 @@
           "zones": {
             "items": {
               "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
               "type": "string"
             },
             "maxItems": 256,
