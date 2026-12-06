@@ -969,7 +969,7 @@ fn open_erc(h: &mut Harness<'_, PcbApp>) {
 /// Copy the current sheet's placed symbols through the ordinary editor command.
 fn copy_erc_symbols(session: &mut pcbcraft_engine::Session) -> String {
     let symbols = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>();
-    session.execute(pcbcraft_engine::clipboard::COPY, &json!({"items":{"symbols":symbols},"expected_revision":session.revision()}))
+    session.execute(pcbcraft_engine::clipboard::COPY, &json!({"items":{"symbols":symbols,"wires":[]},"expected_revision":session.revision()}))
         .unwrap()["clipboard"].as_str().unwrap().to_owned()
 }
 

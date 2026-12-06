@@ -448,7 +448,8 @@ mod native {
             let ctx = egui::Context::default();
             let mut app = PcbApp::default();
             app.erc_jobs.enable_native_worker();
-            app.session.apply("project.new", &json!({})).unwrap();
+            app.run("project.new", &json!({}));
+            assert!(app.message.is_none());
             app.session
                 .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}))
                 .unwrap();
@@ -572,7 +573,8 @@ mod native {
             let ctx = egui::Context::default();
             let mut app = PcbApp::default();
             app.erc_jobs.enable_native_worker();
-            app.session.apply("project.new", &json!({})).unwrap();
+            app.run("project.new", &json!({}));
+            assert!(app.message.is_none());
             app.session
                 .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}))
                 .unwrap();

@@ -296,9 +296,9 @@ fn unit_placement_batched_compute_yields_and_works_in_read_only_sessions() {
         drawing.ordinal = i;
         symbols.push(drawing);
     }
-    let snapshot = Arc::new(project);
     let mut ro = Session::with_scope(SessionScope::ReadOnly);
-    ro.open_snapshot(snapshot.clone());
+    ro.open_snapshot(Arc::new(project));
+    let snapshot = ro.snapshot().unwrap();
     let revision = ro.revision();
 
     // Poll once and drop: cancellation leaves the read-only session untouched.
@@ -314,8 +314,9 @@ fn unit_placement_batched_compute_yields_and_works_in_read_only_sessions() {
     // Complete through batched compute and verify exact parity with synchronous `erc::run`.
     let input = ro.prepare_erc(&json!({})).unwrap();
     let prepared = finish(input.compute());
-    let expected = serde_json::to_vec(&erc::run(&snapshot, revision)).unwrap();
-    assert_eq!(serde_json::to_vec(&prepared.reply()["erc_report"]).unwrap(), expected);
+    let sync = erc::run(&snapshot, revision);
+    assert_eq!(serde_json::to_vec(&prepared.report).unwrap(), serde_json::to_vec(&sync).unwrap());
+    assert_eq!(prepared.reply()["erc_report"], serde_json::to_value(&sync).unwrap());
     assert!(prepared.publish(&mut ro));
     assert_eq!(ro.erc_report().unwrap().0.unit_placement().unwrap().total_findings, 96);
     assert!(Arc::ptr_eq(&snapshot, &ro.snapshot().unwrap()));
@@ -374,9 +375,9 @@ fn unit_placement_scales_linearly_at_ten_thousand_parts() {
     assert!(report.truncated);
 
     // Mid-run cancellation on the 10,000-part snapshot leaves a read-only session untouched.
-    let snapshot = Arc::new(project);
     let mut ro = Session::with_scope(SessionScope::ReadOnly);
-    ro.open_snapshot(snapshot.clone());
+    ro.open_snapshot(Arc::new(project));
+    let snapshot = ro.snapshot().unwrap();
     {
         let mut fut = std::pin::pin!(ro.prepare_erc(&json!({})).unwrap().compute());
         for step in 0..10 {

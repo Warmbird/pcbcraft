@@ -1382,8 +1382,9 @@ fn multi_unit_batched_compute_yields_and_matches_sync_run() {
     // Complete through batched compute and verify exact parity with synchronous `erc::run`.
     let input = s.prepare_erc(&json!({})).unwrap();
     let prepared = finish(input.compute());
-    let expected = serde_json::to_vec(&run(&before, revision)).unwrap();
-    assert_eq!(serde_json::to_vec(&prepared.reply()["erc_report"]).unwrap(), expected);
+    let sync = run(&before, revision);
+    assert_eq!(serde_json::to_vec(&prepared.report).unwrap(), serde_json::to_vec(&sync).unwrap());
+    assert_eq!(prepared.reply()["erc_report"], serde_json::to_value(&sync).unwrap());
     assert!(prepared.publish(&mut s));
     assert_eq!(s.erc_report().unwrap().0.multi_unit_consistency().unwrap().total_findings, 96);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
@@ -1536,13 +1537,6 @@ fn multi_unit_scaled_cold_unaliased_graph_batches_and_skips_display_when_clean()
         "expected lazy batched display-name assignment to add >=50 polls over clean run (clean={clean_polls}, conflicted={conflicted_polls})"
     );
     assert!(conflicted_snap.named_graph.get().is_none(), "cold conflicted ERC must leave named_graph untouched");
-    assert_eq!(serde_json::to_vec(&conflicted_prepared.report).unwrap(), serde_json::to_vec(&run(&conflicted_snap, conflicted.revision())).unwrap());
-    let mu = conflicted_prepared.report.multi_unit_consistency().unwrap();
-    assert_eq!(mu.total_findings, 1);
-    assert_eq!(mu.findings[0].rule, multi_unit::SHARED_PIN_NET_CONFLICT);
-    assert_eq!(mu.findings[0].terminal.as_deref(), Some("3"));
-    assert_eq!(mu.findings[0].nets, ["GND", "VCC"]);
-
     // Mid-run cancellation during the lazy batched display-name pass leaves session and cache untouched.
     {
         let mut fut = std::pin::pin!(conflicted.prepare_erc(&json!({})).unwrap().compute());
@@ -1556,4 +1550,11 @@ fn multi_unit_scaled_cold_unaliased_graph_batches_and_skips_display_when_clean()
     }
     assert!(conflicted.erc_report().is_none());
     assert!(conflicted_snap.named_graph.get().is_none(), "cancelled conflicted ERC must leave named_graph cold");
+
+    assert_eq!(serde_json::to_vec(&conflicted_prepared.report).unwrap(), serde_json::to_vec(&run(&conflicted_snap, conflicted.revision())).unwrap());
+    let mu = conflicted_prepared.report.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 1);
+    assert_eq!(mu.findings[0].rule, multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert_eq!(mu.findings[0].terminal.as_deref(), Some("3"));
+    assert_eq!(mu.findings[0].nets, ["GND", "VCC"]);
 }
