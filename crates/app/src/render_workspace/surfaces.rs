@@ -466,11 +466,23 @@ mod tests {
         let mask_top = board.layers().iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(Side::Front)).unwrap().id;
         let mask_bottom = board.layers().iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(Side::Back)).unwrap().id;
         let mut by_mask: std::collections::BTreeMap<uuid::Uuid, Vec<[Vec3; 3]>> = std::collections::BTreeMap::new();
-        visit_mask_and_silkscreen(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, |material, layer, points| {
-            if material == Material::Mask {
-                by_mask.entry(layer).or_default().push(points);
-            }
-        })
+        visit(
+            board,
+            1_600_000,
+            crate::render_workspace::copper::RASTER_OFFSET_MM,
+            Detail { chord_nm: crate::render_workspace::copper::CHORD_NM, footprint_references: false, board_silkscreen: false },
+            Selection {
+                layers: u128::MAX,
+                visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
+                fill: None,
+                artwork_only: false,
+            },
+            |material, layer, points| {
+                if material == Material::Mask {
+                    by_mask.entry(layer).or_default().push(points);
+                }
+            },
+        )
         .unwrap();
 
         let covers = |layer: uuid::Uuid, x: f64, y: f64| -> bool {

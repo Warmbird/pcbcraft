@@ -646,8 +646,12 @@ impl Contacts {
                 self.layers[node].iter().any(|layer| self.layers[other].contains(layer))
                     && self.pad_contours[node].overlaps(&self.pad_contours[other])
             } else {
+                let (a, b) = (self.bounds[node], self.bounds[other]);
                 node.max(other) >= self.pads
-                    && bounds_touch(self.bounds[node], self.bounds[other])
+                    && a[0] <= b[2]
+                    && b[0] <= a[2]
+                    && a[1] <= b[3]
+                    && b[1] <= a[3]
                     && self.shapes[node].touches_with_layers(
                         self.layers.get(node).map(Vec::as_slice),
                         &self.shapes[other],

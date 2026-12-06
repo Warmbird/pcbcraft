@@ -2,15 +2,18 @@
 //! topology edits, clipboard, teardrops, and backward compatibility.
 use super::*;
 use crate::{
-    ADD_TRACKS, ADD_VIA, ADD_ZONE, INITIALIZE_BOARD_SETUP, REFILL_ZONES, SET_BOARD_SETUP, SET_COPPER_LOCKED, SET_RULES, SET_VIA_PAD_STACK,
-    SET_VIA_SIZE, Session,
+    ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, REFILL_ZONES, SET_COPPER_LOCKED, SET_VIA_PAD_STACK, SET_VIA_SIZE, Session,
     board::{
         clipboard::{COPY, PASTE},
-        drc::{Kind, Rules},
-        drc::dirty::{ChangeKind, EditDelta},
+        drc::{
+            Kind, Rules,
+            dirty::{ChangeKind, EditDelta},
+            tests::outline,
+        },
         setup::BoardSetup,
         teardrop::{Length, Parameters as TeardropParams, ViaTeardrop},
         track::tests::view,
+        zones::{ADD_ZONE, Options as ZoneOptions},
     },
     persistence::{CURRENT_BOARD_FORMAT, Documents, decode_documents, encode_documents, test_board_path},
     schematic::Point,
@@ -47,7 +50,7 @@ fn four_layer_fixture() -> Session {
         )
         .unwrap();
     session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
-    super::outline(&mut session);
+    outline(&mut session);
     session
 }
 
@@ -94,14 +97,14 @@ fn uniform_via_keeps_legacy_format_and_tented_masks() {
     }
 
     let files = view(&session).fabrication_outputs().unwrap();
-    let copper_files: Vec<_> = files.iter().filter(|file| file.name.contains("-Cu_") || file.name.ends_with(".gtl") || file.name.ends_with(".gbl") || file.name.ends_with(".g2") || file.name.ends_with(".g3")).collect();
+    let copper_files: Vec<_> = files.iter().filter(|file| file.contents.contains("TF.FileFunction,Copper,")).collect();
     assert_eq!(copper_files.len(), 4, "expected 4 copper Gerber files: {:?}", files.iter().map(|f| &f.name).collect::<Vec<_>>());
     for file in &copper_files {
         assert!(file.contents.contains("ViaPad"), "{} should flash uniform via pad", file.name);
         assert!(file.contents.contains("C,0.600000*%"), "{} should use 0.6 mm via aperture", file.name);
     }
-    let mask_top = files.iter().find(|file| file.name.ends_with(".gts")).unwrap();
-    let mask_bottom = files.iter().find(|file| file.name.ends_with(".gbs")).unwrap();
+    let mask_top = files.iter().find(|file| file.contents.contains("TF.FileFunction,Soldermask,Top")).unwrap();
+    let mask_bottom = files.iter().find(|file| file.contents.contains("TF.FileFunction,Soldermask,Bot")).unwrap();
     assert!(!mask_top.contents.contains("X20000000Y-20000000D03*"), "tented via should not flash Mask_Top");
     assert!(!mask_bottom.contents.contains("X20000000Y-20000000D03*"), "tented via should not flash Mask_Bottom");
 }
@@ -195,12 +198,12 @@ fn per_layer_via_pad_stack_gerber_and_mask_export() {
         .unwrap();
 
     let files = view(&session).fabrication_outputs().unwrap();
-    let front_gerber = files.iter().find(|f| f.name.ends_with(".gtl")).unwrap();
-    let inner1_gerber = files.iter().find(|f| f.name.ends_with(".g2")).unwrap();
-    let inner2_gerber = files.iter().find(|f| f.name.ends_with(".g3")).unwrap();
-    let back_gerber = files.iter().find(|f| f.name.ends_with(".gbl")).unwrap();
-    let mask_top = files.iter().find(|f| f.name.ends_with(".gts")).unwrap();
-    let mask_bottom = files.iter().find(|f| f.name.ends_with(".gbs")).unwrap();
+    let front_gerber = files.iter().find(|f| f.contents.contains("TF.FileFunction,Copper,L1,Top")).unwrap();
+    let inner1_gerber = files.iter().find(|f| f.contents.contains("TF.FileFunction,Copper,L2,Inr")).unwrap();
+    let inner2_gerber = files.iter().find(|f| f.contents.contains("TF.FileFunction,Copper,L3,Inr")).unwrap();
+    let back_gerber = files.iter().find(|f| f.contents.contains("TF.FileFunction,Copper,L4,Bot")).unwrap();
+    let mask_top = files.iter().find(|f| f.contents.contains("TF.FileFunction,Soldermask,Top")).unwrap();
+    let mask_bottom = files.iter().find(|f| f.contents.contains("TF.FileFunction,Soldermask,Bot")).unwrap();
     let pth = files.iter().find(|f| f.name.ends_with("-PTH.drl")).unwrap();
 
     assert!(front_gerber.contents.contains("C,0.800000*%"), "front should emit 0.8 mm via pad");
@@ -231,8 +234,8 @@ fn per_layer_via_pad_stack_gerber_and_mask_export() {
         )
         .unwrap();
     let files = view(&session).fabrication_outputs().unwrap();
-    let mask_top = files.iter().find(|f| f.name.ends_with(".gts")).unwrap();
-    let mask_bottom = files.iter().find(|f| f.name.ends_with(".gbs")).unwrap();
+    let mask_top = files.iter().find(|f| f.contents.contains("TF.FileFunction,Soldermask,Top")).unwrap();
+    let mask_bottom = files.iter().find(|f| f.contents.contains("TF.FileFunction,Soldermask,Bot")).unwrap();
     assert!(!mask_top.contents.contains("X20000000Y-20000000D03*"), "front mask should now be tented");
     assert!(mask_bottom.contents.contains("C,0.700000*%"), "back mask should emit 0.7 mm opening");
     assert!(mask_bottom.contents.contains("X20000000Y-20000000D03*"), "back mask should flash via opening");
@@ -409,7 +412,8 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
     );
 
     // Zone fill on Inner2 (omitted land) for Net B must keep out around the barrel without shorting.
-    let net_b_name = view(&clear_session).footprints().nth(1).unwrap().pads.iter().find(|p| p.number == "2").unwrap().net.clone().unwrap();
+    let feeder_via = view(&clear_session).vias().iter().find(|v| v.at == feeder).unwrap().id;
+    let net_b_target = view(&clear_session).net_class_target_for_copper(&feeder_via.to_string()).unwrap().unwrap();
     let zone_points = vec![
         pt(18_000_000, 18_000_000),
         pt(22_000_000, 18_000_000),
@@ -421,8 +425,8 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
             ADD_ZONE,
             &json!({
                 "layer": c_inner2,
-                "net": net_b_name,
-                "clearance_nm": 200_000,
+                "target": net_b_target,
+                "options": ZoneOptions { clearance_nm: Some(200_000), ..ZoneOptions::default() },
                 "points": zone_points,
                 "expected_revision": clear_session.revision(),
             }),
@@ -436,8 +440,8 @@ fn per_layer_via_connectivity_clearance_and_plated_barrel_on_omitted_layer() {
     // should be filled on Inner2, whereas the center of the barrel must be empty!
     let contains = |x: i64, y: i64| -> bool {
         fill.zones[0].islands.iter().any(|island| {
-            let probe = pcbcraft_geometry::Regions::circle([x, y], 2_000).unwrap();
-            island.region.boolean(&probe, pcbcraft_geometry::Operation::Intersection).is_ok_and(|r| !r.is_empty())
+            let probe = pcbcraft_geometry::planar::Regions::circle([x, y], 2_000).unwrap();
+            island.region.boolean(&probe, pcbcraft_geometry::planar::Operation::Intersection).is_ok_and(|r| !r.is_empty())
         })
     };
     assert!(!contains(via_at.x_nm, via_at.y_nm), "zone must keep out of plated barrel on omitted layer");
@@ -611,16 +615,10 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
     session.apply(SET_COPPER_LOCKED, &json!({"vias": [via_id], "locked": false, "expected_revision": session.revision()})).unwrap();
 
     // Board setup topology change removing Inner2 (referenced by via pad_stack) is refused.
-    let setup_2 = BoardSetup::preset(2).unwrap();
-    let mut two_layer_setup = view(&session).board_setup().unwrap().clone();
-    // Replace layers/stackup with 2-layer topology keeping outer copper IDs so only inner layers drop.
-    let front_id = front;
-    let back_id = four_copper(&session)[3];
-    let _ = (setup_2, front_id, back_id);
-    two_layer_setup.layers.retain(|l| l.id != inner2 && l.id != four_copper(&session)[1]);
-    two_layer_setup.stackup.retain(|s| s.layer.is_none_or(|id| two_layer_setup.layers.iter().any(|l| l.id == id)));
+    let before_setup = view(&session).setup().unwrap();
+    let two_layer_setup = BoardSetup::preset(2).unwrap();
     assert!(
-        validate_topology_change(view(&session).board_setup().unwrap(), &two_layer_setup, view(&session).project()).is_err(),
+        validate_topology_change(&view(&session).project().board, before_setup, &two_layer_setup).is_err(),
         "removing copper layers referenced by a via pad_stack must be refused"
     );
 
@@ -665,7 +663,4 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
     let td_inner2 = ViaTeardrop { id: Uuid::from_u128(2), board: view(&session).target, via: via_id, track: inner2_track, parameters: params };
     assert!(td_front.derive(view(&session)).is_ok(), "teardrop on 0.8 mm front via land should derive");
     assert!(td_inner2.derive(view(&session)).is_err(), "teardrop on omitted inner2 via layer should be refused");
-
-    // Suppress unused warning on SET_BOARD_SETUP and SET_RULES if kept for future assertions.
-    let _ = (SET_BOARD_SETUP, SET_RULES);
 }
