@@ -31,6 +31,36 @@ pub const EXPORT_TEST_POINTS: &str = "pcb.export_test_points";
 // The copper walk runs on the command caller, including the live editor. Limit its
 // pair count to at most 256 * 255 / 2 before resolving any geometry.
 const MAX_VIA_REPORT_OBJECTS: usize = 256;
+// Synchronous reporting runs on the command caller, including the live editor. Cap total
+// marked test points so pad-only and no-baseline via boards stay bounded in time and memory.
+const MAX_REPORT_PROBES: usize = 8_192;
+// Cap emitted pairwise `probes_too_close` findings so dense clusters or large spacing
+// thresholds cannot trigger quadratic O(N^2) findings allocation and JSON serialization.
+const MAX_PROBE_SPACING_FINDINGS: usize = 1_000;
+// Deterministic work budget across part-outline projection and BVH probe-access queries so
+// degenerate overlapping parts or dense point clouds cannot freeze the synchronous caller.
+const MAX_PROBE_ACCESS_WORK: usize = 8_000_000;
+
+/// Deterministic step counter bounding synchronous probe-access geometry and BVH work.
+#[derive(Clone, Copy, Debug)]
+struct WorkBudget {
+    remaining: usize,
+}
+
+impl WorkBudget {
+    /// Start a synchronous work budget with `limit` permitted units.
+    fn new(limit: usize) -> Self {
+        Self { remaining: limit }
+    }
+
+    /// Consume `cost` units of work, failing closed once the synchronous budget is exhausted.
+    fn consume(&mut self, cost: usize) -> Result<(), String> {
+        self.remaining = self.remaining.checked_sub(cost).ok_or_else(|| {
+            format!("Test-point probe-access checks exceeded the synchronous work budget ({MAX_PROBE_ACCESS_WORK} units).")
+        })?;
+        Ok(())
+    }
+}
 
 /// Default minimum center-to-center spacing between same-side probes, in millimeters (50 mil).
 pub(crate) const DEFAULT_MIN_PROBE_SPACING_MM: f64 = 1.27;
@@ -166,6 +196,7 @@ struct Report {
     board_revision: u64,
     board_digest: String,
     part_outline: &'static str,
+    probes_too_close_truncated: bool,
     options: ProbeOptions,
     nets: Vec<String>,
     rows: Vec<Row>,
@@ -248,10 +279,11 @@ fn via_nets(view: BoardView<'_>, pad_net: impl Fn(Pad) -> Option<usize>) -> BTre
 
 /// Keep closed polygons exact. Open paths can be clipped pieces of one outline,
 /// so conservatively enclose all of them together rather than tracing only their edges.
-fn shapes_from_graphics<'a>(graphics: impl Iterator<Item = &'a GraphicView>) -> Vec<Shape> {
+fn shapes_from_graphics<'a>(graphics: impl Iterator<Item = &'a GraphicView>, budget: &mut WorkBudget) -> Result<Vec<Shape>, String> {
     let mut shapes = Vec::new();
     let mut open_bounds = None;
     for graphic in graphics {
+        budget.consume(graphic.points.len().max(1))?;
         if graphic.closed {
             let mut points = graphic.points.clone();
             while points.len() > 1 && points.first() == points.last() {
@@ -269,7 +301,7 @@ fn shapes_from_graphics<'a>(graphics: impl Iterator<Item = &'a GraphicView>) -> 
         }
     }
     shapes.extend(open_bounds.map(Shape::Bounds));
-    shapes
+    Ok(shapes)
 }
 
 /// Enclose both axis-aligned bounds in one rectangle.
@@ -291,18 +323,32 @@ fn points_bounds(points: &[Point]) -> Option<[i64; 4]> {
 }
 
 /// Capture each footprint's courtyard outline when present, otherwise fall back to its body
-/// (fabrication graphics, non-reference silkscreen, or pad envelope).
-fn capture_part_outlines(view: BoardView<'_>) -> (Vec<PartOutline>, &'static str) {
+/// (fabrication graphics, non-reference silkscreen, or pad envelope), charging projection work
+/// to `budget` before and during footprint resolution.
+fn capture_part_outlines(view: BoardView<'_>, budget: &mut WorkBudget) -> Result<(Vec<PartOutline>, &'static str), String> {
+    let board = &view.project().board;
+    for footprint in board.footprints() {
+        let def_cost = board.definition_for(footprint).map_or(1, |def| {
+            def.pads
+                .len()
+                .saturating_mul(4)
+                .saturating_add(def.graphics.len())
+                .saturating_add(def.artwork.len())
+                .saturating_add(def.silkscreen.len())
+                .max(1)
+        });
+        budget.consume(def_cost)?;
+    }
     let mut outlines = Vec::new();
     let mut used_courtyard = false;
     let mut used_body = false;
     for footprint in view.footprints() {
-        let courtyard = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Courtyard));
+        let courtyard = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Courtyard), budget)?;
         let (kind, shapes) = if !courtyard.is_empty() {
             used_courtyard = true;
             (OutlineKind::Courtyard, courtyard)
         } else {
-            let body = body_shapes(&footprint);
+            let body = body_shapes(&footprint, budget)?;
             if body.is_empty() {
                 continue;
             }
@@ -320,21 +366,22 @@ fn capture_part_outlines(view: BoardView<'_>) -> (Vec<PartOutline>, &'static str
         (true, true) => "mixed",
         (false, false) => "none",
     };
-    (outlines, summary)
+    Ok((outlines, summary))
 }
 
 /// Fallback body shapes when a footprint has no courtyard graphic.
-fn body_shapes(footprint: &FootprintView<'_>) -> Vec<Shape> {
-    let fab = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Fabrication));
+fn body_shapes(footprint: &FootprintView<'_>, budget: &mut WorkBudget) -> Result<Vec<Shape>, String> {
+    let fab = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Fabrication), budget)?;
     if !fab.is_empty() {
-        return fab;
+        return Ok(fab);
     }
-    let silk = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Silkscreen && !g.reference));
+    let silk = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Silkscreen && !g.reference), budget)?;
     if !silk.is_empty() {
-        return silk;
+        return Ok(silk);
     }
     let mut bounds: Option<[i64; 4]> = None;
     for pad in &footprint.pads {
+        budget.consume(1)?;
         let pad_bounds = if let Some(corners) = pad.copper {
             let min_x = corners.iter().map(|c| c.x_nm).min().unwrap_or(pad.center.x_nm);
             let min_y = corners.iter().map(|c| c.y_nm).min().unwrap_or(pad.center.y_nm);
@@ -353,7 +400,7 @@ fn body_shapes(footprint: &FootprintView<'_>) -> Vec<Shape> {
         };
         bounds = Some(bounds.map_or(pad_bounds, |existing| union_bounds(existing, pad_bounds)));
     }
-    bounds.into_iter().map(Shape::Bounds).collect()
+    Ok(bounds.into_iter().map(Shape::Bounds).collect())
 }
 
 /// True when `p` lies on the closed segment `a..=b`, decided with exact integer arithmetic.
@@ -439,16 +486,18 @@ fn max_dist_sq_for_rounded(max_nm: i64) -> i128 {
 }
 
 /// Distance in nanometers from `p` to a shape; returns `0` when `p` lies inside or on the boundary.
-fn distance_to_shape_nm(p: Point, shape: &Shape) -> i64 {
+fn distance_to_shape_nm(p: Point, shape: &Shape, budget: &mut WorkBudget) -> Result<i64, String> {
     match shape {
         Shape::Polygon { points, bounds } => {
+            budget.consume(points.len().max(1))?;
             if aabb_dist_sq(p, *bounds) == 0 && point_in_polygon(p, points) {
-                return 0;
+                return Ok(0);
             }
             let n = points.len();
-            (0..n).map(|i| point_to_segment_nm(p, points[i], points[(i + 1) % n])).min().unwrap_or(i64::MAX)
+            Ok((0..n).map(|i| point_to_segment_nm(p, points[i], points[(i + 1) % n])).min().unwrap_or(i64::MAX))
         }
         Shape::Bounds([min_x, min_y, max_x, max_y]) => {
+            budget.consume(1)?;
             let dx = if p.x_nm < *min_x {
                 (i128::from(*min_x) - i128::from(p.x_nm)) as f64
             } else if p.x_nm > *max_x {
@@ -463,14 +512,33 @@ fn distance_to_shape_nm(p: Point, shape: &Shape) -> i64 {
             } else {
                 0.0
             };
-            dx.hypot(dy).round() as i64
+            Ok(dx.hypot(dy).round() as i64)
         }
     }
 }
 
-/// Minimum distance in nanometers from `p` to any shape of `part` (`0` means under the part).
-fn distance_to_part_nm(p: Point, part: &PartOutline) -> i64 {
-    part.shapes.iter().map(|shape| distance_to_shape_nm(p, shape)).min().unwrap_or(i64::MAX)
+/// Minimum distance in nanometers from `p` to any shape of `part` (`0` means under the part),
+/// pruning shapes whose bounding box cannot match or beat `max_dist_nm`.
+fn distance_to_part_nm(p: Point, part: &PartOutline, max_dist_nm: Option<i64>, budget: &mut WorkBudget) -> Result<i64, String> {
+    let mut best = i64::MAX;
+    let mut limit_nm = max_dist_nm;
+    for shape in &part.shapes {
+        if let Some(limit) = limit_nm
+            && aabb_dist_sq(p, shape.bounds()) > max_dist_sq_for_rounded(limit)
+        {
+            budget.consume(1)?;
+            continue;
+        }
+        let dist = distance_to_shape_nm(p, shape, budget)?;
+        if dist < best {
+            best = dist;
+            limit_nm = Some(limit_nm.map_or(dist, |current| current.min(dist)));
+            if best == 0 {
+                break;
+            }
+        }
+    }
+    Ok(best)
 }
 
 /// Euclidean distance in nanometers between two board points.
@@ -497,6 +565,7 @@ struct Bvh {
 struct BvhNode {
     bounds: [i64; 4],
     min_item_index: usize,
+    max_item_index: usize,
     kind: BvhNodeKind,
 }
 
@@ -507,27 +576,36 @@ enum BvhNodeKind {
 
 impl Bvh {
     /// Build a deterministic median-split BVH over `indices` using their axis-aligned bounds.
-    fn build(mut indices: Vec<usize>, bounds_of: impl Fn(usize) -> [i64; 4]) -> Self {
+    fn build(mut indices: Vec<usize>, bounds_of: impl Fn(usize) -> [i64; 4], budget: &mut WorkBudget) -> Result<Self, String> {
         if indices.is_empty() {
-            return Self { nodes: Vec::new(), order: indices };
+            return Ok(Self { nodes: Vec::new(), order: indices });
         }
         let mut nodes = Vec::with_capacity((indices.len() / BVH_LEAF_SIZE).saturating_mul(2).max(1));
-        Self::build_node(&mut nodes, &mut indices, 0, &bounds_of);
-        Self { nodes, order: indices }
+        Self::build_node(&mut nodes, &mut indices, 0, &bounds_of, budget)?;
+        Ok(Self { nodes, order: indices })
     }
 
     /// Recursively partition `slice` along its longest axis into a balanced BVH subtree.
-    fn build_node(nodes: &mut Vec<BvhNode>, slice: &mut [usize], offset: usize, bounds_of: &impl Fn(usize) -> [i64; 4]) -> usize {
+    fn build_node(
+        nodes: &mut Vec<BvhNode>,
+        slice: &mut [usize],
+        offset: usize,
+        bounds_of: &impl Fn(usize) -> [i64; 4],
+        budget: &mut WorkBudget,
+    ) -> Result<usize, String> {
+        budget.consume(slice.len())?;
         let mut bounds = bounds_of(slice[0]);
         let mut min_item_index = slice[0];
+        let mut max_item_index = slice[0];
         for &item in &slice[1..] {
             bounds = union_bounds(bounds, bounds_of(item));
             min_item_index = min_item_index.min(item);
+            max_item_index = max_item_index.max(item);
         }
         let node_idx = nodes.len();
         if slice.len() <= BVH_LEAF_SIZE {
-            nodes.push(BvhNode { bounds, min_item_index, kind: BvhNodeKind::Leaf { start: offset, len: slice.len() } });
-            return node_idx;
+            nodes.push(BvhNode { bounds, min_item_index, max_item_index, kind: BvhNodeKind::Leaf { start: offset, len: slice.len() } });
+            return Ok(node_idx);
         }
         let span_x = i128::from(bounds[2]) - i128::from(bounds[0]);
         let span_y = i128::from(bounds[3]) - i128::from(bounds[1]);
@@ -538,12 +616,12 @@ impl Bvh {
             let center = if split_x { i128::from(b[0]) + i128::from(b[2]) } else { i128::from(b[1]) + i128::from(b[3]) };
             (center, item)
         });
-        nodes.push(BvhNode { bounds, min_item_index, kind: BvhNodeKind::Branch { left: 0, right: 0 } });
+        nodes.push(BvhNode { bounds, min_item_index, max_item_index, kind: BvhNodeKind::Branch { left: 0, right: 0 } });
         let (left_slice, right_slice) = slice.split_at_mut(mid);
-        let left = Self::build_node(nodes, left_slice, offset, bounds_of);
-        let right = Self::build_node(nodes, right_slice, offset + mid, bounds_of);
+        let left = Self::build_node(nodes, left_slice, offset, bounds_of, budget)?;
+        let right = Self::build_node(nodes, right_slice, offset + mid, bounds_of, budget)?;
         nodes[node_idx].kind = BvhNodeKind::Branch { left, right };
-        node_idx
+        Ok(node_idx)
     }
 
     /// Find the minimum `(distance_nm, item_index)` across all items accepted by `eval`,
@@ -553,14 +631,16 @@ impl Bvh {
         p: Point,
         best: &mut Option<(i64, usize)>,
         stack: &mut Vec<usize>,
-        mut eval: impl FnMut(usize, Option<(i64, usize)>) -> Option<i64>,
-    ) {
+        budget: &mut WorkBudget,
+        mut eval: impl FnMut(usize, Option<(i64, usize)>, &mut WorkBudget) -> Result<Option<i64>, String>,
+    ) -> Result<(), String> {
         if self.nodes.is_empty() {
-            return;
+            return Ok(());
         }
         stack.clear();
         stack.push(0);
         while let Some(node_idx) = stack.pop() {
+            budget.consume(1)?;
             #[cfg(test)]
             BVH_NODE_VISITS.with(|count| count.set(count.get() + 1));
             let node = &self.nodes[node_idx];
@@ -576,6 +656,7 @@ impl Bvh {
             match node.kind {
                 BvhNodeKind::Leaf { start, len } => {
                     for &item in &self.order[start..start + len] {
+                        budget.consume(1)?;
                         #[cfg(test)]
                         BVH_ITEM_EVALS.with(|count| count.set(count.get() + 1));
                         if let Some((best_dist, best_idx)) = *best
@@ -584,7 +665,7 @@ impl Bvh {
                         {
                             continue;
                         }
-                        if let Some(dist) = eval(item, *best)
+                        if let Some(dist) = eval(item, *best, budget)?
                             && best.is_none_or(|(best_dist, best_idx)| (dist, item) < (best_dist, best_idx))
                         {
                             *best = Some((dist, item));
@@ -605,12 +686,20 @@ impl Bvh {
                 }
             }
         }
+        Ok(())
     }
 
     /// Find the minimum distance to any accepted item, returning early as soon as `0` is reached.
-    fn nearest_distance(&self, p: Point, best: &mut Option<i64>, stack: &mut Vec<usize>, mut eval: impl FnMut(usize) -> Option<i64>) {
+    fn nearest_distance(
+        &self,
+        p: Point,
+        best: &mut Option<i64>,
+        stack: &mut Vec<usize>,
+        budget: &mut WorkBudget,
+        mut eval: impl FnMut(usize) -> Option<i64>,
+    ) -> Result<(), String> {
         if self.nodes.is_empty() || *best == Some(0) {
-            return;
+            return Ok(());
         }
         stack.clear();
         stack.push(0);
@@ -618,6 +707,7 @@ impl Bvh {
             if *best == Some(0) {
                 break;
             }
+            budget.consume(1)?;
             #[cfg(test)]
             BVH_NODE_VISITS.with(|count| count.set(count.get() + 1));
             let node = &self.nodes[node_idx];
@@ -630,6 +720,7 @@ impl Bvh {
             match node.kind {
                 BvhNodeKind::Leaf { start, len } => {
                     for &item in &self.order[start..start + len] {
+                        budget.consume(1)?;
                         #[cfg(test)]
                         BVH_ITEM_EVALS.with(|count| count.set(count.get() + 1));
                         if let Some(dist) = eval(item) {
@@ -653,28 +744,41 @@ impl Bvh {
                 }
             }
         }
+        Ok(())
     }
 
-    /// Visit every item whose bounding box lies within `max_dist_sq` of `p`.
-    fn within_dist_sq(&self, p: Point, max_dist_sq: i128, stack: &mut Vec<usize>, mut visit: impl FnMut(usize)) {
+    /// Visit every item with index `> min_index` whose bounding box lies within `max_dist_sq` of `p`.
+    fn within_dist_sq_after(
+        &self,
+        p: Point,
+        max_dist_sq: i128,
+        min_index: usize,
+        stack: &mut Vec<usize>,
+        budget: &mut WorkBudget,
+        mut visit: impl FnMut(usize),
+    ) -> Result<(), String> {
         if self.nodes.is_empty() || max_dist_sq < 0 {
-            return;
+            return Ok(());
         }
         stack.clear();
         stack.push(0);
         while let Some(node_idx) = stack.pop() {
+            budget.consume(1)?;
             #[cfg(test)]
             BVH_NODE_VISITS.with(|count| count.set(count.get() + 1));
             let node = &self.nodes[node_idx];
-            if aabb_dist_sq(p, node.bounds) > max_dist_sq {
+            if node.max_item_index <= min_index || aabb_dist_sq(p, node.bounds) > max_dist_sq {
                 continue;
             }
             match node.kind {
                 BvhNodeKind::Leaf { start, len } => {
                     for &item in &self.order[start..start + len] {
+                        budget.consume(1)?;
                         #[cfg(test)]
                         BVH_ITEM_EVALS.with(|count| count.set(count.get() + 1));
-                        visit(item);
+                        if item > min_index {
+                            visit(item);
+                        }
                     }
                 }
                 BvhNodeKind::Branch { left, right } => {
@@ -683,6 +787,7 @@ impl Bvh {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -761,8 +866,16 @@ impl Report {
         let pad_net = |pad| membership.get(&board.component_pin_for(pad)?).copied();
         let mut rows = Vec::new();
         let mut findings = Vec::new();
+        let mut budget = WorkBudget::new(MAX_PROBE_ACCESS_WORK);
+        let too_many_probes = || format!("Test-point reports support at most {MAX_REPORT_PROBES} marked test points.");
         for footprint in board.footprints().iter().filter(|footprint| !footprint.test_points.is_empty()) {
+            budget.consume(footprint.test_points.len())?;
+            if !footprint.test_points.values().any(|flags| marked_sides(*flags, purpose).is_some()) {
+                continue;
+            }
             let object = format!("footprint-{}", footprint.id);
+            let def_pads = board.definition_for(footprint).map_or(0, |def| def.pads.len());
+            budget.consume(def_pads)?;
             let pad_map: HashMap<&str, _> = board
                 .definition_for(footprint)
                 .map(|def| {
@@ -772,6 +885,9 @@ impl Report {
             let reference = footprint.reference_on(project).unwrap_or_default();
             for (pad, flags) in &footprint.test_points {
                 let Some(sides) = marked_sides(*flags, purpose) else { continue };
+                if rows.len() >= MAX_REPORT_PROBES {
+                    return Err(too_many_probes());
+                }
                 let number = PinNumber::new(pad).ok_or("Invalid marked pad number")?;
                 let land = pad_map.get(pad.as_str()).copied().ok_or("Cannot resolve the marked pad's land")?;
                 let board_at = footprint.point(land.center);
@@ -801,6 +917,9 @@ impl Report {
             BTreeMap::new()
         };
         for (via, sides) in vias {
+            if rows.len() >= MAX_REPORT_PROBES {
+                return Err(too_many_probes());
+            }
             let object = via.id.to_string();
             let net = match via_nets.get(&via.id) {
                 Some(ViaNet::Assigned(net)) => Some(*net),
@@ -838,13 +957,26 @@ impl Report {
             findings.push(json!({"kind":"net_without_test_point","net_index":index + 1,"net":net}));
         }
 
-        let (parts, part_outline) = capture_part_outlines(view);
-        evaluate_part_clearance(&mut rows, &parts, &options, &mut findings);
-        evaluate_probe_spacing(&mut rows, &options, &mut findings);
-        evaluate_probe_density(&rows, &options, &mut findings);
+        let (parts, part_outline) = capture_part_outlines(view, &mut budget)?;
+        evaluate_part_clearance(&mut rows, &parts, &options, &mut findings, &mut budget)?;
+        let probes_too_close_truncated = evaluate_probe_spacing(&mut rows, &options, &mut findings, &mut budget)?;
+        evaluate_probe_density(&rows, &options, &mut findings, &mut budget)?;
 
         let board_digest = board_content_digest(view, Some(origin)).map_err(digest_error)?;
-        Ok(Self { board: view.target.board, purpose, origin, board_revision, board_digest, part_outline, options, nets, rows, uncovered, findings })
+        Ok(Self {
+            board: view.target.board,
+            purpose,
+            origin,
+            board_revision,
+            board_digest,
+            part_outline,
+            probes_too_close_truncated,
+            options,
+            nets,
+            rows,
+            uncovered,
+            findings,
+        })
     }
 
     /// Build the structured report header carried in both the JSON output and command reply.
@@ -858,6 +990,7 @@ impl Report {
             "board_digest": self.board_digest,
             "part_outline": self.part_outline,
             "stale": stale,
+            "probes_too_close_truncated": self.probes_too_close_truncated,
             "parameters": self.options.inspect(),
         })
     }
@@ -931,36 +1064,43 @@ impl Report {
 
 /// Compare each probe against other footprints on the same board side using per-side 2D BVHs,
 /// recording `under_part`, `nearest_part_gap_nm`, and `probe_under_part` / `probe_too_close_to_part` findings.
-fn evaluate_part_clearance(rows: &mut [Row], parts: &[PartOutline], options: &ProbeOptions, findings: &mut Vec<Value>) {
+fn evaluate_part_clearance(
+    rows: &mut [Row],
+    parts: &[PartOutline],
+    options: &ProbeOptions,
+    findings: &mut Vec<Value>,
+    budget: &mut WorkBudget,
+) -> Result<(), String> {
     if rows.is_empty() || parts.is_empty() {
-        return;
+        return Ok(());
     }
     let top_indices: Vec<usize> = (0..parts.len()).filter(|&i| !parts[i].bottom).collect();
     let bottom_indices: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].bottom).collect();
-    let top_bvh = Bvh::build(top_indices, |i| parts[i].bounds);
-    let bottom_bvh = Bvh::build(bottom_indices, |i| parts[i].bounds);
+    let top_bvh = Bvh::build(top_indices, |i| parts[i].bounds, budget)?;
+    let bottom_bvh = Bvh::build(bottom_indices, |i| parts[i].bounds, budget)?;
     let mut stack = Vec::new();
     for row in rows {
         let mut best: Option<(i64, usize)> = None;
         let owner = row.owner_footprint.as_deref();
         let point = row.board_at;
-        let eval_part = |part_idx: usize, current_best: Option<(i64, usize)>| -> Option<i64> {
+        let eval_part = |part_idx: usize, current_best: Option<(i64, usize)>, budget: &mut WorkBudget| -> Result<Option<i64>, String> {
             let part = &parts[part_idx];
             if owner == Some(part.id.as_str()) {
-                return None;
+                return Ok(None);
             }
-            if let Some((best_dist, _)) = current_best
+            let limit_nm = current_best.map(|(best_dist, _)| best_dist);
+            if let Some(best_dist) = limit_nm
                 && aabb_dist_sq(point, part.bounds) > max_dist_sq_for_rounded(best_dist)
             {
-                return None;
+                return Ok(None);
             }
-            Some(distance_to_part_nm(point, part))
+            Ok(Some(distance_to_part_nm(point, part, limit_nm, budget)?))
         };
         if probe_on_top(row.sides) {
-            top_bvh.nearest(point, &mut best, &mut stack, eval_part);
+            top_bvh.nearest(point, &mut best, &mut stack, budget, eval_part)?;
         }
         if probe_on_bottom(row.sides) {
-            bottom_bvh.nearest(point, &mut best, &mut stack, eval_part);
+            bottom_bvh.nearest(point, &mut best, &mut stack, budget, eval_part)?;
         }
         let Some((dist_nm, part_idx)) = best else {
             continue;
@@ -1003,13 +1143,15 @@ fn evaluate_part_clearance(rows: &mut [Row], parts: &[PartOutline], options: &Pr
             }
         }
     }
+    Ok(())
 }
 
 /// Compare every pair of probes sharing a board side using per-side 2D BVHs, updating
-/// `nearest_probe_gap_nm` and emitting one `probes_too_close` finding per violating pair.
-fn evaluate_probe_spacing(rows: &mut [Row], options: &ProbeOptions, findings: &mut Vec<Value>) {
+/// `nearest_probe_gap_nm` and emitting up to [`MAX_PROBE_SPACING_FINDINGS`] `probes_too_close`
+/// findings in deterministic `(i, j)` order. Returns `true` when additional violating pairs exist.
+fn evaluate_probe_spacing(rows: &mut [Row], options: &ProbeOptions, findings: &mut Vec<Value>, budget: &mut WorkBudget) -> Result<bool, String> {
     if rows.len() < 2 {
-        return;
+        return Ok(false);
     }
     let point_bounds = |i: usize| {
         let p = rows[i].board_at;
@@ -1017,13 +1159,15 @@ fn evaluate_probe_spacing(rows: &mut [Row], options: &ProbeOptions, findings: &m
     };
     let top_indices: Vec<usize> = (0..rows.len()).filter(|&i| probe_on_top(rows[i].sides)).collect();
     let bottom_indices: Vec<usize> = (0..rows.len()).filter(|&i| probe_on_bottom(rows[i].sides)).collect();
-    let top_bvh = Bvh::build(top_indices, point_bounds);
-    let bottom_bvh = Bvh::build(bottom_indices, point_bounds);
+    let top_bvh = Bvh::build(top_indices, point_bounds, budget)?;
+    let bottom_bvh = Bvh::build(bottom_indices, point_bounds, budget)?;
 
     let mut stack = Vec::new();
     let mut nearest_gaps: Vec<Option<i64>> = vec![None; rows.len()];
     let close_limit_sq = if options.min_probe_spacing_nm > 0 { max_dist_sq_for_rounded(options.min_probe_spacing_nm - 1) } else { -1 };
     let mut close_neighbors = Vec::new();
+    let mut spacing_findings = 0usize;
+    let mut truncated = false;
 
     for i in 0..rows.len() {
         let p = rows[i].board_at;
@@ -1032,34 +1176,32 @@ fn evaluate_probe_spacing(rows: &mut [Row], options: &ProbeOptions, findings: &m
 
         let mut best = None;
         if on_top {
-            top_bvh.nearest_distance(p, &mut best, &mut stack, |j| (j != i).then(|| point_distance_nm(p, rows[j].board_at)));
+            top_bvh.nearest_distance(p, &mut best, &mut stack, budget, |j| (j != i).then(|| point_distance_nm(p, rows[j].board_at)))?;
         }
         if on_bottom {
-            bottom_bvh.nearest_distance(p, &mut best, &mut stack, |j| (j != i).then(|| point_distance_nm(p, rows[j].board_at)));
+            bottom_bvh.nearest_distance(p, &mut best, &mut stack, budget, |j| (j != i).then(|| point_distance_nm(p, rows[j].board_at)))?;
         }
         nearest_gaps[i] = best;
 
-        if close_limit_sq >= 0 {
+        if close_limit_sq >= 0 && !truncated {
             close_neighbors.clear();
             if on_top {
-                top_bvh.within_dist_sq(p, close_limit_sq, &mut stack, |j| {
-                    if j > i {
-                        close_neighbors.push(j);
-                    }
-                });
+                top_bvh.within_dist_sq_after(p, close_limit_sq, i, &mut stack, budget, |j| close_neighbors.push(j))?;
             }
             if on_bottom {
-                bottom_bvh.within_dist_sq(p, close_limit_sq, &mut stack, |j| {
-                    if j > i {
-                        close_neighbors.push(j);
-                    }
-                });
+                bottom_bvh.within_dist_sq_after(p, close_limit_sq, i, &mut stack, budget, |j| close_neighbors.push(j))?;
             }
             close_neighbors.sort_unstable();
             close_neighbors.dedup();
             for &j in &close_neighbors {
+                budget.consume(1)?;
                 let dist_nm = point_distance_nm(p, rows[j].board_at);
                 if dist_nm < options.min_probe_spacing_nm {
+                    if spacing_findings >= MAX_PROBE_SPACING_FINDINGS {
+                        truncated = true;
+                        break;
+                    }
+                    spacing_findings += 1;
                     let mid_x = ((i128::from(rows[i].at.x_nm) + i128::from(rows[j].at.x_nm)) / 2) as i64;
                     let mid_y = ((i128::from(rows[i].at.y_nm) + i128::from(rows[j].at.y_nm)) / 2) as i64;
                     findings.push(json!({
@@ -1091,14 +1233,16 @@ fn evaluate_probe_spacing(rows: &mut [Row], options: &ProbeOptions, findings: &m
     for (row, gap) in rows.iter_mut().zip(nearest_gaps) {
         row.nearest_probe_gap_nm = gap;
     }
+    Ok(truncated)
 }
 
 /// Bucket probes per board face into square cells of `density_cell_mm` and emit one
 /// `density_exceeded` finding per cell exceeding `max_probes_per_cm2 * cell_area_cm2`.
-fn evaluate_probe_density(rows: &[Row], options: &ProbeOptions, findings: &mut Vec<Value>) {
+fn evaluate_probe_density(rows: &[Row], options: &ProbeOptions, findings: &mut Vec<Value>, budget: &mut WorkBudget) -> Result<(), String> {
     let Some(max_per_cm2) = options.max_probes_per_cm2 else {
-        return;
+        return Ok(());
     };
+    budget.consume(rows.len())?;
     let cell_nm = options.density_cell_nm;
     let cell_area_cm2 = (cell_nm as f64 / 10_000_000.0).powi(2);
     let cell_limit = max_per_cm2 * cell_area_cm2;
@@ -1132,6 +1276,7 @@ fn evaluate_probe_density(rows: &[Row], options: &ProbeOptions, findings: &mut V
             }));
         }
     }
+    Ok(())
 }
 
 /// Find the header of a standalone report, the inner reply, or a full command result.

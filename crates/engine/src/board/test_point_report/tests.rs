@@ -897,10 +897,13 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
         .collect();
 
     let mut indexed_findings = Vec::new();
-    evaluate_part_clearance(&mut indexed_rows, &parts, &options, &mut indexed_findings);
-    evaluate_probe_spacing(&mut indexed_rows, &options, &mut indexed_findings);
+    let mut budget = WorkBudget::new(MAX_PROBE_ACCESS_WORK);
+    evaluate_part_clearance(&mut indexed_rows, &parts, &options, &mut indexed_findings, &mut budget).unwrap();
+    let truncated = evaluate_probe_spacing(&mut indexed_rows, &options, &mut indexed_findings, &mut budget).unwrap();
+    assert!(!truncated);
 
     let mut linear_findings = Vec::new();
+    let mut linear_budget = WorkBudget::new(MAX_PROBE_ACCESS_WORK);
     for row in &mut linear_rows {
         let mut best: Option<(i64, usize)> = None;
         for (idx, part) in parts.iter().enumerate() {
@@ -908,7 +911,7 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
             if !side_match || row.owner_footprint.as_deref() == Some(part.id.as_str()) {
                 continue;
             }
-            let dist = distance_to_part_nm(row.board_at, part);
+            let dist = distance_to_part_nm(row.board_at, part, None, &mut linear_budget).unwrap();
             if best.is_none_or(|(best_dist, best_idx)| (dist, idx) < (best_dist, best_idx)) {
                 best = Some((dist, idx));
             }
@@ -1100,18 +1103,21 @@ fn report_probe_access_scales_near_linearly_to_8k_probes_and_parts() {
     for count in [1_000usize, 8_000usize] {
         let (mut rows, parts) = synthetic_probe_scene(count);
         let mut findings = Vec::new();
+        let mut budget = WorkBudget::new(MAX_PROBE_ACCESS_WORK);
         BVH_NODE_VISITS.with(|c| c.set(0));
         BVH_ITEM_EVALS.with(|c| c.set(0));
         let start = std::time::Instant::now();
-        evaluate_part_clearance(&mut rows, &parts, &options, &mut findings);
-        evaluate_probe_spacing(&mut rows, &options, &mut findings);
-        evaluate_probe_density(&rows, &options, &mut findings);
+        evaluate_part_clearance(&mut rows, &parts, &options, &mut findings, &mut budget).unwrap();
+        let truncated = evaluate_probe_spacing(&mut rows, &options, &mut findings, &mut budget).unwrap();
+        assert!(!truncated);
+        evaluate_probe_density(&rows, &options, &mut findings, &mut budget).unwrap();
         let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
         let node_visits = BVH_NODE_VISITS.with(|c| c.get());
         let item_evals = BVH_ITEM_EVALS.with(|c| c.get());
         eprintln!(
-            "SCALE_BENCH count={count} findings={} node_visits={node_visits} item_evals={item_evals} elapsed_ms={elapsed_ms:.2}",
-            findings.len()
+            "SCALE_BENCH count={count} findings={} node_visits={node_visits} item_evals={item_evals} budget_used={} elapsed_ms={elapsed_ms:.2}",
+            findings.len(),
+            MAX_PROBE_ACCESS_WORK - budget.remaining,
         );
         assert!(node_visits > 0 && item_evals > 0);
         assert!(rows.iter().all(|row| row.nearest_part_gap_nm.is_some()));
@@ -1126,4 +1132,301 @@ fn report_probe_access_scales_near_linearly_to_8k_probes_and_parts() {
     assert!(nodes_8k < c8 * 1_024, "8k BVH node visits too high: {nodes_8k} ({} per probe)", nodes_8k / c8);
     assert!(evals_8k <= evals_1k * 24, "BVH leaf evaluations grew super-linearly: 1k={evals_1k}, 8k={evals_8k}");
     assert!(nodes_8k <= nodes_1k * 24, "BVH node visits grew super-linearly: 1k={nodes_1k}, 8k={nodes_8k}");
+}
+
+/// Build a zero-footprint `baseline == None` board with `positions` marked as assembly top vias.
+fn via_only_board(positions: impl IntoIterator<Item = Point>) -> (Session, Uuid) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let board_id = view(&session).target.board;
+    let mut snapshot = session.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    for (index, at) in positions.into_iter().enumerate() {
+        board.vias.push(crate::board::track::Via {
+            id: Uuid::from_u128(0x1000_0000 + index as u128),
+            net_assignment: None,
+            locked: false,
+            at,
+            diameter_nm: 500_000,
+            drill_nm: 250_000,
+            test_points: Flags { assembly: Some(Sides::Top), fabrication: None },
+        });
+    }
+    let mut loaded = Session::default();
+    loaded.open_snapshot(snapshot);
+    (loaded, board_id)
+}
+
+/// Build a synthetic `FootprintDefinition` with `pad_count` pads arranged on a 1 mm grid.
+fn multi_pad_definition(id: &str, pad_count: usize) -> FootprintDefinition {
+    let mut def = (*basic_components("resistor-0402").unwrap()).clone();
+    def.id = id.into();
+    def.name = id.into();
+    let template = def.pads[0].clone();
+    def.pads.clear();
+    let cols = 32usize;
+    for i in 0..pad_count {
+        let mut pad = template.clone();
+        pad.number = (i + 1).to_string();
+        pad.center = Point { x_nm: (i % cols) as i64 * 1_000_000, y_nm: (i / cols) as i64 * 1_000_000 };
+        def.pads.push(pad);
+    }
+    def
+}
+
+/// Place `footprint_count` board-only multi-pad footprints and mark the first `marked_pads` pads.
+fn pad_only_board(footprint_count: usize, pads_per_footprint: usize, marked_pads: usize) -> (Session, Uuid) {
+    let (original, board_id) = board_with_u1();
+    let def = multi_pad_definition("bga-1024-test", pads_per_footprint);
+    let key = (def.library.clone(), def.id.clone(), def.revision);
+    let mut snapshot = original.snapshot().unwrap();
+    let project = Arc::make_mut(&mut snapshot);
+    let mut next_id = project.numeric_id_high_water.unwrap_or(0).max(project.board.footprints().iter().map(|f| f.id).max().unwrap_or(0)) + 1;
+    let board = Arc::make_mut(&mut project.board);
+    board.definitions.insert(key, Arc::new(def.clone()));
+    let mut remaining = marked_pads;
+    for fp_idx in 0..footprint_count {
+        let mut placed = crate::board::Footprint::new(next_id, 0, 0, Point { x_nm: (fp_idx as i64 + 1) * 40_000_000, y_nm: 0 });
+        next_id += 1;
+        placed.board_reference = Some(format!("BGA{}", fp_idx + 1));
+        placed.library = Some(def.library.clone());
+        placed.definition.clone_from(&def.id);
+        placed.definition_revision = def.revision;
+        placed.mapping = Some(BTreeMap::new());
+        placed.unconnected_pads = def.pads.iter().map(|pad| pad.number.clone()).collect();
+        for pad in &def.pads {
+            if remaining == 0 {
+                break;
+            }
+            placed.test_points.insert(pad.number.clone(), Flags { assembly: Some(Sides::Top), fabrication: None });
+            remaining -= 1;
+        }
+        board.footprints.push(placed);
+    }
+    project.numeric_id_high_water = Some(next_id);
+    let mut session = Session::default();
+    session.open_snapshot(snapshot);
+    (session, board_id)
+}
+
+/// `probes_too_close` findings are exact up to `MAX_PROBE_SPACING_FINDINGS` (1,000), truncate
+/// deterministically on the 1,001st violating pair, and stay bounded on dense / 1 km spacing inputs.
+#[test]
+fn report_caps_probes_too_close_findings_at_exact_limit() {
+    // 45 colocated vias -> 45*44/2 = 990 pairs; 5 colocated vias 10 mm away -> 5*4/2 = 10 pairs.
+    // Total violating pairs at default 1.27 mm spacing = exactly 1,000 (MAX_PROBE_SPACING_FINDINGS).
+    let mut exact_positions = vec![Point { x_nm: 0, y_nm: 0 }; 45];
+    exact_positions.extend(std::iter::repeat_n(Point { x_nm: 10_000_000, y_nm: 0 }, 5));
+    let (mut session, board) = via_only_board(exact_positions.clone());
+    for dry_run in [false, true] {
+        let output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","dry_run":dry_run})).unwrap();
+        let report = &output["test_points"];
+        let close: Vec<_> = report["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "probes_too_close").collect();
+        assert_eq!(close.len(), MAX_PROBE_SPACING_FINDINGS, "dry_run={dry_run}");
+        assert_eq!(report["header"]["probes_too_close_truncated"], false, "dry_run={dry_run}");
+        if !dry_run {
+            let doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+            assert_eq!(doc["header"]["probes_too_close_truncated"], false);
+            assert_eq!(doc["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "probes_too_close").count(), MAX_PROBE_SPACING_FINDINGS);
+        }
+    }
+
+    // Adding one more violating pair (2 colocated vias 20 mm away -> 1,001 total violating pairs)
+    // caps emitted findings at 1,000 and sets `header.probes_too_close_truncated = true`.
+    let mut over_positions = exact_positions;
+    over_positions.extend(std::iter::repeat_n(Point { x_nm: 20_000_000, y_nm: 0 }, 2));
+    let (mut over_session, over_board) = via_only_board(over_positions);
+    for dry_run in [false, true] {
+        let output = over_session.execute(EXPORT_TEST_POINTS, &json!({"board":over_board,"purpose":"assembly","dry_run":dry_run})).unwrap();
+        let report = &output["test_points"];
+        let close: Vec<_> = report["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "probes_too_close").collect();
+        assert_eq!(close.len(), MAX_PROBE_SPACING_FINDINGS, "dry_run={dry_run}");
+        assert_eq!(report["header"]["probes_too_close_truncated"], true, "dry_run={dry_run}");
+        if !dry_run {
+            let doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+            assert_eq!(doc["header"]["probes_too_close_truncated"], true);
+            assert_eq!(doc["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "probes_too_close").count(), MAX_PROBE_SPACING_FINDINGS);
+        }
+    }
+
+    // Single 1,024-pad footprint (pad-only, bypassing via copper walk) with max 1 km spacing threshold
+    // has 523,776 violating pairs; report stays bounded at 1,000 findings while keeping exact per-row gaps.
+    let (mut pad_session, pad_board) = pad_only_board(1, 1_024, 1_024);
+    for dry_run in [false, true] {
+        let req = json!({"board":pad_board,"purpose":"assembly","min_probe_spacing_mm":MAX_PARAM_VALUE,"dry_run":dry_run});
+        let output = pad_session.execute(EXPORT_TEST_POINTS, &req).unwrap();
+        assert_eq!(output, pad_session.execute(EXPORT_TEST_POINTS, &req).unwrap());
+        let report = &output["test_points"];
+        let close: Vec<_> = report["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "probes_too_close").collect();
+        assert_eq!(close.len(), MAX_PROBE_SPACING_FINDINGS, "dry_run={dry_run}");
+        assert_eq!(report["header"]["probes_too_close_truncated"], true, "dry_run={dry_run}");
+        if !dry_run {
+            let doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+            let rows = doc["test_points"].as_array().unwrap();
+            assert_eq!(rows.len(), 1_024);
+            assert!(rows.iter().all(|row| row["nearest_probe_gap_mm"] == "1.000000"));
+        }
+    }
+}
+
+/// Both zero-footprint `baseline == None` via boards and pad-only boards accept up to
+/// `MAX_REPORT_PROBES` marked test points and refuse `MAX_REPORT_PROBES + 1` in both modes.
+#[test]
+fn report_enforces_marked_probe_count_limit() {
+    let grid = |count: usize| (0..count).map(|i| Point { x_nm: (i % 128) as i64 * 4_000_000, y_nm: (i / 128) as i64 * 4_000_000 });
+    let (mut at_limit, board_at) = via_only_board(grid(MAX_REPORT_PROBES));
+    for dry_run in [false, true] {
+        let output = at_limit
+            .execute(EXPORT_TEST_POINTS, &json!({"board":board_at,"purpose":"assembly","min_probe_spacing_mm":MAX_PARAM_VALUE,"dry_run":dry_run}))
+            .unwrap();
+        let report = &output["test_points"];
+        assert_eq!(report["header"]["probes_too_close_truncated"], true, "dry_run={dry_run}");
+        assert_eq!(report["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "probes_too_close").count(), MAX_PROBE_SPACING_FINDINGS);
+    }
+
+    let (mut over_limit, board_over) = via_only_board(grid(MAX_REPORT_PROBES + 1));
+    for dry_run in [false, true] {
+        let err = over_limit.execute(EXPORT_TEST_POINTS, &json!({"board":board_over,"purpose":"assembly","dry_run":dry_run})).unwrap_err();
+        assert!(matches!(&err, CommandError::Unavailable(msg) if msg.contains("at most 8192 marked test points")), "{err:?}");
+    }
+
+    let (mut pads_at, pads_board_at) = pad_only_board(9, 1_024, MAX_REPORT_PROBES);
+    let ok = pads_at.execute(EXPORT_TEST_POINTS, &json!({"board":pads_board_at,"purpose":"assembly","dry_run":true})).unwrap();
+    assert_eq!(ok["test_points"]["header"]["probes_too_close_truncated"], true);
+
+    let (mut pads_over, pads_board_over) = pad_only_board(9, 1_024, MAX_REPORT_PROBES + 1);
+    for dry_run in [false, true] {
+        let err = pads_over.execute(EXPORT_TEST_POINTS, &json!({"board":pads_board_over,"purpose":"assembly","dry_run":dry_run})).unwrap_err();
+        assert!(matches!(&err, CommandError::Unavailable(msg) if msg.contains("at most 8192 marked test points")), "{err:?}");
+    }
+}
+
+/// Overlapping hollow-outline footprints that defeat BVH AABB pruning obey the exact work budget
+/// and are cleanly refused before freezing the synchronous command caller.
+#[test]
+fn report_enforces_synchronous_probe_access_work_budget() {
+    // A 12-vertex U-shaped courtyard whose AABB [-5mm, -5mm, 5mm, 5mm] encloses the origin
+    // while leaving a 1 mm gap around (0, 0), so aabb_dist_sq == 0 yet distance_to_part_nm == 1 mm.
+    let u_points = vec![
+        Point { x_nm: -5_000_000, y_nm: -5_000_000 },
+        Point { x_nm: -3_000_000, y_nm: -5_000_000 },
+        Point { x_nm: -3_000_000, y_nm: 1_000_000 },
+        Point { x_nm: -1_000_000, y_nm: 1_000_000 },
+        Point { x_nm: 1_000_000, y_nm: 1_000_000 },
+        Point { x_nm: 3_000_000, y_nm: 1_000_000 },
+        Point { x_nm: 3_000_000, y_nm: -5_000_000 },
+        Point { x_nm: 5_000_000, y_nm: -5_000_000 },
+        Point { x_nm: 5_000_000, y_nm: 5_000_000 },
+        Point { x_nm: 0, y_nm: 5_000_000 },
+        Point { x_nm: -5_000_000, y_nm: 5_000_000 },
+        Point { x_nm: -5_000_000, y_nm: 0 },
+    ];
+    let bounds = points_bounds(&u_points).unwrap();
+    let parts: Vec<_> = (0..64)
+        .map(|i| PartOutline {
+            id: format!("overlap-{i}"),
+            reference: format!("U{}", i + 1),
+            bottom: false,
+            kind: OutlineKind::Courtyard,
+            bounds,
+            shapes: vec![Shape::Polygon { points: u_points.clone(), bounds }],
+        })
+        .collect();
+    let make_rows = || {
+        vec![Row {
+            object: "probe-0".into(),
+            owner_footprint: None,
+            pad: String::new(),
+            reference: String::new(),
+            sides: Sides::Top,
+            board_at: Point { x_nm: 0, y_nm: 0 },
+            at: Point { x_nm: 0, y_nm: 0 },
+            size: (500_000, 500_000),
+            net: None,
+            under_part: None,
+            nearest_part_gap_nm: None,
+            nearest_probe_gap_nm: None,
+        }]
+    };
+    let options = ProbeOptions::parse(&json!({})).unwrap();
+    let mut probe_budget = WorkBudget::new(MAX_PROBE_ACCESS_WORK);
+    let mut rows = make_rows();
+    let mut findings = Vec::new();
+    evaluate_part_clearance(&mut rows, &parts, &options, &mut findings, &mut probe_budget).unwrap();
+    assert_eq!(rows[0].nearest_part_gap_nm, Some(1_000_000));
+    let exact_cost = MAX_PROBE_ACCESS_WORK - probe_budget.remaining;
+
+    // Exact budget == exact_cost succeeds; exact_cost - 1 fails closed.
+    let mut at_exact = WorkBudget::new(exact_cost);
+    evaluate_part_clearance(&mut make_rows(), &parts, &options, &mut Vec::new(), &mut at_exact).unwrap();
+    assert_eq!(at_exact.remaining, 0);
+    let mut one_short = WorkBudget::new(exact_cost - 1);
+    let err = evaluate_part_clearance(&mut make_rows(), &parts, &options, &mut Vec::new(), &mut one_short).unwrap_err();
+    assert!(err.contains("synchronous work budget"), "{err}");
+
+    // End-to-end command check: 200 overlapping footprints with 64 U-shaped courtyard polygons each
+    // and 100 marked pads inside the open mouth (50 mm from U1) exceed MAX_PROBE_ACCESS_WORK
+    // and refuse cleanly in both modes.
+    let (original, board_id) = board_with_u1();
+    let mut hollow_def = (*basic_components("resistor-0402").unwrap()).clone();
+    hollow_def.id = "hollow-courtyard-test".into();
+    hollow_def.name = "hollow-courtyard-test".into();
+    hollow_def.graphics.clear();
+    hollow_def.silkscreen.clear();
+    hollow_def.artwork = (0..64)
+        .map(|_| Artwork {
+            purpose: GraphicPurpose::Courtyard,
+            graphic: Graphic { geometry: Geometry::Polyline { points: u_points.clone(), closed: true }, stroke_nm: 100_000, fill: Fill::None },
+        })
+        .collect();
+    let mut probe_def = (*basic_components("resistor-0402").unwrap()).clone();
+    probe_def.id = "probe-array-100".into();
+    probe_def.name = "probe-array-100".into();
+    let pad_template = probe_def.pads[0].clone();
+    probe_def.pads.clear();
+    for i in 0..100usize {
+        let mut pad = pad_template.clone();
+        pad.number = (i + 1).to_string();
+        pad.center = Point { x_nm: -1_500_000 + (i % 10) as i64 * 300_000, y_nm: -3_500_000 + (i / 10) as i64 * 300_000 };
+        probe_def.pads.push(pad);
+    }
+    let cluster_origin = Point { x_nm: 50_000_000, y_nm: 0 };
+    let mut snapshot = original.snapshot().unwrap();
+    let project = Arc::make_mut(&mut snapshot);
+    let mut next_id = project.numeric_id_high_water.unwrap_or(0).max(project.board.footprints().iter().map(|f| f.id).max().unwrap_or(0)) + 1;
+    let board = Arc::make_mut(&mut project.board);
+    board.definitions.insert((hollow_def.library.clone(), hollow_def.id.clone(), hollow_def.revision), Arc::new(hollow_def.clone()));
+    board.definitions.insert((probe_def.library.clone(), probe_def.id.clone(), probe_def.revision), Arc::new(probe_def.clone()));
+    for i in 0..200 {
+        let mut placed = crate::board::Footprint::new(next_id, 0, 0, cluster_origin);
+        next_id += 1;
+        placed.board_reference = Some(format!("OVL{}", i + 1));
+        placed.library = Some(hollow_def.library.clone());
+        placed.definition.clone_from(&hollow_def.id);
+        placed.definition_revision = hollow_def.revision;
+        placed.mapping = Some(BTreeMap::new());
+        placed.unconnected_pads = hollow_def.pads.iter().map(|pad| pad.number.clone()).collect();
+        board.footprints.push(placed);
+    }
+    let mut probe_fp = crate::board::Footprint::new(next_id, 0, 0, cluster_origin);
+    next_id += 1;
+    probe_fp.board_reference = Some("TPARRAY".into());
+    probe_fp.library = Some(probe_def.library.clone());
+    probe_fp.definition.clone_from(&probe_def.id);
+    probe_fp.definition_revision = probe_def.revision;
+    probe_fp.mapping = Some(BTreeMap::new());
+    probe_fp.unconnected_pads = probe_def.pads.iter().map(|pad| pad.number.clone()).collect();
+    for pad in &probe_def.pads {
+        probe_fp.test_points.insert(pad.number.clone(), Flags { assembly: Some(Sides::Top), fabrication: None });
+    }
+    board.footprints.push(probe_fp);
+    project.numeric_id_high_water = Some(next_id);
+
+    let mut session = Session::default();
+    session.open_snapshot(snapshot);
+    for dry_run in [false, true] {
+        let err = session.execute(EXPORT_TEST_POINTS, &json!({"board":board_id,"purpose":"assembly","dry_run":dry_run})).unwrap_err();
+        assert!(matches!(&err, CommandError::Unavailable(msg) if msg.contains("synchronous work budget")), "dry_run={dry_run}: {err:?}");
+    }
 }
