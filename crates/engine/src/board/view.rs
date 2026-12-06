@@ -771,9 +771,8 @@ impl<'a> BoardView<'a> {
                             }
                         })
                         .or_else(|| jumpers.as_ref()?.iter().find(|set| set.pads.contains(pad.as_str())).map(|set| set.net));
-                    let net = net_membership.and_then(|index| {
-                        if let Some((baseline, _)) = accepted { baseline.net_name(index) } else { Some(graph().net_name(index)) }
-                    });
+                    let net = net_membership
+                        .and_then(|index| if let Some((baseline, _)) = accepted { baseline.net_name(index) } else { Some(graph().net_name(index)) });
                     let local = self.project.board.local_nets.pad(super::Pad { board: None, footprint: footprint.id, number: pad });
                     let (net_membership, net) = local.map_or((net_membership, net), |(member, name)| (Some(member), Some(name.to_owned())));
                     self.resolve_pad_view(footprint, definition, (pad, center, physical), (net, net_membership))

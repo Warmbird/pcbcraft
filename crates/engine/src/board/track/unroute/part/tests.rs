@@ -1083,9 +1083,7 @@ fn unroute_part_large_board_with_pad_overrides_and_padstacks_is_bounded_per_step
     let selected_fp = args["footprint"].as_str().unwrap().to_owned();
     let mut props = view(&session).pad_properties(&selected_fp, "1").unwrap().default.clone();
     props.width_nm += 100_000;
-    session
-        .apply(SET_PAD_PROPERTIES, &json!({"footprint":selected_fp,"pad":"1","properties":props,"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":selected_fp,"pad":"1","properties":props,"expected_revision":session.revision()})).unwrap();
     for (_, fp) in extra.iter().take(8) {
         let mut props = view(&session).pad_properties(fp, "1").unwrap().effective.clone();
         props.pad_stack = Some(Box::new(PadStack {
@@ -1194,9 +1192,7 @@ fn unroute_part_net_tie_validation_is_cooperative_and_rejects_unauthorized_conta
     let tangent = point(at.x_nm, at.y_nm + 225_000);
     route(&mut session, layer, &[lead, via_lead, above, tangent]).unwrap();
     let bridge_touch = view(&session).tracks().iter().find(|track| track.start == tangent || track.end == tangent).unwrap().id;
-    session
-        .apply(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[bridge_touch],"locked":true,"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[bridge_touch],"locked":true,"expected_revision":session.revision()})).unwrap();
 
     let before = session.snapshot().unwrap();
     let revision = session.revision();
@@ -1349,9 +1345,7 @@ fn unroute_part_supports_internal_jumper_group_pads() {
         copper: vec![CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Omitted }],
         ..PadStack::default()
     }));
-    session
-        .apply(SET_PAD_PROPERTIES, &json!({"footprint":right.1,"pad":"2","properties":props,"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":right.1,"pad":"2","properties":props,"expected_revision":session.revision()})).unwrap();
     session.apply(DELETE_TRACKS, &json!({"board":board,"tracks":expected_tracks,"expected_revision":session.revision()})).unwrap();
     route(&mut session, layers[1], &[left_p1, Point { x_nm: 0, y_nm: left_p1.y_nm }, Point { x_nm: 0, y_nm: right_p2.y_nm }, right_p2]).unwrap();
     let back_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();

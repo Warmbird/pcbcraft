@@ -523,8 +523,7 @@ impl IslandEval<'_> {
             if node < self.lands.len() {
                 for neighbor in self.contacts.contacts(node, true).await {
                     yield_unit().await;
-                    if !seen[neighbor]
-                        && !allows_direct_pad_tie(self.ties.member(&self.lands[node].key), self.ties.member(&self.lands[neighbor].key))
+                    if !seen[neighbor] && !allows_direct_pad_tie(self.ties.member(&self.lands[node].key), self.ties.member(&self.lands[neighbor].key))
                     {
                         seen[neighbor] = true;
                         queue.push(neighbor);
