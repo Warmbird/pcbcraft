@@ -149,11 +149,16 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
         assert_eq!(per_sheet.get(&sheet.id()).copied(), Some(4));
     }
 
-    // Jump to EVERY ONE of the 12 hits via the search results table and verify sheet switch,
+    // Jump to EVERY ONE of the 12 hits via the search results view (click hit 0 directly, then
+    // step through hits 1..12 with Next, verifying Previous as well) and verify sheet switch,
     // Browser/breadcrumb target sync, symbol selection and camera framing.
     let expected_by_id: BTreeMap<_, _> = expected_10k.iter().map(|placed| (placed.id.as_str(), (placed.sheet, placed.x_nm, placed.y_nm))).collect();
     for (index, hit) in gui_report.hits.iter().enumerate() {
-        h.get_by_label(&format!("dialog:schematic_search:hit:{index}")).click();
+        if index == 0 {
+            h.get_by_label(&format!("{}:{}", hit.sheet, hit.object_id)).click();
+        } else {
+            h.get_by_label("Next").click();
+        }
         h.run();
         let expected_sheet_target = hit.sheet_target(&before);
         let active_sheet = h.state().views.active.target();
@@ -176,6 +181,13 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
         assert!(center["x_nm"].as_i64().unwrap().abs_diff(x_nm) <= 15_000_000, "hit {index} center={center}, anchor=({x_nm},{y_nm})");
         assert!(center["y_nm"].as_i64().unwrap().abs_diff(y_nm) <= 15_000_000, "hit {index} center={center}, anchor=({x_nm},{y_nm})");
     }
+    // Stepping Previous returns to hit 10 cleanly.
+    h.get_by_label("Previous").click();
+    h.run();
+    assert_eq!(
+        h.state().views.active.schematic.selection.symbols,
+        BTreeSet::from([gui_report.hits[10].object_id.clone()])
+    );
 
     // Verify exact parity between GUI report, headless Session::execute, live MCP and headless MCP (ReadOnly).
     let gui_json = serde_json::to_value(&gui_report).unwrap();
@@ -226,10 +238,9 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
     app.session
         .apply(PLACE_RESISTOR, &json!({"sheet":main_sheet.id(),"x_nm":10_160_000,"y_nm":5_080_000,"expected_revision":rev}))
         .unwrap();
-    let main_sym_uuid = app.session.project().unwrap().for_sheet(main_sheet).unwrap().inspect_schematic()["symbols"][0]["uuid"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let main_view = app.session.project().unwrap().for_sheet(main_sheet).unwrap();
+    let main_sym_uuid = main_view.inspect_schematic()["symbols"][0]["uuid"].as_str().unwrap().to_owned();
+    let main_comp_id = main_view.symbols()[0].component_id();
     let rev = app.session.revision();
     app.session
         .apply(
@@ -239,11 +250,23 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
                 "symbol": main_sym_uuid,
                 "reference": "R101",
                 "value": "10k",
-                "optional": {
-                    "manufacturer": {"value": "Yageo", "visible": false},
-                    "manufacturer_part_number": {"value": "RC0603-SHARED_TOKEN", "visible": false}
-                },
                 "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let rev = app.session.revision();
+    app.session
+        .apply(
+            pcbcraft_engine::part_instances::SET_FIELDS,
+            &json!({
+                "expected_revision": rev,
+                "edits": [{
+                    "component": main_comp_id,
+                    "fields": {
+                        "manufacturer": {"name": "Manufacturer", "value": "Yageo"},
+                        "manufacturer_part_number": {"name": "MPN", "value": "RC0603-SHARED_TOKEN"}
+                    }
+                }]
             }),
         )
         .unwrap();
@@ -315,8 +338,8 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
     assert!(report.hits[0].matches.iter().any(|m| m.hidden && m.field_id.as_deref() == Some("manufacturer_part_number")));
 
     // Jump to each of the 4 heterogeneous hits and confirm sheet switch + exact target selection.
-    for (index, hit) in report.hits.iter().enumerate() {
-        h.get_by_label(&format!("dialog:schematic_search:hit:{index}")).click();
+    for hit in &report.hits {
+        h.get_by_label(&format!("{}:{}", hit.sheet, hit.object_id)).click();
         h.run();
         assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(hit.sheet_target(&before))));
         match hit.kind {
