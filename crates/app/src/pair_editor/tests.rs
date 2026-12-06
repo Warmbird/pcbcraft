@@ -42,7 +42,8 @@ fn fixture() -> Result<Fixture, String> {
     h.run();
     let project = h.state().session.project().ok_or("project stays open")?;
     let registry = project.inspect_net_registry()?;
-    let choices: Vec<_> = crate::board_net_choice::net_choices(&registry, |anchor| pcbcraft_engine::nets::Anchor::from_command_value(project, anchor).ok())
+    let choices: Vec<_> =
+        crate::board_net_choice::net_choices(&registry, |anchor| pcbcraft_engine::nets::Anchor::from_command_value(project, anchor).ok())
         .into_iter()
         .filter_map(|c| c.id.map(|id| (id, choice_label(&c.label, id))))
         .collect();

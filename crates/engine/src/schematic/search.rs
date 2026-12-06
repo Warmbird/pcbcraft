@@ -1118,15 +1118,24 @@ mod tests {
         // Add net label on Power, hierarchical port on Signals, free text note on Power.
         let rev = session.revision();
         session
-            .apply(net_labels::ADD, &json!({"sheet": power.id(), "name": "ALPHA_NET", "style": "local", "x_nm": 2_540_000, "y_nm": -5_080_000, "expected_revision": rev}))
+            .apply(
+                net_labels::ADD,
+                &json!({"sheet": power.id(), "name": "ALPHA_NET", "style": "local", "x_nm": 2_540_000, "y_nm": -5_080_000, "expected_revision": rev}),
+            )
             .unwrap();
         let rev = session.revision();
         session
-            .apply(hierarchy::ADD_LABEL, &json!({"sheet": signals.id(), "name": "ALPHA_PORT", "direction": "input", "x_nm": -2_540_000, "y_nm": 7_620_000, "expected_revision": rev}))
+            .apply(
+                hierarchy::ADD_LABEL,
+                &json!({"sheet": signals.id(), "name": "ALPHA_PORT", "direction": "input", "x_nm": -2_540_000, "y_nm": 7_620_000, "expected_revision": rev}),
+            )
             .unwrap();
         let rev = session.revision();
         session
-            .apply(sheet_text::ADD, &json!({"sheet": power.id(), "text": "Verify ALPHA pullup", "x_nm": 0, "y_nm": -7_620_000, "expected_revision": rev}))
+            .apply(
+                sheet_text::ADD,
+                &json!({"sheet": power.id(), "text": "Verify ALPHA pullup", "x_nm": 0, "y_nm": -7_620_000, "expected_revision": rev}),
+            )
             .unwrap();
 
         // Single case-insensitive plain-text query finds hidden field, net label, port, and note!
@@ -1167,7 +1176,12 @@ mod tests {
 
         // Text mode forces literal search even for valid query keywords like `true`.
         let rev = session.revision();
-        session.apply(sheet_text::ADD, &json!({"sheet": main_sheet.id(), "text": "true value note", "x_nm": 0, "y_nm": -5_080_000, "expected_revision": rev})).unwrap();
+        session
+            .apply(
+                sheet_text::ADD,
+                &json!({"sheet": main_sheet.id(), "text": "true value note", "x_nm": 0, "y_nm": -5_080_000, "expected_revision": rev}),
+            )
+            .unwrap();
         let forced_text = session.execute(SEARCH, &json!({"query": "true", "mode": "text"})).unwrap();
         assert_eq!(forced_text["parsed_mode"], "text");
         assert_eq!(forced_text["total_hits"], 1);

@@ -2688,7 +2688,8 @@ fn named_differential_pairs_create_and_remove_through_live_targets() {
     h.run();
     let project = h.state().session.project().unwrap();
     let registry = project.inspect_net_registry().unwrap();
-    let net_ids: Vec<_> = crate::board_net_choice::net_choices(&registry, |anchor| pcbcraft_engine::nets::Anchor::from_command_value(project, anchor).ok())
+    let net_ids: Vec<_> =
+        crate::board_net_choice::net_choices(&registry, |anchor| pcbcraft_engine::nets::Anchor::from_command_value(project, anchor).ok())
         .into_iter()
         .filter_map(|choice| choice.id)
         .collect();

@@ -311,7 +311,14 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
     app.session
         .apply(
             pcbcraft_engine::hierarchy::ADD_LABEL,
-            &json!({"sheet":signals_sheet.id(),"name":"PORT_SHARED_TOKEN","direction":"output","x_nm":5_080_000,"y_nm":-10_160_000,"expected_revision":rev}),
+            &json!({
+                "sheet": signals_sheet.id(),
+                "name": "PORT_SHARED_TOKEN",
+                "direction": "output",
+                "x_nm": 5_080_000,
+                "y_nm": -10_160_000,
+                "expected_revision": rev
+            }),
         )
         .unwrap();
 
