@@ -626,7 +626,7 @@ requires at least one such report. Older headers reject them. Formats 26, 34 and
 Historical setup profile version 3 requires at least one report. Current
 setup profiles make them optional. See [thermal and insulation reports](../pcb/board-materials.md#thermal-and-insulation-reports).
 
-Board format `pcbcraft-board/60` adds and requires a single-copper metal-base
+Board format `pcbcraft-board/69` adds and requires a single-copper metal-base
 stackup. It carries the ordinary board vocabulary, including optional circular
 copper, footprint locks, named groups and test-point marks. It refuses vias and
 straight via teardrops. Portable setup profile
@@ -699,7 +699,7 @@ encoder refuses test-point marks rather than dropping them. See
 Plated slots and assembly label settings change the pinned footprint document,
 not the board placement or accepted baseline record. A pinned copy keeps its
 published format in both folder and archive saves; newly exported definitions
-use format 21. The placement still refers to the same library/item/revision key,
+use format 22. The placement still refers to the same library/item/revision key,
 so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |

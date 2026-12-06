@@ -978,6 +978,8 @@ fn metal_base_board_setup_creates_edits_and_undoes() {
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Copper base");
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pinned material");
     replace(&mut h, "Thermal dielectric thickness", "0.15 mm");
+    page(&mut h, "Materials");
+    assert_eq!(h.query_all_by_label("In use").count(), 2);
     click(&mut h, "Apply board setup");
     assert!(matches!(h.state().dialog, Dialog::None));
 

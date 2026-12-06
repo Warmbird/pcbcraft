@@ -220,7 +220,7 @@ fn core_contact_same_net_is_clean() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Editable footprint drafts upgrade to /10 when marked, and return to /1 on undo or clearing.
+/// Editable footprint drafts upgrade to /13 when marked, and return to /1 on undo or clearing.
 /// Undo restores the authored content; the allocation watermark never rewinds.
 #[test]
 fn core_contact_authoring_format_is_undoable() -> Result<(), Box<dyn std::error::Error>> {
@@ -300,5 +300,74 @@ fn core_contact_footprint_roundtrip_preserves_published_formats() -> Result<(), 
         oriented["pads"][0]["core_contact"] = value;
         assert!(read(&oriented).err().is_some_and(|error| error.contains(diagnostic)));
     }
+    Ok(())
+}
+
+/// Core contact belongs to the pinned footprint definition, never to a board-local pad override.
+/// Both the edit command and native board decoding reject overrides that toggle `core_contact`,
+/// while geometry overrides that preserve the definition's contact keep view and DRC in sync.
+#[test]
+fn pad_overrides_cannot_toggle_core_contact() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::padstack::SET_PAD_PROPERTIES;
+    use crate::persistence::test_board_path;
+
+    // On a metal-base board, pad 1 has core_contact = true and pad 2 has core_contact = false.
+    let mut metal = fixture("VOUT", true)?;
+    let fp = view(&metal).footprints().next().ok_or("missing footprint")?.id;
+
+    let mut clear_contact = view(&metal).pad_properties(&fp, "1").ok_or("missing pad 1")?.default.clone();
+    assert!(clear_contact.core_contact);
+    clear_contact.core_contact = false;
+    let err = metal
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"1","properties":clear_contact,"expected_revision":metal.revision()}))
+        .unwrap_err();
+    assert!(err.to_string().contains("Edit metal-base core contact in the footprint definition"), "{err}");
+
+    let mut add_contact = view(&metal).pad_properties(&fp, "2").ok_or("missing pad 2")?.default.clone();
+    assert!(!add_contact.core_contact);
+    add_contact.core_contact = true;
+    let err = metal
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"2","properties":add_contact,"expected_revision":metal.revision()}))
+        .unwrap_err();
+    assert!(err.to_string().contains("Edit metal-base core contact in the footprint definition"), "{err}");
+
+    // Preserving core_contact = true while resizing pad 1 succeeds and keeps view + DRC aligned.
+    let mut widened = view(&metal).pad_properties(&fp, "1").ok_or("missing pad 1")?.default.clone();
+    widened.width_nm += 100_000;
+    metal.apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"1","properties":widened,"expected_revision":metal.revision()}))?;
+    assert_eq!(findings(&mut metal)?.len(), 1);
+    assert_eq!(view(&metal).core_connected_nets().len(), 2);
+    let saved_metal = encode_documents(metal.snapshot().ok_or("snapshot missing")?)?;
+    assert_eq!(encode_documents(decode_documents(&saved_metal)?)?, saved_metal);
+
+    // Tampering with board.json to clear core_contact in that override is refused on reopen.
+    let metal_path = test_board_path(&saved_metal);
+    let mut metal_doc: Value = serde_json::from_slice(&saved_metal[&metal_path])?;
+    metal_doc["footprints"][0]["pad_overrides"]["1"].as_object_mut().ok_or("override missing")?.remove("core_contact");
+    let mut tampered_metal = saved_metal.clone();
+    tampered_metal.insert(metal_path, serde_json::to_vec(&metal_doc)?);
+    assert!(decode_documents(&tampered_metal).unwrap_err().contains("invalid board override for pad 1"));
+
+    // On a rigid board (pcbcraft-board/60), neither the command nor board.json may inject core_contact = true.
+    let mut rigid = fixture("VOUT", false)?;
+    let rigid_fp = view(&rigid).footprints().next().ok_or("missing footprint")?.id;
+    let mut rigid_add = view(&rigid).pad_properties(&rigid_fp, "2").ok_or("missing pad 2")?.default.clone();
+    rigid_add.core_contact = true;
+    let err = rigid
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":rigid_fp,"pad":"2","properties":rigid_add,"expected_revision":rigid.revision()}))
+        .unwrap_err();
+    assert!(err.to_string().contains("Edit metal-base core contact in the footprint definition"), "{err}");
+
+    let mut rigid_wide = view(&rigid).pad_properties(&rigid_fp, "2").ok_or("missing pad 2")?.default.clone();
+    rigid_wide.width_nm += 100_000;
+    rigid.apply(SET_PAD_PROPERTIES, &json!({"footprint":rigid_fp,"pad":"2","properties":rigid_wide,"expected_revision":rigid.revision()}))?;
+    let saved_rigid = encode_documents(rigid.snapshot().ok_or("snapshot missing")?)?;
+    let rigid_path = test_board_path(&saved_rigid);
+    let mut rigid_doc: Value = serde_json::from_slice(&saved_rigid[&rigid_path])?;
+    assert_eq!(rigid_doc["format"], "pcbcraft-board/60");
+    rigid_doc["footprints"][0]["pad_overrides"]["2"]["core_contact"] = json!(true);
+    let mut tampered_rigid = saved_rigid.clone();
+    tampered_rigid.insert(rigid_path, serde_json::to_vec(&rigid_doc)?);
+    assert!(decode_documents(&tampered_rigid).unwrap_err().contains("invalid board override for pad 2"));
     Ok(())
 }

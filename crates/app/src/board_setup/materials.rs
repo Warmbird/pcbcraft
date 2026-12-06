@@ -383,7 +383,7 @@ impl super::Edit {
                         Some(Construction::Core { material: Some(reference), .. }) => *reference == material.reference(),
                         Some(Construction::Prepreg { plies }) => plies.iter().any(|ply| ply.material == Some(material.reference())),
                         _ => false,
-                    });
+                    }) || candidate.pinned_materials.contains(&Some(material.reference()));
                     form::material_heading(ui, &material.name, material.family.as_deref(), used);
                     let handle = format!("board_setup:materials:{}:{}", material.id, material.revision);
                     if !used && can_use {

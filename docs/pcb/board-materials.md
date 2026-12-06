@@ -297,9 +297,10 @@ between rigid and metal-base layouts.
 ## Persistence and limits
 
 Saves use the [current board formats](../formats/native-project-storage.md#current-board-records):
-`pcbcraft-board/68` for rigid stacks and `pcbcraft-board/69` for single-copper
-metal-base stacks. Both preserve materials, copper roles, thickness qualifiers,
-and thermal or insulation reports. Embedded material
+`pcbcraft-board/59` for ordinary rigid stacks (or `pcbcraft-board/60`–`/68` when
+those formats' optional records are present) and `pcbcraft-board/69` for
+single-copper metal-base stacks. They preserve materials, copper roles, thickness
+qualifiers, and thermal or insulation reports. Embedded material
 definitions resolve without the source library. Each material revision and
 dielectric gap has a stable record line, with ordered plies nested within
 their gap. Unknown fields, unresolved pins and duplicate JSON keys fail

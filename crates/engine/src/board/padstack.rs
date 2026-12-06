@@ -550,6 +550,7 @@ pub(crate) fn validate_footprint(
                 && pad.number == *number
                 && pad.center == default.center
                 && pad.copper == default.copper
+                && pad.core_contact == default.core_contact
                 && pad.valid()
                 && pad != &default
         }) {
@@ -632,6 +633,9 @@ impl crate::Session {
         if let Some(pad) = &mut replacement {
             if pad.process.is_some() && pad.process != inherited_process {
                 return Err(CommandError::InvalidParams("Edit pad zone process settings in the footprint definition.".into()));
+            }
+            if pad.core_contact != default.core_contact {
+                return Err(CommandError::InvalidParams("Edit metal-base core contact in the footprint definition.".into()));
             }
             pad.process = None;
         }

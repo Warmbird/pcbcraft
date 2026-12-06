@@ -126,7 +126,7 @@ Pad numbers and mapping identifiers retain their spelling, including `01`.
 They contain 1…8 ASCII letters, digits, `+`, `-` or `_`. The
 [footprint guide](footprint-library.md#definition-and-placement-contract)
 defines the existing land shapes, copper bindings and drill relationships.
-In formats 5 through 10, 14, 15 and 21 a pad may use `plated_slot` in place of `drill_nm`, only with
+In formats 5 through 10, 14, 15, 21 and 22 a pad may use `plated_slot` in place of `drill_nm`, only with
 `copper: "all_copper"`. Its anchor is the pad centre. `width_nm` is the finished
 opening width and `length_nm` is the full end-to-end length, including both
 round caps. Both use the existing footprint dimension bounds and length must be
@@ -268,7 +268,7 @@ its physical mode and does not restore an editor-only label.
 ## Assembly label
 
 Every footprint has an assembly label: the component designator, which a
-fabrication or assembly drawing can show inside the part body. Format 21 stores
+fabrication or assembly drawing can show inside the part body. Formats 21 and 22 store
 its settings in an optional `assembly_label` record. The record is omitted when
 every setting is the default, and an empty record is refused.
 
@@ -372,7 +372,7 @@ change an existing adoption.
 
 IPC-7351 section 7.3.1 asks that a device's orientation and polarity be defined in
 the CAD data, and section 16 defines placement rotations from the library's zero
-component orientation. Formats 7 through 10, 14, 15 and 21 can state both in `orientation`:
+component orientation. Formats 7 through 10, 14, 15, 21 and 22 can state both in `orientation`:
 
 | Field | Type and constraint | Meaning |
 | --- | --- | --- |
@@ -383,7 +383,7 @@ component orientation. Formats 7 through 10, 14, 15 and 21 can state both in `or
 The object is closed to unknown fields, `null` is refused for each field and for the
 object, and `pin_1` must name an existing pad. The editor does not keep the statement
 yet, so it declines to open or fork a definition that has one instead of dropping it;
-a format-7, format-8, format-9, format-10, format-14 or format-21 definition without a statement opens normally.
+a format-7, format-8, format-9, format-10, format-14, format-21 or format-22 definition without a statement opens normally.
 Symbols and parts carry no orientation data.
 
 Whether a part shows its orientation on the board is derived from geometry, not
@@ -426,7 +426,7 @@ coordinates and a boundary stroke.
 
 ## Per-layer pad stacks
 
-Formats 9, 10, 14, 15 and 21 accept a `pad_stack` record on a pad. Copper entries select mounting,
+Formats 9, 10, 14, 15, 21 and 22 accept a `pad_stack` record on a pad. Copper entries select mounting,
 opposite, or an inner layer numbered from 1 starting at the mounting face.
 An unlisted layer inherits the shared land. Each entry either supplies a shape
 and an offset in footprint-local nanometers or explicitly omits the land.
@@ -438,7 +438,7 @@ openings. An omitted opening closes the derived aperture, and an unspecified
 opening uses the usual pad-derived geometry. PCB Layout uses board-local Pad
 Properties overrides keyed by the placed footprint and pad number. Footprint
 Editor changes define reusable defaults. Several paste openings on one face,
-for a windowed thermal-pad stencil, need format 15 or 21; see
+for a windowed thermal-pad stencil, need format 15, 21 or 22; see
 [windowed paste openings](footprint-schema-v14.md#windowed-paste-openings).
 
 ## Semantic validation
@@ -462,7 +462,7 @@ other fields or project state.
   have distinct consecutive points. Text is nonblank and control-free.
 - An `orientation` statement appears only in footprint formats 7 through 10, 14, 15, 21 and 22, and its
   `pin_1`, when given, names one of the definition's pads.
-- An `assembly_label` record appears only in footprint format 21, omits empty
+- An `assembly_label` record appears only in footprint formats 21 and 22, omits empty
   settings, and keeps `stroke_width_nm` at most half `height_nm`.
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.

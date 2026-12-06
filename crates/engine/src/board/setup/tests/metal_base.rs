@@ -351,3 +351,55 @@ fn initialize_board_setup_accepts_single_copper_metal_base_and_builders_switch()
     empty.apply("edit.undo", &json!({})).unwrap();
     assert!(empty.snapshot().unwrap().board_setup().is_none());
 }
+
+/// Switching a 2-layer rigid board to a single-copper metal-base stackup must refuse any
+/// pour keepout targeting the removed back copper layer, while retaining a front-layer keepout.
+#[test]
+fn metal_base_switch_refuses_back_layer_pour_keepout_and_keeps_front_keepout() {
+    use crate::board::zones::PourKeepout;
+    use crate::schematic::Point;
+
+    let square = vec![
+        Point { x_nm: 0, y_nm: 0 },
+        Point { x_nm: 10_000_000, y_nm: 0 },
+        Point { x_nm: 10_000_000, y_nm: 10_000_000 },
+        Point { x_nm: 0, y_nm: 10_000_000 },
+    ];
+
+    let mut back_session = session(2);
+    let back = back_session.project().unwrap().board_setup().unwrap().copper_stack().nth(1).unwrap().layer;
+    let mut with_back = (*back_session.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut with_back.board).pour_keepouts.push(PourKeepout {
+        name: "Back keepout".into(),
+        layers: vec![back],
+        points: square.clone(),
+        holes: Vec::new(),
+    });
+    back_session.open_snapshot(Arc::new(with_back));
+
+    let candidate = aluminium(&back_session);
+    for command in [crate::PREVIEW_BOARD_SETUP, SET_BOARD_SETUP] {
+        reject_because(&mut back_session, command, json!({"setup":candidate,"expected_revision":back_session.revision()}), "pour keepout");
+    }
+    assert!(!back_session.project().unwrap().board_setup().unwrap().has_metal_base());
+
+    let mut front_session = session(2);
+    let front = front_session.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let mut with_front = (*front_session.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut with_front.board).pour_keepouts.push(PourKeepout {
+        name: "Front keepout".into(),
+        layers: vec![front],
+        points: square,
+        holes: Vec::new(),
+    });
+    front_session.open_snapshot(Arc::new(with_front));
+
+    let front_candidate = aluminium(&front_session);
+    apply(&mut front_session, SET_BOARD_SETUP, json!({"setup":front_candidate}));
+    let saved = persistence::encode_documents(front_session.snapshot().unwrap()).unwrap();
+    let reopened = persistence::decode_documents(&saved).unwrap();
+    assert!(reopened.board_setup().unwrap().has_metal_base());
+    assert_eq!(reopened.board.pour_keepouts.len(), 1);
+    assert_eq!(reopened.board.pour_keepouts[0].layers, vec![front]);
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), saved);
+}
