@@ -798,7 +798,7 @@ fn erc_check_job_matches_run_and_refuses_stale_reopened_publication() {
     assert_eq!(s.erc_report().unwrap().1, Status::Current);
 
     // Edit invalidates the captured source.
-    s.apply("project.rename", &json!({"name":"Edited","expected_revision":s.revision()})).unwrap();
+    s.apply("project.rename", &json!({"name":"Edited"})).unwrap();
     assert!(!source.is_current(&s));
     assert!(!s.publish_erc_report(&source, report.clone()));
     assert_eq!(s.erc_report().unwrap().1, Status::Stale);
@@ -958,6 +958,7 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     let (d_plus, d_minus) = place_usb_part(&mut s, true, 0, 0);
+    let component = s.project().unwrap().symbols()[0].component_id();
     s.apply(
         crate::net_labels::ADD,
         &json!({"name": "USB_P", "style": "local", "x_nm": d_minus.x_nm, "y_nm": d_minus.y_nm, "expected_revision": s.revision()}),
@@ -994,7 +995,7 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert!(dp.findings.is_empty());
     assert_eq!(dp.polarity_findings.len(), 1);
     let finding = &dp.polarity_findings[0];
-    assert_eq!(finding.key, format!("polarity_swapped/{}/positive/component-1/2", pair.id));
+    assert_eq!(finding.key, format!("polarity_swapped/{}/positive/{component}/2", pair.id));
     assert_eq!(finding.rule, "polarity_swapped");
     assert_eq!(finding.severity, "error");
     assert_eq!(finding.target.pair, pair.id);
@@ -1002,7 +1003,7 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert_eq!(finding.target.net, pair.positive);
     assert_eq!(finding.target.net_name, "USB_P");
     assert_eq!(finding.target.net_polarity, MemberPolarity::Positive);
-    assert_eq!(finding.target.part, "component-1");
+    assert_eq!(finding.target.part, component);
     assert_eq!(finding.target.part_reference, "U1");
     assert_eq!(finding.target.terminal, "2");
     assert_eq!(finding.target.pin_name.as_deref(), Some("D-"));
@@ -1034,6 +1035,7 @@ fn swapping_both_usb_pair_members_reports_both_polarity_errors_and_clears_when_r
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     let (d_plus, d_minus) = place_usb_part(&mut s, true, 0, 0);
+    let component = s.project().unwrap().symbols()[0].component_id();
     s.apply(
         crate::net_labels::ADD,
         &json!({"name": "USB_P", "style": "local", "x_nm": d_minus.x_nm, "y_nm": d_minus.y_nm, "expected_revision": s.revision()}),
@@ -1052,10 +1054,10 @@ fn swapping_both_usb_pair_members_reports_both_polarity_errors_and_clears_when_r
     let dp = report.differential_pair().unwrap();
     assert_eq!(dp.total_findings, 2);
     assert_eq!(dp.polarity_findings.len(), 2);
-    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/component-1/2", pair.id));
+    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/{component}/2", pair.id));
     assert_eq!(dp.polarity_findings[0].target.net_polarity, MemberPolarity::Positive);
     assert_eq!(dp.polarity_findings[0].target.pin_polarity, MemberPolarity::Negative);
-    assert_eq!(dp.polarity_findings[1].key, format!("polarity_swapped/{}/negative/component-1/1", pair.id));
+    assert_eq!(dp.polarity_findings[1].key, format!("polarity_swapped/{}/negative/{component}/1", pair.id));
     assert_eq!(dp.polarity_findings[1].target.net_polarity, MemberPolarity::Negative);
     assert_eq!(dp.polarity_findings[1].target.pin_polarity, MemberPolarity::Positive);
     assert_eq!(dp.polarity_findings[1].message, "Differential pair USB polarity swapped: negative net USB_N connects to positive pin 1 (D+) of U1.");
@@ -1226,6 +1228,7 @@ fn polarity_findings_share_max_findings_bound_and_deterministic_order() {
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     let (_, d_minus) = place_usb_part(&mut s, true, 0, 0);
+    let component = s.project().unwrap().symbols()[0].component_id();
     s.apply(
         crate::net_labels::ADD,
         &json!({"name": "USB_P", "style": "local", "x_nm": d_minus.x_nm, "y_nm": d_minus.y_nm, "expected_revision": s.revision()}),
@@ -1272,7 +1275,7 @@ fn polarity_findings_share_max_findings_bound_and_deterministic_order() {
     assert_eq!(dp.polarity_findings.len(), 1);
     assert_eq!(dp.findings.len() + dp.polarity_findings.len(), MAX_FINDINGS);
     assert_eq!(dp.findings[0].key, format!("missing_negative_net/{}", pair.id));
-    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/component-1/2", pair.id));
+    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/{component}/2", pair.id));
     assert!(dp.truncated);
     assert!(dp.findings.windows(2).all(|w| { (w[0].target.pair, w[0].target.missing_polarity) < (w[1].target.pair, w[1].target.missing_polarity) }));
 }

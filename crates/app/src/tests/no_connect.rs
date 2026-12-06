@@ -1319,8 +1319,7 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
     h.state_mut().run_erc();
     h.step();
     assert!(h.state().erc_pending());
-    let before_edit = h.state().session.revision();
-    h.state_mut().run("project.rename", &json!({"name":"Edited mid-ERC","expected_revision":before_edit}));
+    h.state_mut().run("project.rename", &json!({"name":"Edited mid-ERC"}));
     h.run();
     assert!(!h.state().erc_pending());
     let (after_edit, after_edit_status) = h.state().session.erc_report().unwrap();

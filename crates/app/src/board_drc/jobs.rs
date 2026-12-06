@@ -1007,7 +1007,7 @@ mod native {
             assert_eq!(session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
 
             // Stale after edit is refused.
-            session.apply("project.rename", &serde_json::json!({"name":"Changed","expected_revision":session.revision()})).unwrap();
+            session.apply("project.rename", &serde_json::json!({"name":"Changed"})).unwrap();
             assert!(!session.publish_erc_report(&done.source, report));
         }
     }
