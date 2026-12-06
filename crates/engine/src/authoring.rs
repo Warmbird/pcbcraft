@@ -2194,15 +2194,9 @@ mod tests {
 
         let encoded = s.snapshot().encode().unwrap();
         assert_eq!(Item::decode(&encoded).unwrap().format, DIFFERENTIAL_POLARITY_FORMAT);
-        for older in [
-            FORMAT,
-            MULTI_UNIT_FORMAT,
-            PIN_FUNCTION_FORMAT,
-            EXACT_SYMBOL_FORMAT,
-            SHARED_CONTACT_FORMAT,
-            WIDE_SYMBOL_FORMAT,
-            SOURCED_SYMBOL_FORMAT,
-        ] {
+        for older in
+            [FORMAT, MULTI_UNIT_FORMAT, PIN_FUNCTION_FORMAT, EXACT_SYMBOL_FORMAT, SHARED_CONTACT_FORMAT, WIDE_SYMBOL_FORMAT, SOURCED_SYMBOL_FORMAT]
+        {
             let mut downgraded: Value = serde_json::from_slice(&encoded).unwrap();
             downgraded["format"] = json!(older);
             let error = Item::decode(&serde_json::to_vec(&downgraded).unwrap()).unwrap_err();

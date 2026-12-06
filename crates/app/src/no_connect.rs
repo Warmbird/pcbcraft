@@ -461,23 +461,23 @@ impl PcbApp {
 
     /// Build cached ERC display rows once for one immutable report and project snapshot.
     fn erc_rows(&self, report: &erc::Report) -> Vec<ErcRow> {
-        let mut rows = report
-            .no_connect()
-            .map(|nc| self.no_connect_rows(nc).into_iter().map(ErcRow::NoConnect).collect::<Vec<_>>())
-            .unwrap_or_default();
+        let mut rows =
+            report.no_connect().map(|nc| self.no_connect_rows(nc).into_iter().map(ErcRow::NoConnect).collect::<Vec<_>>()).unwrap_or_default();
         if let Some(pairs) = report.differential_pair() {
             rows.extend(pairs.findings.iter().map(|finding| ErcRow::DifferentialPair {
                 pair_name: finding.target.pair_name.clone(),
                 message: finding.message.clone(),
                 navigation: None,
             }));
-            rows.extend(pairs.polarity_findings.iter().map(|finding| ErcRow::DifferentialPair {
-                pair_name: finding.target.pair_name.clone(),
-                message: finding.message.clone(),
-                navigation: finding
-                    .appearances
-                    .first()
-                    .map(|at| (format!("{} pin {}", finding.target.part_reference, finding.target.terminal), Navigation::from(at))),
+            rows.extend(pairs.polarity_findings.iter().map(|finding| {
+                ErcRow::DifferentialPair {
+                    pair_name: finding.target.pair_name.clone(),
+                    message: finding.message.clone(),
+                    navigation: finding
+                        .appearances
+                        .first()
+                        .map(|at| (format!("{} pin {}", finding.target.part_reference, finding.target.terminal), Navigation::from(at))),
+                }
             }));
             rows.extend(pairs.shared_net_findings.iter().map(|finding| {
                 let mut pair_names = Vec::new();
@@ -599,8 +599,7 @@ impl PcbApp {
                     for index in range {
                         match rows.get(index) {
                             Some(ErcRow::NoConnect(Row { target, label, summary, positions, issue })) => {
-                                ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false))
-                                    .on_hover_text(summary.as_str());
+                                ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
                                 ui.horizontal(|ui| {
                                     let show = input.is_some() && !positions.is_empty();
                                     if controls::named_button(

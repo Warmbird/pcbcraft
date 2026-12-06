@@ -22,12 +22,8 @@ pub enum PinChange {
 }
 
 /// Pin metadata shared by every appearance of one terminal number across units.
-type Shared = (
-    Option<String>,
-    crate::schematic::ElectricalType,
-    Option<crate::schematic::DifferentialPolarity>,
-    Vec<crate::schematic::AlternatePinFunction>,
-);
+type Shared =
+    (Option<String>, crate::schematic::ElectricalType, Option<crate::schematic::DifferentialPolarity>, Vec<crate::schematic::AlternatePinFunction>);
 
 /// Apply pin-table changes to a candidate item, allocating inserted IDs from `cursor`.
 ///
