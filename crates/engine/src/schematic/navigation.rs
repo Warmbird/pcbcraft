@@ -103,6 +103,7 @@ mod tests {
         let note = &project.texts()[0];
         let net_id = project.object_uuid(Kind::NetLabel, net.id).unwrap();
         let port_id = project.object_uuid(Kind::Port, port.id).unwrap();
+        let note_id = note.object_id();
         let port_point = Point { x_nm: 0, y_nm: 2_540_000 };
         let note_point = Point { x_nm: 5_080_000, y_nm: -2_540_000 };
         assert_eq!(locate(project, net_id), Some((sheet, Point { x_nm: 1_270_000, y_nm: 0 })));
@@ -116,17 +117,17 @@ mod tests {
             Some(Destination { sheet, target: Target::Port(port.id), at: port_point })
         );
         assert_eq!(
-            locate_object(project, sheet, &Target::Text(note.object_id())),
-            Some(Destination { sheet, target: Target::Text(note.object_id()), at: note_point })
+            locate_object(project, sheet, &Target::Text(note_id.clone())),
+            Some(Destination { sheet, target: Target::Text(note_id.clone()), at: note_point })
         );
         let revision = session.revision();
         session.apply(net_labels::DELETE, &json!({"id":net_id.to_string(),"expected_revision":revision})).unwrap();
         let revision = session.revision();
-        session.apply(sheet_text::DELETE, &json!({"id":note.object_id(),"expected_revision":revision})).unwrap();
+        session.apply(sheet_text::DELETE, &json!({"id":note_id,"expected_revision":revision})).unwrap();
         let project = session.project().unwrap();
         assert_eq!(locate(project, net_id), None);
         assert_eq!(locate_destination(project, net_id), None);
-        assert_eq!(locate_object(project, sheet, &Target::Text(note.object_id())), None);
+        assert_eq!(locate_object(project, sheet, &Target::Text(note_id)), None);
         assert_eq!(locate(project, port_id), Some((sheet, port_point)));
     }
 }

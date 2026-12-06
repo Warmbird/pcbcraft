@@ -605,25 +605,27 @@ fn push_unique(list: &mut Vec<MatchDetail>, detail: MatchDetail) {
     }
 }
 
+/// Split a canonical decimal string (`[+-]?digits(.digits)?`) into `(negative, int, frac)`.
+fn parse_canonical_decimal(s: &str) -> Option<(bool, &str, &str)> {
+    let (neg, rest) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (int_raw, frac_raw) = rest.split_once('.').unwrap_or((rest, ""));
+    if int_raw.is_empty() || !int_raw.bytes().all(|b| b.is_ascii_digit()) || !frac_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let int_part = int_raw.trim_start_matches('0');
+    let frac_part = frac_raw.trim_end_matches('0');
+    let is_zero = int_part.is_empty() && frac_part.is_empty();
+    Some((neg && !is_zero, int_part, frac_part))
+}
+
 /// Exact comparison of canonical decimal strings (`[+-]?digits(.digits)?`) without floats.
 fn compare_decimals(lhs: &str, rhs: &str) -> Option<Ordering> {
-    let parse = |s: &str| -> Option<(bool, &str, &str)> {
-        let (neg, rest) = match s.as_bytes().first()? {
-            b'-' => (true, &s[1..]),
-            b'+' => (false, &s[1..]),
-            _ => (false, s),
-        };
-        let (int_raw, frac_raw) = rest.split_once('.').unwrap_or((rest, ""));
-        if int_raw.is_empty() || !int_raw.bytes().all(|b| b.is_ascii_digit()) || !frac_raw.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let int_part = int_raw.trim_start_matches('0');
-        let frac_part = frac_raw.trim_end_matches('0');
-        let is_zero = int_part.is_empty() && frac_part.is_empty();
-        Some((neg && !is_zero, int_part, frac_part))
-    };
-    let (l_neg, l_int, l_frac) = parse(lhs)?;
-    let (r_neg, r_int, r_frac) = parse(rhs)?;
+    let (l_neg, l_int, l_frac) = parse_canonical_decimal(lhs)?;
+    let (r_neg, r_int, r_frac) = parse_canonical_decimal(rhs)?;
     if l_neg != r_neg {
         return Some(if l_neg { Ordering::Less } else { Ordering::Greater });
     }
@@ -774,8 +776,9 @@ impl Project {
                             }
                         }
                     }
-                    if let Some(pin) = symbol.unit_definition().pins().get(terminal.pin)
-                        && let Some(net_id) = classified_terminals.get(&(symbol.component, pin.number.clone()))
+                }
+                for pin in symbol.unit_definition().pins() {
+                    if let Some(net_id) = classified_terminals.get(&(symbol.component, pin.number.clone()))
                         && let Some(names) = net_class_names_by_net.get(net_id)
                     {
                         for &name in names {
@@ -806,7 +809,7 @@ impl Project {
                     at: symbol.position,
                     references,
                     reference_hidden,
-                    value: Some(display_val),
+                    value: Some(display_val.into_owned()),
                     value_hidden,
                     fields,
                     footprint_names,

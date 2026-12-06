@@ -328,7 +328,7 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
     assert_eq!(structured.parsed_mode, ParsedMode::Query);
     assert_eq!(structured.hits.len(), 1);
     assert_eq!(structured.hits[0].sheet, power_sheet);
-    assert_eq!(structured.hits[0].label, "R201 (10k)");
+    assert_eq!(structured.hits[0].label, "R201 · 10k");
 
     // Structured hidden field query: field("manufacturer") = "Yageo".
     if let Dialog::SchematicSearch(search) = &mut h.state_mut().dialog {
