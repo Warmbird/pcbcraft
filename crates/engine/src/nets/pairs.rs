@@ -272,9 +272,7 @@ impl PairMemberResolver {
         match self.graph {
             GraphState::Ready(_) => {}
             GraphState::Unstarted => self.graph = GraphState::Ready(super::graph::Graph::build(project).ok()),
-            GraphState::Building(_) => {
-                while !self.step_graph(project, 1024) {}
-            }
+            GraphState::Building(_) => while !self.step_graph(project, 1024) {},
         }
     }
 

@@ -12,7 +12,7 @@ fn editor(width: f32, dark: bool) -> Harness<'static, PcbApp> {
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
-    let mut h = Harness::builder().with_size(egui::vec2(width, 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(width, 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     h
 }
@@ -1255,7 +1255,7 @@ fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
     let rev = app.session.revision();
     app.run(net_labels::DELETE, &json!({"id":neg_label,"expected_revision":rev}));
 
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     let revision = h.state().session.revision();
@@ -1279,11 +1279,43 @@ fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
 #[test]
 fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_reopened_runs() {
     let mut h = marked_editor();
+    {
+        let s = &mut h.state_mut().session;
+        for (index, name) in ["USB_P", "USB_N"].iter().enumerate() {
+            let rev = s.revision();
+            s.apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name":name,"style":"local","x_nm":50_800_000 + index as i64 * 25_400_000,"y_nm":0,"expected_revision":rev}),
+            )
+            .unwrap();
+        }
+        let inspected = s.project().unwrap().inspect_net_registry().unwrap();
+        let net_id = |name: &str| {
+            inspected["nets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let rev = s.revision();
+        let pair = pcbcraft_engine::nets::new_pair_id().unwrap().to_string();
+        s.apply(
+            pcbcraft_engine::nets::CREATE_PAIR,
+            &json!({"pair":pair,"name":"USB","positive":net_id("USB_P"),"negative":net_id("USB_N"),"expected_revision":rev}),
+        )
+        .unwrap();
+    }
+    h.run();
 
     // 1. Starting ERC does not publish synchronously on frame 1; Cancel check discards cleanly.
     h.state_mut().run_erc();
     h.step();
-    assert!(h.state().erc_pending(), "ERC must remain in flight after the first bounded step");
+    h.step();
+    assert!(h.state().erc_pending(), "ERC must remain in flight after the first bounded steps");
     assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish early");
     h.get_by_label("Cancel check").click();
     h.run();
@@ -1294,6 +1326,7 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
     // 2. Closing the dialog via Escape mid-run cancels the active check and never publishes.
     h.state_mut().run_erc();
     h.step();
+    h.step();
     assert!(h.state().erc_pending());
     h.key_press(Key::Escape);
     h.run();
@@ -1303,6 +1336,7 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
 
     // 3. Superseding an in-flight run with Run again completes with one current report.
     h.state_mut().run_erc();
+    h.step();
     h.step();
     assert!(h.state().erc_pending());
     h.get_by_label("Run again").click();
@@ -1316,9 +1350,9 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
     // 4. Editing the project while a rerun is in flight discards the stale job instead of publishing.
     h.state_mut().run_erc();
     h.step();
+    h.step();
     assert!(h.state().erc_pending());
-    let before_edit = h.state().session.revision();
-    h.state_mut().run("project.rename", &json!({"name":"Edited mid-ERC","expected_revision":before_edit}));
+    h.state_mut().run("project.rename", &json!({"name":"Edited mid-ERC"}));
     h.run();
     assert!(!h.state().erc_pending());
     let (after_edit, after_edit_status) = h.state().session.erc_report().unwrap();
@@ -1328,6 +1362,7 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
     // 5. Reopening the exact same snapshot mid-run discards the pre-reopen job cleanly.
     let same_snapshot = h.state().session.snapshot().unwrap();
     h.state_mut().run_erc();
+    h.step();
     h.step();
     assert!(h.state().erc_pending());
     h.state_mut().session.open_snapshot(same_snapshot);

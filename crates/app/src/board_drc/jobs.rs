@@ -942,9 +942,7 @@ mod native {
             }
             let mut session = pcbcraft_engine::Session::default();
             session.apply("project.new", &serde_json::json!({})).unwrap();
-            session
-                .apply(pcbcraft_engine::PLACE_RESISTOR, &serde_json::json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
-                .unwrap();
+            session.apply(pcbcraft_engine::PLACE_RESISTOR, &serde_json::json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
 
             // 1. Cooperative cancellation mid-flight on the real OS thread.
             struct GatedErc {
@@ -1009,7 +1007,7 @@ mod native {
             assert_eq!(session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
 
             // Stale after edit is refused.
-            session.apply("project.rename", &serde_json::json!({"name":"Changed","expected_revision":session.revision()})).unwrap();
+            session.apply("project.rename", &serde_json::json!({"name":"Changed"})).unwrap();
             assert!(!session.publish_erc_report(&done.source, report));
         }
     }

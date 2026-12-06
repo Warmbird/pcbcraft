@@ -801,7 +801,7 @@ fn erc_check_job_matches_run_and_refuses_stale_reopened_publication() {
     assert_eq!(s.erc_report().unwrap().1, Status::Current);
 
     // Edit invalidates the captured source.
-    s.apply("project.rename", &json!({"name":"Edited","expected_revision":s.revision()})).unwrap();
+    s.apply("project.rename", &json!({"name":"Edited"})).unwrap();
     assert!(!source.is_current(&s));
     assert!(!s.publish_erc_report(&source, report.clone()));
     assert_eq!(s.erc_report().unwrap().1, Status::Stale);
