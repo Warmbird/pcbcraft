@@ -97,13 +97,19 @@ fn close_button_cancels_rerun_keeps_previous_report_and_clears_notice_on_close()
     assert_eq!(status, erc::Status::Current);
     let revision = kept.revision;
 
+    h.get_by_label("Close").hover();
+    h.run();
     h.state_mut().run_erc();
     h.step();
     assert_eq!(h.state().erc.pending(), Some(revision));
     assert!(h.get_by_label("Run again").accesskit_node().is_disabled());
     assert!(h.get_by_label("Show R1 pin 2").accesskit_node().is_disabled(), "row actions wait for the run to finish");
 
-    h.get_by_label("Close").click();
+    // Click Close in one frame (as a native click arrives); the harness queue splits press and
+    // release across frames, which would let a one-rule incremental run finish before release.
+    let close = h.get_by_label("Close").rect().center();
+    let button = |pressed| egui::Event::PointerButton { pos: close, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([egui::Event::PointerMoved(close), button(true), button(false)]);
     h.step();
     assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "first Close cancels instead of closing");
     assert_eq!(h.state().erc.pending(), None);

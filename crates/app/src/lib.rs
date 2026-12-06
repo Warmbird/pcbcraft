@@ -3406,7 +3406,7 @@ impl PcbApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }
         }
-        if self.erc.poll(&mut self.session) {
+        if !ctx.will_discard() && self.erc.poll(&mut self.session) {
             ctx.request_repaint_after(std::time::Duration::from_millis(8));
         }
         self.finish_arrangement_action(&ctx);

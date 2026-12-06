@@ -25,11 +25,12 @@ struct CachedRows {
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
     cached: Option<CachedRows>,
+    canceled_frame: Option<u64>,
 }
 
 impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
-        Self { source, cached: None }
+        Self { source, cached: None, canceled_frame: None }
     }
 }
 
@@ -438,12 +439,17 @@ impl PcbApp {
                 close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
             });
         });
-        if sizing {
-            self.erc.defer_sizing_pass();
-        }
+        self.erc.set_sizing_pass(sizing);
+        let frame = ctx.cumulative_frame_nr();
         if pending.is_some() && (close || closing) {
-            // The first Close or Escape stops the run; the dialog stays to say so.
+            // The first Close or Escape stops the run; the dialog stays to say so, even if egui
+            // replays this frame on a second pass.
             self.erc.cancel();
+            inspection.canceled_frame = Some(frame);
+            self.dialog = Dialog::NoConnects(inspection);
+            return;
+        }
+        if inspection.canceled_frame == Some(frame) && (close || closing) {
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }

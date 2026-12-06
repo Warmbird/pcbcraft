@@ -43,10 +43,10 @@ impl ErcCheck {
         self.notice = None;
     }
 
-    /// Note that the ERC dialog is on its invisible first-frame sizing pass so `poll` waits for
-    /// the painted frame before advancing incremental work.
-    pub(crate) fn defer_sizing_pass(&mut self) {
-        self.sizing_pass = true;
+    /// Record whether the ERC dialog is on its invisible first-frame sizing pass so `poll` waits
+    /// for the painted frame before advancing incremental work.
+    pub(crate) fn set_sizing_pass(&mut self, sizing: bool) {
+        self.sizing_pass = sizing;
     }
 
     /// The revision being checked, while a run is in flight.
