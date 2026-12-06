@@ -383,16 +383,10 @@ fn annotation_dialog_saves_ranges_and_protects_the_unsaved_draft() {
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
     click(&mut h, "Close");
     click(&mut h, "Keep editing");
-    for (label, value) in [("First number", "100"), ("Last number", "199")] {
+    for (label, keys) in [("First number", [Key::Num1, Key::Num0, Key::Num0]), ("Last number", [Key::Num1, Key::Num9, Key::Num9])] {
         h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).click();
         h.run();
-        for ch in value.chars() {
-            let key = match ch {
-                '0' => Key::Num0,
-                '1' => Key::Num1,
-                '9' => Key::Num9,
-                _ => unreachable!(),
-            };
+        for key in keys {
             h.key_press_modifiers(egui::Modifiers::NONE, key);
         }
         h.run();
@@ -410,9 +404,10 @@ fn annotation_dialog_saves_ranges_and_protects_the_unsaved_draft() {
 fn annotation_dialog_displays_each_overlapping_prefix_and_its_bounds() {
     let (mut h, _) = fixture();
     let session = &mut h.state_mut().session;
-    let mut sheet_ids = session.project().unwrap().sheets().map(|s| s.target.id());
-    let root = sheet_ids.next().unwrap();
-    let peer = sheet_ids.next().unwrap();
+    let (root, peer) = {
+        let mut sheet_ids = session.project().unwrap().sheets().map(|s| s.target.id());
+        (sheet_ids.next().unwrap(), sheet_ids.next().unwrap())
+    };
     session.apply("sheet.rename", &json!({"sheet":root,"name":"First","expected_revision":session.revision()})).unwrap();
     session.apply("sheet.rename", &json!({"sheet":peer,"name":"Second","expected_revision":session.revision()})).unwrap();
     for (sheet, c, r) in [(root, 100, 200), (peer, 105, 205)] {
