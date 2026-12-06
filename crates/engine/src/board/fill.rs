@@ -273,6 +273,7 @@ pub(super) fn zone_material(zone: &Zone) -> Result<Regions, String> {
 struct ZoneSources<'a> {
     objects: &'a [Obstacle],
     footprint_keepouts: &'a [PourKeepout],
+    build_mesh: bool,
 }
 
 /// Generate one zone against an immutable board and already completed higher-priority fills.
@@ -286,7 +287,7 @@ fn zone_fill(
     memo: &Memo,
     canceled: Option<&AtomicBool>,
 ) -> Result<ZoneFill, String> {
-    let ZoneSources { objects, footprint_keepouts } = *sources;
+    let ZoneSources { objects, footprint_keepouts, build_mesh } = *sources;
     let rules = view.effective_rules().values;
     let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
     let outline = zone_material(zone)?;
@@ -404,7 +405,7 @@ fn zone_fill(
             result.dropped += 1;
             result.removed.push(RemovedIsland { reason: RemovalReason::Unconnected, area_nm2, bounds_nm: bounds });
         } else {
-            let mesh = island.display_mesh(5_000).map_err(|e| e.to_string())?;
+            let mesh = if build_mesh { island.display_mesh(5_000).map_err(|e| e.to_string())? } else { DisplayMesh::default() };
             result.islands.push(Island { region: island, mesh, contacts });
         }
     }
@@ -434,7 +435,7 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
     use super::footprint_rule_area::Restriction;
     let footprint_keepouts: Vec<_> =
         super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?.into_iter().map(|placed| placed.area).collect();
-    let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts };
+    let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, build_mesh: true };
     let board = board_region(view)?;
     let inset = std::cell::OnceCell::new();
     let memo = view.project().zone_geometry_memo();
@@ -466,6 +467,168 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
     }
     join_contacts(&geometry.members, root, &mut fill, canceled)?;
     Ok(Arc::new(fill))
+}
+
+/// Incremental, cancellable fill for resumable board planners. Yields before preparation,
+/// before each zone and before each island-pair intersection, sampling `canceled` throughout.
+pub(in crate::board) async fn compute_incremental(
+    view: BoardView<'_>,
+    canceled: &AtomicBool,
+    build_mesh: bool,
+) -> Result<Arc<Fill>, String> {
+    super::work::yield_unit().await;
+    check_cancel(Some(canceled))?;
+    view.require_pad_group_drc_support()?;
+    view.require_no_teardrops()?;
+    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    let root = |node: usize| geometry.items[node].island;
+    let objects = obstacles(view, &geometry)?;
+    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members };
+    if view.zones().is_empty() {
+        join_contacts_incremental(&geometry.members, root, &mut fill, canceled).await?;
+        return Ok(Arc::new(fill));
+    }
+    use super::footprint_rule_area::Restriction;
+    let footprint_keepouts: Vec<_> =
+        super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?.into_iter().map(|placed| placed.area).collect();
+    let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, build_mesh };
+    let board = board_region(view)?;
+    let inset = std::cell::OnceCell::new();
+    let memo = view.project().zone_geometry_memo();
+    let mut zones: Vec<_> = view.zones().iter().collect();
+    zones.sort_by_key(|z| (std::cmp::Reverse(z.options.priority), z.id));
+    let names = crate::nets::NetNames::new(view.project());
+    for zone in zones {
+        super::work::yield_unit().await;
+        check_cancel(Some(canceled))?;
+        if view.project().zone_net_state(zone.net) != "active" {
+            fill.problems.push(Problem {
+                kind: ProblemKind::NetUnavailable,
+                zone: zone.id,
+                message: format!("Zone net is {}.", names.inactive_detail(zone.net)),
+                at: zone.points[0],
+                items: Vec::new(),
+            });
+        } else {
+            let inset = inset
+                .get_or_init(|| {
+                    let edge = view.effective_rules().values.edge_clearance_nm + CLEARANCE_RESERVE_NM;
+                    board.offset(-edge).map_err(|e| e.to_string())
+                })
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let result =
+                zone_fill(view, zone, inset, &sources, &mut fill, &memo, Some(canceled)).map_err(|err| format!("Zone {}: {err}", zone.id))?;
+            fill.zones.push(result);
+        }
+    }
+    join_contacts_incremental(&geometry.members, root, &mut fill, canceled).await?;
+    Ok(Arc::new(fill))
+}
+
+/// Incremental, cancellable island-contact merge matching [`join_contacts`].
+async fn join_contacts_incremental(
+    members: &[Vec<usize>],
+    island_of: impl Fn(usize) -> usize,
+    fill: &mut Fill,
+    canceled: &AtomicBool,
+) -> Result<(), String> {
+    let islands: Vec<_> = fill.zones.iter().flat_map(|z| z.islands.iter().map(move |i| (z, i))).collect();
+    let base = fill.members.len();
+    let mut parent: Vec<_> = (0..base + islands.len()).collect();
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        if parent[i] != i {
+            parent[i] = find(parent, parent[i]);
+        }
+        parent[i]
+    }
+    fn join(parent: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (find(parent, a), find(parent, b));
+        parent[b] = a;
+    }
+    for nodes in members {
+        if let Some(first) = nodes.first() {
+            for other in &nodes[1..] {
+                join(&mut parent, island_of(*first), island_of(*other));
+            }
+        }
+    }
+    for (index, (_, island)) in islands.iter().enumerate() {
+        for object in &island.contacts {
+            let root = island_of(*object);
+            if root >= base {
+                return Err("zone island contact has no physical copper root".into());
+            }
+            join(&mut parent, base + index, root);
+        }
+    }
+    for i in 0..islands.len() {
+        for j in i + 1..islands.len() {
+            super::work::yield_unit().await;
+            check_cancel(Some(canceled))?;
+            if islands[i].0.layer == islands[j].0.layer
+                && !clip(&islands[i].1.region, &islands[j].1.region, Operation::Intersection)
+                    .map_err(|err| format!("Join zones {} and {}: {err}", islands[i].0.id, islands[j].0.id))?
+                    .is_empty()
+            {
+                join(&mut parent, base + i, base + j);
+            }
+        }
+    }
+    let roots: Vec<_> = (0..base).map(|i| find(&mut parent, i)).collect();
+    let mut canonical = BTreeMap::new();
+    for root in &roots {
+        let next = canonical.len();
+        canonical.entry(*root).or_insert(next);
+    }
+    for value in
+        fill.copper.pads.values_mut().chain(fill.copper.tracks.values_mut()).chain(fill.copper.vias.values_mut()).chain(fill.copper.arcs.values_mut())
+    {
+        *value = canonical[&roots[*value]];
+    }
+    let mut merged = vec![Vec::new(); canonical.len()];
+    for (index, nodes) in std::mem::take(&mut fill.members).into_iter().enumerate() {
+        merged[canonical[&roots[index]]].extend(nodes);
+    }
+    for nodes in &mut merged {
+        nodes.sort_unstable();
+    }
+    fill.members = merged;
+    Ok(())
+}
+
+/// Incremental, cancellable zone diagnostics for a fill computed under the board's own
+/// effective rules (yields once per retained island without repeating kernel cuts).
+pub(in crate::board) async fn diagnostics_for_fill_incremental(
+    view: BoardView<'_>,
+    fill: &Fill,
+    canceled: &AtomicBool,
+) -> Result<Vec<Problem>, String> {
+    let mut problems = fill.problems.clone();
+    let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
+    for zone in &fill.zones {
+        if !view.zones().iter().any(|z| z.id == zone.id) {
+            return Ok(unavailable(view, "Missing authored fill zone".into()));
+        }
+        for island in &zone.islands {
+            super::work::yield_unit().await;
+            check_cancel(Some(canceled))?;
+            if let Err(refusal) = super::fabrication::check_pour_island(&island.region, frame) {
+                problems.push(Problem {
+                    kind: ProblemKind::Fabrication,
+                    zone: zone.id,
+                    message: format!(
+                        "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
+                        refusal.location(),
+                        refusal.reason
+                    ),
+                    at: refusal.at,
+                    items: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(problems)
 }
 
 /// Merge physical roots through actual retained fill regions, including overlaps between

@@ -1,9 +1,12 @@
 use super::*;
 use crate::board::{
     drc::Kind,
+    fill::Island,
+    setup::LayerPurpose,
     track::tests::{copper_layers, routed_fixture, view},
     zones::{ADD_ZONE, Options},
 };
+use pcbcraft_geometry::planar::DisplayMesh;
 
 /// A rectangle from (`x0`, `y0`) to (`x1`, `y1`) in millimeters.
 fn rectangle(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<Point> {
@@ -33,6 +36,57 @@ fn two_zone_fixture() -> (Session, [Uuid; 2], Uuid) {
         .unwrap();
     let back = view(&s).zones().iter().find(|zone| zone.id != front).unwrap().id;
     (s, [front, back], net)
+}
+
+/// A 4-layer board with two resistors on net A (front and back overlapping zones) and two
+/// resistors on net B so inner-layer obstacles or narrow foreign pours can be placed cleanly.
+fn four_layer_fixture() -> (Session, [Uuid; 2], Vec<Uuid>, Value) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
+    for (x, y) in [(0, 0), (10_000_000, 0), (4_000_000, 6_000_000), (16_000_000, 6_000_000)] {
+        s.apply("schematic.place_symbol", &json!({"definition":"resistor","x_nm":x,"y_nm":y,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        s.apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    s.apply(
+        "schematic.connect_pins",
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        "schematic.connect_pins",
+        &json!({"from":{"symbol":symbols[2],"terminal":"1"},"to":{"symbol":symbols[3],"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    let layers = view(&s).layers();
+    let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    assert_eq!(copper.len(), 4);
+    s.apply(crate::ADD_DRAWING, &json!({"layer":outline,"points":rectangle(-5, -5, 25, 35),"closed":true,"expected_revision":s.revision()})).unwrap();
+    let fps: Vec<_> = view(&s).footprints().map(|fp| fp.id.clone()).collect();
+    let gnd_target = view(&s).net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap();
+    let vcc_target = view(&s).net_class_target_for_copper(&format!("{}:1", fps[2])).unwrap().unwrap();
+    s.apply(
+        ADD_ZONE,
+        &json!({"layer":copper[0],"target":gnd_target,"points":rectangle(-4, -4, 14, 34),"options":Options::default(),"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let front = view(&s).zones()[0].id;
+    let net = view(&s).zones()[0].net;
+    s.apply(
+        ADD_ZONE,
+        &json!({"layer":copper[3],"net":net,"points":rectangle(8, -4, 24, 34),"options":Options::default(),"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let back = view(&s).zones().iter().find(|zone| zone.id != front).unwrap().id;
+    (s, [front, back], copper, json!(vcc_target))
 }
 
 /// Run the stitching command at the current revision on the fixture board.
@@ -90,25 +144,164 @@ fn vias_land_only_in_the_overlap_and_keep_the_design_check_clean() {
     assert!(view(&s).vias().iter().all(|via| via.stitch_group.is_none()));
 }
 
-/// Sites whose via would break a rule are skipped with the rule, and the rest still pass.
+/// Same-net stitched vias closer than `via_diameter_nm + clearance_nm` are exempt from
+/// copper-clearance violations against each other and are placed cleanly.
+#[test]
+fn tight_same_net_pitch_places_vias_without_clearance_skips() {
+    let (mut s, zones, _) = two_zone_fixture();
+    let clearance = view(&s).effective_rules().values.clearance_nm;
+    assert_eq!(clearance, 200_000);
+    // 600_000 < 700_000 < 600_000 + 200_000: gap between adjacent stitched vias is 100_000 < clearance.
+    let result = stitch(&mut s, zones, json!({"via_diameter_nm":600_000,"via_drill_nm":300_000,"pitch_nm":700_000})).unwrap();
+    let report = &result["stitching"];
+    let placed = report["placed"].as_u64().unwrap();
+    assert!(placed >= 50, "{report:#}");
+    let skipped = report["skipped"].as_array().unwrap();
+    assert!(skipped.iter().all(|entry| entry["rule"] != "clearance"), "{report:#}");
+    let v = view(&s);
+    let after = v.check_design(v.effective_rules().values);
+    let ids: BTreeSet<String> = v.vias().iter().filter(|via| via.stitch_group.is_some()).map(|via| via.id.to_string()).collect();
+    assert_eq!(ids.len() as u64, placed);
+    assert_eq!(findings(&after, Kind::Clearance, &ids), 0, "{after:#?}");
+    assert_eq!(findings(&after, Kind::Short, &ids), 0, "{after:#?}");
+}
+
+/// Sites inside both zones' filled copper that hit an inner-layer foreign obstacle are skipped
+/// with their rule, while clean sites still pass.
 #[test]
 fn blocked_sites_are_skipped_with_their_rule() {
-    let (mut s, zones, _) = two_zone_fixture();
-    let other = label_target(&mut s, "OTHER");
-    let rev = s.revision();
-    let blocker =
-        json!({"at":{"x_nm":10_000_000,"y_nm":10_500_000},"target":other,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev});
-    s.apply(crate::ADD_VIA, &blocker).unwrap();
-    let foreign = view(&s).vias()[0].id;
+    let (mut s, zones, copper, vcc_target) = four_layer_fixture();
+    // Place a VCC via outside the [8..14] mm overlap and run an In1.Cu track across the overlap.
+    s.apply(
+        crate::ADD_VIA,
+        &json!({"at":{"x_nm":20_000_000,"y_nm":10_300_000},"target":vcc_target,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        crate::ADD_TRACKS,
+        &json!({
+            "layer": copper[1],
+            "width_nm": 250_000,
+            "points": [{"x_nm":20_000_000,"y_nm":10_300_000},{"x_nm":9_000_000,"y_nm":10_300_000}],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
     let result = stitch(&mut s, zones, json!({})).unwrap();
     let skipped = result["stitching"]["skipped"].as_array().unwrap();
     assert!(!skipped.is_empty(), "{result:#}");
     assert!(skipped.iter().all(|entry| entry["rule"].is_string()));
     let v = view(&s);
     let after = v.check_design(v.effective_rules().values);
-    let ids: BTreeSet<String> = v.vias().iter().filter(|via| via.stitch_group.is_some() && via.id != foreign).map(|via| via.id.to_string()).collect();
+    let ids: BTreeSet<String> = v.vias().iter().filter(|via| via.stitch_group.is_some()).map(|via| via.id.to_string()).collect();
     assert!(!ids.is_empty());
     assert!(after.violations.iter().all(|violation| !violation.items.iter().any(|item| ids.contains(item))), "{after:#?}");
+}
+
+/// A higher-priority foreign-net zone covering part of the authored overlap removes the
+/// second zone's filled copper there, so no stitched via is placed inside the foreign zone.
+#[test]
+fn higher_priority_foreign_zone_excludes_sites_without_carving_it() {
+    let (mut s, zones, _) = two_zone_fixture();
+    let layers = copper_layers(&s);
+    let other = label_target(&mut s, "OTHER");
+    let high = Options { priority: 10, ..Default::default() };
+    s.apply(
+        ADD_ZONE,
+        &json!({"layer":layers[1],"target":other,"points":rectangle(8, -4, 11, 34),"options":high,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let result = stitch(&mut s, zones, json!({"pitch_nm":1_000_000})).unwrap();
+    let report = &result["stitching"];
+    let placed = report["placed"].as_u64().unwrap();
+    assert!(placed > 0, "{report:#}");
+    let clearance = view(&s).effective_rules().values.clearance_nm;
+    let radius = 300_000;
+    let min_x = 11_000_000 + clearance + radius;
+    for via in view(&s).vias().iter().filter(|via| via.stitch_group.is_some()) {
+        assert!(via.at.x_nm >= min_x, "via {:?} landed inside the higher-priority foreign zone region (min_x={min_x})", via.at);
+    }
+    let v = view(&s);
+    let after = v.check_design(v.effective_rules().values);
+    let ids: BTreeSet<String> = v.vias().iter().filter(|via| via.stitch_group.is_some()).map(|via| via.id.to_string()).collect();
+    assert_eq!(findings(&after, Kind::Clearance, &ids), 0, "{after:#?}");
+    assert_eq!(findings(&after, Kind::Short, &ids), 0, "{after:#?}");
+}
+
+/// When a zone's island is dropped by `remove_unconnected_islands`, that area has no filled
+/// copper and receives no stitching vias.
+#[test]
+fn dropped_islands_do_not_receive_stitching_vias() {
+    let (mut s, zones, _) = two_zone_fixture();
+    let opts = Options { remove_unconnected_islands: true, ..Default::default() };
+    // The back zone touches no pad or via yet, so its entire fill is dropped.
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zones[1],"options":opts,"expected_revision":s.revision()})).unwrap();
+    let revision = s.revision();
+    let result = stitch(&mut s, zones, json!({})).unwrap();
+    assert_eq!(result["stitching"]["sites"], 0, "{result:#}");
+    assert_eq!(result["stitching"]["placed"], 0, "{result:#}");
+    assert_eq!(s.revision(), revision);
+}
+
+/// A board without a closed outline cannot be verified and refuses stitching as unavailable.
+#[test]
+fn missing_outline_refuses_stitching_as_unavailable() {
+    let (mut s, zones, _) = two_zone_fixture();
+    let outline_ids: Vec<_> = view(&s)
+        .drawings()
+        .iter()
+        .filter(|drawing| view(&s).layers().iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
+        .map(|drawing| drawing.id)
+        .collect();
+    assert!(!outline_ids.is_empty());
+    for id in outline_ids {
+        s.apply("pcb.delete_drawing", &json!({"drawing":id,"expected_revision":s.revision()})).unwrap();
+    }
+    let revision = s.revision();
+    let error = stitch(&mut s, zones, json!({})).unwrap_err();
+    assert!(matches!(error, CommandError::Unavailable(_)), "{error:?}");
+    assert_eq!(s.revision(), revision);
+}
+
+/// If candidate vias would sever a narrow inner-layer foreign zone and introduce a non-via
+/// `Unconnected` regression, those vias are isolated and skipped while safe vias stay placed.
+#[test]
+fn inner_layer_foreign_zone_disconnect_is_prevented() {
+    let (mut s, zones, copper, vcc_target) = four_layer_fixture();
+    // Connect the two VCC pads at (4, 6) mm and (16, 6) mm with through-vias to a narrow
+    // 1.0 mm-tall In1.Cu VCC zone strip spanning x = [3..17] mm, y = [5.5..6.5] mm.
+    let fps: Vec<_> = view(&s).footprints().map(|fp| fp.id.clone()).collect();
+    let lands = crate::board::track::lands_from_footprints(view(&s).footprints());
+    for fp_id in [&fps[2], &fps[3]] {
+        let land = lands.iter().find(|l| l.key.0 == *fp_id && l.key.1 == "1").unwrap();
+        s.apply(
+            crate::ADD_VIA,
+            &json!({"at":land.center,"target":vcc_target,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let vcc_strip = vec![
+        Point { x_nm: 2_000_000, y_nm: 5_500_000 },
+        Point { x_nm: 18_000_000, y_nm: 5_500_000 },
+        Point { x_nm: 18_000_000, y_nm: 6_500_000 },
+        Point { x_nm: 2_000_000, y_nm: 6_500_000 },
+    ];
+    let solid = Options { connection: crate::board::zones::Connection::Solid, ..Default::default() };
+    s.apply(ADD_ZONE, &json!({"layer":copper[1],"target":vcc_target,"points":vcc_strip,"options":solid,"expected_revision":s.revision()})).unwrap();
+    let baseline = view(&s).check_design(view(&s).effective_rules().values);
+    let baseline_unconnected = baseline.counts.get(&Kind::Unconnected).copied().unwrap_or(0);
+
+    // Grid aligns directly on y = 6_000_000 nm (-4_000_000 + 300_000 + ... -> use y = 6_300_000
+    // or pitch 2_000_000 so a row lands at y = 6_300_000 inside [5.5..6.5], carving a 1.0 mm cutout!).
+    let result = stitch(&mut s, zones, json!({"pitch_nm":2_000_000})).unwrap();
+    let report = &result["stitching"];
+    assert!(report["placed"].as_u64().unwrap() > 0, "{report:#}");
+    let skipped = report["skipped"].as_array().unwrap();
+    assert!(skipped.iter().any(|entry| entry["rule"] == "unconnected"), "expected unconnected regression skip: {report:#}");
+
+    let after = view(&s).check_design(view(&s).effective_rules().values);
+    let after_unconnected = after.counts.get(&Kind::Unconnected).copied().unwrap_or(0);
+    assert!(after_unconnected <= baseline_unconnected, "stitching introduced Unconnected regression: {after:#?}");
 }
 
 /// A dry run reports the same sites without changing the revision or the board.
@@ -294,30 +487,108 @@ fn prepared_stitch_is_private_and_bound_to_its_opening() {
     assert_eq!(s.revision(), rev);
 }
 
-/// The overlap grid keeps the whole via disk inside both outlines.
+/// Full-path stitching steps incrementally in bounded units, reports stitch planning progress,
+/// and stops cleanly when canceled via its shared cancellation flag.
 #[test]
-fn overlap_sites_keep_the_disk_inside_every_outline() {
-    let zone =
-        |points| Zone { id: Uuid::from_u128(1), layer: Uuid::from_u128(2), net: Uuid::from_u128(3), points, holes: Vec::new(), options: Options::default() };
-    let (a, b) = (zone(rectangle(0, 0, 10, 10)), zone(rectangle(5, 0, 15, 10)));
-    let collect = |zones: &[&Zone]| {
-        let mut work = std::pin::pin!(overlap_sites(zones, 1_000_000, 300_000));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+fn full_stitch_path_steps_incrementally_reports_progress_and_cancels() {
+    let (s, zones, _) = two_zone_fixture();
+    let params =
+        json!({"zones":zones,"board":view(&s).target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(9)});
+
+    let mut job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap();
+    assert_eq!(job.progress().stage, "Planning zone stitching");
+    let mut steps = 0usize;
+    let mut max_completed = 0usize;
+    while !job.step(1) {
+        steps += 1;
+        let progress = job.progress();
+        if progress.stage == "Planning zone stitching" {
+            assert!(progress.completed >= max_completed);
+            max_completed = progress.completed;
+        }
+        assert!(steps < 100_000);
+    }
+    assert!(steps > 20, "expected bounded incremental stepping across fill + overlap + DRC, got {steps}");
+    assert_eq!(job.progress().stage, "Prepared");
+    assert!(job.take_result().unwrap().is_some());
+
+    // Cancel mid-flight via the shared cancellation flag: terminates immediately with no result.
+    let mut canceled_job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap();
+    let flag = canceled_job.cancellation();
+    assert!(!canceled_job.step(3));
+    flag.store(true, Ordering::Release);
+    assert!(canceled_job.step(1));
+    assert!(canceled_job.take_result().unwrap().is_none());
+}
+
+/// Isolated browser-worker fill mode executes all zone pours through `fill::worker::execute`
+/// and produces the exact same placement and skip counts as native stitching.
+#[test]
+fn browser_worker_isolation_matches_native_stitching() {
+    let (mut s, zones, _) = two_zone_fixture();
+    let snapshot = s.snapshot().unwrap();
+    let target = view(&s).target;
+    let params = Arc::new(
+        json!({"zones":zones,"board":target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(11)}),
+    );
+    let mut planner = Planner::with_browser_isolation(snapshot, target, params, Arc::new(AtomicBool::new(false)), true);
+    let mut worker_round_trips = 0usize;
+    let prepared = loop {
+        if let Some(done) = planner.step(16) {
+            break done.unwrap();
+        }
+        if let Some(request) = planner.browser_fill_request() {
+            let payload = request.unwrap();
+            let response = worker::execute(&payload);
+            planner.accept_browser_fill(&response).unwrap();
+            worker_round_trips += 1;
+        }
+    };
+    assert!(worker_round_trips >= 2, "expected baseline + candidate isolated fill workers, got {worker_round_trips}");
+    let native = stitch(&mut s, zones, json!({"group":Uuid::from_u128(11)})).unwrap();
+    assert_eq!(prepared.1["stitching"]["placed"], native["stitching"]["placed"]);
+    assert_eq!(prepared.1["stitching"]["skipped"], native["stitching"]["skipped"]);
+}
+
+/// The overlap grid keeps the whole via disk inside every filled zone island, including around holes.
+#[test]
+fn overlap_sites_keep_the_disk_inside_every_filled_zone() {
+    let filled = |points: Vec<Point>, hole: Option<Regions>| {
+        let mut region = Regions::polygon(&points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).unwrap();
+        if let Some(cutout) = hole {
+            region = region.boolean(&cutout, Operation::Difference).unwrap();
+        }
+        ZoneFill {
+            id: Uuid::from_u128(1),
+            net: Uuid::from_u128(3),
+            layer: Uuid::from_u128(2),
+            islands: vec![Island { region, mesh: DisplayMesh::default(), contacts: Vec::new() }],
+            dropped: 0,
+            removed: Vec::new(),
+            clearance_nm: 200_000,
+        }
+    };
+    let collect = |zones: &[&ZoneFill]| {
+        let canceled = AtomicBool::new(false);
+        let mut work = std::pin::pin!(overlap_sites(zones, 1_000_000, 300_000, &canceled));
+        let mut cx = Context::from_waker(Waker::noop());
         loop {
-            if let std::task::Poll::Ready(result) = std::future::Future::poll(work.as_mut(), &mut cx) {
+            if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
                 break result.unwrap();
             }
         }
     };
-    for side in [32, 64] {
-        let square = zone(rectangle(0, 0, side, side));
-        let start = std::time::Instant::now();
-        let grid = collect(&[&square, &square]);
-        assert_eq!(grid.len(), (side * side) as usize);
-        eprintln!("two square zones, {} grid sites: {:?}", grid.len(), start.elapsed());
-    }
+    let a = filled(rectangle(0, 0, 10, 10), None);
+    let b = filled(rectangle(5, 0, 15, 10), None);
     let sites = collect(&[&a, &b]);
     assert_eq!(sites.len(), 5 * 10);
     assert!(sites.iter().all(|p| (5_300_000..=9_700_000).contains(&p.x_nm) && (300_000..=9_700_000).contains(&p.y_nm)));
-    assert!(collect(&[&a, &zone(rectangle(11, 0, 15, 10))]).is_empty());
+    assert!(collect(&[&a, &filled(rectangle(11, 0, 15, 10), None)]).is_empty());
+
+    // A circular cutout around (7_300_000, 5_300_000) of radius 500_000 excludes that site.
+    let cutout = Regions::circle([7_300_000, 5_300_000], 500_000).unwrap();
+    let b_with_hole = filled(rectangle(5, 0, 15, 10), Some(cutout));
+    let filtered = collect(&[&a, &b_with_hole]);
+    assert!(filtered.len() < sites.len());
+    assert!(!filtered.contains(&Point { x_nm: 7_300_000, y_nm: 5_300_000 }));
 }

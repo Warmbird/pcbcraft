@@ -8,7 +8,10 @@ use crate::board::{
     view::BoardTarget,
     work::{Progress, Source},
 };
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{
+    Arc, Mutex, TryLockError,
+    atomic::{AtomicBool, Ordering},
+};
 
 mod shove_cursor;
 mod stop_cursor;
@@ -213,6 +216,7 @@ pub struct CopperEditJob {
     relation_groups: Option<Vec<Vec<usize>>>,
     unroute: Option<unroute::Planner>,
     stitch: Option<crate::board::stitch::region::Planner>,
+    canceled: Arc<AtomicBool>,
     merge: Option<merge::Planner>,
     merge_report_budget: usize,
     report: Option<Value>,
@@ -392,6 +396,7 @@ impl Session {
             relation_groups: None,
             unroute: None,
             stitch: None,
+            canceled: Arc::new(AtomicBool::new(false)),
             merge: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
@@ -552,10 +557,38 @@ impl CopperEditJob {
     pub fn source(&self) -> &Source {
         &self.context.source
     }
+    /// Shared host cancellation flag sampled by resumable planners and kernel work.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.canceled.clone()
+    }
+    /// Capture an isolated browser fill+diagnostics request when a copper edit requires a
+    /// planar zone pour on `wasm32`, avoiding foreground kernel work on the UI thread.
+    pub fn browser_fill_request(&mut self) -> Option<Result<String, String>> {
+        self.stitch.as_mut().and_then(crate::board::stitch::region::Planner::browser_fill_request)
+    }
+    /// Deliver the isolated browser worker's response so incremental stepping can resume.
+    pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
+        self.stitch
+            .as_mut()
+            .ok_or_else(|| "No isolated copper edit fill work was requested.".to_owned())?
+            .accept_browser_fill(response)
+    }
+    /// Whether this copper edit uses isolated browser fill workers before completing.
+    pub fn uses_browser_fill(&self) -> bool {
+        self.command == crate::STITCH_ZONES
+    }
     /// Report work progress without treating partial validation as a valid candidate.
     pub fn progress(&self) -> Progress {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
+        }
+        if self.command == crate::STITCH_ZONES && (self.phase == 0 || self.phase == PHASE_DONE) {
+            let done = self.phase == PHASE_DONE;
+            return Progress {
+                stage: if done { "Prepared" } else { "Planning zone stitching" },
+                completed: self.work,
+                total: self.work.saturating_add(usize::from(!done)),
+            };
         }
         if self.command == unroute::UNROUTE_CONNECTION && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
@@ -615,6 +648,17 @@ impl CopperEditJob {
         if self.phase == PHASE_DONE {
             return true;
         }
+        if self.canceled.load(Ordering::Acquire) {
+            self.stitch = None;
+            self.unroute = None;
+            self.merge = None;
+            self.regeneration = None;
+            self.finalize = None;
+            self.replacement_validation = None;
+            self.result = None;
+            self.phase = PHASE_DONE;
+            return true;
+        }
         if budget == 0 {
             return false;
         }
@@ -623,6 +667,17 @@ impl CopperEditJob {
         }
         let done = match self.advance(budget) {
             Ok(done) => done,
+            Err(_) if self.canceled.load(Ordering::Acquire) => {
+                self.stitch = None;
+                self.unroute = None;
+                self.merge = None;
+                self.regeneration = None;
+                self.finalize = None;
+                self.replacement_validation = None;
+                self.result = None;
+                self.phase = PHASE_DONE;
+                true
+            }
             Err(error) => {
                 self.regeneration = None;
                 self.finalize = None;
@@ -793,10 +848,13 @@ impl CopperEditJob {
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
         if self.command == crate::STITCH_ZONES && self.phase == 0 {
             let source = &self.context.source;
+            let canceled = self.canceled.clone();
             let planner = self
                 .stitch
-                .get_or_insert_with(|| crate::board::stitch::region::Planner::new(source.snapshot.clone(), source.target(), self.params.clone()));
-            let Some(result) = planner.step(budget) else { return Ok(false) };
+                .get_or_insert_with(|| crate::board::stitch::region::Planner::new(source.snapshot.clone(), source.target(), self.params.clone(), canceled));
+            let result = planner.step(budget);
+            self.work = planner.completed();
+            let Some(result) = result else { return Ok(false) };
             let (candidate, report) = result?;
             self.stitch = None;
             self.candidate = candidate.map(Arc::new);
