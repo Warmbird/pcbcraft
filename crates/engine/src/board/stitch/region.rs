@@ -312,11 +312,7 @@ async fn compute_fill_and_diagnostics(
             check_cancel(canceled)?;
             let ready = {
                 let mut slot = channel.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if slot.as_ref().is_some_and(|pending| pending.response.is_some()) {
-                    slot.take().and_then(|pending| pending.response)
-                } else {
-                    None
-                }
+                if slot.as_ref().is_some_and(|pending| pending.response.is_some()) { slot.take().and_then(|pending| pending.response) } else { None }
             };
             if let Some(result) = ready {
                 return Ok(result);
@@ -440,12 +436,7 @@ impl Planner {
         let browser = use_browser_worker.then(|| Arc::new(Mutex::new(None)));
         let work_canceled = canceled.clone();
         let work_browser = browser.clone();
-        Self {
-            work: Box::pin(async move { prepare(project, target, &params, work_canceled, work_browser).await }),
-            completed: 0,
-            canceled,
-            browser,
-        }
+        Self { work: Box::pin(async move { prepare(project, target, &params, work_canceled, work_browser).await }), completed: 0, canceled, browser }
     }
 
     /// True while the planner is paused awaiting an isolated browser worker's fill response.
@@ -520,13 +511,7 @@ impl Planner {
 
 /// Collect candidates against one captured board's filled copper and validate each surviving
 /// batch incrementally with its own geometry and baseline-regression comparison.
-async fn prepare(
-    project: Arc<Project>,
-    target: BoardTarget,
-    params: &Value,
-    canceled: Arc<AtomicBool>,
-    browser: Option<BrowserChannel>,
-) -> Prepared {
+async fn prepare(project: Arc<Project>, target: BoardTarget, params: &Value, canceled: Arc<AtomicBool>, browser: Option<BrowserChannel>) -> Prepared {
     check_cancel(&canceled)?;
     let ids: Vec<Uuid> = serde_json::from_value(params["zones"].clone()).map_err(|error| CommandError::InvalidParams(format!("zones: {error}")))?;
     let unique: BTreeSet<Uuid> = ids.iter().copied().collect();
@@ -649,8 +634,7 @@ async fn prepare(
                 break (*project).clone();
             }
             let trial_vias: Vec<_> = placed.values().cloned().collect();
-            let (candidate_project, report) =
-                evaluate_candidate(&project, target, &effective, &trial_vias, &canceled, browser.as_ref()).await?;
+            let (candidate_project, report) = evaluate_candidate(&project, target, &effective, &trial_vias, &canceled, browser.as_ref()).await?;
             let flagged = flagged_vias(&report, &placed);
             if !flagged.is_empty() {
                 for (id, kind) in flagged {
@@ -693,8 +677,7 @@ async fn prepare(
                 let mut combined = Vec::with_capacity(accepted.len() + chunk.len());
                 combined.extend(accepted.values().cloned());
                 combined.extend(chunk.iter().cloned());
-                let (trial_project, trial_report) =
-                    evaluate_candidate(&project, target, &effective, &combined, &canceled, browser.as_ref()).await?;
+                let (trial_project, trial_report) = evaluate_candidate(&project, target, &effective, &combined, &canceled, browser.as_ref()).await?;
                 let chunk_map: BTreeMap<Uuid, Via> = chunk.iter().cloned().map(|v| (v.id, v)).collect();
                 let chunk_flagged = flagged_vias(&trial_report, &chunk_map);
                 if !chunk_flagged.is_empty() {

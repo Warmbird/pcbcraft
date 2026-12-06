@@ -471,11 +471,7 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
 
 /// Incremental, cancellable fill for resumable board planners. Yields before preparation,
 /// before each zone and before each island-pair intersection, sampling `canceled` throughout.
-pub(in crate::board) async fn compute_incremental(
-    view: BoardView<'_>,
-    canceled: &AtomicBool,
-    build_mesh: bool,
-) -> Result<Arc<Fill>, String> {
+pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled: &AtomicBool, build_mesh: bool) -> Result<Arc<Fill>, String> {
     super::work::yield_unit().await;
     check_cancel(Some(canceled))?;
     view.require_pad_group_drc_support()?;

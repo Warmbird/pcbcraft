@@ -976,8 +976,7 @@ mod native {
                 )
                 .unwrap();
             let fp = session.project().unwrap().board_view(target).unwrap().footprints().next().unwrap().id.clone();
-            let net_target =
-                session.project().unwrap().board_view(target).unwrap().net_class_target_for_copper(&format!("{fp}:1")).unwrap().unwrap();
+            let net_target = session.project().unwrap().board_view(target).unwrap().net_class_target_for_copper(&format!("{fp}:1")).unwrap().unwrap();
             session
                 .apply(
                     pcbcraft_engine::board::zones::ADD_ZONE,

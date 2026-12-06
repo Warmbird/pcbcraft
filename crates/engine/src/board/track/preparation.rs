@@ -568,10 +568,7 @@ impl CopperEditJob {
     }
     /// Deliver the isolated browser worker's response so incremental stepping can resume.
     pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
-        self.stitch
-            .as_mut()
-            .ok_or_else(|| "No isolated copper edit fill work was requested.".to_owned())?
-            .accept_browser_fill(response)
+        self.stitch.as_mut().ok_or_else(|| "No isolated copper edit fill work was requested.".to_owned())?.accept_browser_fill(response)
     }
     /// Whether this copper edit uses isolated browser fill workers before completing.
     pub fn uses_browser_fill(&self) -> bool {
@@ -849,9 +846,9 @@ impl CopperEditJob {
         if self.command == crate::STITCH_ZONES && self.phase == 0 {
             let source = &self.context.source;
             let canceled = self.canceled.clone();
-            let planner = self
-                .stitch
-                .get_or_insert_with(|| crate::board::stitch::region::Planner::new(source.snapshot.clone(), source.target(), self.params.clone(), canceled));
+            let planner = self.stitch.get_or_insert_with(|| {
+                crate::board::stitch::region::Planner::new(source.snapshot.clone(), source.target(), self.params.clone(), canceled)
+            });
             let result = planner.step(budget);
             self.work = planner.completed();
             let Some(result) = result else { return Ok(false) };

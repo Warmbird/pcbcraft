@@ -808,7 +808,11 @@ fn zone_stitching_reports_survive_disabled_inspection_live_and_headless() {
     // The two outer zones overlap from 8 to 14 mm; inner-layer tracks of another net cross the
     // overlap so sites inside both zones' filled copper are blocked and reported as skipped.
     for y in [10_300_000, 18_300_000] {
-        apply(&mut setup, pcbcraft_engine::ADD_VIA, json!({"at":{"x_nm":20_000_000,"y_nm":y},"target":other_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+        apply(
+            &mut setup,
+            pcbcraft_engine::ADD_VIA,
+            json!({"at":{"x_nm":20_000_000,"y_nm":y},"target":other_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}),
+        );
         apply(
             &mut setup,
             pcbcraft_engine::ADD_TRACKS,

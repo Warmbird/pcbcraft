@@ -206,11 +206,8 @@ fn higher_priority_foreign_zone_excludes_sites_without_carving_it() {
     let layers = copper_layers(&s);
     let other = label_target(&mut s, "OTHER");
     let high = Options { priority: 10, ..Default::default() };
-    s.apply(
-        ADD_ZONE,
-        &json!({"layer":layers[1],"target":other,"points":rectangle(8, -4, 11, 34),"options":high,"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(ADD_ZONE, &json!({"layer":layers[1],"target":other,"points":rectangle(8, -4, 11, 34),"options":high,"expected_revision":s.revision()}))
+        .unwrap();
     let result = stitch(&mut s, zones, json!({"pitch_nm":1_000_000})).unwrap();
     let report = &result["stitching"];
     let placed = report["placed"].as_u64().unwrap();
@@ -530,9 +527,8 @@ fn browser_worker_isolation_matches_native_stitching() {
     let (mut s, zones, _) = two_zone_fixture();
     let snapshot = s.snapshot().unwrap();
     let target = view(&s).target;
-    let params = Arc::new(
-        json!({"zones":zones,"board":target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(11)}),
-    );
+    let params =
+        Arc::new(json!({"zones":zones,"board":target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(11)}));
     let mut planner = Planner::with_browser_isolation(snapshot, target, params, Arc::new(AtomicBool::new(false)), true);
     let mut worker_round_trips = 0usize;
     let prepared = loop {

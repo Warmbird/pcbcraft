@@ -78,7 +78,8 @@ pub(in crate::board) fn encode_snapshot_request(
         .map(|(path, bytes)| String::from_utf8(bytes).map(|text| (path, text)).map_err(|e| e.to_string()))
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let source = digest(target, &documents, diagnostics)?;
-    let payload = serde_json::to_string(&Request { version: 1, target, documents, source: source.clone(), diagnostics }).map_err(|e| e.to_string())?;
+    let payload =
+        serde_json::to_string(&Request { version: 1, target, documents, source: source.clone(), diagnostics }).map_err(|e| e.to_string())?;
     Ok((source, payload))
 }
 
