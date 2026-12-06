@@ -156,9 +156,9 @@ A blocked stroke gives an error and no placement; the tool does not silently mov
 shorten or reroute it. The compound copper validator checks clearance to existing
 copper and the **entire** physical outline at the effective rules, including the
 other edges near a corner. A too-small gap, wrong side, unsupported layer, moved
-source or stale revision can refuse the placement. Boards with placed layer-specific
-plated pads or placed pad overrides are refused: compound clearance validation
-does not yet cover those lands. Preview and Place schedule clearance checks; editing
+source or stale revision can refuse the placement. For placed layer-specific
+plated pads and placed pad overrides, validation checks the resolved copper
+contour on each copper layer. Preview and Place schedule clearance checks; editing
 the draft or canceling it discards pending work. Submit `edge_route_plan.placement`
 unchanged to `pcb.add_tracks`; it contains the exact width and points, captured
 revision, and empty replacements to request full validation. Placement uses one

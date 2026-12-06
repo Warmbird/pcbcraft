@@ -113,25 +113,63 @@ fn placed_padstack(default: LandGeometry, opposite: LandGeometry) -> crate::Sess
     session
 }
 
-/// Edge routing refuses unsupported placed pad geometry before offering a placement.
+/// Edge routing validates against each copper layer's resolved pad contour, including
+/// layer-specific plated pads and placed pad overrides.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
-fn edge_route_reports_unsupported_placed_padstack_without_an_edit() {
+fn edge_route_validates_against_resolved_pad_contour_on_each_face() {
     use crate::board::{
         drc::tests::outline_square,
         route::PLAN_EDGE_ROUTE,
-        track::tests::{copper_layers, view},
+        track::{ADD_TRACKS, tests},
     };
     use serde_json::json;
-    let mut s = placed_padstack(FRONT_LAND, OPPOSITE_LAND);
-    let drawing = outline_square(&mut s, -20, -20, 40);
+
+    let mut s = route_edit_fixture();
+    let drawing = outline_square(&mut s, 0, 8, 20);
+    let [front, back] = tests::copper_layers(&s)[..] else { panic!("expected front and back") };
+    let board = tests::view(&s).target.board;
+    let request = |layer, revision| {
+        json!({"board":board,"expected_revision":revision,"drawing":drawing,"edge_index":0,
+            "from":{"x_nm":6_000_000,"y_nm":8_000_000},"to":{"x_nm":9_500_000,"y_nm":8_000_000},
+            "side":"left","layer":layer,"width_nm":200_000,"offset_nm":450_000})
+    };
+
+    // Pad 1 sits at (8.73, 10) mm with a 1.5 mm circle on front (y >= 9.25 mm) and a 2.5 mm
+    // square on back (y >= 8.75 mm). The route spans y in [8.45, 8.65] mm, so it clears front
+    // by 0.6 mm but falls inside the 0.2 mm clearance band of the wider back land (0.1 mm gap).
     let revision = s.revision();
     let before = s.snapshot().unwrap();
-    let params = json!({"board":view(&s).target.board,"expected_revision":revision,"drawing":drawing,"edge_index":0,
-        "from":{"x_nm":0,"y_nm":-20000000},"to":{"x_nm":1000000,"y_nm":-20000000},"side":"left","layer":copper_layers(&s)[0],
-        "width_nm":200000,"offset_nm":500000});
-    let err = s.execute(PLAN_EDGE_ROUTE, &params).unwrap_err().to_string();
-    assert!(err.contains("Follow Board Edge") && err.contains("plated pads"), "{err}");
+    let err = s.execute(PLAN_EDGE_ROUTE, &request(back, revision)).unwrap_err().to_string();
+    assert!(err.contains("clearance"), "{err}");
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    let plan = s.execute(PLAN_EDGE_ROUTE, &request(front, revision)).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    s.apply(ADD_TRACKS, &plan["edge_route_plan"]["placement"]).unwrap();
+    let track = &tests::view(&s).tracks()[0];
+    let report = tests::view(&s).check_design(tests::view(&s).effective_rules().values);
+    assert!(report.violations.iter().all(|v| !v.items.contains(&track.id.to_string())), "{:?}", report.violations);
+    s.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert!(tests::view(&s).tracks().is_empty());
+
+    // Enlarging the front land via a placed pad override causes the same front route to fail.
+    let footprint = tests::view(&s).footprints().next().unwrap().id;
+    let mut properties = tests::view(&s).pad_properties(&footprint, "1").unwrap().effective.clone();
+    properties.adopt_legacy_stack();
+    properties.pad_stack.as_mut().unwrap().copper.push(CopperOverride {
+        layer: CopperSelector::Mounting,
+        feature: LayerFeature::Shape {
+            land: OffsetLand { geometry: LandGeometry { rotation: 0, ..OPPOSITE_LAND }, offset: Point { x_nm: 0, y_nm: 0 } },
+        },
+    });
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":s.revision()})).unwrap();
+    let revision = s.revision();
+    let before = s.snapshot().unwrap();
+    let err = s.execute(PLAN_EDGE_ROUTE, &request(front, revision)).unwrap_err().to_string();
+    assert!(err.contains("clearance"), "{err}");
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }

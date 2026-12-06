@@ -121,22 +121,10 @@ fn parallel_points(edge: [Point; 2], span: [Point; 2], left: bool, width: i64, o
     Ok((points, (projected as f64 / len - width as f64 / 2.).max(offset as f64)))
 }
 
-/// Whether the board contains placed pads with different copper lands by layer or placed overrides.
-fn has_placed_padstacks(board: &crate::board::Board) -> bool {
-    (board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty())
-        || board.definitions.values().any(|definition| definition.has_padstacks()))
-        && board.footprints().iter().any(|footprint| {
-            !footprint.pad_overrides.is_empty() || board.definition_for(footprint).is_some_and(|definition| definition.has_padstacks())
-        })
-}
-
 /// Compute the proposed placement on the worker snapshot; the caller must still run compound validation.
 pub(in crate::board) fn edge_proposal(source: &Source, params: &Value) -> Result<Value, CommandError> {
     let project = &source.snapshot;
     let target = source.target();
-    if has_placed_padstacks(&project.board) {
-        return Err(invalid("Follow Board Edge cannot yet validate layer-specific plated pads or placed pad overrides."));
-    }
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let drawing_id: Uuid = field(params, "drawing")?;
     let drawing = view
