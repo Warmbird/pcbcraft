@@ -89,11 +89,16 @@ object's reference point for a zone-to-object clearance. Saved board defaults ap
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
 `clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
-`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap` and
-`silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
-not be resolved or measured. `short` and `unconnected` findings also carry `nets`: each
-entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
-component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
+`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
+`silkscreen_clearance`, `silkscreen_unavailable`, `rule_area` and `jumper_nets`. A
+`silkscreen_unavailable` finding indicates that an opening could not be resolved or measured.
+`short`, `jumper_nets` and `unconnected` findings also carry `nets`: each entry has a
+snapshot-local `net` index (not a saved ID), a display `name` and the involved component
+`terminals`. A `jumper_nets` finding reports one internal wire-jumper group (or connected set
+of overlapping jumper groups) on a placed footprint whose pads belong to distinct intended nets
+(using the accepted baseline when present, project connectivity otherwise, or board-local nets
+on standalone footprints); its `items` list all pads of that connected group, `at` marks the
+first netted pad in sorted pad order, and it does not appear in physical-only `copper_shorts`. An unrouted connection lists its one net and both endpoint terminals,
 and its message names the net, such as "Unrouted connection on net GND". When the net has no
 resolvable name, its `name` is empty and the message stays "Unrouted connection". An
 `unconnected` finding for an assigned via island with no pad connection lists the via's net

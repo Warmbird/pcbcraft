@@ -36,6 +36,11 @@ pub const DEFAULT_MIN_ANNULAR_RING_NM: i64 = 100_000;
 /// Violations listed per report; the counts still cover every finding.
 const MAX_LISTED: usize = 1000;
 
+#[cfg(test)]
+std::thread_local! {
+    static JUMPER_PAD_INDEX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The shared effective board defaults; hard limits and preferences have distinct fields.
 pub use super::rules::Values as Rules;
 
@@ -79,9 +84,12 @@ pub enum Kind {
     /// A mask opening could not be resolved or measured.
     SilkscreenUnavailable,
     RuleArea,
+    /// One internal wire-jumper group (or connected set of overlapping jumper groups) of a placed
+    /// footprint has pads on distinct intended nets, so the part itself joins those nets.
+    JumperNets,
 }
 
-/// Intended membership named by a short or unconnected finding. `net` is snapshot-local
+/// Intended membership named by a short, jumper-net or unconnected finding. `net` is snapshot-local
 /// accepted or logical membership, extended by explicit via-only intent, never a persisted ID.
 /// Names are display text only; component-terminal keys identify the involved logical objects
 /// (an unrouted connection lists its two endpoint terminals, an assigned via island none).
@@ -106,9 +114,9 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, or the one membership of an unconnected
-    /// finding when it resolves; absent from other kinds. Copper item references above and
-    /// logical terminals here belong to the checked board snapshot.
+    /// Conflicting memberships for short and jumper-net findings, or the one membership of an
+    /// unconnected finding when it resolves; absent from other kinds. Copper item references above
+    /// and logical terminals here belong to the checked board snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
 }
@@ -359,7 +367,7 @@ impl BoardView<'_> {
         let mut found = Findings::default();
         let geometry = match self
             .require_post_machining_support()
-            .and_then(|()| self.require_pad_group_drc_support())
+            .and_then(|()| self.require_pad_group_geometry_support())
             .and_then(|()| self.require_no_teardrops())
             .and_then(|()| BoardGeometry::try_with_arcs(self))
         {
@@ -563,6 +571,7 @@ impl BoardView<'_> {
                     (String::new(), Point { x_nm: 0, y_nm: 0 })
                 }
             },
+            false,
             &mut found,
         );
         Ok(found.finish(Rules::default(), BTreeMap::new()))
@@ -622,22 +631,40 @@ impl BoardView<'_> {
             }
         }
         let copper = super::track::CopperItems { lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks() };
-        self.collect_shorts(copper, members, &intent, |node| (items[node].name.clone(), items[node].at), found);
+        self.collect_shorts(copper, members, &intent, |node| (items[node].name.clone(), items[node].at), true, found);
     }
 
     /// Shared island short detection used by both [`Self::copper_shorts`] and DRC. `intent` is
-    /// the snapshot's `board_intent_memberships`, captured once by the caller.
+    /// the snapshot's `board_intent_memberships`, captured once by the caller. When
+    /// `include_jumpers` is true (full DRC), also reports internal footprint jumper groups whose
+    /// pads span distinct intended nets.
     fn collect_shorts(
         self,
         items: super::track::CopperItems<'_>,
         members: &[Vec<usize>],
         intent: &super::via_nets::Memberships,
         item_info: impl Fn(usize) -> (String, Point),
+        include_jumpers: bool,
         found: &mut Findings,
     ) {
         let project = self.project();
-        let baseline = project.board.baseline.as_ref();
+        let baseline = project.board.baseline.as_deref();
         let graph = baseline.is_none().then(|| project.electrical_connectivity());
+        let short_nets = |nets: BTreeMap<usize, Vec<TerminalKey>>| -> Vec<ShortNet> {
+            nets.into_iter()
+                .map(|(net, mut terminals)| {
+                    terminals.sort();
+                    terminals.dedup();
+                    let name = intent
+                        .names
+                        .get(&net)
+                        .cloned()
+                        .or_else(|| baseline.and_then(|baseline| baseline.net_name(net)))
+                        .or_else(|| graph.as_ref().map(|graph| graph.net_name(net)));
+                    ShortNet { net, name: name.unwrap_or_default(), terminals }
+                })
+                .collect()
+        };
         let intrinsic = super::via_nets::node_membership_with_arcs(project, items, intent);
         let memberships: Vec<_> = items
             .lands
@@ -661,20 +688,7 @@ impl BoardView<'_> {
             if nets.len() < 2 {
                 continue;
             }
-            let nets: Vec<_> = nets
-                .into_iter()
-                .map(|(net, mut terminals)| {
-                    terminals.sort();
-                    terminals.dedup();
-                    let name = intent
-                        .names
-                        .get(&net)
-                        .cloned()
-                        .or_else(|| baseline.and_then(|baseline| baseline.net_name(net)))
-                        .or_else(|| graph.as_ref().map(|graph| graph.net_name(net)));
-                    ShortNet { net, name: name.unwrap_or_default(), terminals }
-                })
-                .collect();
+            let nets = short_nets(nets);
             let names: Vec<_> = nets.iter().map(|net| format!("{} (net {})", net.name, net.net + 1)).collect();
             let at = island.first().map(|&node| item_info(node).1);
             let mut names_of_items: Vec<_> = island.iter().map(|&node| item_info(node).0).collect();
@@ -687,6 +701,98 @@ impl BoardView<'_> {
                     items: names_of_items,
                     nets,
                 });
+            }
+        }
+        if include_jumpers {
+            self.check_jumper_nets(baseline, graph.as_ref(), short_nets, found);
+        }
+    }
+
+    /// Report internal jumper groups (including connected overlapping groups) whose pads carry
+    /// distinct intended nets. Uses board-local net assignments on standalone footprints, the
+    /// accepted PCB baseline when present, or live project connectivity when no baseline exists.
+    fn check_jumper_nets(
+        self,
+        baseline: Option<&super::update::Baseline>,
+        graph: Option<&crate::connectivity::Graph>,
+        short_nets: impl Fn(BTreeMap<usize, Vec<TerminalKey>>) -> Vec<ShortNet>,
+        found: &mut Findings,
+    ) {
+        let project = self.project();
+        let board = &project.board;
+        if !board.definitions.values().any(|definition| !definition.jumper_groups.is_empty()) {
+            return;
+        }
+        let mut placements = board
+            .footprints()
+            .iter()
+            .filter_map(|footprint| {
+                let definition = board.definition_for(footprint)?;
+                (!definition.jumper_groups.is_empty()).then_some((footprint, definition))
+            })
+            .peekable();
+        if placements.peek().is_none() {
+            return;
+        }
+        struct DefinitionJumpers<'a> {
+            centers: BTreeMap<&'a str, Point>,
+            components: Vec<super::pad_groups::JumperComponent<'a>>,
+        }
+        let accepted = baseline.map(super::update::Baseline::terminal_net_index);
+        let mut by_definition = BTreeMap::<(&str, &str, u64), DefinitionJumpers<'_>>::new();
+        for (footprint, definition) in placements {
+            let key = (definition.library.as_str(), definition.id.as_str(), definition.revision);
+            let indexed = by_definition.entry(key).or_insert_with(|| {
+                #[cfg(test)]
+                JUMPER_PAD_INDEX_VISITS.with(|visits| visits.set(visits.get() + definition.pads.len()));
+                DefinitionJumpers {
+                    centers: definition.pads.iter().map(|pad| (pad.number.as_str(), pad.center)).collect(),
+                    components: super::pad_groups::jumper_components(&definition.jumper_groups),
+                }
+            });
+            let owner = footprint.schematic_owner();
+            let terminals = owner.map(|_| footprint.terminals_by_pad());
+            let live = owner.filter(|_| accepted.is_none()).map(|owner| project.first_component_terminals(owner));
+            let footprint_id = format!("footprint-{}", footprint.id);
+            for component in &indexed.components {
+                let mut nets = BTreeMap::<usize, Vec<TerminalKey>>::new();
+                let mut anchor = None;
+                for &pad in &component.pads {
+                    let resolved = if let Some(net) = board.local_nets.pad_net(footprint.id, pad) {
+                        Some((net, None))
+                    } else if let (Some(owner), Some(terminals)) = (owner, &terminals)
+                        && let Some(&pin) = terminals.get(pad)
+                    {
+                        let net = if let Some(accepted) = &accepted {
+                            accepted.get(&(owner, pin)).copied()
+                        } else {
+                            live.as_ref().and_then(|live| live.get(pin)).copied().and_then(|terminal| graph?.net_index_for(terminal))
+                        };
+                        net.map(|net| (net, Some(TerminalKey { component: owner, terminal: pin.to_owned() })))
+                    } else {
+                        None
+                    };
+                    if let Some((net, terminal)) = resolved {
+                        let entry = nets.entry(net).or_default();
+                        if let Some(terminal) = terminal {
+                            entry.push(terminal);
+                        }
+                        if anchor.is_none()
+                            && let Some(&local) = indexed.centers.get(pad)
+                        {
+                            anchor = Some(footprint.point(local));
+                        }
+                    }
+                }
+                let Some(at) = anchor.filter(|_| nets.len() > 1) else { continue };
+                let nets = short_nets(nets);
+                let names: Vec<_> = nets.iter().map(|net| format!("{} (net {})", net.name, net.net + 1)).collect();
+                let items: Vec<_> = component.pads.iter().map(|pad| format!("{footprint_id}:{pad}")).collect();
+                let message = match component.groups.as_slice() {
+                    [group] => format!("Internal jumper group {group} joins intended nets {}", names.join(", ")),
+                    groups => format!("Internal jumper groups {} join intended nets {}", groups.join(", "), names.join(", ")),
+                };
+                found.push(Violation { kind: Kind::JumperNets, message, at, items, nets });
             }
         }
     }
@@ -1127,7 +1233,7 @@ impl Session {
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         view.require_post_machining_support().map_err(CommandError::Unavailable)?;
-        view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
+        view.require_pad_group_geometry_support().map_err(CommandError::Unavailable)?;
         view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         let mut overrides = params.clone();
         if overrides.is_null() {
@@ -1148,6 +1254,9 @@ pub(crate) mod contour_tests;
 
 #[cfg(test)]
 pub(crate) mod short_tests;
+
+#[cfg(test)]
+mod jumper_tests;
 
 mod courtyard;
 mod silkscreen;
