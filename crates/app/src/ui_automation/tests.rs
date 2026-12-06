@@ -2757,6 +2757,68 @@ fn named_erc_ribbon_and_dialog_workflow() {
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
+/// Reference designator appearance rows in the ERC dialog publish the same revision-scoped
+/// `erc_report:report:REVISION:row:INDEX:show` handles as pin rows using the unified row index.
+#[test]
+fn named_erc_reference_designator_rows_publish_revision_scoped_handles() {
+    use pcbcraft_engine::{SET_SYMBOL_FIELDS, erc};
+
+    let mut h = ready();
+    let (symbol_id, value) = {
+        let project = h.state().session.project().unwrap();
+        let symbol = &project.symbols()[0];
+        (symbol.id(), project.value(symbol).to_owned())
+    };
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol_id,"reference":"R?","value":value,"expected_revision":rev})).unwrap();
+    h.run();
+
+    let rev0 = h.state().session.revision();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:ERC");
+    finish_erc(&mut h);
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for expected in [
+        format!("erc_report:report:{rev0}:row:1:show"),
+        format!("erc_report:report:{rev0}:row:2:show"),
+        format!("erc_report:report:{rev0}:row:3:show"),
+        "erc_report:run_again".into(),
+        "erc_report:close".into(),
+    ] {
+        assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":expected})).is_ok(), "ambiguous or disabled {expected}");
+    }
+    assert!(!names.contains(&format!("erc_report:report:{rev0}:row:0:show").as_str()), "header row has no show button: {names:?}");
+    assert!(!names.contains(&format!("erc_report:report:{rev0}:row:1:remove").as_str()), "reference row has no remove button: {names:?}");
+
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    click_handle(&mut h, &format!("erc_report:report:{rev0}:row:1:show"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol_id.as_str()));
+    assert_eq!(h.state().session.revision(), rev0);
+
+    h.state_mut().session.apply("project.rename", &json!({"name":"Changed"})).unwrap();
+    let rev1 = h.state().session.revision();
+    assert_eq!(rev1, rev0 + 1);
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = crate::Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.run();
+    let stale_rows = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:report:"})).unwrap();
+    assert!(stale_rows["handles"].as_array().unwrap().is_empty(), "{stale_rows}");
+
+    click_handle(&mut h, "erc_report:run_again");
+    finish_erc(&mut h);
+    assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "current");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev0}:row:1:show")})).is_err());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev1}:row:1:show")})).is_ok());
+
+    click_handle(&mut h, "erc_report:close");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
+
 /// Differential pairs exposes stable named targets for its Rules entry point, choosers, and actions.
 #[test]
 fn named_differential_pairs_create_and_remove_through_live_targets() {

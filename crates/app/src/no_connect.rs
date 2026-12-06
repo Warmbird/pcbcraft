@@ -198,6 +198,8 @@ fn show_reference_row(
     row: ReferenceRow<'_>,
     sheet_name: impl FnOnce(SheetTarget) -> Option<String>,
     can_show: bool,
+    revision: u64,
+    index: usize,
 ) -> Option<Navigation> {
     match row {
         ReferenceRow::Finding(finding) => {
@@ -215,8 +217,8 @@ fn show_reference_row(
             let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
             let location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
             report_label(ui, location.clone());
-            let show = ui.add_enabled_ui(can_show, |ui| controls::button(ui, format!("Show {}", at.symbol)));
-            if show.inner.on_hover_text(location).clicked() {
+            let handle = format!("erc_report:report:{revision}:row:{index}:show");
+            if controls::named_button(ui, can_show, format!("Show {}", at.symbol), handle).on_hover_text(location).clicked() {
                 return Some(Navigation::from(at));
             }
         }
@@ -585,7 +587,7 @@ impl PcbApp {
                         if let Some(row) = references.get(index) {
                             let action = ui.push_id(index, |ui| {
                                 ui.set_min_height(row_height);
-                                show_reference_row(ui, row, sheet_name, input.is_some())
+                                show_reference_row(ui, row, sheet_name, input.is_some(), revision, index)
                             });
                             if let Some(target) = action.inner {
                                 navigate = Some(target);
