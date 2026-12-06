@@ -1519,7 +1519,8 @@ fn serve_peer(
     }
     ctx.request_repaint();
     while !stop.load(Ordering::Acquire) {
-        if (staged && authenticated_generation != identity.generation.load(Ordering::Acquire)) || peer.peer_closed_or_pending_input().unwrap_or(true) {
+        if (staged && authenticated_generation != identity.generation.load(Ordering::Acquire)) || peer.peer_closed_or_pending_input().unwrap_or(true)
+        {
             break;
         }
         let Some(wait) = authority.next_wait(deadline) else {
