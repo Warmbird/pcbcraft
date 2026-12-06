@@ -89,8 +89,8 @@ fn uniform_via_keeps_legacy_format_and_tented_masks() {
     assert_eq!(lands.len(), 4);
     for (idx, layer) in [front, inner1, inner2, back].into_iter().enumerate() {
         assert_eq!(lands[idx]["layer"], json!(layer));
-        assert_eq!(lands[idx]["shape"], json!("circle"));
-        assert_eq!(lands[idx]["diameter_nm"], json!(600_000));
+        assert_eq!(lands[idx]["connected"], json!(false));
+        assert_eq!(lands[idx]["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
     }
 
     let files = view(&session).fabrication_outputs().unwrap();
@@ -111,7 +111,7 @@ fn uniform_via_keeps_legacy_format_and_tented_masks() {
 #[test]
 fn per_layer_via_pad_stack_format_69_round_trip_and_strict_gating() {
     let mut session = four_layer_fixture();
-    let [front, inner1, _inner2, back] = four_copper(&session);
+    let [front, inner1, inner2, back] = four_copper(&session);
     let at = pt(20_000_000, 20_000_000);
     let pad_stack = json!({
         "copper": [
@@ -141,9 +141,10 @@ fn per_layer_via_pad_stack_format_69_round_trip_and_strict_gating() {
     assert_eq!(
         inspected[0]["resolved_lands"],
         json!([
-            {"layer": front, "shape": "circle", "diameter_nm": 800_000},
-            {"layer": inner1, "shape": "circle", "diameter_nm": 500_000},
-            {"layer": back, "shape": "circle", "diameter_nm": 600_000}
+            {"layer": front, "connected": false, "land": {"shape": "circle", "diameter_nm": 800_000}},
+            {"layer": inner1, "connected": false, "land": {"shape": "circle", "diameter_nm": 500_000}},
+            {"layer": inner2, "connected": false, "land": "none"},
+            {"layer": back, "connected": false, "land": {"shape": "circle", "diameter_nm": 600_000}}
         ])
     );
 

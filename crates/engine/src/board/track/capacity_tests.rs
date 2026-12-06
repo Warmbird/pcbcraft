@@ -160,7 +160,7 @@ fn pairwise_and_indexed_islands_agree_around_the_switch_size() {
         assert_eq!(compares_every_pair(items), items < PAIRWISE_BELOW, "{items} items");
         let expected = exhaustive(IslandBuilder::new(&lands, &tracks, &vias), items).finish(&lands, &tracks, &vias);
         let pads = exhaustive(IslandBuilder::pad_contacts(&lands, &tracks, &vias, &expected.1), lands.len()).finish(&lands, &tracks, &vias);
-        let copper_items = CopperItems { lands: &lands, tracks: &tracks, vias: &vias, arcs: &[], copper_order: &[] };
+        let copper_items = CopperItems { lands: &lands, tracks: &tracks, vias: &vias, arcs: &[], copper_order: &[], via_groups: None };
         assert_eq!(build_islands(copper_items, None), Ok(expected.clone()));
         assert_eq!(build_islands(copper_items, Some(&DirectPadTies::default())), Ok(pads.clone()));
         assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, None).finish(&lands, &tracks, &vias), expected);

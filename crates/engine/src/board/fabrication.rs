@@ -952,6 +952,7 @@ impl BoardView<'_> {
             Vec::new()
         };
         let mut files = Vec::new();
+        let resolved_vias = super::padstack::inner_lands::InnerLandResolution::for_board(self);
 
         for (index, layer_id) in order.iter().enumerate() {
             if !selection.layer(*layer_id) {
@@ -983,9 +984,8 @@ impl BoardView<'_> {
                     gerber.stroke(&[track.start, track.end], track.width_nm, Some(ApertureFunction::Conductor));
                 });
             }
-            let order = super::padstack::copper_order(setup);
             for via in self.vias() {
-                if let Some(diameter) = via.copper_diameter_on(&order, layer.id) {
+                if let Some(diameter) = resolved_vias.via_copper_diameter_on(via, &order, layer.id) {
                     gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], diameter, Some(ApertureFunction::ViaPad)));
                 }
             }

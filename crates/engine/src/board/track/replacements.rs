@@ -952,7 +952,7 @@ pub(crate) fn joint_sizes(view: BoardView<'_>, id: Uuid, contour: &PadContour, r
     view.vias().binary_search_by_key(&id, |via| via.id).ok().is_some_and(|index| {
         let via = &view.vias()[index];
         if via.has_pad_stack() && !order.is_empty() {
-            via.grouped_copper_lands(&order)
+            view.via_grouped_copper_lands(via)
                 .into_iter()
                 .all(|(diameter, _)| rules.validate_sizes(rules.min_track_width_nm, diameter, via.drill_nm).is_ok())
         } else {

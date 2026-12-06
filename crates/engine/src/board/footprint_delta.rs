@@ -185,10 +185,11 @@ impl Ends {
     }
 }
 
-/// Whether a pad's copper differs by layer: an opposite-face land or any `pad_stack` copper
-/// entry. Mask- and paste-only `pad_stack` overrides leave every copper layer on the shared land.
+/// Whether a pad's copper differs by layer: an opposite-face land, any `pad_stack` copper
+/// entry, or a dynamic `unconnected_inner` policy. Mask- and paste-only `pad_stack` overrides
+/// leave every copper layer on the shared land.
 fn has_layer_specific_copper(pad: &RectPad) -> bool {
-    pad.opposite_copper.is_some() || pad.pad_stack.as_ref().is_some_and(|stack| !stack.copper.is_empty())
+    pad.opposite_copper.is_some() || pad.pad_stack.as_ref().is_some_and(|stack| !stack.copper.is_empty() || stack.has_dynamic_unconnected_inner())
 }
 
 /// Resolve the board faces that carry one kind of opening. `derived` is the binding's default;

@@ -369,10 +369,11 @@ fn select<'v>(
     }
     if request.wants("vias") {
         let order = view.copper_order();
+        let resolved_vias = super::padstack::inner_lands::InnerLandResolution::for_board(view);
         for via in view.vias() {
             let diameter_nm = match layer {
-                Some(layer) if !order.is_empty() => via.conductive_diameter_on(&order, layer).unwrap_or(via.diameter_nm),
-                _ => via.max_copper_diameter_nm(&order),
+                Some(layer) if !order.is_empty() => resolved_vias.via_conductive_diameter_on(via, &order, layer),
+                _ => resolved_vias.via_max_copper_diameter_nm(via, &order),
             };
             let radius = diameter_nm as f64 / 2.;
             let at = (via.at.x_nm as f64, via.at.y_nm as f64);

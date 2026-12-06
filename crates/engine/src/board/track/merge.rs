@@ -138,11 +138,12 @@ impl Obstacles {
     /// Capture the board's via and pad copper once per plan in bounded batches.
     async fn new_async(project: &Project, view: BoardView<'_>) -> Self {
         let order = view.copper_order();
+        let resolved = super::super::padstack::inner_lands::InnerLandResolution::for_board(view);
         let mut vias = Vec::with_capacity(view.vias().len());
         for via in view.vias() {
             yield_unit().await;
             if via.has_pad_stack() && !order.is_empty() {
-                for (diameter, layers) in via.conductive_layer_groups(&order) {
+                for (diameter, layers) in resolved.via_conductive_layer_groups(via, &order) {
                     let contour = PadContour::capsule(via.at, via.at, diameter as f64 / 2.);
                     vias.push((contour.bounds(), contour, Some(layers)));
                 }

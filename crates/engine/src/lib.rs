@@ -4758,7 +4758,10 @@ impl Session {
                 };
             }
             if p.board.baseline.is_some() || !p.board.assignments.is_empty() || p.board.setup.is_some() || p.board.silkscreen.is_some() || p.board.outline.is_some() || p.board.drawings.is_some() || !p.board.footprints().is_empty() {
-                inspected["board"] = json!({"id":p.board_target().map(|target|target.board), "footprints": p.board.footprints().iter().map(|footprint| footprint.inspect(p)).collect::<Vec<_>>()});
+                let resolved_lands = (!p.board.footprints().is_empty())
+                    .then(|| p.board_target().and_then(|target| p.board_view(target)).map(board::padstack::inner_lands::InnerLandResolution::for_inspection))
+                    .flatten();
+                inspected["board"] = json!({"id":p.board_target().map(|target|target.board), "footprints": p.board.footprints().iter().map(|footprint| footprint.inspect_with_resolution(p, resolved_lands.as_ref())).collect::<Vec<_>>()});
                 inspected["board"]["assignments"] = json!(p.footprint_assignments());
                 if let Some(board) = p.board_target().and_then(|target|p.board_view(target)) {
                     inspected["board"]["netlist"] = board.inspect_netlist();

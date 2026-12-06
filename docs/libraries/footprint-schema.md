@@ -34,6 +34,7 @@ original formats and addresses.
 | Historical footprint definition with user-layer artwork and other extended records | `pcbcraft-footprint/14` | [Format 14 schema](../schemas/footprint-v14.schema.json) |
 | Historical format 14 definition with windowed paste openings | `pcbcraft-footprint/15` | [Format 15 schema](../schemas/footprint-v15.schema.json) |
 | Current write format for any footprint, including the format 14 records and windowed paste openings, with optional assembly label settings | `pcbcraft-footprint/21` | [Format 21 schema](../schemas/footprint-v21.schema.json) |
+| Format 21 definition with at least one through-hole pad `pad_stack.unconnected_inner` policy (`same`, `none`, or `shape`) | `pcbcraft-footprint/22` | [Format 22 schema](../schemas/footprint-v22.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).

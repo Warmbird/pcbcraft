@@ -188,14 +188,20 @@ pub(super) fn visit(
     }
     let copper_order = board.copper_order();
     let all_via_faces: Vec<_> = if stack.is_empty() { vec![front, back] } else { faces.values().copied().collect() };
+    let resolved_via_groups = if !copper_order.is_empty() && !stack.is_empty() { Some(board.resolve_all_via_copper_groups()) } else { None };
 
     // Reuse the display contour of each via size. Translate every instance before clipping,
     // since overlapping or coincident drills can remove material from a neighboring land.
     let mut meshes = BTreeMap::new();
     for via in board.vias() {
         let at = board1_xy(via.at);
-        let groups: Vec<(i64, Vec<Face>)> = if via.has_pad_stack() && !copper_order.is_empty() && !stack.is_empty() {
-            via.grouped_copper_lands(&copper_order)
+        let groups: Vec<(i64, Vec<Face>)> = if let Some(resolved) = &resolved_via_groups
+            && via.has_pad_stack()
+        {
+            resolved
+                .get(&via.id)
+                .cloned()
+                .unwrap_or_default()
                 .into_iter()
                 .map(|(diameter_nm, group_layers)| {
                     let group_faces = group_layers.into_iter().filter_map(|layer| faces.get(&layer).copied()).collect();
@@ -558,5 +564,116 @@ mod tests {
         assert!(!by_layer.contains_key(&inner2), "omitted inner2 land should emit no copper triangles");
         assert!(covers(back, 10.26, -10.0), "back inherited 0.6 mm land should cover r=0.26 mm");
         assert!(!covers(back, 10.35, -10.0), "back inherited 0.6 mm land should not cover r=0.35 mm");
+    }
+
+    /// 3D Done Test: via with `unconnected_inner: none` renders its full land on connected In1,
+    /// omits the land on unconnected In2, drops In1 when its track is deleted, and restores In1
+    /// on undo without any stale render cache.
+    #[test]
+    fn unconnected_inner_via_renders_and_updates_across_track_delete_and_undo() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({"create_board": true})).unwrap();
+        session
+            .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &serde_json::json!({"copper_layers": 4, "expected_revision": session.revision()}))
+            .unwrap();
+        let outline_layer = session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .iter()
+            .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &serde_json::json!({
+                    "layer": outline_layer,
+                    "closed": true,
+                    "points": [
+                        {"x_nm": 0, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 20_000_000},
+                        {"x_nm": 0, "y_nm": 20_000_000}
+                    ],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        let order = session.project().unwrap().boards().next().unwrap().copper_order();
+        let [front, inner1, inner2, back] = [order[0], order[1], order[2], order[3]];
+
+        session
+            .apply(
+                pcbcraft_engine::ADD_VIA,
+                &serde_json::json!({
+                    "at": {"x_nm": 10_000_000, "y_nm": 10_000_000},
+                    "via_diameter_nm": 600_000,
+                    "via_drill_nm": 300_000,
+                    "pad_stack": {"unconnected_inner": {"kind": "none"}},
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &serde_json::json!({
+                    "layer": inner1,
+                    "width_nm": 200_000,
+                    "points": [{"x_nm": 6_000_000, "y_nm": 10_000_000}, {"x_nm": 10_000_000, "y_nm": 10_000_000}],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        let track_id = session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+
+        let render_layers = |s: &pcbcraft_engine::Session| -> std::collections::BTreeMap<uuid::Uuid, Vec<[Vec3; 3]>> {
+            let project = s.project().unwrap();
+            let board = project.boards().next().unwrap();
+            let mut by_layer: std::collections::BTreeMap<uuid::Uuid, Vec<[Vec3; 3]>> = std::collections::BTreeMap::new();
+            visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, points| {
+                if let Some(layer) = layer {
+                    by_layer.entry(layer).or_default().push(points);
+                }
+            })
+            .unwrap();
+            by_layer
+        };
+        let covers = |by_layer: &std::collections::BTreeMap<uuid::Uuid, Vec<[Vec3; 3]>>, layer: uuid::Uuid, x: f64, y: f64| -> bool {
+            by_layer.get(&layer).is_some_and(|tris| {
+                tris.iter().any(|[a, b, c]| {
+                    let s = |p: Vec3, q: Vec3| (x - q.x) * (p.y - q.y) - (p.x - q.x) * (y - q.y);
+                    let (d1, d2, d3) = (s(*a, *b), s(*b, *c), s(*c, *a));
+                    !(d1 < 0.0 || d2 < 0.0 || d3 < 0.0) || !(d1 > 0.0 || d2 > 0.0 || d3 > 0.0)
+                })
+            })
+        };
+
+        // 1. Track on In1 connects via -> Front, In1, Back have 0.6 mm ring (r=0.25 mm on +X side of via,
+        // away from the -X track), In2 has no copper at all.
+        let before = render_layers(&session);
+        assert!(covers(&before, front, 10.25, -10.0), "front should render full via land");
+        assert!(covers(&before, inner1, 10.25, -10.0), "connected In1 should render full via land");
+        assert!(!before.contains_key(&inner2), "unconnected In2 should emit no copper triangles");
+        assert!(covers(&before, back, 10.25, -10.0), "back should render full via land");
+
+        // 2. Delete In1 track -> In1 emits no copper triangles; Front and Back remain.
+        session
+            .apply(pcbcraft_engine::board::track::DELETE_TRACKS, &serde_json::json!({"tracks": [track_id], "expected_revision": session.revision()}))
+            .unwrap();
+        let deleted = render_layers(&session);
+        assert!(!deleted.contains_key(&inner1), "unconnected In1 should emit no copper triangles after track delete");
+        assert!(covers(&deleted, front, 10.25, -10.0));
+        assert!(covers(&deleted, back, 10.25, -10.0));
+
+        // 3. Undo -> In1 regains its 0.6 mm via land!
+        session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+        let restored = render_layers(&session);
+        assert!(covers(&restored, inner1, 10.25, -10.0), "undo must restore In1 via land in 3D render");
+        assert!(!restored.contains_key(&inner2), "In2 must remain unconnected after undo");
     }
 }

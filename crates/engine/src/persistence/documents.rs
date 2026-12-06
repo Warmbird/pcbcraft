@@ -135,6 +135,9 @@ pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 /// Format 68 vocabulary plus per-layer copper and solder-mask pad stacks on vias. Written
 /// only when a via carries a `pad_stack`, so boards without one keep their earlier format.
 pub(crate) const VIA_PADSTACK_BOARD_FORMAT: &str = "pcbcraft-board/69";
+/// Format 69 vocabulary plus `unconnected_inner` policies on via pad stacks or board-local
+/// pad overrides. Written only when one is present, so boards without one keep their earlier format.
+pub(crate) const UNCONNECTED_INNER_BOARD_FORMAT: &str = "pcbcraft-board/70";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -1191,12 +1194,18 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let via_padstack = board.format == VIA_PADSTACK_BOARD_FORMAT;
+    let unconnected_inner = board.format == UNCONNECTED_INNER_BOARD_FORMAT;
+    let has_unconnected_inner = board.vias.as_ref().is_some_and(|vias| vias.iter().any(crate::board::track::Via::has_unconnected_inner))
+        || board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_unconnected_inner));
+    if unconnected_inner != has_unconnected_inner {
+        return Err("board.json: unconnected inner land policies require board format 70, and format 70 requires one".into());
+    }
+    let supports_via_padstack = unconnected_inner || board.format == VIA_PADSTACK_BOARD_FORMAT;
     let has_via_padstack = board.vias.as_ref().is_some_and(|vias| vias.iter().any(crate::board::track::Via::has_pad_stack));
-    if via_padstack != has_via_padstack {
+    if (board.format == VIA_PADSTACK_BOARD_FORMAT && !has_via_padstack) || (!supports_via_padstack && has_via_padstack) {
         return Err("board.json: via pad stacks require board format 69, and format 69 requires one".into());
     }
-    let supports_via_protection = via_padstack || board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let supports_via_protection = supports_via_padstack || board.format == VIA_PROTECTION_BOARD_FORMAT;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (board.format == VIA_PROTECTION_BOARD_FORMAT && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1556,7 +1565,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            VIA_PADSTACK_BOARD_FORMAT
+            UNCONNECTED_INNER_BOARD_FORMAT
+            | VIA_PADSTACK_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -1573,7 +1583,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            VIA_PADSTACK_BOARD_FORMAT
+            UNCONNECTED_INNER_BOARD_FORMAT
+            | VIA_PADSTACK_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -1716,7 +1727,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::UNCONNECTED_INNER_FOOTPRINT_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -2101,7 +2112,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = VIA_PADSTACK_BOARD_FORMAT;
+    const NEWEST: &'static str = UNCONNECTED_INNER_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3786,6 +3797,8 @@ struct BoardPlacementFormat {
     has_pad_overrides: bool,
     /// Whether a board-local pad override carries separate paste openings (board format 67).
     has_windowed_overrides: bool,
+    /// Whether a board-local pad override carries an `unconnected_inner` policy (board format 70).
+    has_unconnected_inner_overrides: bool,
 }
 
 impl BoardPlacementFormat {
@@ -3794,16 +3807,20 @@ impl BoardPlacementFormat {
         self.has_board_only |= footprint.board_reference.is_some();
         self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
         self.has_windowed_overrides |= footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings);
+        self.has_unconnected_inner_overrides |= footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_unconnected_inner);
     }
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Per-layer via pad stacks need the newest
-/// header, via protection the one before it, and windowed pad overrides the one before that, so
-/// placement facts are always read; metered writers supply them from their existing footprint pass.
+/// header needs keeps its earlier format and bytes. Unconnected-inner policies need format 70,
+/// per-layer via pad stacks need format 69, via protection format 68, and windowed pad overrides
+/// format 67, so placement facts are always read; metered writers supply them from their existing
+/// footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if board.vias.iter().any(crate::board::track::Via::has_pad_stack) {
+    if placements.has_unconnected_inner_overrides || board.vias.iter().any(crate::board::track::Via::has_unconnected_inner) {
+        UNCONNECTED_INNER_BOARD_FORMAT
+    } else if board.vias.iter().any(crate::board::track::Via::has_pad_stack) {
         VIA_PADSTACK_BOARD_FORMAT
     } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
         VIA_PROTECTION_BOARD_FORMAT

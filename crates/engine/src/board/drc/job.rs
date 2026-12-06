@@ -20,6 +20,7 @@ pub struct CheckJob {
     source: CheckSource,
     phase: u8,
     lands: Vec<Land>,
+    via_groups: Option<Vec<crate::board::padstack::inner_lands::ViaConductiveGroups>>,
     builder: Option<IslandBuilder>,
     arcs: Vec<ArcGeometry>,
     copper: Copper,
@@ -73,6 +74,7 @@ impl Session {
             },
             phase: 0,
             lands: Vec::new(),
+            via_groups: None,
             builder: None,
             arcs: Vec::new(),
             copper: Copper::default(),
@@ -196,9 +198,16 @@ impl CheckJob {
                     }
                 }
                 let order = view.copper_order();
-                let items =
-                    CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks(), copper_order: &order };
-                self.builder = Some(if self.arcs.is_empty() {
+                self.via_groups = view.resolve_via_conductive_groups_if_dynamic();
+                let items = CopperItems {
+                    lands: &self.lands,
+                    tracks: view.tracks(),
+                    vias: view.vias(),
+                    arcs: view.arc_tracks(),
+                    copper_order: &order,
+                    via_groups: self.via_groups.as_deref(),
+                };
+                self.builder = Some(if self.arcs.is_empty() && self.via_groups.is_none() {
                     IslandBuilder::with_order(items.lands, items.tracks, items.vias, &order)
                 } else {
                     IslandBuilder::with_arc_geometries(items, &self.arcs)
@@ -211,10 +220,16 @@ impl CheckJob {
                 }
                 if let Some(builder) = self.builder.take() {
                     let order = view.copper_order();
-                    let items =
-                        CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks(), copper_order: &order };
+                    let items = CopperItems {
+                        lands: &self.lands,
+                        tracks: view.tracks(),
+                        vias: view.vias(),
+                        arcs: view.arc_tracks(),
+                        copper_order: &order,
+                        via_groups: self.via_groups.as_deref(),
+                    };
                     (self.copper, self.members) = builder.finish_with_arcs(items);
-                    let builder = if self.arcs.is_empty() {
+                    let builder = if self.arcs.is_empty() && self.via_groups.is_none() {
                         IslandBuilder::with_order(items.lands, items.tracks, items.vias, &order).resume_pad_contacts(&self.members)
                     } else {
                         IslandBuilder::with_arc_geometries(items, &self.arcs).resume_pad_contacts(&self.members)
@@ -230,8 +245,14 @@ impl CheckJob {
                 }
                 if let Some(builder) = self.builder.take() {
                     let order = view.copper_order();
-                    let items =
-                        CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks(), copper_order: &order };
+                    let items = CopperItems {
+                        lands: &self.lands,
+                        tracks: view.tracks(),
+                        vias: view.vias(),
+                        arcs: view.arc_tracks(),
+                        copper_order: &order,
+                        via_groups: self.via_groups.as_deref(),
+                    };
                     let (_, merged) = builder.finish_with_arcs(items);
                     self.geometry = Some(BoardGeometry::project_contacts(
                         view,

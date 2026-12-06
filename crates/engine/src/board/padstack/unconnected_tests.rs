@@ -1,0 +1,674 @@
+//! Dynamic per-inner-layer land resolution for unconnected inner layers on vias and through-hole
+//! pads: Done test, custom shapes, opposite-net clearance/DRC, arcs, filled zones, storage format
+//! gating (board/70, clipboard/15, footprint/22), and command/validation boundaries.
+
+use super::*;
+use crate::{
+    ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, REFILL_ZONES, SET_VIA_PAD_STACK, SET_VIA_SIZE, Session,
+    board::{
+        arc::{ArcTrack, Direction, SET_ARCS},
+        clipboard::{COPY, PASTE},
+        definition::{
+            CURRENT_FORMAT as CURRENT_FOOTPRINT_FORMAT, CopperBinding, FootprintDefinition, PadShape, RectPad, Source,
+            UNCONNECTED_INNER_FOOTPRINT_FORMAT,
+        },
+        drc::{Kind, Rules, tests::outline},
+        fill::UNFILL_ZONES,
+        track::{DELETE_TRACKS, tests::view},
+        zones::{ADD_ZONE, Options as ZoneOptions},
+    },
+    persistence::{CURRENT_BOARD_FORMAT, Documents, decode_documents, encode_documents, test_board_path},
+    schematic::Point,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const UNCONNECTED_INNER_BOARD_FORMAT: &str = "pcbcraft-board/70";
+const VIA_PADSTACK_BOARD_FORMAT: &str = "pcbcraft-board/69";
+const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
+
+fn pt(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+fn four_layer_fixture() -> Session {
+    let mut session = crate::board::ratsnest::tests::fixture();
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    session
+        .apply(
+            crate::CONNECT_PINS,
+            &json!({
+                "from": {"symbol": symbols[1], "terminal": "2"},
+                "to": {"symbol": symbols[2], "terminal": "2"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "resolve_existing_footprints": true, "expected_revision": session.revision()}))
+        .unwrap();
+    session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
+    outline(&mut session);
+    session
+}
+
+fn save_board(session: &Session) -> (Documents, String, Value) {
+    let documents = encode_documents(session.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&documents);
+    let board = serde_json::from_slice(&documents[&path]).unwrap();
+    (documents, path, board)
+}
+
+fn four_copper(session: &Session) -> [Uuid; 4] {
+    let order = view(session).copper_order();
+    assert_eq!(order.len(), 4, "expected 4 copper layers");
+    [order[0], order[1], order[2], order[3]]
+}
+
+fn layer_entry(inspected: &Value, layer: Uuid) -> &Value {
+    inspected["resolved_lands"]
+        .as_array()
+        .expect("resolved_lands array")
+        .iter()
+        .find(|entry| entry["layer"] == json!(layer))
+        .expect("layer entry present")
+}
+
+/// Done test: 4-layer board with a via whose `unconnected_inner` is `none`.
+/// Same-net track on In1 -> full land in inspection, Gerber, 2D display and 3D copper groups.
+/// Nothing on In2 -> no land on In2 (barrel only in 2D display, omitted in Gerber and 3D groups).
+/// Outer layers (Front and Back) keep their full land regardless of connection.
+/// Delete In1 track -> In1 immediately becomes unconnected with no land; undo -> In1 land restored;
+/// redo -> In1 loses land again (no stale caches anywhere).
+#[test]
+fn done_test_four_layer_via_unconnected_inner_none_track_delete_and_undo() {
+    let mut session = four_layer_fixture();
+    let [front, inner1, inner2, back] = four_copper(&session);
+    let via_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_inner": {"kind": "none"}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_id = view(&session).vias()[0].id;
+
+    // Route a same-net track on In1 into the via; leave In2 empty.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": inner1,
+                "width_nm": 200_000,
+                "points": [pt(16_000_000, 20_000_000), via_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let in1_track = view(&session).tracks()[0].id;
+
+    let assert_in1_connected = |s: &Session| {
+        let board = view(s);
+        let vias = board.inspect_vias();
+        assert_eq!(vias.len(), 1);
+        let front_e = layer_entry(&vias[0], front);
+        let in1_e = layer_entry(&vias[0], inner1);
+        let in2_e = layer_entry(&vias[0], inner2);
+        let back_e = layer_entry(&vias[0], back);
+        assert_eq!(front_e["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+        assert_eq!(in1_e["connected"], json!(true));
+        assert_eq!(in1_e["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+        assert_eq!(in2_e["connected"], json!(false));
+        assert_eq!(in2_e["land"], json!("none"));
+        assert_eq!(back_e["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+
+        // 2D display diameters: In1 = full land, In2 = drill barrel, Front/Back = full land.
+        assert_eq!(board.resolve_all_via_display_diameters(Some(inner1))[&via_id], 600_000);
+        assert_eq!(board.resolve_all_via_display_diameters(Some(inner2))[&via_id], 300_000);
+        assert_eq!(board.resolve_all_via_display_diameters(Some(front))[&via_id], 600_000);
+        assert_eq!(board.resolve_all_via_display_diameters(Some(back))[&via_id], 600_000);
+
+        // 3D copper groups: Front, In1, Back carry 600_000 nm land; In2 is absent.
+        let groups = board.resolve_all_via_copper_groups();
+        let layers_with_land: Vec<Uuid> = groups[&via_id].iter().flat_map(|(_, ls)| ls.iter().copied()).collect();
+        assert!(layers_with_land.contains(&front));
+        assert!(layers_with_land.contains(&inner1));
+        assert!(!layers_with_land.contains(&inner2));
+        assert!(layers_with_land.contains(&back));
+
+        // Gerber fabrication output: In1 has ViaPad flash, In2 does NOT, Front and Back do.
+        let files = board.fabrication_outputs().unwrap();
+        let in1_gbr = files.iter().find(|f| f.contents.contains("Copper,L2,Inr")).unwrap();
+        let in2_gbr = files.iter().find(|f| f.contents.contains("Copper,L3,Inr")).unwrap();
+        let top_gbr = files.iter().find(|f| f.contents.contains("Copper,L1,Top")).unwrap();
+        let bot_gbr = files.iter().find(|f| f.contents.contains("Copper,L4,Bot")).unwrap();
+        assert!(top_gbr.contents.contains("ViaPad"), "Top Gerber must keep via pad");
+        assert!(in1_gbr.contents.contains("ViaPad"), "Connected In1 Gerber must emit via pad");
+        assert!(!in2_gbr.contents.contains("ViaPad"), "Unconnected In2 Gerber must omit via pad");
+        assert!(bot_gbr.contents.contains("ViaPad"), "Bottom Gerber must keep via pad");
+    };
+
+    let assert_in1_unconnected = |s: &Session| {
+        let board = view(s);
+        let vias = board.inspect_vias();
+        let in1_e = layer_entry(&vias[0], inner1);
+        let in2_e = layer_entry(&vias[0], inner2);
+        assert_eq!(in1_e["connected"], json!(false));
+        assert_eq!(in1_e["land"], json!("none"));
+        assert_eq!(in2_e["connected"], json!(false));
+        assert_eq!(in2_e["land"], json!("none"));
+        assert_eq!(layer_entry(&vias[0], front)["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+        assert_eq!(layer_entry(&vias[0], back)["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+
+        assert_eq!(board.resolve_all_via_display_diameters(Some(inner1))[&via_id], 300_000);
+        let groups = board.resolve_all_via_copper_groups();
+        let layers_with_land: Vec<Uuid> = groups[&via_id].iter().flat_map(|(_, ls)| ls.iter().copied()).collect();
+        assert!(!layers_with_land.contains(&inner1));
+        assert!(!layers_with_land.contains(&inner2));
+        assert!(layers_with_land.contains(&front));
+        assert!(layers_with_land.contains(&back));
+
+        let files = board.fabrication_outputs().unwrap();
+        let in1_gbr = files.iter().find(|f| f.contents.contains("Copper,L2,Inr")).unwrap();
+        assert!(!in1_gbr.contents.contains("ViaPad"), "Unconnected In1 Gerber must omit via pad after track delete");
+    };
+
+    assert_in1_connected(&session);
+
+    // Delete In1 track -> In1 loses its land immediately.
+    session.apply(DELETE_TRACKS, &json!({"tracks": [in1_track], "expected_revision": session.revision()})).unwrap();
+    assert_in1_unconnected(&session);
+
+    // Undo -> In1 track and land are restored immediately.
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_in1_connected(&session);
+
+    // Redo -> In1 loses its land again.
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_in1_unconnected(&session);
+}
+
+/// Opposite-net track near an unconnected inner layer neither falsely connects nor triggers
+/// clearance against the suppressed land; the same geometry on a connected inner layer violates
+/// clearance. Also checks custom `unconnected_inner: circle` diameter and DRC annular ring checks.
+#[test]
+fn opposite_net_clearance_and_custom_unconnected_circle_drc() {
+    let mut session = four_layer_fixture();
+    let [front, inner1, inner2, _back] = four_copper(&session);
+
+    // Locate two pads on distinct nets from the fixture.
+    let footprints: Vec<_> = view(&session).footprints().collect();
+    let pad_a = footprints[0].pads.iter().find(|p| p.net.is_some()).unwrap();
+    let net_a = pad_a.net.clone().unwrap();
+    let pad_a_center = pad_a.center;
+    let pad_b = footprints.iter().flat_map(|fp| &fp.pads).find(|p| p.net.as_ref().is_some_and(|n| n != &net_a)).unwrap();
+    let pad_b_center = pad_b.center;
+
+    let via_at = pt(20_000_000, 20_000_000);
+    // Via: 800_000 nm diameter (r=400_000), 300_000 nm drill (r=150_000), unconnected_inner=none.
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_inner": {"kind": "none"}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // Connect via to Net A on Front so the via belongs to Net A.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad_a_center, pt(pad_a_center.x_nm, via_at.y_nm), via_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // Connect Net A on In1 as well so In1 has the full 800_000 nm land.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": inner1,
+                "width_nm": 200_000,
+                "points": [pt(18_000_000, 20_000_000), via_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Route an opposite-net (Net B) track on In2 at dy = 420_000 nm from via center (width 100_000 -> half 50_000).
+    // Gap to 300_000 nm barrel = 420_000 - 150_000 - 50_000 = 220_000 nm >= 200_000 nm (clean!).
+    // Gap to an 800_000 nm land would be 420_000 - 400_000 - 50_000 = -30_000 nm (short!).
+    let y_pass = via_at.y_nm + 420_000;
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": inner2,
+                "width_nm": 100_000,
+                "points": [pad_b_center, pt(pad_b_center.x_nm, y_pass), pt(via_at.x_nm + 2_000_000, y_pass)],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    let vias = view(&session).inspect_vias();
+    assert_eq!(layer_entry(&vias[0], inner2)["connected"], json!(false), "opposite-net track must not connect on In2");
+    assert_eq!(layer_entry(&vias[0], inner2)["land"], json!("none"));
+
+    let rules = Rules { clearance_nm: 200_000, min_via_diameter_nm: 500_000, min_annular_ring_nm: 100_000, ..Rules::default() };
+    let report = view(&session).check_design(rules);
+    assert!(
+        !report.violations.iter().any(|v| matches!(v.kind, Kind::Clearance | Kind::Short)),
+        "In2 opposite-net track should clear the bare barrel cleanly: {:?}",
+        report.violations
+    );
+
+    // Now switch unconnected_inner to a custom circle of 440_000 nm (r=220_000):
+    // 1. In2 gap becomes 420_000 - 220_000 - 50_000 = 150_000 nm < 200_000 nm -> Clearance violation!
+    // 2. Annular ring on In2 becomes (440_000 - 300_000)/2 = 70_000 nm < 100_000 nm -> AnnularRing violation!
+    // 3. In1 (connected) stays at 800_000 nm.
+    let via_id = view(&session).vias()[0].id;
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id],
+                "pad_stack": {"unconnected_inner": {"kind": "circle", "diameter_nm": 440_000}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let vias = view(&session).inspect_vias();
+    assert_eq!(layer_entry(&vias[0], inner1)["land"], json!({"shape": "circle", "diameter_nm": 800_000}));
+    assert_eq!(layer_entry(&vias[0], inner2)["land"], json!({"shape": "circle", "diameter_nm": 440_000}));
+    let report = view(&session).check_design(rules);
+    assert!(report.violations.iter().any(|v| v.kind == Kind::Clearance), "custom 0.44 mm unconnected land should violate 0.20 mm clearance");
+    assert!(report.violations.iter().any(|v| v.kind == Kind::AnnularRing), "custom 0.44 mm unconnected land should report annular ring violation");
+}
+
+/// Circular arcs and filled copper zones on inner layers dynamically connect and disconnect
+/// `unconnected_inner: none` lands with zero stale state.
+#[test]
+fn inner_layer_arc_track_and_filled_zone_connect_dynamically() {
+    let mut session = four_layer_fixture();
+    let [front, inner1, inner2, _back] = four_copper(&session);
+
+    // Give the via an active net by connecting it on Front to a pad.
+    let pad = view(&session).footprints().next().unwrap().pads.into_iter().find(|p| p.net.is_some()).unwrap();
+    let via_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_inner": {"kind": "none"}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_id = view(&session).vias()[0].id;
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad.center, pt(pad.center.x_nm, via_at.y_nm), via_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Add a circular arc on In1 ending at `via_at`.
+    let board_id = view(&session).target.board;
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0x4444_0001),
+        layer: inner1,
+        center: pt(20_000_000, 18_000_000),
+        start: pt(18_000_000, 18_000_000),
+        end: via_at,
+        direction: Direction::Counterclockwise,
+        width_nm: 200_000,
+    };
+    session.apply(SET_ARCS, &json!({"board": board_id, "arcs": [arc], "expected_revision": session.revision()})).unwrap();
+    let vias = view(&session).inspect_vias();
+    assert_eq!(layer_entry(&vias[0], inner1)["connected"], json!(true), "arc on In1 should connect via");
+    assert_eq!(layer_entry(&vias[0], inner1)["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+    assert_eq!(layer_entry(&vias[0], inner2)["connected"], json!(false));
+    assert_eq!(layer_entry(&vias[0], inner2)["land"], json!("none"));
+
+    // Clear the arc -> In1 immediately becomes unconnected with no land, and the board is free
+    // of arcs so zone authoring commands can run.
+    session.apply(SET_ARCS, &json!({"board": board_id, "arcs": [], "expected_revision": session.revision()})).unwrap();
+    let vias = view(&session).inspect_vias();
+    assert_eq!(layer_entry(&vias[0], inner1)["connected"], json!(false), "removing arc must disconnect In1");
+    assert_eq!(layer_entry(&vias[0], inner1)["land"], json!("none"));
+
+    // Add a same-net zone on In2 covering `via_at`: before fill, In2 stays unconnected;
+    // after REFILL_ZONES, In2 becomes connected with full land; after UNFILL_ZONES, reverts to none!
+    let target = view(&session).net_class_target_for_copper(&via_id.to_string()).unwrap().unwrap();
+    session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "layer": inner2,
+                "target": target,
+                "options": ZoneOptions::default(),
+                "points": [pt(17_000_000, 17_000_000), pt(23_000_000, 17_000_000), pt(23_000_000, 23_000_000), pt(17_000_000, 23_000_000)],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(layer_entry(&view(&session).inspect_vias()[0], inner2)["land"], json!("none"), "unfilled zone must not connect");
+
+    session.execute(REFILL_ZONES, &json!({})).unwrap();
+    let vias = view(&session).inspect_vias();
+    assert_eq!(layer_entry(&vias[0], inner2)["connected"], json!(true), "filled same-net zone on In2 should connect");
+    assert_eq!(layer_entry(&vias[0], inner2)["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+
+    session.execute(UNFILL_ZONES, &json!({})).unwrap();
+    let vias = view(&session).inspect_vias();
+    assert_eq!(layer_entry(&vias[0], inner2)["connected"], json!(false), "unfilled zone must disconnect immediately");
+    assert_eq!(layer_entry(&vias[0], inner2)["land"], json!("none"));
+}
+
+/// Through-hole pad `unconnected_inner` (`none` and custom `shape`) via `pcb.set_pad_properties`,
+/// plus footprint format 22 round-trip and strict gating.
+#[test]
+fn through_hole_pad_unconnected_inner_and_footprint_format_22() {
+    let mut session = super::tests::route_edit_fixture();
+    let [front, inner1, inner2, back] = four_copper(&session);
+
+    // Find the placed through-hole footprint and pad 1, preserving its pinned center/copper.
+    let fp_id = view(&session).footprints().next().unwrap().id;
+    let pad_center = view(&session).footprints().next().unwrap().pads.iter().find(|p| p.number == "1").unwrap().center;
+    let mut th_pad = view(&session).pad_properties(&fp_id, "1").unwrap().effective.clone();
+    th_pad.opposite_copper = None;
+    th_pad.process = None;
+    th_pad.rotation = 0;
+    th_pad.width_nm = 1_600_000;
+    th_pad.height_nm = 1_600_000;
+    th_pad.shape = PadShape::Circle;
+    th_pad.corner_radius_nm = 0;
+    th_pad.drill_nm = Some(800_000);
+    th_pad.pad_stack = Some(Box::new(PadStack { unconnected_inner: Some(UnconnectedInner::None), ..PadStack::default() }));
+    session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": th_pad, "expected_revision": session.revision()}))
+        .unwrap();
+
+    // Route a same-net track on In1 to pad 1; leave In2 empty.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": inner1,
+                "width_nm": 250_000,
+                "points": [pad_center, pt(pad_center.x_nm + 2_000_000, pad_center.y_nm)],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let in1_track = view(&session).tracks()[0].id;
+
+    // PadView::copper_land_on dynamically omits In2 while keeping Front, In1, Back.
+    let pad_view = |s: &Session| view(s).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap();
+    assert!(pad_view(&session).copper_land_on(front).is_some());
+    assert!(pad_view(&session).copper_land_on(inner1).is_some(), "connected In1 pad must retain land");
+    assert!(pad_view(&session).copper_land_on(inner2).is_none(), "unconnected In2 pad must omit land");
+    assert!(pad_view(&session).copper_land_on(back).is_some());
+
+    // Board inspection reports `resolved_lands` on the pad pin entry.
+    let inspected = session.inspect();
+    let fp_json = inspected["project"]["board"]["footprints"].as_array().unwrap().iter().find(|f| f["id"] == fp_id).unwrap();
+    let pin1 = fp_json["pins"].as_array().unwrap().iter().find(|p| p["pad"]["pad"] == "1").unwrap();
+    assert_eq!(layer_entry(pin1, inner1)["connected"], json!(true));
+    assert_ne!(layer_entry(pin1, inner1)["land"], json!("none"));
+    assert_eq!(layer_entry(pin1, inner2)["connected"], json!(false));
+    assert_eq!(layer_entry(pin1, inner2)["land"], json!("none"));
+
+    // Delete In1 track -> In1 pad land vanishes; undo -> restored!
+    session.apply(DELETE_TRACKS, &json!({"tracks": [in1_track], "expected_revision": session.revision()})).unwrap();
+    assert!(pad_view(&session).copper_land_on(inner1).is_none());
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(pad_view(&session).copper_land_on(inner1).is_some());
+
+    // Custom shape on unconnected inner layer: 1.1 mm circle on In2, 1.6 mm on In1.
+    let custom_pad = RectPad {
+        pad_stack: Some(Box::new(PadStack {
+            unconnected_inner: Some(UnconnectedInner::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry { width_nm: 1_100_000, height_nm: 1_100_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
+                    offset: pt(0, 0),
+                },
+            }),
+            ..PadStack::default()
+        })),
+        ..th_pad.clone()
+    };
+    session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": custom_pad, "expected_revision": session.revision()}))
+        .unwrap();
+    assert_eq!(pad_view(&session).copper_land_on(inner1).unwrap().size_nm.0, 1_600_000);
+    assert_eq!(pad_view(&session).copper_land_on(inner2).unwrap().size_nm.0, 1_100_000);
+
+    // Footprint format 22 strict gating: format 22 accepts unconnected_inner, format 21 refuses it,
+    // and format 22 without unconnected_inner is refused.
+    let mut def = FootprintDefinition {
+        format: UNCONNECTED_INNER_FOOTPRINT_FORMAT.into(),
+        library: "basic-components".into(),
+        id: "th-unconn".into(),
+        revision: 1,
+        name: "TH Unconnected Test".into(),
+        license: "MIT".into(),
+        source: Source { kind: "datasheet".into(), reference: "test-ref".into(), locator: "test-loc".into() },
+        pads: vec![th_pad],
+        non_plated_holes: Vec::new(),
+        graphics: Default::default(),
+        artwork: Vec::new(),
+        silkscreen: Vec::new(),
+        reference: None,
+        reference_offset: None,
+        orientation: None,
+        user_layers: Vec::new(),
+        layer_artwork: Vec::new(),
+        outline_cutouts: Vec::new(),
+        outline_segments: Vec::new(),
+        mechanical_slots: Vec::new(),
+        fields: Vec::new(),
+        process: None,
+        assets: Vec::new(),
+        imported_body_models: Vec::new(),
+        reference_images: Vec::new(),
+        net_ties: Vec::new(),
+        jumper_groups: Vec::new(),
+        rule_areas: Vec::new(),
+        assembly_label: None,
+    };
+    let encoded = serde_json::to_string(&def).unwrap();
+    let decoded: FootprintDefinition = serde_json::from_str(&encoded).unwrap();
+    decoded.validate().unwrap();
+
+    def.format = CURRENT_FOOTPRINT_FORMAT.into();
+    assert!(def.validate().unwrap_err().contains("pcbcraft-footprint/22"));
+
+    def.format = UNCONNECTED_INNER_FOOTPRINT_FORMAT.into();
+    def.pads[0].pad_stack = None;
+    assert!(def.validate().unwrap_err().contains("pcbcraft-footprint/22"));
+}
+
+/// Board format 70 and clipboard format 15 lazy activation, byte-for-byte round-trip, downgrade
+/// refusal, empty-upgrade refusal, and format revert when cleared.
+#[test]
+fn board_format_70_and_clipboard_format_15_round_trip_and_strict_gating() {
+    let mut session = four_layer_fixture();
+    let at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_inner": {"kind": "none"}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_id = view(&session).vias()[0].id;
+
+    let (saved, path, board) = save_board(&session);
+    assert_eq!(board["format"], UNCONNECTED_INNER_BOARD_FORMAT);
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    // Downgrading format 70 -> 69 or 68 with unconnected_inner must be refused.
+    let text = String::from_utf8(saved[&path].clone()).unwrap();
+    for older in [VIA_PADSTACK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, CURRENT_BOARD_FORMAT] {
+        let mut downgraded = saved.clone();
+        downgraded.insert(path.clone(), text.replacen(UNCONNECTED_INNER_BOARD_FORMAT, older, 1).into_bytes());
+        assert!(decode_documents(&downgraded).unwrap_err().contains("format 70"), "expected format 70 refusal for {older}");
+    }
+
+    // Clipboard format 15 round-trip and strict gating.
+    let copied = session.execute(COPY, &json!({"items": {"vias": [via_id]}, "expected_revision": session.revision()})).unwrap();
+    let clip_text = copied["clipboard"].as_str().unwrap().to_owned();
+    assert!(clip_text.contains("\"pcbcraft-clipboard/15\""), "clipboard with unconnected_inner must use format 15: {clip_text}");
+    let downgraded_clip = clip_text.replacen("pcbcraft-clipboard/15", "pcbcraft-clipboard/14", 1);
+    assert!(
+        session
+            .apply(PASTE, &json!({"text": downgraded_clip, "x_nm": 24_000_000, "y_nm": 20_000_000, "expected_revision": session.revision()}))
+            .is_err()
+    );
+
+    session.apply(PASTE, &json!({"text": clip_text, "x_nm": 24_000_000, "y_nm": 20_000_000, "expected_revision": session.revision()})).unwrap();
+    assert_eq!(view(&session).vias().len(), 2);
+    assert!(view(&session).vias().iter().all(crate::board::track::Via::has_unconnected_inner));
+
+    // Clearing unconnected_inner reverts board format to CURRENT_BOARD_FORMAT; format 70 without
+    // unconnected_inner is refused.
+    let all_vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
+    session.apply(SET_VIA_PAD_STACK, &json!({"vias": all_vias, "pad_stack": null, "expected_revision": session.revision()})).unwrap();
+    let (plain, path, board) = save_board(&session);
+    assert_eq!(board["format"], CURRENT_BOARD_FORMAT);
+    let plain_text = String::from_utf8(plain[&path].clone()).unwrap();
+    let mut raised = plain.clone();
+    raised.insert(path, plain_text.replacen(CURRENT_BOARD_FORMAT, UNCONNECTED_INNER_BOARD_FORMAT, 1).into_bytes());
+    assert!(decode_documents(&raised).unwrap_err().contains("format 70"));
+}
+
+/// Validation boundaries, refusals, dry-run, and single-step undo on `unconnected_inner`.
+#[test]
+fn validation_boundaries_refusals_and_dry_run() {
+    let mut session = four_layer_fixture();
+    let at = pt(20_000_000, 20_000_000);
+
+    // First invalid: unconnected_inner circle diameter_nm == drill_nm (300_000).
+    let err = session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_inner": {"kind": "circle", "diameter_nm": 300_000}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("drill"), "unexpected error: {err}");
+
+    // Unknown field or mismatched payload field in unconnected_inner is refused (both via and pad).
+    for bad_policy in [json!({"kind": "none", "extra": 1}), json!({"kind": "same", "diameter_nm": 400_000}), json!({"kind": "circle"})] {
+        assert!(
+            session
+                .apply(
+                    ADD_VIA,
+                    &json!({
+                        "at": at,
+                        "via_diameter_nm": 600_000,
+                        "via_drill_nm": 300_000,
+                        "pad_stack": {"unconnected_inner": bad_policy},
+                        "expected_revision": session.revision(),
+                    }),
+                )
+                .is_err()
+        );
+    }
+    assert!(serde_json::from_value::<UnconnectedInner>(json!({"kind": "none", "extra": 1})).is_err());
+    assert!(serde_json::from_value::<UnconnectedInner>(json!({"kind": "shape"})).is_err());
+
+    // Last valid: diameter_nm == drill_nm + 1 (300_001) is accepted.
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_inner": {"kind": "circle", "diameter_nm": 300_001}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_id = view(&session).vias()[0].id;
+
+    // Raising drill_nm to >= unconnected_inner diameter via SET_VIA_SIZE is refused.
+    assert!(
+        session
+            .apply(
+                SET_VIA_SIZE,
+                &json!({"vias": [via_id], "via_diameter_nm": 700_000, "via_drill_nm": 350_000, "expected_revision": session.revision()}),
+            )
+            .is_err()
+    );
+
+    // No-op stability: repeating identical pad_stack does not advance revision.
+    let rev_before = session.revision();
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({"vias": [via_id], "pad_stack": {"unconnected_inner": {"kind": "circle", "diameter_nm": 300_001}}, "expected_revision": rev_before}),
+        )
+        .unwrap();
+    assert_eq!(session.revision(), rev_before);
+
+    // Single undo step for SET_VIA_PAD_STACK.
+    session
+        .apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": {"unconnected_inner": {"kind": "none"}}, "expected_revision": rev_before}))
+        .unwrap();
+    assert_eq!(session.revision(), rev_before + 1);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(
+        view(&session).vias()[0].pad_stack.as_deref().and_then(|s| s.unconnected_inner),
+        Some(ViaUnconnectedInner::Circle { diameter_nm: 300_001 })
+    );
+
+    // SMD pad with unconnected_inner is refused even when center and copper match the pinned default.
+    let fp_id = view(&session).footprints().next().unwrap().id;
+    let mut bad_smd = view(&session).pad_properties(&fp_id, "1").unwrap().effective.clone();
+    bad_smd.process = None;
+    assert_eq!(bad_smd.copper, CopperBinding::ComponentSide);
+    bad_smd.pad_stack = Some(Box::new(PadStack { unconnected_inner: Some(UnconnectedInner::None), ..PadStack::default() }));
+    assert!(!bad_smd.valid(), "SMD pad with unconnected_inner must be rejected by RectPad::valid");
+    assert!(
+        session
+            .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": bad_smd, "expected_revision": session.revision()}))
+            .is_err()
+    );
+}

@@ -226,7 +226,8 @@ fn native_opposite_land_survives_offline_reopen_and_drills_once() {
     let tracks = [back_track.clone(), front_track.clone()];
     let lands = lands(board);
     let order = board.copper_order();
-    let (copper, _) = islands_with_arcs(CopperItems { lands: &lands, tracks: &tracks, vias: &[], arcs: &[], copper_order: &order }).unwrap();
+    let (copper, _) =
+        islands_with_arcs(CopperItems { lands: &lands, tracks: &tracks, vias: &[], arcs: &[], copper_order: &order, via_groups: None }).unwrap();
     assert_eq!(copper.pads[&(footprint.id.clone(), pad.number.clone())], copper.tracks[&back_track.id]);
     assert_ne!(copper.tracks[&front_track.id], copper.tracks[&back_track.id]);
 

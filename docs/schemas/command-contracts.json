@@ -3934,6 +3934,11 @@
                   },
                   {
                     "required": [
+                      "unconnected_inner"
+                    ]
+                  },
+                  {
+                    "required": [
                       "front_mask"
                     ]
                   },
@@ -4092,6 +4097,52 @@
                           "diameter_nm": {
                             "maximum": 10000000,
                             "minimum": 1,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "circle"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "diameter_nm"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "unconnected_inner": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "same"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "none"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "diameter_nm": {
+                            "maximum": 10000000,
+                            "minimum": 50001,
                             "type": "integer"
                           },
                           "kind": {
@@ -15436,6 +15487,11 @@
                   },
                   {
                     "required": [
+                      "unconnected_inner"
+                    ]
+                  },
+                  {
+                    "required": [
                       "front_mask"
                     ]
                   },
@@ -15594,6 +15650,52 @@
                           "diameter_nm": {
                             "maximum": 10000000,
                             "minimum": 1,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "circle"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "diameter_nm"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "unconnected_inner": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "same"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "none"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "diameter_nm": {
+                            "maximum": 10000000,
+                            "minimum": 50001,
                             "type": "integer"
                           },
                           "kind": {

@@ -30,6 +30,7 @@ const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/11";
 const FILLED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/12";
 const TEXT_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
 const VIA_PADSTACK_FORMAT: &str = "pcbcraft-clipboard/14";
+const UNCONNECTED_INNER_FORMAT: &str = "pcbcraft-clipboard/15";
 
 /// Select the board format for the ratings and hole definitions carried by its circuits.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
@@ -500,13 +501,17 @@ impl BoardFragment {
         let legacy = legacy_format(assigned, locked, envelope.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()));
         let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
+        let unconnected_inner = envelope.vias.iter().any(Via::has_unconnected_inner)
+            || envelope.footprints.iter().any(|fp| fp.pad_overrides.values().any(super::definition::RectPad::has_unconnected_inner));
         let via_padstack = envelope.vias.iter().any(Via::has_pad_stack);
-        if via_padstack != (envelope.format == VIA_PADSTACK_FORMAT)
-            || (!via_padstack && text != (envelope.format == TEXT_DRAWING_FORMAT))
-            || (!via_padstack && !text && filled != (envelope.format == FILLED_DRAWING_FORMAT))
+        if unconnected_inner != (envelope.format == UNCONNECTED_INNER_FORMAT)
+            || (!unconnected_inner && via_padstack != (envelope.format == VIA_PADSTACK_FORMAT))
+            || (!unconnected_inner && !via_padstack && text != (envelope.format == TEXT_DRAWING_FORMAT))
+            || (!unconnected_inner && !via_padstack && !text && filled != (envelope.format == FILLED_DRAWING_FORMAT))
             || (!matches!(
                 envelope.format.as_str(),
-                VIA_PADSTACK_FORMAT
+                UNCONNECTED_INNER_FORMAT
+                    | VIA_PADSTACK_FORMAT
                     | TEXT_DRAWING_FORMAT
                     | FILLED_DRAWING_FORMAT
                     | NPTH_FORMAT
@@ -670,7 +675,11 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if self.vias.iter().any(Via::has_pad_stack) {
+            format: if self.vias.iter().any(Via::has_unconnected_inner)
+                || self.footprints.iter().any(|fp| fp.pad_overrides.values().any(super::definition::RectPad::has_unconnected_inner))
+            {
+                UNCONNECTED_INNER_FORMAT
+            } else if self.vias.iter().any(Via::has_pad_stack) {
                 VIA_PADSTACK_FORMAT
             } else if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
                 TEXT_DRAWING_FORMAT

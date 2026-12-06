@@ -620,6 +620,12 @@ impl<'a> BoardView<'a> {
                     if pad.pad_stack.is_none() && pad.opposite_copper.is_none() {
                         return false;
                     }
+                    if let Some(super::padstack::UnconnectedInner::Shape { land }) =
+                        pad.pad_stack.as_ref().and_then(|stack| stack.unconnected_inner.as_ref())
+                        && land.place_on(pad.center, footprint).is_some_and(|placed| bounds_meet(placed.contour().bounds()))
+                    {
+                        return true;
+                    }
                     let layers = CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom);
                     resolve_pad_stack(footprint, pad, &layers)
                         .is_some_and(|stack| stack.copper.into_iter().filter_map(|(_, land)| land).any(|land| bounds_meet(land.contour().bounds())))
@@ -638,6 +644,12 @@ impl<'a> BoardView<'a> {
         self.project.board.placement(ordinal)
     }
 
+    /// Project all footprints with static pad-stack lands only (without dynamic `unconnected_inner`
+    /// resolution), used internally as the non-recursive base for per-layer connectivity checks.
+    pub(super) fn raw_footprints(self) -> impl Iterator<Item = FootprintView<'a>> {
+        self.project_footprints(self.project.board.footprints().iter(), false)
+    }
+
     /// Resolve only supplied placements against one immutable accepted-net index. Empty or
     /// entirely unknown selections do no index work; missing logical/history records are omitted.
     /// Share one accepted terminal index across all projected placements.
@@ -645,8 +657,24 @@ impl<'a> BoardView<'a> {
     where
         'a: 's,
     {
+        self.project_footprints(placements, true)
+    }
+
+    fn project_footprints<'s>(
+        self,
+        placements: impl Iterator<Item = &'a super::Footprint> + 's,
+        apply_inner_lands: bool,
+    ) -> impl Iterator<Item = FootprintView<'a>> + 's
+    where
+        'a: 's,
+    {
         let mut placements = placements.peekable();
         let accepted = placements.peek().and(self.project.board.baseline.as_ref()).map(|baseline| (baseline, baseline.terminal_net_index()));
+        let inner_resolution = (apply_inner_lands && placements.peek().is_some() && self.has_dynamic_pad_unconnected_inner())
+            .then(|| super::padstack::inner_lands::InnerLandResolution::for_board(self));
+        let inner_order = if inner_resolution.is_some() { self.copper_order() } else { Vec::new() };
+        let inner_layers: std::collections::BTreeSet<Uuid> =
+            if inner_order.len() > 2 { inner_order[1..inner_order.len() - 1].iter().copied().collect() } else { std::collections::BTreeSet::new() };
         placements.filter_map(move |footprint| {
             #[cfg(test)]
             super::PLACEMENT_GEOMETRY_VISITS.set(super::PLACEMENT_GEOMETRY_VISITS.get() + 1);
@@ -678,7 +706,7 @@ impl<'a> BoardView<'a> {
                         let copper = physical.map(|p| rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation));
                         let analytic = physical.and_then(|p| p.land().analytic_at(center, footprint.rotation, footprint.bottom));
                         let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
-                        let stack = physical
+                        let mut stack = physical
                             .and_then(|physical| {
                                 let membership = copper_layers.as_ref()?;
                                 let stack = resolve_pad_stack(footprint, physical, membership);
@@ -696,6 +724,23 @@ impl<'a> BoardView<'a> {
                                 with_derived_apertures(stack, footprint, physical, membership, process)
                             })
                             .map(Box::new);
+                        if let Some(resolution) = &inner_resolution
+                            && !inner_layers.is_empty()
+                            && physical.is_some_and(super::definition::RectPad::has_dynamic_unconnected_inner)
+                            && let Some(resolved_layers) = resolution.pad_layers(&format!("footprint-{}", footprint.id), pad.as_str())
+                        {
+                            let pad_stack = stack.get_or_insert_with(Default::default);
+                            for entry in resolved_layers {
+                                if !inner_layers.contains(&entry.layer) {
+                                    continue;
+                                }
+                                if let Some((_, slot)) = pad_stack.copper.iter_mut().find(|(id, _)| *id == entry.layer) {
+                                    *slot = entry.land.clone();
+                                } else {
+                                    pad_stack.copper.push((entry.layer, entry.land.clone()));
+                                }
+                            }
+                        }
                         let graph = || self.project.borrowed_electrical_connectivity();
                         let net_membership = pins
                             .get(pad.as_str())

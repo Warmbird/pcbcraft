@@ -195,8 +195,15 @@ fn visit_mask_over_copper(
     }
     if selection.visibility.vias {
         let order = board.copper_order();
+        let resolved_vias = (!order.is_empty()).then(|| board.resolve_all_via_copper_diameters_on(layer));
         for via in board.vias() {
-            let diameter = if via.has_pad_stack() && !order.is_empty() { via.copper_diameter_on(&order, layer) } else { Some(via.diameter_nm) };
+            let diameter = if let Some(resolved) = &resolved_vias
+                && via.has_pad_stack()
+            {
+                resolved.get(&via.id).copied().flatten()
+            } else {
+                Some(via.diameter_nm)
+            };
             if let Some(diameter) = diameter {
                 tint(Regions::circle(board1_xy(via.at), diameter)?)?;
             }

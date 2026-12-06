@@ -752,11 +752,14 @@ pub(super) fn copper_choices(
             })
             .map(|track| track.id)
     };
-    let copper_order = view.copper_order();
+    let via_diameters = view.resolve_all_via_display_diameters(active);
     view.vias()
         .iter()
         .rev()
-        .filter(move |via| kinds.via(via) && hit_via(pointer, camera, rect, via, &copper_order, active))
+        .filter(move |via| {
+            let diameter = via_diameters.get(&via.id).copied().unwrap_or(via.diameter_nm);
+            kinds.via(via) && hit_via_diameter(pointer, camera, rect, via, diameter)
+        })
         .map(|via| via.id)
         .chain(track_hits(true))
         .chain(track_hits(false))
@@ -922,22 +925,8 @@ fn hit(pointer: Pos2, camera: &Camera, rect: Rect, track: &Track) -> bool {
     pointer.distance(a + t * delta) <= (width_px(camera, rect, track.width_nm) / 2.).max(PICK_PX)
 }
 
-/// Effective 2D display and pick diameter for a via on the active copper layer.
-/// On an active copper layer with an omitted land, fall back to the plated drill barrel;
-/// when no copper layer is active, use the widest land across the stackup.
-fn via_display_diameter_nm(via: &Via, copper_order: &[Uuid], active: Option<Uuid>) -> i64 {
-    if !via.has_pad_stack() || copper_order.is_empty() {
-        return via.diameter_nm;
-    }
-    match active.and_then(|layer| via.conductive_diameter_on(copper_order, layer)) {
-        Some(diameter) => diameter,
-        None => via.max_copper_diameter_nm(copper_order),
-    }
-}
-
 /// Whether the pointer lies on a via's pad, with a minimum pick radius for small vias.
-fn hit_via(pointer: Pos2, camera: &Camera, rect: Rect, via: &Via, copper_order: &[Uuid], active: Option<Uuid>) -> bool {
-    let diameter = via_display_diameter_nm(via, copper_order, active);
+fn hit_via_diameter(pointer: Pos2, camera: &Camera, rect: Rect, via: &Via, diameter: i64) -> bool {
     camera.screen(via.at, rect).distance(pointer) <= (width_px(camera, rect, diameter) / 2.).max(PICK_PX)
 }
 
@@ -1945,7 +1934,7 @@ pub(super) fn paint(
             );
         }
     }
-    let copper_order = view.copper_order();
+    let via_diameters = view.resolve_all_via_display_diameters(active_layer);
     let centers: std::collections::BTreeMap<_, _> = visible_moves.iter().map(|m| (m.via, m.at)).collect();
     for item in view.vias() {
         let selected = state.selected.contains(&item.id);
@@ -1954,7 +1943,7 @@ pub(super) fn paint(
         let dimmed = drag_active && displaced.is_none() && !drag_via_contacts.contains(&(center.x_nm, center.y_nm));
         let emphasized = if drag_active { dimmed.then_some(false) } else { focus.map(|focus| focus.contains_copper(&item.id)) };
         let screen = camera.screen(center, rect);
-        let diameter = via_display_diameter_nm(item, &copper_order, active_layer);
+        let diameter = via_diameters.get(&item.id).copied().unwrap_or(item.diameter_nm);
         let radius = width_px(camera, rect, diameter) / 2.;
         let drill = width_px(camera, rect, item.drill_nm) / 2.;
         labels.cover_disc(screen, radius);
@@ -1998,8 +1987,7 @@ pub(super) fn paint_collisions(painter: &egui::Painter, rect: Rect, camera: &Cam
             }
         } else if let Ok(index) = vias.binary_search_by_key(&id, |via| via.id) {
             let via = &vias[index];
-            let copper_order = view.copper_order();
-            let diameter = via.max_copper_diameter_nm(&copper_order);
+            let diameter = view.via_max_copper_diameter_nm(via);
             pcbcraft_chrome::board::collision_via(
                 painter,
                 camera.screen(moved_vias.iter().find(|v| v.via == id).map_or(via.at, |v| v.at), rect),

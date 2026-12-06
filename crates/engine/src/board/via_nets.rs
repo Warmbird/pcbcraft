@@ -104,6 +104,8 @@ impl BoardView<'_> {
         }
         let membership = self.copper_presentation(false);
         let order = self.copper_order();
+        let inner_resolution =
+            (!vias.is_empty() && !order.is_empty()).then(|| super::padstack::inner_lands::InnerLandResolution::for_inspection(self));
         let pad_islands: BTreeSet<_> = membership.as_ref().map(|p| p.copper.pads.values().copied().collect()).unwrap_or_default();
         let net_ids =
             membership.as_ref().ok().filter(|p| !p.routed_members.is_empty()).map(|p| persistent_net_ids(self.project(), p)).unwrap_or_default();
@@ -150,12 +152,14 @@ impl BoardView<'_> {
                         "span": "through",
                         "plating": "plated",
                     });
-                    value["resolved_lands"] = json!(
-                        via.resolved_copper_lands(&order)
+                    value["resolved_lands"] = json!(match &inner_resolution {
+                        Some(resolution) => resolution
+                            .via_layers(via, &order)
                             .into_iter()
-                            .map(|(layer, diameter_nm)| json!({"layer": layer, "shape": "circle", "diameter_nm": diameter_nm}))
-                            .collect::<Vec<_>>()
-                    );
+                            .map(super::padstack::inner_lands::ResolvedViaLayer::inspect)
+                            .collect::<Vec<_>>(),
+                        None => Vec::new(),
+                    });
                     value["resolved_mask"] = json!({
                         "front": self.via_solder_mask_diameter_nm(via, super::setup::Side::Front).map(|diameter_nm| json!({"shape": "circle", "diameter_nm": diameter_nm})),
                         "back": self.via_solder_mask_diameter_nm(via, super::setup::Side::Back).map(|diameter_nm| json!({"shape": "circle", "diameter_nm": diameter_nm})),
@@ -309,7 +313,7 @@ pub(super) fn node_membership(
     vias: &[Via],
     memberships: &Memberships,
 ) -> Vec<Option<usize>> {
-    node_membership_with_arcs(project, super::track::CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[] }, memberships)
+    node_membership_with_arcs(project, super::track::CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[], via_groups: None }, memberships)
 }
 
 /// Resolve intrinsic net intent from schematic or board-owned assignments independently of contacts.

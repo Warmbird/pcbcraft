@@ -241,6 +241,16 @@ impl Via {
         self.pad_stack.is_some()
     }
 
+    /// Whether this via authors an `unconnected_inner` policy (requiring board format 70).
+    pub fn has_unconnected_inner(&self) -> bool {
+        self.pad_stack.as_deref().is_some_and(super::padstack::ViaPadStack::has_unconnected_inner)
+    }
+
+    /// Whether this via can dynamically suppress or reshape unconnected inner copper lands.
+    pub fn has_dynamic_unconnected_inner(&self) -> bool {
+        self.pad_stack.as_deref().is_some_and(super::padstack::ViaPadStack::has_dynamic_unconnected_inner)
+    }
+
     /// Resolve the copper land diameter on `layer` against front-to-back copper `order`.
     /// Returns `None` when `layer` is outside `order` or explicitly omitted on that layer.
     pub fn copper_diameter_on(&self, order: &[Uuid], layer: Uuid) -> Option<i64> {
@@ -422,6 +432,9 @@ pub(super) struct CopperItems<'a> {
     pub(super) vias: &'a [Via],
     pub(super) arcs: &'a [ArcTrack],
     pub(super) copper_order: &'a [Uuid],
+    /// Optional dynamically resolved conductive layer groups per via (aligned 1:1 with `vias`).
+    /// When `None`, each via uses its static `conductive_layer_groups(copper_order)`.
+    pub(super) via_groups: Option<&'a [super::padstack::inner_lands::ViaConductiveGroups]>,
 }
 
 /// Copper islands for one board snapshot: which pads, tracks, vias and arcs are joined by copper.
@@ -548,7 +561,15 @@ impl<'a> BoardView<'a> {
         let lands = lands(self);
         lands.iter().try_for_each(Land::validate_material)?;
         let order = self.copper_order();
-        let items = CopperItems { lands: &lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks(), copper_order: &order };
+        let via_groups = self.resolve_via_conductive_groups_if_dynamic();
+        let items = CopperItems {
+            lands: &lands,
+            tracks: self.tracks(),
+            vias: self.vias(),
+            arcs: self.arc_tracks(),
+            copper_order: &order,
+            via_groups: via_groups.as_deref(),
+        };
         Ok(islands_with_arcs(items)?.0)
     }
 
@@ -592,7 +613,8 @@ impl<'a> BoardView<'a> {
         let lands = lands(self);
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let order = self.copper_order();
-        let items = CopperItems { lands: &lands, tracks, vias, arcs, copper_order: &order };
+        let via_groups = self.resolve_via_conductive_groups_if_dynamic();
+        let items = CopperItems { lands: &lands, tracks, vias, arcs, copper_order: &order, via_groups: via_groups.as_deref() };
         let (copper, members) = match self.filled_zones() {
             Some(Ok(fill)) => (fill.copper.clone(), fill.members.clone()),
             _ => islands_with_arcs(items)?,
@@ -755,16 +777,19 @@ pub(super) fn pad_edit_loses_contact(before: BoardView<'_>, after: BoardView<'_>
     let old = groups(before);
     let new = groups(after);
     let order = before.copper_order();
-    let builder = |lands: &[Land]| {
+    let before_vias = before.resolve_via_conductive_groups_if_dynamic();
+    let after_vias = after.resolve_via_conductive_groups_if_dynamic();
+    let builder = |lands: &[Land], via_groups: Option<&[super::padstack::inner_lands::ViaConductiveGroups]>| {
         IslandBuilder::try_with_arcs(CopperItems {
             lands,
             tracks: before.tracks(),
             vias: before.vias(),
             arcs: before.arc_tracks(),
             copper_order: &order,
+            via_groups,
         })
     };
-    let (Ok(old_index), Ok(new_index)) = (builder(&old), builder(&new)) else { return true };
+    let (Ok(old_index), Ok(new_index)) = (builder(&old, before_vias.as_deref()), builder(&new, after_vias.as_deref())) else { return true };
     (0..old_index.shapes.len() - old.len()).any(|other| {
         (0..old.len()).any(|pad| old_index.routed_contact(other + old.len(), pad))
             && !(0..new.len()).any(|pad| new_index.routed_contact(other + new.len(), pad))
@@ -823,7 +848,7 @@ pub(super) fn loses_contact(before: BoardView<'_>, after: BoardView<'_>, copper:
 /// node indices, numbered in that order.
 #[cfg(test)]
 pub(super) fn islands(lands: &[Land], tracks: &[Track], vias: &[Via]) -> (Copper, Vec<Vec<usize>>) {
-    let items = CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[] };
+    let items = CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[], via_groups: None };
     build_islands(items, None).unwrap_or_default()
 }
 
@@ -908,7 +933,17 @@ thread_local! {
 /// Invalid arc geometry is an error, as it is for island building.
 pub(super) fn via_touches_copper(view: BoardView<'_>, via: &Via) -> Result<bool, String> {
     let order = view.copper_order();
-    let shape = CopperShape::via(via, &order);
+    let dynamic_groups = view.resolve_via_conductive_groups_if_dynamic();
+    let via_shape = |candidate: &Via| {
+        if let Some(groups) = &dynamic_groups
+            && let Some(pos) = view.vias().iter().position(|v| v.id == candidate.id)
+        {
+            CopperShape::via_with_groups(candidate, &order, Some(&groups[pos]))
+        } else {
+            CopperShape::via(candidate, &order)
+        }
+    };
+    let shape = via_shape(via);
     let reach = shape.bounds();
     let near = |b: [f64; 4]| b[0] <= reach[2] && b[2] >= reach[0] && b[1] <= reach[3] && b[3] >= reach[1];
     let segment = |a: Point, b: Point, half: f64, layer: Uuid| {
@@ -920,7 +955,7 @@ pub(super) fn via_touches_copper(view: BoardView<'_>, via: &Via) -> Result<bool,
             if v.id == via.id {
                 return false;
             }
-            let other = CopperShape::via(v, &order);
+            let other = via_shape(v);
             near(other.bounds()) && shape.touches_with_layers(None, &other, None)
         })
         || lands_from_footprints(view.footprints_meeting(reach)).iter().any(|land| {
@@ -951,17 +986,29 @@ impl CopperShape {
     /// Build a via's contact shape against `order`, staying on the fast `Linear` path whenever
     /// every copper layer shares one diameter.
     fn via(via: &Via, order: &[Uuid]) -> Self {
-        if via.pad_stack.is_none() || order.is_empty() {
-            return Self::Linear(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.));
-        }
-        let groups = via.conductive_layer_groups(order);
-        match groups.as_slice() {
+        Self::via_with_groups(via, order, None)
+    }
+
+    /// Build a via's contact shape from optional dynamically resolved conductive layer groups.
+    fn via_with_groups(via: &Via, order: &[Uuid], groups: Option<&[(i64, Vec<Uuid>)]>) -> Self {
+        let owned;
+        let slice = match groups {
+            Some(slice) => slice,
+            None => {
+                if via.pad_stack.is_none() || order.is_empty() {
+                    return Self::Linear(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.));
+                }
+                owned = via.conductive_layer_groups(order);
+                &owned
+            }
+        };
+        match slice {
             [] => Self::Linear(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)),
             [(diameter, _)] => Self::Linear(PadContour::capsule(via.at, via.at, *diameter as f64 / 2.)),
             _ => {
-                let max_radius = groups.iter().map(|(diameter, _)| *diameter).max().unwrap_or(via.diameter_nm) as f64 / 2.;
+                let max_radius = slice.iter().map(|(diameter, _)| *diameter).max().unwrap_or(via.diameter_nm) as f64 / 2.;
                 let contours =
-                    groups.into_iter().map(|(diameter, layers)| (PadContour::capsule(via.at, via.at, diameter as f64 / 2.), layers)).collect();
+                    slice.iter().map(|(diameter, layers)| (PadContour::capsule(via.at, via.at, *diameter as f64 / 2.), layers.clone())).collect();
                 Self::LayeredVia { at: via.at, max_radius, groups: contours }
             }
         }
@@ -1127,7 +1174,9 @@ impl IslandBuilder {
             .cloned()
             .map(CopperShape::Linear)
             .chain(items.tracks.iter().map(|t| CopperShape::Linear(PadContour::capsule(t.start, t.end, t.width_nm as f64 / 2.))))
-            .chain(items.vias.iter().map(|v| CopperShape::via(v, items.copper_order)))
+            .chain(items.vias.iter().enumerate().map(|(index, v)| {
+                CopperShape::via_with_groups(v, items.copper_order, items.via_groups.and_then(|g| g.get(index)).map(Vec::as_slice))
+            }))
             .chain(arc_geoms.iter().copied().map(CopperShape::Arc))
             .collect();
         let bounds: Vec<_> = shapes.iter().map(CopperShape::bounds).collect();
@@ -1384,7 +1433,7 @@ impl IslandBuilder {
 
     /// Canonicalize completed roots to the existing pad/track/via identity maps.
     pub(super) fn finish(self, lands: &[Land], tracks: &[Track], vias: &[Via]) -> (Copper, Vec<Vec<usize>>) {
-        self.finish_with_arcs(CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[] })
+        self.finish_with_arcs(CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[], via_groups: None })
     }
 
     /// Canonicalize completed roots to pad/track/via/arc identity maps.
@@ -1518,7 +1567,15 @@ pub(crate) fn short_for_copper_edit(
     };
     let lands = lands(view);
     let order = view.copper_order();
-    let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks(), copper_order: &order };
+    let via_groups = view.resolve_via_conductive_groups_if_dynamic();
+    let items = CopperItems {
+        lands: &lands,
+        tracks: view.tracks(),
+        vias: view.vias(),
+        arcs: view.arc_tracks(),
+        copper_order: &order,
+        via_groups: via_groups.as_deref(),
+    };
     let ties = (!footprints.is_empty() || items.vias.iter().any(|v| v.net_assignment.is_some())).then(|| DirectPadTies::capture(view));
     let (_, members) = build_islands(items, ties.as_ref())?;
     Ok(short_from_members_with_arcs(project, items, &members, added, footprints))
@@ -1534,7 +1591,7 @@ fn short_from_members(
     added: &BTreeSet<Uuid>,
     footprints: &BTreeSet<String>,
 ) -> Option<(String, String)> {
-    let items = CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[] };
+    let items = CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[], via_groups: None };
     short_from_members_with_arcs(project, items, members, added, footprints)
 }
 

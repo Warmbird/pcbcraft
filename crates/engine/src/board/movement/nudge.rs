@@ -168,6 +168,7 @@ impl TrackDrag {
     pub fn capture(view: crate::board::view::BoardView<'_>, selected: &BTreeSet<Uuid>, grabbed: Uuid) -> Result<Self, CommandError> {
         let tracks = view.tracks();
         let order = view.copper_order();
+        let resolved_vias = crate::board::padstack::inner_lands::InnerLandResolution::for_board(view);
         let lands: Vec<_> = crate::board::track::lands(view).into_iter().map(|land| (land.contour(), land.layers)).collect();
         let stationary = StationaryTracks::new(tracks, selected)?;
         let mut members: Vec<_> = tracks
@@ -179,7 +180,8 @@ impl TrackDrag {
                 let anchors = [t.start, t.end].map(|end| {
                     lands.iter().any(|(shape, layers)| layers.contains(&t.layer) && shape.overlaps_segment(end, end, t.width_nm as f64 / 2.))
                         || view.vias().iter().any(|via| {
-                            let diameter = via.conductive_diameter_on(&order, t.layer).unwrap_or(via.diameter_nm);
+                            let diameter =
+                                if order.is_empty() { via.diameter_nm } else { resolved_vias.via_conductive_diameter_on(via, &order, t.layer) };
                             let dx = i128::from(via.at.x_nm) - i128::from(end.x_nm);
                             let dy = i128::from(via.at.y_nm) - i128::from(end.y_nm);
                             4 * (dx * dx + dy * dy) <= i128::from(diameter + t.width_nm).pow(2)

@@ -468,6 +468,7 @@ impl BoardView<'_> {
             }
         }
         let order = self.copper_order();
+        let resolved_vias = super::padstack::inner_lands::InnerLandResolution::for_board(self);
         for via in self.vias() {
             let rules = context.map_or(rules, |context| context.limits_for(&via.id.to_string(), rules));
             if !(rules.min_via_drill_nm..=rules.max_via_drill_nm).contains(&via.drill_nm) {
@@ -485,7 +486,7 @@ impl BoardView<'_> {
                 });
             }
             let diameters: Vec<i64> = if via.has_pad_stack() && !order.is_empty() {
-                via.grouped_copper_lands(&order).into_iter().map(|(diameter, _)| diameter).collect()
+                resolved_vias.via_grouped_copper_lands(via, &order).into_iter().map(|(diameter, _)| diameter).collect()
             } else {
                 vec![via.diameter_nm]
             };
@@ -579,7 +580,8 @@ impl BoardView<'_> {
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let arc_geoms = arcs.iter().map(super::arc::geometry::ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
         let order = self.copper_order();
-        let items = super::track::CopperItems { lands: &lands, tracks, vias, arcs, copper_order: &order };
+        let via_groups = self.resolve_via_conductive_groups_if_dynamic();
+        let items = super::track::CopperItems { lands: &lands, tracks, vias, arcs, copper_order: &order, via_groups: via_groups.as_deref() };
         let (copper, members) = super::track::islands_with_arc_geoms(items, &arc_geoms);
         let members = super::track::with_logical_pad_contacts(&lands, &copper, members, &super::pad_groups::DirectPadTies::capture(self));
         let mut found = Findings::default();
@@ -661,7 +663,14 @@ impl BoardView<'_> {
             }
         }
         let order = self.copper_order();
-        let copper = super::track::CopperItems { lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks(), copper_order: &order };
+        let copper = super::track::CopperItems {
+            lands,
+            tracks: self.tracks(),
+            vias: self.vias(),
+            arcs: self.arc_tracks(),
+            copper_order: &order,
+            via_groups: None,
+        };
         self.collect_shorts(copper, members, &intent, |node| (items[node].name.clone(), items[node].at), found);
     }
 

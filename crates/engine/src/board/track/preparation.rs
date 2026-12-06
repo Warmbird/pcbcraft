@@ -677,7 +677,7 @@ impl CopperEditJob {
                         let via = &view.vias()[index];
                         let order = view.copper_order();
                         if via.has_pad_stack() && !order.is_empty() {
-                            for (diameter_nm, _) in via.grouped_copper_lands(&order) {
+                            for (diameter_nm, _) in view.via_grouped_copper_lands(via) {
                                 policy.via_sizes(Some(diameter_nm), Some(via.drill_nm))?;
                             }
                         } else {

@@ -393,12 +393,26 @@ impl Footprint {
 
     /// Report the placement, its pads and terminals, and `display_value`: the value text drawn
     /// on the board (see [`Self::display_value`]), so clients can check it without rendering.
+    #[cfg(test)]
     pub(crate) fn inspect(&self, project: &crate::Project) -> Value {
+        let resolved =
+            project.board_target().and_then(|target| project.board_view(target)).map(padstack::inner_lands::InnerLandResolution::for_inspection);
+        self.inspect_with_resolution(project, resolved.as_ref())
+    }
+
+    /// Shared placement inspection accepting a precomputed per-board inner-land resolution so
+    /// full-board inspection evaluates connectivity at most once.
+    pub(crate) fn inspect_with_resolution(
+        &self,
+        project: &crate::Project,
+        inner_resolution: Option<&padstack::inner_lands::InnerLandResolution>,
+    ) -> Value {
         let definition = project.board.definition_for(self);
         let pins = self.terminals_by_pad();
         let terminals = project.first_component_terminals(self.component);
         let unconnected: BTreeSet<_> = self.unconnected_pads.iter().map(String::as_str).collect();
-        let mut value = json!({"id":format!("footprint-{}",self.id),"board":project.board_target().map(|target|target.board),
+        let fp_id = format!("footprint-{}", self.id);
+        let mut value = json!({"id":&fp_id,"board":project.board_target().map(|target|target.board),
             "component":self.schematic_owner().map(|id| format!("component-{id}")),"definition":self.definition,"definition_revision":self.definition_revision,
             "x_nm":self.x_nm,"y_nm":self.y_nm,"rotation":self.rotation,"side":if self.bottom {"back"} else {"front"},"locked":self.locked,
             "pins":self.projected_pads(definition).map(|(pad, point, physical)| {
@@ -420,6 +434,14 @@ impl Footprint {
                         && let Some(stack) = view::resolve_pad_stack(self, physical, &layers)
                     {
                         record["copper_overrides"] = json!(stack.copper);
+                    }
+                    if let Some(resolved_layers) = inner_resolution.and_then(|res| res.pad_layers(&fp_id, pad.as_str())) {
+                        record["resolved_lands"] = json!(
+                            resolved_layers
+                                .iter()
+                                .map(padstack::inner_lands::ResolvedPadLayer::inspect)
+                                .collect::<Vec<_>>()
+                        );
                     }
                     if physical.pad_stack.is_some() || self.pad_overrides.contains_key(pad.as_str()) {
                         record["properties"] = json!(physical);

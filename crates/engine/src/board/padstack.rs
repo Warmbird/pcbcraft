@@ -1,5 +1,8 @@
 //! Copper lands and holes resolve independently against a physical stackup.
 
+pub(crate) mod inner_lands;
+pub use inner_lands::{ResolvedPadLayer, ResolvedViaLayer};
+
 use super::{
     definition::{CopperBinding, PadShape, rectangle},
     setup::BoardSetup,
@@ -94,14 +97,46 @@ pub struct ViaCopperOverride {
     pub feature: ViaLayerFeature,
 }
 
-/// Per-layer copper overrides and independent front/back solder-mask openings for a via.
-/// Unlisted copper layers inherit the via's default pad diameter. Absent mask faces remain
-/// tented (closed); an explicit `Circle` opens the solder mask on that face.
+/// Policy for inner copper layers of a via where no copper of the same net connects.
+/// Connected inner layers always retain their normal copper land; outer layers are unaffected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ViaUnconnectedInner {
+    Same,
+    None,
+    Circle { diameter_nm: i64 },
+}
+
+impl<'de> Deserialize<'de> for ViaUnconnectedInner {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            kind: String,
+            diameter_nm: Option<i64>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        match (raw.kind.as_str(), raw.diameter_nm) {
+            ("same", None) => Ok(Self::Same),
+            ("none", None) => Ok(Self::None),
+            ("circle", Some(diameter_nm)) => Ok(Self::Circle { diameter_nm }),
+            ("same" | "none", Some(_)) => Err(serde::de::Error::custom("`diameter_nm` is only valid when `kind` is \"circle\"")),
+            ("circle", None) => Err(serde::de::Error::missing_field("diameter_nm")),
+            (other, _) => Err(serde::de::Error::unknown_variant(other, &["same", "none", "circle"])),
+        }
+    }
+}
+
+/// Per-layer copper overrides, unconnected-inner policy, and independent front/back solder-mask
+/// openings for a via. Unlisted copper layers inherit the via's default pad diameter. Absent mask
+/// faces remain tented (closed); an explicit `Circle` opens the solder mask on that face.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViaPadStack {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copper: Vec<ViaCopperOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub unconnected_inner: Option<ViaUnconnectedInner>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub front_mask: Option<ViaLayerFeature>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
@@ -125,10 +160,24 @@ impl ViaPadStack {
                         ViaLayerFeature::Circle { diameter_nm } => diameter_nm > drill_nm && diameter_nm <= super::track::MAX_VIA_DIAMETER_NM,
                     }
             })
+            && self.unconnected_inner.is_none_or(|policy| match policy {
+                ViaUnconnectedInner::Same | ViaUnconnectedInner::None => true,
+                ViaUnconnectedInner::Circle { diameter_nm } => diameter_nm > drill_nm && diameter_nm <= super::track::MAX_VIA_DIAMETER_NM,
+            })
             && [self.front_mask, self.back_mask].into_iter().flatten().all(|feature| match feature {
                 ViaLayerFeature::Omitted => true,
                 ViaLayerFeature::Circle { diameter_nm } => (1..=super::track::MAX_VIA_DIAMETER_NM).contains(&diameter_nm),
             })
+    }
+
+    /// Whether this via pad stack authors an `unconnected_inner` policy (requiring board format 70).
+    pub fn has_unconnected_inner(&self) -> bool {
+        self.unconnected_inner.is_some()
+    }
+
+    /// Whether this via pad stack can change an unconnected inner layer's land dynamically.
+    pub fn has_dynamic_unconnected_inner(&self) -> bool {
+        matches!(self.unconnected_inner, Some(ViaUnconnectedInner::None | ViaUnconnectedInner::Circle { .. }))
     }
 
     /// Check that every authored copper selector resolves on `order` and at least one copper
@@ -238,6 +287,35 @@ pub(crate) fn via_pad_stack_schema(nullable: bool) -> serde_json::Value {
             }
         ]
     });
+    let unconnected_inner = serde_json::json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "kind": { "const": "same" } },
+                "required": ["kind"]
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "kind": { "const": "none" } },
+                "required": ["kind"]
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "kind": { "const": "circle" },
+                    "diameter_nm": {
+                        "type": "integer",
+                        "minimum": super::track::MIN_VIA_DRILL_NM + 1,
+                        "maximum": super::track::MAX_VIA_DIAMETER_NM
+                    }
+                },
+                "required": ["kind", "diameter_nm"]
+            }
+        ]
+    });
     let object = serde_json::json!({
         "type": "object",
         "additionalProperties": false,
@@ -255,11 +333,13 @@ pub(crate) fn via_pad_stack_schema(nullable: bool) -> serde_json::Value {
                     "required": ["layer", "feature"]
                 }
             },
+            "unconnected_inner": unconnected_inner,
             "front_mask": feature,
             "back_mask": feature
         },
         "anyOf": [
             { "required": ["copper"], "properties": { "copper": { "minItems": 1 } } },
+            { "required": ["unconnected_inner"] },
             { "required": ["front_mask"] },
             { "required": ["back_mask"] }
         ]
@@ -333,12 +413,44 @@ pub struct CopperOverride {
     pub feature: LayerFeature,
 }
 
-/// Independently specified process openings, expressed relative to mounting.
+/// Policy for inner copper layers of a plated through-hole pad where no same-net copper connects.
+/// Connected inner layers always keep their normal copper land; outer layers are unaffected.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UnconnectedInner {
+    Same,
+    None,
+    Shape { land: OffsetLand },
+}
+
+impl<'de> Deserialize<'de> for UnconnectedInner {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            kind: String,
+            land: Option<OffsetLand>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        match (raw.kind.as_str(), raw.land) {
+            ("same", None) => Ok(Self::Same),
+            ("none", None) => Ok(Self::None),
+            ("shape", Some(land)) => Ok(Self::Shape { land }),
+            ("same" | "none", Some(_)) => Err(serde::de::Error::custom("`land` is only valid when `kind` is \"shape\"")),
+            ("shape", None) => Err(serde::de::Error::missing_field("land")),
+            (other, _) => Err(serde::de::Error::unknown_variant(other, &["same", "none", "shape"])),
+        }
+    }
+}
+
+/// Independently specified process openings and per-layer copper overrides, relative to mounting.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PadStack {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copper: Vec<CopperOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub unconnected_inner: Option<UnconnectedInner>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub mounting_mask: Option<LayerFeature>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
@@ -371,12 +483,23 @@ fn present_openings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 }
 
 impl PadStack {
+    /// Whether this pad stack authors an `unconnected_inner` policy (requiring format 22 / board 70).
+    pub fn has_unconnected_inner(&self) -> bool {
+        self.unconnected_inner.is_some()
+    }
+
+    /// Whether this pad stack can change an unconnected inner layer's land dynamically.
+    pub fn has_dynamic_unconnected_inner(&self) -> bool {
+        matches!(self.unconnected_inner, Some(UnconnectedInner::None | UnconnectedInner::Shape { .. }))
+    }
+
     pub(super) fn has_analytic_lands(&self) -> bool {
         self.copper
             .iter()
             .map(|entry| &entry.feature)
             .chain([&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste].into_iter().flatten())
             .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.uses_analytic_material()))
+            || matches!(&self.unconnected_inner, Some(UnconnectedInner::Shape { land }) if land.geometry.shape.uses_analytic_material())
     }
 
     /// Whether any explicit copper or process feature needs polygon support.
@@ -386,6 +509,7 @@ impl PadStack {
             .map(|entry| &entry.feature)
             .chain([&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste].into_iter().flatten())
             .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.is_polygon()))
+            || matches!(&self.unconnected_inner, Some(UnconnectedInner::Shape { land }) if land.geometry.shape.is_polygon())
     }
 
     /// Whether any override needs the format-14 outline semantics.
@@ -395,6 +519,7 @@ impl PadStack {
             .map(|entry| &entry.feature)
             .chain([&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste].into_iter().flatten())
             .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.needs_concave_format()))
+            || matches!(&self.unconnected_inner, Some(UnconnectedInner::Shape { land }) if land.geometry.shape.needs_concave_format())
     }
 
     /// Transform the authored orientations and offset vectors around the pad's own center,
@@ -402,6 +527,10 @@ impl PadStack {
     pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
         let zero = Point { x_nm: 0, y_nm: 0 };
         let vector = crate::library_graphics::Transform { pivot: zero, offset: zero, ..transform };
+        let unconnected_land = match &mut self.unconnected_inner {
+            Some(UnconnectedInner::Shape { land }) => Some(land),
+            _ => None,
+        };
         let lands = self
             .copper
             .iter_mut()
@@ -415,6 +544,7 @@ impl PadStack {
                 LayerFeature::Shape { land } => Some(land),
                 LayerFeature::Omitted => None,
             })
+            .chain(unconnected_land)
             .chain(self.mounting_paste_openings.iter_mut())
             .chain(self.opposite_paste_openings.iter_mut());
         for land in lands {
@@ -528,6 +658,16 @@ impl PadStack {
                     && match &entry.feature {
                         LayerFeature::Shape { land } => land.geometry.continuous_copper(),
                         LayerFeature::Omitted => true,
+                    }
+            })
+            && self.unconnected_inner.as_ref().is_none_or(|policy| {
+                binding == CopperBinding::AllCopper
+                    && !slotted
+                    && match policy {
+                        UnconnectedInner::Same | UnconnectedInner::None => true,
+                        UnconnectedInner::Shape { land } => {
+                            !land.geometry.shape.has_paste_anchor_addback() && land.valid(center, drill) && land.geometry.continuous_copper()
+                        }
                     }
             })
             && [&self.mounting_mask, &self.opposite_mask].into_iter().flatten().all(|feature| feature.valid(center, None, false))
@@ -904,5 +1044,7 @@ impl crate::Session {
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod unconnected_tests;
 #[cfg(test)]
 mod via_tests;

@@ -37,10 +37,14 @@ pub(crate) const POLYGON_PAD_FORMAT: &str = "pcbcraft-footprint/10";
 pub(crate) const USER_ARTWORK_FORMAT: &str = "pcbcraft-footprint/14";
 /// Historical format 14 plus separate (windowed) paste openings on a pad face, which it requires.
 pub(crate) const WINDOWED_PASTE_FORMAT: &str = "pcbcraft-footprint/15";
-/// The sole write format: all earlier footprint features plus optional assembly label settings.
+/// The sole write format without unconnected-inner policies: all earlier footprint features plus
+/// optional assembly label settings.
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/21";
+/// Format 21 vocabulary plus `unconnected_inner` on a through-hole pad's `pad_stack`. Written
+/// only when a pad carries `unconnected_inner`, so definitions without it keep format 21.
+pub(crate) const UNCONNECTED_INNER_FOOTPRINT_FORMAT: &str = "pcbcraft-footprint/22";
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 11] = [
+pub(crate) const FORMATS: [&str; 12] = [
     LEGACY_FORMAT,
     NPTH_FORMAT,
     SLOT_FORMAT,
@@ -52,6 +56,7 @@ pub(crate) const FORMATS: [&str; 11] = [
     USER_ARTWORK_FORMAT,
     WINDOWED_PASTE_FORMAT,
     CURRENT_FORMAT,
+    UNCONNECTED_INNER_FOOTPRINT_FORMAT,
 ];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
@@ -673,6 +678,16 @@ impl RectPad {
         self.pad_stack.as_ref().is_some_and(|stack| stack.has_paste_openings())
     }
 
+    /// Whether this pad authors an `unconnected_inner` policy (requiring footprint format 22 or board format 70).
+    pub(crate) fn has_unconnected_inner(&self) -> bool {
+        self.pad_stack.as_deref().is_some_and(super::padstack::PadStack::has_unconnected_inner)
+    }
+
+    /// Whether this pad can change an unconnected inner layer's copper land dynamically.
+    pub(crate) fn has_dynamic_unconnected_inner(&self) -> bool {
+        self.pad_stack.as_deref().is_some_and(super::padstack::PadStack::has_dynamic_unconnected_inner)
+    }
+
     pub(crate) fn has_analytic_lands(&self) -> bool {
         self.shape.uses_analytic_material()
             || self.opposite_copper.as_ref().is_some_and(|land| land.shape.uses_analytic_material())
@@ -1052,7 +1067,14 @@ impl FootprintDefinition {
         if !FORMATS.contains(&self.format.as_str()) {
             return Err(format!("unsupported footprint format {}", self.format));
         }
-        if self.assembly_label.is_some() && self.format != CURRENT_FORMAT {
+        let has_unconnected_inner = self.pads.iter().any(RectPad::has_unconnected_inner);
+        if (self.format == UNCONNECTED_INNER_FOOTPRINT_FORMAT) != has_unconnected_inner {
+            return Err(format!(
+                "unconnected inner land policies require {UNCONNECTED_INNER_FOOTPRINT_FORMAT}, and {UNCONNECTED_INNER_FOOTPRINT_FORMAT} requires one"
+            ));
+        }
+        let is_current_family = matches!(self.format.as_str(), CURRENT_FORMAT | UNCONNECTED_INNER_FOOTPRINT_FORMAT);
+        if self.assembly_label.is_some() && !is_current_family {
             return Err("assembly label settings require footprint format 21".into());
         }
         let has_format_14_content = !self.user_layers.is_empty()
@@ -1075,7 +1097,7 @@ impl FootprintDefinition {
             || !self.mechanical_slots.is_empty();
         let has_paste_openings = self.pads.iter().any(RectPad::has_paste_openings);
         if (self.format == WINDOWED_PASTE_FORMAT && !has_paste_openings)
-            || (has_paste_openings && !matches!(self.format.as_str(), WINDOWED_PASTE_FORMAT | CURRENT_FORMAT))
+            || (has_paste_openings && self.format != WINDOWED_PASTE_FORMAT && !is_current_family)
         {
             return Err(format!(
                 "separate paste openings require {WINDOWED_PASTE_FORMAT} or {CURRENT_FORMAT}, and {WINDOWED_PASTE_FORMAT} requires a pad with separate paste openings"
@@ -1084,7 +1106,7 @@ impl FootprintDefinition {
         if matches!(self.format.as_str(), USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT) {
             return Ok(());
         }
-        if has_format_14_content && self.format != CURRENT_FORMAT {
+        if has_format_14_content && !is_current_family {
             return Err(format!(
                 "extended footprint artwork, concave pads, outline paths, slots, machining and process rules require {USER_ARTWORK_FORMAT} or {CURRENT_FORMAT}"
             ));
@@ -1094,13 +1116,13 @@ impl FootprintDefinition {
             // Historical polygon definitions also permit either representation of the other lands.
             return if has_polygon { Ok(()) } else { Err("footprint format does not match its polygon pad geometry".into()) };
         }
-        if has_polygon && self.format != CURRENT_FORMAT {
+        if has_polygon && !is_current_family {
             return Err("footprint format does not match its polygon pad geometry".into());
         }
         let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
         let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
         if (self.format == PADSTACK_FORMAT) != has_legacy_stack
-            || (has_layer_stack && !matches!(self.format.as_str(), LAYER_PADSTACK_FORMAT | CURRENT_FORMAT))
+            || (has_layer_stack && self.format != LAYER_PADSTACK_FORMAT && !is_current_family)
             || (self.format == LAYER_PADSTACK_FORMAT && !has_layer_stack)
         {
             return Err("footprint format does not match its authored pad stack".into());
@@ -1109,7 +1131,12 @@ impl FootprintDefinition {
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
                 return Err(format!("footprint format must be {ORIENTATION_FORMAT} or later for a definition with an orientation statement"));
             }
-            MIXED_HOLES_FORMAT | ORIENTATION_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT | CURRENT_FORMAT => true,
+            MIXED_HOLES_FORMAT
+            | ORIENTATION_FORMAT
+            | PADSTACK_FORMAT
+            | LAYER_PADSTACK_FORMAT
+            | CURRENT_FORMAT
+            | UNCONNECTED_INNER_FOOTPRINT_FORMAT => true,
             LEGACY_FORMAT => self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             NPTH_FORMAT => !self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             SLOT_FORMAT => self.has_plated_slots(),
@@ -1186,8 +1213,10 @@ impl FootprintDefinition {
                 && self.reference_images.is_empty()
                 && (self.layer_artwork.is_empty()
                     && !self.fields.iter().any(|field| field.visible && field.layer.is_some())
-                    && (!matches!(self.format.as_str(), ORIENTATION_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT | CURRENT_FORMAT)
-                        || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
+                    && (!matches!(
+                        self.format.as_str(),
+                        ORIENTATION_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT | CURRENT_FORMAT | UNCONNECTED_INNER_FOOTPRINT_FORMAT
+                    ) || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())
             || self.artwork.iter().any(|a| a.graphic.fill != crate::library_graphics::Fill::None || a.graphic.validate(MAX_OFFSET_NM).is_err())

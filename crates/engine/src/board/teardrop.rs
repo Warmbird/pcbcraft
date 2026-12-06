@@ -202,8 +202,7 @@ impl ViaTeardrop {
         } else {
             return Err(Error::NotCentered);
         };
-        let order = board.copper_order();
-        let diameter_nm = via.copper_diameter_on(&order, track.layer).ok_or(Error::NoTaper)?;
+        let diameter_nm = board.via_copper_diameter_on(via, track.layer).ok_or(Error::NoTaper)?;
         let (extension, width_cap) = self.parameters.for_via(diameter_nm);
         let vertices = tangent_quad(via.at, outer, diameter_nm, track.width_nm, extension, width_cap)?;
         Ok(StraightCopper { board: self.board, source: self.id, layer: track.layer, vertices })

@@ -280,11 +280,12 @@ pub(super) fn refuse_added_copper(view: BoardView<'_>, added: &BTreeSet<uuid::Uu
     }
     if !vias.is_empty() {
         let order = view.copper_order();
+        let resolved = super::padstack::inner_lands::InnerLandResolution::for_board(view);
         let copper: Vec<_> =
             view.layers().into_iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
         for via in vias {
             if via.has_pad_stack() && !order.is_empty() {
-                for (diameter, group_layers) in via.conductive_layer_groups(&order) {
+                for (diameter, group_layers) in resolved.via_conductive_layer_groups(via, &order) {
                     refuse(&Contour::segment(via.at, via.at, diameter)?, &group_layers, Restriction::Vias, "via")?;
                 }
             } else {
