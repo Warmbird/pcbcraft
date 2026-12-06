@@ -308,6 +308,11 @@ fn is_pair_job(body: &Value) -> bool {
     body["method"] == "engine.execute" && body["params"]["command"].as_str().is_some_and(nets::is_pair_edit)
 }
 
+/// Electrical rules checks run on a background worker so terminal indexing does not stall frames.
+fn is_erc_job(body: &Value) -> bool {
+    body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::erc::RUN
+}
+
 /// Refuse a pair edit's complete reply, the project inspection unless `inspect` is false, when it
 /// exceeds the live reply limit. The engine runs this check before publication, so a refusal
 /// leaves no edit, no Undo step and no observer notification.
@@ -324,7 +329,7 @@ fn check_pair_reply_size(reply: &Value) -> Result<(), Failure> {
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    is_design_check(body) || is_copper_job(body) || is_package_completion(body) || is_pair_job(body)
+    is_design_check(body) || is_copper_job(body) || is_package_completion(body) || is_pair_job(body) || is_erc_job(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -1141,7 +1146,7 @@ impl PcbApp {
 
     /// Recognize ERC runs so terminal indexing and rule evaluation run off the editor thread.
     pub(super) fn defer_erc(&self, body: &Value) -> bool {
-        body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::erc::RUN
+        is_erc_job(body)
     }
 
     /// Validate modal policy, protocol version, scope and parameters on the editor thread, then
@@ -1788,6 +1793,38 @@ mod tests {
         let other = json!({"method":"engine.execute","params":{"command":"project.rename","params":{"name":"x"}}});
         assert!(!is_deferred_job(&other));
         assert_eq!(waits.for_request(&other), waits.command);
+    }
+
+    /// Schematic ERC runs on a background worker, so the socket holds it for the deferred wait and
+    /// replies with a typed `cancelled` error if it expires.
+    #[test]
+    fn erc_runs_are_deferred_jobs() -> io::Result<()> {
+        let waits = Waits { command: Duration::from_millis(200), deferred: Duration::from_secs(1) };
+        let run = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::erc::RUN,"params":{}}});
+        assert!(is_erc_job(&run));
+        assert!(is_deferred_job(&run));
+        assert_eq!(waits.for_request(&run), waits.deferred);
+
+        let report = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::erc::REPORT,"params":{}}});
+        assert!(!is_erc_job(&report));
+        assert!(!is_deferred_job(&report));
+        assert_eq!(waits.for_request(&report), waits.command);
+
+        let wrong_method = json!({"method":"project.inspect","params":{"command":pcbcraft_engine::erc::RUN,"params":{}}});
+        assert!(!is_erc_job(&wrong_method));
+        assert!(!is_deferred_job(&wrong_method));
+        assert_eq!(waits.for_request(&wrong_method), waits.command);
+
+        let endpoint = LiveControl::start_with_waits(&egui::Context::default(), waits)?;
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, run, Duration::from_secs(10))?;
+        let request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let reply = client.receive(4096)?.expect("an expired live ERC request must get a typed reply");
+        assert_eq!(reply["code"], "cancelled");
+        assert_eq!(reply["details"]["wait_s"], 1);
+        assert!(reply["error"].as_str().unwrap().contains(pcbcraft_engine::erc::RUN));
+        assert!(request.expired());
+        assert!(!request.authority.grant_commit(request.deadline + Duration::from_secs(60)), "an expired ERC job must not publish");
+        Ok(())
     }
 
     /// An expired deferred job gets a typed `cancelled` reply; an expired ordinary request, which
