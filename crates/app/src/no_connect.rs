@@ -304,7 +304,8 @@ impl PcbApp {
         rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| {
             let label = "wire end".to_owned();
             let summary = row_summary(&label, None);
-            Row { removable: Some(Attachment::WireEnd(marker.target.clone())), label, summary, positions: vec![Navigation::from(&marker.appearance)] }
+            let removable = Some(Attachment::WireEnd(marker.target.clone()));
+            Row { removable, label, summary, positions: vec![Navigation::from(&marker.appearance)] }
         }));
     }
 

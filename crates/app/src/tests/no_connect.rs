@@ -1316,9 +1316,7 @@ fn erc_dialog_displays_and_navigates_power_net_warnings() {
     use pcbcraft_engine::{
         CONNECT_PINS,
         authoring::{Item, Kind as ItemKind, Primitive, Session as AuthoringSession, publishing::new_library},
-        erc,
-        library::sources,
-        schematic::ElectricalType,
+        erc, library::sources, schematic::ElectricalType,
     };
 
     let mut app = PcbApp::default();
@@ -1402,8 +1400,8 @@ fn erc_dialog_displays_and_navigates_power_net_warnings() {
     // Wiring a power_out pin onto +3V3 clears its warning on rerun, leaving only GND.
     {
         let app = h.state_mut();
-        let mut documents =
-            sources::Documents::from([("library.json".into(), new_library("erc-gui-power", "GUI power test", "MIT OR Apache-2.0").unwrap())]);
+        let manifest = new_library("erc-gui-power", "GUI power test", "MIT OR Apache-2.0").unwrap();
+        let mut documents = sources::Documents::from([("library.json".into(), manifest)]);
         let mut symbol = Item::new(ItemKind::Symbol).unwrap();
         symbol.id = "reg".into();
         symbol.name = "Regulator".into();
@@ -1414,7 +1412,8 @@ fn erc_dialog_displays_and_navigates_power_net_warnings() {
         *name = Some("VOUT".into());
         *electrical_type = ElectricalType::PowerOut;
         let editor = AuthoringSession::new(symbol, false).unwrap();
-        let prepared = app.session.execute(sources::PREPARE_PUBLICATION, &json!({"item":editor.snapshot().as_ref(),"documents":&documents})).unwrap();
+        let item = editor.snapshot();
+        let prepared = app.session.execute(sources::PREPARE_PUBLICATION, &json!({"item":item.as_ref(),"documents":&documents})).unwrap();
         documents.extend(serde_json::from_value::<sources::Documents>(prepared["documents"].clone()).unwrap());
         app.session.execute(sources::LOAD, &json!({"source":"erc-gui-power","documents":documents})).unwrap();
         let def = app.session.libraries().symbol("erc-gui-power", "reg", 1).unwrap();

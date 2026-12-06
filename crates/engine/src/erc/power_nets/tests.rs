@@ -56,8 +56,8 @@ fn place_power(session: &mut Session, id: &str, value: &str, x_nm: i64) {
 /// then place it on the schematic.
 fn publish_and_place(session: &mut Session, source: &str, symbol: Item, x_nm: i64) {
     let id = symbol.id.clone();
-    let mut documents =
-        sources::Documents::from([("library.json".into(), new_library(source, "Synthetic power nets", "MIT OR Apache-2.0").unwrap())]);
+    let manifest = new_library(source, "Synthetic power nets", "MIT OR Apache-2.0").unwrap();
+    let mut documents = sources::Documents::from([("library.json".into(), manifest)]);
     let editor = AuthoringSession::new(symbol, false).unwrap();
     let prepared = session.execute(sources::PREPARE_PUBLICATION, &json!({"item":editor.snapshot().as_ref(),"documents":&documents})).unwrap();
     documents.extend(serde_json::from_value::<sources::Documents>(prepared["documents"].clone()).unwrap());

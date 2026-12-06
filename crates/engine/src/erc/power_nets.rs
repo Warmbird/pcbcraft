@@ -242,7 +242,13 @@ impl Project {
         let part = self.components.get(&component)?;
         let pin = part.definition.pins().get(pin_index)?;
         let (name, _) = self.effective_pin(part, pin);
-        Some(Member { part: part.id(), reference: part.reference().to_owned(), terminal: pin.number.clone(), name: name.map(str::to_owned), appearances })
+        Some(Member {
+            part: part.id(),
+            reference: part.reference().to_owned(),
+            terminal: pin.number.clone(),
+            name: name.map(str::to_owned),
+            appearances,
+        })
     }
 }
 
