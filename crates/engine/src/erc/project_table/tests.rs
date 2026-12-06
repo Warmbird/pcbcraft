@@ -228,7 +228,7 @@ fn customizing_table_requires_current_project_storage() {
     for dry_run in [true, false] {
         let request = json!({"cell":"output:output","severity":"warning","dry_run":dry_run,"expected_revision":revision});
         let refused = session.execute(SET_PIN_CONFLICT, &request);
-        assert!(matches!(refused, Err(CommandError::InvalidParams(message)) if message == expected), "{refused:?}");
+        assert!(matches!(&refused, Err(CommandError::InvalidParams(message)) if message == expected), "{refused:?}");
         assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
         assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (revision, history.0, history.1));
     }
