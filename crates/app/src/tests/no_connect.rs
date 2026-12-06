@@ -1316,7 +1316,9 @@ fn erc_dialog_displays_and_navigates_power_net_warnings() {
     use pcbcraft_engine::{
         CONNECT_PINS,
         authoring::{Item, Kind as ItemKind, Primitive, Session as AuthoringSession, publishing::new_library},
-        erc, library::sources, schematic::ElectricalType,
+        erc,
+        library::sources,
+        schematic::ElectricalType,
     };
 
     let mut app = PcbApp::default();
