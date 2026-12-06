@@ -176,7 +176,7 @@ fn assembly_label_native_codec_round_trips_format_21() {
         downgraded["format"] = json!(format);
         assert_eq!(
             read_saved(&serde_json::to_vec(&downgraded).unwrap()).unwrap_err(),
-            "assembly label settings require footprint format 21",
+            "assembly label settings require footprint format 21 or 22",
             "{format}"
         );
     }
