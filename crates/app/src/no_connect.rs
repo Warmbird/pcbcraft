@@ -8,12 +8,47 @@ use pcbcraft_engine::{
     schematic::{Point, Shape, Terminal},
 };
 use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Arc;
 
-/// The ERC dialog remembers only the view that asked for it. Its findings are always the
-/// session's one ERC report, the same results MCP reads, so the two cannot disagree.
+/// Cached formatted rows for one immutable ERC report and project snapshot.
+struct CachedRows {
+    report: Arc<erc::Report>,
+    project: Option<Arc<Project>>,
+    rows: Vec<ErcRow>,
+}
+
+impl std::fmt::Debug for CachedRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedRows").field("revision", &self.report.revision).field("rows", &self.rows.len()).finish()
+    }
+}
+
+/// The ERC dialog remembers the view that asked for it and caches the formatted rows for the
+/// current report snapshot. Its findings are always the session's one ERC report, the same
+/// results MCP reads, so the two cannot disagree.
 #[derive(Debug)]
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
+    cached: Option<CachedRows>,
+    #[cfg(test)]
+    pub(super) row_builds: usize,
+}
+
+impl Inspection {
+    pub(super) fn new(source: ViewInput) -> Self {
+        Self {
+            source,
+            cached: None,
+            #[cfg(test)]
+            row_builds: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cached_rows(&self) -> bool {
+        self.cached.is_some()
+    }
 }
 
 /// Report navigation carries a sheet-local selection, independently of which marker kind owns it.
@@ -40,14 +75,15 @@ impl From<&WireAppearance> for Navigation {
 struct Row {
     target: Attachment,
     label: String,
+    summary: String,
     positions: Vec<Navigation>,
     issue: Option<&'static str>,
 }
 
 /// One row in the shared ERC dialog, covering no-connect and differential-pair findings.
-enum ErcRow<'a> {
+enum ErcRow {
     NoConnect(Row),
-    DifferentialPair { pair_name: &'a str, message: &'a str },
+    DifferentialPair { heading: String, message: String },
 }
 
 /// Non-blocking, cancellable ERC runner for the live editor.
@@ -312,32 +348,39 @@ fn rule_label(rule: &str) -> &'static str {
 impl PcbApp {
     /// Merge pin and wire-end report records without hiding either kind's addressed findings.
     fn no_connect_rows(&self, report: &Report) -> Vec<Row> {
+        let references: HashMap<String, &str> =
+            self.session.project().into_iter().flat_map(Project::components).map(|part| (part.id(), part.reference())).collect();
+        let row_summary = |label: &str, issue: Option<&'static str>| format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label));
         let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue| {
-            let name = self
-                .session
-                .project()
-                .and_then(|p| p.components().find(|part| part.id() == target.part))
-                .map_or(target.part.as_str(), |part| part.reference());
-            Row {
-                target: Attachment::Pin(target.clone()),
-                label: format!("{name} pin {}", target.terminal),
-                positions: appearances.iter().map(Navigation::from).collect(),
-                issue,
-            }
+            let name = references.get(target.part.as_str()).copied().unwrap_or(target.part.as_str());
+            let label = format!("{name} pin {}", target.terminal);
+            let summary = row_summary(&label, issue);
+            Row { target: Attachment::Pin(target.clone()), label, summary, positions: appearances.iter().map(Navigation::from).collect(), issue }
         };
-        let mut rows = report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))).collect::<Vec<_>>();
+        let mut rows = Vec::with_capacity(report.findings.len() + report.markers.len() + report.wire_findings.len() + report.wire_markers.len());
+        rows.extend(report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
         rows.extend(report.markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| pin_row(&marker.target, &marker.appearances, None)));
-        rows.extend(report.wire_findings.iter().map(|finding| Row {
-            target: Attachment::WireEnd(finding.target.clone()),
-            label: "wire end".into(),
-            positions: vec![Navigation::from(&finding.appearance)],
-            issue: Some(finding.rule),
+        rows.extend(report.wire_findings.iter().map(|finding| {
+            let label = "wire end".to_owned();
+            let summary = row_summary(&label, Some(finding.rule));
+            Row {
+                target: Attachment::WireEnd(finding.target.clone()),
+                label,
+                summary,
+                positions: vec![Navigation::from(&finding.appearance)],
+                issue: Some(finding.rule),
+            }
         }));
-        rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| Row {
-            target: Attachment::WireEnd(marker.target.clone()),
-            label: "wire end".into(),
-            positions: vec![Navigation::from(&marker.appearance)],
-            issue: None,
+        rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| {
+            let label = "wire end".to_owned();
+            let summary = row_summary(&label, None);
+            Row {
+                target: Attachment::WireEnd(marker.target.clone()),
+                label,
+                summary,
+                positions: vec![Navigation::from(&marker.appearance)],
+                issue: None,
+            }
         }));
         rows
     }
@@ -376,7 +419,7 @@ impl PcbApp {
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
         if self.start_erc() {
-            self.dialog = Dialog::NoConnects(Box::new(Inspection { source }));
+            self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
         }
     }
 
@@ -419,15 +462,16 @@ impl PcbApp {
     /// Shared modal chrome shows the session's ERC report. Rows and wording follow only the
     /// report's status, as MCP's `schematic.erc_report` does: a report from an older revision
     /// shows no rows and asks for a rerun. Show, Remove marker and Run again require current
-    /// sheet input from the source view or, failing that, the active view. The report stays visible
-    /// even when neither can supply sheet input. Navigation focuses the target host; nothing here
+    /// sheet input, preferring the source, then the active view, then another open schematic.
+    /// The report stays visible even with no sheet input. Navigation focuses the target host; nothing here
     /// edits the document except the explicit Remove marker action, an ordinary revision-checked edit.
     pub(super) fn no_connect_dialog(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>) {
         let input = self
             .views
             .view(inspection.source.view())
             .and_then(|view| view.sheet_input(&self.session))
-            .or_else(|| self.views.active.sheet_input(&self.session));
+            .or_else(|| self.views.active.sheet_input(&self.session))
+            .or_else(|| self.views.hosts.values().find_map(|host| host.layout.find_view(&mut |id| self.views.view(id)?.sheet_input(&self.session))));
         if let Some(source) = input {
             inspection.source = source;
         }
@@ -440,16 +484,39 @@ impl PcbApp {
         let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report.as_ref());
         let no_connect = current_report.and_then(|report| report.no_connect());
         let diff_pair = current_report.and_then(|report| report.differential_pair());
-        let mut rows =
-            no_connect.map(|report| self.no_connect_rows(report).into_iter().map(ErcRow::NoConnect).collect::<Vec<_>>()).unwrap_or_default();
-        if let Some(pairs) = diff_pair {
-            rows.extend(
-                pairs
-                    .findings
-                    .iter()
-                    .map(|finding| ErcRow::DifferentialPair { pair_name: finding.target.pair_name.as_str(), message: finding.message.as_str() }),
-            );
-        }
+        let snapshot = self.session.snapshot();
+        let rows: &[ErcRow] = match ran.as_ref().filter(|_| current) {
+            Some((ran_report, _)) => {
+                let hit = inspection.cached.as_ref().is_some_and(|cached| {
+                    Arc::ptr_eq(&cached.report, ran_report)
+                        && match (&cached.project, &snapshot) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                });
+                if !hit {
+                    let mut built: Vec<ErcRow> =
+                        no_connect.map(|report| self.no_connect_rows(report).into_iter().map(ErcRow::NoConnect).collect()).unwrap_or_default();
+                    if let Some(pairs) = diff_pair {
+                        built.extend(pairs.findings.iter().map(|finding| ErcRow::DifferentialPair {
+                            heading: format!("Differential pair {} · Error", finding.target.pair_name),
+                            message: finding.message.clone(),
+                        }));
+                    }
+                    inspection.cached = Some(CachedRows { report: Arc::clone(ran_report), project: snapshot.clone(), rows: built });
+                    #[cfg(test)]
+                    {
+                        inspection.row_builds += 1;
+                    }
+                }
+                inspection.cached.as_ref().map_or(&[], |cached| cached.rows.as_slice())
+            }
+            None => {
+                inspection.cached = None;
+                &[]
+            }
+        };
         let (mut navigate, mut remove, mut close, mut rerun, mut cancel) = (None::<Navigation>, None::<Attachment>, false, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             if pending {
@@ -503,9 +570,8 @@ impl PcbApp {
                     let revision = report_revision.unwrap_or_default();
                     for index in range {
                         match rows.get(index) {
-                            Some(ErcRow::NoConnect(Row { target, label, positions, issue })) => {
-                                let heading = format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label));
-                                ui.add(egui::Label::new(&heading).truncate()).on_hover_text(heading);
+                            Some(ErcRow::NoConnect(Row { target, label, summary, positions, issue })) => {
+                                ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
                                 ui.horizontal(|ui| {
                                     let show = input.is_some() && !positions.is_empty();
                                     if controls::named_button(
@@ -531,10 +597,9 @@ impl PcbApp {
                                     }
                                 });
                             }
-                            Some(ErcRow::DifferentialPair { pair_name, message }) => {
-                                let heading = format!("Differential pair {pair_name} · Error");
-                                ui.add(egui::Label::new(&heading).truncate()).on_hover_text(heading);
-                                ui.add(egui::Label::new(*message).truncate()).on_hover_text(*message);
+                            Some(ErcRow::DifferentialPair { heading, message }) => {
+                                ui.add(egui::Label::new(heading.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(heading.as_str());
+                                ui.add(egui::Label::new(message.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(message.as_str());
                             }
                             None => {}
                         }
