@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{CommandError, Session, net_classes::Property, schematic::Point};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
