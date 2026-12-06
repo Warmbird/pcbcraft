@@ -471,4 +471,92 @@ mod tests {
         assert_eq!(copper.contains([0, 0]).unwrap(), Some(false));
         assert_eq!(copper.contains([-500_000, 0]).unwrap(), Some(true));
     }
+
+    /// Per-layer via pad stacks render each copper layer at its resolved land diameter and emit
+    /// no copper mesh on layers where the land is omitted.
+    #[test]
+    fn per_layer_via_renders_outer_inner_and_omitted_lands_independently() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({"create_board": true})).unwrap();
+        session
+            .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &serde_json::json!({"copper_layers": 4, "expected_revision": session.revision()}))
+            .unwrap();
+        let outline_layer = session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .iter()
+            .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &serde_json::json!({
+                    "layer": outline_layer,
+                    "closed": true,
+                    "points": [
+                        {"x_nm": 0, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 20_000_000},
+                        {"x_nm": 0, "y_nm": 20_000_000}
+                    ],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::ADD_VIA,
+                &serde_json::json!({
+                    "at": {"x_nm": 10_000_000, "y_nm": 10_000_000},
+                    "via_diameter_nm": 600_000,
+                    "via_drill_nm": 300_000,
+                    "pad_stack": {
+                        "copper": [
+                            {"layer": {"side": "front"}, "feature": {"kind": "circle", "diameter_nm": 800_000}},
+                            {"layer": {"side": "inner", "index": 1}, "feature": {"kind": "circle", "diameter_nm": 500_000}},
+                            {"layer": {"side": "inner", "index": 2}, "feature": {"kind": "omitted"}}
+                        ]
+                    },
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+
+        let project = session.project().unwrap();
+        let board = project.boards().next().unwrap();
+        let order = board.copper_order();
+        assert_eq!(order.len(), 4);
+        let [front, inner1, inner2, back] = [order[0], order[1], order[2], order[3]];
+
+        let mut by_layer: BTreeMap<uuid::Uuid, Vec<[Vec3; 3]>> = BTreeMap::new();
+        visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, points| {
+            if let Some(layer) = layer {
+                by_layer.entry(layer).or_default().push(points);
+            }
+        })
+        .unwrap();
+
+        let covers = |layer: uuid::Uuid, x: f64, y: f64| -> bool {
+            by_layer.get(&layer).is_some_and(|tris| {
+                tris.iter().any(|[a, b, c]| {
+                    let s = |p: Vec3, q: Vec3| (x - q.x) * (p.y - q.y) - (p.x - q.x) * (y - q.y);
+                    let (d1, d2, d3) = (s(*a, *b), s(*b, *c), s(*c, *a));
+                    !(d1 < 0.0 || d2 < 0.0 || d3 < 0.0) || !(d1 > 0.0 || d2 > 0.0 || d3 > 0.0)
+                })
+            })
+        };
+
+        assert!(covers(front, 10.35, -10.0), "front 0.8 mm land should cover r=0.35 mm");
+        assert!(!covers(front, 10.45, -10.0), "front 0.8 mm land should not cover r=0.45 mm");
+        assert!(covers(inner1, 10.20, -10.0), "inner1 0.5 mm land should cover r=0.20 mm");
+        assert!(!covers(inner1, 10.30, -10.0), "inner1 0.5 mm land should not cover r=0.30 mm");
+        assert!(!by_layer.contains_key(&inner2), "omitted inner2 land should emit no copper triangles");
+        assert!(covers(back, 10.26, -10.0), "back inherited 0.6 mm land should cover r=0.26 mm");
+        assert!(!covers(back, 10.35, -10.0), "back inherited 0.6 mm land should not cover r=0.35 mm");
+    }
 }

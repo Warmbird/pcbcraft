@@ -1,5 +1,7 @@
 use super::*;
 
+mod via_tests;
+
 const CENTER: Point = Point { x_nm: 1_251_003, y_nm: -933_011 };
 const FRONT_LAND: LandGeometry =
     LandGeometry { width_nm: 1_500_000, height_nm: 1_500_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };

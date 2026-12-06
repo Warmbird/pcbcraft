@@ -409,4 +409,82 @@ mod tests {
         assert_eq!(clipped.contains([-1_250_000, 0]).unwrap(), Some(false));
         assert_eq!(clipped.contains([750_000, 0]).unwrap(), Some(true));
     }
+
+    /// Explicit via solder-mask openings cut only the requested mask side while tented sides stay covered.
+    #[test]
+    fn via_mask_openings_expose_only_requested_sides_while_tented_stays_covered() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({"create_board": true})).unwrap();
+        session
+            .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &serde_json::json!({"copper_layers": 2, "expected_revision": session.revision()}))
+            .unwrap();
+        let outline_layer = session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .iter()
+            .find(|l| l.purpose == LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &serde_json::json!({
+                    "layer": outline_layer,
+                    "closed": true,
+                    "points": [
+                        {"x_nm": 0, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 20_000_000},
+                        {"x_nm": 0, "y_nm": 20_000_000}
+                    ],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::ADD_VIA,
+                &serde_json::json!({
+                    "at": {"x_nm": 10_000_000, "y_nm": 10_000_000},
+                    "via_diameter_nm": 600_000,
+                    "via_drill_nm": 300_000,
+                    "pad_stack": {
+                        "front_mask": {"kind": "circle", "diameter_nm": 900_000},
+                        "back_mask": {"kind": "omitted"}
+                    },
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+
+        let project = session.project().unwrap();
+        let board = project.boards().next().unwrap();
+        let mask_top = board.layers().iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(Side::Front)).unwrap().id;
+        let mask_bottom = board.layers().iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(Side::Back)).unwrap().id;
+        let mut by_mask: std::collections::BTreeMap<uuid::Uuid, Vec<[Vec3; 3]>> = std::collections::BTreeMap::new();
+        visit_mask_and_silkscreen(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, |material, layer, points| {
+            if material == Material::Mask {
+                by_mask.entry(layer).or_default().push(points);
+            }
+        })
+        .unwrap();
+
+        let covers = |layer: uuid::Uuid, x: f64, y: f64| -> bool {
+            by_mask.get(&layer).is_some_and(|tris| {
+                tris.iter().any(|[a, b, c]| {
+                    let s = |p: Vec3, q: Vec3| (x - q.x) * (p.y - q.y) - (p.x - q.x) * (y - q.y);
+                    let (d1, d2, d3) = (s(*a, *b), s(*b, *c), s(*c, *a));
+                    !(d1 < 0.0 || d2 < 0.0 || d3 < 0.0) || !(d1 > 0.0 || d2 > 0.0 || d3 > 0.0)
+                })
+            })
+        };
+
+        assert!(!covers(mask_top, 10.30, -10.0), "front 0.9 mm via mask opening should leave r=0.30 mm exposed");
+        assert!(covers(mask_top, 10.60, -10.0), "front mask outside 0.9 mm opening should remain covered");
+        assert!(covers(mask_bottom, 10.30, -10.0), "tented back mask should still cover the via annular ring at r=0.30 mm");
+    }
 }
