@@ -222,6 +222,10 @@ impl ContinuationWalk {
     fn new(polarity: MemberPolarity, member: Uuid) -> Self {
         Self { polarity, member, current: member, path: Vec::new(), target: None }
     }
+
+    fn resolved(polarity: MemberPolarity, member: Uuid) -> Self {
+        Self { polarity, member, current: member, path: Vec::new(), target: Some(Some(member)) }
+    }
 }
 
 /// Resumable, bounded-batch differential-pair ERC evaluator over one immutable snapshot.
@@ -322,7 +326,12 @@ impl CheckState {
             for (side, net, status) in [(MemberPolarity::Positive, pair.positive, positive), (MemberPolarity::Negative, pair.negative, negative)] {
                 if pairs.len() >= 2 {
                     match status {
-                        PairMemberStatus::Active { .. } => self.record_shared_user(pair, side, net, net),
+                        PairMemberStatus::Active { .. } if self.continuations.is_empty() => {
+                            self.record_shared_user(pair, side, net, net);
+                        }
+                        PairMemberStatus::Active { .. } => {
+                            self.continuations.push_back(ContinuationWalk::resolved(side, net));
+                        }
                         PairMemberStatus::RetiredMerged | PairMemberStatus::RetiredResolution => {
                             self.continuations.push_back(ContinuationWalk::new(side, net));
                         }

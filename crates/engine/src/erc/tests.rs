@@ -1837,3 +1837,62 @@ fn shared_net_cold_reverse_chain_bounds_work_per_step_unit() {
         );
     }
 }
+
+/// Regression test: when pair A's retired `positive` (`RetiredMerged` or `RetiredResolution`)
+/// continues to pair A's own active `negative` while pair B also uses that net, canonical
+/// `(pair.id, polarity)` order (`A (positive), A (negative) and B (positive)`) is preserved in
+/// both `SharedNetFinding.pairs` and `SharedNetFinding.message` for sync and incremental ERC.
+#[test]
+fn shared_net_retired_positive_continuing_to_own_active_negative_preserves_canonical_order() {
+    for reason in [Retirement::Merged, Retirement::Resolution] {
+        let (mut s, usb, _, _) = usb_pair_fixture();
+        let b_n = add_net(&mut s, "B_N", 50_800_000);
+        let mut project = s.project().unwrap().clone();
+        let snapshot = crate::board::update::capture_source(&project).unwrap();
+        let template = project.net_registry.record(usb.positive).unwrap().clone();
+        let a_pos = Uuid::from_u128(99_101);
+        let b_pos = Uuid::from_u128(99_102);
+        let registry = Arc::make_mut(&mut project.net_registry);
+        let records = Arc::make_mut(&mut registry.records);
+        for (index, id) in [(0u32, a_pos), (1u32, b_pos)] {
+            records.push(Record {
+                id,
+                generated_number: Some(100 + index),
+                state: State::Retired { snapshot: snapshot.clone(), reason, successors: vec![usb.negative] },
+                ..template.clone()
+            });
+        }
+        records.sort_by_key(|record| record.id);
+        let pair_a = Pair { id: Uuid::from_u128(9401), positive: a_pos, negative: usb.negative, name: "A".into(), state: PairState::Active {} };
+        let pair_b = Pair { id: Uuid::from_u128(9402), positive: b_pos, negative: b_n, name: "B".into(), state: PairState::Active {} };
+        registry.pairs = Arc::new(vec![Arc::new(pair_a.clone()), Arc::new(pair_b.clone())]);
+        project.net_registry.validate_pairs().unwrap();
+
+        let mut job_session = Session::default();
+        job_session.open_snapshot(Arc::new(project));
+        let mut job = job_session.prepare_erc_job(&json!({})).unwrap();
+        let mut steps = 0usize;
+        while !job.step(1) {
+            steps += 1;
+            assert!(steps < 64);
+        }
+        let job_report = job.take_report().unwrap();
+        let sync_report = run(job_session.project().unwrap(), job_session.revision());
+        assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&sync_report).unwrap());
+
+        let dp = sync_report.differential_pair().unwrap();
+        assert_eq!(dp.findings.len(), 2);
+        assert_eq!(dp.shared_net_findings.len(), 1, "{dp:?}");
+        let finding = &dp.shared_net_findings[0];
+        assert_eq!((finding.net, finding.net_name.as_str()), (usb.negative, "USB_N"));
+        assert_eq!(
+            finding.pairs.iter().map(|m| (m.pair, m.pair_name.as_str(), m.polarity, m.member)).collect::<Vec<_>>(),
+            [
+                (pair_a.id, "A", MemberPolarity::Positive, a_pos),
+                (pair_a.id, "A", MemberPolarity::Negative, usb.negative),
+                (pair_b.id, "B", MemberPolarity::Positive, b_pos),
+            ]
+        );
+        assert_eq!(finding.message, "Net USB_N belongs to more than one differential pair: A (positive), A (negative) and B (positive).");
+    }
+}
