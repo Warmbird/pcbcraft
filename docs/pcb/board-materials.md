@@ -296,7 +296,7 @@ metal-base layouts.
 ## Persistence and limits
 
 Saves use the [current board formats](../formats/native-project-storage.md#current-board-records):
-`pcbcraft-board/59` (or `/60`–`/67` when rigid board records require them)
+`pcbcraft-board/59` (or `/60`–`/68` when rigid board records require them)
 for rigid stacks and `pcbcraft-board/75` for single-copper
 metal-base stacks. Both preserve materials, copper roles, thickness qualifiers,
 and thermal or insulation reports. Embedded material
