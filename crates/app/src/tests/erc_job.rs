@@ -4,18 +4,23 @@
 use super::*;
 use pcbcraft_engine::erc;
 
-/// Click a visible button in one frame, as a native click arrives, so an in-flight two-step
+/// Click a screen position in one frame, as a native click arrives, so an in-flight two-step
 /// incremental ERC job cannot finish during the harness's separate hover frame before press.
-fn step_click(h: &mut Harness<'_, PcbApp>, label: &str) {
-    let at = h.get_by_label(label).rect().center();
+fn step_click_at(h: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     h.input_mut().events.extend([egui::Event::PointerMoved(at), button(true), button(false)]);
     h.step();
 }
 
+/// Click a visible button in one frame, as a native click arrives, so an in-flight two-step
+/// incremental ERC job cannot finish during the harness's separate hover frame before press.
+fn step_click(h: &mut Harness<'_, PcbApp>, label: &str) {
+    step_click_at(h, h.get_by_label(label).rect().center());
+}
+
 /// A schematic of `parts` resistors on a grid, each with one pin wired to an open end, built
 /// through the shared commands: two findings per part.
-fn large_editor(parts: usize) -> Harness<'static, PcbApp> {
+fn large_app(parts: usize) -> PcbApp {
     let mut app = PcbApp::default();
     app.parts.open = false;
     app.properties_open = false;
@@ -29,7 +34,11 @@ fn large_editor(parts: usize) -> Harness<'static, PcbApp> {
         app.run(pcbcraft_engine::DRAW_WIRE, &json!({"from":pin.inspect(),"to":to,"bends":[],"expected_revision":app.session.revision()}));
         assert!(app.message.is_none(), "{:?}", app.message);
     }
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    app
+}
+
+fn large_editor(parts: usize) -> Harness<'static, PcbApp> {
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), large_app(parts));
     h.run();
     h
 }
@@ -140,4 +149,105 @@ fn escape_without_a_run_closes_and_keeps_the_report() {
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(Arc::ptr_eq(&kept, &h.state().session.erc_report().unwrap().0));
+}
+
+/// Escape on the dialog's opening sizing pass cancels the pending run without closing the dialog
+/// or clearing the cancel notice when egui replays the frame; the next Escape closes it.
+#[test]
+fn escape_on_opening_sizing_pass_cancels_without_closing() {
+    let mut h = large_editor(2);
+    h.state_mut().run_erc();
+    h.key_press(Key::Escape);
+    h.step();
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "Escape on a sizing pass cancels without closing");
+    assert_eq!(h.state().erc.pending(), None);
+    assert_eq!(h.state().erc.notice(), Some("Check canceled"));
+    h.get_by_label("Check canceled");
+
+    h.key_press(Key::Escape);
+    h.step();
+    assert!(matches!(h.state().dialog, Dialog::None), "second Escape closes the dialog");
+    assert_eq!(h.state().erc.notice(), None, "closing clears the cancel notice");
+}
+
+/// Reserving the status line keeps Close at a steady vertical position across reruns, and
+/// Close, header close, Escape, or a backdrop click on an externally discarded pass cancels once
+/// without closing the dialog or clearing "Check canceled".
+#[test]
+fn dismiss_on_discarded_pass_cancels_without_closing_and_keeps_height_steady() {
+    let discard_once = std::rc::Rc::new(std::cell::Cell::new(false));
+    let discard_flag = std::rc::Rc::clone(&discard_once);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(
+        move |ui, app: &mut PcbApp| {
+            if discard_flag.take() {
+                ui.ctx().request_discard("external widget layout pass");
+            }
+            app.frame(ui);
+        },
+        large_app(2),
+    );
+    h.run();
+
+    h.state_mut().run_erc();
+    settle_erc(&mut h);
+    let close_y = h.get_by_label("Close").rect().center().y;
+    let revision = h.state().session.revision();
+
+    // Starting a rerun keeps the Close button steady instead of shifting the modal height.
+    h.state_mut().run_erc();
+    h.step();
+    assert_eq!(h.state().erc.pending(), Some(revision));
+    assert!((h.get_by_label("Close").rect().center().y - close_y).abs() < 1.0, "status line height stays steady during rerun");
+
+    // Close click during a discarded pass cancels and keeps the dialog and notice.
+    discard_once.set(true);
+    step_click(&mut h, "Close");
+    assert!(!discard_once.get(), "test discard pass ran");
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "Close on discarded pass cancels instead of closing");
+    assert_eq!(h.state().erc.pending(), None);
+    assert_eq!(h.state().erc.notice(), Some("Check canceled"));
+    h.get_by_label("Check canceled");
+    assert!((h.get_by_label("Close").rect().center().y - close_y).abs() < 1.0, "status line height stays steady after cancel");
+
+    // Header close button during a discarded pass cancels and keeps the dialog and notice.
+    h.state_mut().run_erc();
+    h.step();
+    assert_eq!(h.state().erc.pending(), Some(revision));
+    discard_once.set(true);
+    step_click(&mut h, "Close Electrical rules check");
+    assert!(!discard_once.get(), "test discard pass ran");
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "header close on discarded pass cancels instead of closing");
+    assert_eq!(h.state().erc.pending(), None);
+    assert_eq!(h.state().erc.notice(), Some("Check canceled"));
+    h.get_by_label("Check canceled");
+
+    // Backdrop click during a discarded pass cancels and keeps the dialog and notice.
+    h.state_mut().run_erc();
+    h.step();
+    assert_eq!(h.state().erc.pending(), Some(revision));
+    discard_once.set(true);
+    step_click_at(&mut h, egui::pos2(10., 10.));
+    assert!(!discard_once.get(), "test discard pass ran");
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "backdrop click on discarded pass cancels instead of closing");
+    assert_eq!(h.state().erc.pending(), None);
+    assert_eq!(h.state().erc.notice(), Some("Check canceled"));
+    h.get_by_label("Check canceled");
+
+    // Escape during a discarded pass cancels and keeps the dialog and notice.
+    h.state_mut().run_erc();
+    h.step();
+    assert_eq!(h.state().erc.pending(), Some(revision));
+    discard_once.set(true);
+    h.key_press(Key::Escape);
+    h.step();
+    assert!(!discard_once.get(), "test discard pass ran");
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "Escape on discarded pass cancels instead of closing");
+    assert_eq!(h.state().erc.pending(), None);
+    assert_eq!(h.state().erc.notice(), Some("Check canceled"));
+    h.get_by_label("Check canceled");
+
+    // On a later frame with no run pending, Close closes the dialog and clears the notice.
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().erc.notice(), None);
 }

@@ -30,6 +30,7 @@ impl std::fmt::Debug for CachedRows {
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
     cached: Option<CachedRows>,
+    canceled_frame: Option<u64>,
     #[cfg(test)]
     pub(super) row_builds: usize,
 }
@@ -39,6 +40,7 @@ impl Inspection {
         Self {
             source,
             cached: None,
+            canceled_frame: None,
             #[cfg(test)]
             row_builds: 0,
         }
@@ -403,15 +405,20 @@ impl PcbApp {
             if ui.is_sizing_pass() {
                 ctx.request_discard("erc dialog sizing pass");
             }
-            if let Some(revision) = pending {
-                let progress = self.erc.progress();
-                ui.label(shell::dim(match progress {
-                    Some(p) => format!("Checking revision {revision} · {} {}/{}", p.stage, p.completed, p.total),
-                    None => format!("Checking revision {revision}"),
-                }));
-            } else if let Some(notice) = self.erc.notice() {
-                ui.label(shell::dim(notice));
-            }
+            // Reserve a steady status line so starting, canceling or finishing a run does not
+            // resize and re-center the modal under the pointer.
+            let status_height = ui.text_style_height(&egui::TextStyle::Body);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), status_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if let Some(revision) = pending {
+                    let progress = self.erc.progress();
+                    ui.label(shell::dim(match progress {
+                        Some(p) => format!("Checking revision {revision} · {} {}/{}", p.stage, p.completed, p.total),
+                        None => format!("Checking revision {revision}"),
+                    }));
+                } else if let Some(notice) = self.erc.notice() {
+                    ui.label(shell::dim(notice));
+                }
+            });
             match (&ran, report) {
                 (Some((ran, _)), Some(report)) => {
                     ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
@@ -472,25 +479,17 @@ impl PcbApp {
                 rerun = controls::named_button(ui, input.is_some() && pending.is_none(), "Run again", "erc_report:run_again").clicked();
                 close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
-            // Modal centering uses the previous pass's measured size; settle height changes
-            // (such as the checking status line appearing or clearing) in the same frame.
-            let height = ui.min_rect().height();
-            let height_id = ui.make_persistent_id("erc_dialog_height");
-            let previous = ui.data(|data| data.get_temp::<f32>(height_id));
-            ui.data_mut(|data| data.insert_temp(height_id, height));
-            if !ui.is_sizing_pass()
-                && !close
-                && !rerun
-                && navigate.is_none()
-                && remove.is_none()
-                && previous.is_some_and(|previous| (previous - height).abs() >= 1.0)
-            {
-                ctx.request_discard("erc dialog height changed");
-            }
         });
+        let frame = ctx.cumulative_frame_nr();
         if pending.is_some() && (close || closing) {
-            // The first Close or Escape stops the run; the dialog stays to say so.
+            // The first Close or Escape stops the run; the dialog stays to say so, even if egui
+            // replays this frame on a second pass.
             self.erc.cancel();
+            inspection.canceled_frame = Some(frame);
+            self.dialog = Dialog::NoConnects(inspection);
+            return;
+        }
+        if inspection.canceled_frame == Some(frame) {
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }
