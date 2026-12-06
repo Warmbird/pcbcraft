@@ -392,12 +392,6 @@ fn published_schemas_state_the_pad_and_terminal_limits() {
     assert_eq!(footprints["properties"]["artwork"]["maxItems"], MAX_ARTWORK);
     let slotted = read(include_str!("../../../../../docs/schemas/footprint-v5.schema.json"));
     assert_eq!(slotted["properties"]["pads"]["maxItems"], MAX_PADS);
-    let jumpered = read(include_str!("../../../../../docs/schemas/footprint-v18.schema.json"));
-    let oriented = read(include_str!("../../../../../docs/schemas/footprint-v7.schema.json"));
-    assert_eq!(jumpered["properties"]["pads"]["maxItems"], MAX_PADS);
-    assert_eq!(oriented["properties"]["pads"]["maxItems"], MAX_PADS);
-    assert_eq!(jumpered["properties"]["jumpers"]["items"]["properties"]["pads"]["maxItems"], MAX_PADS);
-    assert_eq!(jumpered["properties"]["jumpers"]["items"]["properties"]["group"]["maximum"], crate::board::definition::MAX_JUMPER_GROUP);
     for symbols in [
         include_str!("../../../../../docs/schemas/symbol-v1.schema.json"),
         include_str!("../../../../../docs/schemas/symbol-v2.schema.json"),

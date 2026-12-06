@@ -518,12 +518,11 @@ fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<d
     Ok(())
 }
 
-/// Footprint formats 8 (`opposite_copper`), 9 (`pad_stack`) and 18 (wire jumpers and either
-/// pad-stack style, never mixed) are accepted when their authored fields match the declared
-/// format, and refused when mismatched.
+/// Footprint formats 8 (`opposite_copper`) and 9 (`pad_stack`) are accepted when their
+/// authored pad-stack fields match the declared format, and refused when mismatched.
 #[test]
 fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::board::definition::{LAYER_PADSTACK_FORMAT, ORIENTATION_FORMAT, PADSTACK_FORMAT};
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, PADSTACK_FORMAT};
 
     let mut fixture = fixture();
     let catalog = Catalog::default();
@@ -542,10 +541,10 @@ fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn
     assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v8_docs}))?["findings"], json!([]));
 
     let mut v8_wrong = v8.clone();
-    v8_wrong["format"] = json!(ORIENTATION_FORMAT);
+    v8_wrong["format"] = json!(CURRENT_FORMAT);
     assert_eq!(
         Capture::from_documents(&edited(&fixture, |_| v8_wrong.to_string()), &catalog),
-        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: ORIENTATION_FORMAT.into() })
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: CURRENT_FORMAT.into() })
     );
     let mut v8_missing = v8.clone();
     v8_missing["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("opposite_copper");
@@ -566,42 +565,10 @@ fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn
         Capture::from_documents(&edited(&fixture, |_| v9_wrong.to_string()), &catalog),
         Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: PADSTACK_FORMAT.into() })
     );
-    let mut v9_missing = v9.clone();
+    let mut v9_missing = v9;
     v9_missing["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("pad_stack");
     assert_eq!(
         Capture::from_documents(&edited(&fixture, |_| v9_missing.to_string()), &catalog),
-        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
-    );
-
-    let mut v18 = v8;
-    v18["format"] = json!(CURRENT_FORMAT);
-    v18["jumpers"] = json!([{"group":1,"pads":["1","2"]}]);
-    let v18_docs = edited(&fixture, |_| v18.to_string());
-    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v18_docs}))?["findings"], json!([]));
-    for format in [ORIENTATION_FORMAT, PADSTACK_FORMAT] {
-        let mut wrong = v18.clone();
-        wrong["format"] = json!(format);
-        assert_eq!(
-            Capture::from_documents(&edited(&fixture, |_| wrong.to_string()), &catalog),
-            Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: format.into() })
-        );
-    }
-    let mut v18_mixed = v18;
-    v18_mixed["pads"][1]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
-    assert_eq!(
-        Capture::from_documents(&edited(&fixture, |_| v18_mixed.to_string()), &catalog),
-        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: CURRENT_FORMAT.into() })
-    );
-
-    let mut v18_layer = v9;
-    v18_layer["format"] = json!(CURRENT_FORMAT);
-    v18_layer["jumpers"] = json!([{"group":1,"pads":["1","2"]}]);
-    let v18_layer_docs = edited(&fixture, |_| v18_layer.to_string());
-    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v18_layer_docs}))?["findings"], json!([]));
-    let mut v18_layer_wrong = v18_layer;
-    v18_layer_wrong["format"] = json!(LAYER_PADSTACK_FORMAT);
-    assert_eq!(
-        Capture::from_documents(&edited(&fixture, |_| v18_layer_wrong.to_string()), &catalog),
         Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
     );
     Ok(())
@@ -646,107 +613,6 @@ fn transported_pad_number_spelling_is_checked_without_requiring_uniqueness() -> 
 
     let duplicate = edited(&fixture, |text| repeat_pad(text, 0, 2_000_000));
     let report = fixture.session.execute(CHECK, &json!({"documents":duplicate}))?;
-    let [finding] = report["findings"].as_array().ok_or("expected findings")?.as_slice() else {
-        return Err(format!("expected exactly one finding: {report}").into());
-    };
-    assert_eq!(finding["rule"], "pad.number.repeated");
-    assert_eq!(finding["subject"]["number"], "1");
-    assert_eq!(finding["measured"], json!({"value":2,"unit":"count"}));
-    assert_eq!(finding["occurrences"], json!([{"index":0,"ordinal":1},{"index":3,"ordinal":2}]));
-    Ok(())
-}
-
-/// Invalid jumper groups are rejected as malformed input, while valid jumpers still let
-/// repeated footprint pad numbers reach pad-duplicate findings.
-#[test]
-fn transported_jumper_groups_are_validated_without_blocking_pad_findings() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::board::definition::MAX_JUMPER_GROUP;
-    let mut fixture = fixture();
-    let catalog = Catalog::default();
-    let mut base: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    base["format"] = json!(CURRENT_FORMAT);
-
-    for group in [json!(1), json!(1.0), json!(MAX_JUMPER_GROUP), json!(f64::from(MAX_JUMPER_GROUP)), json!(1e2)] {
-        let mut valid = base.clone();
-        valid["jumpers"] = json!([{"group":group,"pads":["1","2"]}]);
-        let documents = edited(&fixture, |_| valid.to_string());
-        assert_eq!(fixture.session.execute(CHECK, &json!({"documents":documents}))?["findings"], json!([]), "{group}");
-    }
-
-    let bad_spelling = "jumper group must be a whole number from 1 through 1024";
-    let mut four_pads = base.clone();
-    let mut pad4 = four_pads["pads"][0].clone();
-    pad4["number"] = json!("4");
-    pad4["center"]["x_nm"] = json!(3_000_000);
-    four_pads["pads"].as_array_mut().ok_or("expected pads array")?.push(pad4);
-    let oversized_groups = Value::Array(vec![json!({"group":1,"pads":["1","2"]}); usize::from(MAX_JUMPER_GROUP) + 1]);
-    let oversized_pads = json!([{"group":1,"pads":vec!["1"; MAX_PADS + 1]}]);
-
-    let cases: [(&str, Value, Value, &str); 18] = [
-        ("group 0", base.clone(), json!([{"group":0,"pads":["1","2"]}]), "jumper group numbers run from 1 through 1024, not 0"),
-        ("group 0.0", base.clone(), json!([{"group":0.0,"pads":["1","2"]}]), "jumper group numbers run from 1 through 1024, not 0"),
-        ("group 1025", base.clone(), json!([{"group":1025,"pads":["1","2"]}]), "jumper group numbers run from 1 through 1024, not 1025"),
-        ("group 1025.0", base.clone(), json!([{"group":1025.0,"pads":["1","2"]}]), "jumper group numbers run from 1 through 1024, not 1025"),
-        ("group 65535", base.clone(), json!([{"group":65535,"pads":["1","2"]}]), "jumper group numbers run from 1 through 1024, not 65535"),
-        ("group -0.0", base.clone(), json!([{"group":-0.0,"pads":["1","2"]}]), bad_spelling),
-        ("group 1.5", base.clone(), json!([{"group":1.5,"pads":["1","2"]}]), bad_spelling),
-        ("group string", base.clone(), json!([{"group":"1","pads":["1","2"]}]), bad_spelling),
-        ("empty jumpers", base.clone(), json!([]), "a jumpers field lists at least one group"),
-        ("positional group", base.clone(), json!([[1, ["1", "2"]]]), "a jumper group object"),
-        ("zero pads", base.clone(), json!([{"group":1,"pads":[]}]), "jumper group 1 joins at least two pads"),
-        ("one pad", base.clone(), json!([{"group":1,"pads":["1"]}]), "jumper group 1 joins at least two pads"),
-        ("unknown pad", base.clone(), json!([{"group":1,"pads":["1","99"]}]), "jumper pad 99 is not a pad of this footprint"),
-        ("duplicate group", four_pads, json!([{"group":1,"pads":["1","2"]},{"group":1,"pads":["3","4"]}]), "jumper group 1 is listed more than once"),
-        ("repeated pad in group", base.clone(), json!([{"group":1,"pads":["1","1"]}]), "jumper pad 1 is listed more than once"),
-        (
-            "shared pad across groups",
-            base.clone(),
-            json!([{"group":1,"pads":["1","2"]},{"group":2,"pads":["2","3"]}]),
-            "jumper pad 2 is listed more than once",
-        ),
-        ("too many groups", base.clone(), oversized_groups, "a footprint has at most 1024 jumper groups"),
-        ("too many pads in group", base.clone(), oversized_pads, "a jumper group lists at most 1024 pads"),
-    ];
-    for (label, mut definition, jumpers, expected) in cases {
-        definition["jumpers"] = jumpers;
-        let documents = edited(&fixture, |_| definition.to_string());
-        let Err(CheckError::Malformed { file, reason }) = Capture::from_documents(&documents, &catalog) else {
-            return Err(format!("{label}: expected CheckError::Malformed").into());
-        };
-        assert_eq!(file, fixture.footprint_path, "{label}");
-        assert!(reason.contains(expected), "{label}: expected {expected:?}, got {reason:?}");
-        let Err(crate::CommandError::InvalidParams(message)) = fixture.session.execute(CHECK, &json!({"documents":documents})) else {
-            return Err(format!("{label}: expected InvalidParams from {CHECK}").into());
-        };
-        assert!(message.contains(expected), "{label}: expected {expected:?}, got {message:?}");
-    }
-
-    let mut no_pads = base.clone();
-    no_pads["pads"] = json!([]);
-    no_pads["jumpers"] = json!([{"group":1,"pads":["1","2"]}]);
-    let no_pads_docs = edited(&fixture, |_| no_pads.to_string());
-    let expected_missing = "jumper pad 1 is not a pad of this footprint";
-    assert_eq!(
-        Capture::from_documents(&no_pads_docs, &catalog),
-        Err(CheckError::Malformed { file: fixture.footprint_path.clone(), reason: expected_missing.into() })
-    );
-    assert_eq!(
-        fixture.session.execute(CHECK, &json!({"documents":no_pads_docs})),
-        Err(crate::CommandError::InvalidParams(format!("{}: {expected_missing}", fixture.footprint_path)))
-    );
-
-    let mut oversized_saved = base;
-    oversized_saved["jumpers"] = Value::Array(vec![json!({"group":1,"pads":["1","2"]}); usize::from(MAX_JUMPER_GROUP) + 1]);
-    let Err(saved_err) = crate::board::definition::read_saved(&serde_json::to_vec(&oversized_saved)?) else {
-        return Err("expected oversized jumpers to fail read_saved".into());
-    };
-    assert!(saved_err.contains("a footprint has at most 1024 jumper groups"), "{saved_err}");
-
-    let mut with_repeat: Value = serde_json::from_str(&repeat_pad(&fixture.documents[&fixture.footprint_path], 0, 2_000_000))?;
-    with_repeat["format"] = json!(CURRENT_FORMAT);
-    with_repeat["jumpers"] = json!([{"group":1,"pads":["1","2"]}]);
-    let repeated = edited(&fixture, |_| with_repeat.to_string());
-    let report = fixture.session.execute(CHECK, &json!({"documents":repeated}))?;
     let [finding] = report["findings"].as_array().ok_or("expected findings")?.as_slice() else {
         return Err(format!("expected exactly one finding: {report}").into());
     };
@@ -1308,7 +1174,7 @@ fn package_distinct_pad_limit_is_enforced_without_blocking_repeated_pads() {
 fn non_plated_holes_are_not_pad_occurrences() {
     let mut fixture = fixture();
     let editor = &mut fixture.footprint_editor;
-    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000 };
+    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     let item = editor.snapshot();
     let manifest = fixture.documents["library.json"].clone();

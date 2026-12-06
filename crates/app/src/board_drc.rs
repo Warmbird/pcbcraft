@@ -84,7 +84,9 @@ fn label(kind: Kind) -> &'static str {
         Kind::OutsideBoard => "Outside board",
         Kind::EdgeClearance => "Edge clearance",
         Kind::CourtyardOverlap => "Courtyard overlap",
-        Kind::JumperNets => "Jumper joins nets",
+        Kind::SilkscreenClearance => "Silkscreen clearance",
+        Kind::SilkscreenUnavailable => "Silkscreen check unavailable",
+        Kind::RuleArea => "Rule area",
     }
 }
 
@@ -310,70 +312,5 @@ mod tests {
         assert!(first.result.as_ref().unwrap().outdated);
         assert!(first.markers(Some(target)).is_empty());
         assert_eq!(first.notice.as_deref(), Some("Board changed; check discarded"));
-    }
-
-    /// A cross-net wire jumper surfaces through the DRC card with its label, marker and focus pads.
-    #[test]
-    fn jumper_nets_finding_shows_label_marker_and_focus_items() {
-        assert_eq!(label(Kind::JumperNets), "Jumper joins nets");
-        let pad = |number: &str, x_nm: i64| {
-            json!({"number":number,"center":{"x_nm":x_nm,"y_nm":0},"width_nm":600_000,"height_nm":600_000,
-                "rotation":0,"shape":"rectangle","copper":"component_side"})
-        };
-        let footprint = json!({
-            "format":"pcbcraft-footprint/18","library":"jumper-ui","id":"jumper-2","revision":1,
-            "name":"jumper-2","license":"MIT OR Apache-2.0",
-            "source":{"kind":"original","reference":"test fixture","locator":"board_drc jumper test"},
-            "pads":[pad("1", -2_500_000), pad("2", 2_500_000)],"graphics":[],
-            "jumpers":[{"group":1,"pads":["1","2"]}]
-        });
-        let manifest = json!({"format":pcbcraft_engine::library::LIBRARY_FORMAT,"id":"jumper-ui","name":"Jumper UI","license":"MIT OR Apache-2.0"});
-        let mut session = Session::default();
-        session.apply("project.new", &json!({"create_board":true})).unwrap();
-        session
-            .apply(
-                "library.load_source",
-                &json!({"source":"jumper-ui","documents":{"library.json":manifest.to_string(),"footprints/jumper-2.json":footprint.to_string()}}),
-            )
-            .unwrap();
-        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
-        let symbol = &session.project().unwrap().symbols()[0];
-        let (component, pins) = (symbol.component_id(), symbol.pins());
-        for (name, pin) in ["GND_A", "GND_B"].into_iter().zip(&pins) {
-            session
-                .apply(
-                    pcbcraft_engine::net_labels::ADD,
-                    &json!({"name":name,"style":"global","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":session.revision()}),
-                )
-                .unwrap();
-        }
-        session
-            .apply(
-                pcbcraft_engine::ASSIGN_FOOTPRINT,
-                &json!({"component":component,"library":"jumper-ui","definition":"jumper-2","definition_revision":1,
-                    "mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
-            )
-            .unwrap();
-        session
-            .apply(
-                pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
-                &json!({"component":component,"x_nm":10_000_000,"y_nm":10_000_000,"expected_revision":session.revision()}),
-            )
-            .unwrap();
-        let target = session.project().unwrap().board_target().unwrap();
-        let mut drc = Drc::default();
-        drc.run(&session, target).unwrap();
-        for _ in 0..100 {
-            drc.poll(&session, Some(target));
-        }
-        assert!(!drc.pending());
-        let report = &drc.result.as_ref().unwrap().report;
-        let index = report.violations.iter().position(|v| v.kind == Kind::JumperNets).unwrap();
-        let finding = &report.violations[index];
-        assert_eq!(report.counts.get(&Kind::JumperNets), Some(&1));
-        assert!(drc.markers(Some(target)).iter().any(|(at, _)| *at == finding.at));
-        let items = drc.finding_items(&session, target, index).unwrap();
-        assert_eq!(items.len(), 2);
-        assert!(items.iter().all(|item| item.starts_with("footprint-")));
     }
 }

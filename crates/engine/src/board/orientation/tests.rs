@@ -3,7 +3,7 @@ use crate::{
     PLACE_RESISTOR,
     board::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
-        definition::{CURRENT_FORMAT, LEGACY_FORMAT, MIXED_HOLES_FORMAT, NPTH_FORMAT, ORIENTATION_FORMAT, basic_components, read_saved, write_saved},
+        definition::{CURRENT_FORMAT, LEGACY_FORMAT, MIXED_HOLES_FORMAT, NPTH_FORMAT, basic_components, read_saved, write_saved},
     },
     library::sources::LOAD,
     persistence::{decode_documents, encode_documents, test_board_path},
@@ -25,7 +25,7 @@ fn orientation_marked(definition: &FootprintDefinition) -> bool {
 }
 
 /// A test package copied from a bundled footprint under a new library identity, with an
-/// optional orientation statement. Use the current format for a statement; without
+/// optional orientation statement. Only the current format 7 can carry a statement; without
 /// one the bundled package's historical format is kept.
 fn package(base: &str, id: &str, orientation: Option<Value>) -> Value {
     let mut definition = serde_json::to_value(basic_components(base).unwrap().as_ref()).unwrap();
@@ -314,12 +314,9 @@ fn legacy_silkscreen_rectangle_uses_gerber_fallback_width() {
     assert_eq!(found[0]["package"]["id"], "gerber-width");
 }
 
-/// Silkscreen counts only as the board prints it. A stroke lying wholly inside pad 1 is clipped
-/// away by pad clearance, so it cannot clear the warning; the same stroke beyond the clearance
-/// does. The board's own setting decides: a stroke just outside pad 1 is clipped by the default
-/// clearance and marks the part once a smaller clearance leaves part of it printed.
+/// Changing the clearance rule leaves the printed mark and its orientation cue intact.
 #[test]
-fn silkscreen_clipped_by_pad_clearance_does_not_clear_the_warning() {
+fn silkscreen_mark_remains_printed_when_pad_clearance_changes() {
     // Pad 1 spans x from -825 to -225 um and y from -300 to 300 um.
     let stroke = |id: &str, y1: i64, y2: i64| {
         let mut diode = package("resistor-0402", id, Some(json!({"polarized":true})));
@@ -328,7 +325,6 @@ fn silkscreen_clipped_by_pad_clearance_does_not_clear_the_warning() {
     };
     let mut s =
         fixture(&[stroke("inside-pad", -100_000, 100_000), stroke("near-pad", 320_000, 500_000), stroke("beyond-clearance", 700_000, 900_000)]);
-    // The board view prints the two bundled lines of each package, plus only the visible strokes.
     let printed = |s: &Session| -> Vec<usize> {
         let project = s.project().unwrap();
         let view = project.board_view(project.board_target().unwrap()).unwrap();
@@ -336,13 +332,12 @@ fn silkscreen_clipped_by_pad_clearance_does_not_clear_the_warning() {
             .map(|footprint| footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Silkscreen && !g.reference).count())
             .collect()
     };
-    let ids = |s: &mut Session| -> Vec<String> { findings(s).iter().map(|finding| finding["package"]["id"].as_str().unwrap().to_owned()).collect() };
-    assert_eq!(printed(&s), [2, 2, 3]);
-    assert_eq!(ids(&mut s), ["inside-pad", "near-pad"]);
+    assert_eq!(printed(&s), [3, 3, 3]);
+    assert!(findings(&mut s).is_empty());
     let style = Settings { pad_clearance_nm: 0, ..Settings::default() };
     s.apply(crate::SET_SILKSCREEN, &json!({"settings":style,"expected_revision":s.revision()})).unwrap();
-    assert_eq!(printed(&s), [2, 3, 3]);
-    assert_eq!(ids(&mut s), ["inside-pad"]);
+    assert_eq!(printed(&s), [3, 3, 3]);
+    assert!(findings(&mut s).is_empty());
 }
 
 /// A stated zero orientation, a silkscreen polarity mark or no polarity at all clears it.
@@ -527,8 +522,8 @@ fn orientation_reader() {
         ("/orientation", Value::Null, "expected an orientation object"),
         ("/orientation", json!([true, "1", "ipc-7351"]), "expected an orientation object"),
         ("/orientation", json!(true), "expected an orientation object"),
-        ("/format", json!(LEGACY_FORMAT), "for a definition with an orientation statement"),
-        ("/format", json!(NPTH_FORMAT), "for a definition with an orientation statement"),
+        ("/format", json!(LEGACY_FORMAT), "must be pcbcraft-footprint/7 for a definition with an orientation statement"),
+        ("/format", json!(NPTH_FORMAT), "must be pcbcraft-footprint/7 for a definition with an orientation statement"),
         ("/format", json!("pcbcraft-footprint/2"), "unsupported footprint format pcbcraft-footprint/2"),
     ] {
         let mut bad = good.clone();
@@ -545,30 +540,26 @@ fn orientation_reader() {
     refused(read_saved(missing.to_string().as_bytes()), "missing field `polarized`");
     let mut historical = good.clone();
     historical["format"] = json!(MIXED_HOLES_FORMAT);
-    refused(read_saved(historical.to_string().as_bytes()), "for a definition with an orientation statement");
-    historical["format"] = json!(ORIENTATION_FORMAT);
-    let parsed = read_saved(historical.to_string().as_bytes()).unwrap();
-    assert_eq!(serde_json::to_value(parsed.as_ref()).unwrap(), historical);
+    refused(read_saved(historical.to_string().as_bytes()), "must be pcbcraft-footprint/7 for a definition with an orientation statement");
 }
 
-/// Plain definitions in formats 7 and 18 round-trip as supplied; a new editor export uses
-/// the current format. A historical format 6 copy keeps its format through read, write
-/// and a pinned project save/reopen.
+/// Format 7 is the current write format with or without a statement: a plain format 7
+/// package reads and writes back exactly, and an editor export of it writes format 7 with
+/// no statement. A historical format 6 copy keeps its format through read, write and a
+/// pinned project save/reopen.
 #[test]
 fn plain_current_and_historical_mixed_hole_formats_round_trip() {
     let mut plain = package("resistor-0402", "plain-current", None);
-    for format in [ORIENTATION_FORMAT, CURRENT_FORMAT] {
-        plain["format"] = json!(format);
-        let parsed = read_saved(plain.to_string().as_bytes()).unwrap();
-        assert_eq!(parsed.format, format);
-        assert!(parsed.orientation.is_none());
-        let written: Value = serde_json::from_slice(&write_saved(&parsed).unwrap()).unwrap();
-        assert_eq!(written, plain, "round trip is exact");
-        let exported = crate::authoring::Item::edit_footprint(&parsed).unwrap().export_native().unwrap();
-        assert_eq!(exported["format"], json!(CURRENT_FORMAT));
-        assert!(exported.get("orientation").is_none());
-        assert!(read_saved(exported.to_string().as_bytes()).unwrap().orientation.is_none());
-    }
+    plain["format"] = json!("pcbcraft-footprint/7");
+    let parsed = read_saved(plain.to_string().as_bytes()).unwrap();
+    assert_eq!(parsed.format, CURRENT_FORMAT);
+    assert!(parsed.orientation.is_none());
+    let written: Value = serde_json::from_slice(&write_saved(&parsed).unwrap()).unwrap();
+    assert_eq!(written, plain, "round trip is exact");
+    let exported = crate::authoring::Item::edit_footprint(&parsed).unwrap().export_native().unwrap();
+    assert_eq!(exported["format"], json!("pcbcraft-footprint/7"));
+    assert!(exported.get("orientation").is_none());
+    assert!(read_saved(exported.to_string().as_bytes()).unwrap().orientation.is_none());
 
     let mut historical = plain.clone();
     historical["id"] = json!("plain-historical");
@@ -586,11 +577,11 @@ fn plain_current_and_historical_mixed_hole_formats_round_trip() {
     assert!(saved.get("orientation").is_none());
     assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), documents);
     let exported = crate::authoring::Item::edit_footprint(&parsed).unwrap().export_native().unwrap();
-    assert_eq!(exported["format"], json!(CURRENT_FORMAT));
+    assert_eq!(exported["format"], json!("pcbcraft-footprint/7"));
     assert_eq!(exported["non_plated_holes"], historical["non_plated_holes"]);
 }
 
-/// An oriented package with a circular non-plated hole keeps both features in the current format
+/// An oriented package with a circular non-plated hole is format 7 and keeps both features
 /// through read, write and a pinned project save/reopen; formats 1 and 4 refuse it.
 #[test]
 fn oriented_footprint_with_npth_round_trip() {
@@ -604,7 +595,7 @@ fn oriented_footprint_with_npth_round_trip() {
     for format in [LEGACY_FORMAT, NPTH_FORMAT] {
         let mut downgraded = mounted.clone();
         downgraded["format"] = json!(format);
-        refused(read_saved(downgraded.to_string().as_bytes()), "for a definition with an orientation statement");
+        refused(read_saved(downgraded.to_string().as_bytes()), "must be pcbcraft-footprint/7 for a definition with an orientation statement");
     }
     let s = fixture(&[mounted.clone()]);
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -616,7 +607,7 @@ fn oriented_footprint_with_npth_round_trip() {
 }
 
 #[test]
-fn oriented_footprint_preserves_plated_slots_and_fabrication_guard() {
+fn oriented_footprint_preserves_plated_slots() {
     let mut slotted = package("resistor-0402", "slotted-orientation", Some(json!({"polarized":true,"pin_1":"1"})));
     for pad in slotted["pads"].as_array_mut().unwrap() {
         pad["copper"] = json!("all_copper");
@@ -636,10 +627,9 @@ fn oriented_footprint_preserves_plated_slots_and_fabrication_guard() {
     assert_eq!(encode_documents(reopened.clone()).unwrap(), documents);
     let board = reopened.boards().next().unwrap();
     assert!(board.footprints().next().unwrap().pads.iter().all(|pad| pad.plated_slot.is_some()));
-    refused(board.fabrication(), "cannot yet machine plated slots");
 }
 
-/// A project pins the current-format copy and saves it again byte for byte; the editor declines to
+/// A project pins the format 7 copy and saves it again byte for byte; the editor declines to
 /// open it rather than drop the statement.
 #[test]
 fn pinned_copy_round_trip() {
