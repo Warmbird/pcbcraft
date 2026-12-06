@@ -3,7 +3,10 @@
 use super::{PIN_FABRICATION_PROFILE, SET_FABRICATION_PROFILE};
 use crate::{
     CommandError, Project, Session,
-    board::work::{Progress, Source},
+    board::{
+        relations::RelationStage,
+        work::{Progress, Source},
+    },
     persistence::DocumentsEncoder,
 };
 use serde_json::Value;
@@ -15,6 +18,7 @@ pub struct ProfileJob {
     command: &'static str,
     params: Value,
     defer_nets: bool,
+    relation_stage: RelationStage,
     pending: Option<(Arc<Project>, u64, DocumentsEncoder)>,
     result: Option<Result<PreparedProfile, CommandError>>,
 }
@@ -62,6 +66,7 @@ impl Session {
             command,
             params,
             defer_nets: self.defer_net_reconciliation,
+            relation_stage: self.relation_stage,
             pending: None,
             result: None,
         })
@@ -124,8 +129,14 @@ impl ProfileJob {
             let project = &self.source.snapshot;
             let candidate = if board { project.pin_candidate(&self.params)? } else { project.profile_candidate(&self.params)? };
             if let Some(candidate) = candidate {
-                let (candidate, highest) =
-                    Session::prepare_with_board_preflight(Some(project), self.defer_nets, candidate, Project::reconcile_nets, |_| Ok(()))?;
+                let (candidate, highest) = Session::prepare_profile_from_snapshot(
+                    Some(project),
+                    self.source.revision(),
+                    self.defer_nets,
+                    self.relation_stage,
+                    candidate,
+                    Project::reconcile_nets,
+                )?;
                 let candidate = Project::with_allocation_watermark(Arc::new(candidate), project.numeric_id_high_water);
                 self.pending = Some((candidate.clone(), highest, DocumentsEncoder::new(candidate)));
                 return Ok(None);
