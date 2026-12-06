@@ -330,7 +330,7 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 refresh = controls::button(ui, "Refresh").clicked();
-                close = controls::button(ui, "Close").clicked();
+                close = controls::named_button(ui, true, "Close", crate::dialog_target!("project_lifecycle", "close")).clicked();
             });
         });
         if dismissed || close {
@@ -388,9 +388,9 @@ mod tests {
     use super::*;
     use crate::{
         parts_browser::Placement,
-        tests::{click, click_canvas_at, harness},
+        tests::{click, click_canvas_at, harness, queue_click},
     };
-    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::kittest::Queryable;
     use pcbcraft_engine::{
         authoring::{
             Item, Kind,
@@ -458,7 +458,8 @@ mod tests {
 
     fn open(h: &mut egui_kittest::Harness<'_, PcbApp>) {
         click(h, "File");
-        click(h, "Project Lifecycle…");
+        queue_click(h, "Project Lifecycle…");
+        h.step();
     }
 
     fn finish(h: &mut egui_kittest::Harness<'_, PcbApp>) {
@@ -468,7 +469,7 @@ mod tests {
                 h.run();
                 return;
             }
-            h.run();
+            h.step();
         }
         panic!("bounded lifecycle job did not complete");
     }
@@ -496,7 +497,8 @@ mod tests {
             finish(h);
             inspect(h);
             click(h, "Warn when placing: Obsolete (obsolete)");
-            click(h, "Adopt assertion and placement policy");
+            queue_click(h, "Adopt assertion and placement policy");
+            h.step();
             finish(h);
         };
         focus_assertion(&mut h);
@@ -527,6 +529,7 @@ mod tests {
         click(&mut h, "PCB Layout");
         h.get_by_label("PCB canvas");
         assert!(h.query_by_label(notice.as_str()).is_none());
+        click(&mut h, "Analyze");
         click(&mut h, "Measure distance");
         h.get_by_label("Measure · Click a start point, then an end point · Esc clears");
         assert!(h.query_by_label(notice.as_str()).is_none());
@@ -628,9 +631,10 @@ mod tests {
         assert!(view(&h).warnings.is_empty());
         assert!(view(&h).report_visits <= REPORT_ROWS_PER_FRAME);
         let visits = view(&h).report_visits;
-        h.run();
+        h.step();
         assert_eq!(view(&h).report_visits, visits + REPORT_ROWS_PER_FRAME);
-        click(&mut h, "Refresh");
+        queue_click(&mut h, "Refresh");
+        h.step();
         assert!(view(&h).report_visits <= REPORT_ROWS_PER_FRAME);
         assert!(view(&h).warnings.is_empty());
         let snapshot = h.state().session.snapshot().unwrap();
@@ -651,14 +655,15 @@ mod tests {
             // checkbox path is exercised separately in the four-state editor test.
             let Dialog::ProjectLifecycle(open_view) = &mut h.state_mut().dialog else { panic!("expected lifecycle dialog") };
             open_view.draft.as_mut().unwrap().policy.as_mut().unwrap().states[63].on_place = OnPlace::Allow;
-            click(h, "Adopt assertion and placement policy");
+            queue_click(h, "Adopt assertion and placement policy");
+            h.step();
             assert!(matches!(&view(h).pending, Some(Pending::Adopt(_))));
             assert!(view(h).adoption_steps <= 1);
         };
         change_policy(&mut h);
         assert_eq!(h.state().session.revision(), revision);
         assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
-        h.run();
+        h.step();
         assert!(matches!(&view(&h).pending, Some(Pending::Adopt(_))));
         click(&mut h, "Close");
         h.run();
@@ -676,7 +681,8 @@ mod tests {
         assert!(view(&h).pending.is_none());
         assert!(view(&h).error.as_deref().is_some_and(|e| e.contains("discarded")));
         assert!(Arc::ptr_eq(&renamed, &h.state().session.snapshot().unwrap()));
-        click(&mut h, "Refresh");
+        queue_click(&mut h, "Refresh");
+        h.step();
         finish(&mut h);
         change_policy(&mut h);
         finish(&mut h);
@@ -936,7 +942,8 @@ mod tests {
             click(h, "Inspect");
             let Dialog::ProjectLifecycle(open_view) = &mut h.state_mut().dialog else { panic!("lifecycle dialog did not open") };
             open_view.draft.as_mut().unwrap().policy.as_mut().unwrap().states[63].on_place = OnPlace::Warn;
-            click(h, "Adopt assertion and placement policy");
+            queue_click(h, "Adopt assertion and placement policy");
+            h.step();
             assert!(matches!(&view(h).pending, Some(Pending::Adopt(_))));
         };
 

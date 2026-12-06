@@ -206,10 +206,11 @@ fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
     assert_eq!(inspection["revision"], opening + 1);
     assert_eq!(inspection["assessments"][0]["assertion"], json!(assertion));
 
+    let loaded = editor.session.libraries().symbol(&symbol.library, &symbol.id, symbol.revision()).unwrap();
     let mut place = command(
         PLACE_SYMBOL,
-        json!({"library":symbol.library,"definition":symbol.id,"definition_revision":symbol.revision(),
-        "definition_digest":symbol_digest(&symbol).unwrap(),"x_nm":0,"y_nm":0,"expected_revision":editor.session.revision()}),
+        json!({"library":loaded.library,"definition":loaded.id,"definition_revision":loaded.revision(),
+        "definition_digest":symbol_digest(&loaded).unwrap(),"x_nm":0,"y_nm":0,"expected_revision":editor.session.revision()}),
     );
     place["inspect"] = json!(true);
     let reply = execute_both(&mut headless, &mut editor, place.clone());
