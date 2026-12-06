@@ -2502,10 +2502,10 @@ impl DocumentsEncoder {
                 36 => {
                     let p = &self.project;
                     if self.profile_validation.step(&p.assembly_profiles, &p.board.assembly_profiles)? {
-                        self.phase = 42;
+                        self.phase = FABRICATION_PROFILE_VALIDATION;
                     }
                 }
-                42 => {
+                FABRICATION_PROFILE_VALIDATION => {
                     let p = &self.project;
                     if self.fabrication_profile_validation.step(&p.fabrication_profiles, p.board.fabrication_profile.as_ref())? {
                         if !self.pair_capacity_only && p.has_sheet_occurrences() && !p.net_registry.records.is_empty() {
@@ -3306,6 +3306,7 @@ impl DocumentsEncoder {
 
 const SHEET_TEXTS: u8 = 41;
 const ASSET_PAYLOADS: u8 = 42;
+const FABRICATION_PROFILE_VALIDATION: u8 = 44;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 

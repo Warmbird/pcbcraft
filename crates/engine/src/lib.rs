@@ -6140,7 +6140,7 @@ impl Session {
         pin_functions::FULL_PREPARATIONS.set(pin_functions::FULL_PREPARATIONS.get() + 1);
         let source = previous.map(Arc::as_ref);
         let (project, highest) = Self::prepare_change_with_reconcile(source, defer_net_reconciliation, project, false, reconcile)?;
-        Self::finalize_prepared_change_with(source, project, highest, check_board_size)
+        Self::finalize_prepared_change(source, project, highest, check_board_size)
     }
 
     /// Validate a private candidate against its source up through net reconciliation, without
@@ -6279,13 +6279,10 @@ impl Session {
     }
 
     /// Check a prepared candidate's document size and invariants before changing history or
-    /// notifying observers. Only [`Self::prepare_change_from_snapshot`] calls this; the copper
-    /// worker that regenerates teardrops runs the equivalent resumable checks itself.
-    pub(crate) fn finalize_prepared_change(source: Option<&Project>, project: Project, highest: u64) -> Result<(Project, u64), CommandError> {
-        Self::finalize_prepared_change_with(source, project, highest, persistence::check_board_document_size)
-    }
-
-    fn finalize_prepared_change_with(
+    /// notifying observers. Only [`Self::prepare_change_from_snapshot`] and
+    /// [`Self::prepare_with_board_preflight`] call this; the copper worker that regenerates
+    /// teardrops runs the equivalent resumable checks itself.
+    fn finalize_prepared_change(
         source: Option<&Project>,
         project: Project,
         highest: u64,
