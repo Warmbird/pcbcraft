@@ -969,8 +969,12 @@ fn open_erc(h: &mut Harness<'_, PcbApp>) {
 /// Copy the current sheet's placed symbols through the ordinary editor command.
 fn copy_erc_symbols(session: &mut pcbcraft_engine::Session) -> String {
     let symbols = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>();
-    session.execute(pcbcraft_engine::clipboard::COPY, &json!({"items":{"symbols":symbols},"expected_revision":session.revision()}))
-        .unwrap()["clipboard"].as_str().unwrap().to_owned()
+    session
+        .execute(pcbcraft_engine::clipboard::COPY, &json!({"items":{"symbols":symbols,"wires":[]},"expected_revision":session.revision()}))
+        .unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 /// Make a 16 by 16 tile with eight replays rather than hundreds of individual placement edits.
@@ -1314,7 +1318,11 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     ] {
         let error = call(&mut h, command, params).unwrap_err();
         assert_eq!(error.code(), "unavailable");
-        assert!(error.message().starts_with("Finish the current dialog or file operation"), "{command}: {error}");
+        assert_eq!(
+            error.message(),
+            format!("The Electrical rules check dialog is open in window 0; close it (`erc_report:close`) or finish it before running `{command}`"),
+            "{command}: {error}"
+        );
     }
     assert_eq!(h.state().session.revision(), shown.revision);
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "the modal still prevents a rerun");
@@ -1350,7 +1358,11 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     h.state_mut().dialog = Dialog::About;
     let error = call(&mut h, erc::REPORT, json!({})).unwrap_err();
     assert_eq!(error.code(), "unavailable");
-    assert!(error.message().starts_with("Finish the current dialog or file operation"), "{error}");
+    assert_eq!(
+        error.message(),
+        format!("The About PCBCraft dialog is open in window 0; close it (`dialog:about:close`) or finish it before running `{}`", erc::REPORT),
+        "{error}"
+    );
 }
 
 /// Releasing the source view's input (focus, layout or host changes do this) at an unchanged
@@ -1797,11 +1809,12 @@ fn erc_dialog_run_and_rerun_schedule_repaints_while_running() {
     app.run_erc(&ctx);
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400., 900.));
     for pass in 0..2 {
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             if let Dialog::NoConnects(inspection) = std::mem::replace(&mut app.dialog, Dialog::None) {
                 app.show_erc_report(ui.ctx(), inspection, None);
             }
         });
+        output.textures_delta.clear();
         assert!(
             output.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= Duration::from_millis(8),
             "show_erc_report pass {pass} must schedule a repaint while running even without poll_erc"

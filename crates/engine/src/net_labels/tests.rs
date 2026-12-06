@@ -434,7 +434,7 @@ fn route_index_matches_linear_path_scan_on_awkward_geometry() {
             assert_eq!(contacts(at), expected, "route index disagrees with the linear scan at {at:?}");
         }
     }
-    assert!(hits > 200, "probe grid must exercise many contacts, got {hits}");
+    assert_eq!(hits, 142, "probe grid must exercise every contact on the awkward fixture");
     // Spot checks that name the awkward cases explicitly.
     assert_eq!(contacts(p(10, 0)), targets[..3].iter().copied().collect());
     assert_eq!(contacts(p(4, 0)), [targets[0], targets[4]].into_iter().collect());

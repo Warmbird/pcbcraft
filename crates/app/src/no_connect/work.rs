@@ -65,7 +65,7 @@ impl Queue {
     }
 
     /// Whether the active ERC job belongs to the local ERC dialog.
-    pub(super) fn running_in_dialog(&self) -> bool {
+    pub(crate) fn running_in_dialog(&self) -> bool {
         self.current.as_ref().is_some_and(|job| job.local)
     }
 
@@ -448,7 +448,7 @@ mod native {
             let ctx = egui::Context::default();
             let mut app = PcbApp::default();
             app.erc_jobs.enable_native_worker();
-            app.session.apply("project.new", &json!({})).unwrap();
+            app.run("project.new", &json!({}));
             app.session
                 .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}))
                 .unwrap();
@@ -572,13 +572,14 @@ mod native {
             let ctx = egui::Context::default();
             let mut app = PcbApp::default();
             app.erc_jobs.enable_native_worker();
-            app.session.apply("project.new", &json!({})).unwrap();
+            app.run("project.new", &json!({}));
             app.session
                 .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}))
                 .unwrap();
 
             // 1. `run_erc` inside a UI pass schedules an immediate repaint and wires `notify = Some(ctx)`.
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| app.run_erc(ui.ctx()));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.run_erc(ui.ctx()));
+            output.textures_delta.clear();
             assert_eq!(
                 output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
                 Duration::ZERO,
@@ -596,7 +597,8 @@ mod native {
             // 2. When a desktop worker completes off-thread after a frame ends, `notify.request_repaint()`
             // invokes the context's repaint callback without any UI input arriving.
             let wake_ctx = egui::Context::default();
-            let _ = wake_ctx.run_ui(egui::RawInput::default(), |_| {});
+            let mut wake_output = wake_ctx.run_ui(egui::RawInput::default(), |_| {});
+            wake_output.textures_delta.clear();
             let (wake_tx, wake_rx) = mpsc::channel();
             wake_ctx.set_request_repaint_callback(move |info| {
                 let _ = wake_tx.send(info.delay);
