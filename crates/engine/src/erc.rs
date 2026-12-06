@@ -254,7 +254,6 @@ impl Report {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
     }
-
     /// Every pin-addressed finding across all pin-findings rules, in registry order.
     pub fn pin_findings(&self) -> impl Iterator<Item = &no_connect::Finding> {
         self.rules.iter().filter_map(|run| run.result.pin_findings()).flat_map(|report| report.findings.iter())
@@ -366,8 +365,8 @@ impl Session {
     }
 
     /// The latest report of this project and its status against the current revision, if any.
-    /// Opening, creating, importing, closing or stepping to another project discards the
-    /// previous report; edits to the same project keep it, as stale.
+    /// Opening, creating, importing or undoing into another project hides any other project's
+    /// report as not run; edits to the same project keep its last run as stale.
     pub fn erc_report(&self) -> Option<(Arc<Report>, Status)> {
         let report = self.erc.clone()?;
         let project = self.project()?;

@@ -1103,7 +1103,13 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     ] {
         let error = call(&mut h, command, params).unwrap_err();
         assert_eq!(error.code(), "unavailable");
-        assert!(error.message().starts_with("Finish the current dialog or file operation"), "{command}: {error}");
+        assert_eq!(
+            error.message(),
+            format!(
+                "The Electrical rules check dialog is open in window 0; close it (`dialog:no_connect_check:close`) or finish it before running `{command}`"
+            ),
+            "{command}"
+        );
         assert!(Arc::ptr_eq(&before_refusals, &h.state().session.snapshot().unwrap()));
         assert_eq!(h.state().session.revision(), shown.revision);
         assert_eq!(h.state().session.inspect(), inspected_before_refusals, "{command}: modal refusal must not alter history");
@@ -1144,7 +1150,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     h.state_mut().dialog = Dialog::About;
     let error = call(&mut h, erc::REPORT, json!({})).unwrap_err();
     assert_eq!(error.code(), "unavailable");
-    assert!(error.message().starts_with("Finish the current dialog or file operation"), "{error}");
+    assert!(error.message().starts_with("The About PCBCraft dialog is open in window 0;"), "{error}");
     assert!(Arc::ptr_eq(&before_about, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), rev_before_about);
     assert_eq!(h.state().session.inspect(), inspected_before_about);
@@ -1419,8 +1425,9 @@ fn erc_dialog_cancels_in_flight_check_and_discards_stale_edit_before_publish() {
     let revision = h.state().session.revision();
     let inspected = h.state().session.inspect();
 
-    // Start ERC and advance a single frame: the check stays in flight with progress + Cancel check.
+    // Start ERC and advance past the modal's first-frame sizing pass: the check stays in flight with progress + Cancel check.
     h.state_mut().run_erc();
+    h.step();
     h.step();
     assert!(h.state().erc_pending(), "wide schematic check should still be running after one bounded step");
     assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish prematurely");
@@ -1662,6 +1669,7 @@ fn erc_editor_bounds_detail_work_and_rejects_canceled_or_obsolete_runs() {
     let rev_before = h.state().session.revision();
     h.state_mut().run_erc();
     h.step();
+    h.step();
     assert!(h.state().erc_pending(), "500-conflict check must stay in flight across frames");
     assert!(h.state().session.erc_report().is_none());
     assert!(h.query_by_label_contains(&format!("Checking revision {rev_before}")).is_some());
@@ -1898,7 +1906,7 @@ fn erc_dialog_bounds_long_label_conflict_show_button() {
     }
     let revision = app.session.revision();
     let snapshot = app.session.snapshot().unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     #[cfg(not(target_arch = "wasm32"))]
     {
         h.state_mut().automation.observing = true;
@@ -1940,9 +1948,116 @@ fn erc_dialog_bounds_long_label_conflict_show_button() {
     h.hover_at(button_rect.center());
     h.run_steps(3);
     assert_eq!(painted(&h, &button_label), before_hover + 1, "hovering the bounded Show button displays its full tooltip");
-    click(&mut h, &button_label);
+    h.get_by_role_and_label(egui::Role::Button, &button_label).click();
+    h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().views.active.schematic.selection.single_net_label(), first_id);
     assert_eq!(h.state().session.revision(), revision);
     assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
+/// The ERC dialog resolves component references via a single index pass and caches the built rows
+/// for the current report snapshot: steady-state frames do not rebuild rows, edits drop the cache,
+/// and Run again rebuilds it once for the new report.
+#[test]
+fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for index in 0..200 {
+        let revision = app.session.revision();
+        app.run(
+            PLACE_SYMBOL,
+            &json!({"definition":"header-4","x_nm":(index % 20) * 40_000_000,"y_nm":(index / 20) * 40_000_000,"expected_revision":revision}),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    while h.state().erc_pending() {
+        h.step();
+    }
+    h.run();
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    assert_eq!(inspection.row_builds, 1);
+    assert!(inspection.has_cached_rows());
+    h.get_by_label("No-connect markers: 0 · Findings: 800");
+    h.get_by_label("J1 pin 1 · Unconnected pin");
+
+    for _ in 0..5 {
+        h.run();
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog stays open") };
+    assert_eq!(inspection.row_builds, 1, "steady-state frames reuse cached rows without rebuilding");
+
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the stale ERC dialog stays open") };
+    assert!(!inspection.has_cached_rows(), "a stale report drops cached rows");
+    assert_eq!(inspection.row_builds, 1);
+
+    click(&mut h, "Run again");
+    while h.state().erc_pending() {
+        h.step();
+    }
+    h.run();
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    assert!(inspection.has_cached_rows());
+    assert_eq!(inspection.row_builds, 2, "Run again rebuilds cached rows once for the fresh report");
+
+    for _ in 0..3 {
+        h.run();
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    assert_eq!(inspection.row_builds, 2);
+}
+
+/// Long ERC finding summaries that truncate in a narrow dialog reveal their full text on hover.
+#[test]
+fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
+    let mut h = editor(300., true);
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let revision = h.state().session.revision();
+    let long_ref = "CONNECTOR_MAIN_BOARD_HEADER_0001";
+    h.state_mut()
+        .run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":long_ref,"value":"Header","expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+
+    h.state_mut().run_erc();
+    while h.state().erc_pending() {
+        h.step();
+    }
+    h.run();
+
+    let summary = format!("{long_ref} pin 1 · Unconnected pin");
+    let painted_full = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && !glyphs.galley.elided))
+            .count()
+    };
+    let painted_truncated = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && glyphs.galley.elided))
+    };
+    assert!(painted_truncated(&h), "long finding summary should truncate in the narrow dialog");
+    assert_eq!(painted_full(&h), 0, "full untruncated summary is not painted before hover");
+
+    let row_label = h.get_by_label(summary.as_str()).rect();
+    h.hover_at(row_label.center());
+    h.run_steps(3);
+    assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
 }
