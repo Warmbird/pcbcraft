@@ -136,7 +136,7 @@ fn boards_without_groups_keep_current_format_and_step_down_on_clear() {
 fn stitch_groups_coexist_with_pad_overrides_and_board_only_footprints() {
     let mut s = routed_fixture();
     let vias = place_vias(&mut s, 2, 0);
-    let group = Uuid::from_u128(0x6061_77);
+    let group = Uuid::from_u128(0x0060_6177);
 
     // Format 60 (pad overrides) + stitch group -> 77, then clear -> 60.
     let fp_id = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
@@ -309,6 +309,42 @@ fn stitch_groups_coexist_with_pour_keepouts() {
     assert_eq!(board_document(&after_remove).1["format"], POUR_KEEPOUT_BOARD_FORMAT);
 }
 
+/// Format 77 carries stitch groups together with format 68 via protection, and steps back
+/// down to 68 when the last stitch group is cleared or removed.
+#[test]
+fn stitch_groups_coexist_with_via_protection() {
+    let mut s = routed_fixture();
+    let vias = place_vias(&mut s, 2, 0);
+    let group = Uuid::from_u128(0x6877);
+
+    run(&mut s, crate::board::via_protection::SET_VIA_PROTECTION, json!({"board_default": true, "protection": "tented"})).unwrap();
+    run(&mut s, crate::board::via_protection::SET_VIA_PROTECTION, json!({"vias": [vias[0]], "protection": "plugged"})).unwrap();
+    let with_protection = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&with_protection).1["format"], VIA_PROTECTION_BOARD_FORMAT);
+
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&combined).1["format"], STITCH_GROUP_BOARD_FORMAT);
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    assert_eq!(reopened.board.via_protection, Some(crate::board::via_protection::ViaProtection::Tented));
+    assert_eq!(
+        reopened.board.vias.iter().find(|via| via.id == vias[0]).and_then(|via| via.protection),
+        Some(crate::board::via_protection::ViaProtection::Plugged)
+    );
+
+    s.open_snapshot(reopened);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
+    let stepped_down = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&stepped_down).1["format"], VIA_PROTECTION_BOARD_FORMAT);
+    assert_eq!(stepped_down, with_protection);
+
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
+    let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&after_remove).1["format"], VIA_PROTECTION_BOARD_FORMAT);
+}
+
 /// Grouped vias need format 77, a board setup and a non-nil group UUID.
 /// An explicit null group is not omission, even under format 77.
 #[test]
@@ -444,23 +480,23 @@ fn refused_readonly_and_unchanged_requests_leave_history_alone() {
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a})).unwrap();
     let snapshot = s.snapshot().unwrap();
     let revision = s.revision();
-    for (command, params, expected) in [
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": Uuid::nil()}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": false}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": false}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": true}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": [], "group": group_a}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": [Uuid::from_u128(1)], "group": group_a}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": [vias[0], vias[0]], "group": group_a}), "invalid"),
-        (REMOVE_STITCH_GROUP, json!({"group": Uuid::from_u128(78)}), "not_found"),
-        (REMOVE_STITCH_GROUP, json!({"group": Uuid::nil()}), "invalid"),
+    for (command, params, expect_not_found) in [
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": Uuid::nil()}), false),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias}), false),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": false}), false),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": false}), false),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": true}), false),
+        (SET_VIA_STITCH_GROUP, json!({"vias": [], "group": group_a}), false),
+        (SET_VIA_STITCH_GROUP, json!({"vias": [Uuid::from_u128(1)], "group": group_a}), false),
+        (SET_VIA_STITCH_GROUP, json!({"vias": [vias[0], vias[0]], "group": group_a}), false),
+        (REMOVE_STITCH_GROUP, json!({"group": Uuid::from_u128(78)}), true),
+        (REMOVE_STITCH_GROUP, json!({"group": Uuid::nil()}), false),
     ] {
         let error = run(&mut s, command, params.clone()).unwrap_err();
-        match expected {
-            "invalid" => assert!(matches!(error, CommandError::InvalidParams(_)), "{command} {params} -> {error:?}"),
-            "not_found" => assert!(matches!(error, CommandError::NotFound(_)), "{command} {params} -> {error:?}"),
-            _ => unreachable!(),
+        if expect_not_found {
+            assert!(matches!(error, CommandError::NotFound(_)), "{command} {params} -> {error:?}");
+        } else {
+            assert!(matches!(error, CommandError::InvalidParams(_)), "{command} {params} -> {error:?}");
         }
         assert_eq!(s.revision(), revision);
         assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
