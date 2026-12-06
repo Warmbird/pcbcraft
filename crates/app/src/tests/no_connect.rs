@@ -1423,10 +1423,14 @@ fn erc_dialog_cancels_in_flight_check_and_discards_stale_edit_before_publish() {
     let revision = h.state().session.revision();
     let inspected = h.state().session.inspect();
 
-    // Start ERC and advance a single frame: the check stays in flight with progress + Cancel check.
+    // Start ERC and advance past the new modal's initial sizing pass: the check stays in flight
+    // with visible progress and Cancel check without publishing prematurely.
     h.state_mut().run_erc();
     h.step();
     assert!(h.state().erc_pending(), "wide schematic check should still be running after one bounded step");
+    assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish prematurely");
+    h.step();
+    assert!(h.state().erc_pending(), "wide schematic check should still be running after the modal paints");
     assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish prematurely");
     assert!(h.query_by_label_contains(&format!("Checking revision {revision}")).is_some());
     h.get_by_label("Cancel check");
