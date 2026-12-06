@@ -356,6 +356,8 @@ impl PcbApp {
         let ran = self.session.erc_report();
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
         let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
+        let conflicts = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.pin_conflict());
+        let conflict_rows = conflicts.map_or(&[][..], |conflicts| conflicts.findings.as_slice());
         let snapshot = self.session.snapshot();
         let rows: &[Row] = match (ran.as_ref().filter(|_| current), report) {
             (Some((ran_report, _)), Some(nc_report)) => {
@@ -386,9 +388,16 @@ impl PcbApp {
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match (&ran, report) {
                 (Some((ran, _)), Some(report)) => {
-                    ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
+                    let rule_titles = ran.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+                    ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
                     ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, report.total_findings));
-                    if report.total_findings == 0 && report.total_markers == 0 {
+                    if let Some(conflicts) = conflicts {
+                        ui.label(format!("Pin conflicts · Errors: {} · Warnings: {}", conflicts.error_count, conflicts.warning_count));
+                        if conflicts.findings.len() < conflicts.total_findings {
+                            ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
+                        }
+                    }
+                    if ran.total_findings == 0 && report.total_markers == 0 {
                         ui.label("No problems found.");
                     }
                 }
@@ -412,10 +421,18 @@ impl PcbApp {
                     report.findings.len() + report.wire_findings.len()
                 ));
             }
-            let count = rows.len();
+            let count = conflict_rows.len() + rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 for index in range {
+                    if let Some(finding) = conflict_rows.get(index) {
+                        let label = format!("{} · {} · {}", finding.severity.as_str(), finding.cell, finding.net);
+                        ui.add(egui::Label::new(label.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(label.as_str());
+                        let detail = format!("{} endpoints · {}", finding.total_members, finding.reason.unwrap_or("Conflicting connection types"));
+                        ui.add(egui::Label::new(detail.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(detail.as_str());
+                        continue;
+                    }
+                    let index = index - conflict_rows.len();
                     let Some(Row { target, label, summary, positions, issue }) = rows.get(index) else { continue };
                     ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
                     ui.horizontal(|ui| {

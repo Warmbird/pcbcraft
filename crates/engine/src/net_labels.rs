@@ -226,7 +226,9 @@ impl Project {
         for (end, at) in self.named_contact_endpoints() {
             contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
         }
-        let routes: Vec<_> = self.wires().iter().map(|wire| (wire.endpoints()[0], self.wire_path(wire))).collect();
+        // One representative marker per coordinate is enough: coincident markers join it below.
+        let mut by_xy = BTreeMap::new();
+        let mut by_yx = BTreeMap::new();
         let mut local = BTreeMap::new();
         for label in self.hierarchical_labels() {
             let end = WireEndpoint::Label(label.id);
@@ -234,8 +236,7 @@ impl Project {
             let _ = named(end, &label.name, false);
             local.insert(label.name.as_str(), end);
         }
-        // Bus labels make no contact of their own: their members take the nets of the
-        // ordinary same-sheet anchors named here.
+        // Bus labels name groups; they do not create an electrical contact.
         let markers = self
             .net_labels()
             .iter()
@@ -252,12 +253,38 @@ impl Project {
             }
             // A label is an explicit contact marker. Ordinary coincident endpoints and
             // wire crossings have no electrical effect away from these authored anchors.
-            if let Some(ends) = contacts.get(&(at.x_nm, at.y_nm)) {
-                links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+            let representative = *by_xy.entry((at.x_nm, at.y_nm)).or_insert(end);
+            if representative != end {
+                links.push([end, representative]);
+            } else {
+                by_yx.insert((at.y_nm, at.x_nm), end);
+                if let Some(ends) = contacts.get(&(at.x_nm, at.y_nm)) {
+                    links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+                }
             }
-            for (target, path) in &routes {
-                if wire::path_contains_point(path, at) {
-                    links.push([end, *target]);
+        }
+        if by_xy.is_empty() {
+            return;
+        }
+        for wire in self.wires() {
+            let route = self.wire_path(wire);
+            let target = wire.endpoints()[0];
+            if let Some(first) = route.first()
+                && let Some(&end) = by_xy.get(&(first.x_nm, first.y_nm))
+            {
+                links.push([end, target]);
+            }
+            for segment in route.windows(2) {
+                let (a, b) = (segment[0], segment[1]);
+                let (index, line, lo, hi) = if a.x_nm == b.x_nm {
+                    (&by_xy, a.x_nm, a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm))
+                } else if a.y_nm == b.y_nm {
+                    (&by_yx, a.y_nm, a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm))
+                } else {
+                    continue;
+                };
+                for (_, &end) in index.range((line, lo)..=(line, hi)) {
+                    links.push([end, target]);
                 }
             }
         }

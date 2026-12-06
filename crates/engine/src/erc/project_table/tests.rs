@@ -178,9 +178,14 @@ fn malformed_stored_tables_are_refused() {
     let cases = [
         ("unknown cell", "non-canonical ERC pin-conflict cell `output:fuse`", text.replace(line, "    \"output:fuse\": \"warning\"")),
         ("non-canonical cell", "non-canonical ERC pin-conflict cell `output:input`", text.replace(line, "    \"output:input\": \"warning\"")),
-        ("unknown severity", "unknown variant `fatal`", text.replace(line, "    \"output:output\": \"fatal\"")),
+        ("unknown severity", "unknown ERC conflict severity `fatal`", text.replace(line, "    \"output:output\": \"fatal\"")),
         ("default severity", "cell `output:output` repeats its default", text.replace(line, "    \"output:output\": \"error\"")),
         ("duplicate cell", "duplicate ERC pin-conflict cell `output:output`", text.replace(line, &format!("{line},\n{line}"))),
+        (
+            "out-of-order cells",
+            "cell `passive:input` is out of canonical table order",
+            text.replace(line, &format!("{line},\n    \"passive:input\": \"warning\"")),
+        ),
         ("empty table", "an empty ERC pin-conflict table must be omitted", text.replace(&format!("{line}\n"), "")),
         ("null table", "expected a map of ERC pin-conflict cells to severities", text.replace(&format!("{{\n{line}\n  }}"), "null")),
         ("older header", "erc_pin_conflicts requires", text.replace(&format, "\"format\": \"pcbcraft-project/68\"")),
@@ -205,6 +210,28 @@ fn previous_project_header_loads_with_the_default_table() {
     let reopened = decode_documents(&old).unwrap();
     assert!(reopened.erc_pin_conflicts().is_default());
     assert_eq!(encode_documents(reopened).unwrap(), current);
+}
+
+/// Preview and apply both refuse customizing the table on projects without current storage
+/// without modifying the snapshot, revision or undo/redo history.
+#[test]
+fn customizing_table_requires_current_project_storage() {
+    let mut project = driven_net().project().unwrap().clone();
+    project.layout = None;
+    let mut session = Session::default();
+    session.open_snapshot(Arc::new(project));
+    assert!(!session.project().unwrap().supports_pin_function_storage());
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let expected = "A project pin-conflict table requires current project storage.";
+    for dry_run in [true, false] {
+        let request = json!({"cell":"output:output","severity":"warning","dry_run":dry_run,"expected_revision":revision});
+        let refused = session.execute(SET_PIN_CONFLICT, &request);
+        assert!(matches!(refused, Err(CommandError::InvalidParams(message)) if message == expected), "{refused:?}");
+        assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (revision, history.0, history.1));
+    }
 }
 
 /// A read-only session refuses the table edit before reading its parameters.

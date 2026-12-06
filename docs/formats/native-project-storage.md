@@ -560,7 +560,7 @@ holds one `"<first>:<second>": "<severity>"` line per cell that differs from the
 [documented defaults](../schematic/erc-pin-conflict-table.md#project-table), in
 canonical table order. Reset removes the field without changing the header.
 Readers reject the field under earlier headers, and reject empty or null maps,
-unknown or non-canonical keys, duplicate keys, invalid severities and entries
+unknown or non-canonical keys, duplicate or out-of-order keys, invalid severities and entries
 that repeat a default. Older projects without this field use the default table.
 The diagnostic single-file writer refuses customized tables rather than
 silently omitting them.

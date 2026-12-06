@@ -4,7 +4,8 @@
 //! A project stores only the cells that differ from the documented default
 //! [`ConflictTable`], one sorted `"<first>:<second>": "<severity>"` line per cell. A project
 //! whose table equals the defaults omits the field; resetting does not change the format.
-//! The schematic editor and MCP both edit the table through [`SET_PIN_CONFLICT`].
+//! The engine and MCP edit the table through [`SET_PIN_CONFLICT`]; the GUI grid editor is
+//! follow-up work.
 
 use super::conflict_table::{ConflictPair, ConflictSeverity, ConflictTable};
 use crate::{CommandError, Project, Session};
@@ -14,8 +15,9 @@ use std::{collections::BTreeMap, sync::Arc};
 /// Set one cell of the project's pin-type conflict table, or reset the whole table.
 pub const SET_PIN_CONFLICT: &str = "schematic.set_erc_pin_conflict";
 
-/// Read the stored sparse cells: canonical keys only, each at most once, never a default value.
-/// An empty object is refused because a default table is stored by omitting the field.
+/// Read the stored sparse cells: canonical keys in canonical table order, each at most once,
+/// never a default value. An empty object is refused because a default table is stored by
+/// omitting the field.
 pub(crate) fn read_overrides<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<BTreeMap<ConflictPair, ConflictSeverity>>, D::Error> {
@@ -32,6 +34,7 @@ pub(crate) fn read_overrides<'de, D: serde::Deserializer<'de>>(
         fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             use serde::de::Error;
             let mut cells = BTreeMap::new();
+            let mut previous: Option<ConflictPair> = None;
             while let Some(key) = map.next_key::<String>()? {
                 let pair = ConflictPair::parse_key(&key)
                     .filter(|pair| pair.key() == key)
@@ -43,6 +46,10 @@ pub(crate) fn read_overrides<'de, D: serde::Deserializer<'de>>(
                 if cells.insert(pair, severity).is_some() {
                     return Err(M::Error::custom(format!("duplicate ERC pin-conflict cell `{key}`")));
                 }
+                if previous.is_some_and(|prev| pair < prev) {
+                    return Err(M::Error::custom(format!("ERC pin-conflict cell `{key}` is out of canonical table order")));
+                }
+                previous = Some(pair);
             }
             if cells.is_empty() {
                 return Err(M::Error::custom("an empty ERC pin-conflict table must be omitted"));

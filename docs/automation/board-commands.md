@@ -204,12 +204,12 @@ The `erc_report` object contains `project`, the `revision` it ran on,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
 The registered rules are:
 
-- `no_connect`: `{"no_connect_check": ...}`, matching what
+- `no_connect`: `result.no_connect_check` matches what
   `schematic.check_no_connects` returns under that key, with the same finding
   keys.
-- `pin_conflict`: `{"pin_conflict_check": ...}`, evaluating per-net pin-type
-  and hierarchical-interface conflicts from per-net connection-kind counts
-  against the project's [pin-type conflict table](../schematic/erc-pin-conflict-table.md)
+- `pin_conflict`: `result.pin_conflict_check` evaluates pin-type and
+  hierarchical-interface conflicts from connection-kind counts against the
+  project's [pin-type conflict table](../schematic/erc-pin-conflict-table.md)
   (edited or reset with `schematic.set_erc_pin_conflict`), with exact totals
   and bounded participating-endpoint lists.
 
