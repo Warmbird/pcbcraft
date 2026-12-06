@@ -801,7 +801,7 @@ fn zone_stitching_reports_survive_disabled_inspection_live_and_headless() {
     let other_target = view.net_class_target_for_copper(&format!("{fp}:2")).unwrap().unwrap();
     let layers = setup.project().unwrap().board_view(board).unwrap().layers();
     let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let copper: Vec<_> = setup.project().unwrap().board_view(board).unwrap().setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
     let mm = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
     let rectangle = |x0: i64, y0: i64, x1: i64, y1: i64| json!([mm(x0, y0), mm(x1, y0), mm(x1, y1), mm(x0, y1)]);
     apply(&mut setup, pcbcraft_engine::ADD_DRAWING, json!({"layer":outline,"points":rectangle(-5, -5, 25, 35),"closed":true}));
@@ -859,6 +859,96 @@ fn zone_stitching_reports_survive_disabled_inspection_live_and_headless() {
         } else {
             assert_eq!(live["revision"], json!(start + 1));
             assert_eq!(stitched as u64, placed);
+        }
+    }
+}
+
+/// Via fencing returns the exact `fence` report through both live and headless MCP dispatch
+/// even when full inspection is suppressed (`inspect: false`), with side-effect-free `dry_run`.
+#[test]
+fn fence_route_shares_live_and_headless_reports_without_inspection() {
+    use pcbcraft_engine::{
+        ADD_DRAWING, ADD_TRACKS, ADD_VIA, CONNECT_PINS, FENCE_ROUTE, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT,
+        PLACE_SYMBOL, board::setup::LayerPurpose,
+    };
+    let mut setup = Session::default();
+    let apply = |s: &mut Session, command: &str, mut params: Value| {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+    };
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut setup, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    for i in 0..4i64 {
+        let x = (-6 + i * 4) * 1_000_000;
+        apply(&mut setup, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":20_000_000}));
+        let symbol = setup.project().unwrap().symbols().last().unwrap().id();
+        apply(
+            &mut setup,
+            PLACE_FOOTPRINT,
+            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":20_000_000}),
+        );
+    }
+    let symbols: Vec<_> = setup.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":symbols[2],"terminal":"1"},"to":{"symbol":symbols[3],"terminal":"1"}}));
+    apply(&mut setup, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layers = setup.project().unwrap().board_view(board).unwrap().layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper: Vec<_> = setup.project().unwrap().board_view(board).unwrap().setup().unwrap().copper_stack().map(|l| l.layer).collect();
+    apply(
+        &mut setup,
+        ADD_DRAWING,
+        json!({"layer":outline,"closed":true,"points":[
+            {"x_nm":-10_000_000,"y_nm":-10_000_000},{"x_nm":30_000_000,"y_nm":-10_000_000},
+            {"x_nm":30_000_000,"y_nm":30_000_000},{"x_nm":-10_000_000,"y_nm":30_000_000}
+        ]}),
+    );
+    let fps: Vec<_> = setup.project().unwrap().board_view(board).unwrap().footprints().map(|fp| fp.id.clone()).collect();
+    let gnd_target = setup.project().unwrap().board_view(board).unwrap().net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap();
+    let sig_target = setup.project().unwrap().board_view(board).unwrap().net_class_target_for_copper(&format!("{}:1", fps[2])).unwrap().unwrap();
+    apply(&mut setup, ADD_VIA, json!({"at":{"x_nm":-5_000_000,"y_nm":0},"target":sig_target,"via_diameter_nm":400_000,"via_drill_nm":200_000}));
+    apply(&mut setup, ADD_TRACKS, json!({"layer":copper[0],"width_nm":150_000,"points":[{"x_nm":-5_000_000,"y_nm":0},{"x_nm":0,"y_nm":0}]}));
+    apply(&mut setup, ADD_TRACKS, json!({"layer":copper[0],"width_nm":150_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":3_000_000,"y_nm":0}]}));
+    let leg = setup.project().unwrap().board_view(board).unwrap().tracks().iter().find(|t| t.start.x_nm == 0 && t.end.x_nm == 3_000_000).unwrap().id;
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut session = Session::default();
+    session.open_snapshot(snapshot.clone());
+    let mut editor = OpenEditor { session, blocked: false };
+    let comparable = |result: &Value| {
+        let mut report = result["fence"].clone();
+        let at: Vec<_> = report["vias"].as_array().unwrap().iter().map(|via| via["at"].clone()).collect();
+        report["vias"] = json!(at);
+        report["net"] = Value::Null;
+        (result["revision"].clone(), report)
+    };
+    let start = editor.session.revision();
+    for dry_run in [true, false] {
+        let request = json!({
+            "command": FENCE_ROUTE,
+            "inspect": false,
+            "params": {
+                "board": board.board,
+                "target": gnd_target,
+                "tracks": [leg],
+                "offset_nm": 500_000,
+                "pitch_nm": 1_000_000,
+                "via_diameter_nm": 400_000,
+                "via_drill_nm": 200_000,
+                "group": "00000000-0000-0000-0000-0000000fe0ce",
+                "dry_run": dry_run,
+                "expected_revision": editor.session.revision()
+            }
+        });
+        let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+        let headless_result = headless.call("engine.execute", request).unwrap();
+        assert_eq!(comparable(&live), comparable(&headless_result));
+        assert_eq!(live["fence"]["placed"], 8);
+        if dry_run {
+            assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+        } else {
+            assert_eq!(live["revision"], json!(start + 1));
         }
     }
 }

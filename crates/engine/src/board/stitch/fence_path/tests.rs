@@ -1,0 +1,149 @@
+use super::*;
+use uuid::Uuid;
+
+fn point(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+fn line(start: (i64, i64), end: (i64, i64)) -> Leg {
+    Leg::Line { start: point(start.0, start.1), end: point(end.0, end.1) }
+}
+
+#[test]
+fn half_mm_offset_one_mm_pitch_follows_an_l_within_one_nm() -> Result<(), CommandError> {
+    let legs = [line((0, 0), (3_000_000, 0)), line((3_000_000, 0), (3_000_000, 3_000_000))];
+    assert_eq!(
+        row(&legs, 500_000.0, 1_000_000, 32)?,
+        [
+            point(0, 500_000),
+            point(1_000_000, 500_000),
+            point(2_000_000, 500_000),
+            point(2_500_000, 1_000_000),
+            point(2_500_000, 2_000_000),
+            point(2_500_000, 3_000_000)
+        ]
+    );
+    let outside = row(&legs, -500_000.0, 1_000_000, 32)?;
+    assert_eq!(outside.len(), 7);
+    for (got, expected) in outside.into_iter().zip([
+        point(0, -500_000),
+        point(1_000_000, -500_000),
+        point(2_000_000, -500_000),
+        point(3_000_000, -500_000),
+        point(3_500_000, 214_602),
+        point(3_500_000, 1_214_602),
+        point(3_500_000, 2_214_602),
+    ]) {
+        assert!(got.x_nm.abs_diff(expected.x_nm) <= 1 && got.y_nm.abs_diff(expected.y_nm) <= 1, "{got:?} != {expected:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rows_follow_exact_arcs_in_both_orders_and_reject_collapsed_radii() -> Result<(), CommandError> {
+    let arc = ArcTrack {
+        id: Uuid::from_u128(1),
+        layer: Uuid::from_u128(2),
+        width_nm: 200_000,
+        center: point(0, 0),
+        start: point(2_000_000, 0),
+        end: point(0, 2_000_000),
+        direction: Direction::Clockwise,
+    };
+    let forward = [Leg::arc(&arc, false)?];
+    let reverse = [Leg::arc(&arc, true)?];
+    let stations = row(&forward, 500_000.0, 1_000_000, 32)?;
+    assert_eq!(stations.first(), Some(&point(1_500_000, 0)));
+    assert_eq!(row(&reverse, -500_000.0, 1_000_000, 32)?.first(), Some(&point(0, 1_500_000)));
+    assert_eq!(stations.len(), 3);
+    assert!(stations.iter().all(|p| ((p.x_nm as f64).hypot(p.y_nm as f64) - 1_500_000.0).abs() <= 1.0));
+    assert!(row(&forward, 2_000_000.0, 1_000_000, 32).is_err());
+    Ok(())
+}
+
+#[test]
+fn sharp_inner_arc_joins_solve_analytically_and_reject_impossible_corners() -> Result<(), CommandError> {
+    // Line along +X into a clockwise quarter arc whose start tangent points +Y (90-degree inner turn).
+    let arc = ArcTrack {
+        id: Uuid::from_u128(10),
+        layer: Uuid::from_u128(2),
+        width_nm: 200_000,
+        center: point(0, 0),
+        start: point(4_000_000, 0),
+        end: point(0, 4_000_000),
+        direction: Direction::Clockwise,
+    };
+    // Incoming line from (0, 0) -> (4, 0), followed by arc (4, 0) -> (0, 4) centered at (0, 0).
+    // At (4, 0), line tangent is (+1, 0), arc start tangent is (0, +1): +90-degree turn (right side is inside).
+    let line_arc = [line((0, 0), (4_000_000, 0)), Leg::arc(&arc, false)?];
+    let inner = row(&line_arc, 500_000.0, 1_000_000, 64)?;
+    // Offset line is y = 500_000; offset arc has radius 3_500_000 centered at (0, 0).
+    // Exact intersection: x = sqrt(3.5^2 - 0.5^2) = sqrt(12) mm = 3_464_101.615 nm.
+    assert!(inner.len() >= 7);
+    assert_eq!(inner[0], point(0, 500_000));
+    assert_eq!(inner[3], point(3_000_000, 500_000));
+    // Every station on the trimmed arc lies on circle radius 3_500_000 within 1 nm.
+    for p in &inner[4..] {
+        let r = (p.x_nm as f64).hypot(p.y_nm as f64);
+        assert!((r - 3_500_000.0).abs() <= 1.0, "arc station {p:?} off radius 3_500_000 (got {r})");
+    }
+    // Outside row (left side, -500_000) wraps with a circular fillet of radius 500_000 around (4, 0).
+    let outer = row(&line_arc, -500_000.0, 1_000_000, 64)?;
+    assert_eq!(outer[0], point(0, -500_000));
+    assert_eq!(outer[4], point(4_000_000, -500_000));
+
+    // Reversed chain exercises the symmetric Arc -> Line sharp inner corner.
+    let arc_line = reverse_chain(&line_arc);
+    let rev_inner = row(&arc_line, -500_000.0, 1_000_000, 64)?;
+    assert_eq!(rev_inner[0], point(0, 3_500_000));
+    assert!(rev_inner.last().unwrap().y_nm == 500_000);
+
+    // Two arcs meeting at a sharp inner corner (circle-circle intersection).
+    let arc_b = ArcTrack {
+        id: Uuid::from_u128(11),
+        layer: Uuid::from_u128(2),
+        width_nm: 200_000,
+        center: point(4_000_000, -4_000_000),
+        start: point(0, -4_000_000),
+        end: point(4_000_000, 0),
+        direction: Direction::Counterclockwise,
+    };
+    // arc_b ends at (4, 0) moving +X; arc starts at (4, 0) moving +Y -> 90-degree inner turn on +offset.
+    let arc_arc = [Leg::arc(&arc_b, false)?, Leg::arc(&arc, false)?];
+    let aa_inner = row(&arc_arc, 500_000.0, 1_000_000, 64)?;
+    assert!(aa_inner.len() >= 8);
+
+    // Offset larger than what keeps both trimmed legs positive is cleanly refused.
+    assert!(row(&line_arc, 3_900_000.0, 1_000_000, 64).is_err());
+    Ok(())
+}
+
+#[test]
+fn pair_rows_face_out_and_disconnected_or_capped_paths_refuse() -> Result<(), CommandError> {
+    let a = [line((0, 0), (3_000_000, 0))];
+    let b = [line((0, 300_000), (3_000_000, 300_000))];
+    let reversed = [line((3_000_000, 300_000), (0, 300_000))];
+    assert_eq!(outer_sides(&a, &b)?, (-1.0, 1.0));
+    assert!(outer_sides(&a, &reversed).is_err());
+    let (aligned, signs) = align_pair_legs(&a, &reversed)?;
+    assert_eq!(signs, (-1.0, 1.0));
+    assert_eq!(aligned[0].ends(), (point(0, 300_000), point(3_000_000, 300_000)));
+    assert!(row(&[a[0], b[0]], 500_000.0, 1_000_000, 32).is_err());
+    assert!(matches!(row(&a, 500_000.0, 1, 3), Err(CommandError::CapExceeded(_))));
+    Ok(())
+}
+
+#[test]
+fn resolve_chain_auto_orients_mixed_track_directions_and_rejects_gaps() -> Result<(), CommandError> {
+    let layer = Uuid::from_u128(1);
+    let t1 = Track { id: Uuid::from_u128(10), layer, start: point(3_000_000, 0), end: point(0, 0), width_nm: 200_000, locked: false };
+    let t2 = Track { id: Uuid::from_u128(11), layer, start: point(3_000_000, 3_000_000), end: point(3_000_000, 0), width_nm: 200_000, locked: false };
+    let t3 = Track { id: Uuid::from_u128(12), layer, start: point(9_000_000, 0), end: point(10_000_000, 0), width_nm: 200_000, locked: false };
+    let tracks = vec![t1, t2, t3];
+    let chain = resolve_chain(&tracks, &[], &[Uuid::from_u128(10), Uuid::from_u128(11)])?;
+    assert_eq!(chain[0].ends(), (point(0, 0), point(3_000_000, 0)));
+    assert_eq!(chain[1].ends(), (point(3_000_000, 0), point(3_000_000, 3_000_000)));
+    assert!(resolve_chain(&tracks, &[], &[Uuid::from_u128(10), Uuid::from_u128(12)]).is_err());
+    assert!(matches!(resolve_chain(&tracks, &[], &[Uuid::from_u128(99)]), Err(CommandError::NotFound(_))));
+    Ok(())
+}

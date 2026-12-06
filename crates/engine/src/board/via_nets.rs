@@ -164,7 +164,7 @@ impl BoardView<'_> {
 /// to that same raw index only when the record's terminals resolve to it alone; unaliased
 /// records get indices past every raw net and board-local nets use a separate reserved range,
 /// so neither can match. Callers still require the accepted name to equal the display name.
-fn persistent_net_ids(project: &Project, presentation: &super::track::CopperPresentation) -> BTreeMap<usize, (Uuid, String)> {
+pub(super) fn persistent_net_ids(project: &Project, presentation: &super::track::CopperPresentation) -> BTreeMap<usize, (Uuid, String)> {
     let recomputed;
     let intent = match &presentation.accepted_intent {
         Some(intent) => intent,

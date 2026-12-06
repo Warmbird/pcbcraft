@@ -33,6 +33,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
             | crate::STITCH_ZONES
+            | crate::FENCE_ROUTE
     )
 }
 
@@ -215,7 +216,7 @@ pub struct CopperEditJob {
     relation_pad_contacts: bool,
     relation_groups: Option<Vec<Vec<usize>>>,
     unroute: Option<unroute::Planner>,
-    stitch: Option<crate::board::stitch::region::Planner>,
+    stitch: Option<crate::board::stitch::verify::Planner>,
     canceled: Arc<AtomicBool>,
     merge: Option<merge::Planner>,
     merge_report_budget: usize,
@@ -253,9 +254,15 @@ impl Session {
     /// Capture a straight board's preparation context without projecting pads. Native jobs
     /// can check teardrops before publication; browser jobs refuse active intents up front.
     pub fn copper_preparation(&self, target: BoardTarget) -> Result<CopperPreparation, CommandError> {
+        self.copper_preparation_for(target, false)
+    }
+
+    fn copper_preparation_for(&self, target: BoardTarget, allow_arcs: bool) -> Result<CopperPreparation, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        view.require_no_arcs().map_err(CommandError::Unavailable)?;
+        if !allow_arcs {
+            view.require_no_arcs().map_err(CommandError::Unavailable)?;
+        }
         // The browser cooperatively polls on the frame thread. The WASI runner
         // uses the headless engine and can prepare active intents like native builds.
         check_teardrop_preparation(!view.teardrops().is_empty(), cfg!(all(target_arch = "wasm32", target_os = "unknown")))?;
@@ -424,7 +431,12 @@ impl Session {
     /// Scope and a stale `expected_revision` are checked before resolving the board.
     pub fn prepare_copper_edit(&self, command: &str, params: &Value) -> Result<CopperEditJob, CommandError> {
         let (command, target) = self.admit_copper_edit(command, params)?;
-        Ok(Self::copper_job(self.copper_job_policy(), &self.copper_preparation(target)?, command, Arc::new(params.clone())))
+        Ok(Self::copper_job(
+            self.copper_job_policy(),
+            &self.copper_preparation_for(target, command == crate::FENCE_ROUTE)?,
+            command,
+            Arc::new(params.clone()),
+        ))
     }
 
     /// Like [`Self::prepare_copper_edit`], taking ownership of `params` so large payloads such
@@ -432,7 +444,12 @@ impl Session {
     /// thread.
     pub fn prepare_copper_edit_owned(&self, command: &str, params: Value) -> Result<CopperEditJob, CommandError> {
         let (command, target) = self.admit_copper_edit(command, &params)?;
-        Ok(Self::copper_job(self.copper_job_policy(), &self.copper_preparation(target)?, command, Arc::new(params)))
+        Ok(Self::copper_job(
+            self.copper_job_policy(),
+            &self.copper_preparation_for(target, command == crate::FENCE_ROUTE)?,
+            command,
+            Arc::new(params),
+        ))
     }
 
     /// Prepare a track merge with an explicit report byte budget.
@@ -564,7 +581,7 @@ impl CopperEditJob {
     /// Capture an isolated browser fill+diagnostics request when a copper edit requires a
     /// planar zone pour on `wasm32`, avoiding foreground kernel work on the UI thread.
     pub fn browser_fill_request(&mut self) -> Option<Result<String, String>> {
-        self.stitch.as_mut().and_then(crate::board::stitch::region::Planner::browser_fill_request)
+        self.stitch.as_mut().and_then(crate::board::stitch::verify::Planner::browser_fill_request)
     }
     /// Deliver the isolated browser worker's response so incremental stepping can resume.
     pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
@@ -572,17 +589,18 @@ impl CopperEditJob {
     }
     /// Whether this copper edit uses isolated browser fill workers before completing.
     pub fn uses_browser_fill(&self) -> bool {
-        self.command == crate::STITCH_ZONES
+        self.command == crate::STITCH_ZONES || (self.command == crate::FENCE_ROUTE && !self.context.source.snapshot.board.zones.is_empty())
     }
     /// Report work progress without treating partial validation as a valid candidate.
     pub fn progress(&self) -> Progress {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
         }
-        if self.command == crate::STITCH_ZONES && (self.phase == 0 || self.phase == PHASE_DONE) {
+        if matches!(self.command, crate::STITCH_ZONES | crate::FENCE_ROUTE) && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
+            let active_stage = if self.command == crate::FENCE_ROUTE { "Planning via fence" } else { "Planning zone stitching" };
             return Progress {
-                stage: if done { "Prepared" } else { "Planning zone stitching" },
+                stage: if done { "Prepared" } else { active_stage },
                 completed: self.work,
                 total: self.work.saturating_add(usize::from(!done)),
             };
@@ -782,7 +800,7 @@ impl CopperEditJob {
                 .zip(relation_groups.as_deref())
                 .map(|(lands, groups)| crate::board::relations::islands::Contacts { lands, groups });
             let is_merge = self.command == MERGE_TRACKS;
-            let (prepared, highest) = Session::prepare_change_from_snapshot_with_contacts(
+            let (prepared, highest) = Session::prepare_change_from_snapshot_with_contacts_and_arcs(
                 Some(&self.context.source.snapshot),
                 self.context.source.revision(),
                 self.defer_net_reconciliation,
@@ -793,6 +811,7 @@ impl CopperEditJob {
                     if is_merge { disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED) } else { disclosure.require_no_decisions() }
                 },
                 contacts,
+                self.command == crate::FENCE_ROUTE,
             )?;
             candidate = Some(Arc::new(prepared));
             prepared_highest = Some(highest);
@@ -843,11 +862,16 @@ impl CopperEditJob {
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
-        if self.command == crate::STITCH_ZONES && self.phase == 0 {
+        if matches!(self.command, crate::STITCH_ZONES | crate::FENCE_ROUTE) && self.phase == 0 {
             let source = &self.context.source;
             let canceled = self.canceled.clone();
+            let is_fence = self.command == crate::FENCE_ROUTE;
             let planner = self.stitch.get_or_insert_with(|| {
-                crate::board::stitch::region::Planner::new(source.snapshot.clone(), source.target(), self.params.clone(), canceled)
+                if is_fence {
+                    crate::board::stitch::verify::Planner::new_fence_route(source.snapshot.clone(), source.target(), self.params.clone(), canceled)
+                } else {
+                    crate::board::stitch::verify::Planner::new_zone_stitch(source.snapshot.clone(), source.target(), self.params.clone(), canceled)
+                }
             });
             let result = planner.step(budget);
             self.work = planner.completed();
@@ -857,6 +881,9 @@ impl CopperEditJob {
             self.candidate = candidate.map(Arc::new);
             self.report = Some(report);
             if self.candidate.as_ref().is_some_and(|candidate| self.needs_relation_islands(candidate)) {
+                if self.candidate.as_ref().is_some_and(|candidate| !candidate.board.arcs.is_empty()) {
+                    return Err(crate::board::relations::reason("arc_board", crate::board::arc::UNSUPPORTED, Value::Null));
+                }
                 self.relation_only_contacts = true;
                 self.phase = 1;
                 self.work = 0;

@@ -205,8 +205,25 @@ or takes them out of any group, in one undo step; an unchanged request is a no-o
 every via carrying that group in one undo step, leaving other vias, tracks and
 footprints unchanged. A group no via carries is `not_found`. Locked vias refuse a
 group change and a removal that would delete them. `project.boards[].vias[]` reports
-`stitch_group` when a via has one. Copies and pastes leave the group behind. Both
-commands return `unavailable` while the board stores arcs or teardrops.
+`stitch_group` when a via has one. copies and pastes leave the group behind. `pcb.set_via_stitch_group` returns `unavailable`
+while the board stores arcs or teardrops; `pcb.remove_stitch_group` works on arc-bearing
+boards without footprint relations and returns `unavailable` on teardrop boards.
+
+`pcb.fence_route` places one or two rows of shielding vias along a selected track chain
+(`tracks`, ordered unique UUIDs of straight tracks and/or circular arcs) or an active
+differential pair (`pair`, `positive_tracks`, `negative_tracks`) in one stitch group (`group`)
+and one undo step. It takes `board`, `expected_revision`, `target` (active shielding net,
+different from the fenced signal net(s)), `offset_nm` (centerline-to-via-center distance),
+`pitch_nm` (spacing along each fence row, larger than the via diameter), plus optional `sides`
+(`both`, `left`, or `right`; default `both`), `via_diameter_nm`, `via_drill_nm`, and `dry_run`.
+Corners use exact radius-preserving circular fillets on the outside and analytical curve
+trimming on the inside (supporting straight segments and circular arcs); differential pair
+fences place rows strictly on the outward sides of the pair and verify every segment's
+resolved net identity. Incremental design checking (with zone fill on zoned boards) drops any
+site that would add a finding and reports it in `fence.skipped`, while keeping zone fill
+consistent and never joining different nets. The result's `fence` object reports `sites`,
+`occupied`, `placed`, `vias` (`id`, `at`), and `skipped` (`at`, `rule`). Boards with teardrops,
+unfilled zones, or arcs combined with footprint relations return `unavailable`.
 
 `pcb.stitch_zones` takes `board`, `expected_revision`, `zones` (two or more zone
 UUIDs of one active net on at least two copper layers), `pitch_nm` (larger than the

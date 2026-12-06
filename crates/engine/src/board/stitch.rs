@@ -66,12 +66,18 @@ impl Session {
         }
         let mut next = project.clone();
         std::sync::Arc::make_mut(&mut next.board).vias.retain(|via| via.stitch_group != Some(group));
-        self.change(next)
+        if project.board.arcs.is_empty() { self.change(next) } else { self.change_preserving_arcs(next) }
     }
 }
 
+pub(crate) mod fence;
+mod fence_path;
 pub(crate) mod region;
-pub use region::{MAX_STITCH_PITCH_NM, STITCH_ZONES};
+pub(crate) mod verify;
+pub use fence::{FENCE_ROUTE, MAX_FENCE_OFFSET_NM};
+pub use fence_path::MAX_FENCE_LEGS;
+pub use region::STITCH_ZONES;
+pub use verify::MAX_STITCH_PITCH_NM;
 
 #[cfg(test)]
 mod tests;

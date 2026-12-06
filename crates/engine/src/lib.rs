@@ -55,7 +55,7 @@ pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
-pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
+pub use board::stitch::{FENCE_ROUTE, REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
@@ -310,6 +310,12 @@ enum ParamKind {
     /// A stitching grid pitch in nanometers.
     StitchPitch,
     StitchZones,
+    /// Ordered unique non-nil track or circular arc UUIDs forming a fence chain.
+    FenceTracks,
+    /// Perpendicular distance from a track centerline to a fence via center, in nanometers.
+    FenceOffset,
+    /// Which side(s) of the route receive fence vias: `both`, `left` or `right`.
+    FenceSides,
     BoardId,
     SheetId,
     CopperLayers,
@@ -530,6 +536,11 @@ impl ParamKind {
                 json!({"type":"array","minItems":2,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":non_nil_uuid_schema()})
             }
             Self::StitchPitch => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_STITCH_PITCH_NM}),
+            Self::FenceTracks => {
+                json!({"type":"array","minItems":1,"maxItems":board::stitch::MAX_FENCE_LEGS,"uniqueItems":true,"items":non_nil_uuid_schema()})
+            }
+            Self::FenceOffset => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_FENCE_OFFSET_NM}),
+            Self::FenceSides => json!({"type":"string","enum":["both","left","right"]}),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),
@@ -845,6 +856,23 @@ impl ParamKind {
                 });
                 valid.then_some(()).ok_or("must contain at least two distinct zones, up to 256 non-nil UUIDs")
             }
+            Self::FenceTracks => {
+                let valid = value.as_array().is_some_and(|ids| {
+                    (1..=board::stitch::MAX_FENCE_LEGS).contains(&ids.len())
+                        && ids
+                            .iter()
+                            .filter_map(|v| uuid::Uuid::parse_str(v.as_str()?).ok())
+                            .filter(|id| !id.is_nil())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                            == ids.len()
+                });
+                valid.then_some(()).ok_or("must contain 1 to 1024 unique non-nil track or arc UUIDs")
+            }
+            Self::FenceOffset if value.as_i64().is_some_and(|n| (1..=board::stitch::MAX_FENCE_OFFSET_NM).contains(&n)) => Ok(()),
+            Self::FenceOffset => Err("must be an offset from 1 to 100000000 nanometers"),
+            Self::FenceSides if matches!(value.as_str(), Some("both" | "left" | "right")) => Ok(()),
+            Self::FenceSides => Err("must be both, left or right"),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
@@ -1309,6 +1337,12 @@ impl Command {
             schema["oneOf"] = json!([
                 {"required": ["group"], "not": {"required": ["clear"]}},
                 {"required": ["clear"], "properties": {"clear": {"const": true}}, "not": {"required": ["group"]}},
+            ]);
+        }
+        if self.id == FENCE_ROUTE {
+            schema["oneOf"] = json!([
+                {"required": ["tracks"], "not": {"anyOf": [{"required": ["pair"]}, {"required": ["positive_tracks"]}, {"required": ["negative_tracks"]}]}},
+                {"required": ["pair", "positive_tracks", "negative_tracks"], "not": {"required": ["tracks"]}},
             ]);
         }
         schema
@@ -3461,7 +3495,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_VIA_STITCH_GROUP,
         title: "Set Via Stitch Group",
-        summary: "Put selected vias into one stitch group, or take them out with clear, in one undo step. The group is saved with the vias so it can be removed together; copies leave it behind. Locked vias refuse the change.",
+        summary: "Assign selected vias to a stitch group, or clear their group. Runs in one undo step and saves the group with the vias so they can be removed together; copies leave it behind. Locked vias refuse the change.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
@@ -3483,7 +3517,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: REMOVE_STITCH_GROUP,
         title: "Remove Stitch Group",
-        summary: "Delete every via of one stitch group in one undo step, leaving other vias, tracks and footprints unchanged. An unknown group is not found; a locked via in the group refuses the whole removal.",
+        summary: "Delete every via of one stitch group in one undo step. Leaves other vias, tracks and footprints unchanged. An unknown group is not found; a locked via in the group refuses the whole removal.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
@@ -3493,7 +3527,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: STITCH_ZONES,
         title: "Stitch Zone Overlap",
-        summary: "Place a grid of vias on the zones' net, in one stitch group, only where every addressed same-net zone overlaps, in one undo step. Sites whose via would add a design-check finding are skipped and reported with the rule; the placed count is returned. dry_run reports without editing.",
+        summary: "Stitch overlapping same-net zones with a grid of grouped vias. Places vias only where every addressed zone overlaps, in one stitch group and one undo step. Sites whose via would add a design-check finding are skipped and reported with the rule; the placed count is returned. dry_run reports without editing.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
@@ -3508,6 +3542,82 @@ const CATALOG: &[Command] = &[
                 name: "group",
                 required: true,
                 summary: "Stitch group UUID chosen by the caller for the placed vias",
+                kind: ParamKind::StitchGroupId,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via diameter; defaults to the board's preferred via diameter",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: false,
+                summary: "Via drill; defaults to the board's preferred via drill",
+                kind: ParamKind::ViaDrill,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the sites without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: FENCE_ROUTE,
+        title: "Fence Route with Vias",
+        summary: "Fence a track chain or differential pair with shielding vias. Places one or two rows at exact offset and pitch in one stitch group and one undo step. Sites whose via would add a design-check finding are skipped and reported with the rule; dry_run reports without editing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "target",
+                required: true,
+                summary: "Active shielding net (scoped persistent net or current derived anchor) assigned to the fence vias",
+                kind: ParamKind::ClassTarget,
+            },
+            Param {
+                name: "tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs forming a single routed chain; give this or pair with positive_tracks and negative_tracks",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "pair",
+                required: false,
+                summary: "Active differential pair UUID; give with positive_tracks and negative_tracks instead of tracks",
+                kind: ParamKind::PairId,
+            },
+            Param {
+                name: "positive_tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs on the differential pair's positive net",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "negative_tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs on the differential pair's negative net",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "offset_nm",
+                required: true,
+                summary: "Perpendicular distance from the track centerline to each fence via center, in nanometers",
+                kind: ParamKind::FenceOffset,
+            },
+            Param {
+                name: "pitch_nm",
+                required: true,
+                summary: "Via spacing along each fence row, larger than the via diameter",
+                kind: ParamKind::StitchPitch,
+            },
+            Param {
+                name: "sides",
+                required: false,
+                summary: "Which side(s) receive fence rows: both (default), left or right relative to traversal direction",
+                kind: ParamKind::FenceSides,
+            },
+            Param {
+                name: "group",
+                required: true,
+                summary: "Stitch group UUID chosen by the caller for the placed fence vias",
                 kind: ParamKind::StitchGroupId,
             },
             Param {
@@ -4744,6 +4854,7 @@ impl Session {
             | SET_VIA_STITCH_GROUP
             | REMOVE_STITCH_GROUP
             | STITCH_ZONES
+            | FENCE_ROUTE
             | DRAW_WIRE
             | DELETE_WIRE
             | SLICE_WIRE
@@ -5098,6 +5209,9 @@ impl Session {
         if id == STITCH_ZONES {
             return self.stitch_zones(params);
         }
+        if id == FENCE_ROUTE {
+            return self.fence_route(params);
+        }
         if id == PREVIEW_BOARD_SETUP {
             return self.preview_board_setup_with_commit(params, || Ok(()));
         }
@@ -5363,6 +5477,8 @@ impl Session {
                     | board::power::VOLTAGE_DROP
                     | board::region::INSPECT_REGION
                     | board::route_length::MEASURE_ROUTES
+                    | FENCE_ROUTE
+                    | REMOVE_STITCH_GROUP
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -5373,11 +5489,17 @@ impl Session {
                 CommandError::Unavailable(board::arc::UNSUPPORTED.into())
             });
         }
+        if matches!(id, FENCE_ROUTE | REMOVE_STITCH_GROUP)
+            && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty() && p.board.relations.is_some())
+        {
+            project.resolve_board(params.get("board").and_then(Value::as_str))?;
+            return Err(board::relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null));
+        }
         if check_copper_geometry
             && id != board::teardrop::EDIT_TEARDROPS
-            // Unroute and zone stitching cannot regenerate teardrops, and merge can absorb a track
+            // Unroute, zone stitching and route fencing cannot regenerate teardrops, and merge can absorb a track
             // referenced by an intent without reporting its loss in preview. Refuse before planning.
-            && (matches!(id, MERGE_TRACKS | UNROUTE_CONNECTION | STITCH_ZONES) || !board::track::preparation::is_copper_edit(id))
+            && (matches!(id, MERGE_TRACKS | UNROUTE_CONNECTION | STITCH_ZONES | FENCE_ROUTE) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -5447,6 +5569,7 @@ impl Session {
                 | SET_VIA_STITCH_GROUP
                 | REMOVE_STITCH_GROUP
                 | STITCH_ZONES
+                | FENCE_ROUTE
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
@@ -5870,6 +5993,9 @@ impl Session {
             REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
             STITCH_ZONES => {
                 self.stitch_zones(params)?;
+            }
+            FENCE_ROUTE => {
+                self.fence_route(params)?;
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
@@ -6413,8 +6539,37 @@ impl Session {
         refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
         contacts: Option<board::relations::islands::Contacts<'_>>,
     ) -> Result<(Project, u64), CommandError> {
+        Self::prepare_change_from_snapshot_with_contacts_and_arcs(
+            source,
+            revision,
+            defer_net_reconciliation,
+            relation_stage,
+            project,
+            reconcile,
+            refuse,
+            contacts,
+            false,
+        )
+    }
+
+    /// Same as [`Self::prepare_change_from_snapshot_with_contacts`], optionally permitting
+    /// arc-aware commands (`pcb.fence_route`) to commit grouped vias on arc boards without
+    /// footprint relations while leaving every stored circular arc unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_change_from_snapshot_with_contacts_and_arcs(
+        source: Option<&Arc<Project>>,
+        revision: u64,
+        defer_net_reconciliation: bool,
+        relation_stage: board::relations::RelationStage,
+        project: Project,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+        refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
+        contacts: Option<board::relations::islands::Contacts<'_>>,
+        allow_unchanged_arcs: bool,
+    ) -> Result<(Project, u64), CommandError> {
         use board::relations::{RelationInput, RelationStage};
-        let (mut project, highest) = Self::prepare_core_from_snapshot(source, defer_net_reconciliation, relation_stage, project, reconcile)?;
+        let (mut project, highest) =
+            Self::prepare_core_from_snapshot_with_arcs(source, defer_net_reconciliation, relation_stage, project, allow_unchanged_arcs, reconcile)?;
         let outer = relation_stage == RelationStage::Outer;
         if outer {
             let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
@@ -6516,11 +6671,30 @@ impl Session {
         project: Project,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
+        Self::prepare_core_from_snapshot_with_arcs(previous, defer_net_reconciliation, relation_stage, project, false, reconcile)
+    }
+
+    fn prepare_core_from_snapshot_with_arcs(
+        previous: Option<&Arc<Project>>,
+        defer_net_reconciliation: bool,
+        relation_stage: board::relations::RelationStage,
+        project: Project,
+        allow_unchanged_arcs: bool,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<(Project, u64), CommandError> {
         #[cfg(test)]
         annotation::tests::count_work(|work| work.preparations += 1);
         #[cfg(test)]
         pin_functions::FULL_PREPARATIONS.set(pin_functions::FULL_PREPARATIONS.get() + 1);
-        Self::prepare_change_with_reconcile(previous.map(Arc::as_ref), defer_net_reconciliation, relation_stage, project, false, reconcile)
+        Self::prepare_change_with_reconcile(
+            previous.map(Arc::as_ref),
+            defer_net_reconciliation,
+            relation_stage,
+            project,
+            false,
+            allow_unchanged_arcs,
+            reconcile,
+        )
     }
 
     /// Validate a private candidate against its source up through net reconciliation, without
@@ -6534,7 +6708,15 @@ impl Session {
         project: Project,
         allow_regeneration: bool,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_with_reconcile(source, defer_net_reconciliation, relation_stage, project, allow_regeneration, Project::reconcile_nets)
+        Self::prepare_change_with_reconcile(
+            source,
+            defer_net_reconciliation,
+            relation_stage,
+            project,
+            allow_regeneration,
+            false,
+            Project::reconcile_nets,
+        )
     }
 
     /// Shared preparation up through the command's net reconciliation rule.
@@ -6544,6 +6726,7 @@ impl Session {
         relation_stage: board::relations::RelationStage,
         mut project: Project,
         allow_regeneration: bool,
+        allow_unchanged_arcs: bool,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
         use board::relations::{self, RelationStage};
@@ -6568,7 +6751,11 @@ impl Session {
                 Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
             }
             board::track::protect_locked(previous, &project)?;
-            if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
+            if !previous.board.arcs.is_empty()
+                && previous.board.arcs == project.board.arcs
+                && previous.board != project.board
+                && (!allow_unchanged_arcs || previous.board.relations.is_some() || project.board.relations.is_some())
+            {
                 return Err(if relation_stage == RelationStage::Outer && (previous.board.relations.is_some() || project.board.relations.is_some()) {
                     relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null)
                 } else {
@@ -6701,6 +6888,24 @@ impl Session {
 
     /// Carry validated native pose selections (including unchanged align anchors) to
     /// review only. Direct and Raw commands retain the ordinary preparation path.
+    /// Commit an arc-aware stitch-group removal on a board without footprint relations while
+    /// keeping every stored circular arc unchanged.
+    pub(crate) fn change_preserving_arcs(&mut self, project: Project) -> Result<(), CommandError> {
+        let (prepared, highest) = Self::prepare_change_from_snapshot_with_contacts_and_arcs(
+            self.project.as_ref(),
+            self.revision,
+            self.defer_net_reconciliation,
+            self.relation_stage,
+            project,
+            Project::reconcile_nets,
+            |disclosure| disclosure.require_no_decisions(),
+            None,
+            true,
+        )?;
+        self.publish_prepared_change(prepared, highest);
+        Ok(())
+    }
+
     fn change_with_native_poses(&mut self, project: Project, poses: impl IntoIterator<Item = u64>) -> Result<(), CommandError> {
         if let Some((mut input, prior)) = self.relation_capture.take() {
             if prior.is_some() {

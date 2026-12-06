@@ -1,0 +1,499 @@
+//! Exact offset curves for a directed chain of straight tracks and native circular arcs.
+//!
+//! Pitch is measured along the fence row itself, not along the signal centerline, so the
+//! outside of a bend never stretches spacing and the inside never bunches stations past the
+//! trimmed corner. Every corner — line-line, line-arc, arc-line and arc-arc — is solved
+//! analytically (radius-preserving circular fillet on the outside, exact curve intersection
+//! on the inside) with zero polygonal approximation.
+use crate::{
+    CommandError,
+    board::{
+        arc::{ArcTrack, Direction, geometry::ArcGeometry},
+        track::Track,
+    },
+    schematic::{MAX_CENTER_NM, Point},
+};
+use std::f64::consts::{PI, TAU};
+use uuid::Uuid;
+
+/// Maximum number of legs in one addressed fence chain.
+pub const MAX_FENCE_LEGS: usize = 1024;
+
+const JOIN_EPSILON_NM: f64 = 1e-5;
+const MATCH_EPSILON_NM: f64 = 1e-2;
+
+#[derive(Clone, Copy, Debug)]
+struct XY(f64, f64);
+
+impl XY {
+    /// Convert a validated authored point without rounding.
+    fn from_point(at: Point) -> Self {
+        Self(at.x_nm as f64, at.y_nm as f64)
+    }
+
+    fn plus(self, b: Self) -> Self {
+        Self(self.0 + b.0, self.1 + b.1)
+    }
+
+    fn minus(self, b: Self) -> Self {
+        Self(self.0 - b.0, self.1 - b.1)
+    }
+
+    fn times(self, scale: f64) -> Self {
+        Self(self.0 * scale, self.1 * scale)
+    }
+
+    fn norm(self) -> f64 {
+        self.0.hypot(self.1)
+    }
+
+    fn cross(self, b: Self) -> f64 {
+        self.0 * b.1 - self.1 * b.0
+    }
+
+    fn dot(self, b: Self) -> f64 {
+        self.0 * b.0 + self.1 * b.1
+    }
+
+    /// Right-side normal in the board's X-right, Y-down coordinate system.
+    fn right(self) -> Self {
+        Self(-self.1, self.0)
+    }
+
+    fn unit_angle(theta: f64) -> Self {
+        Self(theta.cos(), theta.sin())
+    }
+
+    fn angle(self) -> f64 {
+        self.1.atan2(self.0)
+    }
+
+    fn rounded_in_range(self) -> Result<Point, CommandError> {
+        if !self.0.is_finite() || !self.1.is_finite() {
+            return Err(invalid("fence geometry produced a non-finite coordinate"));
+        }
+        let x = self.0.round();
+        let y = self.1.round();
+        let limit = MAX_CENTER_NM as f64;
+        if x < -limit || x > limit || y < -limit || y > limit {
+            return Err(CommandError::InvalidParams("fence via position lies outside board coordinates".into()));
+        }
+        Ok(Point { x_nm: x as i64, y_nm: y as i64 })
+    }
+}
+
+/// One authored leg in its traversal orientation. Arcs are represented by their validated
+/// circular centerline, never a sequence of chords.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Leg {
+    Line { start: Point, end: Point },
+    Arc { geometry: ArcGeometry, reverse: bool },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Curve {
+    Line { a: XY, b: XY },
+    Arc { center: XY, radius: f64, angle: f64, sweep: f64 },
+}
+
+impl Leg {
+    /// Validate the native circular geometry once and retain its traversal direction.
+    pub(super) fn arc(arc: &ArcTrack, reverse: bool) -> Result<Self, CommandError> {
+        let geometry = ArcGeometry::from_track(arc).map_err(CommandError::InvalidParams)?;
+        Ok(Self::Arc { geometry, reverse })
+    }
+
+    /// Flip the traversal orientation of this leg.
+    pub(super) fn reversed(self) -> Self {
+        match self {
+            Self::Line { start, end } => Self::Line { start: end, end: start },
+            Self::Arc { geometry, reverse } => Self::Arc { geometry, reverse: !reverse },
+        }
+    }
+
+    /// Give the two authored connection points in path direction.
+    pub(super) fn ends(self) -> (Point, Point) {
+        match self {
+            Self::Line { start, end } => (start, end),
+            Self::Arc { geometry, reverse: false } => (geometry.start_point(), geometry.end_point()),
+            Self::Arc { geometry, reverse: true } => (geometry.end_point(), geometry.start_point()),
+        }
+    }
+
+    /// Evaluate the directed native centerline and its unit traversal tangent at a joint.
+    fn tangent(self, end: bool) -> XY {
+        match self {
+            Self::Line { start, end } => {
+                let delta = XY::from_point(end).minus(XY::from_point(start));
+                delta.times(1.0 / delta.norm())
+            }
+            Self::Arc { geometry, reverse } => {
+                let direction = arc_sign(geometry, reverse);
+                XY::unit_angle(arc_angle(geometry, reverse) + if end { direction * geometry.sweep() } else { 0.0 }).right().times(direction)
+            }
+        }
+    }
+
+    /// Construct the exact parallel curve. A collapsed inner arc has no valid offset row.
+    fn offset(self, distance: f64) -> Result<Curve, CommandError> {
+        match self {
+            Self::Line { start, end } => {
+                if start == end {
+                    return Err(invalid("the route contains a zero-length track"));
+                }
+                let delta = self.tangent(false).right().times(distance);
+                Ok(Curve::Line { a: XY::from_point(start).plus(delta), b: XY::from_point(end).plus(delta) })
+            }
+            Self::Arc { geometry, reverse } => {
+                let direction = arc_sign(geometry, reverse);
+                let radius = geometry.radius() - direction * distance;
+                if radius <= JOIN_EPSILON_NM {
+                    return Err(invalid("fence offset would collapse an inner arc"));
+                }
+                let (x, y) = geometry.center();
+                Ok(Curve::Arc { center: XY(x, y), radius, angle: arc_angle(geometry, reverse), sweep: direction * geometry.sweep() })
+            }
+        }
+    }
+}
+
+/// Signed traversal in board coordinates: clockwise has increasing angle.
+fn arc_sign(geometry: ArcGeometry, reverse: bool) -> f64 {
+    if (geometry.direction() == Direction::Clockwise) != reverse { 1.0 } else { -1.0 }
+}
+
+/// Reverse traversal starts at the projected circular end, not the authored rounding offset.
+fn arc_angle(geometry: ArcGeometry, reverse: bool) -> f64 {
+    if reverse { geometry.start_angle() - arc_sign(geometry, true) * geometry.sweep() } else { geometry.start_angle() }
+}
+
+impl Curve {
+    /// Exact curve length, in row nanometers.
+    fn len(self) -> f64 {
+        match self {
+            Self::Line { a, b } => b.minus(a).norm(),
+            Self::Arc { radius, sweep, .. } => radius * sweep.abs(),
+        }
+    }
+
+    /// Interpolate by fraction of the curve's length.
+    fn at(self, fraction: f64) -> XY {
+        match self {
+            Self::Line { a, b } => a.plus(b.minus(a).times(fraction)),
+            Self::Arc { center, radius, angle, sweep } => center.plus(XY::unit_angle(angle + fraction * sweep).times(radius)),
+        }
+    }
+}
+
+fn invalid(message: &str) -> CommandError {
+    CommandError::InvalidParams(message.into())
+}
+
+/// Resolve an ordered list of track and/or circular arc UUIDs into an oriented touching chain.
+/// Individual segments drawn backwards relative to the chain are reversed automatically;
+/// a single-segment chain keeps its authored `start -> end` direction.
+pub(super) fn resolve_chain(tracks: &[Track], arcs: &[ArcTrack], ids: &[Uuid]) -> Result<Vec<Leg>, CommandError> {
+    if ids.is_empty() || ids.len() > MAX_FENCE_LEGS {
+        return Err(invalid(&format!("a fence chain must name 1 to {MAX_FENCE_LEGS} tracks or arcs")));
+    }
+    let mut raw = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if let Ok(index) = tracks.binary_search_by_key(&id, |track| track.id) {
+            let track = &tracks[index];
+            if track.start == track.end {
+                return Err(invalid("the route contains a zero-length track"));
+            }
+            raw.push(Leg::Line { start: track.start, end: track.end });
+        } else if let Ok(index) = arcs.binary_search_by_key(&id, |arc| arc.id) {
+            raw.push(Leg::arc(&arcs[index], false)?);
+        } else {
+            return Err(CommandError::NotFound(format!("unknown track or arc {id}")));
+        }
+    }
+    if raw.len() == 1 {
+        return Ok(raw);
+    }
+    let (s0, e0) = raw[0].ends();
+    let (s1, e1) = raw[1].ends();
+    let first = if e0 == s1 || e0 == e1 {
+        raw[0]
+    } else if s0 == s1 || s0 == e1 {
+        raw[0].reversed()
+    } else {
+        return Err(invalid("fence path must be an ordered chain with touching endpoints"));
+    };
+    let mut ordered = Vec::with_capacity(raw.len());
+    let mut cursor = first.ends().1;
+    ordered.push(first);
+    for leg in raw.into_iter().skip(1) {
+        let (s, e) = leg.ends();
+        if s == cursor {
+            ordered.push(leg);
+            cursor = e;
+        } else if e == cursor {
+            ordered.push(leg.reversed());
+            cursor = s;
+        } else {
+            return Err(invalid("fence path must be an ordered chain with touching endpoints"));
+        }
+    }
+    Ok(ordered)
+}
+
+/// Reverse the traversal direction of an entire chain of legs.
+pub(super) fn reverse_chain(legs: &[Leg]) -> Vec<Leg> {
+    legs.iter().rev().map(|leg| leg.reversed()).collect()
+}
+
+/// Determine the outward side of each parallel pair member. Both paths must be oriented
+/// the same way, with their neighboring endpoints on consistent sides. The selected
+/// member geometry itself is still checked against board rules at all proposed sites.
+pub(super) fn outer_sides(a: &[Leg], b: &[Leg]) -> Result<(f64, f64), CommandError> {
+    let side = |at: bool| -> Result<f64, CommandError> {
+        let (a, b) = if at { (a.last(), b.last()) } else { (a.first(), b.first()) };
+        let (Some(a), Some(b)) = (a, b) else {
+            return Err(invalid("both pair paths are required"));
+        };
+        let na = a.tangent(at);
+        let nb = b.tangent(at);
+        let end = |leg: Leg| {
+            let (start, end) = leg.ends();
+            XY::from_point(if at { end } else { start })
+        };
+        let delta = end(*b).minus(end(*a));
+        let (x, y) = (na.cross(delta), nb.cross(delta));
+        if na.dot(nb) <= 0.0 || x.abs() <= JOIN_EPSILON_NM || y.abs() <= JOIN_EPSILON_NM || x.signum() != y.signum() {
+            return Err(invalid("orient both pair paths in the same direction and select matching endpoints"));
+        }
+        Ok(x.signum())
+    };
+    let sign = side(false)?;
+    if sign != side(true)? {
+        return Err(invalid("pair paths cross or switch sides"));
+    }
+    Ok((-sign, sign))
+}
+
+/// Align `negative` to `positive` when the negative member was authored in reverse order,
+/// returning the aligned negative chain and `(positive_sign, negative_sign)`.
+pub(super) fn align_pair_legs(positive: &[Leg], negative: &[Leg]) -> Result<(Vec<Leg>, (f64, f64)), CommandError> {
+    match outer_sides(positive, negative) {
+        Ok(signs) => Ok((negative.to_vec(), signs)),
+        Err(forward_error) => {
+            let reversed = reverse_chain(negative);
+            match outer_sides(positive, &reversed) {
+                Ok(signs) => Ok((reversed, signs)),
+                Err(_) => Err(forward_error),
+            }
+        }
+    }
+}
+
+/// Parameter fraction `s in (0, 1)` of point `point` along an arc `(center, angle, sweep)`,
+/// if it lies strictly inside the arc with at least `JOIN_EPSILON_NM` remaining on both sides.
+fn arc_interior_fraction(center: XY, radius: f64, angle: f64, sweep: f64, point: XY) -> Option<f64> {
+    let span = sweep.abs();
+    if span <= 0.0 || radius <= 0.0 {
+        return None;
+    }
+    let phi = point.minus(center).angle();
+    let delta = if sweep >= 0.0 { (phi - angle).rem_euclid(TAU) } else { (angle - phi).rem_euclid(TAU) };
+    let s = delta / span;
+    let margin = JOIN_EPSILON_NM / (radius * span);
+    if s > margin && s < 1.0 - margin { Some(s) } else { None }
+}
+
+/// Analytical interior intersections between line segment `a..b` and circle `(center, radius)`.
+/// Returns `(t, point)` pairs strictly inside the segment with remaining length > `JOIN_EPSILON_NM`.
+fn line_circle_intersections(a: XY, b: XY, center: XY, radius: f64) -> Vec<(f64, XY)> {
+    let d = b.minus(a);
+    let len = d.norm();
+    let aa = d.dot(d);
+    if len <= JOIN_EPSILON_NM || aa <= 0.0 {
+        return Vec::new();
+    }
+    let f = a.minus(center);
+    let bb = 2.0 * f.dot(d);
+    let cc = f.dot(f) - radius * radius;
+    let disc = bb * bb - 4.0 * aa * cc;
+    if disc < 0.0 {
+        return Vec::new();
+    }
+    let root = disc.sqrt();
+    let margin = JOIN_EPSILON_NM / len;
+    let mut hits = Vec::with_capacity(2);
+    for sign in [-1.0, 1.0] {
+        let t = (-bb + sign * root) / (2.0 * aa);
+        if t > margin && t < 1.0 - margin {
+            hits.push((t, a.plus(d.times(t))));
+        }
+    }
+    hits
+}
+
+/// Analytical intersections between two circles `(c1, r1)` and `(c2, r2)`.
+fn circle_circle_intersections(c1: XY, r1: f64, c2: XY, r2: f64) -> Vec<XY> {
+    let delta = c2.minus(c1);
+    let d = delta.norm();
+    if d <= JOIN_EPSILON_NM || d > r1 + r2 + MATCH_EPSILON_NM || d < (r1 - r2).abs() - MATCH_EPSILON_NM {
+        return Vec::new();
+    }
+    let x = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+    let h_sq = (r1 * r1 - x * x).max(0.0);
+    let h = h_sq.sqrt();
+    let mid = c1.plus(delta.times(x / d));
+    let perp = delta.right().times(h / d);
+    if h <= JOIN_EPSILON_NM { vec![mid] } else { vec![mid.plus(perp), mid.minus(perp)] }
+}
+
+/// Connect offset legs with a radius-preserving outside fillet or an analytically trimmed
+/// inside corner (supporting line-line, line-arc, arc-line and arc-arc joints).
+fn join(previous: Leg, next: Leg, a: &mut Curve, b: &mut Curve, offset: f64) -> Result<Option<Curve>, CommandError> {
+    let u = previous.tangent(true);
+    let v = next.tangent(false);
+    let (turn, alignment) = (u.cross(v), u.dot(v));
+    if turn.abs() < 1e-9 {
+        return if alignment > 0.0 { Ok(None) } else { Err(invalid("a fence cannot follow a reversing route")) };
+    }
+    if turn * offset < 0.0 {
+        let center = XY::from_point(previous.ends().1);
+        let angle = a.at(1.0).minus(center).angle();
+        let raw = b.at(0.0).minus(center).angle() - angle;
+        let sweep = if turn > 0.0 { raw.rem_euclid(TAU) } else { -(-raw).rem_euclid(TAU) };
+        if sweep.abs() > PI + 1e-6 {
+            return Err(invalid("fence corner is ambiguous"));
+        }
+        return Ok(Some(Curve::Arc { center, radius: offset.abs(), angle, sweep }));
+    }
+    match (*a, *b) {
+        (Curve::Line { a: start, b: end }, Curve::Line { a: next_start, b: next_end }) => {
+            let moved = next_start.minus(end);
+            let point = end.plus(u.times(moved.cross(v) / turn));
+            if point.minus(start).dot(u) <= JOIN_EPSILON_NM || next_end.minus(point).dot(v) <= JOIN_EPSILON_NM {
+                return Err(invalid("inner fence corner is too tight for the offset"));
+            }
+            *a = Curve::Line { a: start, b: point };
+            *b = Curve::Line { a: point, b: next_end };
+            Ok(None)
+        }
+        (Curve::Line { a: start, b: end }, Curve::Arc { center, radius, angle, sweep }) => {
+            let line_len = end.minus(start).norm();
+            let arc_len = radius * sweep.abs();
+            let best = line_circle_intersections(start, end, center, radius)
+                .into_iter()
+                .filter_map(|(t, point)| {
+                    let s = arc_interior_fraction(center, radius, angle, sweep, point)?;
+                    let trimmed = (1.0 - t) * line_len + s * arc_len;
+                    Some((trimmed, point, s))
+                })
+                .min_by(|x, y| x.0.total_cmp(&y.0));
+            let Some((_, point, s)) = best else {
+                return Err(invalid("inner fence corner is too tight for the offset"));
+            };
+            let new_a = Curve::Line { a: start, b: point };
+            let new_b = Curve::Arc { center, radius, angle: angle + s * sweep, sweep: sweep * (1.0 - s) };
+            if new_a.len() <= JOIN_EPSILON_NM || new_b.len() <= JOIN_EPSILON_NM || new_a.at(1.0).minus(new_b.at(0.0)).norm() > MATCH_EPSILON_NM {
+                return Err(invalid("inner fence corner is too tight for the offset"));
+            }
+            *a = new_a;
+            *b = new_b;
+            Ok(None)
+        }
+        (Curve::Arc { center, radius, angle, sweep }, Curve::Line { a: next_start, b: next_end }) => {
+            let arc_len = radius * sweep.abs();
+            let line_len = next_end.minus(next_start).norm();
+            let best = line_circle_intersections(next_start, next_end, center, radius)
+                .into_iter()
+                .filter_map(|(t, point)| {
+                    let s = arc_interior_fraction(center, radius, angle, sweep, point)?;
+                    let trimmed = (1.0 - s) * arc_len + t * line_len;
+                    Some((trimmed, point, s))
+                })
+                .min_by(|x, y| x.0.total_cmp(&y.0));
+            let Some((_, point, s)) = best else {
+                return Err(invalid("inner fence corner is too tight for the offset"));
+            };
+            let new_a = Curve::Arc { center, radius, angle, sweep: sweep * s };
+            let new_b = Curve::Line { a: point, b: next_end };
+            if new_a.len() <= JOIN_EPSILON_NM || new_b.len() <= JOIN_EPSILON_NM || new_a.at(1.0).minus(new_b.at(0.0)).norm() > MATCH_EPSILON_NM {
+                return Err(invalid("inner fence corner is too tight for the offset"));
+            }
+            *a = new_a;
+            *b = new_b;
+            Ok(None)
+        }
+        (Curve::Arc { center: c1, radius: r1, angle: a1, sweep: sw1 }, Curve::Arc { center: c2, radius: r2, angle: a2, sweep: sw2 }) => {
+            let len1 = r1 * sw1.abs();
+            let len2 = r2 * sw2.abs();
+            let best = circle_circle_intersections(c1, r1, c2, r2)
+                .into_iter()
+                .filter_map(|point| {
+                    let s1 = arc_interior_fraction(c1, r1, a1, sw1, point)?;
+                    let s2 = arc_interior_fraction(c2, r2, a2, sw2, point)?;
+                    let trimmed = (1.0 - s1) * len1 + s2 * len2;
+                    Some((trimmed, s1, s2))
+                })
+                .min_by(|x, y| x.0.total_cmp(&y.0));
+            let Some((_, s1, s2)) = best else {
+                return Err(invalid("inner fence corner is too tight for the offset"));
+            };
+            let new_a = Curve::Arc { center: c1, radius: r1, angle: a1, sweep: sw1 * s1 };
+            let new_b = Curve::Arc { center: c2, radius: r2, angle: a2 + s2 * sw2, sweep: sw2 * (1.0 - s2) };
+            if new_a.len() <= JOIN_EPSILON_NM || new_b.len() <= JOIN_EPSILON_NM || new_a.at(1.0).minus(new_b.at(0.0)).norm() > MATCH_EPSILON_NM {
+                return Err(invalid("inner fence corner is too tight for the offset"));
+            }
+            *a = new_a;
+            *b = new_b;
+            Ok(None)
+        }
+    }
+}
+
+/// Sample one row beginning at its offset start. Carry the pitch across joints and arcs.
+/// The cap is checked before allocation, even on a vanishingly small pitch.
+pub(super) fn row(legs: &[Leg], offset: f64, pitch: i64, cap: usize) -> Result<Vec<Point>, CommandError> {
+    if legs.is_empty() {
+        return Err(invalid("fence path cannot be empty"));
+    }
+    if pitch <= 0 {
+        return Err(invalid("pitch_nm must be positive"));
+    }
+    if !offset.is_finite() || offset == 0.0 {
+        return Err(invalid("offset_nm must be nonzero"));
+    }
+    let mut curves = legs.iter().map(|leg| leg.offset(offset)).collect::<Result<Vec<_>, _>>()?;
+    let mut joined = Vec::with_capacity(curves.len().saturating_mul(2));
+    for (i, pair) in legs.windows(2).enumerate() {
+        if pair[0].ends().1 != pair[1].ends().0 {
+            return Err(invalid("fence path must be an ordered chain with touching endpoints"));
+        }
+        let (past, future) = curves.split_at_mut(i + 1);
+        let extra = join(pair[0], pair[1], &mut past[i], &mut future[0], offset)?;
+        joined.push(past[i]);
+        joined.extend(extra);
+    }
+    joined.extend(curves.last().copied());
+    let mut sites = Vec::new();
+    let mut station = 0.0;
+    let mut start = 0.0;
+    for curve in joined {
+        let len = curve.len();
+        if len <= JOIN_EPSILON_NM {
+            continue;
+        }
+        let end = start + len;
+        while station <= end + JOIN_EPSILON_NM {
+            if sites.len() >= cap {
+                return Err(CommandError::CapExceeded("too many via fence sites; increase the pitch or shorten the path".into()));
+            }
+            let at = curve.at(((station - start) / len).clamp(0.0, 1.0)).rounded_in_range()?;
+            sites.push(at);
+            station += pitch as f64;
+        }
+        start = end;
+    }
+    Ok(sites)
+}
+
+#[cfg(test)]
+mod tests;

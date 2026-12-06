@@ -1,0 +1,622 @@
+use super::*;
+use crate::{
+    ADD_DRAWING, ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, REMOVE_STITCH_GROUP, SessionScope,
+    board::{
+        arc::{ArcTrack, Direction, SET_ARCS, UNSUPPORTED as ARC_UNSUPPORTED},
+        drc::Kind,
+        fill::worker,
+        setup::LayerPurpose,
+        stitch::verify::Planner,
+        teardrop::{EDIT_TEARDROPS, Length, Parameters as TeardropParameters, Record as TeardropRecord, UNSUPPORTED as TEARDROP_UNSUPPORTED},
+        track::tests::view,
+        zones::{ADD_ZONE, Options as ZoneOptions},
+    },
+    nets::{CREATE_PAIR, PROMOTE},
+    persistence::{decode_documents, encode_documents},
+};
+use std::collections::BTreeMap;
+
+fn pt(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+fn rect_mm(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<Point> {
+    [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x, y]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 }).to_vec()
+}
+
+struct FenceFixture {
+    session: Session,
+    copper: Vec<Uuid>,
+    gnd_net: Uuid,
+    gnd_target: Value,
+    sig_p_net: Uuid,
+    sig_p_target: Value,
+    sig_n_net: Uuid,
+    sig_n_target: Value,
+    other_target: Value,
+}
+
+/// 2-layer board with four distinct promoted active nets (GND, SIG_P, SIG_N, OTHER),
+/// footprints tucked along y = 20 mm well clear of the [-6..16 mm, -4..10 mm] routing corridor,
+/// and a closed outline [-10..30 mm, -10..30 mm].
+fn fence_fixture(copper_layers_count: u8) -> FenceFixture {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":copper_layers_count,"expected_revision":s.revision()})).unwrap();
+    // 8 resistors (4 pairs -> 4 nets) placed along y = 20 mm.
+    for i in 0..8i64 {
+        let x = (-6 + i * 4) * 1_000_000;
+        let y = 20_000_000;
+        s.apply("schematic.place_symbol", &json!({"definition":"resistor","x_nm":x,"y_nm":y,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        s.apply(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    for pair in symbols.as_chunks::<2>().0 {
+        s.apply(
+            "schematic.connect_pins",
+            &json!({"from":{"symbol":pair[0],"terminal":"1"},"to":{"symbol":pair[1],"terminal":"1"},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    let layers = view(&s).layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper: Vec<_> = view(&s).setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    s.apply(ADD_DRAWING, &json!({"layer":outline,"points":rect_mm(-10, -10, 30, 30),"closed":true,"expected_revision":s.revision()})).unwrap();
+
+    let fps: Vec<_> = view(&s).footprints().map(|fp| fp.id.clone()).collect();
+    let mut promote_net = |index: usize| -> (Uuid, Value) {
+        s.apply(PROMOTE, &json!({"anchor":{"symbol":symbols[index],"terminal":"1"},"expected_revision":s.revision()})).unwrap();
+        let derived = view(&s).net_class_target_for_copper(&format!("{}:1", fps[index])).unwrap().unwrap();
+        let project = s.project().unwrap();
+        let (_, id) = project.with_promoted_net(&derived).unwrap();
+        let persistent =
+            serde_json::to_value(crate::nets::ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: id }).unwrap();
+        (id, persistent)
+    };
+    let (gnd_net, gnd_target) = promote_net(0);
+    let (sig_p_net, sig_p_target) = promote_net(2);
+    let (sig_n_net, sig_n_target) = promote_net(4);
+    let (_other_net, other_target) = promote_net(6);
+    FenceFixture { session: s, copper, gnd_net, gnd_target, sig_p_net, sig_p_target, sig_n_net, sig_n_target, other_target }
+}
+
+/// Add a straight track segment (150 um width) and return its new UUID.
+fn add_track(s: &mut Session, layer: Uuid, start: Point, end: Point) -> Uuid {
+    let before: BTreeSet<_> = view(s).tracks().iter().map(|t| t.id).collect();
+    s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":150_000,"points":[start, end],"expected_revision":s.revision()})).unwrap();
+    view(s).tracks().iter().find(|t| !before.contains(&t.id)).unwrap().id
+}
+
+/// Place a via with an explicit net assignment and return its UUID.
+fn add_net_via(s: &mut Session, at: Point, target: &Value) -> Uuid {
+    let before: BTreeSet<_> = view(s).vias().iter().map(|v| v.id).collect();
+    s.apply(ADD_VIA, &json!({"at":at,"target":target,"via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":s.revision()})).unwrap();
+    view(s).vias().iter().find(|v| !before.contains(&v.id)).unwrap().id
+}
+
+fn fence(s: &mut Session, extra: Value) -> Result<Value, CommandError> {
+    let mut params = json!({
+        "board": view(s).target.board,
+        "expected_revision": s.revision(),
+        "offset_nm": 500_000,
+        "pitch_nm": 1_000_000,
+        "via_diameter_nm": 400_000,
+        "via_drill_nm": 200_000,
+        "group": Uuid::from_u128(0x00fe_0ce1),
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        params[k] = v.clone();
+    }
+    s.execute(FENCE_ROUTE, &params)
+}
+
+fn non_unconnected_findings(s: &Session) -> Vec<crate::board::drc::Violation> {
+    view(s).check_design(view(s).effective_rules().values).violations.into_iter().filter(|v| v.kind != Kind::Unconnected).collect()
+}
+
+/// Core done test: 0.5 mm offset, 1.0 mm pitch along an L-shaped routed track places exact rows
+/// within 1 nm of analytical coordinates, passes DRC cleanly, preserves hand-placed vias,
+/// undoes in one step, and removes cleanly as one stitch group.
+#[test]
+fn l_track_half_mm_offset_one_mm_pitch_places_exact_rows_and_single_undo() {
+    let mut fx = fence_fixture(2);
+    // Feed SIG_P from an anchor via at (-5, 0) well clear of the fenced L-route (0,0)-(3,0)-(3,3).
+    let anchor_via = add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
+    let _feeder = add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
+    let leg1 = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(3_000_000, 0));
+    let leg2 = add_track(&mut fx.session, fx.copper[0], pt(3_000_000, 0), pt(3_000_000, 3_000_000));
+    // Also place an unrelated hand-placed GND via far from the fence.
+    let manual_via = add_net_via(&mut fx.session, pt(15_000_000, 0), &fx.gnd_target);
+
+    assert!(non_unconnected_findings(&fx.session).is_empty());
+    let before_rev = fx.session.revision();
+    let group = Uuid::from_u128(0x00fe_0ce1);
+
+    let result = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [leg1, leg2], "group": group})).unwrap();
+    let report = &result["fence"];
+    assert_eq!(fx.session.revision(), before_rev + 1);
+    assert_eq!(result["revision"], fx.session.revision());
+    assert_eq!(report["dry_run"], false);
+    assert_eq!(report["sides"], "both");
+    assert_eq!(report["net"], json!(fx.gnd_net));
+    assert_eq!(report["group"], json!(group));
+    assert_eq!(report["sites"], 13);
+    assert_eq!(report["occupied"], 0);
+    assert_eq!(report["placed"], 13);
+    assert_eq!(report["skipped"].as_array().unwrap().len(), 0);
+
+    // Exact expected positions: left (outer) row first, then right (inner) row.
+    let expected = [
+        // Left (outside of 90° right turn, -500_000)
+        pt(0, -500_000),
+        pt(1_000_000, -500_000),
+        pt(2_000_000, -500_000),
+        pt(3_000_000, -500_000),
+        pt(3_500_000, 214_602),
+        pt(3_500_000, 1_214_602),
+        pt(3_500_000, 2_214_602),
+        // Right (inside of 90° right turn, +500_000)
+        pt(0, 500_000),
+        pt(1_000_000, 500_000),
+        pt(2_000_000, 500_000),
+        pt(2_500_000, 1_000_000),
+        pt(2_500_000, 2_000_000),
+        pt(2_500_000, 3_000_000),
+    ];
+    let reported_vias = report["vias"].as_array().unwrap();
+    assert_eq!(reported_vias.len(), expected.len());
+    for (entry, want) in reported_vias.iter().zip(expected) {
+        let got: Point = serde_json::from_value(entry["at"].clone()).unwrap();
+        assert!(got.x_nm.abs_diff(want.x_nm) <= 1 && got.y_nm.abs_diff(want.y_nm) <= 1, "site {got:?} differed from {want:?} by more than 1 nm");
+    }
+
+    // Every placed via is an ordinary grouped via on GND; DRC stays completely clean.
+    let grouped: Vec<_> = view(&fx.session).vias().iter().filter(|v| v.stitch_group == Some(group)).collect();
+    assert_eq!(grouped.len(), 13);
+    assert!(grouped.iter().all(|v| v.net_assignment.is_some_and(|a| a.net == fx.gnd_net) && !v.locked));
+    assert!(non_unconnected_findings(&fx.session).is_empty(), "{:?}", non_unconnected_findings(&fx.session));
+
+    // Single atomic undo removes all 13 fence vias and keeps manual/anchor vias intact.
+    fx.session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(view(&fx.session).vias().len(), 2);
+    assert!(view(&fx.session).vias().iter().any(|v| v.id == manual_via));
+    assert!(view(&fx.session).vias().iter().any(|v| v.id == anchor_via));
+
+    // Redo restores all 13 fence vias; remove_stitch_group removes only the fence group.
+    fx.session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(view(&fx.session).vias().len(), 15);
+    fx.session
+        .apply(REMOVE_STITCH_GROUP, &json!({"board":view(&fx.session).target.board,"expected_revision":fx.session.revision(),"group":group}))
+        .unwrap();
+    assert_eq!(view(&fx.session).vias().len(), 2);
+    assert!(view(&fx.session).vias().iter().any(|v| v.id == manual_via && v.stitch_group.is_none()));
+    assert!(view(&fx.session).vias().iter().any(|v| v.id == anchor_via && v.stitch_group.is_none()));
+}
+
+/// Single-side selection (`left` / `right`), side-effect-free `dry_run`, occupied site
+/// preservation, stale revision refusal, read-only scope refusal, and same-net refusal.
+#[test]
+fn single_side_dry_run_occupied_and_admission_guards() {
+    let mut fx = fence_fixture(2);
+    add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
+    add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
+    let leg = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(3_000_000, 0));
+    // Pre-place a hand-placed GND via at (1 mm, 0.5 mm) so that station is already occupied.
+    let occupied_via = add_net_via(&mut fx.session, pt(1_000_000, 500_000), &fx.gnd_target);
+
+    // Same net as fenced signal track is refused.
+    assert!(matches!(fence(&mut fx.session, json!({"target": fx.sig_p_target, "tracks": [leg]})), Err(CommandError::InvalidParams(_))));
+
+    // Dry run reports exact sites and occupied count without editing revision or snapshot.
+    let before = fx.session.snapshot().unwrap();
+    let rev = fx.session.revision();
+    let preview = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [leg], "sides": "right", "dry_run": true})).unwrap();
+    assert!(Arc::ptr_eq(&before, &fx.session.snapshot().unwrap()));
+    assert_eq!(fx.session.revision(), rev);
+    assert_eq!(preview["fence"]["dry_run"], true);
+    assert_eq!(preview["fence"]["sides"], "right");
+    assert_eq!(preview["fence"]["sites"], 4);
+    assert_eq!(preview["fence"]["occupied"], 1);
+    assert_eq!(preview["fence"]["placed"], 3);
+
+    // Stale revision and read-only scope are refused before any mutation.
+    let stale_params = json!({
+        "board": view(&fx.session).target.board,
+        "expected_revision": rev - 1,
+        "target": fx.gnd_target,
+        "tracks": [leg],
+        "offset_nm": 500_000,
+        "pitch_nm": 1_000_000,
+        "group": Uuid::from_u128(0x00fe_0ce2),
+    });
+    assert!(matches!(fx.session.execute(FENCE_ROUTE, &stale_params), Err(CommandError::StaleRevision { .. })));
+
+    let mut ro = Session::with_scope(SessionScope::ReadOnly);
+    ro.open_snapshot(before.clone());
+    let ro_params = json!({
+        "board": view(&ro).target.board,
+        "expected_revision": ro.revision(),
+        "target": fx.gnd_target,
+        "tracks": [leg],
+        "offset_nm": 500_000,
+        "pitch_nm": 1_000_000,
+        "group": Uuid::from_u128(0x00fe_0ce2),
+    });
+    assert!(matches!(ro.execute(FENCE_ROUTE, &ro_params), Err(CommandError::OutOfScope { .. })));
+    assert!(matches!(ro.prepare_copper_edit(FENCE_ROUTE, &ro_params), Err(CommandError::OutOfScope { .. })));
+
+    // Left-only row places 4 vias at y = -500_000 and never disturbs occupied_via at y = +500_000.
+    let left_group = Uuid::from_u128(0x00fe_0ce3);
+    let left_res = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [leg], "sides": "left", "group": left_group})).unwrap();
+    assert_eq!(left_res["fence"]["placed"], 4);
+    assert_eq!(left_res["fence"]["occupied"], 0);
+    assert!(view(&fx.session).vias().iter().filter(|v| v.stitch_group == Some(left_group)).all(|v| v.at.y_nm == -500_000));
+    assert!(view(&fx.session).vias().iter().any(|v| v.id == occupied_via && v.stitch_group.is_none()));
+}
+
+/// Circular arc routes (straight + native circular arc, including sharp inner arc joins)
+/// fence cleanly with circular-copper DRC, persist byte-identically, and support group removal.
+#[test]
+fn circular_arc_route_fence_drc_clean_persistence_and_group_removal() {
+    let mut fx = fence_fixture(2);
+    // Place an anchor via for SIG_P and a straight feeder (-5, 0) -> (0, 0) -> (4, 0).
+    let anchor = add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
+    let _feeder = add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
+    let straight = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(4_000_000, 0));
+    // Add a circular arc (4, 0) -> (0, 4) centered at (0, 0), clockwise (90° sharp inner joint at (4, 0)).
+    let arc_id = Uuid::from_u128(0x000a_0c01);
+    let arc = ArcTrack {
+        id: arc_id,
+        layer: fx.copper[0],
+        width_nm: 150_000,
+        center: pt(0, 0),
+        start: pt(4_000_000, 0),
+        end: pt(0, 4_000_000),
+        direction: Direction::Clockwise,
+    };
+    fx.session.apply(SET_ARCS, &json!({"board":view(&fx.session).target.board,"expected_revision":fx.session.revision(),"arcs":[arc]})).unwrap();
+
+    let group = Uuid::from_u128(0x00fe_0ca1);
+    let res = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [straight, arc_id], "group": group})).unwrap();
+    let placed = res["fence"]["placed"].as_u64().unwrap();
+    assert!(placed >= 15, "{res:#}");
+    assert_eq!(res["fence"]["skipped"].as_array().unwrap().len(), 0, "{res:#}");
+    // Circular-copper DRC stays completely clean after fencing along the arc.
+    assert!(non_unconnected_findings(&fx.session).is_empty(), "{:?}", non_unconnected_findings(&fx.session));
+
+    // Persistence round-trip keeps both the circular arc and every grouped fence via.
+    let saved = encode_documents(fx.session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    assert_eq!(reopened.board.arcs.len(), 1);
+    assert_eq!(reopened.board.vias.iter().filter(|v| v.stitch_group == Some(group)).count() as u64, placed);
+
+    // Group removal works on the arc board and leaves the non-grouped anchor via alone.
+    fx.session
+        .apply(REMOVE_STITCH_GROUP, &json!({"board":view(&fx.session).target.board,"expected_revision":fx.session.revision(),"group":group}))
+        .unwrap();
+    assert_eq!(view(&fx.session).vias().len(), 1);
+    assert_eq!(view(&fx.session).vias()[0].id, anchor);
+}
+
+/// Differential pair fencing places vias strictly on the outward sides of the active pair,
+/// auto-aligns oppositely authored member tracks, verifies member net identities, and refuses
+/// mismatched nets, inactive pairs, shielding with a pair member net, or crossing paths.
+#[test]
+fn differential_pair_outward_fencing_and_net_verification() {
+    let mut fx = fence_fixture(2);
+    let pair_id = Uuid::from_u128(0x00da_0001);
+    fx.session
+        .apply(
+            CREATE_PAIR,
+            &json!({"pair":pair_id,"name":"DIFF_0","positive":fx.sig_p_net,"negative":fx.sig_n_net,"expected_revision":fx.session.revision()}),
+        )
+        .unwrap();
+
+    // Positive leg along y = 0 from x = 0..4 mm (fed from x = -5 mm).
+    add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
+    add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
+    let pos_track = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(4_000_000, 0));
+
+    // Negative leg along y = 400 um from x = 4..0 mm (drawn backwards to verify auto-alignment, fed from x = -5 mm).
+    add_net_via(&mut fx.session, pt(-5_000_000, 1_500_000), &fx.sig_n_target);
+    add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 1_500_000), pt(-2_000_000, 400_000));
+    add_track(&mut fx.session, fx.copper[0], pt(-2_000_000, 400_000), pt(0, 400_000));
+    let neg_track = add_track(&mut fx.session, fx.copper[0], pt(4_000_000, 400_000), pt(0, 400_000));
+
+    // Unrelated track on OTHER net for negative-test net-identity verification.
+    add_net_via(&mut fx.session, pt(-5_000_000, 5_000_000), &fx.other_target);
+    let wrong_net_track = add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 5_000_000), pt(4_000_000, 5_000_000));
+
+    // Net-identity and shielding-net refusals:
+    assert!(matches!(
+        fence(
+            &mut fx.session,
+            json!({"target": fx.gnd_target, "pair": pair_id, "positive_tracks": [wrong_net_track], "negative_tracks": [neg_track]})
+        ),
+        Err(CommandError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        fence(&mut fx.session, json!({"target": fx.gnd_target, "pair": pair_id, "positive_tracks": [neg_track], "negative_tracks": [pos_track]})),
+        Err(CommandError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        fence(&mut fx.session, json!({"target": fx.sig_p_target, "pair": pair_id, "positive_tracks": [pos_track], "negative_tracks": [neg_track]})),
+        Err(CommandError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        fence(
+            &mut fx.session,
+            json!({"target": fx.gnd_target, "pair": Uuid::from_u128(0xdead), "positive_tracks": [pos_track], "negative_tracks": [neg_track]})
+        ),
+        Err(CommandError::NotFound(_))
+    ));
+
+    // Valid pair fence: positive outward is y = -500_000, negative outward is y = 400_000 + 500_000 = 900_000.
+    // Zero vias are ever placed in the 400 um gap between the two coupled legs!
+    let group = Uuid::from_u128(0x00fe_0d01);
+    let res = fence(
+        &mut fx.session,
+        json!({
+            "target": fx.gnd_target,
+            "pair": pair_id,
+            "positive_tracks": [pos_track],
+            "negative_tracks": [neg_track],
+            "group": group,
+        }),
+    )
+    .unwrap();
+    let report = &res["fence"];
+    assert_eq!(report["pair"], json!(pair_id));
+    assert_eq!(report["placed"], 10);
+    assert_eq!(report["skipped"].as_array().unwrap().len(), 0);
+    let grouped: Vec<_> = view(&fx.session).vias().iter().filter(|v| v.stitch_group == Some(group)).collect();
+    assert_eq!(grouped.len(), 10);
+    assert_eq!(grouped.iter().filter(|v| v.at.y_nm == -500_000).count(), 5);
+    assert_eq!(grouped.iter().filter(|v| v.at.y_nm == 900_000).count(), 5);
+    assert!(grouped.iter().all(|v| v.at.y_nm <= -500_000 || v.at.y_nm >= 900_000));
+    assert!(non_unconnected_findings(&fx.session).is_empty(), "{:?}", non_unconnected_findings(&fx.session));
+
+    // Single-side pair fence (`sides: "left"`) places only the y = -500_000 outward row.
+    fx.session.apply("edit.undo", &json!({})).unwrap();
+    let left_only = fence(
+        &mut fx.session,
+        json!({
+            "target": fx.gnd_target,
+            "pair": pair_id,
+            "positive_tracks": [pos_track],
+            "negative_tracks": [neg_track],
+            "sides": "left",
+            "group": group,
+        }),
+    )
+    .unwrap();
+    assert_eq!(left_only["fence"]["placed"], 5);
+    assert!(view(&fx.session).vias().iter().filter(|v| v.stitch_group == Some(group)).all(|v| v.at.y_nm == -500_000));
+}
+
+/// Sites colliding with a foreign-net track are skipped with their rule, never joining different
+/// nets; on a board with copper zones, zone fill stays consistent, unfilled pours are refused,
+/// browser-worker fill isolation works identically to native, and fill-cache state survives commit/undo.
+#[test]
+fn obstacles_skipped_zones_stay_consistent_and_browser_worker_matches_native() {
+    let mut fx = fence_fixture(2);
+    // Route SIG_P on top layer along (0, 0) -> (6 mm, 0).
+    add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
+    add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
+    let sig_track = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(6_000_000, 0));
+
+    // Place a foreign-net (OTHER) obstacle track right through x = 2 mm on the +Y (right) side!
+    add_net_via(&mut fx.session, pt(2_000_000, 5_000_000), &fx.other_target);
+    add_track(&mut fx.session, fx.copper[0], pt(2_000_000, 5_000_000), pt(2_000_000, 500_000));
+
+    // Add a GND reference plane on the bottom layer covering the routing corridor.
+    fx.session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "layer": fx.copper[1],
+                "target": fx.gnd_target,
+                "points": rect_mm(-8, -6, 12, 10),
+                "options": ZoneOptions::default(),
+                "expected_revision": fx.session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Unfilled zones refuse fencing until copper is poured.
+    fx.session.apply(crate::UNFILL_ZONES, &json!({"board": view(&fx.session).target.board})).unwrap();
+    assert!(matches!(fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [sig_track]})), Err(CommandError::Unavailable(_))));
+    fx.session.apply(crate::REFILL_ZONES, &json!({"board": view(&fx.session).target.board})).unwrap();
+
+    // Run isolated browser-worker planner on a snapshot with empty fill cache so worker is invoked.
+    let mut uncached = (*fx.session.snapshot().unwrap()).clone();
+    uncached.board_fill = Arc::default();
+    let uncached = Arc::new(uncached);
+    let target = uncached.board_target().unwrap();
+    let group = Uuid::from_u128(0x00fe_0201);
+    let params = Arc::new(json!({
+        "board": target.board,
+        "expected_revision": fx.session.revision(),
+        "target": fx.gnd_target,
+        "tracks": [sig_track],
+        "offset_nm": 500_000,
+        "pitch_nm": 1_000_000,
+        "via_diameter_nm": 400_000,
+        "via_drill_nm": 200_000,
+        "group": group,
+    }));
+    let mut planner = Planner::fence_route_with_browser_isolation(uncached, target, params.clone(), Arc::new(AtomicBool::new(false)), true);
+    let mut worker_calls = 0usize;
+    let browser_result = loop {
+        if let Some(done) = planner.step(64) {
+            break done.unwrap();
+        }
+        if let Some(req) = planner.browser_fill_request() {
+            let payload = req.unwrap();
+            let resp = worker::execute(&payload);
+            planner.accept_browser_fill(&resp).unwrap();
+            worker_calls += 1;
+        }
+    };
+    assert!(worker_calls >= 2, "expected baseline and candidate browser worker fill requests, got {worker_calls}");
+
+    // Also test cancellation mid-plan leaves everything untouched.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut canceling = Planner::fence_route_with_browser_isolation(fx.session.snapshot().unwrap(), target, params, cancel_flag.clone(), false);
+    assert!(canceling.step(1).is_none());
+    cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+    assert!(matches!(canceling.step(1), Some(Err(CommandError::Unavailable(_)))));
+
+    // Native execution matches isolated browser-worker positions and skipped sites.
+    let native = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [sig_track], "group": group})).unwrap();
+    let report = &native["fence"];
+    let skipped = report["skipped"].as_array().unwrap();
+    assert!(
+        skipped.iter().any(|entry| entry["at"] == json!(pt(2_000_000, 500_000)) && matches!(entry["rule"].as_str(), Some("short" | "clearance"))),
+        "expected obstacle site (2mm, 0.5mm) to be skipped: {report:#}"
+    );
+    assert_eq!(report["skipped"], browser_result.1["fence"]["skipped"]);
+    let native_pts: Vec<_> = report["vias"].as_array().unwrap().iter().map(|v| v["at"].clone()).collect();
+    let browser_pts: Vec<_> = browser_result.1["fence"]["vias"].as_array().unwrap().iter().map(|v| v["at"].clone()).collect();
+    assert_eq!(native_pts, browser_pts);
+    assert!(report["placed"].as_u64().unwrap() >= 10);
+    // No shorts, clearance violations, or zone disconnects after fencing!
+    assert!(non_unconnected_findings(&fx.session).is_empty(), "{:?}", non_unconnected_findings(&fx.session));
+
+    // Unfilling zones after commit and undoing retains session-wide unfill state (shared cache preserved).
+    fx.session.apply(crate::UNFILL_ZONES, &json!({"board": view(&fx.session).target.board})).unwrap();
+    fx.session.apply("edit.undo", &json!({})).unwrap();
+    assert!(!view(&fx.session).zone_fill_enabled(), "undoing fence_route must not clear session-wide unfill_zones");
+}
+
+/// Teardrop boards refuse `pcb.fence_route` with `teardrop::UNSUPPORTED`.
+#[test]
+fn teardrop_boards_refuse_fence_route() {
+    let mut fx = fence_fixture(2);
+    let via = add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
+    let leg = add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(3_000_000, 0));
+    let record = TeardropRecord {
+        id: Uuid::from_u128(0x007e_a001),
+        via,
+        track: leg,
+        parameters: TeardropParameters { length: Length::Percent(20), max_length_nm: None, width_pct: 100, max_width_nm: None },
+    };
+    fx.session
+        .apply(
+            EDIT_TEARDROPS,
+            &json!({"board": view(&fx.session).target.board, "expected_revision": fx.session.revision(), "edits": {"add": [record], "remove": []}}),
+        )
+        .unwrap();
+    assert_eq!(fx.session.snapshot().unwrap().board.teardrops.len(), 1);
+    let err = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [leg]})).unwrap_err();
+    assert!(matches!(err, CommandError::Unavailable(msg) if msg == TEARDROP_UNSUPPORTED));
+}
+
+/// Arc boards that also carry footprint relations refuse `pcb.fence_route` and
+/// `pcb.remove_stitch_group` with `arc_board` rather than running linear-only relation islands.
+#[test]
+fn arc_board_with_relations_refuses_fence_and_group_removal() {
+    let mut fx = fence_fixture(2);
+    let fps: Vec<_> = view(&fx.session).footprints().map(|fp| fp.id.clone()).collect();
+    let pick_origin = |s: &mut Session, fp: &str| {
+        let response = s.execute(crate::board::relations::commands::FEATURES, &json!({"fp": fp})).unwrap();
+        response["features"].as_array().unwrap().iter().find(|item| item["reference"]["tag"] == "fp.origin").unwrap()["reference"].clone()
+    };
+    let r0 = pick_origin(&mut fx.session, &fps[0]);
+    let r1 = pick_origin(&mut fx.session, &fps[1]);
+    // Add one footprint relation so `board.relations` is Some.
+    fx.session
+        .apply(
+            crate::board::relations::commands::ADD,
+            &json!({
+                "board": view(&fx.session).target.board,
+                "expected_revision": fx.session.revision(),
+                "relation": {"kind": "horizontal", "refs": [r0, r1]}
+            }),
+        )
+        .unwrap();
+    let arc_id = Uuid::from_u128(0x000a_0c02);
+    let arc = ArcTrack {
+        id: arc_id,
+        layer: fx.copper[0],
+        width_nm: 150_000,
+        center: pt(0, 0),
+        start: pt(4_000_000, 0),
+        end: pt(0, 4_000_000),
+        direction: Direction::Clockwise,
+    };
+    fx.session.apply(SET_ARCS, &json!({"board":view(&fx.session).target.board,"expected_revision":fx.session.revision(),"arcs":[arc]})).unwrap();
+
+    let err = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [arc_id]})).unwrap_err();
+    assert_eq!(err.details()["reason"], "arc_board");
+    assert_eq!(err.to_string(), ARC_UNSUPPORTED);
+
+    let err = fx
+        .session
+        .apply(
+            REMOVE_STITCH_GROUP,
+            &json!({"board": view(&fx.session).target.board, "expected_revision": fx.session.revision(), "group": Uuid::from_u128(99)}),
+        )
+        .unwrap_err();
+    assert_eq!(err.details()["reason"], "arc_board");
+    assert_eq!(err.to_string(), ARC_UNSUPPORTED);
+}
+
+/// `pcb.fence_route` publishes non-nil UUID schemas and the exact `oneOf` exclusivity between
+/// single-track (`tracks`) and differential-pair (`pair`, `positive_tracks`, `negative_tracks`) modes.
+#[test]
+fn fence_route_schema_enforces_non_nil_uuids_and_mode_exclusivity() {
+    let params = crate::command(FENCE_ROUTE).unwrap().to_json()["params"].clone();
+    let non_nil = crate::non_nil_uuid_schema();
+    let mut group_schema = params["properties"]["group"].clone();
+    group_schema.as_object_mut().unwrap().remove("description");
+    assert_eq!(group_schema, non_nil, "group should exclude nil UUID");
+    for field in ["tracks", "positive_tracks", "negative_tracks"] {
+        assert_eq!(params["properties"][field]["items"], non_nil, "{field}[] items should exclude nil UUID");
+    }
+    assert_eq!(params["properties"]["sides"]["enum"], json!(["both", "left", "right"]));
+    let branches = params["oneOf"].as_array().unwrap();
+    assert_eq!(branches.len(), 2);
+
+    let matches_branch = |branch: &Value, candidate: &Value| {
+        let obj = candidate.as_object().unwrap();
+        let req_ok = branch["required"].as_array().is_none_or(|keys| keys.iter().all(|k| obj.contains_key(k.as_str().unwrap())));
+        let not_ok = match branch.get("not") {
+            None => true,
+            Some(not_rule) => {
+                if let Some(any_of) = not_rule.get("anyOf").and_then(Value::as_array) {
+                    !any_of
+                        .iter()
+                        .any(|sub| sub["required"].as_array().is_some_and(|keys| keys.iter().all(|k| obj.contains_key(k.as_str().unwrap()))))
+                } else if let Some(keys) = not_rule.get("required").and_then(Value::as_array) {
+                    !keys.iter().all(|k| obj.contains_key(k.as_str().unwrap()))
+                } else {
+                    true
+                }
+            }
+        };
+        req_ok && not_ok
+    };
+    let id = Uuid::from_u128(1);
+    for (candidate, valid) in [
+        (json!({"tracks": [id]}), true),
+        (json!({"pair": id, "positive_tracks": [id], "negative_tracks": [id]}), true),
+        (json!({}), false),
+        (json!({"tracks": [id], "pair": id}), false),
+        (json!({"tracks": [id], "positive_tracks": [id]}), false),
+        (json!({"tracks": [id], "pair": id, "positive_tracks": [id], "negative_tracks": [id]}), false),
+        (json!({"pair": id, "positive_tracks": [id]}), false),
+        (json!({"pair": id}), false),
+    ] {
+        let count = branches.iter().filter(|b| matches_branch(b, &candidate)).count();
+        assert_eq!(count == 1, valid, "{candidate} matched {count} branches");
+    }
+    let _ = BTreeMap::<String, Value>::new();
+}

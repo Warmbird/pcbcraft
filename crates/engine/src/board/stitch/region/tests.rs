@@ -1,12 +1,17 @@
 use super::*;
 use crate::board::{
     drc::Kind,
-    fill::Island,
+    fill::{Island, worker},
     setup::LayerPurpose,
+    stitch::verify::Planner,
     track::tests::{copper_layers, routed_fixture, view},
     zones::{ADD_ZONE, Options},
 };
 use pcbcraft_geometry::planar::DisplayMesh;
+use std::{
+    sync::atomic::Ordering,
+    task::{Context, Poll, Waker},
+};
 
 /// A rectangle from (`x0`, `y0`) to (`x1`, `y1`) in millimeters.
 fn rectangle(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<Point> {
@@ -67,7 +72,7 @@ fn four_layer_fixture() -> (Session, [Uuid; 2], Vec<Uuid>, Value) {
     s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
     let layers = view(&s).layers();
     let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let copper: Vec<_> = view(&s).setup().unwrap().copper_stack().map(|c| c.layer).collect();
     assert_eq!(copper.len(), 4);
     s.apply(crate::ADD_DRAWING, &json!({"layer":outline,"points":rectangle(-5, -5, 25, 35),"closed":true,"expected_revision":s.revision()})).unwrap();
     let fps: Vec<_> = view(&s).footprints().map(|fp| fp.id.clone()).collect();
