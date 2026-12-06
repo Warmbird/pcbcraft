@@ -12,10 +12,17 @@ use pcbcraft_engine::{
 use super::*;
 use crate::editor_view::DocumentTarget;
 
+struct PlacedResistor {
+    sheet: SheetTarget,
+    id: String,
+    x_nm: i64,
+    y_nm: i64,
+}
+
 /// Build a three-sheet schematic (`Main`, `Power`, `Signals`) containing twelve `10k` resistors
 /// (four per sheet at distinct coordinates) plus non-matching `4.7k` distractors, with both
 /// Undo and Redo available.
-fn twelve_10k_across_three_sheets() -> (PcbApp, Vec<SheetTarget>, Vec<(SheetTarget, String, i64, i64)>) {
+fn twelve_10k_across_three_sheets() -> (PcbApp, Vec<SheetTarget>, Vec<PlacedResistor>) {
     let mut app = PcbApp::default();
     app.run("project.new", &json!({"name":"Cross-sheet 10k fixture"}));
     for name in ["Power", "Signals"] {
@@ -47,7 +54,7 @@ fn twelve_10k_across_three_sheets() -> (PcbApp, Vec<SheetTarget>, Vec<(SheetTarg
                     &json!({"sheet":sheet.id(),"symbol":symbol_uuid,"reference":reference,"value":"10k","expected_revision":revision}),
                 )
                 .unwrap();
-            expected_10k.push((sheet, symbol_id, x_nm, y_nm));
+            expected_10k.push(PlacedResistor { sheet, id: symbol_id, x_nm, y_nm });
         }
         // Add one non-matching distractor per sheet.
         let revision = app.session.revision();
@@ -144,7 +151,7 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
 
     // Jump to EVERY ONE of the 12 hits via the search results table and verify sheet switch,
     // Browser/breadcrumb target sync, symbol selection and camera framing.
-    let expected_by_id: BTreeMap<_, _> = expected_10k.iter().map(|(sheet, id, x, y)| (id.as_str(), (*sheet, *x, *y))).collect();
+    let expected_by_id: BTreeMap<_, _> = expected_10k.iter().map(|placed| (placed.id.as_str(), (placed.sheet, placed.x_nm, placed.y_nm))).collect();
     for (index, hit) in gui_report.hits.iter().enumerate() {
         h.get_by_label(&format!("dialog:schematic_search:hit:{index}")).click();
         h.run();
@@ -317,7 +324,7 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
             HitKind::NetLabel => assert_eq!(h.state().views.active.schematic.selection.net_labels, BTreeSet::from([hit.object_id.clone()])),
             HitKind::Text => assert_eq!(h.state().views.active.schematic.selection.texts, BTreeSet::from([hit.object_id.clone()])),
             HitKind::Port => assert!(matches!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, _)))),
-            HitKind::SheetSymbol => unreachable!(),
+            HitKind::SheetSymbol => panic!("unexpected sheet symbol hit in fixture"),
         }
     }
 
