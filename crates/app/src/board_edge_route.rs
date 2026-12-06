@@ -181,7 +181,7 @@ impl PcbApp {
             ui.horizontal(|ui| {
                 preview = controls::enabled_button(ui, current && !draft.queue.busy(), "Preview edge route").clicked();
                 place = controls::enabled_button(ui, current && !draft.queue.busy() && draft.plan.is_some(), "Place edge route").clicked();
-                cancel = controls::button(ui, "Cancel").clicked();
+                cancel = controls::named_button(ui, true, "Cancel", crate::dialog_target!("board_edge_route", "cancel")).clicked();
             });
         });
         if closing || cancel {
