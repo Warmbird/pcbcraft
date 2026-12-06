@@ -1752,7 +1752,9 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs. The fixture is the exact main snapshot at `076617f63e8d`.
+/// contracts to be optional ECO inputs, the ignored inspection-only arc record fields, and
+/// optional `pcb.add_tracks` loop-removal/dry-run flags.
+/// The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1780,22 +1782,28 @@ fn a_eco_compat_exact_base_command_contracts() {
         let mut now = current["commands"][name].clone();
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
-            crate::ADD_TRACKS => {
-                assert!(props.remove("dry_run").is_some());
-                assert!(props.remove("remove_loops").is_some());
-            }
-            crate::board::arc::SET_ARCS => {
-                let item_props = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
-                for field in ["connected_to_pad", "geometry_error", "net", "net_id", "net_status"] {
-                    assert!(item_props.remove(field).is_some());
-                }
-            }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
             }
             update::APPLY_UPDATE => {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+            }
+            board::arc::SET_ARCS => {
+                // Inspection-only arc fields are accepted and ignored on replacement (#925). The
+                // list is spelled out so a new field in the implementation still shows as drift,
+                // and each must stay unconstrained so a copied row (`net_id: null`) is accepted.
+                let item = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
+                    assert_eq!(item.remove(field), Some(json!({})), "{field}");
+                }
+            }
+            crate::ADD_TRACKS => {
+                // Optional loop-removal and dry-run flags extend `pcb.add_tracks` without
+                // changing existing callers.
+                for field in ["dry_run", "remove_loops"] {
+                    assert_eq!(props.remove(field), Some(json!({"type": "boolean"})), "{field}");
+                }
             }
             _ => {}
         }

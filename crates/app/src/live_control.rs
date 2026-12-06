@@ -2948,13 +2948,13 @@ mod copper_tests {
             .expect("retrace preview completes");
         assert_eq!(preview["result"]["retrace_tracks"]["changed"], json!(true));
         assert_eq!(preview["result"]["retrace_tracks"]["segments"][0]["new_width_nm"], json!(400_000));
-        assert_eq!(*preview_authority.0.lock().unwrap(), RequestDecision::Pending);
+        assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.revision(), revision);
 
         let (req, reply, lost_authority) = request(&app, make_body(revision, false));
         app.start_remote_copper(&ctx, req, false);
-        *lost_authority.0.lock().unwrap() = RequestDecision::Committing;
+        *lost_authority.decision.lock().unwrap() = RequestDecision::Committing;
         let refused = (0..500)
             .find_map(|_| {
                 app.poll_remote_copper(&ctx);
@@ -2976,7 +2976,7 @@ mod copper_tests {
             .expect("live-grant retrace apply completes");
         assert_eq!(applied["result"]["revision"], json!(revision + 1), "{applied}");
         assert_eq!(applied["result"]["retrace_tracks"], preview["result"]["retrace_tracks"]);
-        assert_eq!(*live_authority.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
         assert_eq!(app.session.revision(), revision + 1);
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks()[0].width_nm, 400_000);
         app.session.apply("edit.undo", &Value::Null).unwrap();
@@ -3014,13 +3014,13 @@ mod copper_tests {
             .expect("clip preview completes");
         assert_eq!(preview["result"]["clip_dangling_tracks"]["changed"], json!(true));
         assert_eq!(preview["result"]["clip_dangling_tracks"]["removed"], json!(tracks));
-        assert_eq!(*preview_authority.0.lock().unwrap(), RequestDecision::Pending);
+        assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.revision(), revision);
 
         let (req, reply, lost_authority) = request(&app, make_body(revision, false));
         app.start_remote_copper(&ctx, req, false);
-        *lost_authority.0.lock().unwrap() = RequestDecision::Committing;
+        *lost_authority.decision.lock().unwrap() = RequestDecision::Committing;
         let refused = (0..500)
             .find_map(|_| {
                 app.poll_remote_copper(&ctx);
@@ -3042,7 +3042,7 @@ mod copper_tests {
             .expect("live-grant clip apply completes");
         assert_eq!(applied["result"]["revision"], json!(revision + 1), "{applied}");
         assert_eq!(applied["result"]["clip_dangling_tracks"], preview["result"]["clip_dangling_tracks"]);
-        assert_eq!(*live_authority.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
         assert_eq!(app.session.revision(), revision + 1);
         assert!(app.session.project().unwrap().board_view(target).unwrap().tracks().is_empty());
         app.session.apply("edit.undo", &Value::Null).unwrap();

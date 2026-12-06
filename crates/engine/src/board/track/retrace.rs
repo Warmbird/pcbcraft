@@ -9,11 +9,14 @@ use crate::{
         view::BoardTarget,
         work::yield_unit,
     },
+    schematic::Point,
 };
+use pcbcraft_geometry::planar::{Edge, Regions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    f64::consts::{PI, TAU},
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -24,6 +27,7 @@ use uuid::Uuid;
 pub(crate) const MAX_SELECTION: usize = 512;
 const MAX_STEPS: usize = 16;
 const MAX_LAYERS: usize = 32;
+const MAX_LAND_DIRECTIONS: usize = 64;
 
 /// Why a track stopped short of its next width, with the obstacle or land that blocked it.
 #[derive(Clone, Debug, Serialize)]
@@ -60,10 +64,7 @@ impl Contacts {
             }
             contacts.sources.push(other);
             if matches!(part.kind, ObjectKind::Pad | ObjectKind::Via) {
-                let contour = &part.contour;
-                let length = |a: crate::schematic::Point, b: crate::schematic::Point| ((a.x_nm - b.x_nm) as f64).hypot((a.y_nm - b.y_nm) as f64);
-                let [a, b, _, d] = contour.core;
-                let width_nm = (length(a, b).min(length(a, d)) + 2. * contour.radius).floor() as i64;
+                let width_nm = land_width_nm(&part.contour);
                 if contacts.land_cap.as_ref().is_none_or(|(width, _)| width_nm < *width) {
                     contacts.land_cap = Some((width_nm, part.name.clone()));
                 }
@@ -72,6 +73,157 @@ impl Contacts {
         contacts.sources.sort_unstable();
         Ok(contacts)
     }
+}
+
+/// Minimum copper breadth of a joined pad or via land in nanometres. Compact-core pads and vias
+/// read their exact core sides plus expansion radius; polygon pads use rotating calipers on their
+/// integer convex hull plus stroke; analytic regions measure their exact line/arc outer loops.
+fn land_width_nm(contour: &Contour) -> i64 {
+    if let Some([a, b, _, d]) = contour.compact_core() {
+        let length = |a: Point, b: Point| ((a.x_nm - b.x_nm) as f64).hypot((a.y_nm - b.y_nm) as f64);
+        return (length(a, b).min(length(a, d)) + 2. * contour.radius).floor() as i64;
+    }
+    if let Some(regions) = contour.resolved_regions() {
+        return regions_width_nm(regions);
+    }
+    polygon_width_nm(contour.vertices(), contour.radius)
+}
+
+/// Minimum directional breadth of a polygon contour (its convex hull width plus `2 * radius`),
+/// invariant to rotation. Uses exact integer cross products for hull construction and calipers.
+fn polygon_width_nm(points: &[Point], radius: f64) -> i64 {
+    let mut pts = points.to_vec();
+    pts.sort_unstable_by_key(|p| (p.x_nm, p.y_nm));
+    pts.dedup();
+    if pts.len() < 3 {
+        return (2. * radius).max(0.).floor() as i64;
+    }
+    let cross = |o: Point, a: Point, b: Point| {
+        i128::from(a.x_nm - o.x_nm) * i128::from(b.y_nm - o.y_nm) - i128::from(a.y_nm - o.y_nm) * i128::from(b.x_nm - o.x_nm)
+    };
+    let mut lower: Vec<Point> = Vec::with_capacity(pts.len());
+    for &p in &pts {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<Point> = Vec::with_capacity(pts.len());
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    let hull = lower;
+    let count = hull.len();
+    if count < 3 {
+        return (2. * radius).max(0.).floor() as i64;
+    }
+    let mut k = 1;
+    let mut steps = 0;
+    let mut min_span = f64::INFINITY;
+    for i in 0..count {
+        let (a, b) = (hull[i], hull[(i + 1) % count]);
+        while steps < 2 * count && cross(a, b, hull[(k + 1) % count]) > cross(a, b, hull[k]) {
+            k = (k + 1) % count;
+            steps += 1;
+        }
+        let edge_len = ((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64);
+        if edge_len > 0. {
+            min_span = min_span.min(cross(a, b, hull[k]) as f64 / edge_len);
+        }
+    }
+    let core = if min_span.is_finite() { min_span.max(0.) } else { 0. };
+    (core + 2. * radius + 1e-6).floor() as i64
+}
+
+/// Minimum directional breadth of analytic copper regions across cardinal axes, distinct straight
+/// edge normals, and arc-center chord normals (bounded by [`MAX_LAND_DIRECTIONS`]).
+fn regions_width_nm(regions: &Regions) -> i64 {
+    let Ok(boundaries) = regions.boundaries() else {
+        return regions.bounds_nm().map_or(0, |[left, top, right, bottom]| (right - left).min(bottom - top).max(0.).floor() as i64);
+    };
+    let loops: Vec<&[Edge]> = boundaries.iter().map(|boundary| boundary.outer.as_slice()).filter(|outer| !outer.is_empty()).collect();
+    let Some(first) = loops.first().and_then(|outer| outer.first()) else { return 0 };
+    let origin = match *first {
+        Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+    };
+    let mut directions = vec![[1., 0.], [0., 1.]];
+    let mut push_normal = |dx: f64, dy: f64| {
+        if directions.len() >= MAX_LAND_DIRECTIONS {
+            return;
+        }
+        let len = dx.hypot(dy);
+        if len <= 1e-6 {
+            return;
+        }
+        let (mut ux, mut uy) = (-dy / len, dx / len);
+        if ux < -1e-9 || (ux.abs() <= 1e-9 && uy < 0.) {
+            (ux, uy) = (-ux, -uy);
+        }
+        if !directions.iter().any(|&[ax, ay]| (ax - ux).abs() <= 1e-6 && (ay - uy).abs() <= 1e-6) {
+            directions.push([ux, uy]);
+        }
+    };
+    for &outer in &loops {
+        for (i, edge) in outer.iter().enumerate() {
+            if let Edge::Line { start_nm: a } = *edge {
+                let b = match outer[(i + 1) % outer.len()] {
+                    Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+                };
+                push_normal(b[0] - a[0], b[1] - a[1]);
+            }
+        }
+    }
+    for &outer in &loops {
+        let mut prev_center: Option<[f64; 2]> = None;
+        for edge in outer {
+            if let Edge::Arc { center_nm, .. } = *edge {
+                if let Some(prev) = prev_center {
+                    push_normal(center_nm[0] - prev[0], center_nm[1] - prev[1]);
+                }
+                prev_center = Some(center_nm);
+            }
+        }
+    }
+    let mut min_span = f64::INFINITY;
+    for [ux, uy] in directions {
+        let theta = uy.atan2(ux);
+        let opposite = theta + PI;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &outer in &loops {
+            for edge in outer {
+                let start = match *edge {
+                    Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+                };
+                let proj = (start[0] - origin[0]) * ux + (start[1] - origin[1]) * uy;
+                lo = lo.min(proj);
+                hi = hi.max(proj);
+                if let Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } = *edge {
+                    let start_angle = (start_nm[1] - center_nm[1]).atan2(start_nm[0] - center_nm[0]);
+                    let on_arc = |angle: f64| {
+                        let delta = ((angle - start_angle) * sweep_rad.signum()).rem_euclid(TAU);
+                        delta <= sweep_rad.abs() + 1e-9 || delta >= TAU - 1e-9
+                    };
+                    let center = (center_nm[0] - origin[0]) * ux + (center_nm[1] - origin[1]) * uy;
+                    if on_arc(theta) {
+                        hi = hi.max(center + radius_nm);
+                    }
+                    if on_arc(opposite) {
+                        lo = lo.min(center - radius_nm);
+                    }
+                }
+            }
+        }
+        if hi >= lo {
+            min_span = min_span.min(hi - lo);
+        }
+    }
+    if min_span.is_finite() { (min_span.max(0.) + 1e-6).floor() as i64 } else { 0 }
 }
 
 /// Test a trial contour against the already accepted widths. At fixed centerline, increasing

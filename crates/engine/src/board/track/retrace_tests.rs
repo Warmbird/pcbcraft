@@ -1,12 +1,19 @@
 //! Rule retrace and widening on authored geometry through the production command.
 use super::{Track, retrace::MAX_SELECTION, tests::view};
 use crate::{
-    ADD_DRAWING, ADD_TRACKS, ADD_VIA, CommandError, INITIALIZE_BOARD_SETUP, RETRACE_TRACKS, SET_COPPER_LOCKED, SET_RULES, Session,
-    board::{rules::Values as RuleValues, setup::LayerPurpose},
+    ADD_DRAWING, ADD_TRACKS, ADD_VIA, CommandError, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, RETRACE_TRACKS, SET_COPPER_LOCKED,
+    SET_RULES, Session,
+    board::{
+        compound_pad::{Anchor, CompoundPad, Primitive},
+        definition::{CURRENT_FORMAT, PadShape},
+        rules::Values as RuleValues,
+        setup::LayerPurpose,
+    },
     persistence::encode_documents,
     schematic::Point,
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// A two-layer board with 0.2 mm minimum width, `preferred` width and 0.13 mm clearance;
@@ -506,7 +513,7 @@ fn retrace_refuses_board_with_teardrops() {
         id: Uuid::from_u128(0x7ea1),
         via,
         track: chosen[0],
-        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 90, max_width_nm: None },
     };
     s.apply(EDIT_TEARDROPS, &json!({"board":b,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]}})).unwrap();
     assert_eq!(view(&s).teardrops().len(), 1);
@@ -626,5 +633,179 @@ fn retrace_refuses_contact_disconnect_and_unmeetable_minimum_width() {
         assert!(matches!(&result, Err(CommandError::InvalidParams(msg)) if msg.contains("joined pad limit")), "{result:?}");
         assert_eq!(s.revision(), rev);
         assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    }
+}
+
+/// Build a board with one footprint whose pad 1 sits at `(0, 0)` with the requested shape, size,
+/// corner radius and footprint rotation, plus a 0.25 mm track leaving `(0, 0)` along `+X`.
+fn fixture_with_pad(
+    preferred: i64,
+    size: (i64, i64),
+    shape: PadShape,
+    corner_radius_nm: i64,
+    rotation: u16,
+) -> (Session, Uuid, Uuid, Vec<Uuid>, String) {
+    let (mut s, b, l) = fixture(preferred);
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols()[0].id();
+    s.apply(
+        PLACE_FOOTPRINT,
+        &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let mut snapshot = s.snapshot().unwrap();
+    let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    physical.footprints_mut()[0].rotation = rotation;
+    let key = physical.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(physical.definitions.get_mut(&key).unwrap());
+    definition.format = CURRENT_FORMAT.into();
+    let pad1 = definition.pads.iter_mut().find(|pad| pad.number == "1").unwrap();
+    pad1.center = Point { x_nm: 0, y_nm: 0 };
+    pad1.width_nm = size.0;
+    pad1.height_nm = size.1;
+    pad1.rotation = 0;
+    pad1.corner_radius_nm = corner_radius_nm;
+    pad1.shape = shape;
+    if pad1.shape.is_polygon() {
+        pad1.update_polygon_envelope();
+    }
+    let pad2 = definition.pads.iter_mut().find(|pad| pad.number == "2").unwrap();
+    pad2.center = Point { x_nm: 10_000_000, y_nm: 0 };
+    assert!(definition.validate().is_ok(), "{:?}", definition.validate());
+    s.open_snapshot(snapshot);
+    let pad_name = format!("{}:1", view(&s).footprints().next().unwrap().id);
+    let chosen = add(&mut s, b, l, 250_000, &[(0, 0), (5_000_000, 0)]);
+    (s, b, l, chosen, pad_name)
+}
+
+/// Plain retrace and stepped widening compute accurate non-zero `land_cap` values for filled,
+/// rotated, concave, and stroked `PadShape::Polygon` pads.
+#[test]
+fn retrace_and_widen_respect_polygon_pad_land_cap() {
+    let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+
+    // Filled 0.60 mm x 1.20 mm polygon pad (stroke_nm == 0): plain retrace succeeds and widening caps at 0.60 mm.
+    let rect_poly = PadShape::Polygon {
+        points: [pt(-300_000, -600_000), pt(300_000, -600_000), pt(300_000, 600_000), pt(-300_000, 600_000)].into(),
+        stroke_nm: 0,
+    };
+    let (mut s, b, l, chosen, pad_name) = fixture_with_pad(300_000, (600_000, 1_200_000), rect_poly, 0, 0);
+    let p = basic(&s, b, &chosen);
+    let r = run(&mut s, &p);
+    assert_eq!(r["narrowed"], json!([]));
+    assert_eq!(track(&s, chosen[0]).width_nm, 300_000);
+    let mut pw = basic(&s, b, &chosen);
+    pw["widen"] = json!({"steps_nm":{(l.to_string()):[400_000, 600_000, 800_000]}});
+    let rw = run(&mut s, &pw);
+    assert_eq!(track(&s, chosen[0]).width_nm, 600_000);
+    assert_eq!(rw["segments"][0]["steps_taken_nm"], json!([400_000, 600_000]));
+    assert_eq!(rw["segments"][0]["stop"]["reason"], "pad_limit");
+    assert_eq!(rw["segments"][0]["stop"]["blocker"], pad_name);
+
+    // 45-degree rotated 0.60 mm x 2.00 mm filled polygon pad stays capped near 0.60 mm (not the ~1.84 mm AABB).
+    let long_poly = PadShape::Polygon {
+        points: [pt(-300_000, -1_000_000), pt(300_000, -1_000_000), pt(300_000, 1_000_000), pt(-300_000, 1_000_000)].into(),
+        stroke_nm: 0,
+    };
+    let (mut s, b, l, chosen, _) = fixture_with_pad(300_000, (600_000, 2_000_000), long_poly, 0, 45);
+    let mut pw = basic(&s, b, &chosen);
+    pw["widen"] = json!({"steps_nm":{(l.to_string()):[400_000, 500_000, 700_000]}});
+    let rw = run(&mut s, &pw);
+    assert_eq!(track(&s, chosen[0]).width_nm, 500_000);
+    assert_eq!(rw["segments"][0]["stop"]["reason"], "pad_limit");
+
+    // Concave filled L-shape polygon pad (hull breadth ~0.99 mm): plain retrace succeeds and widening caps under 1.10 mm.
+    let l_points = [(-300_000, -300_000), (700_000, -300_000), (700_000, 100_000), (100_000, 100_000), (100_000, 700_000), (-300_000, 700_000)]
+        .map(|(x, y)| pt(x, y));
+    let l_poly = PadShape::Polygon { points: l_points.into(), stroke_nm: 0 };
+    let (mut s, b, l, chosen, _) = fixture_with_pad(300_000, (1_400_000, 1_400_000), l_poly, 0, 0);
+    let p = basic(&s, b, &chosen);
+    let r = run(&mut s, &p);
+    assert_eq!(r["narrowed"], json!([]));
+    assert_eq!(track(&s, chosen[0]).width_nm, 300_000);
+    let mut pw = basic(&s, b, &chosen);
+    pw["widen"] = json!({"steps_nm":{(l.to_string()):[600_000, 900_000, 1_100_000]}});
+    let rw = run(&mut s, &pw);
+    assert_eq!(track(&s, chosen[0]).width_nm, 900_000);
+    assert_eq!(rw["segments"][0]["stop"]["reason"], "pad_limit");
+
+    // Stroked convex polygon pad: 0.40 mm x 1.00 mm core + 0.20 mm stroke = 0.60 mm physical width.
+    let stroked_poly = PadShape::Polygon {
+        points: [pt(-200_000, -500_000), pt(200_000, -500_000), pt(200_000, 500_000), pt(-200_000, 500_000)].into(),
+        stroke_nm: 200_000,
+    };
+    let (mut s, b, l, chosen, _) = fixture_with_pad(300_000, (600_000, 1_200_000), stroked_poly, 0, 0);
+    let p = basic(&s, b, &chosen);
+    let r = run(&mut s, &p);
+    assert_eq!(r["narrowed"], json!([]));
+    assert_eq!(track(&s, chosen[0]).width_nm, 300_000);
+    let mut pw = basic(&s, b, &chosen);
+    pw["widen"] = json!({"steps_nm":{(l.to_string()):[400_000, 600_000, 700_000]}});
+    let rw = run(&mut s, &pw);
+    assert_eq!(track(&s, chosen[0]).width_nm, 600_000);
+    assert_eq!(rw["segments"][0]["stop"]["reason"], "pad_limit");
+}
+
+/// Plain retrace and stepped widening compute accurate non-zero `land_cap` values for all
+/// analytic-material pads (`ChamferedRectangle`, `Trapezoid`, `Compound`) and compact-core pads.
+#[test]
+fn retrace_and_widen_respect_analytic_and_compact_pad_land_caps() {
+    let cases = [
+        (
+            "chamfered",
+            (600_000, 1_200_000),
+            PadShape::ChamferedRectangle { rounding_ppm: 100_000, chamfer_ppm: 200_000, chamfered: [true, false, true, false], offset_nm: 0 },
+            0,
+            0,
+        ),
+        (
+            "chamfered-45deg",
+            (600_000, 2_000_000),
+            PadShape::ChamferedRectangle { rounding_ppm: 100_000, chamfer_ppm: 150_000, chamfered: [true, true, false, false], offset_nm: 0 },
+            0,
+            45,
+        ),
+        ("trapezoid-30deg", (1_000_000, 600_000), PadShape::Trapezoid { delta_nm: [0, 200_000], offset_nm: 0 }, 0, 30),
+        (
+            "compound",
+            (200_000, 200_000),
+            PadShape::Compound {
+                geometry: Arc::new(CompoundPad {
+                    anchor: Anchor::Circle,
+                    primitives: vec![Primitive::Circle {
+                        center: Point { x_nm: 0, y_nm: 0 },
+                        end: Point { x_nm: 300_000, y_nm: 0 },
+                        stroke_nm: 0,
+                        filled: true,
+                    }],
+                }),
+                offset_nm: 0,
+                paste_anchor_height_nm: None,
+            },
+            0,
+            0,
+        ),
+        ("circle", (600_000, 600_000), PadShape::Circle, 0, 0),
+        ("oval", (600_000, 1_200_000), PadShape::Oval, 0, 0),
+        ("rectangle", (600_000, 1_200_000), PadShape::Rectangle, 0, 0),
+        ("rounded-rectangle", (600_000, 1_200_000), PadShape::RoundedRectangle, 100_000, 0),
+    ];
+
+    for (label, size, shape, corner_radius_nm, rotation) in cases {
+        let (mut s, b, l, chosen, pad_name) = fixture_with_pad(300_000, size, shape, corner_radius_nm, rotation);
+        // Plain retrace without widen succeeds on every pad shape.
+        let p = basic(&s, b, &chosen);
+        let r = run(&mut s, &p);
+        assert_eq!(r["narrowed"], json!([]), "{label}: {r}");
+        assert_eq!(track(&s, chosen[0]).width_nm, 300_000, "{label}");
+
+        // Stepped widening reaches 0.60 mm and stops at 0.70 mm with pad_limit on the joined pad.
+        let mut pw = basic(&s, b, &chosen);
+        pw["widen"] = json!({"steps_nm":{(l.to_string()):[400_000, 600_000, 700_000]}});
+        let rw = run(&mut s, &pw);
+        assert_eq!(track(&s, chosen[0]).width_nm, 600_000, "{label}: {rw}");
+        assert_eq!(rw["segments"][0]["steps_taken_nm"], json!([400_000, 600_000]), "{label}: {rw}");
+        assert_eq!(rw["segments"][0]["stop"]["reason"], "pad_limit", "{label}: {rw}");
+        assert_eq!(rw["segments"][0]["stop"]["blocker"], pad_name, "{label}: {rw}");
     }
 }

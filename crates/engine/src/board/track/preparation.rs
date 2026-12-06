@@ -832,7 +832,6 @@ impl CopperEditJob {
         let done = match self.advance(budget) {
             Ok(done) => done,
             Err(error) => {
-                self.loop_planner = None;
                 self.regeneration = None;
                 self.finalize = None;
                 self.loop_planner = None;
