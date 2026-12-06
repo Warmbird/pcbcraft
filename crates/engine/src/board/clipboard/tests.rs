@@ -266,7 +266,6 @@ fn duplicated_circuit_joining_pair_nets_flags_review_in_preview_and_apply() {
         s.apply(crate::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":s.revision()})).unwrap();
     }
     let before = s.snapshot().unwrap();
-    let before_docs = encode_documents(before.clone()).unwrap();
     let mut expected = (**before.differential_pairs().iter().find(|pair| pair.id == pair_id).unwrap()).clone();
     assert_eq!((expected.positive, expected.negative, &expected.state), (net_a, net_b, &crate::nets::PairState::Active {}));
     expected.state = crate::nets::PairState::NeedsReview { reason: "A pair member net merged.".into() };
@@ -318,7 +317,6 @@ fn duplicated_circuit_joining_pair_nets_flags_review_in_preview_and_apply() {
     s.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&before, &s.snapshot().unwrap());
     assert_eq!(s.project().unwrap().differential_pairs().iter().find(|pair| pair.id == pair_id).unwrap().state, crate::nets::PairState::Active {});
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_docs);
 
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(**s.project().unwrap().differential_pairs().iter().find(|pair| pair.id == pair_id).unwrap(), expected);

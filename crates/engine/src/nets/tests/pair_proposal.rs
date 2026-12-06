@@ -122,7 +122,7 @@ fn hierarchical_port_pair_bridging_sheets_proposes_once() {
     for (i, name) in ["H_P", "H_N"].into_iter().enumerate() {
         apply(&mut session, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":name,"direction":"bidirectional","x_nm":0,"y_nm":i*5_080_000}));
     }
-    let block = session.project().unwrap().for_sheet(root).unwrap().subsheets()[0].clone();
+    let block = session.project().unwrap().for_sheet(root).unwrap().subsheets[0].clone();
     let pins: Vec<_> =
         session.project().unwrap().for_sheet(root).unwrap().sheet_pins(&block).map(|pin| (pin.label.id, pin.label.name.clone(), pin.at)).collect();
     assert_eq!(pins.len(), 2);
@@ -148,27 +148,20 @@ fn hierarchical_port_pair_bridging_sheets_proposes_once() {
 /// The published contract matches runtime validation for suffixes, revision tokens and stems.
 #[test]
 fn custom_suffixes_and_contract_match_runtime_validation() {
-    let stem_200 = "S".repeat(MAX_PAIR_NAME_CHARS);
-    let stem_201 = "T".repeat(MAX_PAIR_NAME_CHARS + 1);
-    let (mut session, ids) = named_nets(&[
-        "Data.POS",
-        "Data.NEG",
-        "CLK_P",
-        "CLK_N",
-        &format!("{stem_200}_P"),
-        &format!("{stem_200}_N"),
-        &format!("{stem_201}_P"),
-        &format!("{stem_201}_N"),
-    ]);
+    let stem_max = "S".repeat(MAX_PAIR_NAME_CHARS - 2);
+    let (mut session, ids) =
+        named_nets(&["Data.POS", "Data.NEG", "CLK_P", "CLK_N", &format!("{stem_max}_P"), &format!("{stem_max}_N"), "BAD _P", "BAD _N"]);
     let (p, n) = (ids[0], ids[1]);
     let revision = session.revision();
 
     let default_report = session.execute(PROPOSE_PAIRS, &json!({"expected_revision":revision})).unwrap();
     let pairs = default_report["pair_proposal"]["pairs"].as_array().unwrap();
-    assert!(pairs.iter().any(|row| row["name"] == stem_200));
-    assert!(!pairs.iter().any(|row| row["name"] == stem_201));
+    assert!(pairs.iter().any(|row| row["name"] == stem_max));
+    assert!(!pairs.iter().any(|row| row["name"] == "BAD "));
     let skipped = default_report["pair_proposal"]["skipped"].as_array().unwrap();
-    assert_eq!(skipped.iter().filter(|row| row["reason"] == "invalid_pair_name").count(), 2, "201-char stems are skipped as invalid_pair_name");
+    assert_eq!(skipped.iter().filter(|row| row["reason"] == "invalid_pair_name").count(), 2, "untrimmed stems are skipped as invalid_pair_name");
+    assert!(crate::nets::pairs::valid_text(&"S".repeat(MAX_PAIR_NAME_CHARS)));
+    assert!(!crate::nets::pairs::valid_text(&"T".repeat(MAX_PAIR_NAME_CHARS + 1)));
 
     let mut params = json!({"expected_revision":revision,"positive_suffix":".POS","negative_suffix":".NEG"});
     let report = session.execute(PROPOSE_PAIRS, &params).unwrap();
@@ -203,7 +196,7 @@ fn custom_suffixes_and_contract_match_runtime_validation() {
 /// same proposal as synchronous `Session::execute`.
 #[test]
 fn pair_proposal_job_steps_incrementally_and_matches_execute() {
-    let (session, _) = named_nets(&["CLK_P", "CLK_N", "D+", "D-", "MISS_P"]);
+    let (mut session, _) = named_nets(&["CLK_P", "CLK_N", "D+", "D-", "MISS_P"]);
     let params = json!({"expected_revision":session.revision()});
     let expected = session.execute(PROPOSE_PAIRS, &params).unwrap()["pair_proposal"].clone();
     let mut job = session.prepare_pair_proposal(&params).unwrap();

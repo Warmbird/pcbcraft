@@ -179,6 +179,16 @@ For stored [differential pairs](../formats/net-registry-storage.md#differential-
 a meaningful split or merge flags the relationship for review in the topology
 transaction. Neither member is replaced by a continuation or merge result.
 
+Board references follow lineage, not names. In the transaction that retires an
+identity with exactly one successor (a merge, or an explicit ambiguity resolution
+retiring a provisional branch), zones and explicit via assignments in the same
+project and scope move to that successor, or to the active end of a chain of
+single successors. Locked vias keep their saved assignment. Undo restores the previous targets with the registry. An
+ambiguous identity, a removal without successors and identities retired by an
+earlier edit keep their references; their findings name the source UUID and any
+current candidates or recorded successors. Differential pairs keep their exact
+member UUIDs, as the [registry storage contract](../formats/net-registry-storage.md#differential-pair-records) describes.
+
 ## Ownership transfer reconciliation
 
 Assignment/detach operations capture both source and destination derived graphs
