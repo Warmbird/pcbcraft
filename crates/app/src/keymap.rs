@@ -1004,9 +1004,10 @@ mod tests {
 
     #[test]
     fn ctrl_bypass_never_steals_bound_or_reserved_ctrl_chords() {
-        let press = |key: egui::Key, modifiers: egui::Modifiers| egui::InputState {
-            events: vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }],
-            ..Default::default()
+        let press = |key: egui::Key, modifiers: egui::Modifiers| {
+            let mut input = egui::InputState::default();
+            input.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+            input
         };
         let ctrl = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
 
