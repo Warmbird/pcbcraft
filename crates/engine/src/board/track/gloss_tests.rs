@@ -31,6 +31,12 @@ fn add(session: &mut Session, layer: Uuid, width_nm: i64, points: &[Point]) {
     session.apply(ADD_TRACKS, &json!({"layer": layer, "width_nm": width_nm, "points": points, "expected_revision": session.revision()})).unwrap();
 }
 
+/// Set board clearance while keeping all other rule defaults intact.
+fn set_clearance(session: &mut Session, clearance_nm: i64) {
+    let rules = crate::board::rules::Values { clearance_nm, ..Default::default() };
+    session.apply(SET_RULES, &json!({"board": board(session), "rules": rules, "expected_revision": session.revision()})).unwrap();
+}
+
 /// Run `GLOSS_TRACKS` on the selected tracks and return its `gloss_tracks` report, checking
 /// that the reported revision matches the session.
 fn gloss(session: &mut Session, tracks: &[Uuid], strength: &str, dry_run: bool) -> Value {
@@ -64,8 +70,7 @@ fn assert_clearance_and_short_clean(session: &mut Session) {
 #[test]
 fn gloss_reduces_length_on_detour_fixture_and_keeps_drc_clean() {
     let mut s = tests::routed_fixture();
-    s.apply(SET_RULES, &json!({"board": board(&s), "rules": {"clearance_nm": IPC_2221A_B4_50V_SPACING_NM}, "expected_revision": s.revision()}))
-        .unwrap();
+    set_clearance(&mut s, IPC_2221A_B4_50V_SPACING_NM);
     let front = tests::copper_layers(&s)[0];
     let p0 = at(0, 10 * MM);
     let p1 = at(0, 14 * MM);
@@ -118,8 +123,7 @@ fn gloss_reduces_length_on_detour_fixture_and_keeps_drc_clean() {
 #[test]
 fn gloss_stays_in_same_homotopy_class_around_obstacle_via() {
     let mut s = tests::routed_fixture();
-    s.apply(SET_RULES, &json!({"board": board(&s), "rules": {"clearance_nm": IPC_2221A_B4_50V_SPACING_NM}, "expected_revision": s.revision()}))
-        .unwrap();
+    set_clearance(&mut s, IPC_2221A_B4_50V_SPACING_NM);
     let front = tests::copper_layers(&s)[0];
     // Detour goes above y = 10 mm up to y = 14 mm across x = 0..8 mm.
     let p0 = at(0, 10 * MM);
@@ -269,8 +273,7 @@ fn disjoint_elbow_fixture(count: i64, already_optimal: bool) -> Session {
 /// inner detour has shortened.
 fn nested_detour_fixture(outer_first: bool) -> Session {
     let mut s = tests::routed_fixture();
-    s.apply(SET_RULES, &json!({"board": board(&s), "rules": {"clearance_nm": IPC_2221A_B4_50V_SPACING_NM}, "expected_revision": s.revision()}))
-        .unwrap();
+    set_clearance(&mut s, IPC_2221A_B4_50V_SPACING_NM);
     let front = tests::copper_layers(&s)[0];
     let mut project = s.project().unwrap().clone();
     let b = std::sync::Arc::make_mut(&mut project.board);
