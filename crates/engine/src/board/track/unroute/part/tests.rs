@@ -1311,6 +1311,7 @@ fn unroute_part_supports_internal_jumper_group_pads() {
         // Net 1 (the pin-3 net), while jumper ["1", "2"] on `right` gives `right` pad "2" Net 0!
         let key = right_fp.key().unwrap();
         let def = Arc::make_mut(b.definitions.get_mut(&key).unwrap());
+        def.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
         def.jumper_groups = vec![Group { id: "jg-12".into(), pads: vec!["1".into(), "2".into()] }];
     }
     session.open_snapshot(Arc::new(project));
@@ -1407,6 +1408,7 @@ fn unroute_part_supports_internal_jumper_group_pads() {
         }
         let key = neighbor_fp.key().unwrap();
         let def = Arc::make_mut(b.definitions.get_mut(&key).unwrap());
+        def.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
         def.jumper_groups = vec![Group { id: "jg-12".into(), pads: vec!["1".into(), "2".into()] }];
     }
     session.open_snapshot(Arc::new(project));
