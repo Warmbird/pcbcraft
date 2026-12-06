@@ -189,13 +189,18 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
         BTreeSet::from([gui_report.hits[10].object_id.clone()])
     );
 
+    // Close the search dialog before calling live MCP (live dispatch refuses engine.execute while a modal dialog is open).
+    h.get_by_label("Close").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "Close should dismiss SchematicSearch dialog");
+
     // Verify exact parity between GUI report, headless Session::execute, live MCP and headless MCP (ReadOnly).
     let gui_json = serde_json::to_value(&gui_report).unwrap();
     let engine_json = h.state_mut().session.execute(SEARCH, &json!({"query":"10k"})).unwrap();
     assert_eq!(engine_json, gui_json);
 
     let live_mcp_json = live(h.state_mut(), "engine.execute", json!({"command":SEARCH,"params":{"query":"10k"}})).unwrap();
-    assert_eq!(live_mcp_json["result"], gui_json);
+    assert_eq!(live_mcp_json, gui_json);
 
     let mut headless_mcp = pcbcraft_mcp::Headless::with_scope(SessionScope::ReadOnly, Some(Arc::clone(&before)));
     let headless_reply = pcbcraft_mcp::call_tool(
@@ -203,9 +208,8 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
         "execute",
         &json!({"command":SEARCH,"params":{"query":"10k"}}),
     );
-    let headless_json = mcp_tool_json(&headless_reply);
+    let mut headless_normalized = mcp_tool_json(&headless_reply);
     // Headless opened a fresh snapshot at revision 0; compare everything except revision.
-    let mut headless_normalized = headless_json["result"].clone();
     let mut gui_normalized = gui_json.clone();
     headless_normalized.as_object_mut().unwrap().remove("revision");
     gui_normalized.as_object_mut().unwrap().remove("revision");
