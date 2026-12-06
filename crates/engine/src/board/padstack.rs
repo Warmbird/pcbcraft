@@ -904,3 +904,5 @@ impl crate::Session {
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod via_tests;
