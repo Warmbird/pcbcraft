@@ -31,7 +31,9 @@ fn pin_of(session: &Session, index: usize, number: &str) -> Terminal {
 }
 
 /// Join two terminals with one wire through the shared command.
-fn connect(session: &mut Session, from: Terminal, to: Terminal) {
+fn connect(session: &mut Session, from: (usize, &str), to: (usize, &str)) {
+    let from = pin_of(session, from.0, from.1);
+    let to = pin_of(session, to.0, to.1);
     apply(session, CONNECT_PINS, json!({"from": from.inspect(), "to": to.inspect()}));
 }
 
@@ -104,7 +106,7 @@ fn power_input_on_passive_net_is_error_until_a_regulator_drives_it() {
     let mut session = project();
     place(&mut session, "op-amp", 0);
     place(&mut session, "resistor", 50_800_000);
-    connect(&mut session, pin_of(&session, 0, "V+"), pin_of(&session, 1, "1"));
+    connect(&mut session, (0, "V+"), (1, "1"));
 
     let undriven = report(&session);
     assert_eq!(undriven.nets_checked, 1, "V- is on no net and is left to the no-connect rule");
@@ -127,7 +129,7 @@ fn power_input_on_passive_net_is_error_until_a_regulator_drives_it() {
     assert!(finding.key.starts_with("power_nets/power_input_not_driven/"), "{}", finding.key);
 
     place_regulator(&mut session, 101_600_000);
-    connect(&mut session, pin_of(&session, 2, "2"), pin_of(&session, 0, "V+"));
+    connect(&mut session, (2, "2"), (0, "V+"));
     let driven = report(&session);
     assert_eq!(driven.nets_checked, 1);
     assert_eq!(driven.total_findings, 0);
@@ -141,14 +143,14 @@ fn power_symbol_supplies_its_net() {
     let mut session = project();
     place(&mut session, "resistor", 0);
     place_power(&mut session, "gnd", "GND", 25_400_000);
-    connect(&mut session, pin_of(&session, 1, "1"), pin_of(&session, 0, "2"));
+    connect(&mut session, (1, "1"), (0, "2"));
     let alone = report(&session);
     assert_eq!((alone.nets_checked, alone.total_findings), (1, 0), "a power symbol's own terminal is not a consumer");
 
     place(&mut session, "op-amp", 50_800_000);
     place_power(&mut session, "3v3", "+3V3", 76_200_000);
-    connect(&mut session, pin_of(&session, 3, "1"), pin_of(&session, 2, "V+"));
-    connect(&mut session, pin_of(&session, 1, "1"), pin_of(&session, 2, "V-"));
+    connect(&mut session, (3, "1"), (2, "V+"));
+    connect(&mut session, (1, "1"), (2, "V-"));
     let supplied = report(&session);
     assert_eq!((supplied.nets_checked, supplied.total_findings), (2, 0));
 }
@@ -160,7 +162,7 @@ fn shorted_supplies_name_both_supplies_and_both_symbols() {
     let mut session = project();
     place_power(&mut session, "5v", "+5V", 0);
     place_power(&mut session, "3v3", "+3V3", 25_400_000);
-    connect(&mut session, pin_of(&session, 0, "1"), pin_of(&session, 1, "1"));
+    connect(&mut session, (0, "1"), (1, "1"));
     let first = report(&session);
     assert_eq!((first.nets_checked, first.total_findings, first.error_count, first.warning_count), (1, 1, 1, 0));
     let finding = &first.findings[0];
@@ -188,14 +190,14 @@ fn one_supply_name_on_a_net_is_not_a_short() {
     let mut session = project();
     place_power(&mut session, "5v", "+5V", 0);
     place_power(&mut session, "5v", "+5V", 25_400_000);
-    connect(&mut session, pin_of(&session, 0, "1"), pin_of(&session, 1, "1"));
+    connect(&mut session, (0, "1"), (1, "1"));
     let same = report(&session);
     assert_eq!((same.nets_checked, same.total_findings), (1, 0));
 
     let mut undriven = project();
     place(&mut undriven, "op-amp", 0);
     place(&mut undriven, "op-amp", 50_800_000);
-    connect(&mut undriven, pin_of(&undriven, 0, "V+"), pin_of(&undriven, 1, "V+"));
+    connect(&mut undriven, (0, "V+"), (1, "V+"));
     let finding = &report(&undriven).findings[0];
     assert_eq!(finding.kind, Kind::PowerInputNotDriven);
     assert!(finding.names.is_empty() && finding.members.iter().all(|member| member.supply.is_none()));
@@ -209,7 +211,7 @@ fn power_inputs_without_any_source_are_one_finding() {
     let mut session = project();
     place(&mut session, "op-amp", 0);
     place(&mut session, "op-amp", 50_800_000);
-    connect(&mut session, pin_of(&session, 0, "V+"), pin_of(&session, 1, "V+"));
+    connect(&mut session, (0, "V+"), (1, "V+"));
     let first = report(&session);
     assert_eq!((first.nets_checked, first.total_findings), (1, 1));
     let finding = &first.findings[0];
@@ -229,7 +231,7 @@ fn erc_run_leaves_revision_and_undo_untouched() {
     let mut session = project();
     place(&mut session, "op-amp", 0);
     place(&mut session, "resistor", 50_800_000);
-    connect(&mut session, pin_of(&session, 0, "V+"), pin_of(&session, 1, "1"));
+    connect(&mut session, (0, "V+"), (1, "1"));
 
     let before = session.snapshot().unwrap();
     let bytes = encode_documents(before.clone()).unwrap();
