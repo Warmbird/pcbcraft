@@ -109,9 +109,9 @@ pub(super) fn round_drill_diameter_nm(nm: i64) -> i64 {
     (nm + DRILL_UNIT_NM / 2).div_euclid(DRILL_UNIT_NM) * DRILL_UNIT_NM
 }
 
-/// Count every circular plated and non-plated drill hole on the board snapshot by rounded
-/// finished diameter. Computed directly from the board snapshot so the census check independently
-/// verifies the written drill files.
+/// Count every circular drill hole and routed slot (plated and non-plated) on the board snapshot
+/// by rounded finished diameter. Computed directly from the board snapshot so the census check
+/// independently verifies the written drill files.
 pub(super) fn board_drill_counts(view: BoardView<'_>) -> (BTreeMap<i64, usize>, BTreeMap<i64, usize>) {
     let mut plated: BTreeMap<i64, usize> = BTreeMap::new();
     for via in view.vias() {
@@ -121,6 +121,9 @@ pub(super) fn board_drill_counts(view: BoardView<'_>) -> (BTreeMap<i64, usize>, 
         if let Some(drill_nm) = pad.drill_nm {
             *plated.entry(round_drill_diameter_nm(drill_nm)).or_default() += 1;
         }
+        if let Some(slot) = pad.plated_slot {
+            *plated.entry(round_drill_diameter_nm(slot.width_nm())).or_default() += 1;
+        }
     }
     let mut non_plated: BTreeMap<i64, usize> = BTreeMap::new();
     let board = &view.project().board;
@@ -128,6 +131,9 @@ pub(super) fn board_drill_counts(view: BoardView<'_>) -> (BTreeMap<i64, usize>, 
         let Some(definition) = board.definition_for(footprint) else { continue };
         for hole in footprint.non_plated_holes(definition) {
             *non_plated.entry(round_drill_diameter_nm(hole.diameter_nm)).or_default() += 1;
+        }
+        for (_, slot) in footprint.mechanical_slots(definition) {
+            *non_plated.entry(round_drill_diameter_nm(slot.width_nm())).or_default() += 1;
         }
     }
     (plated, non_plated)
@@ -176,9 +182,18 @@ fn is_xnc_coordinate(text: &str) -> bool {
         && text.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
-/// Parse one written Excellon/XNC drill file and count drill hits per finished diameter (rounded
-/// to the 0.001 mm drill unit). Requires exactly one header `TF.FileFunction` X2 standard comment
-/// matching `expected_plating` (`Plated`/`PTH` or `NonPlated`/`NPTH`).
+/// Parse one XNC `X<coord>Y<coord>` coordinate pair, rejecting exponent notation.
+fn parse_xnc_xy(text: &str) -> Option<(f64, f64)> {
+    let (x, y) = text.strip_prefix('X')?.split_once('Y')?;
+    if !is_xnc_coordinate(x) || !is_xnc_coordinate(y) {
+        return None;
+    }
+    Some((x.parse().ok()?, y.parse().ok()?))
+}
+
+/// Parse one written Excellon/XNC drill file and count drill hits and routed slots per finished
+/// diameter (rounded to the 0.001 mm drill unit). Requires exactly one header `TF.FileFunction`
+/// X2 standard comment matching `expected_plating` (`Plated`/`PTH` or `NonPlated`/`NPTH`).
 fn parse_drill_file_counts(text: &str, expected_plating: DrillPlating) -> Result<BTreeMap<i64, usize>, String> {
     let mut lines = text.lines();
     if lines.next() != Some("M48") {
@@ -192,7 +207,7 @@ fn parse_drill_file_counts(text: &str, expected_plating: DrillPlating) -> Result
     let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
     let (mut unit, mut header, mut drilling, mut current_diameter, mut ended) = (false, true, false, None, false);
     let mut file_function_count: usize = 0;
-    for line in lines {
+    while let Some(line) = lines.next() {
         if ended {
             return Err(format!("data after M30: {line}"));
         }
@@ -249,12 +264,26 @@ fn parse_drill_file_counts(text: &str, expected_plating: DrillPlating) -> Result
                 current_diameter = Some(diameter_nm);
             }
             _ => {
-                let (x, y) = line.strip_prefix('X').and_then(|rest| rest.split_once('Y')).ok_or_else(|| format!("not a body command: {line}"))?;
-                if !is_xnc_coordinate(x) || !is_xnc_coordinate(y) {
-                    return Err(format!("coordinate: {line}"));
+                if let Some(start_rest) = line.strip_prefix("G00") {
+                    let selected = current_diameter.filter(|_| drilling).ok_or_else(|| format!("slot without drill mode and tool: {line}"))?;
+                    let start = parse_xnc_xy(start_rest).ok_or_else(|| format!("coordinate: {line}"))?;
+                    if lines.next() != Some("M15") {
+                        return Err(format!("expected M15 after linear slot start: {line}"));
+                    }
+                    let end_line = lines.next().ok_or_else(|| "missing G01 linear slot end".to_owned())?;
+                    let end = end_line.strip_prefix("G01").and_then(parse_xnc_xy).ok_or_else(|| format!("coordinate: {end_line}"))?;
+                    if start == end || lines.next() != Some("M16") || lines.next() != Some("G05") {
+                        return Err(format!("invalid linear slot or missing return to drill mode: {line}"));
+                    }
+                    *counts.entry(selected).or_default() += 1;
+                } else {
+                    let (x, y) = line.strip_prefix('X').and_then(|rest| rest.split_once('Y')).ok_or_else(|| format!("not a body command: {line}"))?;
+                    if !is_xnc_coordinate(x) || !is_xnc_coordinate(y) {
+                        return Err(format!("coordinate: {line}"));
+                    }
+                    let selected = current_diameter.filter(|_| drilling).ok_or_else(|| format!("hit without drill mode and tool: {line}"))?;
+                    *counts.entry(selected).or_default() += 1;
                 }
-                let selected = current_diameter.filter(|_| drilling).ok_or_else(|| format!("hit without drill mode and tool: {line}"))?;
-                *counts.entry(selected).or_default() += 1;
             }
         }
     }
