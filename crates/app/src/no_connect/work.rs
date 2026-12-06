@@ -453,8 +453,11 @@ mod native {
                 .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}))
                 .unwrap();
             let snapshot = app.session.snapshot().unwrap();
+            app.session.open_snapshot(snapshot.clone());
+            app.views.sync(&app.session);
             let mut headless = Session::default();
             headless.open_snapshot(snapshot.clone());
+            assert_eq!(app.session.revision(), headless.revision());
             let expected = headless.execute(erc::RUN, &json!({})).unwrap();
 
             // 1. Real end-to-end desktop worker run publishes the exact same report as headless.
@@ -597,8 +600,13 @@ mod native {
             // 2. When a desktop worker completes off-thread after a frame ends, `notify.request_repaint()`
             // invokes the context's repaint callback without any UI input arriving.
             let wake_ctx = egui::Context::default();
-            let mut wake_output = wake_ctx.run_ui(egui::RawInput::default(), |_| {});
-            wake_output.textures_delta.clear();
+            for _ in 0..8 {
+                let mut wake_output = wake_ctx.run_ui(egui::RawInput::default(), |_| {});
+                wake_output.textures_delta.clear();
+                if wake_output.viewport_output[&egui::ViewportId::ROOT].repaint_delay == Duration::MAX {
+                    break;
+                }
+            }
             let (wake_tx, wake_rx) = mpsc::channel();
             wake_ctx.set_request_repaint_callback(move |info| {
                 let _ = wake_tx.send(info.delay);
