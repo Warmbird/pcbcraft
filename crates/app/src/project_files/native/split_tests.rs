@@ -280,14 +280,17 @@ fn previous_split_folder_opens_previews_and_saves_in_place() {
 }
 
 /// Derive the expected registered layout, then use the current encodings for the board,
-/// entry point and sheets, including IDs allocated by this open.
+/// entry point, sheets and migrated bundled libraries, including IDs allocated by this open.
 fn expected_saved_layout(documents: Documents, opened: &Arc<pcbcraft_engine::Project>) -> Documents {
     let mut migrated = pcbcraft_engine::persistence::migrate_board_layout(documents, ".").unwrap();
     let snapshot = Arc::new(opened.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
     let path = snapshot.board_document_path().unwrap();
+    let instances = snapshot.instances_document_path();
     let encoded = encode_documents(snapshot).unwrap();
+    migrated.retain(|name, _| encoded.contains_key(name));
     for (name, bytes) in encoded {
-        if name == ENTRY_POINT || name == path || name.starts_with("sheets/") {
+        let migrated_or_new = name == ENTRY_POINT || name == path || name.starts_with("sheets/") || !migrated.contains_key(&name);
+        if migrated_or_new || instances.as_deref() == Some(name.as_str()) {
             migrated.insert(name, bytes);
         }
     }

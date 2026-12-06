@@ -375,6 +375,9 @@ impl Project {
             return Ok(());
         };
         if !self.saves_object_ids() {
+            if self.component_id_edits.is_empty() && Arc::ptr_eq(&self.sheets, &previous.sheets) {
+                return Ok(());
+            }
             return self.initialize_object_ids();
         }
         let mut delta = KeyDelta::default();

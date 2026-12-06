@@ -390,18 +390,12 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.move_symbol", Revision, json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
             (
                 "schematic.place_resistor",
-                Allocate(&[
-                    &["/project/components/3/uuid"],
-                    &["/project/schematic/symbols/3/uuid", "/project/sheets/0/schematic/symbols/3/uuid"],
-                ]),
+                Allocate(&[&["/project/components/3/uuid"], &["/project/schematic/symbols/3/uuid", "/project/sheets/0/schematic/symbols/3/uuid"]]),
                 json!({"x_nm":-25_400_000,"y_nm":0,"expected_revision":null}),
             ),
             (
                 "schematic.place_symbol",
-                Allocate(&[
-                    &["/project/components/3/uuid"],
-                    &["/project/schematic/symbols/3/uuid", "/project/sheets/0/schematic/symbols/3/uuid"],
-                ]),
+                Allocate(&[&["/project/components/3/uuid"], &["/project/schematic/symbols/3/uuid", "/project/sheets/0/schematic/symbols/3/uuid"]]),
                 json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null}),
             ),
             (

@@ -93,6 +93,34 @@ pub(crate) fn assert_same_content(expected: &Arc<pcbcraft_engine::Project>, actu
     assert_eq!(actual, expected);
 }
 
+/// Compare two independent opens of a pre-UUID source, where each open allocates fresh object UUIDs.
+pub(crate) fn assert_same_content_ignoring_object_ids(expected: &Arc<pcbcraft_engine::Project>, actual: &Arc<pcbcraft_engine::Project>) {
+    assert!(expected.saves_object_ids() && actual.saves_object_ids());
+    let mut expected = pcbcraft_engine::persistence::encode_documents(expected.clone()).unwrap();
+    let mut actual = pcbcraft_engine::persistence::encode_documents(actual.clone()).unwrap();
+    let strip = |documents: &mut pcbcraft_engine::persistence::Documents| {
+        for (path, bytes) in documents.iter_mut() {
+            let lists: &[&str] = if path == pcbcraft_engine::persistence::ENTRY_POINT {
+                &["components"]
+            } else if path.starts_with("sheets/") {
+                &["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"]
+            } else {
+                continue;
+            };
+            let mut value: Value = serde_json::from_slice(bytes).unwrap();
+            for list in lists {
+                for record in value.get_mut(*list).and_then(Value::as_array_mut).into_iter().flatten() {
+                    record.as_object_mut().unwrap().remove("uuid");
+                }
+            }
+            *bytes = serde_json::to_vec(&value).unwrap();
+        }
+    };
+    strip(&mut expected);
+    strip(&mut actual);
+    assert_eq!(actual, expected);
+}
+
 /// Start editor-control fixtures in explicit one-shot placement without the filter overlay.
 /// Tool-mode tests exercise shipped repeating defaults separately.
 /// Filter tests opt in explicitly; startup tests exercise the real constructor and visible defaults.
