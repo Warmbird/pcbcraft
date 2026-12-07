@@ -67,12 +67,13 @@ fn preference_defaults_off_persists_in_storage_and_is_searchable_in_appearance()
         h.run();
         h.run();
         assert!(
-            h.query_by_label("Distinguish unconfirmed previews (hatched)").is_some(),
+            h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Distinguish unconfirmed previews (hatched)").is_some(),
             "keyword {keyword:?} should find the hatched-preview preference"
         );
     }
 
-    click(&mut h, "Distinguish unconfirmed previews (hatched)");
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Distinguish unconfirmed previews (hatched)").click();
+    h.run();
     assert!(h.state().preferences.hatch_unconfirmed_previews);
     click(&mut h, "OK");
 
