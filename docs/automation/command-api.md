@@ -119,6 +119,15 @@ meaning still needs review, and it cannot tell whether a raise was the right
 decision; a review must still read
 every change to `command-contracts.json`.
 
+[`docs/schemas/pcbcraft_commands.pyi`](../schemas/pcbcraft_commands.pyi) is the
+generated Starlark/Python `.pyi` typed command interface derived from both
+`commands` and `window_commands` in `command-contracts.json`. After updating
+`command-contracts.json`, regenerate it with
+`python3 scripts/generate_command_interface.py --write`; CI checks for drift in
+`scripts/test_command_interface.py`. See
+[Typed command interface and Starlark script API](script-api.md) for calling
+conventions and type mappings.
+
 A field added to a command's result is compatible: clients ignore result
 fields they do not know, and existing fields keep their meaning. For example,
 `pcb.add_tracks` returns `track_ids` (the route's segments in path order),
