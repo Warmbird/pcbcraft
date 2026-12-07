@@ -571,6 +571,7 @@ pub(super) fn paint(
         let selected = state.selected.as_ref() == Some(&drawing.id.to_string()) || state.selected_many.contains(&drawing.id);
         is_preview |= preview_selection && selected;
         let preview_state = PreviewState::commit(hatch_unconfirmed_previews && is_preview);
+        let drawing_preview = preview_state != PreviewState::Solid && is_preview;
         let net_color = palette.and_then(|palette| {
             let zone = view.zones().iter().find(|zone| zone.id == drawing.id)?;
             (view.zone_net_state(zone.net) == "active").then(|| palette.get(&zone.net)).flatten().copied()
@@ -611,7 +612,7 @@ pub(super) fn paint(
                 .collect();
             pcbcraft_chrome::board::zone_hatch_with_holes(painter, &screen, &holes, color);
             for ring in holes {
-                pcbcraft_chrome::board::drawing_with_state(painter, ring, true, None, selected, is_preview, color, preview_state);
+                pcbcraft_chrome::board::drawing_with_state(painter, ring, true, None, selected, drawing_preview, color, preview_state);
             }
         }
         let stroke = drawing.stroke_nm.map(|width| width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32);
@@ -646,7 +647,7 @@ pub(super) fn paint(
             }
         }
         if !filled || stroke.is_some() {
-            pcbcraft_chrome::board::drawing_with_state(painter, screen, drawing.closed, stroke, selected, is_preview, color, preview_state);
+            pcbcraft_chrome::board::drawing_with_state(painter, screen, drawing.closed, stroke, selected, drawing_preview, color, preview_state);
         } else if selected {
             pcbcraft_chrome::board::drawing_vertices(painter, screen);
         }

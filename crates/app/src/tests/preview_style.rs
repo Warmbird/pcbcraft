@@ -222,6 +222,87 @@ fn pcb_drawing_and_via_preview_hatch_only_unconfirmed_when_enabled() {
     assert!(hatch_strokes_in(&h, tail_interior, None) >= 2, "ON: unconfirmed drawing leg renders hatched");
 }
 
+/// With the preference OFF (default), moving/editing a stroked board drawing keeps the exact
+/// legacy selection accent color without lightening it to a preview emphasis color; when ON,
+/// the moved drawing preview renders hatched in its layer color.
+#[test]
+fn pcb_drawing_edit_move_preserves_legacy_color_when_off_and_hatches_when_on() {
+    let mut h = routable_board();
+    h.state_mut().views.active.camera.set_zoom(2.0);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    h.run();
+
+    let silk_layer = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen)
+        .expect("silkscreen layer")
+        .id
+        .to_string();
+    h.state_mut().views.active.board.set_layer(&silk_layer, true, None);
+    h.run();
+
+    click(&mut h, "Draw");
+    click(&mut h, "Draw rectangle on active layer");
+    let a = board_at(&h, Point { x_nm: -4_000_000, y_nm: -4_000_000 });
+    let b = board_at(&h, Point { x_nm: 4_000_000, y_nm: 4_000_000 });
+    click_canvas_at(&mut h, a);
+    click_canvas_at(&mut h, b);
+    h.key_press(Key::Escape);
+    h.run();
+
+    let drawing = &h.state().session.project().unwrap().boards().next().unwrap().drawings()[0];
+    assert!(drawing.stroke_nm.is_some(), "silkscreen rectangle must be a stroked drawing");
+
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let accent = pcbcraft_chrome::Tokens::get().accent;
+    let lightened_accent = pcbcraft_chrome::board::copper_emphasis(accent, Some(true));
+    assert_ne!(accent, lightened_accent);
+
+    let count_segments_with_color = |h: &Harness<'_, PcbApp>, color: egui::Color32| {
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| match &shape.shape {
+                egui::Shape::LineSegment { points, stroke } => stroke.color == color && canvas.contains(points[0].lerp(points[1], 0.5)),
+                _ => false,
+            })
+            .count()
+    };
+
+    // Select the committed drawing (not editing): 4 edges * (halo + core) = 8 accent segments.
+    click_canvas_at(&mut h, a);
+    let baseline_accent = count_segments_with_color(&h, accent);
+    assert_eq!(baseline_accent, 8, "selected stroked rectangle paints halo and core in accent");
+    assert_eq!(count_segments_with_color(&h, lightened_accent), 0);
+
+    // Start M move preview while preference is OFF (default).
+    assert!(!h.state().preferences.hatch_unconfirmed_previews);
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.drawing.source().is_some(), "M move edit should be active");
+    let destination = board_at(&h, Point { x_nm: -2_000_000, y_nm: -2_000_000 });
+    h.hover_at(destination);
+    h.run();
+
+    assert_eq!(count_segments_with_color(&h, accent), baseline_accent, "OFF: moved stroked drawing must keep the exact legacy accent color");
+    assert_eq!(count_segments_with_color(&h, lightened_accent), 0, "OFF: moved stroked drawing must not lighten accent as a preview");
+    assert_eq!(hatch_strokes_in(&h, canvas, None), 0, "OFF: moved stroked drawing must not hatch");
+
+    // Turn preference ON: the same moved stroked drawing now renders hatched in its layer color.
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    assert!(hatch_strokes_in(&h, canvas, None) >= 4, "ON: moved stroked drawing must render hatched");
+    assert_eq!(count_segments_with_color(&h, lightened_accent), 0);
+}
+
 /// Schematic wire routing keeps already-fixed corners solid and hatches the unconfirmed tail;
 /// schematic symbol placement preview hatches when enabled while placed symbols remain solid.
 #[test]
