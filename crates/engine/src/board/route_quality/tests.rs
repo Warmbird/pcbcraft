@@ -603,4 +603,29 @@ mod graph {
         let analysis = analyze_with(&tracks, &vias);
         assert_eq!(analysis.findings.iter().filter(|finding| finding.kind == "single_layer_via").count(), 1, "{:?}", analysis.findings);
     }
+
+    /// Dynamically resolved via lands (an unconnected inner layer whose land
+    /// was removed) replace the via's static stack: an inner end within the
+    /// nominal radius joins the uniform via, but dangles once that layer
+    /// resolves to the plated barrel alone.
+    #[test]
+    fn resolved_via_groups_replace_the_static_lands() {
+        let order = [id(1_000_000), id(1_000_001), id(1_000_002), id(1_000_003)];
+        let [front, inner1, inner2, back] = order;
+        let vias = [Via { diameter_nm: 600_000, ..via(100, (0, 0)) }];
+        let tracks = [track(0, inner2, (-300_000, 0), (-5_000_000, 0)), track(1, back, (0, 0), (0, 5_000_000))];
+        let analyze_with = |via_groups: Vec<Vec<(i64, Vec<Uuid>)>>| {
+            let net = NetCopper { tracks: tracks.iter().collect(), vias: vias.iter().collect(), copper_order: order.to_vec(), via_groups, ..Default::default() };
+            analyze(&net, false, false)
+        };
+        let dangles_at = |analysis: &super::super::NetAnalysis, x_nm| {
+            analysis.findings.iter().any(|finding| finding.kind == "dangling_end" && finding.at == Point { x_nm, y_nm: 0 })
+        };
+
+        let analysis = analyze_with(Vec::new());
+        assert!(!dangles_at(&analysis, -300_000), "the static land joins the inner end: {:?}", analysis.findings);
+
+        let analysis = analyze_with(vec![vec![(300_000, vec![inner2]), (600_000, vec![front, inner1, back])]]);
+        assert!(dangles_at(&analysis, -300_000), "only the barrel remains on inner 2: {:?}", analysis.findings);
+    }
 }
