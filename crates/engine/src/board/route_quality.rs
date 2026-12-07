@@ -117,6 +117,10 @@ pub(crate) struct NetCopper<'a> {
     /// The board's front-to-back copper layers, against which via pad stacks
     /// resolve; empty when the board has no setup.
     pub(crate) copper_order: Vec<Uuid>,
+    /// Each via's dynamically resolved conductive layer groups, in `vias`
+    /// order, when a via on the board has a dynamic `unconnected_inner`
+    /// policy; empty otherwise, so each via resolves its static pad stack.
+    pub(crate) via_groups: Vec<Vec<(i64, Vec<Uuid>)>>,
 }
 
 /// A via's conductive radius per copper layer, as copper connectivity models
@@ -129,12 +133,17 @@ enum ViaReach {
 
 impl ViaReach {
     /// Resolve `via` against the copper `order`, grouping layers that share
-    /// one conductive diameter the way island building does.
-    fn new(via: &Via, order: &[Uuid]) -> Self {
-        if via.pad_stack.is_none() || order.is_empty() {
+    /// one conductive diameter the way island building does. `resolved` is
+    /// the via's dynamically resolved grouping, when the board has one.
+    fn new(via: &Via, order: &[Uuid], resolved: Option<Vec<(i64, Vec<Uuid>)>>) -> Self {
+        if order.is_empty() {
             return Self::Uniform(via.diameter_nm as f64 / 2.);
         }
-        let groups = via.conductive_layer_groups(order);
+        let groups = match resolved {
+            Some(groups) => groups,
+            None if via.pad_stack.is_none() => return Self::Uniform(via.diameter_nm as f64 / 2.),
+            None => via.conductive_layer_groups(order),
+        };
         match groups.as_slice() {
             [] => Self::Uniform(via.diameter_nm as f64 / 2.),
             [(diameter, _)] => Self::Uniform(*diameter as f64 / 2.),
@@ -346,7 +355,12 @@ impl Graph {
     /// Split candidates come from a uniform grid, so each track tests only the
     /// nodes near it.
     fn build(net: &NetCopper<'_>) -> Self {
-        let vias = net.vias.iter().map(|via| ViaReach::new(via, &net.copper_order)).collect();
+        let vias = net
+            .vias
+            .iter()
+            .enumerate()
+            .map(|(index, via)| ViaReach::new(via, &net.copper_order, net.via_groups.get(index).cloned()))
+            .collect();
         let mut graph = Graph { nodes: Vec::new(), points: BTreeMap::new(), edges: Vec::new(), vias };
         graph.nodes.extend((0..net.pads.len()).map(Node::Pad));
         graph.nodes.extend((0..net.vias.len()).map(Node::Via));
@@ -695,9 +709,18 @@ impl<'a> BoardView<'a> {
                 None => unassigned += 1,
             }
         }
-        for via in self.vias() {
+        // The same per-layer via lands island building resolved, so ends join a
+        // via exactly where copper connectivity says its copper is.
+        let via_groups = self.resolve_via_conductive_groups_if_dynamic();
+        for (index, via) in self.vias().iter().enumerate() {
             match membership(&via.id) {
-                Some(member) if wanted(member) => nets.entry(member).or_default().vias.push(via),
+                Some(member) if wanted(member) => {
+                    let net = nets.entry(member).or_default();
+                    net.vias.push(via);
+                    if let Some(groups) = via_groups.as_ref().and_then(|groups| groups.get(index)) {
+                        net.via_groups.push(groups.clone());
+                    }
+                }
                 Some(_) => {}
                 None => unassigned += 1,
             }
