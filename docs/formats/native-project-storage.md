@@ -528,10 +528,11 @@ accepts it optionally, and earlier project formats refuse it, so a project witho
 variants keeps writing project/68 with unchanged bytes, and deleting the last variant
 returns it to project/68 (or keeps project/70 while a pair class exists). Variants belong to
 the project, not to a board, so a schematic-only project can have them. Each listed
-variant is stored as `variants/<variant-uuid>.json` beside `project.json`. For
-project/69 and project/70, a missing listed variant or an unlisted variant document is refused.
-Earlier formats leave that folder alone unless their board layout uses it.
-Saving the first variant requires an available variants folder and preserves
+variant is stored as `variants/<variant-uuid>.json` beside `project.json`. The
+variants folder belongs to project/69, and to project/70 while it lists variants; for
+those, a missing listed variant or an unlisted variant document is refused.
+Earlier formats, and project/70 without variants, leave that folder alone unless their board layout uses it.
+Saving the first variant (also into a project that already has pair classes) requires an available variants folder and preserves
 existing files that would conflict with the new documents. The first variant
 edit adopts the folder layout and sheet occurrences, as other current-format
 records do.

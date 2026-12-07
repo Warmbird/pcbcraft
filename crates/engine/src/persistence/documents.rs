@@ -174,6 +174,23 @@ pub fn document_format(bytes: &[u8]) -> Option<String> {
     serde_json::from_slice::<Header>(bytes).ok().map(|header| header.format)
 }
 
+/// Whether a stored entry point owns the `variants` folder beside it: project/69 always, and
+/// project/70 when it lists assembly variants. Other entry points leave that folder to the user.
+/// Only the format and the list's length are read; full decoding validates the list itself.
+pub fn project_owns_variants(entry: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        #[serde(default)]
+        assembly_variants: Option<Vec<serde::de::IgnoredAny>>,
+    }
+    serde_json::from_slice::<Header>(entry).is_ok_and(|header| match header.format.as_str() {
+        VARIANT_PROJECT_FORMAT => true,
+        PAIR_CLASS_PROJECT_FORMAT => header.assembly_variants.is_some_and(|ids| !ids.is_empty()),
+        _ => false,
+    })
+}
+
 /// Select the project entry-point generation: project/70 while a pair class exists, else
 /// project/69 while a variant exists, else project/68.
 fn project_write_format(project: &Project) -> &'static str {

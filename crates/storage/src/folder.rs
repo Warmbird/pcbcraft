@@ -1,8 +1,7 @@
 //! Recoverable publication of the independently diffable project documents.
 
 use pcbcraft_engine::persistence::{
-    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, VARIANT_PROJECT_FORMAT, decode_documents, document_format,
-    is_document_path,
+    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, is_document_path, project_owns_variants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -486,11 +485,10 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
     {
         documents.insert(path, bytes);
     }
-    // Only a variant entry point owns this namespace. Read its direct variant documents so
-    // decode can identify missing or unregistered documents. Older projects may use the path
-    // for unrelated data or for their registered board layout.
-    let variant_folder =
-        documents.get(entry_point).and_then(|entry| document_format(entry)).filter(|format| format == VARIANT_PROJECT_FORMAT).map(|_| "variants");
+    // Only an entry point that registers variants owns this namespace. Read its direct variant
+    // documents so decode can identify missing or unregistered documents. Older projects may
+    // use the path for unrelated data or for their registered board layout.
+    let variant_folder = documents.get(entry_point).filter(|entry| project_owns_variants(entry)).map(|_| "variants");
     for name in ["sheets", "library", "assets"].into_iter().chain(variant_folder) {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
@@ -757,6 +755,65 @@ mod tests {
         trash_archived_folder_with(&root, &documents, |source| fs::rename(source, &recycled).map_err(error)).unwrap();
         assert_eq!(load(&recycled).unwrap(), documents);
         assert!(!root.exists());
+    }
+
+    /// A pair-class project (project/70) owns `variants/` only while it lists variants. Without
+    /// them, a user file there is left alone; the first variant refuses a conflicting file, and
+    /// once saved the variants reopen, preview, refuse a stray document and count for Trash.
+    #[test]
+    fn pair_class_project_owns_variants_only_while_listing_them() {
+        use pcbcraft_engine::{CREATE_VARIANT, persistence::document_format};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pair-class-variants");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Pair classes"})).unwrap();
+        let class = "00000000-0000-0000-0000-000000000001";
+        session
+            .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
+            .unwrap();
+        let classes = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/70"));
+        save(&root, None, &classes, &mut |_| Ok(())).unwrap();
+
+        let id = "00000000-0000-0000-0000-000000000084";
+        let variants = root.join("variants");
+        let unmanaged = variants.join(format!("{id}.json"));
+        let notes = b"Unmanaged variant notes";
+        fs::create_dir(&variants).unwrap();
+        fs::write(&unmanaged, notes).unwrap();
+        assert_eq!(load(&root).unwrap(), classes);
+        assert_eq!(preview(&root).unwrap(), classes);
+
+        session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
+        let authored = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/70"));
+        let listed = format!("variants/{id}.json");
+        assert!(authored.contains_key(&listed));
+        let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
+        assert!(refusal.contains("variants"), "{refusal}");
+        assert_eq!(fs::read(&unmanaged).unwrap(), notes);
+        assert_eq!(load(&root).unwrap(), classes);
+
+        fs::remove_file(&unmanaged).unwrap();
+        save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), authored);
+        assert_eq!(preview(&root).unwrap(), authored);
+        let reopened = decode_documents(&load(&root).unwrap()).unwrap();
+        assert_eq!(reopened.assembly_variants(), session.project().unwrap().assembly_variants());
+
+        let stray = listed.replace(id, "00000000-0000-0000-0000-000000000085");
+        fs::write(root.join(&stray), &authored[&listed]).unwrap();
+        // The folder preview reads the stray document; decoding it (as Open does) refuses it.
+        let previewed = preview(&root).unwrap();
+        assert!(previewed.contains_key(&stray));
+        for refusal in [load(&root).unwrap_err(), decode_documents(&previewed).unwrap_err()] {
+            assert!(refusal.contains(&stray), "{refusal}");
+        }
+        fs::remove_file(root.join(&stray)).unwrap();
+
+        let recycled = dir.path().join("recycled");
+        trash_archived_folder_with(&root, &authored, |source| fs::rename(source, &recycled).map_err(error)).unwrap();
+        assert_eq!(load(&recycled).unwrap(), authored);
     }
 
     /// On Windows, archiving moves a local original to the real Recycle Bin, and keeps the same
