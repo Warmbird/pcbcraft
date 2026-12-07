@@ -654,15 +654,15 @@ mod tests {
         assert_eq!(error.code().as_str(), "unavailable");
     }
 
-    /// Stems at `MAX_PAIR_NAME_CHARS` are proposed while one character longer is skipped as invalid.
+    /// Stems at the pair-name limit are proposed; longer stems are skipped as `invalid_pair_name`.
     #[test]
-    fn stem_length_boundary_matches_pair_name_limit() {
-        let stem_200 = "S".repeat(super::super::MAX_PAIR_NAME_CHARS);
-        let stem_201 = "T".repeat(super::super::MAX_PAIR_NAME_CHARS + 1);
-        let labels = [format!("{stem_200}_P"), format!("{stem_200}_N"), format!("{stem_201}_P"), format!("{stem_201}_N")];
-        let rows: Vec<_> = labels.iter().enumerate().map(|(i, name)| named_network(i as u64 + 1, &[name])).collect();
-        let names: Vec<ScopedNames> = labels.iter().map(|name| BTreeSet::from([(Namespace::Global, name.clone())])).collect();
-        let ids: Vec<_> = (1..=4).map(|i| Some(Uuid::from_u128(i))).collect();
+    fn stem_length_limit_matches_pair_name_validation() {
+        let stem_200 = "S".repeat(crate::nets::MAX_PAIR_NAME_CHARS);
+        let stem_201 = "T".repeat(crate::nets::MAX_PAIR_NAME_CHARS + 1);
+        let raw = [format!("{stem_200}_P"), format!("{stem_200}_N"), format!("{stem_201}_P"), format!("{stem_201}_N")];
+        let rows: Vec<_> = raw.iter().enumerate().map(|(i, name)| named_network(i as u64 + 1, &[name.as_str()])).collect();
+        let names: Vec<ScopedNames> = raw.iter().map(|name| BTreeSet::from([(Namespace::Global, name.clone())])).collect();
+        let ids: Vec<_> = (0..4).map(|i| Some(Uuid::from_u128(10 + i))).collect();
         let report = review(&rows, &names, &ids, &BTreeSet::new(), None).unwrap();
         assert_eq!(report.pairs.len(), 1);
         assert_eq!(report.pairs[0].name, stem_200);
