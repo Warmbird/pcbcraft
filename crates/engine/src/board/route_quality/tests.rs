@@ -579,11 +579,8 @@ mod graph {
         // inner-2 end at 0.30 mm is within the nominal reach but beyond the 0.15 mm
         // barrel plus 0.05 mm.
         let vias = [stacked_via(100, (0, 0))];
-        let tracks = [
-            track(0, front, (430_000, 0), (5_000_000, 0)),
-            track(1, inner2, (-300_000, 0), (-5_000_000, 0)),
-            track(2, back, (0, 0), (0, 5_000_000)),
-        ];
+        let tracks =
+            [track(0, front, (430_000, 0), (5_000_000, 0)), track(1, inner2, (-300_000, 0), (-5_000_000, 0)), track(2, back, (0, 0), (0, 5_000_000))];
         let analysis = analyze_with(&tracks, &vias);
         assert_eq!(
             dangling(&analysis),

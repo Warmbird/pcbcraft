@@ -321,9 +321,12 @@ impl Graph {
     fn end_node(&mut self, net: &NetCopper<'_>, layer: Uuid, at: Point, half_width_nm: f64) -> usize {
         let cap = round_end(at, half_width_nm);
         let reaches = &self.vias;
-        if let Some(index) = net.vias.iter().zip(reaches).position(|(via, reach)| {
-            reach.on(layer).is_some_and(|radius| linear_copper_touches(&round_end(via.at, radius), &cap))
-        }) {
+        if let Some(index) = net
+            .vias
+            .iter()
+            .zip(reaches)
+            .position(|(via, reach)| reach.on(layer).is_some_and(|radius| linear_copper_touches(&round_end(via.at, radius), &cap)))
+        {
             return index + net.pads.len();
         }
         if let Some(index) = net.pads.iter().position(|pad| pad.touches(layer, &cap)) {
