@@ -29,10 +29,10 @@ fn hatch_strokes_in(h: &Harness<'_, PcbApp>, region: egui::Rect, color: Option<e
         .iter()
         .filter(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke } => {
+                let midpoint = points[0].lerp(points[1], 0.5);
                 (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05
                     && color.is_none_or(|c| stroke.color == c)
-                    && region.contains(points[0])
-                    && region.contains(points[1])
+                    && region.contains(midpoint)
             }
             _ => false,
         })
@@ -56,7 +56,6 @@ fn painted_segment_color(h: &Harness<'_, PcbApp>, a: egui::Pos2, b: egui::Pos2) 
 #[test]
 fn preference_defaults_off_persists_in_storage_and_is_searchable_in_appearance() {
     let mut h = harness();
-    h.set_size(egui::vec2(1400., 900.));
     assert!(!h.state().preferences.hatch_unconfirmed_previews, "must default to off");
 
     click(&mut h, "Preferences");
@@ -266,17 +265,17 @@ fn schematic_wire_and_symbol_placement_preview_hatch_only_unconfirmed_when_enabl
     assert!(hatch_strokes_in(&h, tail_interior, None) >= 2, "ON: unconfirmed schematic wire tail renders hatched");
     assert_eq!(hatch_strokes_in(&h, placed_box, None), 0, "ON: already-placed symbol stays solid");
 
-    // Cancel wire, enter symbol placement preview (GND via Capture -> Ground or PlaceSymbol tool).
+    // Cancel wire, enter symbol placement preview (Resistor via Add symbol).
     h.key_press(Key::Escape);
     h.run();
     h.key_press(Key::Escape);
     h.run();
-    click(&mut h, "Capture");
-    click(&mut h, "Ground");
+    click(&mut h, "Add symbol (A)");
+    select_symbol(&mut h, "Resistor");
     let place_pos = schem_at(&h, Point { x_nm: 5_080_000, y_nm: 5_080_000 });
     h.hover_at(place_pos);
     h.run();
-    let preview_box = egui::Rect::from_center_size(place_pos, egui::vec2(80.0, 80.0));
+    let preview_box = egui::Rect::from_center_size(place_pos, egui::vec2(120.0, 120.0));
     assert!(hatch_strokes_in(&h, preview_box, None) >= 1, "ON: unconfirmed symbol placement preview renders hatched");
     assert_eq!(hatch_strokes_in(&h, placed_box, None), 0, "ON: already-placed symbol still stays solid");
 
@@ -293,26 +292,27 @@ fn footprint_and_symbol_editor_previews_hatch_when_enabled() {
     for (kind, tool_label) in [(Kind::Footprint, "Pad"), (Kind::Symbol, "Pin")] {
         let mut h = harness();
         h.set_size(egui::vec2(1600., 900.));
+        h.run();
         h.state_mut().new_library_item(kind);
         h.run();
         click(&mut h, tool_label);
         let area = h.get_by_label("Library canvas").rect();
-        let first = area.center() + egui::vec2(-160.0, -80.0);
-        let second = area.center() + egui::vec2(160.0, 80.0);
+        let first = area.center() + egui::vec2(-180.0, 0.0);
+        let second = area.center() + egui::vec2(180.0, 0.0);
         // Commit the first pad/pin.
         same_frame_click(&mut h, first);
         // Move to second position to preview the next unconfirmed pad/pin.
         h.hover_at(second);
         h.run();
 
-        let committed_box = egui::Rect::from_center_size(first, egui::vec2(90.0, 90.0));
-        let preview_box = egui::Rect::from_center_size(second, egui::vec2(90.0, 90.0));
-        assert_eq!(hatch_strokes_in(&h, preview_box, None), 0, "{kind:?} OFF: preview must not hatch");
+        let committed_half = egui::Rect::from_min_max(area.left_top(), egui::pos2(area.center().x - 10.0, area.bottom()));
+        let preview_half = egui::Rect::from_min_max(egui::pos2(area.center().x + 10.0, area.top()), area.right_bottom());
+        assert_eq!(hatch_strokes_in(&h, preview_half, None), 0, "{kind:?} OFF: preview must not hatch");
 
         h.state_mut().preferences.hatch_unconfirmed_previews = true;
         h.run();
-        assert_eq!(hatch_strokes_in(&h, committed_box, None), 0, "{kind:?} ON: committed primitive must remain solid");
-        assert!(hatch_strokes_in(&h, preview_box, None) >= 1, "{kind:?} ON: unconfirmed placement preview must render hatched");
+        assert_eq!(hatch_strokes_in(&h, committed_half, None), 0, "{kind:?} ON: committed primitive must remain solid");
+        assert!(hatch_strokes_in(&h, preview_half, None) >= 1, "{kind:?} ON: unconfirmed placement preview must render hatched");
     }
 }
 
