@@ -81,13 +81,14 @@ zone never changes which net a track joins or whether a net is complete. The
 graph is built per net. A track or arc end joins a via or a pad land on its
 layer when its round end cap, half the copper's width around the end point,
 touches that copper. This is the contact test copper connectivity and the
-ratsnest use, applied to the same lands: per-layer pad overrides, polygon
-strokes and analytic pad material count, and so does a pad's plated barrel on
-a layer that omits its land. An end whose cap connectivity joins to a pad is
+ratsnest use, applied to the same lands: per-layer pad and via pad stack
+overrides, polygon strokes and analytic pad material count, and so does a pad's
+or via's plated barrel on a layer that omits its land. An end whose cap connectivity joins to a pad is
 therefore never reported as dangling. An end also joins other copper ending at
 the same point on its layer. An end that lies on the interior of another
 straight track on its layer, within half that track's width, splits it into a
-T-junction; so does a via whose pad touches a track's interior. The split
+T-junction; so does a via whose copper on that track's layer touches the
+track's interior. The split
 pieces keep the trunk's centreline, so lengths and corner angles follow the
 trunk, not the branch end.
 

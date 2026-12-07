@@ -382,7 +382,7 @@ mod graph {
 
     /// Analyze hand-built copper with no pads.
     fn run(tracks: &[Track], vias: &[Via], zoned: bool) -> super::super::NetAnalysis {
-        let net = NetCopper { tracks: tracks.iter().collect(), arcs: Vec::new(), vias: vias.iter().collect(), pads: Vec::new() };
+        let net = NetCopper { tracks: tracks.iter().collect(), arcs: Vec::new(), vias: vias.iter().collect(), ..Default::default() };
         analyze(&net, false, zoned)
     }
 
@@ -475,7 +475,7 @@ mod graph {
         let contour = crate::board::geometry::Contour::polygon(square, 400_000);
         let pad = super::super::NetPad::new("footprint-1".into(), "1".into(), Point { x_nm: 500_000, y_nm: 500_000 }, vec![(vec![front], contour)]);
         let tracks = [track(0, front, (1_150_000, 500_000), (5_000_000, 500_000))];
-        let net = NetCopper { tracks: tracks.iter().collect(), arcs: Vec::new(), vias: Vec::new(), pads: vec![pad] };
+        let net = NetCopper { tracks: tracks.iter().collect(), arcs: Vec::new(), vias: Vec::new(), pads: vec![pad], ..Default::default() };
         let analysis = analyze(&net, false, false);
         let ends: Vec<_> = analysis.findings.iter().filter(|finding| finding.kind == "dangling_end").map(|finding| finding.at).collect();
         assert_eq!(ends, [Point { x_nm: 5_000_000, y_nm: 500_000 }], "only the far end dangles");
@@ -500,7 +500,7 @@ mod graph {
             direction: Direction::Clockwise,
         };
         let tracks = [track(0, back, (0, 0), (5_000_000, 0))];
-        let net = NetCopper { tracks: tracks.iter().collect(), arcs: vec![&arc], vias: vias.iter().collect(), pads: Vec::new() };
+        let net = NetCopper { tracks: tracks.iter().collect(), arcs: vec![&arc], vias: vias.iter().collect(), ..Default::default() };
         let analysis = analyze(&net, false, false);
         let mut ends: Vec<_> = analysis.findings.iter().map(|finding| (finding.kind, finding.at)).collect();
         ends.sort_by_key(|(_, at)| at.x_nm);
@@ -542,5 +542,68 @@ mod graph {
         let corners: Vec<_> = analysis.findings.iter().filter(|finding| finding.kind.ends_with("corner")).collect();
         assert!(corners.is_empty(), "{corners:?}");
         assert_eq!(analysis.routed_length_nm.round() as i64, 2_000_000 + 2_000_000 + 2_960_000);
+    }
+
+    /// A 0.6 mm via with a 0.3 mm drill, a 0.8 mm front land and its second
+    /// inner land omitted, on a four-layer copper order.
+    fn stacked_via(n: u128, at: (i64, i64)) -> Via {
+        use crate::board::padstack::{ViaCopperOverride, ViaCopperSelector, ViaLayerFeature, ViaPadStack};
+        let copper = vec![
+            ViaCopperOverride { layer: ViaCopperSelector::Front, feature: ViaLayerFeature::Circle { diameter_nm: 800_000 } },
+            ViaCopperOverride { layer: ViaCopperSelector::Inner { index: 2 }, feature: ViaLayerFeature::Omitted },
+        ];
+        Via { diameter_nm: 600_000, pad_stack: Some(Box::new(ViaPadStack { copper, ..Default::default() })), ..via(n, at) }
+    }
+
+    /// Ends and track sides reach a pad-stacked via by its copper on their own
+    /// layer, as copper connectivity does: the larger front land joins copper
+    /// beyond the nominal radius, and on the layer without a land only the
+    /// plated barrel does, so copper within the nominal radius stays apart.
+    #[test]
+    fn ends_and_sides_reach_a_pad_stacked_via_by_its_land_on_their_layer() {
+        let order = [id(1_000_000), id(1_000_001), id(1_000_002), id(1_000_003)];
+        let [front, _, inner2, back] = order;
+        let analyze_with = |tracks: &[Track], vias: &[Via]| {
+            let net = NetCopper { tracks: tracks.iter().collect(), vias: vias.iter().collect(), copper_order: order.to_vec(), ..Default::default() };
+            analyze(&net, false, false)
+        };
+        let dangling = |analysis: &super::super::NetAnalysis| {
+            let mut ends: Vec<_> = analysis.findings.iter().filter(|finding| finding.kind == "dangling_end").map(|finding| finding.at).collect();
+            ends.sort_by_key(|at| (at.x_nm, at.y_nm));
+            ends
+        };
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+
+        // Track half-width 0.05 mm. The front end at 0.43 mm is within the 0.40 mm
+        // land plus 0.05 mm, beyond the 0.30 mm nominal radius plus 0.05 mm. The
+        // inner-2 end at 0.30 mm is within the nominal reach but beyond the 0.15 mm
+        // barrel plus 0.05 mm.
+        let vias = [stacked_via(100, (0, 0))];
+        let tracks = [
+            track(0, front, (430_000, 0), (5_000_000, 0)),
+            track(1, inner2, (-300_000, 0), (-5_000_000, 0)),
+            track(2, back, (0, 0), (0, 5_000_000)),
+        ];
+        let analysis = analyze_with(&tracks, &vias);
+        assert_eq!(
+            dangling(&analysis),
+            [point(-5_000_000, 0), point(-300_000, 0), point(0, 5_000_000), point(5_000_000, 0)],
+            "the front end joins the via; both inner-2 ends dangle"
+        );
+        assert!(!analysis.findings.iter().any(|finding| finding.kind == "single_layer_via"), "{:?}", analysis.findings);
+
+        // The same via 0.43 mm beside a front track splits it there.
+        let vias = [stacked_via(100, (2_000_000, 430_000))];
+        let tracks = [track(0, front, (0, 0), (5_000_000, 0)), track(1, back, (2_000_000, 430_000), (2_000_000, 5_000_000))];
+        let analysis = analyze_with(&tracks, &vias);
+        assert!(analysis.findings.iter().all(|finding| finding.kind == "dangling_end"), "{:?}", analysis.findings);
+        assert_eq!(analysis.findings.len(), 3, "the via joins both layers; only the three far ends dangle");
+
+        // 0.30 mm beside an inner-2 track, only the barrel is there: no split, so
+        // the via carries copper on one layer only.
+        let vias = [stacked_via(100, (2_000_000, 300_000))];
+        let tracks = [track(0, inner2, (0, 0), (5_000_000, 0)), track(1, back, (2_000_000, 300_000), (2_000_000, 5_000_000))];
+        let analysis = analyze_with(&tracks, &vias);
+        assert_eq!(analysis.findings.iter().filter(|finding| finding.kind == "single_layer_via").count(), 1, "{:?}", analysis.findings);
     }
 }

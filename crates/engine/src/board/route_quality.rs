@@ -10,7 +10,8 @@
 //!
 //! The track graph is built per net from routed objects: track and arc ends
 //! join a via or a pad land on their layer that their round end cap touches,
-//! by the same contact test copper connectivity uses, or the same end point of
+//! by the same contact test copper connectivity uses (a via's per-layer pad
+//! stack land, or its plated barrel where the land is omitted), or the same end point of
 //! other copper on that layer. An end that lies on the interior of another
 //! straight track splits it into a T-junction. Pours, pad crossings and
 //! overlapping collinear copper are not modelled.
@@ -61,7 +62,7 @@ fn conventions() -> Value {
         "dangling_end": "a track or arc end that reaches no other copper, pad or via; stub_length_nm walks back to the first junction, pad or via",
         "single_layer_via": "a via whose tracks all lie on one layer, or that carries no track; not assessed on nets with zones",
         "via_pair": "two vias joined by a plain run on another layer, each with one track on a shared layer, so the run could stay on that layer; obstacles are not checked",
-        "junctions": "ends join a via or a pad land on their layer that their round end cap of half their width touches, by the copper connectivity contact test (plated barrels count where a layer omits the land), equal points on their layer, or the interior of a straight track on their layer; split pieces keep the trunk's centreline",
+        "junctions": "ends join a via or a pad land on their layer that their round end cap of half their width touches, by the copper connectivity contact test (per-layer via and pad lands; plated barrels count where a layer omits the land), equal points on their layer, or the interior of a straight track on their layer; split pieces keep the trunk's centreline",
         "grouping": "nets are grouped from routed copper and pads only, so a zone fill does not change the report",
         "net_index": "snapshot-local board net membership, valid only for the reported revision",
         "not_modelled": ["zones and pours", "tracks crossing pads", "overlapping collinear copper", "differential pairs"]
@@ -113,6 +114,49 @@ pub(crate) struct NetCopper<'a> {
     pub(crate) arcs: Vec<&'a ArcTrack>,
     pub(crate) vias: Vec<&'a Via>,
     pub(crate) pads: Vec<NetPad>,
+    /// The board's front-to-back copper layers, against which via pad stacks
+    /// resolve; empty when the board has no setup.
+    pub(crate) copper_order: Vec<Uuid>,
+}
+
+/// A via's conductive radius per copper layer, as copper connectivity models
+/// it: one disc on every layer for a uniform via, else the land on each layer
+/// of the copper order, or the plated barrel where that layer omits the land.
+enum ViaReach {
+    Uniform(f64),
+    Layered(Vec<(f64, Vec<Uuid>)>),
+}
+
+impl ViaReach {
+    /// Resolve `via` against the copper `order`, grouping layers that share
+    /// one conductive diameter the way island building does.
+    fn new(via: &Via, order: &[Uuid]) -> Self {
+        if via.pad_stack.is_none() || order.is_empty() {
+            return Self::Uniform(via.diameter_nm as f64 / 2.);
+        }
+        let groups = via.conductive_layer_groups(order);
+        match groups.as_slice() {
+            [] => Self::Uniform(via.diameter_nm as f64 / 2.),
+            [(diameter, _)] => Self::Uniform(*diameter as f64 / 2.),
+            _ => Self::Layered(groups.into_iter().map(|(diameter, layers)| (diameter as f64 / 2., layers)).collect()),
+        }
+    }
+
+    /// The conductive radius on `layer`, `None` when the via has no copper there.
+    fn on(&self, layer: Uuid) -> Option<f64> {
+        match self {
+            Self::Uniform(radius) => Some(*radius),
+            Self::Layered(groups) => groups.iter().find(|(_, layers)| layers.contains(&layer)).map(|(radius, _)| *radius),
+        }
+    }
+
+    /// The largest conductive radius on any layer.
+    fn max(&self) -> f64 {
+        match self {
+            Self::Uniform(radius) => *radius,
+            Self::Layered(groups) => groups.iter().map(|(radius, _)| *radius).fold(0., f64::max),
+        }
+    }
 }
 
 /// A graph node: a pad, a via, or a free point on one layer.
@@ -214,10 +258,10 @@ struct SplitGrid {
 
 impl SplitGrid {
     /// Bucket the graph's free points and vias. The cell size follows the
-    /// widest track half-width plus via radius in the net.
+    /// widest track half-width plus the largest via radius on any layer.
     fn new(graph: &Graph, net: &NetCopper<'_>) -> Self {
         let half = net.tracks.iter().map(|track| track.width_nm).max().unwrap_or(0) as f64 / 2.;
-        let via = net.vias.iter().map(|via| via.diameter_nm).max().unwrap_or(0) as f64 / 2.;
+        let via = graph.vias.iter().map(ViaReach::max).fold(0., f64::max);
         let cell_nm = MIN_CELL_NM.max(2. * (half + via));
         let mut cells: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
         for (node, kind) in graph.nodes.iter().enumerate() {
@@ -263,16 +307,23 @@ struct Graph {
     nodes: Vec<Node>,
     points: BTreeMap<(Uuid, i64, i64), usize>,
     edges: Vec<Edge>,
+    /// Each via's per-layer conductive radius, in net via order.
+    vias: Vec<ViaReach>,
 }
 
 impl Graph {
     /// The node an end of copper on `layer` at `at` joins: the first via whose
-    /// pad its round end cap (`half_width_nm` around the end) touches, else the
-    /// first pad whose land on that layer the cap touches, else the free point
-    /// on that layer. Both contacts use the copper connectivity test.
+    /// conductive copper on that layer (its land, or the plated barrel where the
+    /// land is omitted) its round end cap (`half_width_nm` around the end)
+    /// touches, else the first pad whose land on that layer the cap touches,
+    /// else the free point on that layer. Both contacts use the copper
+    /// connectivity test.
     fn end_node(&mut self, net: &NetCopper<'_>, layer: Uuid, at: Point, half_width_nm: f64) -> usize {
         let cap = round_end(at, half_width_nm);
-        if let Some(index) = net.vias.iter().position(|via| linear_copper_touches(&round_end(via.at, via.diameter_nm as f64 / 2.), &cap)) {
+        let reaches = &self.vias;
+        if let Some(index) = net.vias.iter().zip(reaches).position(|(via, reach)| {
+            reach.on(layer).is_some_and(|radius| linear_copper_touches(&round_end(via.at, radius), &cap))
+        }) {
             return index + net.pads.len();
         }
         if let Some(index) = net.pads.iter().position(|pad| pad.touches(layer, &cap)) {
@@ -292,7 +343,8 @@ impl Graph {
     /// Split candidates come from a uniform grid, so each track tests only the
     /// nodes near it.
     fn build(net: &NetCopper<'_>) -> Self {
-        let mut graph = Graph { nodes: Vec::new(), points: BTreeMap::new(), edges: Vec::new() };
+        let vias = net.vias.iter().map(|via| ViaReach::new(via, &net.copper_order)).collect();
+        let mut graph = Graph { nodes: Vec::new(), points: BTreeMap::new(), edges: Vec::new(), vias };
         graph.nodes.extend((0..net.pads.len()).map(Node::Pad));
         graph.nodes.extend((0..net.vias.len()).map(Node::Via));
         let track_ends: Vec<(usize, usize)> = net
@@ -316,7 +368,10 @@ impl Graph {
             for node in grid.near(track.start, track.end) {
                 let (at, reach) = match graph.nodes[node] {
                     Node::Point(layer, at) if layer == track.layer => (at, half),
-                    Node::Via(index) => (net.vias[index].at, net.vias[index].diameter_nm as f64 / 2. + half),
+                    Node::Via(index) => match graph.vias[index].on(track.layer) {
+                        Some(radius) => (net.vias[index].at, radius + half),
+                        None => continue,
+                    },
                     _ => continue,
                 };
                 if node == start || node == end {
@@ -658,6 +713,10 @@ impl<'a> BoardView<'a> {
                     net.pads.push(NetPad::new(footprint.id.clone(), number, center, lands));
                 }
             }
+        }
+        let order = self.copper_order();
+        for net in nets.values_mut() {
+            net.copper_order.clone_from(&order);
         }
         let islands = presentation.copper.pads;
         Ok((nets, islands, unassigned))
