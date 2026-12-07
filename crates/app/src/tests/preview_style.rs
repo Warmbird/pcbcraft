@@ -170,9 +170,8 @@ fn pcb_track_routing_three_states_off_vs_on() {
     h.state_mut().preferences.hatch_unconfirmed_previews = true;
     h.run();
     assert_eq!(painted_segment_color(&h, fixed_a, fixed_b), Some(copper), "fixed segment renders solid in placed copper color");
-    assert_eq!(
+    assert!(
         hatch_strokes_in(&h, egui::Rect::from_two_pos(sec1_a, sec1_b).expand(12.0), Some(copper)) > 0,
-        true,
         "click-to-commit section 1 must render hatched"
     );
     assert_eq!(painted_segment_color(&h, sec1_a, sec1_b), None, "hatched section 1 must not paint a solid full-width track line");
