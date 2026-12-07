@@ -1,7 +1,6 @@
-"""Drift check and unit tests for the generated Starlark `.pyi` command interface."""
+"""Drift check, `.d.ts` syntax validation, and unit tests for the generated JavaScript/TypeScript command interface."""
 from __future__ import annotations
 
-import ast
 import copy
 import io
 import json
@@ -19,7 +18,8 @@ import generate_command_interface as gen
 
 ROOT = SCRIPTS_DIR.parent
 CONTRACTS = ROOT / "docs/schemas/command-contracts.json"
-STUB = ROOT / "docs/schemas/pcbcraft_commands.pyi"
+DECLARATION_FILE = ROOT / "docs/schemas/pcbcraft_commands.d.ts"
+LEGACY_PYI_STUB = ROOT / "docs/schemas/pcbcraft_commands.pyi"
 
 
 def reverse_keys(value):
@@ -36,72 +36,79 @@ def reverse_keys(value):
     return value
 
 
-def extract_stub_symbols(source: str) -> tuple[dict[str, dict[str, list[ast.FunctionDef]]], set[str], set[str], set[str]]:
-    """Parse a generated `.pyi` stub and return namespaces, defined types, imports, and referenced names."""
-    tree = ast.parse(source, filename="pcbcraft_commands.pyi")
+def collect_declared_commands(program: gen.DtsProgram) -> dict[str, tuple[tuple[gen.DtsParam, ...], str]]:
+    """Walk all top-level namespace bindings and functions in a parsed `.d.ts` and collect dotted command IDs."""
+    found: dict[str, tuple[tuple[gen.DtsParam, ...], str]] = {}
 
-    typing_imports: set[str] = set()
-    class_defs: dict[str, ast.ClassDef] = {}
-    defined_types: set[str] = set()
-    ns_bindings: dict[str, str] = {}
-    top_funcs: dict[str, list[ast.FunctionDef]] = {}
+    def walk_namespace(prefix: str, iface_name: str) -> None:
+        iface = program.interfaces[iface_name]
+        for prop in iface.properties:
+            if prop.type_expr in program.interfaces and prop.type_expr.endswith("Namespace"):
+                walk_namespace(f"{prefix}.{prop.name}", prop.type_expr)
+        for method in iface.methods:
+            found[f"{prefix}.{method.name}"] = (method.params, method.return_type)
 
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module == "typing":
-            for alias in node.names:
-                typing_imports.add(alias.asname or alias.name)
-        elif isinstance(node, ast.ClassDef):
-            class_defs[node.name] = node
-            defined_types.add(node.name)
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            defined_types.add(node.targets[0].id)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            name = node.target.id
-            if isinstance(node.annotation, ast.Name) and node.annotation.id.endswith("Namespace"):
-                ns_bindings[name] = node.annotation.id
-            else:
-                defined_types.add(name)
-        elif isinstance(node, ast.FunctionDef):
-            top_funcs.setdefault(node.name, []).append(node)
+    for const_name, const_decl in program.consts.items():
+        if const_name == "COMMAND_API_VERSION":
+            continue
+        if const_decl.type_expr in program.interfaces and const_decl.type_expr.endswith("Namespace"):
+            walk_namespace(const_name, const_decl.type_expr)
 
-    namespaces: dict[str, dict[str, list[ast.FunctionDef]]] = {}
-    for ns_name, cls_name in ns_bindings.items():
-        cls = class_defs[cls_name]
-        methods: dict[str, list[ast.FunctionDef]] = {}
-        for item in cls.body:
-            if isinstance(item, ast.FunctionDef):
-                methods.setdefault(item.name, []).append(item)
-        namespaces[ns_name] = methods
-    if top_funcs:
-        namespaces[""] = top_funcs
+    for func_name, decls in program.functions.items():
+        if len(decls) == 1:
+            found[func_name] = (decls[0].params, decls[0].return_type)
 
-    referenced_names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            referenced_names.add(node.id)
+    return found
 
-    return namespaces, defined_types, typing_imports, referenced_names
+
+def resolve_object_property_sets(
+    program: gen.DtsProgram,
+    type_expr: str,
+) -> list[tuple[set[str], set[str]]]:
+    """Return `(required_props, optional_props)` for each object interface in a params type or union."""
+    if type_expr in program.type_aliases:
+        type_expr = program.type_aliases[type_expr].type_expr
+    variants: list[tuple[set[str], set[str]]] = []
+    for part in gen.split_union_parts(type_expr):
+        if part in program.interfaces:
+            iface = program.interfaces[part]
+            req = {p.name for p in iface.properties if not p.optional}
+            opt = {p.name for p in iface.properties if p.optional}
+            variants.append((req, opt))
+    return variants
 
 
 class CommandInterfaceDriftTests(unittest.TestCase):
-    """Fast CI drift check and whole-contract integrity verification."""
+    """Fast CI drift check, `.d.ts` syntax validation, and whole-contract integrity verification."""
 
     @classmethod
     def setUpClass(cls):
-        """Load the committed contract snapshot and `.pyi` stub once for drift tests."""
+        """Load the committed contract snapshot and `.d.ts` declaration once for drift tests."""
         cls.contracts = gen.load_contracts(CONTRACTS)
         cls.regenerated = gen.generate_interface(cls.contracts)
-        cls.committed = STUB.read_text(encoding="utf-8")
+        cls.committed = DECLARATION_FILE.read_text(encoding="utf-8")
 
     def test_committed_interface_matches_command_contracts(self):
-        """Regenerating from `command-contracts.json` into memory must match the committed `.pyi`."""
+        """Regenerating from `command-contracts.json` into memory must match the committed `.d.ts`."""
         if self.committed != self.regenerated:
-            diff = gen.diff_interface(self.regenerated, self.committed, "docs/schemas/pcbcraft_commands.pyi")
+            diff = gen.diff_interface(self.regenerated, self.committed, "docs/schemas/pcbcraft_commands.d.ts")
             self.fail(
-                "docs/schemas/pcbcraft_commands.pyi is out of sync with docs/schemas/command-contracts.json.\n"
+                "docs/schemas/pcbcraft_commands.d.ts is out of sync with docs/schemas/command-contracts.json.\n"
                 "Regenerate with: python3 scripts/generate_command_interface.py --write\n\n"
                 + diff
             )
+
+    def test_committed_interface_passes_dts_syntax_validation_and_replaces_pyi(self):
+        """Committed `.d.ts` parses cleanly with zero unresolved symbols, and legacy `.pyi` is absent."""
+        self.assertFalse(LEGACY_PYI_STUB.exists(), "Legacy docs/schemas/pcbcraft_commands.pyi must be removed")
+        program = gen.validate_dts(self.committed)
+        self.assertIn("COMMAND_API_VERSION", program.consts)
+        self.assertEqual(
+            program.consts["COMMAND_API_VERSION"].type_expr,
+            str(self.contracts["command_api_version"]),
+        )
+        self.assertIn("CommandResult", program.interfaces)
+        self.assertNotIn("starlark", self.committed.lower())
 
     def test_regeneration_is_deterministic_under_reordered_json(self):
         """Reordering JSON object keys, `required`, and `enum` arrays produces zero diff."""
@@ -114,7 +121,10 @@ class CommandInterfaceDriftTests(unittest.TestCase):
 
     def test_cli_check_passes_when_current_and_reports_diff_on_drift(self):
         """`--check` succeeds on matching files and fails with a clear unified diff on drift."""
-        self.assertEqual(gen.main(["--check", "--input", str(CONTRACTS), "--output", str(STUB)]), 0)
+        self.assertEqual(
+            gen.main(["--check", "--input", str(CONTRACTS), "--output", str(DECLARATION_FILE)]),
+            0,
+        )
 
         with tempfile.TemporaryDirectory(prefix="pcbcraft-iface-drift-") as tmpdir:
             tmp = Path(tmpdir)
@@ -125,75 +135,118 @@ class CommandInterfaceDriftTests(unittest.TestCase):
 
             stderr = io.StringIO()
             with patch("sys.stderr", stderr):
-                rc = gen.main(["--check", "--input", str(drifted_input), "--output", str(STUB)])
+                rc = gen.main(["--check", "--input", str(drifted_input), "--output", str(DECLARATION_FILE)])
             self.assertEqual(rc, 1)
             msg = stderr.getvalue()
             self.assertIn("out of date", msg)
-            self.assertIn("reason: str = ...", msg)
+            self.assertIn("reason?: string;", msg)
             self.assertIn("--- ", msg)
             self.assertIn("+++ ", msg)
 
-            missing_output = tmp / "missing.pyi"
+            missing_output = tmp / "missing.d.ts"
             stderr_missing = io.StringIO()
             with patch("sys.stderr", stderr_missing):
                 rc_missing = gen.main(["--check", "--input", str(CONTRACTS), "--output", str(missing_output)])
             self.assertEqual(rc_missing, 1)
             self.assertIn("Missing generated interface", stderr_missing.getvalue())
 
-    def test_every_command_and_window_command_is_present_with_exact_parameters(self):
-        """Every entry in `commands` and `window_commands` appears under its exact namespace and parameter shape."""
-        namespaces, defined_types, typing_imports, referenced_names = extract_stub_symbols(self.committed)
+    def test_every_command_and_window_command_is_present_with_exact_options_shape(self):
+        """Every entry in `commands` and `window_commands` appears under its exact namespace and options object."""
+        program = gen.validate_dts(self.committed)
+        found_commands = collect_declared_commands(program)
 
         expected_commands: dict[str, dict] = {}
         for section in ("commands", "window_commands"):
             for cmd_id, entry in self.contracts[section].items():
                 expected_commands[cmd_id] = entry
 
-        found_commands: dict[str, list[ast.FunctionDef]] = {}
-        for ns_name, methods in namespaces.items():
-            for method_name, defs in methods.items():
-                full_name = f"{ns_name}.{method_name}" if ns_name else method_name
-                found_commands[full_name] = defs
-
         self.assertEqual(set(found_commands.keys()), set(expected_commands.keys()))
 
-        builtins_allowed = {"str", "int", "float", "bool", "None", "list", "dict", "tuple"}
-        known_symbols = defined_types | typing_imports | builtins_allowed
-        unresolved = referenced_names - known_symbols
-        self.assertEqual(unresolved, set(), f"Unresolved names in stub: {sorted(unresolved)}")
-        unused_imports = typing_imports - referenced_names
-        self.assertEqual(unused_imports, set(), f"Unused typing imports in stub: {sorted(unused_imports)}")
+        # Reserved-word method names (`project.new`, `sheet.delete`, `arrangement.delete`) remain intact.
+        project_methods = {m.name: m for m in program.interfaces["ProjectNamespace"].methods}
+        self.assertIn("new", project_methods)
+        self.assertTrue(project_methods["new"].quoted, 'project.new must be quoted as `"new"` in TS interface')
+        self.assertIn("delete", {m.name for m in program.interfaces["SheetNamespace"].methods})
+        self.assertIn("delete", {m.name for m in program.interfaces["ArrangementNamespace"].methods})
 
         for cmd_id, entry in sorted(expected_commands.items()):
-            defs = found_commands[cmd_id]
-            params = entry["params"]
-            props = params.get("properties", {})
-            required = set(params.get("required", []))
-            if "oneOf" in params or "anyOf" in params:
-                self.assertGreater(len(defs), 1, f"{cmd_id} expected @overload definitions")
-                all_emitted_params: set[str] = set()
-                for fn in defs:
-                    self.assertEqual(len(fn.args.args), 1, f"{cmd_id}: positional params beyond self")
-                    all_emitted_params.update(arg.arg for arg in fn.args.kwonlyargs)
-                expected_map, _ = gen.assign_param_names(list(props))
-                self.assertEqual(all_emitted_params, set(expected_map.values()), f"{cmd_id} overload params mismatch")
+            params_list, return_type = found_commands[cmd_id]
+            self.assertEqual(return_type, "CommandResult", f"{cmd_id}: unexpected return type")
+
+            params_schema = entry["params"]
+            props = params_schema.get("properties", {})
+            required = set(params_schema.get("required", []))
+            addl = params_schema.get("additionalProperties")
+
+            if not props and "oneOf" not in params_schema and "anyOf" not in params_schema and addl is False:
+                self.assertEqual(len(params_list), 0, f"{cmd_id}: expected 0 parameters for closed empty object")
                 continue
 
-            self.assertEqual(len(defs), 1, f"{cmd_id} expected single definition")
-            fn = defs[0]
-            self.assertEqual(len(fn.args.args), 1, f"{cmd_id} must take only `self` positionally")
-            kw_args = fn.args.kwonlyargs
-            kw_defaults = fn.args.kw_defaults
-            self.assertEqual(len(kw_args), len(props), f"{cmd_id} parameter count mismatch")
+            self.assertEqual(len(params_list), 1, f"{cmd_id}: expected exactly 1 typed options parameter")
+            opt_param = params_list[0]
+            self.assertEqual(opt_param.name, "options", f"{cmd_id}: options parameter must be named `options`")
 
-            expected_map, _ = gen.assign_param_names(list(props))
-            expected_req = {expected_map[raw_name] for raw_name in props if raw_name in required}
-            expected_opt = {expected_map[raw_name] for raw_name in props if raw_name not in required}
+            if "oneOf" in params_schema or "anyOf" in params_schema:
+                variants = resolve_object_property_sets(program, opt_param.type_expr)
+                self.assertGreater(len(variants), 1, f"{cmd_id}: expected discriminated union options type")
+                union_props: set[str] = set()
+                for req_set, opt_set in variants:
+                    union_props |= req_set | opt_set
+                self.assertEqual(union_props, set(props.keys()), f"{cmd_id}: union options properties mismatch")
+                continue
 
-            actual_req = {arg.arg for arg, default in zip(kw_args, kw_defaults) if default is None}
-            actual_opt = {arg.arg for arg, default in zip(kw_args, kw_defaults) if default is not None}
-            self.assertEqual(actual_req, expected_req, f"{cmd_id} required params mismatch")
-            self.assertEqual(actual_opt, expected_opt, f"{cmd_id} optional params mismatch")
+            variants = resolve_object_property_sets(program, opt_param.type_expr)
+            self.assertEqual(len(variants), 1, f"{cmd_id}: expected single options interface")
+            actual_req, actual_opt = variants[0]
+            expected_req = {k for k in props if k in required}
+            expected_opt = {k for k in props if k not in required}
+            self.assertEqual(actual_req, expected_req, f"{cmd_id}: required options properties mismatch")
+            self.assertEqual(actual_opt, expected_opt, f"{cmd_id}: optional options properties mismatch")
+            self.assertEqual(
+                opt_param.optional,
+                len(expected_req) == 0,
+                f"{cmd_id}: options parameter optionality mismatch",
+            )
+
+
+class DtsValidatorUnitTests(unittest.TestCase):
+    """Tests proving the pure-Python `.d.ts` syntax validator rejects invalid TypeScript declarations."""
+
+    def test_rejects_malformed_dts_constructs(self):
+        """Missing semicolons, unquoted non-ident properties, construct-sig `new`, and bad bindings fail."""
+        bad_samples = [
+            # Missing semicolon
+            "interface Foo { a: string }",
+            # Unterminated string literal
+            'type Bad = "unterminated;',
+            # Unterminated block comment
+            "/* unclosed comment\ninterface Foo {}",
+            # Unquoted dotted property name
+            "interface Foo { a.b: string; }",
+            # Unquoted hyphenated property name
+            "interface Foo { a-b: string; }",
+            # Unquoted `new(...)` method signature (would be a construct signature in TS)
+            "interface ProjectNamespace { new(): CommandResult; }\ninterface CommandResult { [key: string]: unknown; }",
+            # Reserved keyword as top-level binding
+            "declare const class: Foo;\ninterface Foo {}",
+            "declare function delete(): void;",
+            # Wrong generic arity
+            "interface Foo { m: Record<string>; }",
+            # Bare generic without type arguments
+            "interface Foo { m: Record; }",
+            # Dangling union separator
+            "type Bad = string |;",
+            # Duplicate interface declaration
+            "interface Foo { a: string; }\ninterface Foo { b: number; }",
+            # Duplicate property name
+            "interface Foo { a: string; a: number; }",
+            # Unresolved type reference
+            "interface Foo { a: MissingType; }",
+        ]
+        for sample in bad_samples:
+            with self.subTest(sample=sample):
+                with self.assertRaises(gen.DtsSyntaxError):
+                    gen.validate_dts(sample)
 
 
 class SchemaMappingUnitTests(unittest.TestCase):
@@ -208,8 +261,8 @@ class SchemaMappingUnitTests(unittest.TestCase):
         }
 
     def test_primitives_nullable_and_defaults(self):
-        """Primitive JSON Schema types, nullable unions, optional `= ...`, and scalar defaults map accurately."""
-        stub = gen.generate_interface(
+        """Primitive JSON Schema types, nullable unions, optional `?:`, and `@default` JSDoc map accurately."""
+        dts = gen.generate_interface(
             self.contract(
                 {
                     "demo.types": {
@@ -235,22 +288,23 @@ class SchemaMappingUnitTests(unittest.TestCase):
                 }
             )
         )
-        self.assertIn("b: bool,", stub)
-        self.assertIn("i: int,", stub)
-        self.assertIn("n: int | float,", stub)
-        self.assertIn("ns: str | None,", stub)
-        self.assertIn("s: str,", stub)
-        self.assertIn("u: Any,", stub)
-        self.assertIn("z: None,", stub)
-        # Optional non-nullable uses `= ...` without `| None`.
-        self.assertIn("opt_s: str = ...,", stub)
-        self.assertIn("opt_default_bool: bool = True,", stub)
-        self.assertIn('opt_default_str: str = "left",', stub)
-        self.assertIn("opt_default_obj: dict[str, Any] = ...,", stub)
+        self.assertIn("    b: boolean;", dts)
+        self.assertIn("    i: number;", dts)
+        self.assertIn("    n: number;", dts)
+        self.assertIn("    ns: string | null;", dts)
+        self.assertIn("    s: string;", dts)
+        self.assertIn("    u: unknown;", dts)
+        self.assertIn("    z: null;", dts)
+        # Optional non-nullable uses `?:` without `| null`.
+        self.assertIn("    opt_s?: string;", dts)
+        self.assertNotIn("opt_s?: string | null", dts)
+        self.assertIn("    /** @default true */\n    opt_default_bool?: boolean;", dts)
+        self.assertIn('    /** @default "left" */\n    opt_default_str?: string;', dts)
+        self.assertIn('    /** @default {"a": 1} */\n    opt_default_obj?: Record<string, unknown>;', dts)
 
     def test_enum_and_const_including_bool_vs_int_and_null(self):
-        """`const` and `enum` emit sorted `Literal[...]` without conflating `True` and `1`."""
-        stub = gen.generate_interface(
+        """`const` and `enum` emit sorted TS literal unions without conflating `true` and `1`."""
+        dts = gen.generate_interface(
             self.contract(
                 {
                     "demo.literals": {
@@ -272,17 +326,17 @@ class SchemaMappingUnitTests(unittest.TestCase):
                 }
             )
         )
-        self.assertIn('c_str: Literal["net"],', stub)
-        self.assertIn("c_int: Literal[1],", stub)
-        self.assertIn("c_bool: Literal[False],", stub)
-        self.assertIn("c_null: None,", stub)
-        self.assertIn("c_float: float,", stub)
-        self.assertIn('e_mixed: Literal[True, 1, "a", "b"] | None,', stub)
-        self.assertIn("e_empty: Never,", stub)
+        self.assertIn('    c_str: "net";', dts)
+        self.assertIn("    c_int: 1;", dts)
+        self.assertIn("    c_bool: false;", dts)
+        self.assertIn("    c_null: null;", dts)
+        self.assertIn("    c_float: 1.5;", dts)
+        self.assertIn('    e_mixed: true | 1 | "a" | "b" | null;', dts)
+        self.assertIn("    e_empty: never;", dts)
 
-    def test_arrays_tuples_nested_objects_and_keyword_keys(self):
-        """Arrays, tuples, maps, nullable objects, keyword escaping, and functional `TypedDict`s map cleanly."""
-        stub = gen.generate_interface(
+    def test_arrays_tuples_nested_objects_and_property_quoting(self):
+        """Arrays, tuples, maps, nullable objects, unquoted keywords, and quoted non-JS-identifiers map cleanly."""
+        dts = gen.generate_interface(
             self.contract(
                 {
                     "demo.structures": {
@@ -292,7 +346,6 @@ class SchemaMappingUnitTests(unittest.TestCase):
                             "properties": {
                                 "class": {"type": "string"},
                                 "from": {"type": "string"},
-                                "from_": {"type": "integer"},
                                 "items_list": {"type": "array", "items": {"type": "integer"}},
                                 "fixed_tuple": {
                                     "type": "array",
@@ -316,35 +369,38 @@ class SchemaMappingUnitTests(unittest.TestCase):
                                     "additionalProperties": False,
                                     "properties": {
                                         "a.b": {"enum": ["warn", "err"]},
+                                        "foo-bar": {"type": "boolean"},
+                                        "123": {"type": "integer"},
                                         "def": {"type": "string"},
                                     },
                                     "required": ["def"],
                                 },
                             },
-                            "required": ["class", "from", "from_"],
+                            "required": ["class", "from"],
                         }
                     }
                 }
             )
         )
-        # Escaped top-level keyword params avoid colliding with existing `from_`.
-        self.assertIn("class_: str,", stub)
-        self.assertIn("from_: int,", stub)
-        self.assertIn("from__: str,", stub)
-        self.assertIn('Wire parameters: `class_` -> `"class"`, `from__` -> `"from"`.', stub)
-        # Arrays, tuples, maps, nullable typed object, functional TypedDict for dotted/keyword keys.
-        self.assertIn("items_list: list[int] = ...,", stub)
-        self.assertIn("fixed_tuple: tuple[str, int] = ...,", stub)
-        self.assertIn("open_tuple: list[bool | str] = ...,", stub)
-        self.assertIn("str_map: dict[str, str] = ...,", stub)
-        self.assertIn("nullable_obj: DemoStructuresNullableObj | None = ...,", stub)
-        self.assertIn('DemoStructuresDottedObj = TypedDict(', stub)
-        self.assertIn('"a.b": NotRequired[Literal["err", "warn"]],', stub)
-        self.assertIn('"def": str,', stub)
+        # No keyword escaping: `class` and `from` stay verbatim.
+        self.assertIn("    class: string;", dts)
+        self.assertIn("    from: string;", dts)
+        self.assertNotIn("class_", dts)
+        self.assertNotIn("from_", dts)
+        # Arrays (with union parenthesization), tuples, records, nullable interface, quoted non-JS-ident keys.
+        self.assertIn("    items_list?: number[];", dts)
+        self.assertIn("    fixed_tuple?: [string, number];", dts)
+        self.assertIn("    open_tuple?: (boolean | string)[];", dts)
+        self.assertIn("    str_map?: Record<string, string>;", dts)
+        self.assertIn("    nullable_obj?: DemoStructuresNullableObj | null;", dts)
+        self.assertIn('    "a.b"?: "err" | "warn";', dts)
+        self.assertIn('    "foo-bar"?: boolean;', dts)
+        self.assertIn('    "123"?: number;', dts)
+        self.assertIn("    def: string;", dts)
 
-    def test_oneof_anyof_allof_and_overloads(self):
-        """`oneOf`/`anyOf` unions, object refinements, and top-level `@overload`s map without duplicate nested types."""
-        stub = gen.generate_interface(
+    def test_oneof_anyof_allof_and_top_level_discriminated_union(self):
+        """`oneOf`/`anyOf` unions, object refinements, and top-level `oneOf` emit discriminated unions cleanly."""
+        dts = gen.generate_interface(
             self.contract(
                 {
                     "demo.unions": {
@@ -397,19 +453,23 @@ class SchemaMappingUnitTests(unittest.TestCase):
                 }
             )
         )
-        self.assertIn("@overload", stub)
-        self.assertIn('phase: Literal["preview"],', stub)
-        self.assertIn('phase: Literal["apply"],', stub)
-        self.assertIn("payload: DemoUnionsPayloadA | DemoUnionsPayloadB,", stub)
-        self.assertIn("DemoUnionsMetricWithA", stub)
-        self.assertIn("DemoUnionsMetricWithB", stub)
+        self.assertIn(
+            "type DemoUnionsParams = DemoUnionsParamsApply | DemoUnionsParamsPreview;",
+            dts,
+        )
+        self.assertIn("    unions(options: DemoUnionsParams): CommandResult;", dts)
+        self.assertIn('    phase: "preview";', dts)
+        self.assertIn('    phase: "apply";', dts)
+        self.assertIn("    payload: DemoUnionsPayloadA | DemoUnionsPayloadB;", dts)
+        self.assertIn("DemoUnionsMetricWithA", dts)
+        self.assertIn("DemoUnionsMetricWithB", dts)
         # Shared sub-object `src` should not duplicate as `DemoUnionsMetricSrc2`.
-        self.assertIn("class DemoUnionsMetricSrc(TypedDict):", stub)
-        self.assertNotIn("DemoUnionsMetricSrc2", stub)
+        self.assertIn("interface DemoUnionsMetricSrc {", dts)
+        self.assertNotIn("DemoUnionsMetricSrc2", dts)
 
     def test_multitype_with_properties_and_anyof_oneof(self):
-        """Multi-type arrays combined with `properties` and `anyOf`/`oneOf` preserve `| None` and non-object types."""
-        stub = gen.generate_interface(
+        """Multi-type arrays combined with `properties` and `anyOf`/`oneOf` preserve `| null` and non-object types."""
+        dts = gen.generate_interface(
             self.contract(
                 {
                     "demo.nullable_anyof": {
@@ -478,36 +538,33 @@ class SchemaMappingUnitTests(unittest.TestCase):
             )
         )
         self.assertIn(
-            "cfg: DemoNullableAnyofCfgWithA | DemoNullableAnyofCfgWithB | None,",
-            stub,
+            "    cfg: DemoNullableAnyofCfgWithA | DemoNullableAnyofCfgWithB | null;",
+            dts,
         )
         self.assertIn(
-            "str_or_obj: DemoNullableAnyofStrOrObjWithA | DemoNullableAnyofStrOrObjWithB | str,",
-            stub,
+            "    str_or_obj: DemoNullableAnyofStrOrObjWithA | DemoNullableAnyofStrOrObjWithB | string;",
+            dts,
         )
         self.assertIn(
-            "arr_or_obj: DemoNullableAnyofArrOrObjWithA | DemoNullableAnyofArrOrObjWithB | list[int],",
-            stub,
+            "    arr_or_obj: DemoNullableAnyofArrOrObjWithA | DemoNullableAnyofArrOrObjWithB | number[];",
+            dts,
         )
         self.assertIn(
-            'typed_branches: DemoNullableAnyofTypedBranches | Literal["auto"],',
-            stub,
+            '    typed_branches: DemoNullableAnyofTypedBranches | "auto";',
+            dts,
         )
         self.assertIn(
-            "untyped_with_null: DemoNullableAnyofUntypedWithNull | None,",
-            stub,
+            "    untyped_with_null: DemoNullableAnyofUntypedWithNull | null;",
+            dts,
         )
         self.assertIn(
-            'narrowed_nullable_const: Literal["x"] | Literal["y"],',
-            stub,
+            '    narrowed_nullable_const: "x" | "y";',
+            dts,
         )
-        # Collapsed `Never` branch must not leak an unused `Never` typing import.
-        _, _, typing_imports, referenced_names = extract_stub_symbols(stub)
-        self.assertEqual(typing_imports - referenced_names, set())
 
     def test_defs_and_recursive_ref_and_allof_if_then(self):
-        """Local `$defs`/`$ref` cycles and `allOf` `if`/`then` properties emit valid self-referential stubs."""
-        stub = gen.generate_interface(
+        """Local `$defs`/`$ref` cycles and `allOf` `if`/`then` properties emit valid self-referential interfaces."""
+        dts = gen.generate_interface(
             self.contract(
                 {
                     "demo.refs": {
@@ -545,43 +602,89 @@ class SchemaMappingUnitTests(unittest.TestCase):
                 }
             )
         )
-        self.assertIn("class DemoRefsTree(TypedDict):", stub)
-        self.assertIn("children: NotRequired[list[DemoRefsTree]]", stub)
-        self.assertIn("class DemoRefsAction(TypedDict):", stub)
-        self.assertIn("val: NotRequired[int]", stub)
+        self.assertIn("interface DemoRefsTree {", dts)
+        self.assertIn("    children?: DemoRefsTree[];", dts)
+        self.assertIn("interface DemoRefsAction {", dts)
+        self.assertIn("    val?: number;", dts)
 
-    def test_self_param_mixed_namespace_and_deep_paths(self):
-        """Commands with `self` params, mixed project/window namespaces, and 1- or 3-segment IDs emit valid stubs."""
-        stub = gen.generate_interface(
+    def test_open_additional_properties_and_per_command_result_interface(self):
+        """Open objects emit TS-compatible index signatures and optional `result` schemas emit `<Cmd>Result`."""
+        dts = gen.generate_interface(
             self.contract(
                 {
-                    "ping": {"params": {"type": "object", "properties": {}, "required": []}},
-                    "mixed.project_op": {
+                    "demo.open": {
                         "params": {
                             "type": "object",
-                            "properties": {"self": {"type": "string"}},
-                            "required": ["self"],
+                            "properties": {
+                                "count": {"type": "integer"},
+                            },
+                            "additionalProperties": {"type": "string"},
+                        },
+                        "result": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "ok": {"type": "boolean"},
+                                "revision": {"type": "integer"},
+                            },
+                            "required": ["ok", "revision"],
+                        },
+                    }
+                }
+            )
+        )
+        self.assertIn("    [key: string]: number | string | undefined;", dts)
+        self.assertIn("    count?: number;", dts)
+        self.assertIn("interface DemoOpenResult {", dts)
+        self.assertIn("    open(options?: DemoOpenParams): DemoOpenResult;", dts)
+
+    def test_reserved_methods_mixed_namespace_and_deep_paths(self):
+        """Reserved method names (`new`, `delete`), mixed namespaces, and 1- or 3-segment IDs emit valid `.d.ts`."""
+        dts = gen.generate_interface(
+            self.contract(
+                {
+                    "ping": {"params": {"type": "object", "additionalProperties": False, "properties": {}, "required": []}},
+                    "mixed.new": {
+                        "params": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"name": {"type": "string"}},
+                            "required": [],
+                        }
+                    },
+                    "mixed.delete": {
+                        "params": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"id": {"type": "string"}},
+                            "required": ["id"],
                         }
                     },
                     "deep.sub.action": {
-                        "params": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}
+                        "params": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"id": {"type": "integer"}},
+                            "required": ["id"],
+                        }
                     },
                 },
                 {
                     "mixed.window_op": {
                         "scope": "window",
-                        "params": {"type": "object", "properties": {}, "required": []},
+                        "params": {"type": "object", "additionalProperties": False, "properties": {}, "required": []},
                     }
                 },
             )
         )
-        self.assertIn("def ping() -> CommandResult: ...", stub)
-        self.assertIn("_self,\n        *,\n        self: str,", stub)
-        self.assertIn("sub: _DeepSubNamespace", stub)
-        self.assertIn("Window command `mixed.window_op` (scope: `window`).", stub)
+        self.assertIn("declare function ping(): CommandResult;", dts)
+        self.assertIn('    "new"(options?: MixedNewParams): CommandResult;', dts)
+        self.assertIn("    delete(options: MixedDeleteParams): CommandResult;", dts)
+        self.assertIn("    readonly sub: DeepSubNamespace;", dts)
+        self.assertIn("Window command `mixed.window_op` (scope: `window`).", dts)
 
     def test_rejects_invalid_contracts(self):
-        """Duplicate command IDs, invalid API versions, keyword command segments, and duplicate JSON keys fail."""
+        """Duplicate command IDs, invalid API versions, keyword top-level namespaces, and duplicate JSON keys fail."""
         with self.assertRaises(ValueError):
             gen.generate_interface(
                 self.contract(
@@ -593,6 +696,8 @@ class SchemaMappingUnitTests(unittest.TestCase):
             gen.generate_interface(self.contract({}, version=0))
         with self.assertRaises(ValueError):
             gen.generate_interface(self.contract({"class.bad": {"params": {"type": "object", "properties": {}, "required": []}}}))
+        with self.assertRaises(ValueError):
+            gen.generate_interface(self.contract({"ok.bad-name": {"params": {"type": "object", "properties": {}, "required": []}}}))
         with self.assertRaises(ValueError):
             gen.distinct_object([("a", 1), ("a", 2)])
 
