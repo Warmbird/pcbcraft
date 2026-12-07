@@ -298,9 +298,7 @@ mod tests {
                     paint_with_text_state(ui.painter(), at, "CLK", Style::Global(shape), 0, 16.0, Color32::WHITE, true, None, state);
                 });
                 output.textures_delta.clear();
-                let is_hatch = |shape: &egui::Shape| {
-                    matches!(shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05)
-                };
+                let is_hatch = |shape: &egui::Shape| matches!(shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05);
                 output.shapes.iter().filter(|clipped| is_hatch(&clipped.shape)).count()
             };
             assert_eq!(count(PreviewState::Solid), 0, "Solid global label {shape:?} must not hatch");

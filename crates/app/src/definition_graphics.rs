@@ -248,9 +248,7 @@ mod tests {
                 paint_with_state(ui.painter(), &graphic, |p| Pos2::new(p.x_nm as f32, p.y_nm as f32), 1., Color32::WHITE, Color32::BLACK, state);
             });
             output.textures_delta.clear();
-            let is_hatch = |shape: &egui::Shape| {
-                matches!(shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() < 0.05)
-            };
+            let is_hatch = |shape: &egui::Shape| matches!(shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() < 0.05);
             output.shapes.iter().filter(|clipped| is_hatch(&clipped.shape)).count()
         };
         assert_eq!(count_hatches(PreviewState::Solid), 0, "Solid text must not emit hatch strokes");
