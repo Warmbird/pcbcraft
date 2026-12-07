@@ -82,6 +82,104 @@ DISCRIMINATOR_KEYS: tuple[str, ...] = (
 NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
 TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
 
+OBJECT_ONLY_SCHEMA_KEYS: frozenset[str] = frozenset(
+    {
+        "properties",
+        "patternProperties",
+        "additionalProperties",
+        "required",
+        "dependentRequired",
+        "dependentSchemas",
+        "dependencies",
+        "minProperties",
+        "maxProperties",
+        "propertyNames",
+        "unevaluatedProperties",
+    }
+)
+
+SCHEMA_ANNOTATION_KEYS: frozenset[str] = frozenset(
+    {
+        "$comment",
+        "$defs",
+        "$id",
+        "$schema",
+        "default",
+        "deprecated",
+        "description",
+        "examples",
+        "readOnly",
+        "title",
+        "writeOnly",
+    }
+)
+
+
+def is_object_only_schema(node: Any) -> bool:
+    """Return True if `node` constrains only object keywords (vacuous for non-object values)."""
+    if not isinstance(node, dict) or not node:
+        return False
+    has_object_kw = False
+    for key, val in node.items():
+        if key in OBJECT_ONLY_SCHEMA_KEYS:
+            has_object_kw = True
+        elif key in SCHEMA_ANNOTATION_KEYS:
+            continue
+        elif key == "not" and is_object_only_schema(val):
+            has_object_kw = True
+        else:
+            return False
+    return has_object_kw
+
+
+def json_value_matches_type(value: Any, schema_type: str) -> bool:
+    """Return True if a concrete JSON value satisfies a JSON Schema type name."""
+    if schema_type == "null":
+        return value is None
+    if schema_type == "boolean":
+        return isinstance(value, bool)
+    if schema_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if schema_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if schema_type == "string":
+        return isinstance(value, str)
+    if schema_type == "array":
+        return isinstance(value, list)
+    if schema_type == "object":
+        return isinstance(value, dict)
+    return True
+
+
+def schema_types_overlap(type_a: str, type_b: str) -> bool:
+    """Return True if two JSON Schema type names have a non-empty intersection."""
+    if type_a == type_b:
+        return True
+    return {type_a, type_b} == {"integer", "number"}
+
+
+def branch_compatible_with_type(branch: Any, schema_type: str) -> bool:
+    """Return True if a `oneOf`/`anyOf` branch can match values of `schema_type`."""
+    if branch is False:
+        return False
+    if not isinstance(branch, dict):
+        return True
+    if "type" in branch:
+        b_type = branch["type"]
+        if isinstance(b_type, str):
+            if not schema_types_overlap(b_type, schema_type):
+                return False
+        elif isinstance(b_type, list):
+            if not any(isinstance(t, str) and schema_types_overlap(t, schema_type) for t in b_type):
+                return False
+    if "const" in branch:
+        if not json_value_matches_type(branch["const"], schema_type):
+            return False
+    if isinstance(branch.get("enum"), list):
+        if not any(json_value_matches_type(v, schema_type) for v in branch["enum"]):
+            return False
+    return True
+
 
 def distinct_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Reject duplicate JSON object keys when loading a contract snapshot."""
@@ -690,6 +788,9 @@ class InterfaceGenerator:
         # 4. Multi-type array, e.g. `type: ["string", "null"]` or `type: ["object", "null"]`.
         schema_type = schema.get("type", inherited_type)
         if isinstance(schema_type, list):
+            if not schema_type:
+                self.typing_imports.add("Never")
+                return "Never"
             branch_types = []
             for sub_type in schema_type:
                 sub_schema = dict(schema)
@@ -700,6 +801,16 @@ class InterfaceGenerator:
         # 5. `oneOf` / `anyOf`
         for union_kw in ("oneOf", "anyOf"):
             if isinstance(schema.get(union_kw), list):
+                branches = schema[union_kw]
+                if isinstance(schema_type, str) and schema_type != "object":
+                    compatible = [b for b in branches if branch_compatible_with_type(b, schema_type)]
+                    if not compatible:
+                        self.typing_imports.add("Never")
+                        return "Never"
+                    if all(is_object_only_schema(b) for b in compatible):
+                        # Object-only refinements (e.g. `{"required": ["a"]}`) are vacuous for
+                        # non-object values; fall through to step 6 for the primitive/array type.
+                        break
                 return self._map_union_branches(schema, union_kw, path_parts, schema_type)
 
         # 6. Explicit or inferred primitive / container types.
@@ -817,16 +928,24 @@ class InterfaceGenerator:
     ) -> str:
         """Map `oneOf` or `anyOf`, handling both pure unions and object refinements."""
         branches = schema[union_kw]
+        if isinstance(outer_type, str):
+            branches = [b for b in branches if branch_compatible_with_type(b, outer_type)]
         if not branches:
             self.typing_imports.add("Never")
             return "Never"
 
-        # Case A: Outer schema defines `properties` and `oneOf`/`anyOf` refines them.
-        if isinstance(schema.get("properties"), dict) and schema["properties"]:
+        # Case A: Outer schema is an object (or untyped) with `properties` refined by `oneOf`/`anyOf`.
+        if outer_type in (None, "object") and isinstance(schema.get("properties"), dict) and schema["properties"]:
             base_required = set(schema.get("required", [])) if isinstance(schema.get("required"), list) else set()
             merged_branches: list[tuple[dict[str, Any], str | None]] = []
+            non_object_types: list[str] = []
             for branch in branches:
                 if not isinstance(branch, dict):
+                    if branch is True:
+                        non_object_types.append("Any")
+                    continue
+                if outer_type is None and not branch_compatible_with_type(branch, "object"):
+                    non_object_types.append(self._map_schema(branch, path_parts))
                     continue
                 merged = merge_object_branch(schema, branch)
                 suffix = suggest_variant_suffix(branch, base_required=base_required)
@@ -842,14 +961,14 @@ class InterfaceGenerator:
                     seen_structs.add(key)
                     raw_specs.append((spec, suffix))
 
+            member_types = list(non_object_types)
             if len(raw_specs) == 1:
                 only_spec = raw_specs[0][0]
-                return self._register_typed_dict(only_spec, "".join(path_parts))
-
-            suffixes = self._disambiguate_suffixes([s for _, s in raw_specs])
-            member_types = []
-            for (spec, _), suffix in zip(raw_specs, suffixes):
-                member_types.append(self._register_typed_dict(spec, "".join([*path_parts, suffix])))
+                member_types.append(self._register_typed_dict(only_spec, "".join(path_parts)))
+            elif raw_specs:
+                suffixes = self._disambiguate_suffixes([s for _, s in raw_specs])
+                for (spec, _), suffix in zip(raw_specs, suffixes):
+                    member_types.append(self._register_typed_dict(spec, "".join([*path_parts, suffix])))
             return make_union(member_types)
 
         # Case B: Pure `oneOf` / `anyOf` union.
@@ -1031,7 +1150,45 @@ class InterfaceGenerator:
         num_window_commands: int,
     ) -> str:
         """Render the complete, deterministically sorted `.pyi` stub text."""
-        lines: list[str] = [
+        body_lines: list[str] = [
+            f"COMMAND_API_VERSION: Final[int] = {api_version}",
+            "CommandResult: TypeAlias = dict[str, Any]",
+        ]
+
+        # 1. Emit all TypedDict definitions sorted alphabetically by name.
+        for name in sorted(self.typed_dicts):
+            body_lines.append("")
+            body_lines.extend(self._render_typed_dict(self.typed_dicts[name]))
+
+        # 2. Emit namespace classes in bottom-up deterministic sorted order.
+        ns_classes = self._collect_namespaces(root_ns)
+        for ns in ns_classes:
+            body_lines.append("")
+            body_lines.extend(self._render_namespace_class(ns))
+
+        # 3. Emit any top-level (non-namespaced) functions if present.
+        for method_name in sorted(root_ns.commands):
+            body_lines.append("")
+            body_lines.extend(self._render_command_def(method_name, root_ns.commands[method_name], indent="", is_method=False))
+
+        # 4. Emit top-level namespace bindings sorted alphabetically.
+        if root_ns.children:
+            body_lines.append("")
+            for ns_name in sorted(root_ns.children):
+                cls_name = self._namespace_class_name((ns_name,))
+                body_lines.append(f"{ns_name}: {cls_name}")
+
+        body_lines.append("")
+        body_text = "\n".join(body_lines)
+        body_tree = ast.parse(body_text, filename="pcbcraft_commands.pyi")
+        used_names = {
+            node.id
+            for node in ast.walk(body_tree)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+        }
+        active_typing_imports = sorted(self.typing_imports & used_names)
+
+        header_lines: list[str] = [
             "# DO NOT EDIT: generated from docs/schemas/command-contracts.json",
             "# Regenerate with: python3 scripts/generate_command_interface.py --write",
             "#",
@@ -1052,37 +1209,10 @@ class InterfaceGenerator:
             "",
             "from __future__ import annotations",
             "",
-            f"from typing import {', '.join(sorted(self.typing_imports))}",
+            f"from typing import {', '.join(active_typing_imports)}",
             "",
-            f"COMMAND_API_VERSION: Final[int] = {api_version}",
-            "CommandResult: TypeAlias = dict[str, Any]",
         ]
-
-        # 1. Emit all TypedDict definitions sorted alphabetically by name.
-        for name in sorted(self.typed_dicts):
-            lines.append("")
-            lines.extend(self._render_typed_dict(self.typed_dicts[name]))
-
-        # 2. Emit namespace classes in bottom-up deterministic sorted order.
-        ns_classes = self._collect_namespaces(root_ns)
-        for ns in ns_classes:
-            lines.append("")
-            lines.extend(self._render_namespace_class(ns))
-
-        # 3. Emit any top-level (non-namespaced) functions if present.
-        for method_name in sorted(root_ns.commands):
-            lines.append("")
-            lines.extend(self._render_command_def(method_name, root_ns.commands[method_name], indent="", is_method=False))
-
-        # 4. Emit top-level namespace bindings sorted alphabetically.
-        if root_ns.children:
-            lines.append("")
-            for ns_name in sorted(root_ns.children):
-                cls_name = self._namespace_class_name((ns_name,))
-                lines.append(f"{ns_name}: {cls_name}")
-
-        lines.append("")
-        return "\n".join(lines)
+        return "\n".join(header_lines + body_lines)
 
     def _render_typed_dict(self, spec: TypedDictSpec) -> list[str]:
         """Render one `TypedDict` using class syntax or functional syntax when required."""

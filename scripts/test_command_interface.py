@@ -407,6 +407,104 @@ class SchemaMappingUnitTests(unittest.TestCase):
         self.assertIn("class DemoUnionsMetricSrc(TypedDict):", stub)
         self.assertNotIn("DemoUnionsMetricSrc2", stub)
 
+    def test_multitype_with_properties_and_anyof_oneof(self):
+        """Multi-type arrays combined with `properties` and `anyOf`/`oneOf` preserve `| None` and non-object types."""
+        stub = gen.generate_interface(
+            self.contract(
+                {
+                    "demo.nullable_anyof": {
+                        "params": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "cfg": {
+                                    "type": ["object", "null"],
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "a": {"type": "integer"},
+                                        "b": {"type": "string"},
+                                    },
+                                    "anyOf": [{"required": ["a"]}, {"required": ["b"]}],
+                                },
+                                "str_or_obj": {
+                                    "type": ["object", "string"],
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "a": {"type": "integer"},
+                                        "b": {"type": "string"},
+                                    },
+                                    "oneOf": [{"required": ["a"]}, {"required": ["b"]}],
+                                },
+                                "arr_or_obj": {
+                                    "type": ["object", "array"],
+                                    "additionalProperties": False,
+                                    "items": {"type": "integer"},
+                                    "properties": {
+                                        "a": {"type": "integer"},
+                                        "b": {"type": "string"},
+                                    },
+                                    "anyOf": [{"required": ["a"]}, {"required": ["b"]}],
+                                },
+                                "typed_branches": {
+                                    "type": ["object", "string"],
+                                    "additionalProperties": False,
+                                    "properties": {"a": {"type": "integer"}},
+                                    "oneOf": [
+                                        {"type": "object", "required": ["a"]},
+                                        {"type": "string", "const": "auto"},
+                                    ],
+                                },
+                                "untyped_with_null": {
+                                    "additionalProperties": False,
+                                    "properties": {"a": {"type": "integer"}},
+                                    "anyOf": [{"required": ["a"]}, {"type": "null"}],
+                                },
+                                "narrowed_nullable_const": {
+                                    "type": ["string", "null"],
+                                    "oneOf": [{"const": "x"}, {"const": "y"}],
+                                },
+                            },
+                            "required": [
+                                "cfg",
+                                "str_or_obj",
+                                "arr_or_obj",
+                                "typed_branches",
+                                "untyped_with_null",
+                                "narrowed_nullable_const",
+                            ],
+                        }
+                    }
+                }
+            )
+        )
+        self.assertIn(
+            "cfg: DemoNullableAnyofCfgWithA | DemoNullableAnyofCfgWithB | None,",
+            stub,
+        )
+        self.assertIn(
+            "str_or_obj: DemoNullableAnyofStrOrObjWithA | DemoNullableAnyofStrOrObjWithB | str,",
+            stub,
+        )
+        self.assertIn(
+            "arr_or_obj: DemoNullableAnyofArrOrObjWithA | DemoNullableAnyofArrOrObjWithB | list[int],",
+            stub,
+        )
+        self.assertIn(
+            'typed_branches: DemoNullableAnyofTypedBranches | Literal["auto"],',
+            stub,
+        )
+        self.assertIn(
+            "untyped_with_null: DemoNullableAnyofUntypedWithNull | None,",
+            stub,
+        )
+        self.assertIn(
+            'narrowed_nullable_const: Literal["x"] | Literal["y"],',
+            stub,
+        )
+        # Collapsed `Never` branch must not leak an unused `Never` typing import.
+        _, _, typing_imports, referenced_names = extract_stub_symbols(stub)
+        self.assertEqual(typing_imports - referenced_names, set())
+
     def test_defs_and_recursive_ref_and_allof_if_then(self):
         """Local `$defs`/`$ref` cycles and `allOf` `if`/`then` properties emit valid self-referential stubs."""
         stub = gen.generate_interface(

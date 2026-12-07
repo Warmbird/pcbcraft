@@ -118,19 +118,20 @@ wire = schematic.draw_wire(
     to={"symbol": "symbol-2", "terminal": "1"},
 )
 via = pcb.add_via(
+    at={"x_nm": 1000000, "y_nm": 2000000},
     board=board_id,
     expected_revision=wire["revision"],
-    x_nm=1000000,
-    y_nm=2000000,
 )
 ```
 
 ### For script authors and editors
 
-The stub uses standard PEP 484 / PEP 589 / PEP 604 / PEP 655 syntax and parses
-cleanly with Python 3.10+. Add `docs/schemas` to your editor's stub search path
-(`stubPath` in Pyright or `MYPYPATH` in mypy) to get completions and static
-checks for `pcbcraft_commands`, or import namespaces and `TypedDict` types from
+The stub uses standard PEP 484 / PEP 589 / PEP 604 / PEP 655 syntax
+(`typing.NotRequired`, and `typing.Never` for unsatisfiable schemas) and
+targets Python 3.11+ for static type-checking (matching CI's Python 3.12). Add
+`docs/schemas` to your editor's stub search path (`stubPath` in Pyright or
+`MYPYPATH` in mypy) to get completions and static checks for
+`pcbcraft_commands`, or import namespaces and `TypedDict` types from
 `pcbcraft_commands` in type-checking contexts.
 
 ## Regenerating and CI drift check
