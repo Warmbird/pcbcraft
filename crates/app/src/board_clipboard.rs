@@ -430,6 +430,7 @@ impl PcbApp {
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
             selection: selected.footprints.clone(),
+            preview_selection: true,
             ..Default::default()
         };
         state.tracks.selected = selected.tracks.union(&selected.vias).copied().collect();
@@ -461,6 +462,7 @@ impl PcbApp {
             &[],
             &[],
             self.preferences.units,
+            self.preferences.hatch_unconfirmed_previews,
         );
         if pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);

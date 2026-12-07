@@ -763,6 +763,7 @@ impl Document {
     }
     /// Compose cards and canvas from shared chrome while retaining a document-local camera.
     /// `grid` is the opacity and style the canvas paints its grid with.
+    #[allow(clippy::too_many_arguments)]
     fn show(
         &mut self,
         ui: &mut Ui,
@@ -771,6 +772,7 @@ impl Document {
         active: bool,
         properties_modal: bool,
         panel: &mut pcbcraft_chrome::workspace::panels::Panel,
+        hatch_unconfirmed_previews: bool,
     ) -> bool {
         let mut expanded = false;
         self.collapsed = authoring::workspace(ui, self.collapsed, panel, |ui, region| match region {
@@ -783,7 +785,9 @@ impl Document {
                 };
                 expanded = if properties_modal { pcbcraft_chrome::automation::without_targets(&ui.ctx().clone(), || draw(ui)) } else { draw(ui) };
             }
-            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active),
+            authoring::Region::Canvas { area, covered } => {
+                self.canvas(ui, area, covered, navigation, grid, active, hatch_unconfirmed_previews)
+            }
         });
         expanded || std::mem::take(&mut self.details_requested)
     }

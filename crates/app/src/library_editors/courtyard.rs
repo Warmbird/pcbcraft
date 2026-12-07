@@ -201,21 +201,46 @@ pub(super) fn paint_handles(
 }
 
 /// Paint a live preview while drawing a new closed courtyard outline point-by-point.
-pub(super) fn paint_draw_preview(painter: &Painter, points: &[Point], cursor: Point, camera: &crate::canvas_camera::Camera, area: Rect) {
+pub(super) fn paint_draw_preview(
+    painter: &Painter,
+    points: &[Point],
+    cursor: Point,
+    camera: &crate::canvas_camera::Camera,
+    area: Rect,
+    hatch_unconfirmed_previews: bool,
+) {
     let t = Tokens::get();
     let stroke = Stroke::new(1.5, t.icon_active_2);
-    let mut screen_pts: Vec<Pos2> = points.iter().map(|p| camera.screen(*p, area)).collect();
+    let fixed_pts: Vec<Pos2> = points.iter().map(|p| camera.screen(*p, area)).collect();
+    let mut screen_pts = fixed_pts.clone();
     let cursor_pos = camera.screen(cursor, area);
     if points.last() != Some(&cursor) {
         screen_pts.push(cursor_pos);
     }
-    if screen_pts.len() >= 2 {
-        painter.add(egui::Shape::line(screen_pts.clone(), stroke));
-    }
-    if screen_pts.len() >= 3
-        && let (Some(&first), Some(&last)) = (screen_pts.first(), screen_pts.last())
-    {
-        painter.line_segment([last, first], Stroke::new(1.0, t.icon_active_2.gamma_multiply(0.55)));
+    if hatch_unconfirmed_previews {
+        if fixed_pts.len() >= 2 {
+            painter.add(egui::Shape::line(fixed_pts.clone(), stroke));
+        }
+        if let Some(&last_fixed) = fixed_pts.last()
+            && points.last() != Some(&cursor)
+        {
+            pcbcraft_chrome::preview_style::hatched_segment(painter, [last_fixed, cursor_pos], stroke.width, t.icon_active_2);
+        }
+        if screen_pts.len() >= 3
+            && let (Some(&first), Some(&last)) = (screen_pts.first(), screen_pts.last())
+        {
+            let deferred = pcbcraft_chrome::preview_style::deferred_painter(painter);
+            deferred.line_segment([last, first], Stroke::new(1.0, t.icon_active_2));
+        }
+    } else {
+        if screen_pts.len() >= 2 {
+            painter.add(egui::Shape::line(screen_pts.clone(), stroke));
+        }
+        if screen_pts.len() >= 3
+            && let (Some(&first), Some(&last)) = (screen_pts.first(), screen_pts.last())
+        {
+            painter.line_segment([last, first], Stroke::new(1.0, t.icon_active_2.gamma_multiply(0.55)));
+        }
     }
     for (index, &pos) in screen_pts.iter().enumerate() {
         let closing = index == 0 && points.len() >= courtyard::MIN_VERTICES && points.first() == Some(&cursor);

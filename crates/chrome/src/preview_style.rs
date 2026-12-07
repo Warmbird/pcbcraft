@@ -1,0 +1,785 @@
+//! Shared three-state preview presentation (`Solid`, `CommitHatched`, `DeferredDimmed`) and
+//! viewport-clipped, strictly bounded screen-space diagonal hatching primitives.
+//!
+//! Every workspace (PCB Layout, Schematic Editor, Footprint & Symbol Editors) renders click-to-place
+//! previews through these helpers so the three states stay consistent across the entire app:
+//! - [`PreviewState::Solid`]: already-placed geometry (unchanged colors and strokes).
+//! - [`PreviewState::CommitHatched`]: unconfirmed geometry that commits on the next click.
+//! - [`PreviewState::DeferredDimmed`]: trailing geometry excluded from the immediate click.
+
+use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
+
+/// Reduced opacity for deferred preview geometry that will not be committed on the next click.
+pub const DEFERRED_PREVIEW_OPACITY: f32 = 0.32;
+
+/// Screen-space diagonal spacing (logical points) between 45° hatch lines.
+pub const HATCH_SPACING: f32 = 6.0;
+
+/// Width of diagonal hatch strokes in logical points.
+pub const HATCH_STROKE_WIDTH: f32 = 1.25;
+
+/// Crisp outline stroke width in logical points around hatched shapes and capsules.
+pub const HATCH_OUTLINE_WIDTH: f32 = 1.25;
+
+/// Translucent interior fill opacity behind hatch lines so wide shapes retain clear color/hue
+/// in both Dark and Light themes without reading as solid placed geometry.
+pub const HATCH_FILL_OPACITY: f32 = 0.22;
+
+/// Below this screen width (logical points), line/track segments use diagonal cross-ticks centered
+/// on the path rather than interior-clipped capsule stripes so thin wires and zoomed-out tracks
+/// remain unmistakably hatched at every zoom level.
+pub const THIN_LINE_THRESHOLD: f32 = 4.0;
+
+/// Half-length (logical points) of diagonal cross-ticks drawn along thin hatched lines/wires.
+const THIN_TICK_HALF_LEN: f32 = 3.25;
+
+/// Hard upper bound on diagonal hatch strokes emitted for any single screen-space primitive.
+/// Prevents frame-rate or draw-call blowup on large boards or long off-screen geometry.
+pub const MAX_HATCH_STROKES_PER_PRIMITIVE: usize = 128;
+
+/// Visual state of a geometric primitive relative to the next click-to-place action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreviewState {
+    /// Already-placed geometry (including already-fixed segments/vertices of an in-progress
+    /// route, wire, or multi-vertex drawing). Renders solidly with unchanged appearance.
+    #[default]
+    Solid,
+    /// Unconfirmed preview geometry that will be placed on the next click.
+    /// Renders with a crisp screen-space diagonal hatch pattern and clean outline/caps.
+    CommitHatched,
+    /// Trailing preview geometry excluded from the immediate click (e.g., sections 2+ and
+    /// trailing vias while holding Shift or hovering 'Place next section').
+    /// Renders unhatched at [`DEFERRED_PREVIEW_OPACITY`].
+    DeferredDimmed,
+}
+
+impl PreviewState {
+    /// Choose [`Self::CommitHatched`] when the hatched-preview preference is enabled, or
+    /// [`Self::Solid`] otherwise.
+    #[inline]
+    pub const fn commit(hatch: bool) -> Self {
+        if hatch { Self::CommitHatched } else { Self::Solid }
+    }
+}
+
+/// Return a painter configured for [`PreviewState::DeferredDimmed`] geometry (unhatched, reduced opacity).
+pub fn deferred_painter(painter: &Painter) -> Painter {
+    let mut painter = painter.clone();
+    painter.multiply_opacity(DEFERRED_PREVIEW_OPACITY);
+    painter
+}
+
+/// Clip segment `[a, b]` to `clip` via Liang–Barsky in O(1). Returns `None` if outside `clip`.
+pub fn clip_segment_to_rect(a: Pos2, b: Pos2, clip: Rect) -> Option<[Pos2; 2]> {
+    if !clip.is_positive() || !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    let checks = [(-dx, a.x - clip.min.x), (dx, clip.max.x - a.x), (-dy, a.y - clip.min.y), (dy, clip.max.y - a.y)];
+    for (p, q) in checks {
+        if p.abs() <= f32::EPSILON {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t0 > t1 {
+        return None;
+    }
+    Some([pos2(a.x + t0 * dx, a.y + t0 * dy), pos2(a.x + t1 * dx, a.y + t1 * dy)])
+}
+
+/// Intersect line `P(t) = (u0 + t * du, v0 + t * dv)` with axis-aligned box `[u_min, u_max] × [v_min, v_max]`.
+fn line_rect_interval(u0: f32, v0: f32, du: f32, dv: f32, u_min: f32, u_max: f32, v_min: f32, v_max: f32) -> Option<(f32, f32)> {
+    let mut lo = f32::NEG_INFINITY;
+    let mut hi = f32::INFINITY;
+    for (o, d, min, max) in [(u0, du, u_min, u_max), (v0, dv, v_min, v_max)] {
+        if d.abs() <= f32::EPSILON {
+            if o < min || o > max {
+                return None;
+            }
+        } else {
+            let a = (min - o) / d;
+            let b = (max - o) / d;
+            lo = lo.max(a.min(b));
+            hi = hi.min(a.max(b));
+        }
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// Intersect unit-speed line `P(t) = (u0 + t * du, v0 + t * dv)` with disc centered at `(cu, cv)` of radius `r`.
+fn line_disc_interval(u0: f32, v0: f32, du: f32, dv: f32, cu: f32, cv: f32, r: f32) -> Option<(f32, f32)> {
+    let ox = u0 - cu;
+    let oy = v0 - cv;
+    let b = ox * du + oy * dv;
+    let c = ox * ox + oy * oy - r * r;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let root = disc.sqrt();
+    Some((-b - root, -b + root))
+}
+
+/// Compute the exact chord where diagonal line `x + y = d` intersects the round-ended capsule
+/// spanning `[a, b]` with radius `r`. Returns `None` if the line misses the capsule.
+fn diagonal_capsule_chord(a: Pos2, b: Pos2, r: f32, d: f32) -> Option<[Pos2; 2]> {
+    let delta = b - a;
+    let len = delta.length();
+    if len <= f32::EPSILON {
+        return diagonal_circle_chord(a, r, d);
+    }
+    let ux = delta.x / len;
+    let uy = delta.y / len;
+    // Perpendicular unit vector (-uy, ux)
+    let vx = -uy;
+    let vy = ux;
+    // Parameterize x + y = d with unit direction (s, -s) where s = 1/sqrt(2), origin at (d/2, d/2).
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let p0x = 0.5 * d - a.x;
+    let p0y = 0.5 * d - a.y;
+    let u0 = p0x * ux + p0y * uy;
+    let v0 = p0x * vx + p0y * vy;
+    let du = s * (ux - uy);
+    let dv = s * (vx - vy);
+
+    // Because a capsule is convex, its intersection with the line is the union of the rectangle
+    // [0, len] × [-r, r] and the two end discs at (0, 0) and (len, 0), forming one interval.
+    let mut t_lo = f32::INFINITY;
+    let mut t_hi = f32::NEG_INFINITY;
+    for interval in [
+        line_rect_interval(u0, v0, du, dv, 0.0, len, -r, r),
+        line_disc_interval(u0, v0, du, dv, 0.0, 0.0, r),
+        line_disc_interval(u0, v0, du, dv, len, 0.0, r),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        t_lo = t_lo.min(interval.0);
+        t_hi = t_hi.max(interval.1);
+    }
+    if !(t_lo < t_hi && t_lo.is_finite() && t_hi.is_finite()) {
+        return None;
+    }
+    let at = |t: f32| pos2(0.5 * d + t * s, 0.5 * d - t * s);
+    Some([at(t_lo), at(t_hi)])
+}
+
+/// Compute the exact chord where diagonal line `x + y = d` intersects the circle `(center, r)`.
+fn diagonal_circle_chord(center: Pos2, r: f32, d: f32) -> Option<[Pos2; 2]> {
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let ox = 0.5 * d - center.x;
+    let oy = 0.5 * d - center.y;
+    let (t_lo, t_hi) = line_disc_interval(ox, oy, s, -s, 0.0, 0.0, r)?;
+    if !(t_lo < t_hi) {
+        return None;
+    }
+    let at = |t: f32| pos2(0.5 * d + t * s, 0.5 * d - t * s);
+    Some([at(t_lo), at(t_hi)])
+}
+
+/// Compute the visible capsule polygon points (two semicircular end caps joined by side edges)
+/// for a crisp capsule outline.
+fn capsule_outline_points(a: Pos2, b: Pos2, r: f32) -> Vec<Pos2> {
+    let delta = b - a;
+    if delta.length_sq() <= f32::EPSILON {
+        return (0..24)
+            .map(|i| {
+                let theta = i as f32 * std::f32::consts::TAU / 24.0;
+                a + vec2(theta.cos(), theta.sin()) * r
+            })
+            .collect();
+    }
+    let axis = delta.normalized();
+    let mut points = Vec::with_capacity(20);
+    for (center, outward) in [(a, -axis), (b, axis)] {
+        let base = outward.angle();
+        for step in 0..=8 {
+            let angle = base + std::f32::consts::PI * (step as f32 / 8.0 - 0.5);
+            points.push(center + Vec2::angled(angle) * r);
+        }
+    }
+    points
+}
+
+/// Emit thin-line diagonal cross-ticks along `clipped` with spacing `step`, emitting at most `budget` ticks.
+fn emit_thin_ticks(clipped: [Pos2; 2], step: f32, budget: usize, mut emit: impl FnMut([Pos2; 2])) -> usize {
+    if budget == 0 {
+        return 0;
+    }
+    let delta = clipped[1] - clipped[0];
+    let len = delta.length();
+    if len <= f32::EPSILON {
+        let diag = vec2(THIN_TICK_HALF_LEN, -THIN_TICK_HALF_LEN) * std::f32::consts::FRAC_1_SQRT_2;
+        emit([clipped[0] - diag, clipped[0] + diag]);
+        return 1;
+    }
+    let dir = delta / len;
+    // Choose a 45° diagonal tick direction that is never nearly parallel to the segment itself.
+    let d1 = vec2(std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2);
+    let d2 = vec2(std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2);
+    let tick_dir = if dir.dot(d1).abs() > 0.85 { d2 } else { d1 } * THIN_TICK_HALF_LEN;
+    let effective_step = step.max(len / budget as f32);
+    let count = ((len / effective_step).floor() as usize).clamp(1, budget);
+    let mut emitted = 0;
+    for i in 0..count {
+        let frac = (i as f32 + 0.5) / count as f32;
+        let center = clipped[0] + delta * frac;
+        emit([center - tick_dir, center + tick_dir]);
+        emitted += 1;
+    }
+    emitted
+}
+
+/// Collect clipped diagonal hatch strokes for one round-ended segment `[a, b]` of screen width `width`.
+/// Strictly bounded by `budget` (at most [`MAX_HATCH_STROKES_PER_PRIMITIVE`]).
+pub fn segment_hatch_strokes(a: Pos2, b: Pos2, width: f32, clip: Rect, budget: usize, mut emit: impl FnMut([Pos2; 2])) -> usize {
+    let budget = budget.min(MAX_HATCH_STROKES_PER_PRIMITIVE);
+    if budget == 0 || !clip.is_positive() {
+        return 0;
+    }
+    let width = width.max(1.0);
+    if width < THIN_LINE_THRESHOLD {
+        let Some(clipped) = clip_segment_to_rect(a, b, clip.expand(THIN_TICK_HALF_LEN)) else {
+            return 0;
+        };
+        return emit_thin_ticks(clipped, HATCH_SPACING, budget, emit);
+    }
+    let r = width * 0.5;
+    let expanded = clip.expand(r + 1.0);
+    let Some(clipped_spine) = clip_segment_to_rect(a, b, expanded) else {
+        return 0;
+    };
+    let bounds = Rect::from_two_pos(clipped_spine[0], clipped_spine[1]).expand(r).intersect(clip);
+    if !bounds.is_positive() {
+        return 0;
+    }
+    let d_min = bounds.left() + bounds.top();
+    let d_max = bounds.right() + bounds.bottom();
+    let span = (d_max - d_min).max(0.0);
+    let step = HATCH_SPACING.max(span / budget as f32);
+    let first = (d_min / step).floor() * step;
+    let count = (((d_max - first) / step).ceil() as usize + 1).min(budget);
+    let mut emitted = 0;
+    for i in 0..count {
+        if emitted >= budget {
+            break;
+        }
+        let d = first + i as f32 * step;
+        if let Some([p0, p1]) = diagonal_capsule_chord(a, b, r, d)
+            && let Some(seg) = clip_segment_to_rect(p0, p1, clip)
+        {
+            emit(seg);
+            emitted += 1;
+        }
+    }
+    if emitted == 0 {
+        let mid = clipped_spine[0].lerp(clipped_spine[1], 0.5);
+        if let Some([p0, p1]) = diagonal_capsule_chord(a, b, r, mid.x + mid.y)
+            && let Some(seg) = clip_segment_to_rect(p0, p1, clip)
+        {
+            emit(seg);
+            emitted += 1;
+        }
+    }
+    emitted
+}
+
+/// Paint a single click-to-commit hatched track/line segment `[a, b]` with screen width `width`.
+/// Thin segments (`< THIN_LINE_THRESHOLD`) paint a crisp centerline with diagonal cross-ticks;
+/// wide segments paint a translucent capsule fill, clipped 45° interior hatch stripes, and a crisp
+/// round-ended capsule outline.
+pub fn hatched_segment(p: &Painter, ends: [Pos2; 2], width: f32, color: Color32) {
+    hatched_segment_with_budget(p, ends, width, color, MAX_HATCH_STROKES_PER_PRIMITIVE);
+}
+
+/// Paint one hatched segment with an explicit hatch-stroke cap (clamped to [`MAX_HATCH_STROKES_PER_PRIMITIVE`]).
+pub fn hatched_segment_with_budget(p: &Painter, [a, b]: [Pos2; 2], width: f32, color: Color32, budget: usize) -> usize {
+    let clip = p.clip_rect();
+    let width = width.max(1.0);
+    if width < THIN_LINE_THRESHOLD {
+        let Some(clipped) = clip_segment_to_rect(a, b, clip.expand(THIN_TICK_HALF_LEN + width)) else {
+            return 0;
+        };
+        p.line_segment(clipped, Stroke::new(width.max(1.25), color.gamma_multiply(0.8)));
+        let tick_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
+        return segment_hatch_strokes(a, b, width, clip, budget, |seg| {
+            p.line_segment(seg, tick_stroke);
+        });
+    }
+    let r = width * 0.5;
+    let Some(clipped_spine) = clip_segment_to_rect(a, b, clip.expand(r + 2.0)) else {
+        return 0;
+    };
+    let fill_color = color.gamma_multiply(HATCH_FILL_OPACITY);
+    let outline_points = capsule_outline_points(clipped_spine[0], clipped_spine[1], r);
+    p.add(Shape::convex_polygon(outline_points.clone(), fill_color, Stroke::NONE));
+    let hatch_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
+    let emitted = segment_hatch_strokes(a, b, width, clip, budget, |seg| {
+        p.line_segment(seg, hatch_stroke);
+    });
+    // Draw the crisp outline around the true capsule (clipped by egui's clip_rect).
+    let true_outline = if clipped_spine == [a, b] { outline_points } else { capsule_outline_points(a, b, r) };
+    p.add(Shape::closed_line(true_outline, Stroke::new(HATCH_OUTLINE_WIDTH, color)));
+    emitted
+}
+
+/// Paint a click-to-commit hatched polyline (open or closed) with a shared total hatch-stroke
+/// budget bounded by [`MAX_HATCH_STROKES_PER_PRIMITIVE`].
+pub fn hatched_polyline(p: &Painter, points: &[Pos2], closed: bool, width: f32, color: Color32) {
+    if points.is_empty() {
+        return;
+    }
+    if points.len() == 1 {
+        hatched_circle(p, points[0], (width * 0.5).max(2.0), 0.0, color, None);
+        return;
+    }
+    let clip = p.clip_rect();
+    let width = width.max(1.0);
+    let seg_count = if closed && points.len() > 2 { points.len() } else { points.len() - 1 };
+    let expand = if width < THIN_LINE_THRESHOLD { THIN_TICK_HALF_LEN + width } else { width * 0.5 + 2.0 };
+    let visible_clip = clip.expand(expand);
+    let mut visible_segments: Vec<([Pos2; 2], f32)> = Vec::new();
+    let mut total_visible_len = 0.0_f32;
+    for i in 0..seg_count {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        if let Some(clipped) = clip_segment_to_rect(a, b, visible_clip) {
+            let len = clipped[0].distance(clipped[1]).max(1.0);
+            visible_segments.push(([a, b], len));
+            total_visible_len += len;
+        }
+    }
+    if visible_segments.is_empty() {
+        return;
+    }
+    let mut remaining = MAX_HATCH_STROKES_PER_PRIMITIVE;
+    let total_len = total_visible_len.max(1.0);
+    if width < THIN_LINE_THRESHOLD {
+        let line_stroke = Stroke::new(width.max(1.25), color.gamma_multiply(0.8));
+        let tick_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
+        let step = HATCH_SPACING.max(total_len / MAX_HATCH_STROKES_PER_PRIMITIVE as f32);
+        for (idx, &([a, b], len)) in visible_segments.iter().enumerate() {
+            if let Some(clipped) = clip_segment_to_rect(a, b, visible_clip) {
+                p.line_segment(clipped, line_stroke);
+                if remaining > 0 {
+                    let left_segs = visible_segments.len() - idx;
+                    let share = if left_segs == 1 {
+                        remaining
+                    } else {
+                        ((len / total_len) * MAX_HATCH_STROKES_PER_PRIMITIVE as f32).ceil().max(1.0) as usize
+                    }
+                    .min(remaining);
+                    let used = emit_thin_ticks(clipped, step, share, |seg| {
+                        p.line_segment(seg, tick_stroke);
+                    });
+                    remaining = remaining.saturating_sub(used);
+                }
+            }
+        }
+    } else {
+        for (idx, &(ends, len)) in visible_segments.iter().enumerate() {
+            let left_segs = visible_segments.len() - idx;
+            let share = if remaining == 0 {
+                0
+            } else if left_segs == 1 {
+                remaining
+            } else {
+                ((len / total_len) * MAX_HATCH_STROKES_PER_PRIMITIVE as f32).ceil().max(1.0) as usize
+            }
+            .min(remaining);
+            let used = hatched_segment_with_budget(p, ends, width, color, share);
+            remaining = remaining.saturating_sub(used);
+        }
+    }
+}
+
+/// Collect clipped diagonal hatch strokes for a circle or annulus `(center, radius, inner_radius)`.
+/// Strictly bounded by [`MAX_HATCH_STROKES_PER_PRIMITIVE`].
+pub fn circle_hatch_strokes(center: Pos2, radius: f32, inner_radius: f32, clip: Rect, mut emit: impl FnMut([Pos2; 2])) -> usize {
+    if !clip.is_positive() || !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return 0;
+    }
+    let bounds = Rect::from_center_size(center, Vec2::splat(radius * 2.0)).intersect(clip);
+    if !bounds.is_positive() {
+        return 0;
+    }
+    let d_min = bounds.left() + bounds.top();
+    let d_max = bounds.right() + bounds.bottom();
+    let span = (d_max - d_min).max(0.0);
+    // An annulus can split each diagonal into 2 strokes, so reserve space to stay strictly <= cap.
+    let max_lines = if inner_radius > 0.0 { MAX_HATCH_STROKES_PER_PRIMITIVE / 2 } else { MAX_HATCH_STROKES_PER_PRIMITIVE };
+    let step = HATCH_SPACING.max(span / max_lines as f32);
+    let first = (d_min / step).floor() * step;
+    let count = (((d_max - first) / step).ceil() as usize + 1).min(max_lines);
+    let inner = inner_radius.clamp(0.0, (radius - 0.5).max(0.0));
+    let mut emitted = 0;
+
+    let mut try_diag = |d: f32| {
+        if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+            return;
+        }
+        let Some([p0, p1]) = diagonal_circle_chord(center, radius, d) else {
+            return;
+        };
+        if inner > 0.0
+            && let Some([h0, h1]) = diagonal_circle_chord(center, inner, d)
+        {
+            for seg in [[p0, h0], [h1, p1]] {
+                if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+                    break;
+                }
+                if seg[0].distance_sq(seg[1]) > 0.25
+                    && let Some(clipped) = clip_segment_to_rect(seg[0], seg[1], clip)
+                {
+                    emit(clipped);
+                    emitted += 1;
+                }
+            }
+        } else if let Some(clipped) = clip_segment_to_rect(p0, p1, clip) {
+            emit(clipped);
+            emitted += 1;
+        }
+    };
+
+    for i in 0..count {
+        try_diag(first + i as f32 * step);
+    }
+    if emitted == 0 {
+        try_diag(center.x + center.y);
+    }
+    emitted
+}
+
+/// Paint a click-to-commit hatched circle or annulus (via, circular pad, circle graphic, or hole).
+/// When `inner_radius > 0.0` and `hole_bg` is `Some`, the inner opening is filled with `hole_bg`
+/// and outlined cleanly.
+pub fn hatched_circle(p: &Painter, center: Pos2, radius: f32, inner_radius: f32, color: Color32, hole_bg: Option<Color32>) {
+    let clip = p.clip_rect();
+    if !radius.is_finite() || radius <= 0.0 || !Rect::from_center_size(center, Vec2::splat(radius * 2.0 + 4.0)).intersects(clip) {
+        return;
+    }
+    p.circle_filled(center, radius, color.gamma_multiply(HATCH_FILL_OPACITY));
+    let hatch_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
+    circle_hatch_strokes(center, radius, inner_radius, clip, |seg| {
+        p.line_segment(seg, hatch_stroke);
+    });
+    p.circle_stroke(center, radius, Stroke::new(HATCH_OUTLINE_WIDTH, color));
+    if inner_radius > 0.0 {
+        let hole_r = inner_radius.clamp(0.5, (radius - 0.5).max(0.5));
+        if let Some(bg) = hole_bg {
+            p.circle_filled(center, hole_r, bg);
+        }
+        p.circle_stroke(center, hole_r, Stroke::new(0.8, color.gamma_multiply(0.8)));
+    }
+}
+
+/// Collect clipped 45° diagonal hatch strokes filling the interior of `points` minus `holes`.
+/// Strictly bounded by [`MAX_HATCH_STROKES_PER_PRIMITIVE`].
+pub fn polygon_hatch_strokes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, mut emit: impl FnMut([Pos2; 2])) -> usize {
+    if points.len() < 3 || !clip.is_positive() {
+        return 0;
+    }
+    let bounds = Rect::from_points(points).intersect(clip);
+    if !bounds.is_positive() {
+        return 0;
+    }
+    let d_min = bounds.left() + bounds.top();
+    let d_max = bounds.right() + bounds.bottom();
+    let span = (d_max - d_min).max(0.0);
+    let step = HATCH_SPACING.max(span / MAX_HATCH_STROKES_PER_PRIMITIVE as f32);
+    let first = (d_min / step).floor() * step;
+    let count = (((d_max - first) / step).ceil() as usize + 1).min(MAX_HATCH_STROKES_PER_PRIMITIVE);
+    let mut intersections = Vec::with_capacity(points.len());
+    let mut emitted = 0;
+
+    let mut scan = |diagonal: f32| {
+        if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+            return;
+        }
+        intersections.clear();
+        let edges = std::iter::once(points)
+            .chain(holes.iter().map(Vec::as_slice))
+            .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()));
+        for (a, b) in edges {
+            let (start, end) = (a.x + a.y, b.x + b.y);
+            if (start <= diagonal && end > diagonal) || (end <= diagonal && start > diagonal) {
+                intersections.push(a.x + (diagonal - start) * (b.x - a.x) / (end - start));
+            }
+        }
+        intersections.sort_by(f32::total_cmp);
+        for pair in intersections.as_chunks::<2>().0 {
+            if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+                break;
+            }
+            let a = pos2(pair[0], diagonal - pair[0]);
+            let b = pos2(pair[1], diagonal - pair[1]);
+            if let Some(clipped) = clip_segment_to_rect(a, b, clip) {
+                emit(clipped);
+                emitted += 1;
+            }
+        }
+    };
+
+    for i in 0..count {
+        if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+            break;
+        }
+        scan(first + i as f32 * step);
+    }
+    if emitted == 0 {
+        let center = bounds.center();
+        scan(center.x + center.y);
+    }
+    emitted
+}
+
+/// Paint a click-to-commit hatched convex polygon with translucent fill, clipped 45° hatch lines,
+/// and a crisp perimeter outline.
+pub fn hatched_convex_polygon(p: &Painter, points: &[Pos2], color: Color32) {
+    if points.len() < 3 {
+        return;
+    }
+    let clip = p.clip_rect();
+    if !Rect::from_points(points).intersects(clip.expand(2.0)) {
+        return;
+    }
+    p.add(Shape::convex_polygon(points.to_vec(), color.gamma_multiply(HATCH_FILL_OPACITY), Stroke::NONE));
+    let hatch_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
+    polygon_hatch_strokes(points, &[], clip, |seg| {
+        p.line_segment(seg, hatch_stroke);
+    });
+    p.add(Shape::closed_line(points.to_vec(), Stroke::new(HATCH_OUTLINE_WIDTH, color)));
+}
+
+/// Paint a click-to-commit hatched general polygon (optionally with holes and/or a precomputed
+/// triangulation for concave fill). When `triangles` is `None`, only the clipped diagonal hatch
+/// lines and crisp perimeter outline are drawn (safe for arbitrary concave polygons).
+pub fn hatched_polygon(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], triangles: Option<&[[u32; 3]]>, color: Color32) {
+    if points.len() < 3 {
+        return;
+    }
+    let clip = p.clip_rect();
+    if !Rect::from_points(points).intersects(clip.expand(2.0)) {
+        return;
+    }
+    if let Some(triangles) = triangles
+        && !triangles.is_empty()
+    {
+        let fill = color.gamma_multiply(HATCH_FILL_OPACITY);
+        let mut mesh = Mesh::default();
+        for &pt in points {
+            mesh.colored_vertex(pt, fill);
+        }
+        mesh.indices.extend(triangles.iter().flatten().copied());
+        p.add(Shape::mesh(mesh));
+    }
+    let hatch_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
+    polygon_hatch_strokes(points, holes, clip, |seg| {
+        p.line_segment(seg, hatch_stroke);
+    });
+    let outline = Stroke::new(HATCH_OUTLINE_WIDTH, color);
+    p.add(Shape::closed_line(points.to_vec(), outline));
+    for hole in holes {
+        if hole.len() >= 3 {
+            p.add(Shape::closed_line(hole.clone(), outline));
+        }
+    }
+}
+
+/// Paint a click-to-commit hatched mesh (e.g., a polygon pad with cutouts), computing its boundary
+/// loops for hatch scanlines and outline strokes while keeping work strictly bounded.
+pub fn hatched_mesh(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], color: Color32) {
+    if points.is_empty() || triangles.is_empty() {
+        return;
+    }
+    let clip = p.clip_rect();
+    let bounds = Rect::from_points(points).intersect(clip);
+    if !bounds.is_positive() {
+        return;
+    }
+    let fill = color.gamma_multiply(HATCH_FILL_OPACITY);
+    let mut mesh = Mesh::default();
+    for &pt in points {
+        mesh.colored_vertex(pt, fill);
+    }
+    mesh.indices.extend(triangles.iter().flatten().copied());
+    p.add(Shape::mesh(mesh));
+
+    // Extract undirected boundary edges (edges belonging to exactly one triangle).
+    let mut boundary = std::collections::BTreeSet::new();
+    for &[a, b, c] in triangles {
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            let key = (from.min(to) as usize, from.max(to) as usize);
+            if !boundary.insert(key) {
+                boundary.remove(&key);
+            }
+        }
+    }
+    let edges: Vec<(Pos2, Pos2)> = boundary.iter().map(|&(i, j)| (points[i], points[j])).collect();
+    let d_min = bounds.left() + bounds.top();
+    let d_max = bounds.right() + bounds.bottom();
+    let span = (d_max - d_min).max(0.0);
+    let step = HATCH_SPACING.max(span / MAX_HATCH_STROKES_PER_PRIMITIVE as f32);
+    let first = (d_min / step).floor() * step;
+    let count = (((d_max - first) / step).ceil() as usize + 1).min(MAX_HATCH_STROKES_PER_PRIMITIVE);
+    let hatch_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
+    let mut intersections = Vec::with_capacity(edges.len());
+    let mut emitted = 0;
+
+    let mut scan = |diagonal: f32| {
+        if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+            return;
+        }
+        intersections.clear();
+        for &(a, b) in &edges {
+            let (start, end) = (a.x + a.y, b.x + b.y);
+            if (start <= diagonal && end > diagonal) || (end <= diagonal && start > diagonal) {
+                intersections.push(a.x + (diagonal - start) * (b.x - a.x) / (end - start));
+            }
+        }
+        intersections.sort_by(f32::total_cmp);
+        for pair in intersections.as_chunks::<2>().0 {
+            if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+                break;
+            }
+            let a = pos2(pair[0], diagonal - pair[0]);
+            let b = pos2(pair[1], diagonal - pair[1]);
+            if let Some(clipped) = clip_segment_to_rect(a, b, clip) {
+                p.line_segment(clipped, hatch_stroke);
+                emitted += 1;
+            }
+        }
+    };
+    for i in 0..count {
+        if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+            break;
+        }
+        scan(first + i as f32 * step);
+    }
+    if emitted == 0 {
+        let center = bounds.center();
+        scan(center.x + center.y);
+    }
+    let outline = Stroke::new(HATCH_OUTLINE_WIDTH, color);
+    for (a, b) in edges {
+        if let Some(clipped) = clip_segment_to_rect(a, b, clip.expand(HATCH_OUTLINE_WIDTH)) {
+            p.line_segment(clipped, outline);
+        }
+    }
+}
+
+/// Paint a click-to-commit hatched axis-aligned rectangle (e.g., sheet symbol, rectangle preview).
+pub fn hatched_rect(p: &Painter, rect: Rect, color: Color32, fill: bool) {
+    if !rect.is_positive() {
+        return;
+    }
+    let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+    if fill {
+        hatched_convex_polygon(p, &corners, color);
+    } else {
+        hatched_polygon(p, &corners, &[], None, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offscreen_primitives_emit_zero_hatch_strokes() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 300.0));
+        assert_eq!(segment_hatch_strokes(pos2(500.0, 0.0), pos2(900.0, 0.0), 10.0, clip, 128, |_| {}), 0);
+        assert_eq!(segment_hatch_strokes(pos2(500.0, 0.0), pos2(900.0, 0.0), 1.5, clip, 128, |_| {}), 0);
+        assert_eq!(circle_hatch_strokes(pos2(600.0, 100.0), 20.0, 5.0, clip, |_| {}), 0);
+        let poly = [pos2(500.0, 500.0), pos2(700.0, 500.0), pos2(700.0, 700.0), pos2(500.0, 700.0)];
+        assert_eq!(polygon_hatch_strokes(&poly, &[], clip, |_| {}), 0);
+    }
+
+    #[test]
+    fn huge_primitives_stay_strictly_bounded_by_max_hatch_strokes() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(4000.0, 3000.0));
+
+        let mut wide_seg = 0;
+        segment_hatch_strokes(pos2(-100_000.0, 1500.0), pos2(100_000.0, 1500.0), 800.0, clip, MAX_HATCH_STROKES_PER_PRIMITIVE, |[a, b]| {
+            assert!(clip.expand(0.01).contains(a) && clip.expand(0.01).contains(b));
+            wide_seg += 1;
+        });
+        assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&wide_seg));
+
+        let mut thin_seg = 0;
+        segment_hatch_strokes(pos2(-100_000.0, 1500.0), pos2(100_000.0, 1500.0), 1.5, clip, MAX_HATCH_STROKES_PER_PRIMITIVE, |_| {
+            thin_seg += 1;
+        });
+        assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&thin_seg));
+
+        let mut circle = 0;
+        circle_hatch_strokes(pos2(2000.0, 1500.0), 5000.0, 1000.0, clip, |[a, b]| {
+            assert!(clip.expand(0.01).contains(a) && clip.expand(0.01).contains(b));
+            circle += 1;
+        });
+        assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&circle));
+
+        let huge_poly = [pos2(-50_000.0, -50_000.0), pos2(50_000.0, -50_000.0), pos2(50_000.0, 50_000.0), pos2(-50_000.0, 50_000.0)];
+        let mut poly_count = 0;
+        polygon_hatch_strokes(&huge_poly, &[], clip, |[a, b]| {
+            assert!(clip.expand(0.01).contains(a) && clip.expand(0.01).contains(b));
+            poly_count += 1;
+        });
+        assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&poly_count));
+    }
+
+    #[test]
+    fn small_visible_primitives_always_emit_at_least_one_hatch_stroke() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 300.0));
+        // Place a tiny 2x2 pad between 6 px diagonal grid lines.
+        let tiny_poly = [pos2(1.0, 1.0), pos2(3.0, 1.0), pos2(3.0, 3.0), pos2(1.0, 3.0)];
+        assert!(polygon_hatch_strokes(&tiny_poly, &[], clip, |_| {}) >= 1);
+        assert!(circle_hatch_strokes(pos2(2.0, 2.0), 1.5, 0.0, clip, |_| {}) >= 1);
+        assert!(segment_hatch_strokes(pos2(1.5, 1.5), pos2(2.5, 1.5), 5.0, clip, MAX_HATCH_STROKES_PER_PRIMITIVE, |_| {}) >= 1);
+        assert!(segment_hatch_strokes(pos2(1.5, 1.5), pos2(2.5, 1.5), 1.5, clip, MAX_HATCH_STROKES_PER_PRIMITIVE, |_| {}) >= 1);
+    }
+
+    #[test]
+    fn long_polyline_stays_bounded_by_max_hatch_strokes() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0, 800.0));
+        let pts: Vec<Pos2> = (0..256).map(|i| pos2(10.0 + i as f32 * 4.0, if i % 2 == 0 { 100.0 } else { 700.0 })).collect();
+        for width in [1.5_f32, 10.0_f32] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter().with_clip_rect(clip);
+                hatched_polyline(&painter, &pts, false, width, Color32::from_rgb(220, 80, 60));
+            });
+            output.textures_delta.clear();
+            let line_segments = output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(shape.shape, Shape::LineSegment { .. }))
+                .count();
+            // Thin mode emits at most 255 centerline segments + 128 hatch ticks; wide mode emits at most 128 hatch strokes.
+            let upper = if width < THIN_LINE_THRESHOLD { 255 + MAX_HATCH_STROKES_PER_PRIMITIVE } else { MAX_HATCH_STROKES_PER_PRIMITIVE };
+            assert!(line_segments <= upper, "width={width} emitted {line_segments} line segments (upper={upper})");
+        }
+    }
+}

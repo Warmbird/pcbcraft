@@ -347,6 +347,7 @@ pub(crate) fn show(
     draft: &Draft,
     label: &str,
     editing: Option<&crate::inline_text::Target>,
+    preview_selection: bool,
 ) -> Option<Click> {
     let rect = ui.available_rect_before_wrap();
     // Remember the committed snapshot before previews can shadow `project`, so a transient
@@ -494,7 +495,47 @@ pub(crate) fn show(
     // Overriding them with the captured starting symbol would draw wires to its old rotation.
     let moved_wires = if group_preview.is_some() { None } else { moved.clone() };
     let appearances: wires::Appearances = draft.appearances(project, revision, !std::ptr::eq(project, base_project));
-    wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, &highlighted.wires, net, &appearances, display.appearance);
+    let mut preview_wires = std::collections::BTreeSet::new();
+    let moving_items = matches!(tool, Some(Tool::MoveItems { .. }));
+    if display.hatch_unconfirmed_previews {
+        if preview_selection || moving_items {
+            preview_wires.extend(selected.wires.iter().cloned());
+        }
+        if let Some(Tool::Reshape { drag, .. }) = &tool {
+            preview_wires.insert(drag.wire.clone());
+        }
+        if !std::ptr::eq(project, base_project) {
+            let base_paths: std::collections::BTreeMap<String, Vec<Point>> =
+                base_project.wires().iter().map(|w| (w.id(), base_project.wire_path(w))).collect();
+            for wire in project.wires() {
+                let id = wire.id();
+                if base_paths.get(&id).is_none_or(|old| *old != project.wire_path(wire)) {
+                    preview_wires.insert(id);
+                }
+            }
+        } else if let Some((moving_sym, _)) = &moved_wires {
+            let terminals: std::collections::BTreeSet<_> = moving_sym.terminals().into_iter().collect();
+            for wire in project.wires() {
+                if wire.endpoints().iter().any(|end| matches!(end, WireEndpoint::Terminal(pin) if terminals.contains(pin))) {
+                    preview_wires.insert(wire.id());
+                }
+            }
+        }
+    }
+    wires::paint(
+        &painter,
+        rect,
+        project,
+        camera,
+        moved_wires,
+        &whole_wires,
+        &highlighted.wires,
+        net,
+        &appearances,
+        display.appearance,
+        display.hatch_unconfirmed_previews,
+        &preview_wires,
+    );
     if group_preview.is_some()
         && let Some(target) = reshape_target
         && !matches!(target, Anchor::Free(_))
@@ -527,7 +568,9 @@ pub(crate) fn show(
             } else {
                 tokens.text
             };
-            paint_symbol(
+            let is_preview_symbol = moved.as_ref().is_some_and(|(m, _)| m.id() == symbol.id())
+                || ((preview_selection || moving_items) && selected.symbols.contains(&symbol.id()));
+            paint_symbol_with_state(
                 &painter,
                 graphics,
                 center,
@@ -536,6 +579,7 @@ pub(crate) fn show(
                 symbol.is_mirrored(),
                 Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color),
                 surface_at(project, symbol.position, display.appearance),
+                pcbcraft_chrome::preview_style::PreviewState::commit(display.hatch_unconfirmed_previews && is_preview_symbol),
             );
         }
     }
@@ -554,9 +598,41 @@ pub(crate) fn show(
     }
     overlap_index.paint(ui, response.id, project, camera, rect);
     crate::no_connect::paint(ui, &painter, project, camera, rect, selected, highlighted);
-    crate::net_labels::paint(ui, rect, camera, project, tool.as_ref(), label_placement, selected, net, editing);
-    crate::sheet_text::paint(ui, rect, camera, project, tool.as_ref(), text_pointer, selected);
-    crate::hierarchy::paint(&painter, rect, camera, project, tool.as_ref(), response.hover_pos().filter(|_| filters.sheets), selected_hierarchy);
+    crate::net_labels::paint(
+        ui,
+        rect,
+        camera,
+        project,
+        tool.as_ref(),
+        label_placement,
+        selected,
+        net,
+        editing,
+        display.hatch_unconfirmed_previews,
+        preview_selection || moving_items,
+    );
+    crate::sheet_text::paint(
+        ui,
+        rect,
+        camera,
+        project,
+        tool.as_ref(),
+        text_pointer,
+        selected,
+        display.hatch_unconfirmed_previews,
+        preview_selection || moving_items,
+    );
+    crate::hierarchy::paint(
+        &painter,
+        rect,
+        camera,
+        project,
+        tool.as_ref(),
+        response.hover_pos().filter(|_| filters.sheets),
+        selected_hierarchy,
+        display.hatch_unconfirmed_previews,
+        preview_selection,
+    );
     // Handles go over the symbols, so a corner under a symbol's outline can still be grabbed.
     if !whole_wire_drag
         && matches!(tool, None | Some(Tool::Reshape { .. }))
@@ -611,12 +687,21 @@ pub(crate) fn show(
                 && let Some(preview) =
                     SymbolPlacement::preview_unit(definition.clone(), unit, *turns, definition.defaults.clone().unwrap_or_default().field_layout)
             {
-                paint_unit_template(&painter, &preview, value, screen(at), unit_step, tokens.accent, surface_at(project, at, display.appearance));
+                paint_unit_template(
+                    &painter,
+                    &preview,
+                    value,
+                    screen(at),
+                    unit_step,
+                    tokens.accent,
+                    surface_at(project, at, display.appearance),
+                    pcbcraft_chrome::preview_style::PreviewState::commit(display.hatch_unconfirmed_previews),
+                );
                 overlap_index.preview(ui, camera, rect, drawing, *turns, false, at);
             }
         }
         if let Some(Tool::Wire { start, .. }) = tool {
-            wires::preview(&painter, rect, project, camera, start, draft, anchor, auto_heal, revision);
+            wires::preview(&painter, rect, project, camera, start, draft, anchor, auto_heal, revision, display.hatch_unconfirmed_previews);
             if matches!(action, Some(ToolAction::Cancel)) {
                 return Some(Click::CancelWire);
             }
@@ -654,6 +739,7 @@ pub(crate) fn show(
                 unit_step,
                 tokens.accent,
                 surface_at(project, point, display.appearance),
+                pcbcraft_chrome::preview_style::PreviewState::commit(display.hatch_unconfirmed_previews),
             );
             overlap_index.preview(ui, camera, rect, drag.placement.definition.default_unit(), 0, false, point);
         }
@@ -1093,7 +1179,7 @@ pub(crate) fn show(
         let target = ui
             .input(|input| input.pointer.hover_pos())
             .filter(|_| ui.rect_contains_pointer(rect))
-            .and_then(|pointer| crate::no_connect::preview(&painter, project, camera, rect, pointer, selected));
+            .and_then(|pointer| crate::no_connect::preview(&painter, project, camera, rect, pointer, selected, display.hatch_unconfirmed_previews));
         return response.clicked().then(|| target.map_or(Click::InvalidNoConnect, |target| Click::NoConnect(target, true)));
     }
     if tool.is_none()
@@ -1239,9 +1325,10 @@ pub(crate) fn show(
             revision,
             &overlap_index,
             display.appearance,
+            display.hatch_unconfirmed_previews,
         )
         .map(Click::Place),
-        Tool::Wire { start, .. } => wires::pick(&painter, rect, &response, project, camera, start, draft, auto_heal, revision)
+        Tool::Wire { start, .. } => wires::pick(&painter, rect, &response, project, camera, start, draft, auto_heal, revision, display.hatch_unconfirmed_previews)
             .map(|(anchor, finish)| Click::WirePoint(anchor, finish)),
         Tool::NoConnect { .. }
         | Tool::Field { .. }
@@ -1385,6 +1472,7 @@ fn placement_preview(
     revision: u64,
     overlaps: &overlaps::Index,
     paper: pcbcraft_chrome::paper::Appearance,
+    hatch_unconfirmed_previews: bool,
 ) -> Option<Point> {
     let screen = |point| camera.screen(point, rect);
     let pointer = response.hover_pos().or_else(|| response.interact_pointer_pos())?;
@@ -1393,7 +1481,16 @@ fn placement_preview(
         return None;
     }
     let preview = SymbolPlacement::preview_unit(definition.clone(), unit, turns, definition.defaults.clone().unwrap_or_default().field_layout)?;
-    paint_unit_template(&ui.painter_at(rect), &preview, value, screen(point), camera.unit_step(), tokens.accent, surface_at(project, point, paper));
+    paint_unit_template(
+        &ui.painter_at(rect),
+        &preview,
+        value,
+        screen(point),
+        camera.unit_step(),
+        tokens.accent,
+        surface_at(project, point, paper),
+        pcbcraft_chrome::preview_style::PreviewState::commit(hatch_unconfirmed_previews),
+    );
     overlaps.preview(ui, camera, rect, preview.unit_definition(), turns, false, point);
     let pressed = response.contains_pointer() && response.ctx.input(|input| input.pointer.primary_pressed());
     if pressed && response.ctx.input(|input| input.pointer.primary_down()) {
@@ -1405,6 +1502,7 @@ fn placement_preview(
 
 /// Preview the selected drawing with the same fields and geometry as its committed placement.
 /// `background` is the surface under the preview, as for [`paint_symbol`].
+#[allow(clippy::too_many_arguments)]
 fn paint_unit_template(
     painter: &Painter,
     symbol: &SymbolPlacement,
@@ -1413,8 +1511,9 @@ fn paint_unit_template(
     step: f32,
     color: egui::Color32,
     background: egui::Color32,
+    preview_state: pcbcraft_chrome::preview_style::PreviewState,
 ) {
-    paint_symbol(
+    paint_symbol_with_state(
         painter,
         symbol.unit_definition().graphics(),
         center,
@@ -1423,6 +1522,7 @@ fn paint_unit_template(
         symbol.is_mirrored(),
         Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color),
         background,
+        preview_state,
     );
     let defaults = symbol.definition.defaults.clone().unwrap_or_default();
     fields::paint_labels(painter, symbol, fields::Content { reference: "", value, metadata: &defaults.metadata }, center, step, color);
@@ -1448,6 +1548,8 @@ pub(crate) struct Display {
     pub outside_paper: bool,
     /// Paper fill and shadow, independent of the grid and page geometry.
     pub appearance: pcbcraft_chrome::paper::Appearance,
+    /// Whether unconfirmed click-to-place previews render with diagonal hatching.
+    pub hatch_unconfirmed_previews: bool,
 }
 
 /// The sheet's backdrop over `area` of a canvas whose viewport is `canvas`: the paper with its
@@ -1613,7 +1715,34 @@ fn paint_symbol(
     stroke: Stroke,
     background: egui::Color32,
 ) {
+    paint_symbol_with_state(
+        painter,
+        graphics,
+        center,
+        step,
+        turns,
+        mirrored,
+        stroke,
+        background,
+        pcbcraft_chrome::preview_style::PreviewState::Solid,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_symbol_with_state(
+    painter: &Painter,
+    graphics: Vec<Shape>,
+    center: Pos2,
+    step: f32,
+    turns: u8,
+    mirrored: bool,
+    stroke: Stroke,
+    background: egui::Color32,
+    preview_state: pcbcraft_chrome::preview_style::PreviewState,
+) {
+    use pcbcraft_chrome::preview_style::{self, PreviewState};
     let color = stroke.color;
+    let hatched = preview_state == PreviewState::CommitHatched;
     let xy = |point: &Point| {
         let (x, y) = grid(*point);
         let (x, y) = turn(x, y, turns, mirrored);
@@ -1669,18 +1798,37 @@ fn paint_symbol(
             continue;
         }
         match shape {
-            Shape::Graphic(graphic) => crate::definition_graphics::paint(painter, graphic, |p| xy(&p), step / GRID, color, fill),
+            Shape::Graphic(graphic) => crate::definition_graphics::paint_with_state(painter, graphic, |p| xy(&p), step / GRID, color, fill, preview_state),
             Shape::Line(from, to) => {
-                painter.line_segment([xy(from), xy(to)], stroke);
+                if hatched {
+                    preview_style::hatched_segment(painter, [xy(from), xy(to)], stroke.width, color);
+                } else {
+                    painter.line_segment([xy(from), xy(to)], stroke);
+                }
             }
             Shape::Polyline(points) => {
-                painter.add(egui::Shape::line(points.iter().map(xy).collect(), stroke));
+                let pts: Vec<_> = points.iter().map(xy).collect();
+                if hatched {
+                    preview_style::hatched_polyline(painter, &pts, false, stroke.width, color);
+                } else {
+                    painter.add(egui::Shape::line(pts, stroke));
+                }
             }
             Shape::Rect(min, max) => {
-                painter.rect_stroke(Rect::from_two_pos(xy(min), xy(max)), 0, stroke, egui::StrokeKind::Middle);
+                let rect = Rect::from_two_pos(xy(min), xy(max));
+                if hatched {
+                    preview_style::hatched_rect(painter, rect, color, false);
+                } else {
+                    painter.rect_stroke(rect, 0, stroke, egui::StrokeKind::Middle);
+                }
             }
             Shape::Circle(at, radius) => {
-                painter.circle_stroke(xy(at), *radius as f32 / GRID * step, stroke);
+                let r = *radius as f32 / GRID * step;
+                if hatched {
+                    preview_style::hatched_circle(painter, xy(at), r, 0.0, color, None);
+                } else {
+                    painter.circle_stroke(xy(at), r, stroke);
+                }
             }
             Shape::Text(..) => {}
         }

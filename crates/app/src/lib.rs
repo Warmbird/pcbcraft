@@ -2259,6 +2259,7 @@ impl PcbApp {
                             &self.views.active.schematic.wire_draft,
                             &label,
                             edited.as_ref(),
+                            false,
                         );
                         self.show_inline_text(ui, project);
                         return click;

@@ -1,5 +1,6 @@
 //! Project parameterized native artwork through the shared palette and physical coordinates.
 use egui::{Color32, Painter, Pos2, Stroke};
+use pcbcraft_chrome::preview_style::{self, PreviewState};
 use pcbcraft_engine::{
     library_graphics::{Fill, Graphic},
     schematic::Point,
@@ -10,24 +11,58 @@ use pcbcraft_engine::{
 /// Lettering is drawn with round stroke ends and joins so short glyph stubs (dots, serifs) stay
 /// dots instead of squared slivers; every other graphic keeps its mitred polyline stroke.
 pub(super) fn paint(p: &Painter, graphic: &Graphic, at: impl Fn(Point) -> Pos2, scale: f32, ink: Color32, background: Color32) {
+    paint_with_state(p, graphic, at, scale, ink, background, PreviewState::Solid);
+}
+
+/// Paint editable library artwork with an explicit [`PreviewState`].
+pub(super) fn paint_with_state(
+    p: &Painter,
+    graphic: &Graphic,
+    at: impl Fn(Point) -> Pos2,
+    scale: f32,
+    ink: Color32,
+    background: Color32,
+    state: PreviewState,
+) {
+    if state == PreviewState::DeferredDimmed {
+        let dimmed = preview_style::deferred_painter(p);
+        paint_with_state(&dimmed, graphic, at, scale, ink, background, PreviewState::Solid);
+        return;
+    }
     let stroke = Stroke::new((graphic.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE), ink);
     let lettering = matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. });
+    let hatched = state == PreviewState::CommitHatched;
     for path in graphic.paths() {
         let mut points: Vec<_> = path.into_iter().map(&at).collect();
         if graphic.closed() && points.first() == points.last() {
             points.pop();
         }
         if graphic.closed() && points.len() >= 3 {
-            let shape = match graphic.fill {
-                Fill::None => egui::Shape::closed_line(points, stroke),
-                Fill::Solid => egui::Shape::convex_polygon(points, ink, stroke),
-                Fill::Background => egui::Shape::convex_polygon(points, background, stroke),
-            };
-            p.add(shape);
+            if hatched {
+                match graphic.fill {
+                    Fill::None => preview_style::hatched_polyline(p, &points, true, stroke.width, ink),
+                    Fill::Solid => preview_style::hatched_polygon(p, &points, &[], None, ink),
+                    Fill::Background => {
+                        p.add(egui::Shape::convex_polygon(points.clone(), background.gamma_multiply(0.5), Stroke::NONE));
+                        preview_style::hatched_polygon(p, &points, &[], None, ink);
+                    }
+                }
+            } else {
+                let shape = match graphic.fill {
+                    Fill::None => egui::Shape::closed_line(points, stroke),
+                    Fill::Solid => egui::Shape::convex_polygon(points, ink, stroke),
+                    Fill::Background => egui::Shape::convex_polygon(points, background, stroke),
+                };
+                p.add(shape);
+            }
         } else if lettering && !points.is_empty() {
             pcbcraft_chrome::board::physical_stroke(p, &points, false, stroke.width, ink);
         } else if points.len() >= 2 {
-            p.add(egui::Shape::line(points, stroke));
+            if hatched {
+                preview_style::hatched_polyline(p, &points, false, stroke.width, ink);
+            } else {
+                p.add(egui::Shape::line(points, stroke));
+            }
         }
     }
 }

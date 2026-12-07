@@ -286,13 +286,14 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             false,
             false,
             Navigation::default(),
-            super::Display { opacity: 35, outside_paper: true, appearance: Default::default() },
+            super::Display { opacity: 35, outside_paper: true, appearance: Default::default(), hatch_unconfirmed_previews: false },
             true,
             false,
             pcbcraft_chrome::units::Unit::Mil,
             &Draft::default(),
             "Schematic canvas",
             None,
+            false,
         );
     });
     output.textures_delta.clear();

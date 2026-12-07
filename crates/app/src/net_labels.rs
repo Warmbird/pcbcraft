@@ -207,6 +207,8 @@ pub(super) fn paint(
     selected: &pcbcraft_engine::selection::Selection,
     net: Option<&std::collections::BTreeSet<pcbcraft_engine::schematic::WireEndpoint>>,
     editing: Option<&crate::inline_text::Target>,
+    hatch_unconfirmed_previews: bool,
+    preview_selection: bool,
 ) {
     let painter = ui.painter_at(rect);
     let attached = attached(project);
@@ -221,14 +223,15 @@ pub(super) fn paint(
             let hidden_label = Label { text: Some(pcbcraft_engine::schematic::fields::Layout { visible: false, ..hidden }), ..label.clone() };
             appearance = visual_text(&hidden_label, camera.unit_step());
         }
-        chrome::paint_with_text(
+        let is_selected = selected.net_labels.contains(&label.object_id());
+        chrome::paint_with_text_state(
             &painter,
             camera.screen(label.at, rect),
             &label.name,
             visual(label.style),
             label.rotation,
             camera.unit_step(),
-            if selected.net_labels.contains(&label.object_id()) {
+            if is_selected {
                 Tokens::get().accent
             } else if net.is_some_and(|net| net.contains(&pcbcraft_engine::schematic::WireEndpoint::NetLabel(label.id))) {
                 Tokens::get().schematic_highlight
@@ -237,12 +240,13 @@ pub(super) fn paint(
             },
             attached.contains(&label.id),
             appearance.as_ref(),
+            pcbcraft_chrome::preview_style::PreviewState::commit(hatch_unconfirmed_previews && preview_selection && is_selected),
         );
     }
     if let Some(label) = moving
         && let Some(Placement { at, rotation }) = placement
     {
-        chrome::paint_with_text(
+        chrome::paint_with_text_state(
             &painter,
             camera.screen(at, rect),
             &label.name,
@@ -252,6 +256,7 @@ pub(super) fn paint(
             Tokens::get().accent,
             attached.contains(&label.id),
             visual_text_at(label, camera.unit_step(), rotation).as_ref(),
+            pcbcraft_chrome::preview_style::PreviewState::commit(hatch_unconfirmed_previews),
         );
     }
 }

@@ -1866,6 +1866,7 @@ impl PcbApp {
                                     &view.schematic.wire_draft,
                                     &label,
                                     None,
+                                    false,
                                 );
                             }
                         });

@@ -60,6 +60,7 @@ mod net_labels;
 mod no_connect;
 mod optional_board;
 mod panel_docking;
+mod preview_style;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;

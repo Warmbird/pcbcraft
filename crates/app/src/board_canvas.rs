@@ -204,6 +204,7 @@ pub(super) fn show(
     inspection: &[pcbcraft_engine::board::correspondence::Source],
     markers: &[(Point, bool)],
     unit: pcbcraft_chrome::units::Unit,
+    hatch_unconfirmed_previews: bool,
 ) -> Interaction {
     let circular = !project.arc_tracks().is_empty();
     if let Err(error) = project.require_linear_copper() {
@@ -712,8 +713,32 @@ pub(super) fn show(
     let copper_focused = focus.is_some() || drag_ends.is_some();
     let context = board::context_painter(&p, copper_focused);
     crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette);
-    crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
-    crate::board_drawing::paint(&context, rect, camera, project, &mut state.drawing, state.tracks.width_nm, &state.hidden_layers, appearance, None);
+    crate::board_drawing::paint(
+        &context,
+        rect,
+        camera,
+        project,
+        &mut state.zones,
+        state.tracks.width_nm,
+        &state.hidden_layers,
+        appearance,
+        palette,
+        hatch_unconfirmed_previews,
+        state.preview_selection,
+    );
+    crate::board_drawing::paint(
+        &context,
+        rect,
+        camera,
+        project,
+        &mut state.drawing,
+        state.tracks.width_nm,
+        &state.hidden_layers,
+        appearance,
+        None,
+        hatch_unconfirmed_previews,
+        state.preview_selection,
+    );
     // A transform committed in this frame is painted at its new pose. The engine applies it after
     // this pass, so painting the stored pose here would make the footprint spring back for a frame.
     // Tracks on its pads are painted where the move carries them.
@@ -740,6 +765,8 @@ pub(super) fn show(
         &carried,
         connectivity.as_ref().filter(|_| !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)).map(|data| &data.nets),
         net_colors,
+        hatch_unconfirmed_previews,
+        state.preview_selection,
     );
     let selected_reference = out.reference_pick.clone().or_else(|| out.selection.is_none().then(|| state.reference.selected.clone()).flatten());
     if (!state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY) || selected_reference.is_some())
@@ -879,7 +906,9 @@ pub(super) fn show(
         } else {
             None
         };
-        board::footprint_in_bounds(
+        let preview_footprint = pose.is_some() || (state.preview_selection && state.selection.contains(&footprint.id));
+        let fp_state = board::PreviewState::commit(hatch_unconfirmed_previews && preview_footprint);
+        board::footprint_in_bounds_with_state(
             &p,
             &pads,
             &graphics,
@@ -892,8 +921,9 @@ pub(super) fn show(
             bounds,
             reference_overview,
             Some(&mut slots),
+            fp_state,
         );
-        collect_openings(&mut openings, &mut slots, &footprint, camera, rect, state.selection.contains(&footprint.id));
+        collect_openings(&mut openings, &mut slots, &footprint, camera, rect, state.selection.contains(&footprint.id), fp_state);
         if selected || reference_enabled && selectable(&footprint) && response.hover_pos().is_some_and(|pointer| reference_bounds.contains(pointer)) {
             board::reference_outline(&p, reference_bounds, selected, reference_color);
         }
@@ -926,7 +956,16 @@ pub(super) fn show(
         }
     }
     if route.consumed {
-        crate::board_tracks::paint_draft(&p, &response, camera, project, &mut state.tracks, state.active_layer.as_deref(), appearance);
+        crate::board_tracks::paint_draft(
+            &p,
+            &response,
+            camera,
+            project,
+            &mut state.tracks,
+            state.active_layer.as_deref(),
+            appearance,
+            hatch_unconfirmed_previews,
+        );
     }
     crate::board_tracks::paint_collisions(&p, rect, camera, project, &state.tracks, &state.hidden_layers);
     if !collision_pads.is_empty() {
@@ -947,7 +986,7 @@ pub(super) fn show(
     {
         board::empty(&p, rect);
     }
-    out.placement = place_group(ui, &response, project, camera, state, source, appearance, placement_enabled, visible, color, rotation);
+    out.placement = place_group(ui, &response, project, camera, state, source, appearance, placement_enabled, visible, color, rotation, hatch_unconfirmed_previews);
     if let Some(source) = source.filter(|_| !circular && idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
         if response.secondary_clicked() {
             state.vertex_menu = response.interact_pointer_pos().and_then(|pointer| {
@@ -1053,6 +1092,7 @@ fn place_group(
     visible: bool,
     color: egui::Color32,
     rotation: u16,
+    hatch_unconfirmed_previews: bool,
 ) -> Option<Placement> {
     let mut placement = state.placement.take()?;
     if Some(placement.source) != source {
@@ -1124,7 +1164,8 @@ fn place_group(
             if !bounds.is_positive() {
                 continue;
             }
-            pcbcraft_chrome::board::footprint_in_bounds(
+            let preview_state = board::PreviewState::commit(hatch_unconfirmed_previews);
+            pcbcraft_chrome::board::footprint_in_bounds_with_state(
                 ui.painter(),
                 &pads,
                 &graphics,
@@ -1137,8 +1178,9 @@ fn place_group(
                 bounds,
                 None,
                 Some(&mut slots),
+                preview_state,
             );
-            collect_openings(&mut openings, &mut slots, &footprint, camera, response.rect, true);
+            collect_openings(&mut openings, &mut slots, &footprint, camera, response.rect, true, preview_state);
         }
         paint_openings(ui.painter(), ui.painter(), openings);
     }
@@ -1650,9 +1692,9 @@ fn slot_screen(slot: pcbcraft_engine::board::slot::ResolvedPlatedSlot, camera: &
 
 /// A through opening held back until every footprint in the pass has painted its copper.
 enum Opening {
-    /// Projected centre, radius and selection of a non-plated hole.
-    Hole(Pos2, f32, bool),
-    MechanicalSlot([Pos2; 2], f32, bool),
+    /// Projected centre, radius, selection and preview state of a non-plated hole.
+    Hole(Pos2, f32, bool, board::PreviewState),
+    MechanicalSlot([Pos2; 2], f32, bool, board::PreviewState),
     /// A plated slot with its pad label, styled by its own footprint's pass.
     Slot(Box<board::SlotOpening>),
 }
@@ -1666,15 +1708,16 @@ fn collect_openings(
     camera: &Camera,
     rect: Rect,
     selected: bool,
+    preview_state: board::PreviewState,
 ) {
     openings.extend(slots.drain(..).map(|slot| Opening::Slot(Box::new(slot))));
     openings.extend(footprint.non_plated_holes.iter().map(|hole| {
         let (center, radius) = hole_circle(hole, camera, rect);
-        Opening::Hole(center, radius, selected)
+        Opening::Hole(center, radius, selected, preview_state)
     }));
     openings.extend(footprint.mechanical_slots.iter().map(|&slot| {
         let (ends, radius) = slot_screen(slot, camera, rect);
-        Opening::MechanicalSlot(ends, radius, selected)
+        Opening::MechanicalSlot(ends, radius, selected, preview_state)
     }));
 }
 
@@ -1682,8 +1725,8 @@ fn collect_openings(
 fn paint_openings(painter: &egui::Painter, mechanical: &egui::Painter, openings: Vec<Opening>) {
     for opening in openings {
         match opening {
-            Opening::Hole(center, radius, selected) => board::non_plated_hole(mechanical, center, radius, selected),
-            Opening::MechanicalSlot(ends, radius, selected) => board::non_plated_slot(mechanical, ends, radius, selected),
+            Opening::Hole(center, radius, selected, state) => board::non_plated_hole_with_state(mechanical, center, radius, selected, state),
+            Opening::MechanicalSlot(ends, radius, selected, state) => board::non_plated_slot_with_state(mechanical, ends, radius, selected, state),
             Opening::Slot(slot) => board::slot_opening(painter, &slot),
         }
     }

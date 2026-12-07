@@ -806,6 +806,7 @@ impl PcbApp {
                         &view.inspection,
                         &markers,
                         self.preferences.units,
+                        self.preferences.hatch_unconfirmed_previews,
                     )
                 })
             })

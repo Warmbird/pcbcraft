@@ -178,20 +178,47 @@ fn stroke_paths(painter: &egui::Painter, paths: &[Vec<Point>], to_screen: impl F
 }
 
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
-pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: &Selection) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint(
+    ui: &Ui,
+    rect: Rect,
+    camera: &Camera,
+    project: &Project,
+    tool: Option<&Tool>,
+    pointer: Option<Point>,
+    selected: &Selection,
+    hatch_unconfirmed_previews: bool,
+    preview_selection: bool,
+) {
     let painter = ui.painter_at(rect);
     let tokens = Tokens::get();
     let scale = camera.unit_step() / GRID_NM as f32;
-    let draw = |text: &Text, ink| {
+    let draw = |text: &Text, ink, hatched: bool| {
         let lettering = lettering(ui.ctx(), text);
         let width = (lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
+        if hatched {
+            let mut text_bounds = Rect::NOTHING;
+            for path in &lettering.paths {
+                for &pt in path {
+                    text_bounds = text_bounds.union(Rect::from_pos(camera.screen(pt, rect)));
+                }
+            }
+            if text_bounds.is_positive() {
+                pcbcraft_chrome::preview_style::hatched_rect(&painter, text_bounds.expand(3.0), ink, false);
+            }
+        }
         stroke_paths(&painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
     };
     for text in project.texts() {
-        draw(text, if selected.texts.contains(&text.object_id()) { tokens.accent } else { tokens.text });
+        let is_selected = selected.texts.contains(&text.object_id());
+        draw(
+            text,
+            if is_selected { tokens.accent } else { tokens.text },
+            hatch_unconfirmed_previews && preview_selection && is_selected,
+        );
     }
     if let (Some(Tool::Text { text, .. }), Some(at)) = (tool, pointer) {
-        draw(&Text { at, ..text.clone() }, tokens.accent);
+        draw(&Text { at, ..text.clone() }, tokens.accent, hatch_unconfirmed_previews);
     }
 }
 

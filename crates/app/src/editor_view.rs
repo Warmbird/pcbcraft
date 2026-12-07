@@ -247,6 +247,9 @@ pub(super) struct BoardState {
     /// Reuse derived copper connectivity while the addressed board and revision stay unchanged.
     pub(super) copper_connectivity_cache: Option<CopperConnectivityCache>,
     pub(super) selection: std::collections::BTreeSet<String>,
+    /// True on disposable clipboard-paste and mixed-move canvases where selected items are
+    /// unconfirmed previews rather than already-placed geometry.
+    pub(super) preview_selection: bool,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
     pub(super) layer_defaults_applied: bool,
     pub(super) active_layer: Option<String>,

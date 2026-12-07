@@ -239,10 +239,22 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
 
 /// Replace the system arrow with the no-connect cursor at the pointer or its exact attachment target.
 /// The cross center is the click point; moving the cursor never authors a detached marker.
-pub(super) fn preview(painter: &Painter, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2, selected: &Selection) -> Option<Attachment> {
+pub(super) fn preview(
+    painter: &Painter,
+    project: &Project,
+    camera: &Camera,
+    rect: Rect,
+    pointer: Pos2,
+    selected: &Selection,
+    hatch_unconfirmed_previews: bool,
+) -> Option<Attachment> {
     let target = target_at(project, camera, rect, pointer, selected);
     let center = target.as_ref().map_or(pointer, |pick| camera.screen(pick.at, rect));
     painter.ctx().set_cursor_icon(egui::CursorIcon::None);
+    if hatch_unconfirmed_previews && target.is_some() {
+        let r = radius(camera.unit_step());
+        pcbcraft_chrome::preview_style::hatched_circle(painter, center, r.max(4.0), 0.0, Tokens::get().schematic_no_connect, None);
+    }
     pcbcraft_chrome::cursor::no_connect(painter, center);
     target.map(|pick| pick.target)
 }

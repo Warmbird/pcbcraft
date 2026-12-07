@@ -218,6 +218,7 @@ impl PcbApp {
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
             selection: items.footprints,
+            preview_selection: true,
             ..Default::default()
         };
         state.drawing.select_many(items.drawings);
@@ -243,6 +244,7 @@ impl PcbApp {
             &[],
             &[],
             self.preferences.units,
+            self.preferences.hatch_unconfirmed_previews,
         );
         view.board.rotate_requested = 0;
         view.board.flip_requested = false;
