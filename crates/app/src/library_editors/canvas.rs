@@ -1937,7 +1937,13 @@ mod tests {
         let ctx = egui::Context::default();
         let t = Tokens::get();
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &solid, false), (Some(2), &body, false), (Some(3), &pin, false)], &camera, area);
+            let solid_state = pcbcraft_chrome::preview_style::PreviewState::Solid;
+            paint_shown_primitives(
+                ui.painter(),
+                &[(Some(1), &solid, false, solid_state), (Some(2), &body, false, solid_state), (Some(3), &pin, false, solid_state)],
+                &camera,
+                area,
+            );
         });
         output.textures_delta.clear();
         let labels: Vec<_> = output
@@ -1975,8 +1981,9 @@ mod tests {
         let area = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
         let t = Tokens::get();
         let ctx = egui::Context::default();
+        let solid_state = pcbcraft_chrome::preview_style::PreviewState::Solid;
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false), (None, &circle, true)], &camera, area);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false, solid_state), (None, &circle, true, solid_state)], &camera, area);
         });
         output.textures_delta.clear();
         let fill =
@@ -1988,7 +1995,7 @@ mod tests {
             .unwrap();
         assert!(fill < lettering);
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false)], &camera, area);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false, solid_state)], &camera, area);
         });
         output.textures_delta.clear();
         assert!(
