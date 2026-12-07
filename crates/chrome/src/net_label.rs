@@ -183,13 +183,18 @@ fn draw(
                 for &pt in &poly {
                     bounds = bounds.union(Rect::from_pos(pt));
                 }
+                if let Some([a, b]) = tag.bar {
+                    let (a, b) = (transform(a), transform(b));
+                    painter.line_segment([a, b], stroke);
+                    bounds = bounds.union(Rect::from_two_pos(a, b));
+                }
             } else {
                 for pair in tag.outline.windows(2) {
                     line(pair[0], pair[1]);
                 }
-            }
-            if let Some([a, b]) = tag.bar {
-                line(a, b);
+                if let Some([a, b]) = tag.bar {
+                    line(a, b);
+                }
             }
             vec2(tag.middle, 0.)
         }
