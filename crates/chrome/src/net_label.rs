@@ -277,3 +277,33 @@ fn global_tag(shape: Option<Shape>, width: f32) -> GlobalTag {
     };
     GlobalTag { outline, bar, middle }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preview_style::{HATCH_STROKE_WIDTH, MAX_HATCH_STROKES_PER_PRIMITIVE, PreviewState};
+
+    #[test]
+    fn global_label_shapes_hatch_when_commit_hatched() {
+        for shape in [None, Some(Shape::Input), Some(Shape::Output), Some(Shape::Bidirectional), Some(Shape::TriState), Some(Shape::Passive)] {
+            let at = egui::pos2(120., 120.);
+            let count = |state: PreviewState| {
+                let ctx = egui::Context::default();
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    paint_with_text_state(ui.painter(), at, "CLK", Style::Global(shape), 0, 16.0, Color32::WHITE, true, None, state);
+                });
+                output.textures_delta.clear();
+                let is_hatch = |shape: &egui::Shape| {
+                    matches!(shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05)
+                };
+                output.shapes.iter().filter(|clipped| is_hatch(&clipped.shape)).count()
+            };
+            assert_eq!(count(PreviewState::Solid), 0, "Solid global label {shape:?} must not hatch");
+            let hatched = count(PreviewState::CommitHatched);
+            assert!(
+                (1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&hatched),
+                "CommitHatched global label {shape:?} must emit bounded hatch strokes, got {hatched}"
+            );
+        }
+    }
+}

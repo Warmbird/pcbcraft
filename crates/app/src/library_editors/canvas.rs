@@ -1641,18 +1641,21 @@ fn paint(
     let lettering = |point, f: &dyn Fn(&egui::Painter, egui::Color32)| {
         crate::definition_graphics::paint_lettering(painter, fills, point, at, t.canvas_ink, t.canvas, f);
     };
-    let paint_graphic = |graphic: &Graphic| {
-        let paint = |painter: &egui::Painter, ink| {
-            crate::definition_graphics::paint_with_state(painter, graphic, at, scale, ink, t.symbol_body, preview_state)
-        };
-        if let pcbcraft_engine::library_graphics::Geometry::Text { at, .. } = graphic.geometry {
-            lettering(at, &paint);
+    let paint_graphic = |graphic: &Graphic, state: PreviewState| {
+        if let pcbcraft_engine::library_graphics::Geometry::Text { at: anchor, .. } = graphic.geometry {
+            if state == PreviewState::CommitHatched {
+                crate::definition_graphics::paint_lettering_hatch(painter, graphic, at, t.canvas_ink);
+            }
+            let text_state = if state == PreviewState::DeferredDimmed { PreviewState::DeferredDimmed } else { PreviewState::Solid };
+            lettering(anchor, &|painter, ink| {
+                crate::definition_graphics::paint_with_state(painter, graphic, at, scale, ink, t.symbol_body, text_state)
+            });
         } else {
-            paint(painter, t.canvas_ink);
+            crate::definition_graphics::paint_with_state(painter, graphic, at, scale, t.canvas_ink, t.symbol_body, state);
         }
     };
     match primitive {
-        Primitive::Graphic { graphic } => paint_graphic(graphic),
+        Primitive::Graphic { graphic } => paint_graphic(graphic, preview_state),
         Primitive::Artwork { artwork } => {
             let ink = match artwork.purpose {
                 GraphicPurpose::Silkscreen => t.board_ink,
@@ -1663,7 +1666,14 @@ fn paint(
         }
         Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
             for graphic in a.graphics(*point, number, name.as_deref()) {
-                paint_graphic(&graphic);
+                let state = if matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. })
+                    && preview_state == PreviewState::CommitHatched
+                {
+                    PreviewState::Solid
+                } else {
+                    preview_state
+                };
+                paint_graphic(&graphic, state);
             }
             if selected {
                 painter.circle_stroke(at(*point), authoring::PIN_RADIUS, authoring::selection_stroke());

@@ -278,12 +278,13 @@ fn schematic_wire_and_symbol_placement_preview_hatch_only_unconfirmed_when_enabl
     assert_eq!(hatch_strokes_in(&h, preview_box, None), 0, "OFF: symbol placement preview must not hatch");
 }
 
-/// Footprint and Symbol editors hatch unconfirmed pad/pin placement previews when the
-/// preference is enabled while already-committed primitives stay solid.
+/// Footprint and Symbol editors hatch unconfirmed pad/pin and native text (`Place::Text` /
+/// `Geometry::Text`) placement previews when the preference is enabled while already-committed
+/// primitives stay solid.
 #[test]
 fn footprint_and_symbol_editor_previews_hatch_when_enabled() {
     use pcbcraft_engine::authoring::Kind;
-    for (kind, tool_label) in [(Kind::Footprint, "Pad"), (Kind::Symbol, "Pin")] {
+    for (kind, tool_label) in [(Kind::Footprint, "Pad"), (Kind::Symbol, "Pin"), (Kind::Footprint, "Text"), (Kind::Symbol, "Text")] {
         let mut h = harness();
         h.set_size(egui::vec2(1600., 900.));
         h.run();
@@ -293,19 +294,19 @@ fn footprint_and_symbol_editor_previews_hatch_when_enabled() {
         let area = h.get_by_label("Library canvas").rect();
         let first = area.center() + egui::vec2(-180.0, 0.0);
         let second = area.center() + egui::vec2(180.0, 0.0);
-        // Commit the first pad/pin.
+        // Commit the first primitive.
         same_frame_click(&mut h, first);
-        // Move to second position to preview the next unconfirmed pad/pin.
+        // Move to second position to preview the next unconfirmed primitive.
         h.hover_at(second);
         h.run();
 
         let committed_half = egui::Rect::from_min_max(area.left_top(), egui::pos2(area.center().x - 10.0, area.bottom()));
         let preview_half = egui::Rect::from_min_max(egui::pos2(area.center().x + 10.0, area.top()), area.right_bottom());
-        assert_eq!(hatch_strokes_in(&h, preview_half, None), 0, "{kind:?} OFF: preview must not hatch");
+        assert_eq!(hatch_strokes_in(&h, preview_half, None), 0, "{kind:?} {tool_label} OFF: preview must not hatch");
 
         h.state_mut().preferences.hatch_unconfirmed_previews = true;
         h.run();
-        assert_eq!(hatch_strokes_in(&h, committed_half, None), 0, "{kind:?} ON: committed primitive must remain solid");
-        assert!(hatch_strokes_in(&h, preview_half, None) >= 1, "{kind:?} ON: unconfirmed placement preview must render hatched");
+        assert_eq!(hatch_strokes_in(&h, committed_half, None), 0, "{kind:?} {tool_label} ON: committed primitive must remain solid");
+        assert!(hatch_strokes_in(&h, preview_half, None) >= 1, "{kind:?} {tool_label} ON: unconfirmed placement preview must render hatched");
     }
 }

@@ -32,7 +32,11 @@ pub(super) fn paint_with_state(
     let stroke = Stroke::new((graphic.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE), ink);
     let lettering = matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. });
     let hatched = state == PreviewState::CommitHatched;
-    for path in graphic.paths() {
+    let paths = graphic.paths();
+    if lettering && hatched {
+        paint_lettering_hatch_from_paths(p, &paths, &at, ink);
+    }
+    for path in paths {
         let mut points: Vec<_> = path.into_iter().map(&at).collect();
         if graphic.closed() && points.first() == points.last() {
             points.pop();
@@ -64,6 +68,25 @@ pub(super) fn paint_with_state(
                 p.add(egui::Shape::line(points, stroke));
             }
         }
+    }
+}
+
+/// Paint a bounded diagonal hatch frame around native stroke lettering bounds for unconfirmed
+/// click-to-place previews. Drawn once before fill-contrast lettering clips so the text stays crisp.
+pub(super) fn paint_lettering_hatch(p: &Painter, graphic: &Graphic, at: impl Fn(Point) -> Pos2, ink: Color32) {
+    let paths = graphic.paths();
+    paint_lettering_hatch_from_paths(p, &paths, &at, ink);
+}
+
+fn paint_lettering_hatch_from_paths(p: &Painter, paths: &[Vec<Point>], at: &impl Fn(Point) -> Pos2, ink: Color32) {
+    let mut text_bounds = egui::Rect::NOTHING;
+    for path in paths {
+        for &pt in path {
+            text_bounds = text_bounds.union(egui::Rect::from_pos(at(pt)));
+        }
+    }
+    if text_bounds.is_finite() {
+        preview_style::hatched_rect(p, text_bounds.expand(3.0), ink, false);
     }
 }
 
@@ -209,5 +232,33 @@ mod tests {
         let shapes = shapes(&graphic);
         assert_eq!(shapes.len(), 1);
         assert!(matches!(&shapes[0], egui::Shape::Path(path) if path.points.len() == 2));
+    }
+
+    /// Native `Geometry::Text` emits bounded hatch strokes only in `CommitHatched` (including single-stroke glyphs).
+    #[test]
+    fn lettering_commit_hatched_draws_hatched_rect_and_keeps_solid_and_dimmed_unhatched() {
+        let graphic = Graphic {
+            geometry: Geometry::Text { at: Point { x_nm: 20, y_nm: 20 }, text: "I".into(), height_nm: 40, rotation: 0, align: TextAlign::Start },
+            stroke_nm: 4,
+            fill: Fill::None,
+        };
+        let count_hatches = |state: PreviewState| {
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                paint_with_state(ui.painter(), &graphic, |p| Pos2::new(p.x_nm as f32, p.y_nm as f32), 1., Color32::WHITE, Color32::BLACK, state);
+            });
+            output.textures_delta.clear();
+            let is_hatch = |shape: &egui::Shape| {
+                matches!(shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() < 0.05)
+            };
+            output.shapes.iter().filter(|clipped| is_hatch(&clipped.shape)).count()
+        };
+        assert_eq!(count_hatches(PreviewState::Solid), 0, "Solid text must not emit hatch strokes");
+        assert_eq!(count_hatches(PreviewState::DeferredDimmed), 0, "DeferredDimmed text must not emit hatch strokes");
+        let hatched = count_hatches(PreviewState::CommitHatched);
+        assert!(
+            (1..=preview_style::MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&hatched),
+            "CommitHatched text must emit bounded hatch strokes, got {hatched}"
+        );
     }
 }

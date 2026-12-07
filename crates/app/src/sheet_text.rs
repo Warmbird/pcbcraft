@@ -203,7 +203,7 @@ pub(super) fn paint(
                     text_bounds = text_bounds.union(Rect::from_pos(camera.screen(pt, rect)));
                 }
             }
-            if text_bounds.is_positive() {
+            if text_bounds.is_finite() {
                 pcbcraft_chrome::preview_style::hatched_rect(&painter, text_bounds.expand(3.0), ink, false);
             }
         }
