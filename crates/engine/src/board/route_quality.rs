@@ -355,12 +355,8 @@ impl Graph {
     /// Split candidates come from a uniform grid, so each track tests only the
     /// nodes near it.
     fn build(net: &NetCopper<'_>) -> Self {
-        let vias = net
-            .vias
-            .iter()
-            .enumerate()
-            .map(|(index, via)| ViaReach::new(via, &net.copper_order, net.via_groups.get(index).cloned()))
-            .collect();
+        let vias =
+            net.vias.iter().enumerate().map(|(index, via)| ViaReach::new(via, &net.copper_order, net.via_groups.get(index).cloned())).collect();
         let mut graph = Graph { nodes: Vec::new(), points: BTreeMap::new(), edges: Vec::new(), vias };
         graph.nodes.extend((0..net.pads.len()).map(Node::Pad));
         graph.nodes.extend((0..net.vias.len()).map(Node::Via));

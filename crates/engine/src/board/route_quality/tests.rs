@@ -615,7 +615,13 @@ mod graph {
         let vias = [Via { diameter_nm: 600_000, ..via(100, (0, 0)) }];
         let tracks = [track(0, inner2, (-300_000, 0), (-5_000_000, 0)), track(1, back, (0, 0), (0, 5_000_000))];
         let analyze_with = |via_groups: Vec<Vec<(i64, Vec<Uuid>)>>| {
-            let net = NetCopper { tracks: tracks.iter().collect(), vias: vias.iter().collect(), copper_order: order.to_vec(), via_groups, ..Default::default() };
+            let net = NetCopper {
+                tracks: tracks.iter().collect(),
+                vias: vias.iter().collect(),
+                copper_order: order.to_vec(),
+                via_groups,
+                ..Default::default()
+            };
             analyze(&net, false, false)
         };
         let dangles_at = |analysis: &super::super::NetAnalysis, x_nm| {
