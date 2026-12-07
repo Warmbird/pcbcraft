@@ -733,10 +733,7 @@ pub(super) fn preview(
         if hatch_unconfirmed_previews {
             // Already-fixed segments frozen by earlier clicks render solid in wire color;
             // unconfirmed trailing segments leading to the cursor render hatched.
-            let (solid, tail) = draft
-                .fixed_prefix()
-                .map(|fixed| split_fixed_prefix(fixed, &path))
-                .unwrap_or_else(|| (Vec::new(), path.clone()));
+            let (solid, tail) = draft.fixed_prefix().map(|fixed| split_fixed_prefix(fixed, &path)).unwrap_or_else(|| (Vec::new(), path.clone()));
             if solid.len() >= 2 {
                 paint_stroked_route(painter, rect, camera, solid, tokens.schematic_wire, theme::SCHEMATIC_SYMBOL_STROKE);
             }

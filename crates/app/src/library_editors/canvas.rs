@@ -990,14 +990,8 @@ impl Document {
                 Tool::Draw { kind, start, .. } => self.placement_primitive(&item, *kind, start.unwrap_or(at), at).into_iter().collect(),
                 Tool::Polyline { points, .. } => {
                     if hatch_unconfirmed_previews && points.len() >= 2 {
-                        fixed_polyline_preview = Some(graphic_object(
-                            points.clone(),
-                            false,
-                            item.kind,
-                            self.drawing_purpose,
-                            self.drawing_stroke_nm,
-                            self.drawing_fill,
-                        ));
+                        fixed_polyline_preview =
+                            Some(graphic_object(points.clone(), false, item.kind, self.drawing_purpose, self.drawing_stroke_nm, self.drawing_fill));
                         if let Some(&last) = points.last()
                             && last != at
                         {

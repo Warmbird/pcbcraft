@@ -30,9 +30,7 @@ fn hatch_strokes_in(h: &Harness<'_, PcbApp>, region: egui::Rect, color: Option<e
         .filter(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke } => {
                 let midpoint = points[0].lerp(points[1], 0.5);
-                (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05
-                    && color.is_none_or(|c| stroke.color == c)
-                    && region.contains(midpoint)
+                (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05 && color.is_none_or(|c| stroke.color == c) && region.contains(midpoint)
             }
             _ => false,
         })
@@ -42,8 +40,7 @@ fn hatch_strokes_in(h: &Harness<'_, PcbApp>, region: egui::Rect, color: Option<e
 fn painted_segment_color(h: &Harness<'_, PcbApp>, a: egui::Pos2, b: egui::Pos2) -> Option<egui::Color32> {
     h.output().shapes.iter().find_map(|shape| match &shape.shape {
         egui::Shape::LineSegment { points, stroke }
-            if (points[0].distance(a) < 0.5 && points[1].distance(b) < 0.5)
-                || (points[0].distance(b) < 0.5 && points[1].distance(a) < 0.5) =>
+            if (points[0].distance(a) < 0.5 && points[1].distance(b) < 0.5) || (points[0].distance(b) < 0.5 && points[1].distance(a) < 0.5) =>
         {
             Some(stroke.color)
         }
@@ -59,7 +56,8 @@ fn preference_defaults_off_persists_in_storage_and_is_searchable_in_appearance()
     assert!(!h.state().preferences.hatch_unconfirmed_previews, "must default to off");
 
     click(&mut h, "Preferences");
-    for keyword in ["preview", "hatch", "placed", "routing", "drawing", "appearance"] {
+    // Search "hatch" last so the checkbox row sits alone at the top of the scroll area when clicked.
+    for keyword in ["appearance", "preview", "placed", "routing", "drawing", "hatch"] {
         h.get_by_role(egui::accesskit::Role::TextInput).click();
         h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::A);
@@ -232,17 +230,12 @@ fn schematic_wire_and_symbol_placement_preview_hatch_only_unconfirmed_when_enabl
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({}));
     let revision = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::PLACE_SYMBOL,
-        &json!({"definition":"resistor","x_nm":-15_240_000,"y_nm":0,"expected_revision":revision}),
-    );
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":-15_240_000,"y_nm":0,"expected_revision":revision}));
     h.state_mut().views.active.camera.set_zoom(2.0);
     h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
     h.run();
 
-    let schem_at = |h: &Harness<'_, PcbApp>, point: Point| {
-        h.state().views.active.camera.screen(point, h.get_by_label("Schematic canvas").rect())
-    };
+    let schem_at = |h: &Harness<'_, PcbApp>, point: Point| h.state().views.active.camera.screen(point, h.get_by_label("Schematic canvas").rect());
     let placed_box = egui::Rect::from_center_size(schem_at(&h, Point { x_nm: -15_240_000, y_nm: 0 }), egui::vec2(80.0, 80.0));
 
     // Start a multi-vertex wire: click start a, click corner b, hover c.
@@ -316,4 +309,3 @@ fn footprint_and_symbol_editor_previews_hatch_when_enabled() {
         assert!(hatch_strokes_in(&h, preview_half, None) >= 1, "{kind:?} ON: unconfirmed placement preview must render hatched");
     }
 }
-

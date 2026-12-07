@@ -1328,8 +1328,10 @@ pub(crate) fn show(
             display.hatch_unconfirmed_previews,
         )
         .map(Click::Place),
-        Tool::Wire { start, .. } => wires::pick(&painter, rect, &response, project, camera, start, draft, auto_heal, revision, display.hatch_unconfirmed_previews)
-            .map(|(anchor, finish)| Click::WirePoint(anchor, finish)),
+        Tool::Wire { start, .. } => {
+            wires::pick(&painter, rect, &response, project, camera, start, draft, auto_heal, revision, display.hatch_unconfirmed_previews)
+                .map(|(anchor, finish)| Click::WirePoint(anchor, finish))
+        }
         Tool::NoConnect { .. }
         | Tool::Field { .. }
         | Tool::NetLabel { .. }
@@ -1798,7 +1800,9 @@ fn paint_symbol_with_state(
             continue;
         }
         match shape {
-            Shape::Graphic(graphic) => crate::definition_graphics::paint_with_state(painter, graphic, |p| xy(&p), step / GRID, color, fill, preview_state),
+            Shape::Graphic(graphic) => {
+                crate::definition_graphics::paint_with_state(painter, graphic, |p| xy(&p), step / GRID, color, fill, preview_state)
+            }
             Shape::Line(from, to) => {
                 if hatched {
                     preview_style::hatched_segment(painter, [xy(from), xy(to)], stroke.width, color);

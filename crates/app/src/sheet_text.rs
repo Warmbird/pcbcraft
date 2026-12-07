@@ -211,11 +211,7 @@ pub(super) fn paint(
     };
     for text in project.texts() {
         let is_selected = selected.texts.contains(&text.object_id());
-        draw(
-            text,
-            if is_selected { tokens.accent } else { tokens.text },
-            hatch_unconfirmed_previews && preview_selection && is_selected,
-        );
+        draw(text, if is_selected { tokens.accent } else { tokens.text }, hatch_unconfirmed_previews && preview_selection && is_selected);
     }
     if let (Some(Tool::Text { text, .. }), Some(at)) = (tool, pointer) {
         draw(&Text { at, ..text.clone() }, tokens.accent, hatch_unconfirmed_previews);

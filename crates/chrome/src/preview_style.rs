@@ -772,11 +772,7 @@ mod tests {
                 hatched_polyline(&painter, &pts, false, width, Color32::from_rgb(220, 80, 60));
             });
             output.textures_delta.clear();
-            let line_segments = output
-                .shapes
-                .iter()
-                .filter(|shape| matches!(shape.shape, Shape::LineSegment { .. }))
-                .count();
+            let line_segments = output.shapes.iter().filter(|shape| matches!(shape.shape, Shape::LineSegment { .. })).count();
             // Thin mode emits at most 255 centerline segments + 128 hatch ticks; wide mode emits at most 128 hatch strokes.
             let upper = if width < THIN_LINE_THRESHOLD { 255 + MAX_HATCH_STROKES_PER_PRIMITIVE } else { MAX_HATCH_STROKES_PER_PRIMITIVE };
             assert!(line_segments <= upper, "width={width} emitted {line_segments} line segments (upper={upper})");

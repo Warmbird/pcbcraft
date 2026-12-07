@@ -698,7 +698,21 @@ pub fn footprint(
 ) {
     let bounds = footprint_bounds(pads, graphics, center);
     let reference = EditorReference { shift: reference_shift, ..EditorReference::fixed(reference) };
-    footprint_in_bounds_with_state(p, pads, graphics, reference, center, copper, selected, highlighted, copper_focused, bounds, None, None, PreviewState::Solid);
+    footprint_in_bounds_with_state(
+        p,
+        pads,
+        graphics,
+        reference,
+        center,
+        copper,
+        selected,
+        highlighted,
+        copper_focused,
+        bounds,
+        None,
+        None,
+        PreviewState::Solid,
+    );
 }
 
 /// Paint a footprint with an explicit [`PreviewState`].
@@ -718,7 +732,21 @@ pub fn footprint_with_state(
 ) {
     let bounds = footprint_bounds(pads, graphics, center);
     let reference = EditorReference { shift: reference_shift, ..EditorReference::fixed(reference) };
-    footprint_in_bounds_with_state(p, pads, graphics, reference, center, copper, selected, highlighted, copper_focused, bounds, None, None, preview_state);
+    footprint_in_bounds_with_state(
+        p,
+        pads,
+        graphics,
+        reference,
+        center,
+        copper,
+        selected,
+        highlighted,
+        copper_focused,
+        bounds,
+        None,
+        None,
+        preview_state,
+    );
 }
 
 /// A plated slot opening with its pad label and styling as resolved by its own footprint pass,

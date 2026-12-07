@@ -986,7 +986,20 @@ pub(super) fn show(
     {
         board::empty(&p, rect);
     }
-    out.placement = place_group(ui, &response, project, camera, state, source, appearance, placement_enabled, visible, color, rotation, hatch_unconfirmed_previews);
+    out.placement = place_group(
+        ui,
+        &response,
+        project,
+        camera,
+        state,
+        source,
+        appearance,
+        placement_enabled,
+        visible,
+        color,
+        rotation,
+        hatch_unconfirmed_previews,
+    );
     if let Some(source) = source.filter(|_| !circular && idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
         if response.secondary_clicked() {
             state.vertex_menu = response.interact_pointer_pos().and_then(|pointer| {

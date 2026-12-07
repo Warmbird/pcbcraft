@@ -79,7 +79,9 @@ pub fn paint_with_text_state(
 ) -> Rect {
     match state {
         crate::preview_style::PreviewState::Solid => draw(painter, at, name, style, rotation, step, color, true, connected, text, false).bounds,
-        crate::preview_style::PreviewState::CommitHatched => draw(painter, at, name, style, rotation, step, color, true, connected, text, true).bounds,
+        crate::preview_style::PreviewState::CommitHatched => {
+            draw(painter, at, name, style, rotation, step, color, true, connected, text, true).bounds
+        }
         crate::preview_style::PreviewState::DeferredDimmed => {
             draw(&crate::preview_style::deferred_painter(painter), at, name, style, rotation, step, color, true, connected, text, false).bounds
         }

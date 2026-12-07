@@ -785,9 +785,7 @@ impl Document {
                 };
                 expanded = if properties_modal { pcbcraft_chrome::automation::without_targets(&ui.ctx().clone(), || draw(ui)) } else { draw(ui) };
             }
-            authoring::Region::Canvas { area, covered } => {
-                self.canvas(ui, area, covered, navigation, grid, active, hatch_unconfirmed_previews)
-            }
+            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active, hatch_unconfirmed_previews),
         });
         expanded || std::mem::take(&mut self.details_requested)
     }

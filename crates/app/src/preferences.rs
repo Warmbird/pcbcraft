@@ -755,12 +755,7 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
             "Distinguish unconfirmed previews (hatched)",
             &["preview", "hatch", "placed", "routing", "drawing", "appearance"],
             |ui| {
-                settings::checkbox(
-                    ui,
-                    "Enabled",
-                    "Distinguish unconfirmed previews (hatched)",
-                    &mut preferences.hatch_unconfirmed_previews,
-                );
+                settings::checkbox(ui, "Enabled", "Distinguish unconfirmed previews (hatched)", &mut preferences.hatch_unconfirmed_previews);
             },
         );
         settings::hint(
