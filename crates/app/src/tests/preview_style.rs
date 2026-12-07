@@ -295,9 +295,6 @@ fn footprint_and_symbol_editor_previews_hatch_when_enabled() {
         h.set_size(egui::vec2(1600., 900.));
         h.state_mut().new_library_item(kind);
         h.run();
-        let id = h.state().library_editors.active.unwrap();
-        h.state_mut().library_editors.documents.get_mut(&id).unwrap().camera.set_zoom(4.0);
-        h.run();
         click(&mut h, tool_label);
         let area = h.get_by_label("Library canvas").rect();
         let first = area.center() + egui::vec2(-160.0, -80.0);
