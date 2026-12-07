@@ -186,9 +186,13 @@ pub fn non_plated_hole_with_state(p: &Painter, center: Pos2, radius: f32, select
     let t = Tokens::get();
     let ink = if selected { t.icon_active_2 } else { t.board_ink };
     match state {
-        PreviewState::Solid => p.circle(center, radius, t.board_canvas, egui::Stroke::new(1., ink)),
+        PreviewState::Solid => {
+            p.circle(center, radius, t.board_canvas, egui::Stroke::new(1., ink));
+        }
         PreviewState::CommitHatched => crate::preview_style::hatched_circle(p, center, radius.max(2.), 0.0, ink, None),
-        PreviewState::DeferredDimmed => deferred_preview_painter(p).circle(center, radius, t.board_canvas, egui::Stroke::new(1., ink)),
+        PreviewState::DeferredDimmed => {
+            deferred_preview_painter(p).circle(center, radius, t.board_canvas, egui::Stroke::new(1., ink));
+        }
     }
 }
 
@@ -206,10 +210,12 @@ pub fn non_plated_slot_with_state(p: &Painter, ends: [Pos2; 2], radius: f32, sel
     let t = Tokens::get();
     let ink = if selected { t.icon_active_2 } else { t.board_ink };
     match state {
-        PreviewState::Solid => p.add(egui::Shape::convex_polygon(slot_polygon(ends, radius), t.board_canvas, Stroke::new(1., ink))),
+        PreviewState::Solid => {
+            p.add(egui::Shape::convex_polygon(slot_polygon(ends, radius), t.board_canvas, Stroke::new(1., ink)));
+        }
         PreviewState::CommitHatched => crate::preview_style::hatched_segment(p, ends, (radius * 2.0).max(2.0), ink),
         PreviewState::DeferredDimmed => {
-            deferred_preview_painter(p).add(egui::Shape::convex_polygon(slot_polygon(ends, radius), t.board_canvas, Stroke::new(1., ink)))
+            deferred_preview_painter(p).add(egui::Shape::convex_polygon(slot_polygon(ends, radius), t.board_canvas, Stroke::new(1., ink)));
         }
     }
 }

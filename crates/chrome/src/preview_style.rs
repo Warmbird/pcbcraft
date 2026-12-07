@@ -436,8 +436,8 @@ pub fn circle_hatch_strokes(center: Pos2, radius: f32, inner_radius: f32, clip: 
     let inner = inner_radius.clamp(0.0, (radius - 0.5).max(0.0));
     let mut emitted = 0;
 
-    let mut try_diag = |d: f32| {
-        if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+    let mut try_diag = |d: f32, emitted: &mut usize| {
+        if *emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
             return;
         }
         let Some([p0, p1]) = diagonal_circle_chord(center, radius, d) else {
@@ -447,27 +447,27 @@ pub fn circle_hatch_strokes(center: Pos2, radius: f32, inner_radius: f32, clip: 
             && let Some([h0, h1]) = diagonal_circle_chord(center, inner, d)
         {
             for seg in [[p0, h0], [h1, p1]] {
-                if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+                if *emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
                     break;
                 }
                 if seg[0].distance_sq(seg[1]) > 0.25
                     && let Some(clipped) = clip_segment_to_rect(seg[0], seg[1], clip)
                 {
                     emit(clipped);
-                    emitted += 1;
+                    *emitted += 1;
                 }
             }
         } else if let Some(clipped) = clip_segment_to_rect(p0, p1, clip) {
             emit(clipped);
-            emitted += 1;
+            *emitted += 1;
         }
     };
 
     for i in 0..count {
-        try_diag(first + i as f32 * step);
+        try_diag(first + i as f32 * step, &mut emitted);
     }
     if emitted == 0 {
-        try_diag(center.x + center.y);
+        try_diag(center.x + center.y, &mut emitted);
     }
     emitted
 }
@@ -514,8 +514,8 @@ pub fn polygon_hatch_strokes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, m
     let mut intersections = Vec::with_capacity(points.len());
     let mut emitted = 0;
 
-    let mut scan = |diagonal: f32| {
-        if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+    let mut scan = |diagonal: f32, emitted: &mut usize| {
+        if *emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
             return;
         }
         intersections.clear();
@@ -530,14 +530,14 @@ pub fn polygon_hatch_strokes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, m
         }
         intersections.sort_by(f32::total_cmp);
         for pair in intersections.as_chunks::<2>().0 {
-            if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+            if *emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
                 break;
             }
             let a = pos2(pair[0], diagonal - pair[0]);
             let b = pos2(pair[1], diagonal - pair[1]);
             if let Some(clipped) = clip_segment_to_rect(a, b, clip) {
                 emit(clipped);
-                emitted += 1;
+                *emitted += 1;
             }
         }
     };
@@ -546,11 +546,11 @@ pub fn polygon_hatch_strokes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, m
         if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
             break;
         }
-        scan(first + i as f32 * step);
+        scan(first + i as f32 * step, &mut emitted);
     }
     if emitted == 0 {
         let center = bounds.center();
-        scan(center.x + center.y);
+        scan(center.x + center.y, &mut emitted);
     }
     emitted
 }
@@ -648,8 +648,8 @@ pub fn hatched_mesh(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], color:
     let mut intersections = Vec::with_capacity(edges.len());
     let mut emitted = 0;
 
-    let mut scan = |diagonal: f32| {
-        if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+    let mut scan = |diagonal: f32, emitted: &mut usize| {
+        if *emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
             return;
         }
         intersections.clear();
@@ -661,14 +661,14 @@ pub fn hatched_mesh(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], color:
         }
         intersections.sort_by(f32::total_cmp);
         for pair in intersections.as_chunks::<2>().0 {
-            if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
+            if *emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
                 break;
             }
             let a = pos2(pair[0], diagonal - pair[0]);
             let b = pos2(pair[1], diagonal - pair[1]);
             if let Some(clipped) = clip_segment_to_rect(a, b, clip) {
                 p.line_segment(clipped, hatch_stroke);
-                emitted += 1;
+                *emitted += 1;
             }
         }
     };
@@ -676,11 +676,11 @@ pub fn hatched_mesh(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], color:
         if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
             break;
         }
-        scan(first + i as f32 * step);
+        scan(first + i as f32 * step, &mut emitted);
     }
     if emitted == 0 {
         let center = bounds.center();
-        scan(center.x + center.y);
+        scan(center.x + center.y, &mut emitted);
     }
     let outline = Stroke::new(HATCH_OUTLINE_WIDTH, color);
     for (a, b) in edges {
