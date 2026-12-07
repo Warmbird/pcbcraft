@@ -109,11 +109,11 @@ pub fn clip_segment_to_rect(a: Pos2, b: Pos2, clip: Rect) -> Option<[Pos2; 2]> {
     Some([pos2(a.x + t0 * dx, a.y + t0 * dy), pos2(a.x + t1 * dx, a.y + t1 * dy)])
 }
 
-/// Intersect line `P(t) = (u0 + t * du, v0 + t * dv)` with axis-aligned box `[u_min, u_max] × [v_min, v_max]`.
-fn line_rect_interval(u0: f32, v0: f32, du: f32, dv: f32, u_min: f32, u_max: f32, v_min: f32, v_max: f32) -> Option<(f32, f32)> {
+/// Intersect line `P(t) = (u0 + t * du, v0 + t * dv)` with axis-aligned box `u_range × v_range`.
+fn line_rect_interval(origin: (f32, f32), dir: (f32, f32), u_range: (f32, f32), v_range: (f32, f32)) -> Option<(f32, f32)> {
     let mut lo = f32::NEG_INFINITY;
     let mut hi = f32::INFINITY;
-    for (o, d, min, max) in [(u0, du, u_min, u_max), (v0, dv, v_min, v_max)] {
+    for (o, d, (min, max)) in [(origin.0, dir.0, u_range), (origin.1, dir.1, v_range)] {
         if d.abs() <= f32::EPSILON {
             if o < min || o > max {
                 return None;
@@ -169,7 +169,7 @@ fn diagonal_capsule_chord(a: Pos2, b: Pos2, r: f32, d: f32) -> Option<[Pos2; 2]>
     let mut t_lo = f32::INFINITY;
     let mut t_hi = f32::NEG_INFINITY;
     for interval in [
-        line_rect_interval(u0, v0, du, dv, 0.0, len, -r, r),
+        line_rect_interval((u0, v0), (du, dv), (0.0, len), (-r, r)),
         line_disc_interval(u0, v0, du, dv, 0.0, 0.0, r),
         line_disc_interval(u0, v0, du, dv, len, 0.0, r),
     ]
@@ -192,7 +192,7 @@ fn diagonal_circle_chord(center: Pos2, r: f32, d: f32) -> Option<[Pos2; 2]> {
     let ox = 0.5 * d - center.x;
     let oy = 0.5 * d - center.y;
     let (t_lo, t_hi) = line_disc_interval(ox, oy, s, -s, 0.0, 0.0, r)?;
-    if !(t_lo < t_hi) {
+    if !t_lo.is_finite() || !t_hi.is_finite() || t_lo >= t_hi {
         return None;
     }
     let at = |t: f32| pos2(0.5 * d + t * s, 0.5 * d - t * s);
