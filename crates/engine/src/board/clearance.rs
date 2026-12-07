@@ -997,6 +997,7 @@ mod tie_clearance_tests {
                     ViaCopperOverride { layer: ViaCopperSelector::Front, feature: ViaLayerFeature::Circle { diameter_nm: 800_000 } },
                     ViaCopperOverride { layer: ViaCopperSelector::Back, feature: ViaLayerFeature::Omitted },
                 ],
+                unconnected_inner: None,
                 front_mask: None,
                 back_mask: None,
             })),
