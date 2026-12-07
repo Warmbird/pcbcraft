@@ -645,10 +645,14 @@ fn straight_edge_route_has_live_headless_parity() {
     let placement = &plan["edge_route_plan"]["placement"];
     assert_eq!(placement["points"], json!([p(2_000_000, 600_000), p(12_000_000, 600_000)]));
     let edit = json!({"command":ADD_TRACKS,"inspect":false,"params":placement});
-    assert_eq!(
-        call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap(),
-        headless.call("engine.execute", edit.clone()).unwrap()
-    );
+    // Each session draws its own track ID; the replies otherwise match.
+    let mut live_reply = call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap();
+    let mut headless_reply = headless.call("engine.execute", edit.clone()).unwrap();
+    for reply in [&mut live_reply, &mut headless_reply] {
+        assert_eq!(reply["track_ids"].as_array().map(Vec::len), Some(1), "{reply}");
+        reply["track_ids"] = Value::Null;
+    }
+    assert_eq!(live_reply, headless_reply);
     assert_eq!(live.session.project().unwrap().board_view(board).unwrap().tracks().len(), 1);
     assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).is_err());
     assert!(headless.call("engine.execute", edit).is_err());
