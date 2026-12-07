@@ -733,16 +733,15 @@ pub(super) fn preview(
         if hatch_unconfirmed_previews {
             // Already-fixed segments frozen by earlier clicks render solid in wire color;
             // unconfirmed trailing segments leading to the cursor render hatched.
-            let matched = draft
+            let (solid, tail) = draft
                 .fixed_prefix()
-                .map(|fixed| fixed.iter().zip(&path).take_while(|(a, b)| a == b).count())
-                .unwrap_or(0);
-            if matched >= 2 {
-                paint_stroked_route(painter, rect, camera, path[..matched].to_vec(), tokens.schematic_wire, theme::SCHEMATIC_SYMBOL_STROKE);
-                let tail: Vec<Pos2> = path[matched - 1..].iter().map(|pt| camera.screen(*pt, rect)).collect();
-                pcbcraft_chrome::preview_style::hatched_polyline(painter, &tail, false, theme::SCHEMATIC_SYMBOL_STROKE, preview_color);
-            } else {
-                let screen_pts: Vec<Pos2> = path.iter().map(|pt| camera.screen(*pt, rect)).collect();
+                .map(|fixed| split_fixed_prefix(fixed, &path))
+                .unwrap_or_else(|| (Vec::new(), path.clone()));
+            if solid.len() >= 2 {
+                paint_stroked_route(painter, rect, camera, solid, tokens.schematic_wire, theme::SCHEMATIC_SYMBOL_STROKE);
+            }
+            if tail.len() >= 2 {
+                let screen_pts: Vec<Pos2> = tail.iter().map(|pt| camera.screen(*pt, rect)).collect();
                 pcbcraft_chrome::preview_style::hatched_polyline(painter, &screen_pts, false, theme::SCHEMATIC_SYMBOL_STROKE, preview_color);
             }
         } else {
@@ -910,4 +909,32 @@ fn paint_stroke(painter: &Painter, rect: Rect, camera: &Camera, points: Vec<Poin
     if points.len() >= 2 {
         painter.add(Shape::line(points.into_iter().map(|point| camera.screen(point, rect)).collect(), stroke));
     }
+}
+
+/// Partition `path` into `(fixed_prefix, unconfirmed_tail)` against already-clicked corners
+/// `fixed`, preserving the split vertex even when `auto_heal` merged a collinear continuation.
+fn split_fixed_prefix(fixed: &[Point], path: &[Point]) -> (Vec<Point>, Vec<Point>) {
+    if fixed.len() < 2 || path.len() < 2 || fixed[0] != path[0] {
+        return (Vec::new(), path.to_vec());
+    }
+    let matched = fixed.iter().zip(path).take_while(|(a, b)| a == b).count();
+    if matched >= fixed.len() {
+        return (path[..matched].to_vec(), path[matched - 1..].to_vec());
+    }
+    if matched >= 1 && matched < path.len() {
+        let a = path[matched - 1];
+        let b = path[matched];
+        let mid = fixed[matched];
+        let on_h = a.y_nm == b.y_nm && mid.y_nm == a.y_nm && ((a.x_nm < mid.x_nm && mid.x_nm < b.x_nm) || (b.x_nm < mid.x_nm && mid.x_nm < a.x_nm));
+        let on_v = a.x_nm == b.x_nm && mid.x_nm == a.x_nm && ((a.y_nm < mid.y_nm && mid.y_nm < b.y_nm) || (b.y_nm < mid.y_nm && mid.y_nm < a.y_nm));
+        if on_h || on_v {
+            let mut solid = path[..matched].to_vec();
+            solid.push(mid);
+            let mut tail = Vec::with_capacity(path.len() - matched + 1);
+            tail.push(mid);
+            tail.extend_from_slice(&path[matched..]);
+            return (solid, tail);
+        }
+    }
+    if matched >= 2 { (path[..matched].to_vec(), path[matched - 1..].to_vec()) } else { (Vec::new(), path.to_vec()) }
 }

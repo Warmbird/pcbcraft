@@ -61,14 +61,11 @@ fn preference_defaults_off_persists_in_storage_and_is_searchable_in_appearance()
 
     click(&mut h, "Preferences");
     for keyword in ["preview", "hatch", "placed", "routing", "drawing", "appearance"] {
-        let search = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search settings");
-        search.click();
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
         h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text(keyword);
         h.run();
-        h.key_press(Key::Backspace);
-        h.run();
-        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search settings").type_text(keyword);
         h.run();
         assert!(
             h.query_by_label("Distinguish unconfirmed previews (hatched)").is_some(),
@@ -183,14 +180,13 @@ fn pcb_track_routing_three_states_off_vs_on() {
 #[test]
 fn pcb_drawing_and_via_preview_hatch_only_unconfirmed_when_enabled() {
     let mut h = routable_board();
-    click(&mut h, "Activate layer Board Outline");
     h.state_mut().views.active.camera.set_zoom(2.0);
     h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
     h.run();
 
-    // Standalone via preview (V).
-    h.key_press(Key::V);
-    h.run();
+    // Standalone via preview armed from the ribbon while on Top copper.
+    click(&mut h, "Place vias");
+    assert!(h.state().views.active.board.tracks.via_tool, "Place vias should arm standalone via tool");
     let via_pt = board_at(&h, Point { x_nm: 0, y_nm: 0 });
     h.hover_at(via_pt);
     h.run();
@@ -201,10 +197,11 @@ fn pcb_drawing_and_via_preview_hatch_only_unconfirmed_when_enabled() {
     h.run();
     assert!(hatch_strokes_in(&h, via_box, Some(through)) >= 1, "ON: standalone via preview must render hatched");
 
-    // Switch back to drawing lines on Board Outline.
+    // Exit via tool, switch to Board Outline, and draw a multi-vertex polyline.
     h.key_press(Key::Escape);
     h.run();
     h.state_mut().preferences.hatch_unconfirmed_previews = false;
+    click(&mut h, "Activate layer Board Outline");
     click(&mut h, "Draw");
     click(&mut h, "Draw lines on active layer");
     let v1 = board_at(&h, Point { x_nm: -5_080_000, y_nm: 0 });
@@ -215,7 +212,6 @@ fn pcb_drawing_and_via_preview_hatch_only_unconfirmed_when_enabled() {
     h.hover_at(v3);
     h.run();
 
-    let fixed_box = egui::Rect::from_two_pos(v1, v2).expand(8.0);
     let tail_box = egui::Rect::from_two_pos(v2, v3).expand(8.0);
     assert_eq!(hatch_strokes_in(&h, tail_box, None), 0, "OFF: drawing preview must not hatch");
 
@@ -226,7 +222,6 @@ fn pcb_drawing_and_via_preview_hatch_only_unconfirmed_when_enabled() {
     let tail_interior = egui::Rect::from_two_pos(v2 + egui::vec2(8.0, -8.0), v3 + egui::vec2(-8.0, 8.0));
     assert_eq!(hatch_strokes_in(&h, fixed_interior, None), 0, "ON: already-fixed drawing leg stays solid");
     assert!(hatch_strokes_in(&h, tail_interior, None) >= 2, "ON: unconfirmed drawing leg renders hatched");
-    let _ = fixed_box;
 }
 
 /// Schematic wire routing keeps already-fixed corners solid and hatches the unconfirmed tail;
@@ -295,27 +290,26 @@ fn schematic_wire_and_symbol_placement_preview_hatch_only_unconfirmed_when_enabl
 #[test]
 fn footprint_and_symbol_editor_previews_hatch_when_enabled() {
     use pcbcraft_engine::authoring::Kind;
-    for kind in [Kind::Footprint, Kind::Symbol] {
+    for (kind, tool_label) in [(Kind::Footprint, "Pad"), (Kind::Symbol, "Pin")] {
         let mut h = harness();
-        h.set_size(egui::vec2(1400., 900.));
+        h.set_size(egui::vec2(1600., 900.));
         h.state_mut().new_library_item(kind);
         h.run();
+        let id = h.state().library_editors.active.unwrap();
+        h.state_mut().library_editors.documents.get_mut(&id).unwrap().camera.set_zoom(4.0);
+        h.run();
+        click(&mut h, tool_label);
         let area = h.get_by_label("Library canvas").rect();
-        let first = area.center() + egui::vec2(-120.0, 0.0);
-        let second = area.center() + egui::vec2(120.0, 0.0);
-        // Hover canvas and press P to arm Pad (Footprint) or Pin (Symbol) placement.
-        h.hover_at(first);
-        h.run();
-        h.key_press(Key::P);
-        h.run();
+        let first = area.center() + egui::vec2(-160.0, -80.0);
+        let second = area.center() + egui::vec2(160.0, 80.0);
         // Commit the first pad/pin.
-        click_canvas_at(&mut h, first);
+        same_frame_click(&mut h, first);
         // Move to second position to preview the next unconfirmed pad/pin.
         h.hover_at(second);
         h.run();
 
-        let committed_box = egui::Rect::from_center_size(first, egui::vec2(80.0, 80.0));
-        let preview_box = egui::Rect::from_center_size(second, egui::vec2(80.0, 80.0));
+        let committed_box = egui::Rect::from_center_size(first, egui::vec2(90.0, 90.0));
+        let preview_box = egui::Rect::from_center_size(second, egui::vec2(90.0, 90.0));
         assert_eq!(hatch_strokes_in(&h, preview_box, None), 0, "{kind:?} OFF: preview must not hatch");
 
         h.state_mut().preferences.hatch_unconfirmed_previews = true;
