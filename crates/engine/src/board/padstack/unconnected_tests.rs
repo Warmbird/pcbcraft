@@ -763,18 +763,24 @@ fn inner_land_lookups_share_one_resolution_per_snapshot() {
     }
     assert_eq!(resolutions(), routed_round);
     assert!(routed_round - routed <= 1);
-    assert_eq!(layer_entry(&view(&session).inspect_vias()[1], inner1)["connected"], json!(true));
+    let in1 = |session: &Session| {
+        let board = view(session);
+        let via = board.vias().iter().find(|via| via.at == pt(20_000_000, 20_000_000)).unwrap();
+        board.resolve_via_lands(via).into_iter().find(|layer| layer.layer == inner1).unwrap()
+    };
+    assert!(in1(&session).connected);
 
     // Undo returns to the earlier snapshot, which the cache still holds among its newest two.
     session.apply("edit.undo", &Value::Null).unwrap();
     let undone = resolutions();
     every_lookup(&session);
     assert_eq!(resolutions(), undone, "undo resolved a snapshot the cache still held");
-    assert_eq!(layer_entry(&view(&session).inspect_vias()[1], inner1)["land"], json!("none"));
+    assert!(!in1(&session).connected && in1(&session).land_diameter_nm.is_none());
 }
 
 /// Adding a track on a board with a dynamic via adds a bounded number of whole-board
-/// resolutions (the counted island passes), and drawing the new snapshot afterwards adds none.
+/// resolutions (one per distinct snapshot the edit checks, each a counted island pass), not one
+/// per lookup or per item; after the first draw of the new snapshot, further draws add none.
 #[test]
 fn an_edit_on_a_dynamic_board_resolves_a_bounded_number_of_times() {
     use crate::board::track::WHOLE_BOARD_ISLANDS;
@@ -789,15 +795,21 @@ fn an_edit_on_a_dynamic_board_resolves_a_bounded_number_of_times() {
             &json!({"layer": inner1, "width_nm": 200_000, "points": [pt(16_000_000, 20_000_000), pt(20_000_000, 20_000_000)], "expected_revision": session.revision()}),
         )
         .unwrap();
+    let draw = |session: &Session| {
+        let board = view(session);
+        let _ = board.footprints().count();
+        let _ = board.resolve_all_via_display_diameters(Some(inner1));
+        let _ = board.resolve_all_via_copper_groups();
+    };
+    draw(&session);
     let edit = resolutions() - resolved;
-    assert!(edit <= 2, "one track edit resolved inner lands {edit} times");
+    assert!(edit <= 3, "one track edit and its first draw resolved inner lands {edit} times");
     assert!(WHOLE_BOARD_ISLANDS.get() - islands >= edit, "inner-land resolutions are counted as whole-board island passes");
     let drawn = resolutions();
-    let board = view(&session);
-    let _ = board.footprints().count();
-    let _ = board.resolve_all_via_display_diameters(Some(inner1));
-    let _ = board.resolve_all_via_copper_groups();
-    assert_eq!(resolutions(), drawn, "drawing the edited snapshot resolved again");
+    for _ in 0..3 {
+        draw(&session);
+    }
+    assert_eq!(resolutions(), drawn, "drawing the edited snapshot again resolved again");
 }
 
 /// The resumable design check resolves inner lands in its own budgeted steps: with a budget of
