@@ -24,8 +24,7 @@ impl Bounds {
         }
         let xy = contour.bounds();
         if contour.resolved_regions().is_some() {
-            let [left, top, right, bottom] = xy;
-            return Self { min: [left, top, left + top, left - bottom], max: [right, bottom, right + bottom, right - top] };
+            return Self::from_xy(xy);
         }
         let vertices = contour.vertices();
         let (first, rest) = (&vertices[0], &vertices[1..]);
@@ -48,6 +47,11 @@ impl Bounds {
     pub(super) fn from_arc(arc: &ArcGeometry) -> Self {
         let (min, max) = arc.four_axis_bounds();
         Self { min, max }
+    }
+
+    /// Enclose an axis-aligned `[min_x, min_y, max_x, max_y]` box in all four directions.
+    pub(super) fn from_xy([left, top, right, bottom]: [f64; 4]) -> Self {
+        Self { min: [left, top, left + top, left - bottom], max: [right, bottom, right + bottom, right - top] }
     }
 
     /// Enclose both child bounds.
@@ -166,10 +170,23 @@ impl PairIndex {
 
     /// Query the same broad phase for an external contour. Visit only overlapping bounds,
     /// stopping on the first exact match from the caller's native contact predicate.
-    pub(super) fn any_overlapping(&self, contour: &Contour, search: &mut Search, mut matches: impl FnMut(usize) -> bool) -> bool {
+    pub(super) fn any_overlapping(&self, contour: &Contour, search: &mut Search, matches: impl FnMut(usize) -> bool) -> bool {
+        self.any_overlapping_counted(contour, search, &mut 0, matches)
+    }
+
+    /// The same external query, adding one to `visits` for every branch or leaf record it visits,
+    /// so a resumable caller can charge the query's real work to its budget.
+    pub(super) fn any_overlapping_counted(
+        &self,
+        contour: &Contour,
+        search: &mut Search,
+        visits: &mut usize,
+        mut matches: impl FnMut(usize) -> bool,
+    ) -> bool {
         let target = Bounds::from_contour(contour);
         self.begin(search, 0.);
         loop {
+            *visits = visits.saturating_add(1);
             match self.next_in(target, self.len(), search) {
                 Hit::Candidate(item) if matches(item) => return true,
                 Hit::Done => return false,

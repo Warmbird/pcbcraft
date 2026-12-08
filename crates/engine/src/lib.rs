@@ -4209,6 +4209,8 @@ pub struct Project {
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
     board_fill: Arc<std::sync::Mutex<board::fill::Cache>>,
+    /// Disposable inner-land resolutions, keyed by the board, electrical and fill allocations they read.
+    board_inner_lands: Arc<std::sync::Mutex<board::padstack::inner_lands::Cache>>,
     /// The older format this snapshot was migrated from when it was opened, if any.
     upgraded_from: Option<u32>,
     /// Versioned project storage metadata; absent for untouched flat-board files.
@@ -5050,7 +5052,7 @@ impl Session {
                 let resolved_lands = (!p.board.footprints().is_empty())
                     .then(|| p.board_target().and_then(|target| p.board_view(target)).map(board::padstack::inner_lands::InnerLandResolution::for_inspection))
                     .flatten();
-                inspected["board"] = json!({"id":p.board_target().map(|target|target.board), "footprints": p.board.footprints().iter().map(|footprint| footprint.inspect_with_resolution(p, resolved_lands.as_ref())).collect::<Vec<_>>()});
+                inspected["board"] = json!({"id":p.board_target().map(|target|target.board), "footprints": p.board.footprints().iter().map(|footprint| footprint.inspect_with_resolution(p, resolved_lands.as_deref())).collect::<Vec<_>>()});
                 inspected["board"]["assignments"] = json!(p.footprint_assignments());
                 if let Some(board) = p.board_target().and_then(|target|p.board_view(target)) {
                     inspected["board"]["netlist"] = board.inspect_netlist();
@@ -5911,6 +5913,7 @@ impl Session {
                     asset_payloads: Arc::default(),
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
+                    board_inner_lands: Arc::default(),
                     upgraded_from: None,
                     layout: Some(persistence::layout::Layout::default()),
                     circuit_use: Some(fresh_id()?),

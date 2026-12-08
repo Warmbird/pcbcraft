@@ -1,28 +1,56 @@
 //! Dynamic per-inner-layer copper land resolution for vias and plated through-hole pads.
 //!
-//! Resolved purely from an immutable [`BoardView`] snapshot — never cached across edits,
-//! undo/redo, or zone fill changes. Connected inner layers always retain their normal copper
-//! land; unconnected inner layers resolve according to `unconnected_inner` (`same`, `none`, or
-//! a custom shape). Outer copper layers are unaffected by `unconnected_inner`.
+//! Resolved from an immutable [`BoardView`] snapshot. Connected inner layers always retain their
+//! normal copper land; unconnected inner layers resolve according to `unconnected_inner` (`same`,
+//! `none`, or a custom shape). Outer copper layers are unaffected by `unconnected_inner`.
+//!
+//! One resolution is memoised per snapshot in the project's disposable inner-land cache, keyed by
+//! the immutable board, electrical and completed-fill allocations it reads (as the fill cache is).
+//! An edit, undo/redo or repour therefore addresses another entry and never reads a stale one,
+//! while repeated lookups on one snapshot (a placement, a 32-placement range, one via's lands,
+//! an inspection) share a single pass. Boards without a dynamic policy never resolve except for
+//! inspection, which reports per-layer connection on every board.
+//!
+//! The pass itself is resumable ([`Work`]): placements are projected in ranges of at most 32, the
+//! baseline island build advances by the caller's budget, and per-layer contacts are found
+//! through a four-axis bounds tree per copper layer instead of scanning every item on the layer.
 
 use super::{UnconnectedInner, ViaUnconnectedInner};
-use crate::board::{
-    arc::geometry::ArcGeometry,
-    fill,
-    geometry::Contour as PadContour,
-    track::{CopperItems, IslandBuilder, Land, Via, lands_from_footprints},
-    view::{BoardView, CopperLayers, PadLand},
+use crate::{
+    Project,
+    board::{
+        Board,
+        arc::{ArcTrack, geometry::ArcGeometry},
+        fill,
+        geometry::Contour as PadContour,
+        pair_index::{Bounds, PairIndex, Search},
+        track::{CopperItems, IslandBuilder, Land, Via, lands_from_footprints},
+        view::{BoardTarget, BoardView, CopperLayers, PadLand},
+    },
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Weak},
+};
 use uuid::Uuid;
 
 /// Per-via conductive layer groups `(diameter_nm, layers)` matching `Via::conductive_layer_groups`.
 pub(crate) type ViaConductiveGroups = Vec<(i64, Vec<Uuid>)>;
 
-type ZoneLayerMap<'a> = BTreeMap<Uuid, Vec<(Uuid, &'a fill::Island, [f64; 4])>>;
-type PadLayerMap = BTreeMap<Uuid, Vec<(usize, (String, String), PadContour, [f64; 4])>>;
-type ViaLayerMap = BTreeMap<Uuid, Vec<(usize, Uuid, PadContour, [f64; 4])>>;
+/// Placements projected per resumable step, as in the design checker's footprint phase.
+const FOOTPRINTS_PER_STEP: usize = 32;
+
+/// Resolutions kept alive by the cache itself; others stay findable while a holder keeps them.
+const RECENT: usize = 2;
+
+// Test-only counters: resolutions computed by the synchronous (unbudgeted) path, and index
+// records visited by contact queries, so tests can show lookups reuse one pass and stay local.
+#[cfg(test)]
+thread_local! {
+    pub(in crate::board) static SYNCHRONOUS_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(in crate::board) static CONTACT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Resolved copper land state for one copper layer of a via.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,30 +98,62 @@ impl ResolvedPadLayer {
 
 /// Per-board snapshot resolution of inner-layer connectivity and dynamic copper lands.
 ///
-/// Computed on demand from an immutable `BoardView` and discarded with the call.
+/// Immutable once built; shared through the project's inner-land cache for its snapshot.
+#[derive(Debug, Default)]
 pub(crate) struct InnerLandResolution {
     vias: BTreeMap<Uuid, Vec<ResolvedViaLayer>>,
     pads: BTreeMap<(String, String), Vec<ResolvedPadLayer>>,
 }
 
 impl InnerLandResolution {
-    /// Compute dynamic inner-layer lands for one board snapshot. Returns empty maps in O(1) when
-    /// no via or placed pad carries a dynamic `unconnected_inner` policy (`none` or custom shape).
-    pub(crate) fn for_board(view: BoardView<'_>) -> Self {
+    /// The resolution dynamic lands need on this snapshot: empty (static lands everywhere) in O(1)
+    /// after the first call per board allocation when no via or placed pad carries a dynamic
+    /// `unconnected_inner` policy (`none` or custom shape), otherwise the memoised snapshot pass.
+    pub(crate) fn for_board(view: BoardView<'_>) -> Arc<Self> {
         if !view.has_dynamic_unconnected_inner() {
-            return Self { vias: BTreeMap::new(), pads: BTreeMap::new() };
+            return Arc::default();
         }
-        Self::compute(view)
+        Self::current(view)
     }
 
-    /// Compute full per-layer connectivity and resolved lands for board inspection (vias and pads),
-    /// including boards whose pads/vias do not carry `unconnected_inner`.
-    pub(crate) fn for_inspection(view: BoardView<'_>) -> Self {
+    /// Full per-layer connectivity and resolved lands for board inspection (vias and pads),
+    /// including boards whose pads/vias do not carry `unconnected_inner`. Memoised per snapshot,
+    /// so every inspection entry point on one snapshot shares one pass.
+    pub(crate) fn for_inspection(view: BoardView<'_>) -> Arc<Self> {
         let order = view.copper_order();
         if order.is_empty() || (view.vias().is_empty() && view.project().board.footprints().is_empty()) {
-            return Self { vias: BTreeMap::new(), pads: BTreeMap::new() };
+            return Arc::default();
         }
-        Self::compute(view)
+        Self::current(view)
+    }
+
+    /// The memoised resolution of this snapshot when one is held, without computing anything.
+    pub(crate) fn cached(view: BoardView<'_>) -> Option<Arc<Self>> {
+        let (key, _) = Key::of(view);
+        if let Some(pinned) = pinned(&key) {
+            return Some(pinned);
+        }
+        Cache::lock(view.project()).find(&key)
+    }
+
+    /// Look the snapshot's resolution up, or compute and publish it synchronously.
+    fn current(view: BoardView<'_>) -> Arc<Self> {
+        let (key, fill) = Key::of(view);
+        if let Some(pinned) = pinned(&key) {
+            return pinned;
+        }
+        if let Some(hit) = Cache::lock(view.project()).find(&key) {
+            return hit;
+        }
+        // This path is an unbudgeted whole-board island pass; the regression counter sees it.
+        #[cfg(test)]
+        {
+            crate::board::track::WHOLE_BOARD_ISLANDS.set(crate::board::track::WHOLE_BOARD_ISLANDS.get() + 1);
+            SYNCHRONOUS_RESOLUTIONS.set(SYNCHRONOUS_RESOLUTIONS.get() + 1);
+        }
+        let mut work = Work::with_key(view, key, fill);
+        while !work.step(view, usize::MAX) {}
+        work.publish(view)
     }
 
     /// Resolved layers for `via`, falling back to static copper lands when not in the map.
@@ -165,34 +225,302 @@ impl InnerLandResolution {
     pub(crate) fn pad_layers(&self, footprint_id: &str, pad_number: &str) -> Option<&[ResolvedPadLayer]> {
         self.pads.get(&(footprint_id.to_owned(), pad_number.to_owned())).map(Vec::as_slice)
     }
+}
 
-    /// Single-pass per-layer connectivity & inner-land resolution over `view`.
-    fn compute(view: BoardView<'_>) -> Self {
+/// Identity of every immutable input a resolution reads. Weak allocation identities prevent
+/// ABA while allowing old project history to be released, as in the fill cache.
+#[derive(Clone, Debug)]
+struct Key {
+    target: Option<BoardTarget>,
+    board: Weak<Board>,
+    components: Weak<BTreeMap<u64, crate::PartInstance>>,
+    sheets: Weak<Vec<crate::sheets::SchematicSheet>>,
+    units: Weak<BTreeMap<(u64, String), u64>>,
+    pin_functions: Weak<crate::pin_functions::Selections>,
+    nets: Weak<crate::nets::Registry>,
+    classes: Weak<crate::net_classes::Catalog>,
+    /// The completed fill the resolution counted pour connections from, if any.
+    fill: Option<Weak<fill::Fill>>,
+}
+
+impl Key {
+    /// Capture the snapshot's identities and the completed fill the resolution must read.
+    fn of(view: BoardView<'_>) -> (Self, Option<Arc<fill::Fill>>) {
         let project = view.project();
-        let order = view.copper_order();
-        if order.is_empty() {
-            return Self { vias: BTreeMap::new(), pads: BTreeMap::new() };
-        }
-        let inner_set: BTreeSet<Uuid> = if order.len() > 2 { order[1..order.len() - 1].iter().copied().collect() } else { BTreeSet::new() };
-        let tracks = view.tracks();
-        let vias = view.vias();
-        let all_arcs = view.arc_tracks();
+        let fill = view.filled_zones().and_then(Result::ok);
+        let key = Self {
+            target: Some(view.target),
+            board: Arc::downgrade(&project.board),
+            components: Arc::downgrade(&project.components),
+            sheets: Arc::downgrade(&project.sheets),
+            units: Arc::downgrade(&project.units),
+            pin_functions: Arc::downgrade(&project.pin_functions),
+            nets: Arc::downgrade(&project.net_registry),
+            classes: Arc::downgrade(&project.net_classes),
+            fill: fill.as_ref().map(Arc::downgrade),
+        };
+        (key, fill)
+    }
 
-        // Keep only geometrically valid arcs so malformed arcs never panic inspection.
-        let mut valid_arcs = Vec::with_capacity(all_arcs.len());
-        let mut arc_geoms = Vec::with_capacity(all_arcs.len());
-        for arc in all_arcs {
-            if let Ok(geom) = ArcGeometry::from_track(arc) {
-                valid_arcs.push(arc.clone());
-                arc_geoms.push(geom);
+    /// The same authored and electrical inputs, whatever fill was read.
+    fn same_inputs(&self, other: &Self) -> bool {
+        self.target == other.target
+            && Weak::ptr_eq(&self.board, &other.board)
+            && Weak::ptr_eq(&self.components, &other.components)
+            && Weak::ptr_eq(&self.sheets, &other.sheets)
+            && Weak::ptr_eq(&self.units, &other.units)
+            && Weak::ptr_eq(&self.pin_functions, &other.pin_functions)
+            && Weak::ptr_eq(&self.nets, &other.nets)
+            && Weak::ptr_eq(&self.classes, &other.classes)
+    }
+
+    /// Exactly the same inputs, including the completed fill.
+    fn same(&self, other: &Self) -> bool {
+        self.same_inputs(other)
+            && match (&self.fill, &other.fill) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Weak::ptr_eq(a, b),
+                _ => false,
             }
-        }
+    }
+}
 
-        // Capture raw (static, non-recursive) footprints once, plus each pad's authored
-        // `unconnected_inner` policy and placed fallback land (if `Shape`).
-        let raw_footprints: Vec<_> = view.raw_footprints().collect();
-        let mut pad_policies: BTreeMap<(String, String), UnconnectedInnerPolicy> = BTreeMap::new();
-        for footprint in project.board.footprints() {
+/// Whether any via or any placed pad of one board allocation carries a dynamic policy.
+#[derive(Clone, Copy, Debug)]
+struct Dynamic {
+    vias: bool,
+    pads: bool,
+}
+
+/// One disposable inner-land cache per project history, shared like the graphics and fill
+/// caches. The dynamic-policy flags are keyed by the board allocation alone. Resolutions are
+/// found by their full input key while anyone holds them; the cache itself keeps the `RECENT`
+/// newest alive, so a snapshot and the candidate of an edit check do not evict each other.
+/// Lookups hold the lock only to compare keys; resolution work runs after releasing it.
+#[derive(Debug, Default)]
+pub(crate) struct Cache {
+    flags: Option<(Weak<Board>, Dynamic)>,
+    entries: Vec<(Key, Weak<InnerLandResolution>)>,
+    recent: VecDeque<Arc<InnerLandResolution>>,
+}
+
+impl Cache {
+    fn lock(project: &Project) -> std::sync::MutexGuard<'_, Self> {
+        project.board_inner_lands.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn find(&self, key: &Key) -> Option<Arc<InnerLandResolution>> {
+        self.entries.iter().find(|(entry, _)| entry.same(key)).and_then(|(_, resolution)| resolution.upgrade())
+    }
+
+    /// Publish a finished resolution, dropping entries nobody holds any longer.
+    fn publish(&mut self, key: Key, resolution: &Arc<InnerLandResolution>) {
+        if !self.recent.iter().any(|held| Arc::ptr_eq(held, resolution)) {
+            self.recent.push_front(resolution.clone());
+            self.recent.truncate(RECENT);
+        }
+        self.entries.retain(|(entry, held)| held.strong_count() > 0 && !entry.same(&key));
+        self.entries.push((key, Arc::downgrade(resolution)));
+    }
+}
+
+// A resumable checker step pins its own captured resolution, so every derived lookup inside that
+// step (dimensions, rule areas, placements) reads it instead of resolving again when the fill
+// completes during the check. Only lookups with the same authored and electrical inputs match.
+thread_local! {
+    static PINNED: std::cell::RefCell<Vec<(Key, Arc<InnerLandResolution>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn pinned(key: &Key) -> Option<Arc<InnerLandResolution>> {
+    PINNED.with(|pins| pins.borrow().iter().rev().find(|(pinned, _)| pinned.same_inputs(key)).map(|(_, resolution)| resolution.clone()))
+}
+
+/// Keeps a resolution pinned for lookups of its snapshot on this thread until dropped.
+pub(crate) struct Pin(bool);
+
+impl Pin {
+    /// Pin `resolution` for `view`'s snapshot; `None` pins nothing.
+    pub(crate) fn new(view: BoardView<'_>, resolution: Option<&Arc<InnerLandResolution>>) -> Self {
+        let Some(resolution) = resolution else { return Self(false) };
+        let (key, _) = Key::of(view);
+        PINNED.with(|pins| pins.borrow_mut().push((key, resolution.clone())));
+        Self(true)
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        if self.0 {
+            PINNED.with(|pins| pins.borrow_mut().pop());
+        }
+    }
+}
+
+enum UnconnectedInnerPolicy {
+    Same,
+    None,
+    Shape(PadLand),
+}
+
+/// One placed physical pad captured for resolution, with its static land per copper layer.
+struct PadRecord {
+    key: (String, String),
+    layers: Vec<Uuid>,
+    lands: Vec<Option<PadLand>>,
+    drill: Option<PadContour>,
+    net_membership: Option<usize>,
+}
+
+/// One copper item on one layer, as indexed for contact queries.
+enum Feature {
+    Track { node: usize, contour: PadContour },
+    Arc { node: usize, geom: ArcGeometry },
+    Zone { zone: usize, island: usize },
+    Pad { node: usize, contour: PadContour },
+    Via { node: usize, contour: PadContour },
+}
+
+/// Every copper item of one layer under one four-axis bounds tree.
+struct LayerIndex {
+    features: Vec<Feature>,
+    index: PairIndex,
+}
+
+/// Phases of one resumable resolution.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Footprints,
+    Prepare,
+    Islands,
+    Index,
+    Vias,
+    Pads,
+    Done,
+}
+
+/// Node and island facts of the baseline island build.
+#[derive(Default)]
+struct Islands {
+    via_start: usize,
+    node_island: Vec<usize>,
+    island_net: Vec<Option<usize>>,
+    island_conflict: Vec<bool>,
+    island_persistent: Vec<Option<Uuid>>,
+    persistent_map: BTreeMap<usize, Option<Uuid>>,
+    pad_node: BTreeMap<(String, String), usize>,
+}
+
+impl Islands {
+    /// Whether nodes `a` and `b` can connect: both on the same resolved net, or both in one
+    /// baseline island without conflicting nets. Opposite-net copper never connects.
+    fn same_net(&self, a: usize, b: usize) -> bool {
+        let (ia, ib) = (self.node_island[a], self.node_island[b]);
+        match (self.island_net[ia], self.island_net[ib]) {
+            (Some(na), Some(nb)) => na == nb,
+            _ => ia == ib && !self.island_conflict[ia],
+        }
+    }
+}
+
+/// One resumable resolution of one snapshot. Each [`Work::step`] must receive a view of the
+/// snapshot the work was created from. Its work per step:
+/// - placements: at most 32 projected (with their pads and baseline lands);
+/// - preparation: one linear pass over arcs and vias and the island builder's index build,
+///   the same bounds as the checker's own preparation step;
+/// - islands: the baseline island builder advanced by `budget` index visits;
+/// - index: island grouping, net membership and one bounds tree per copper layer, O(n log n);
+/// - vias, then pads: whole items until `budget` index visits are spent; one item's layer
+///   queries are never split, so a step exceeds `budget` by at most one item's queries.
+pub(crate) struct Work {
+    key: Key,
+    fill: Option<Arc<fill::Fill>>,
+    stage: Stage,
+    order: Vec<Uuid>,
+    inner: BTreeSet<Uuid>,
+    next_footprint: usize,
+    policies: BTreeMap<(String, String), UnconnectedInnerPolicy>,
+    pads: Vec<PadRecord>,
+    lands: Vec<Land>,
+    arcs: Vec<ArcTrack>,
+    arc_geoms: Vec<ArcGeometry>,
+    via_groups: Vec<ViaConductiveGroups>,
+    builder: Option<IslandBuilder>,
+    islands: Islands,
+    layers: BTreeMap<Uuid, LayerIndex>,
+    search: Search,
+    cursor: usize,
+    resolved: InnerLandResolution,
+}
+
+impl Work {
+    /// Capture one snapshot's resolution without doing any geometry work.
+    pub(crate) fn new(view: BoardView<'_>) -> Self {
+        let (key, fill) = Key::of(view);
+        Self::with_key(view, key, fill)
+    }
+
+    fn with_key(view: BoardView<'_>, key: Key, fill: Option<Arc<fill::Fill>>) -> Self {
+        let order = view.copper_order();
+        let inner = if order.len() > 2 { order[1..order.len() - 1].iter().copied().collect() } else { BTreeSet::new() };
+        let stage = if order.is_empty() { Stage::Done } else { Stage::Footprints };
+        Self {
+            key,
+            fill,
+            stage,
+            order,
+            inner,
+            next_footprint: 0,
+            policies: BTreeMap::new(),
+            pads: Vec::new(),
+            lands: Vec::new(),
+            arcs: Vec::new(),
+            arc_geoms: Vec::new(),
+            via_groups: Vec::new(),
+            builder: None,
+            islands: Islands::default(),
+            layers: BTreeMap::new(),
+            search: Search::default(),
+            cursor: 0,
+            resolved: InnerLandResolution::default(),
+        }
+    }
+
+    /// Advance by at most `budget` units of the current stage (see [`Work`]); `true` when done.
+    /// A zero budget does no work.
+    pub(crate) fn step(&mut self, view: BoardView<'_>, budget: usize) -> bool {
+        if budget == 0 || self.stage == Stage::Done {
+            return self.stage == Stage::Done;
+        }
+        match self.stage {
+            Stage::Footprints => self.project_footprints(view, budget),
+            Stage::Prepare => self.prepare(view),
+            Stage::Islands => {
+                if self.builder.as_mut().is_none_or(|builder| builder.step(budget)) {
+                    self.stage = Stage::Index;
+                }
+            }
+            Stage::Index => self.index(view),
+            Stage::Vias => self.resolve_vias(view, budget),
+            Stage::Pads => self.resolve_pads(budget),
+            Stage::Done => {}
+        }
+        self.stage == Stage::Done
+    }
+
+    /// Finish and publish the resolution for its snapshot. Unfinished work is completed first.
+    pub(crate) fn publish(mut self, view: BoardView<'_>) -> Arc<InnerLandResolution> {
+        while !self.step(view, usize::MAX) {}
+        let resolution = Arc::new(std::mem::take(&mut self.resolved));
+        Cache::lock(view.project()).publish(self.key, &resolution);
+        resolution
+    }
+
+    /// Project one range of placements with static lands, capture each pad's authored policy,
+    /// and keep the baseline lands where dynamic pads take their unconnected fallback.
+    fn project_footprints(&mut self, view: BoardView<'_>, budget: usize) {
+        let project = view.project();
+        let count = budget.min(FOOTPRINTS_PER_STEP);
+        for footprint in project.board.footprints().iter().skip(self.next_footprint).take(count) {
             let definition = project.board.definition_for(footprint);
             let fp_id = format!("footprint-{}", footprint.id);
             for (pad_num, _, physical) in footprint.projected_pads(definition) {
@@ -206,63 +534,85 @@ impl InnerLandResolution {
                         None => UnconnectedInnerPolicy::Same,
                     },
                 };
-                pad_policies.insert((fp_id.clone(), pad_num.as_str().to_owned()), resolved_policy);
+                self.policies.insert((fp_id.clone(), pad_num.as_str().to_owned()), resolved_policy);
             }
         }
+        for footprint in view.raw_footprints_range(self.next_footprint, count) {
+            for pad in &footprint.pads {
+                let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { continue };
+                self.pads.push(PadRecord {
+                    key: (footprint.id.clone(), pad.number.clone()),
+                    layers: layers.clone(),
+                    lands: layers.iter().map(|&layer| pad.copper_land_on(layer)).collect(),
+                    drill: pad.drill_nm.map(|d| PadContour::capsule(pad.center, pad.center, d as f64 / 2.0)),
+                    net_membership: pad.net_membership,
+                });
+            }
+            let baseline = self.baseline_footprint(footprint);
+            self.lands.extend(lands_from_footprints(std::iter::once(baseline)));
+        }
+        self.next_footprint = self.next_footprint.saturating_add(count);
+        if self.next_footprint >= project.board.footprints().len() {
+            self.stage = Stage::Prepare;
+        }
+    }
 
-        // Build baseline footprints where unconnected-inner pads take their unconnected fallback
-        // (barrel for `None`, fallback land for `Shape`) on inner layers so opposite-net tracks
-        // passing near a removed inner land do not cause a false baseline short.
-        let baseline_footprints: Vec<_> = raw_footprints
-            .iter()
-            .map(|fp| {
-                if inner_set.is_empty() || pad_policies.is_empty() {
-                    return fp.clone();
+    /// Dynamic pads take their unconnected fallback (barrel for `None`, fallback land for
+    /// `Shape`) on inner layers in the baseline, so opposite-net tracks passing near a removed
+    /// inner land do not cause a false baseline short.
+    fn baseline_footprint<'f>(&self, mut footprint: crate::board::view::FootprintView<'f>) -> crate::board::view::FootprintView<'f> {
+        if self.inner.is_empty() || self.policies.is_empty() {
+            return footprint;
+        }
+        let id = footprint.id.clone();
+        for pad in &mut footprint.pads {
+            let Some(policy) = self.policies.get(&(id.clone(), pad.number.clone())) else { continue };
+            if matches!(policy, UnconnectedInnerPolicy::Same) {
+                continue;
+            }
+            let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { continue };
+            let inner_pad_layers: Vec<Uuid> = layers.iter().copied().filter(|l| self.inner.contains(l)).collect();
+            for layer in inner_pad_layers {
+                // Only apply fallback if the layer has a normal connected land (not explicitly omitted).
+                if pad.copper_land_on(layer).is_none() {
+                    continue;
                 }
-                let mut cloned = fp.clone();
-                for pad in &mut cloned.pads {
-                    let Some(policy) = pad_policies.get(&(cloned.id.clone(), pad.number.clone())) else { continue };
-                    if matches!(policy, UnconnectedInnerPolicy::Same) {
-                        continue;
-                    }
-                    let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { continue };
-                    let inner_pad_layers: Vec<Uuid> = layers.iter().copied().filter(|l| inner_set.contains(l)).collect();
-                    if inner_pad_layers.is_empty() {
-                        continue;
-                    }
-                    for layer in inner_pad_layers {
-                        // Only apply fallback if the layer has a normal connected land (not explicitly omitted).
-                        if pad.copper_land_on(layer).is_none() {
-                            continue;
-                        }
-                        let replacement = match policy {
-                            UnconnectedInnerPolicy::Same => continue,
-                            UnconnectedInnerPolicy::None => None,
-                            UnconnectedInnerPolicy::Shape(land) => Some(land.clone()),
-                        };
-                        let stack = pad.stack.get_or_insert_with(Default::default);
-                        if let Some((_, slot)) = stack.copper.iter_mut().find(|(id, _)| *id == layer) {
-                            *slot = replacement;
-                        } else {
-                            stack.copper.push((layer, replacement));
-                        }
-                    }
+                let replacement = match policy {
+                    UnconnectedInnerPolicy::Same => continue,
+                    UnconnectedInnerPolicy::None => None,
+                    UnconnectedInnerPolicy::Shape(land) => Some(land.clone()),
+                };
+                let stack = pad.stack.get_or_insert_with(Default::default);
+                if let Some((_, slot)) = stack.copper.iter_mut().find(|(id, _)| *id == layer) {
+                    *slot = replacement;
+                } else {
+                    stack.copper.push((layer, replacement));
                 }
-                cloned
-            })
-            .collect();
+            }
+        }
+        footprint
+    }
 
-        let baseline_lands: Vec<Land> = lands_from_footprints(baseline_footprints.into_iter());
-
-        // Baseline via conductive groups: use unconnected fallback on inner layers for dynamic vias.
-        let baseline_via_groups: Vec<ViaConductiveGroups> = vias
+    /// Valid arcs, baseline via groups and the baseline island builder.
+    fn prepare(&mut self, view: BoardView<'_>) {
+        // Keep only geometrically valid arcs so malformed arcs never panic inspection.
+        for arc in view.arc_tracks() {
+            if let Ok(geom) = ArcGeometry::from_track(arc) {
+                self.arcs.push(arc.clone());
+                self.arc_geoms.push(geom);
+            }
+        }
+        // Baseline via conductive groups: use the unconnected fallback on inner layers for dynamic vias.
+        let order = &self.order;
+        self.via_groups = view
+            .vias()
             .iter()
             .map(|via| {
                 let mut groups: BTreeMap<i64, Vec<Uuid>> = BTreeMap::new();
                 let policy = via.pad_stack.as_deref().and_then(|s| s.unconnected_inner);
-                for &layer in &order {
-                    let static_diam = via.copper_diameter_on(&order, layer);
-                    let diam = match (inner_set.contains(&layer), static_diam) {
+                for &layer in order {
+                    let static_diam = via.copper_diameter_on(order, layer);
+                    let diam = match (self.inner.contains(&layer), static_diam) {
                         (true, Some(base_diam)) => match policy {
                             Some(ViaUnconnectedInner::None) => via.drill_nm,
                             Some(ViaUnconnectedInner::Circle { diameter_nm }) => diameter_nm,
@@ -276,187 +626,183 @@ impl InnerLandResolution {
                 groups.into_iter().collect()
             })
             .collect();
+        let items = CopperItems {
+            lands: &self.lands,
+            tracks: view.tracks(),
+            vias: view.vias(),
+            arcs: &self.arcs,
+            copper_order: &self.order,
+            via_groups: Some(&self.via_groups),
+        };
+        self.builder = Some(IslandBuilder::with_arc_geometries(items, &self.arc_geoms));
+        self.stage = Stage::Islands;
+    }
 
-        let baseline_items =
-            CopperItems { lands: &baseline_lands, tracks, vias, arcs: &valid_arcs, copper_order: &order, via_groups: Some(&baseline_via_groups) };
-        let mut builder = IslandBuilder::with_arc_geometries(baseline_items, &arc_geoms);
-        while !builder.step(usize::MAX) {}
-        let (_copper, members) = builder.finish_with_arcs(baseline_items);
+    /// Group the baseline islands, resolve their nets, and index every layer's copper.
+    fn index(&mut self, view: BoardView<'_>) {
+        let project = view.project();
+        let (tracks, vias) = (view.tracks(), view.vias());
+        let items = CopperItems {
+            lands: &self.lands,
+            tracks,
+            vias,
+            arcs: &self.arcs,
+            copper_order: &self.order,
+            via_groups: Some(&self.via_groups),
+        };
+        let Some(builder) = self.builder.take() else {
+            self.stage = Stage::Done;
+            return;
+        };
+        let (_copper, members) = builder.finish_with_arcs(items);
 
-        let land_count = baseline_lands.len();
-        let track_start = land_count;
+        let track_start = self.lands.len();
         let via_start = track_start + tracks.len();
         let arc_start = via_start + vias.len();
-        let total_nodes = arc_start + valid_arcs.len();
+        let total_nodes = arc_start + self.arcs.len();
 
         let intent = project.board_intent_memberships();
-        let intrinsic = crate::board::via_nets::node_membership_with_arcs(project, baseline_items, &intent);
+        let intrinsic = crate::board::via_nets::node_membership_with_arcs(project, items, &intent);
         let persistent_map = fill::persistent_memberships(view).unwrap_or_default();
 
         // Map every node to its baseline island, resolved single net index, conflict state,
         // and persistent net UUID (for zone matching).
-        let mut node_island = vec![0usize; total_nodes];
-        let mut island_net = vec![None::<usize>; members.len()];
-        let mut island_conflict = vec![false; members.len()];
-        let mut island_persistent = vec![None::<Uuid>; members.len()];
+        let mut islands = Islands {
+            via_start,
+            node_island: vec![0usize; total_nodes],
+            island_net: vec![None; members.len()],
+            island_conflict: vec![false; members.len()],
+            island_persistent: vec![None; members.len()],
+            persistent_map,
+            pad_node: BTreeMap::new(),
+        };
         for (island_idx, nodes) in members.iter().enumerate() {
             let unresolved = nodes
                 .iter()
                 .filter_map(|n| n.checked_sub(via_start).and_then(|i| vias.get(i)))
                 .any(|v| v.net_assignment.is_some_and(|a| project.via_net_state(a) != "active"));
             let ids: BTreeSet<usize> = nodes.iter().filter_map(|&n| intrinsic.get(n).copied().flatten()).collect();
-            let conflict = ids.len() > 1;
-            island_conflict[island_idx] = conflict;
+            islands.island_conflict[island_idx] = ids.len() > 1;
             let single = if !unresolved && ids.len() == 1 { ids.first().copied() } else { None };
-            island_net[island_idx] = single;
-            island_persistent[island_idx] = single.and_then(|m| persistent_map.get(&m).copied().flatten());
+            islands.island_net[island_idx] = single;
+            islands.island_persistent[island_idx] = single.and_then(|m| islands.persistent_map.get(&m).copied().flatten());
             for &n in nodes {
                 if n < total_nodes {
-                    node_island[n] = island_idx;
+                    islands.node_island[n] = island_idx;
                 }
             }
         }
-
-        // Map each pad key to its first baseline land node index (every group of a pad is joined
-        // in the same baseline island by `join_plated_lands`).
-        let mut pad_node_by_key: BTreeMap<(String, String), usize> = BTreeMap::new();
-        for (idx, land) in baseline_lands.iter().enumerate() {
-            pad_node_by_key.entry(land.key.clone()).or_insert(idx);
+        // Each pad key's first baseline land node (every group of a pad is joined in the same
+        // baseline island by `join_plated_lands`).
+        for (idx, land) in self.lands.iter().enumerate() {
+            islands.pad_node.entry(land.key.clone()).or_insert(idx);
         }
+        self.islands = islands;
 
-        let same_net_compatible = |a: usize, b: usize| -> bool {
-            let ia = node_island[a];
-            let ib = node_island[b];
-            match (island_net[ia], island_net[ib]) {
-                (Some(na), Some(nb)) => na == nb,
-                _ => ia == ib && !island_conflict[ia],
-            }
+        // One bounds tree per copper layer over its tracks, arcs, filled zone islands, pads and vias.
+        let mut features: BTreeMap<Uuid, (Vec<Feature>, Vec<Bounds>)> = BTreeMap::new();
+        let mut add = |layer: Uuid, feature: Feature, bounds: Bounds| {
+            let (list, all) = features.entry(layer).or_default();
+            list.push(feature);
+            all.push(bounds);
         };
-
-        // Group copper features by layer with precomputed bounding boxes for fast pruning.
-        let mut tracks_by_layer: BTreeMap<Uuid, Vec<(usize, PadContour, [f64; 4])>> = BTreeMap::new();
         for (idx, track) in tracks.iter().enumerate() {
             let contour = PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.0);
-            let bounds = contour.bounds();
-            tracks_by_layer.entry(track.layer).or_default().push((track_start + idx, contour, bounds));
+            let bounds = Bounds::from_contour(&contour);
+            add(track.layer, Feature::Track { node: track_start + idx, contour }, bounds);
         }
-
-        let mut arcs_by_layer: BTreeMap<Uuid, Vec<(usize, ArcGeometry, [f64; 4])>> = BTreeMap::new();
-        for (idx, (arc, geom)) in valid_arcs.iter().zip(&arc_geoms).enumerate() {
-            arcs_by_layer.entry(arc.layer).or_default().push((arc_start + idx, *geom, geom.bounds()));
+        for (idx, (arc, geom)) in self.arcs.iter().zip(&self.arc_geoms).enumerate() {
+            add(arc.layer, Feature::Arc { node: arc_start + idx, geom: *geom }, Bounds::from_arc(geom));
         }
-
-        let filled = view.filled_zones().and_then(Result::ok);
-        let mut zones_by_layer: ZoneLayerMap<'_> = BTreeMap::new();
-        if let Some(fill) = &filled {
-            for zone in &fill.zones {
-                for island in &zone.islands {
+        if let Some(fill) = &self.fill {
+            for (zone_idx, zone) in fill.zones.iter().enumerate() {
+                for (island_idx, island) in zone.islands.iter().enumerate() {
                     if let Some(bounds) = island.region.bounds_nm() {
-                        zones_by_layer.entry(zone.layer).or_default().push((zone.net, island, bounds));
+                        add(zone.layer, Feature::Zone { zone: zone_idx, island: island_idx }, Bounds::from_xy(bounds));
                     }
                 }
             }
         }
-
-        let mut pads_by_layer: PadLayerMap = BTreeMap::new();
-        for (idx, land) in baseline_lands.iter().enumerate() {
+        for (idx, land) in self.lands.iter().enumerate() {
             let contour = land.contour();
-            let bounds = contour.bounds();
+            let bounds = Bounds::from_contour(&contour);
             for &layer in &land.layers {
-                pads_by_layer.entry(layer).or_default().push((idx, land.key.clone(), contour.clone(), bounds));
+                add(layer, Feature::Pad { node: idx, contour: contour.clone() }, bounds);
             }
         }
-
-        let mut vias_by_layer: ViaLayerMap = BTreeMap::new();
-        for (idx, (via, groups)) in vias.iter().zip(&baseline_via_groups).enumerate() {
-            let node = via_start + idx;
+        for (idx, (via, groups)) in vias.iter().zip(&self.via_groups).enumerate() {
             for (diam, layers) in groups {
                 let contour = PadContour::capsule(via.at, via.at, *diam as f64 / 2.0);
-                let bounds = contour.bounds();
+                let bounds = Bounds::from_contour(&contour);
                 for &layer in layers {
-                    vias_by_layer.entry(layer).or_default().push((node, via.id, contour.clone(), bounds));
+                    add(layer, Feature::Via { node: via_start + idx, contour: contour.clone() }, bounds);
                 }
             }
         }
+        self.layers =
+            features.into_iter().map(|(layer, (features, bounds))| (layer, LayerIndex { features, index: PairIndex::from_bounds(bounds) })).collect();
+        self.cursor = 0;
+        self.stage = Stage::Vias;
+    }
 
-        let feature_touches_layer = |self_node: usize,
-                                     self_persistent: Option<Uuid>,
-                                     self_pad_key: Option<&(String, String)>,
-                                     self_via_id: Option<Uuid>,
-                                     layer: Uuid,
-                                     contour: &PadContour,
-                                     bounds: [f64; 4]|
-         -> bool {
-            if let Some(layer_tracks) = tracks_by_layer.get(&layer)
-                && layer_tracks.iter().any(|(node, track_contour, track_bounds)| {
-                    bounds_overlap(bounds, *track_bounds) && same_net_compatible(self_node, *node) && contour.touches(track_contour)
-                })
-            {
-                return true;
+    /// Whether same-net-compatible copper (or a same-net zone island) touches `contour` on
+    /// `layer`. Only items whose four-axis bounds meet the contour's are tested; `visits`
+    /// receives the bounds-tree records visited. A pad (`own_pad`) also connects through
+    /// another same-net via; a via (`own_pad` = `None`) does not count other vias.
+    fn touches(
+        &self,
+        node: usize,
+        persistent: Option<Uuid>,
+        own_pad: Option<&(String, String)>,
+        layer: Uuid,
+        contour: &PadContour,
+        search: &mut Search,
+        visits: &mut usize,
+    ) -> bool {
+        let Some(layer_index) = self.layers.get(&layer) else { return false };
+        let islands = &self.islands;
+        let lands = &self.lands;
+        let fill = self.fill.as_deref();
+        layer_index.index.any_overlapping_counted(contour, search, visits, |item| match &layer_index.features[item] {
+            Feature::Track { node: other, contour: track } => islands.same_net(node, *other) && contour.touches(track),
+            Feature::Arc { node: other, geom } => {
+                islands.same_net(node, *other)
+                    && if contour.resolved_regions().is_some() { PadContour::from_arc(*geom).touches(contour) } else { geom.touches_contour(contour) }
             }
-            if let Some(layer_arcs) = arcs_by_layer.get(&layer)
-                && layer_arcs.iter().any(|(node, arc_geom, arc_bounds)| {
-                    bounds_overlap(bounds, *arc_bounds)
-                        && same_net_compatible(self_node, *node)
-                        && if contour.resolved_regions().is_some() {
-                            PadContour::from_arc(*arc_geom).touches(contour)
-                        } else {
-                            arc_geom.touches_contour(contour)
-                        }
-                })
-            {
-                return true;
+            Feature::Zone { zone, island } => fill.is_some_and(|fill| {
+                persistent == Some(fill.zones[*zone].net)
+                    && fill::intersects_copper(&fill.zones[*zone].islands[*island].region, contour, 0).unwrap_or(false)
+            }),
+            Feature::Pad { node: other, contour: pad } => {
+                own_pad.is_none_or(|own| *own != lands[*other].key) && islands.same_net(node, *other) && contour.touches(pad)
             }
-            if let Some(persistent) = self_persistent
-                && let Some(layer_zones) = zones_by_layer.get(&layer)
-                && layer_zones.iter().any(|(zone_net, island, zone_bounds)| {
-                    *zone_net == persistent
-                        && bounds_overlap(bounds, *zone_bounds)
-                        && fill::intersects_copper(&island.region, contour, 0).unwrap_or(false)
-                })
-            {
-                return true;
-            }
-            if let Some(layer_pads) = pads_by_layer.get(&layer)
-                && layer_pads.iter().any(|(node, pad_key, pad_contour, pad_bounds)| {
-                    self_pad_key.is_none_or(|own| own != pad_key)
-                        && bounds_overlap(bounds, *pad_bounds)
-                        && same_net_compatible(self_node, *node)
-                        && contour.touches(pad_contour)
-                })
-            {
-                return true;
-            }
-            // For a pad, a same-net via touching it on this layer also connects the pad on this layer.
-            if self_via_id.is_none()
-                && let Some(layer_vias) = vias_by_layer.get(&layer)
-                && layer_vias.iter().any(|(node, _via_id, via_contour, via_bounds)| {
-                    bounds_overlap(bounds, *via_bounds) && same_net_compatible(self_node, *node) && contour.touches(via_contour)
-                })
-            {
-                return true;
-            }
-            false
-        };
+            Feature::Via { node: other, contour: via } => own_pad.is_some() && islands.same_net(node, *other) && contour.touches(via),
+        })
+    }
 
-        // Resolve every via across all copper layers in front-to-back order.
-        let mut resolved_vias = BTreeMap::new();
-        for (idx, via) in vias.iter().enumerate() {
-            let node = via_start + idx;
-            let island = node_island[node];
+    /// Resolve whole vias, in board order, until `budget` index visits are spent.
+    fn resolve_vias(&mut self, view: BoardView<'_>, budget: usize) {
+        let project = view.project();
+        let vias = view.vias();
+        let mut visits = 0usize;
+        let mut search = std::mem::take(&mut self.search);
+        while self.cursor < vias.len() && visits < budget {
+            let via = &vias[self.cursor];
+            let node = self.islands.via_start + self.cursor;
+            let island = self.islands.node_island[node];
             let explicit_persistent = via.net_assignment.filter(|a| project.via_net_state(*a) == "active").map(|a| a.net);
-            let persistent = island_persistent[island].or(explicit_persistent);
+            let persistent = self.islands.island_persistent[island].or(explicit_persistent);
             let policy = via.pad_stack.as_deref().and_then(|s| s.unconnected_inner);
-            let layers = order
+            let layers = self
+                .order
                 .iter()
                 .copied()
                 .map(|layer| {
-                    let static_diam = via.copper_diameter_on(&order, layer);
+                    let static_diam = via.copper_diameter_on(&self.order, layer);
                     let test_diam = static_diam.unwrap_or(via.drill_nm);
                     let test_contour = PadContour::capsule(via.at, via.at, test_diam as f64 / 2.0);
-                    let test_bounds = test_contour.bounds();
-                    let connected = feature_touches_layer(node, persistent, None, Some(via.id), layer, &test_contour, test_bounds);
-                    let land_diameter_nm = if !inner_set.contains(&layer) || connected || static_diam.is_none() {
+                    let connected = self.touches(node, persistent, None, layer, &test_contour, &mut search, &mut visits);
+                    let land_diameter_nm = if !self.inner.contains(&layer) || connected || static_diam.is_none() {
                         static_diam
                     } else {
                         match policy {
@@ -468,89 +814,103 @@ impl InnerLandResolution {
                     ResolvedViaLayer { layer, connected, land_diameter_nm }
                 })
                 .collect();
-            resolved_vias.insert(via.id, layers);
+            self.resolved.vias.insert(via.id, layers);
+            self.cursor += 1;
         }
-
-        // Resolve every placed physical pad across its copper layers.
-        let mut resolved_pads = BTreeMap::new();
-        for fp in &raw_footprints {
-            for pad in &fp.pads {
-                let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { continue };
-                let key = (fp.id.clone(), pad.number.clone());
-                let pad_node = pad_node_by_key.get(&key).copied();
-                let persistent = pad_node
-                    .and_then(|n| island_persistent[node_island[n]])
-                    .or_else(|| pad.net_membership.and_then(|m| persistent_map.get(&m).copied().flatten()));
-                let policy = pad_policies.get(&key);
-                let resolved = layers
-                    .iter()
-                    .copied()
-                    .map(|layer| {
-                        let static_land = pad.copper_land_on(layer);
-                        let test_contour = static_land
-                            .as_ref()
-                            .map(PadLand::contour)
-                            .or_else(|| pad.drill_nm.map(|d| PadContour::capsule(pad.center, pad.center, d as f64 / 2.0)));
-                        let connected = match (pad_node, test_contour.as_ref()) {
-                            (Some(node), Some(contour)) => {
-                                feature_touches_layer(node, persistent, Some(&key), None, layer, contour, contour.bounds())
-                            }
-                            _ => false,
-                        };
-                        let land = if !inner_set.contains(&layer) || connected || static_land.is_none() {
-                            static_land
-                        } else {
-                            match policy {
-                                None | Some(UnconnectedInnerPolicy::Same) => static_land,
-                                Some(UnconnectedInnerPolicy::None) => None,
-                                Some(UnconnectedInnerPolicy::Shape(fallback)) => Some(fallback.clone()),
-                            }
-                        };
-                        ResolvedPadLayer { layer, connected, land }
-                    })
-                    .collect();
-                resolved_pads.insert(key, resolved);
-            }
+        self.search = search;
+        #[cfg(test)]
+        CONTACT_VISITS.set(CONTACT_VISITS.get() + visits);
+        if self.cursor >= vias.len() {
+            self.cursor = 0;
+            self.stage = Stage::Pads;
         }
+    }
 
-        Self { vias: resolved_vias, pads: resolved_pads }
+    /// Resolve whole placed pads, in board order, until `budget` index visits are spent.
+    fn resolve_pads(&mut self, budget: usize) {
+        let mut visits = 0usize;
+        let mut search = std::mem::take(&mut self.search);
+        while self.cursor < self.pads.len() && visits < budget {
+            let pad = &self.pads[self.cursor];
+            let pad_node = self.islands.pad_node.get(&pad.key).copied();
+            let persistent = pad_node
+                .and_then(|n| self.islands.island_persistent[self.islands.node_island[n]])
+                .or_else(|| pad.net_membership.and_then(|m| self.islands.persistent_map.get(&m).copied().flatten()));
+            let policy = self.policies.get(&pad.key);
+            let resolved = pad
+                .layers
+                .iter()
+                .zip(&pad.lands)
+                .map(|(&layer, static_land)| {
+                    let test_contour = static_land.as_ref().map(PadLand::contour).or_else(|| pad.drill.clone());
+                    let connected = match (pad_node, test_contour.as_ref()) {
+                        (Some(node), Some(contour)) => self.touches(node, persistent, Some(&pad.key), layer, contour, &mut search, &mut visits),
+                        _ => false,
+                    };
+                    let land = if !self.inner.contains(&layer) || connected || static_land.is_none() {
+                        static_land.clone()
+                    } else {
+                        match policy {
+                            None | Some(UnconnectedInnerPolicy::Same) => static_land.clone(),
+                            Some(UnconnectedInnerPolicy::None) => None,
+                            Some(UnconnectedInnerPolicy::Shape(fallback)) => Some(fallback.clone()),
+                        }
+                    };
+                    ResolvedPadLayer { layer, connected, land }
+                })
+                .collect();
+            self.resolved.pads.insert(pad.key.clone(), resolved);
+            self.cursor += 1;
+        }
+        self.search = search;
+        #[cfg(test)]
+        CONTACT_VISITS.set(CONTACT_VISITS.get() + visits);
+        if self.cursor >= self.pads.len() {
+            self.stage = Stage::Done;
+        }
     }
 }
 
-enum UnconnectedInnerPolicy {
-    Same,
-    None,
-    Shape(PadLand),
-}
-
-fn bounds_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+/// Whether any of `pads` carries a dynamic `unconnected_inner` policy.
+fn any_dynamic_pad<'p>(mut pads: impl Iterator<Item = &'p crate::board::definition::RectPad>) -> bool {
+    pads.any(crate::board::definition::RectPad::has_dynamic_unconnected_inner)
 }
 
 impl<'a> BoardView<'a> {
+    /// Dynamic-policy flags of this board allocation, scanned once and then memoised.
+    fn dynamic_unconnected_inner(self) -> Dynamic {
+        let project = self.project();
+        {
+            let cache = Cache::lock(project);
+            if let Some((board, flags)) = &cache.flags
+                && std::ptr::eq(board.as_ptr(), Arc::as_ptr(&project.board))
+            {
+                return *flags;
+            }
+        }
+        let board = &project.board;
+        let pads = board.footprints().iter().any(|fp| fp.pad_overrides.values().any(crate::board::definition::RectPad::has_dynamic_unconnected_inner))
+            || (board.definitions.values().any(|def| any_dynamic_pad(def.pads.iter()))
+                && board.footprints().iter().any(|fp| board.definition_for(fp).is_some_and(|def| any_dynamic_pad(def.pads.iter()))));
+        let flags = Dynamic { vias: self.vias().iter().any(Via::has_dynamic_unconnected_inner), pads };
+        Cache::lock(project).flags = Some((Arc::downgrade(board), flags));
+        flags
+    }
+
     /// Whether any via on this board carries a dynamic `unconnected_inner` policy (`none` or `circle`).
     pub(crate) fn has_dynamic_via_unconnected_inner(self) -> bool {
-        self.vias().iter().any(Via::has_dynamic_unconnected_inner)
+        self.dynamic_unconnected_inner().vias
     }
 
     /// Whether any placed pad on this board carries a dynamic `unconnected_inner` policy (`none` or `shape`).
     pub(crate) fn has_dynamic_pad_unconnected_inner(self) -> bool {
-        let board = &self.project().board;
-        let defs_with_dynamic: bool =
-            board.definitions.values().any(|def| def.pads.iter().any(crate::board::definition::RectPad::has_dynamic_unconnected_inner));
-        if defs_with_dynamic
-            && board.footprints().iter().any(|fp| {
-                board.definition_for(fp).is_some_and(|def| def.pads.iter().any(crate::board::definition::RectPad::has_dynamic_unconnected_inner))
-            })
-        {
-            return true;
-        }
-        board.footprints().iter().any(|fp| fp.pad_overrides.values().any(crate::board::definition::RectPad::has_dynamic_unconnected_inner))
+        self.dynamic_unconnected_inner().pads
     }
 
     /// Whether any via or placed pad on this board carries a dynamic `unconnected_inner` policy.
     pub(crate) fn has_dynamic_unconnected_inner(self) -> bool {
-        self.has_dynamic_via_unconnected_inner() || self.has_dynamic_pad_unconnected_inner()
+        let flags = self.dynamic_unconnected_inner();
+        flags.vias || flags.pads
     }
 
     /// Dynamically resolved per-copper-layer land and connection status for one via.

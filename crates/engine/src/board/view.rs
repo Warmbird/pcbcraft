@@ -358,6 +358,16 @@ pub struct GraphicView {
     pub reference: bool,
 }
 
+/// Which inner-land resolution a footprint projection applies to dynamic `unconnected_inner` pads.
+enum InnerLands {
+    /// Static pad-stack lands only: the non-recursive base the resolution itself reads.
+    Static,
+    /// The current snapshot's memoised resolution.
+    Current,
+    /// A resolution the caller already holds for this snapshot.
+    Given(Arc<super::padstack::inner_lands::InnerLandResolution>),
+}
+
 /// One disposable board presentation cache shared by history and sheet projections. Changing
 /// either immutable input replaces its slots, so history cannot retain a cache per revision.
 /// A worker holding an older slot can finish independently without publishing into a newer slot.
@@ -591,6 +601,18 @@ impl<'a> BoardView<'a> {
         self.resolve_footprints(self.project.board.footprints().iter().skip(start).take(count))
     }
 
+    /// The same bounded range, applying an inner-land resolution the caller already holds (a
+    /// resumable checker's own) instead of looking one up; `None` looks it up as usual.
+    pub(super) fn footprints_range_resolved(
+        self,
+        start: usize,
+        count: usize,
+        resolution: Option<Arc<super::padstack::inner_lands::InnerLandResolution>>,
+    ) -> impl Iterator<Item = FootprintView<'a>> {
+        let inner = resolution.map_or(InnerLands::Current, InnerLands::Given);
+        self.project_footprints(self.project.board.footprints().iter().skip(start).take(count), inner)
+    }
+
     /// Resolve only the placements `keep` accepts, in board order, without constructing
     /// geometry or an accepted-net index for the rest. `keep` sees the authored placement only.
     pub(super) fn footprints_where<'s>(self, mut keep: impl FnMut(&super::Footprint) -> bool + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
@@ -653,10 +675,11 @@ impl<'a> BoardView<'a> {
         self.project.board.placement(ordinal)
     }
 
-    /// Project all footprints with static pad-stack lands only (without dynamic `unconnected_inner`
-    /// resolution), used internally as the non-recursive base for per-layer connectivity checks.
-    pub(super) fn raw_footprints(self) -> impl Iterator<Item = FootprintView<'a>> {
-        self.project_footprints(self.project.board.footprints().iter(), false)
+    /// Project a bounded placement range with static pad-stack lands only (without dynamic
+    /// `unconnected_inner` resolution): the non-recursive base the resumable inner-land
+    /// resolution reads.
+    pub(super) fn raw_footprints_range(self, start: usize, count: usize) -> impl Iterator<Item = FootprintView<'a>> {
+        self.project_footprints(self.project.board.footprints().iter().skip(start).take(count), InnerLands::Static)
     }
 
     /// Resolve only supplied placements against one immutable accepted-net index. Empty or
@@ -666,21 +689,27 @@ impl<'a> BoardView<'a> {
     where
         'a: 's,
     {
-        self.project_footprints(placements, true)
+        self.project_footprints(placements, InnerLands::Current)
     }
 
     fn project_footprints<'s>(
         self,
         placements: impl Iterator<Item = &'a super::Footprint> + 's,
-        apply_inner_lands: bool,
+        inner: InnerLands,
     ) -> impl Iterator<Item = FootprintView<'a>> + 's
     where
         'a: 's,
     {
         let mut placements = placements.peekable();
         let accepted = placements.peek().and(self.project.board.baseline.as_ref()).map(|baseline| (baseline, baseline.terminal_net_index()));
-        let inner_resolution = (apply_inner_lands && placements.peek().is_some() && self.has_dynamic_pad_unconnected_inner())
-            .then(|| super::padstack::inner_lands::InnerLandResolution::for_board(self));
+        // The dynamic-pad test is memoised per board allocation, and the resolution per snapshot,
+        // so a single placement or a 32-placement range costs a lookup, not a whole-board pass.
+        let wanted = !matches!(inner, InnerLands::Static) && placements.peek().is_some() && self.has_dynamic_pad_unconnected_inner();
+        let inner_resolution = match inner {
+            _ if !wanted => None,
+            InnerLands::Given(resolution) => Some(resolution),
+            _ => Some(super::padstack::inner_lands::InnerLandResolution::for_board(self)),
+        };
         let inner_order = if inner_resolution.is_some() { self.copper_order() } else { Vec::new() };
         let inner_layers: std::collections::BTreeSet<Uuid> =
             if inner_order.len() > 2 { inner_order[1..inner_order.len() - 1].iter().copied().collect() } else { std::collections::BTreeSet::new() };

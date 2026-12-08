@@ -401,7 +401,7 @@ impl Footprint {
     pub(crate) fn inspect(&self, project: &crate::Project) -> Value {
         let resolved =
             project.board_target().and_then(|target| project.board_view(target)).map(padstack::inner_lands::InnerLandResolution::for_inspection);
-        self.inspect_with_resolution(project, resolved.as_ref())
+        self.inspect_with_resolution(project, resolved.as_deref())
     }
 
     /// Shared placement inspection accepting a precomputed per-board inner-land resolution so

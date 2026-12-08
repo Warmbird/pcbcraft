@@ -9,6 +9,7 @@ use crate::board::{
     arc::geometry::ArcGeometry,
     pair_index::{PairStep, PairWalk},
     track::{Copper, CopperItems, IslandBuilder, lands_from_footprints},
+    padstack::inner_lands,
     view::BoardTarget,
 };
 
@@ -21,6 +22,10 @@ pub struct CheckJob {
     phase: u8,
     lands: Vec<Land>,
     via_groups: Option<Vec<crate::board::padstack::inner_lands::ViaConductiveGroups>>,
+    /// The snapshot's inner-land resolution, resumed in budgeted steps before placements are
+    /// projected when a via or pad carries a dynamic `unconnected_inner` policy.
+    inner_work: Option<inner_lands::Work>,
+    inner_lands: Option<std::sync::Arc<inner_lands::InnerLandResolution>>,
     builder: Option<IslandBuilder>,
     arcs: Vec<ArcGeometry>,
     copper: Copper,
@@ -78,6 +83,8 @@ impl Session {
             phase: 0,
             lands: Vec::new(),
             via_groups: None,
+            inner_work: None,
+            inner_lands: None,
             builder: None,
             arcs: Vec::new(),
             copper: Copper::default(),
@@ -178,10 +185,28 @@ impl CheckJob {
         let Some(view) = self.source.snapshot.board_view(self.source.target) else {
             return false;
         };
+        // Lookups inside this step (placements, via dimensions, rule areas) read the check's own
+        // resolution instead of resolving the snapshot again.
+        let _pin = inner_lands::Pin::new(view, self.inner_lands.as_ref());
         let rules = self.source.effective.values;
         match self.phase {
             0 => {
-                let footprints: Vec<_> = view.footprints_range(self.work, budget.min(32)).collect();
+                if self.inner_lands.is_none() && view.has_dynamic_unconnected_inner() {
+                    match inner_lands::InnerLandResolution::cached(view) {
+                        Some(resolution) => self.inner_lands = Some(resolution),
+                        None => {
+                            // Resolve in budgeted steps; placements follow once it is published.
+                            let work = self.inner_work.get_or_insert_with(|| inner_lands::Work::new(view));
+                            if work.step(view, budget)
+                                && let Some(work) = self.inner_work.take()
+                            {
+                                self.inner_lands = Some(work.publish(view));
+                            }
+                            return false;
+                        }
+                    }
+                }
+                let footprints: Vec<_> = view.footprints_range_resolved(self.work, budget.min(32), self.inner_lands.clone()).collect();
                 self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
                 let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
                 for footprint in &footprints {
@@ -209,7 +234,12 @@ impl CheckJob {
                     }
                 }
                 let order = view.copper_order();
-                self.via_groups = view.resolve_via_conductive_groups_if_dynamic();
+                self.via_groups = match &self.inner_lands {
+                    Some(resolution) if !order.is_empty() && view.has_dynamic_via_unconnected_inner() => {
+                        Some(resolution.via_conductive_groups_slice(view.vias(), &order))
+                    }
+                    _ => None,
+                };
                 let items = CopperItems {
                     lands: &self.lands,
                     tracks: view.tracks(),
