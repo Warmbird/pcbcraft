@@ -672,3 +672,209 @@ fn validation_boundaries_refusals_and_dry_run() {
             .is_err()
     );
 }
+
+/// Synchronous (unbudgeted) resolutions on this test thread so far.
+fn resolutions() -> usize {
+    super::inner_lands::SYNCHRONOUS_RESOLUTIONS.get()
+}
+
+/// Forget every memoised resolution and dynamic-policy flag of the session's project history.
+fn forget_resolutions(session: &Session) {
+    *session.snapshot().unwrap().board_inner_lands.lock().unwrap() = super::inner_lands::Cache::default();
+}
+
+/// Add one through via at `at`, with the given pad stack (or none).
+fn add_via(session: &mut Session, at: Point, pad_stack: Option<Value>) {
+    let mut params = json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": session.revision()});
+    if let Some(pad_stack) = pad_stack {
+        params["pad_stack"] = pad_stack;
+    }
+    session.apply(ADD_VIA, &params).unwrap();
+}
+
+/// Every lookup a frame, an inspection or an edit check makes on one snapshot: single and ranged
+/// placements, each via's derived dimensions, the batch helpers, inspection, and the board pass.
+fn every_lookup(session: &Session) {
+    let board = view(session);
+    let order = board.copper_order();
+    let ids: Vec<String> = board.footprints().map(|footprint| footprint.id).collect();
+    for id in &ids {
+        assert!(board.footprint(id).is_some());
+    }
+    assert_eq!(board.footprints_range(0, 32).count(), ids.len().min(32));
+    for via in board.vias() {
+        let _ = board.via_grouped_copper_lands(via);
+        let _ = board.via_max_copper_diameter_nm(via);
+        for &layer in &order {
+            let _ = board.via_copper_diameter_on(via, layer);
+            let _ = board.via_conductive_diameter_on(via, layer);
+        }
+    }
+    let _ = board.resolve_all_via_display_diameters(None);
+    let _ = board.resolve_all_via_copper_groups();
+    let _ = super::inner_lands::InnerLandResolution::for_board(board);
+}
+
+/// A board without any dynamic `unconnected_inner` policy never resolves for placements, via
+/// dimensions or the board pass; only inspection resolves, once per snapshot. Once a via carries
+/// a dynamic policy, every lookup on one snapshot shares a single resolution, an edit's new
+/// snapshot resolves once more, and undo to a snapshot still held reuses its resolution.
+#[test]
+fn inner_land_lookups_share_one_resolution_per_snapshot() {
+    let mut session = four_layer_fixture();
+    let [_front, inner1, ..] = four_copper(&session);
+    add_via(&mut session, pt(4_000_000, 20_000_000), None);
+
+    let start = resolutions();
+    for _ in 0..3 {
+        every_lookup(&session);
+    }
+    assert_eq!(resolutions(), start, "a static board resolved inner lands for a lookup");
+    for _ in 0..3 {
+        let _ = view(&session).inspect_vias();
+        let _ = session.inspect();
+    }
+    assert_eq!(resolutions(), start + 1, "inspection resolves once per snapshot");
+
+    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_inner": {"kind": "none"}})));
+    let after_edit = resolutions();
+    every_lookup(&session);
+    let first_round = resolutions();
+    assert!(first_round - after_edit <= 1, "one snapshot resolved {} times", first_round - after_edit);
+    for _ in 0..3 {
+        every_lookup(&session);
+        let _ = view(&session).inspect_vias();
+        let _ = session.inspect();
+    }
+    assert_eq!(resolutions(), first_round, "repeated lookups on one snapshot resolved again");
+
+    // A new snapshot resolves at most once for all of its lookups.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer": inner1, "width_nm": 200_000, "points": [pt(16_000_000, 20_000_000), pt(20_000_000, 20_000_000)], "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let routed = resolutions();
+    every_lookup(&session);
+    let routed_round = resolutions();
+    for _ in 0..3 {
+        every_lookup(&session);
+    }
+    assert_eq!(resolutions(), routed_round);
+    assert!(routed_round - routed <= 1);
+    assert_eq!(layer_entry(&view(&session).inspect_vias()[1], inner1)["connected"], json!(true));
+
+    // Undo returns to the earlier snapshot, which the cache still holds among its newest two.
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let undone = resolutions();
+    every_lookup(&session);
+    assert_eq!(resolutions(), undone, "undo resolved a snapshot the cache still held");
+    assert_eq!(layer_entry(&view(&session).inspect_vias()[1], inner1)["land"], json!("none"));
+}
+
+/// Adding a track on a board with a dynamic via adds a bounded number of whole-board
+/// resolutions (the counted island passes), and drawing the new snapshot afterwards adds none.
+#[test]
+fn an_edit_on_a_dynamic_board_resolves_a_bounded_number_of_times() {
+    use crate::board::track::WHOLE_BOARD_ISLANDS;
+    let mut session = four_layer_fixture();
+    let [_front, inner1, ..] = four_copper(&session);
+    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_inner": {"kind": "none"}})));
+    every_lookup(&session);
+    let (resolved, islands) = (resolutions(), WHOLE_BOARD_ISLANDS.get());
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer": inner1, "width_nm": 200_000, "points": [pt(16_000_000, 20_000_000), pt(20_000_000, 20_000_000)], "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let edit = resolutions() - resolved;
+    assert!(edit <= 2, "one track edit resolved inner lands {edit} times");
+    assert!(WHOLE_BOARD_ISLANDS.get() - islands >= edit, "inner-land resolutions are counted as whole-board island passes");
+    let drawn = resolutions();
+    let board = view(&session);
+    let _ = board.footprints().count();
+    let _ = board.resolve_all_via_display_diameters(Some(inner1));
+    let _ = board.resolve_all_via_copper_groups();
+    assert_eq!(resolutions(), drawn, "drawing the edited snapshot resolved again");
+}
+
+/// The resumable design check resolves inner lands in its own budgeted steps: with a budget of
+/// one, it does no synchronous resolution, needs many steps, and reports exactly what the
+/// synchronous check reports on the same snapshot.
+#[test]
+fn design_check_job_resolves_inner_lands_in_budgeted_steps() {
+    let mut session = four_layer_fixture();
+    let [_front, inner1, ..] = four_copper(&session);
+    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_inner": {"kind": "none"}})));
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer": inner1, "width_nm": 200_000, "points": [pt(16_000_000, 20_000_000), pt(20_000_000, 20_000_000)], "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    forget_resolutions(&session);
+    let target = view(&session).target.board;
+    let mut job = session.design_check_job(&json!({"board": target})).unwrap();
+    let before = resolutions();
+    let mut steps = 0usize;
+    while !job.step(1) {
+        steps += 1;
+        assert!(steps < 1_000_000, "the check did not finish");
+    }
+    assert_eq!(resolutions(), before, "a budgeted check step resolved inner lands synchronously");
+    let report = job.take_report().unwrap();
+    assert_eq!(json!(report), session.check_design(&json!({"board": target})).unwrap());
+    assert_eq!(resolutions(), before, "the synchronous check reused the job's published resolution");
+    assert!(steps > view(&session).footprints().count() + 4);
+}
+
+/// Resolution work resumes in units of the caller's budget and gives the same lands as the
+/// synchronous pass; contact queries visit only nearby copper, not every item on a layer.
+#[test]
+fn resumable_resolution_matches_and_contact_queries_stay_local() {
+    let mut session = four_layer_fixture();
+    let [_front, inner1, inner2, _back] = four_copper(&session);
+    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_inner": {"kind": "none"}})));
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer": inner1, "width_nm": 200_000, "points": [pt(16_000_000, 20_000_000), pt(20_000_000, 20_000_000)], "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    // Two hundred unrelated track segments on In2, far from the via.
+    let zigzag: Vec<Point> = (0..=200).map(|i| pt(-4_000_000 + i * 100_000, if i % 2 == 0 { 31_000_000 } else { 32_000_000 })).collect();
+    session.apply(ADD_TRACKS, &json!({"layer": inner2, "width_nm": 100_000, "points": zigzag, "expected_revision": session.revision()})).unwrap();
+    assert!(view(&session).tracks().len() > 200);
+
+    let board = view(&session);
+    let order = board.copper_order();
+    forget_resolutions(&session);
+    let visits = super::inner_lands::CONTACT_VISITS.get();
+    let synchronous = super::inner_lands::InnerLandResolution::for_board(board);
+    let visited = super::inner_lands::CONTACT_VISITS.get() - visits;
+    assert!(visited < 100, "one via's contact queries visited {visited} index records for 200 distant tracks");
+
+    forget_resolutions(&session);
+    let mut work = super::inner_lands::Work::new(board);
+    let mut steps = 0usize;
+    while !work.step(board, 1) {
+        steps += 1;
+        assert!(steps < 1_000_000);
+    }
+    assert!(steps > 8, "a budget of one finished in {steps} steps");
+    let resumed = work.publish(board);
+    for via in board.vias() {
+        assert_eq!(resumed.via_layers(via, &order), synchronous.via_layers(via, &order));
+    }
+    for footprint in board.footprints() {
+        for pad in &footprint.pads {
+            assert_eq!(resumed.pad_layers(&footprint.id, &pad.number), synchronous.pad_layers(&footprint.id, &pad.number));
+        }
+    }
+    let in1 = resumed.via_layers(&board.vias()[0], &order).into_iter().find(|layer| layer.layer == inner1).unwrap();
+    assert!(in1.connected && in1.land_diameter_nm == Some(600_000));
+    let in2 = resumed.via_layers(&board.vias()[0], &order).into_iter().find(|layer| layer.layer == inner2).unwrap();
+    assert!(!in2.connected && in2.land_diameter_nm.is_none());
+}

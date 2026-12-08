@@ -386,6 +386,13 @@ struct LayerIndex {
     index: PairIndex,
 }
 
+/// One stage's contact-query cursor and the bounds-tree records it has visited in this step.
+#[derive(Default)]
+struct Probe {
+    search: Search,
+    visits: usize,
+}
+
 /// Phases of one resumable resolution.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -447,7 +454,7 @@ pub(crate) struct Work {
     builder: Option<IslandBuilder>,
     islands: Islands,
     layers: BTreeMap<Uuid, LayerIndex>,
-    search: Search,
+    probe: Probe,
     cursor: usize,
     resolved: InnerLandResolution,
 }
@@ -479,7 +486,7 @@ impl Work {
             builder: None,
             islands: Islands::default(),
             layers: BTreeMap::new(),
-            search: Search::default(),
+            probe: Probe::default(),
             cursor: 0,
             resolved: InnerLandResolution::default(),
         }
@@ -746,8 +753,8 @@ impl Work {
     }
 
     /// Whether same-net-compatible copper (or a same-net zone island) touches `contour` on
-    /// `layer`. Only items whose four-axis bounds meet the contour's are tested; `visits`
-    /// receives the bounds-tree records visited. A pad (`own_pad`) also connects through
+    /// `layer`. Only items whose four-axis bounds meet the contour's are tested; the probe
+    /// counts the bounds-tree records visited. A pad (`own_pad`) also connects through
     /// another same-net via; a via (`own_pad` = `None`) does not count other vias.
     fn touches(
         &self,
@@ -756,14 +763,13 @@ impl Work {
         own_pad: Option<&(String, String)>,
         layer: Uuid,
         contour: &PadContour,
-        search: &mut Search,
-        visits: &mut usize,
+        probe: &mut Probe,
     ) -> bool {
         let Some(layer_index) = self.layers.get(&layer) else { return false };
         let islands = &self.islands;
         let lands = &self.lands;
         let fill = self.fill.as_deref();
-        layer_index.index.any_overlapping_counted(contour, search, visits, |item| match &layer_index.features[item] {
+        layer_index.index.any_overlapping_counted(contour, &mut probe.search, &mut probe.visits, |item| match &layer_index.features[item] {
             Feature::Track { node: other, contour: track } => islands.same_net(node, *other) && contour.touches(track),
             Feature::Arc { node: other, geom } => {
                 islands.same_net(node, *other)
@@ -784,9 +790,8 @@ impl Work {
     fn resolve_vias(&mut self, view: BoardView<'_>, budget: usize) {
         let project = view.project();
         let vias = view.vias();
-        let mut visits = 0usize;
-        let mut search = std::mem::take(&mut self.search);
-        while self.cursor < vias.len() && visits < budget {
+        let mut probe = Probe { search: std::mem::take(&mut self.probe.search), visits: 0 };
+        while self.cursor < vias.len() && probe.visits < budget {
             let via = &vias[self.cursor];
             let node = self.islands.via_start + self.cursor;
             let island = self.islands.node_island[node];
@@ -801,7 +806,7 @@ impl Work {
                     let static_diam = via.copper_diameter_on(&self.order, layer);
                     let test_diam = static_diam.unwrap_or(via.drill_nm);
                     let test_contour = PadContour::capsule(via.at, via.at, test_diam as f64 / 2.0);
-                    let connected = self.touches(node, persistent, None, layer, &test_contour, &mut search, &mut visits);
+                    let connected = self.touches(node, persistent, None, layer, &test_contour, &mut probe);
                     let land_diameter_nm = if !self.inner.contains(&layer) || connected || static_diam.is_none() {
                         static_diam
                     } else {
@@ -817,9 +822,9 @@ impl Work {
             self.resolved.vias.insert(via.id, layers);
             self.cursor += 1;
         }
-        self.search = search;
         #[cfg(test)]
-        CONTACT_VISITS.set(CONTACT_VISITS.get() + visits);
+        CONTACT_VISITS.set(CONTACT_VISITS.get() + probe.visits);
+        self.probe = probe;
         if self.cursor >= vias.len() {
             self.cursor = 0;
             self.stage = Stage::Pads;
@@ -828,9 +833,8 @@ impl Work {
 
     /// Resolve whole placed pads, in board order, until `budget` index visits are spent.
     fn resolve_pads(&mut self, budget: usize) {
-        let mut visits = 0usize;
-        let mut search = std::mem::take(&mut self.search);
-        while self.cursor < self.pads.len() && visits < budget {
+        let mut probe = Probe { search: std::mem::take(&mut self.probe.search), visits: 0 };
+        while self.cursor < self.pads.len() && probe.visits < budget {
             let pad = &self.pads[self.cursor];
             let pad_node = self.islands.pad_node.get(&pad.key).copied();
             let persistent = pad_node
@@ -844,7 +848,7 @@ impl Work {
                 .map(|(&layer, static_land)| {
                     let test_contour = static_land.as_ref().map(PadLand::contour).or_else(|| pad.drill.clone());
                     let connected = match (pad_node, test_contour.as_ref()) {
-                        (Some(node), Some(contour)) => self.touches(node, persistent, Some(&pad.key), layer, contour, &mut search, &mut visits),
+                        (Some(node), Some(contour)) => self.touches(node, persistent, Some(&pad.key), layer, contour, &mut probe),
                         _ => false,
                     };
                     let land = if !self.inner.contains(&layer) || connected || static_land.is_none() {
@@ -862,9 +866,9 @@ impl Work {
             self.resolved.pads.insert(pad.key.clone(), resolved);
             self.cursor += 1;
         }
-        self.search = search;
         #[cfg(test)]
-        CONTACT_VISITS.set(CONTACT_VISITS.get() + visits);
+        CONTACT_VISITS.set(CONTACT_VISITS.get() + probe.visits);
+        self.probe = probe;
         if self.cursor >= self.pads.len() {
             self.stage = Stage::Done;
         }
