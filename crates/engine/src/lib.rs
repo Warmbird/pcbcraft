@@ -7138,16 +7138,22 @@ impl Session {
     /// Stage 1 has no placement outputs. Reconcile native state, finalize reference rows, and
     /// check the exact candidate before any edit or approval can publish it.
     fn prepare_with(&self, project: Project, input: &board::relations::RelationInput) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_nets(project, input, Project::reconcile_nets)
+    }
+
+    /// Variant of [`Self::prepare_with`] with a caller-selected net reconciliation rule (used by
+    /// accepted-board paste, which reconciles persistent nets before hashing its baseline capture).
+    fn prepare_with_nets(
+        &self,
+        project: Project,
+        input: &board::relations::RelationInput,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<board::relations::Prepared, CommandError> {
         use board::relations::{self, RelationStage};
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
-        let (mut project, highest) = Self::prepare_core_from_snapshot(
-            self.project.as_ref(),
-            self.defer_net_reconciliation,
-            self.relation_stage,
-            project,
-            Project::reconcile_nets,
-        )?;
+        let (mut project, highest) =
+            Self::prepare_core_from_snapshot(self.project.as_ref(), self.defer_net_reconciliation, self.relation_stage, project, reconcile)?;
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
@@ -7178,6 +7184,26 @@ impl Session {
     /// without acquiring or accepting approval.
     fn change(&mut self, project: Project) -> Result<(), CommandError> {
         self.change_with_native_poses(project, [])
+    }
+
+    /// Variant of [`Self::change`] with a caller-selected net reconciliation rule.
+    fn change_with_nets(
+        &mut self,
+        project: Project,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
+        if let Some((input, prior)) = self.relation_capture.take() {
+            if prior.is_some() {
+                return Err(CommandError::InvalidParams("preview intent attempted more than one publication".into()));
+            }
+            let prepared = self.prepare_with_nets(project, &input, reconcile)?;
+            self.relation_capture = Some((input, Some(prepared)));
+        } else {
+            let prepared = self.prepare_with_nets(project, &board::relations::RelationInput::default(), reconcile)?;
+            prepared.disclosure.require_no_decisions()?;
+            self.publish(prepared);
+        }
+        Ok(())
     }
 
     /// Carry validated native pose selections (including unchanged align anchors) to
