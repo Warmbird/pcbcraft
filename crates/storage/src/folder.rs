@@ -1,7 +1,7 @@
 //! Recoverable publication of the independently diffable project documents.
 
 use pcbcraft_engine::persistence::{
-    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, is_document_path,
+    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, is_document_path, project_owns_variants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -357,7 +357,8 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         if current != before && current != after {
             return Err(format!("{relative} changed during recovery; publication stopped."));
         }
-        let removed_owned_leaf = after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json"));
+        let removed_owned_leaf =
+            after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json") || relative.starts_with("variants/"));
         if current != after {
             if let Some(bytes) = after {
                 let temporary = format!("publication-{index}.tmp");
@@ -484,10 +485,14 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
     {
         documents.insert(path, bytes);
     }
-    for name in ["sheets", "library", "assets"] {
+    // Only an entry point that registers variants owns this namespace. Read its direct variant
+    // documents so decode can identify missing or unregistered documents. Older projects may
+    // use the path for unrelated data or for their registered board layout.
+    let variant_folder = documents.get(entry_point).filter(|entry| project_owns_variants(entry)).map(|_| "variants");
+    for name in ["sheets", "library", "assets"].into_iter().chain(variant_folder) {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(_) => scan(root, &path, &mut documents, 0, multiplier, &mut entries)?,
+            Ok(_) => scan(root, &path, &mut documents, 0, name != "variants", multiplier, &mut entries)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(error(e)),
         }
@@ -500,7 +505,15 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
 
 /// Walk bounded owned subdirectories, leaving ordinary OS metadata untouched and refusing
 /// every other unexpected file before reading it. Ignored files still count toward the scan bound.
-fn scan(root: &Path, directory: &Path, documents: &mut Documents, depth: usize, multiplier: usize, entries: &mut usize) -> Result<(), String> {
+fn scan(
+    root: &Path,
+    directory: &Path,
+    documents: &mut Documents,
+    depth: usize,
+    descend: bool,
+    multiplier: usize,
+    entries: &mut usize,
+) -> Result<(), String> {
     regular_directory(directory)?;
     if depth > 3 {
         return Err(format!("{}: unexpected project directory", directory.display()));
@@ -513,11 +526,17 @@ fn scan(root: &Path, directory: &Path, documents: &mut Documents, depth: usize, 
         let path = entry.map_err(error)?.path();
         let metadata = fs::symlink_metadata(&path).map_err(error)?;
         if metadata.is_dir() {
-            scan(root, &path, documents, depth + 1, multiplier, entries)?;
+            if descend {
+                scan(root, &path, documents, depth + 1, true, multiplier, entries)?;
+            }
             continue;
         }
         let relative = path.strip_prefix(root).map_err(error)?.to_str().ok_or("Invalid document filename")?.replace(std::path::MAIN_SEPARATOR, "/");
         if metadata.is_file() && matches!(path.file_name().and_then(|name| name.to_str()), Some(".DS_Store" | "Thumbs.db" | "desktop.ini")) {
+            continue;
+        }
+        // A file directly in `variants` that is not a variant document belongs to the user.
+        if !descend && !is_document_path(&relative) {
             continue;
         }
         if !is_document_path(&relative) || !metadata.is_file() {
@@ -736,6 +755,65 @@ mod tests {
         trash_archived_folder_with(&root, &documents, |source| fs::rename(source, &recycled).map_err(error)).unwrap();
         assert_eq!(load(&recycled).unwrap(), documents);
         assert!(!root.exists());
+    }
+
+    /// A pair-class project (project/70) owns `variants/` only while it lists variants. Without
+    /// them, a user file there is left alone; the first variant refuses a conflicting file, and
+    /// once saved the variants reopen, preview, refuse a stray document and count for Trash.
+    #[test]
+    fn pair_class_project_owns_variants_only_while_listing_them() {
+        use pcbcraft_engine::{CREATE_VARIANT, persistence::document_format};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pair-class-variants");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Pair classes"})).unwrap();
+        let class = "00000000-0000-0000-0000-000000000001";
+        session
+            .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
+            .unwrap();
+        let classes = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/70"));
+        save(&root, None, &classes, &mut |_| Ok(())).unwrap();
+
+        let id = "00000000-0000-0000-0000-000000000084";
+        let variants = root.join("variants");
+        let unmanaged = variants.join(format!("{id}.json"));
+        let notes = b"Unmanaged variant notes";
+        fs::create_dir(&variants).unwrap();
+        fs::write(&unmanaged, notes).unwrap();
+        assert_eq!(load(&root).unwrap(), classes);
+        assert_eq!(preview(&root).unwrap(), classes);
+
+        session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
+        let authored = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/70"));
+        let listed = format!("variants/{id}.json");
+        assert!(authored.contains_key(&listed));
+        let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
+        assert!(refusal.contains("variants"), "{refusal}");
+        assert_eq!(fs::read(&unmanaged).unwrap(), notes);
+        assert_eq!(load(&root).unwrap(), classes);
+
+        fs::remove_file(&unmanaged).unwrap();
+        save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), authored);
+        assert_eq!(preview(&root).unwrap(), authored);
+        let reopened = decode_documents(&load(&root).unwrap()).unwrap();
+        assert_eq!(reopened.assembly_variants(), session.project().unwrap().assembly_variants());
+
+        let stray = listed.replace(id, "00000000-0000-0000-0000-000000000085");
+        fs::write(root.join(&stray), &authored[&listed]).unwrap();
+        // The folder preview reads the stray document; decoding it (as Open does) refuses it.
+        let previewed = preview(&root).unwrap();
+        assert!(previewed.contains_key(&stray));
+        for refusal in [load(&root).unwrap_err(), decode_documents(&previewed).unwrap_err()] {
+            assert!(refusal.contains(&stray), "{refusal}");
+        }
+        fs::remove_file(root.join(&stray)).unwrap();
+
+        let recycled = dir.path().join("recycled");
+        trash_archived_folder_with(&root, &authored, |source| fs::rename(source, &recycled).map_err(error)).unwrap();
+        assert_eq!(load(&recycled).unwrap(), authored);
     }
 
     /// On Windows, archiving moves a local original to the real Recycle Bin, and keeps the same

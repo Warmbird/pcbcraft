@@ -682,9 +682,10 @@ impl Session {
         self.complete_pair_class_edit_with_reply_check(prepared, inspect, |_| Ok(()))
     }
 
-    /// Complete a prepared pair-class edit as [`Self::complete_pair_class_edit`] does, handing
-    /// the complete reply to `check_reply` before publishing so a live host can refuse an
-    /// oversized reply without mutating the project, revision, Undo/Redo or edit observer.
+    /// Complete a prepared pair-class edit as [`Self::complete_pair_class_edit`] does, but hand the
+    /// complete reply (the preview, the project inspection, or only the revision when `inspect` is
+    /// false) to `check_reply` first. A refusal returns its error and leaves the project, revision,
+    /// Undo/Redo and the edit observer untouched.
     ///
     /// # Errors
     /// As [`Self::complete_pair_class_edit`], plus any refusal from `check_reply`.

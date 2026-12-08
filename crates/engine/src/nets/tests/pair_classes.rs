@@ -549,6 +549,51 @@ fn pair_classes_and_designator_locks_round_trip_together() {
     }
 }
 
+/// Pair classes and assembly variants share project/70: variants stay optional there, the
+/// last pair class falls back to project/69 while a variant remains, and the last variant
+/// keeps project/70 while a pair class remains. An empty variant registry is refused.
+#[test]
+fn pair_classes_and_assembly_variants_select_one_entry_format() {
+    for board in [false, true] {
+        let (mut session, pair) = fixture(board);
+        let class = Uuid::from_u128(1);
+        let variant = Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0001);
+        let format_of = |documents: &crate::persistence::Documents| -> Value {
+            serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap()["format"].clone()
+        };
+        apply(&mut session, SET_PAIR_CLASS, json!({"class":class,"name":"Wide","priority":1,"pairs":[pair]}));
+        apply(&mut session, crate::CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
+        let both = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/70");
+        assert_eq!(entry["assembly_variants"], json!([variant]));
+        assert!(both.contains_key(&format!("variants/{variant}.json")));
+        let reopened = decode_documents(&both).unwrap();
+        assert_eq!(reopened.net_classes.pair_classes.len(), 1);
+        assert_eq!(reopened.assembly_variants().len(), 1);
+        assert_eq!(encode_documents(reopened).unwrap(), both);
+
+        let mut empty = entry.clone();
+        empty["assembly_variants"] = json!([]);
+        let mut malformed = both.clone();
+        malformed.insert(ENTRY_POINT.into(), serde_json::to_vec(&empty).unwrap());
+        assert!(decode_documents(&malformed).unwrap_err().contains("assembly_variants"));
+
+        apply(&mut session, REMOVE_PAIR_CLASS, json!({"class":class}));
+        let variants_only = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(format_of(&variants_only), "pcbcraft-project/69");
+        assert_eq!(encode_documents(decode_documents(&variants_only).unwrap()).unwrap(), variants_only);
+
+        apply(&mut session, "edit.undo", json!({}));
+        apply(&mut session, crate::DELETE_VARIANT, json!({"variant":variant}));
+        let classes_only = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(format_of(&classes_only), "pcbcraft-project/70");
+        assert!(serde_json::from_slice::<Value>(&classes_only[ENTRY_POINT]).unwrap().get("assembly_variants").is_none());
+        assert!(!classes_only.keys().any(|path| path.starts_with("variants/")));
+        assert_eq!(encode_documents(decode_documents(&classes_only).unwrap()).unwrap(), classes_only);
+    }
+}
+
 /// Actual schematic copy serializes and reopens without project-owned pairs/classes, whether
 /// or not an ordinary net-class catalog remains in the fragment.
 #[test]
@@ -655,16 +700,13 @@ fn read_only_session_resolves_pair_classes_without_editing() {
     let expected = session.execute(RESOLVE_PAIR_CLASS, &json!({"pair":pair,"expected_revision":session.revision()})).unwrap();
     let snapshot = session.snapshot().unwrap();
     let saved = encode_documents(snapshot.clone()).unwrap();
-    let mut control = Session::default();
-    control.open_snapshot(snapshot.clone());
     let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
     reader.open_snapshot(snapshot);
     let revision = reader.revision();
-    assert_eq!(control.revision(), revision);
     let params = json!({"pair":pair,"expected_revision":revision});
     let actual = reader.execute(RESOLVE_PAIR_CLASS, &params).unwrap();
-    assert_eq!(actual["pair_class_resolution"], control.execute(RESOLVE_PAIR_CLASS, &params).unwrap()["pair_class_resolution"]);
     let mut expected_resolution = expected["pair_class_resolution"].clone();
+    assert_eq!(expected_resolution["rule_revision"], session.revision());
     expected_resolution["rule_revision"] = json!(revision);
     assert_eq!(actual["pair_class_resolution"], expected_resolution);
     assert_eq!(actual["pair_class_resolution"]["gap_nm"]["value_nm"], 250000);
