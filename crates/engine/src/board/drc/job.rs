@@ -7,9 +7,9 @@ use super::*;
 mod release_board_checks;
 use crate::board::{
     arc::geometry::ArcGeometry,
+    padstack::inner_lands,
     pair_index::{PairStep, PairWalk},
     track::{Copper, CopperItems, IslandBuilder, lands_from_footprints},
-    padstack::inner_lands,
     view::BoardTarget,
 };
 

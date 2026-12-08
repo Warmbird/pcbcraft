@@ -649,14 +649,7 @@ impl Work {
     fn index(&mut self, view: BoardView<'_>) {
         let project = view.project();
         let (tracks, vias) = (view.tracks(), view.vias());
-        let items = CopperItems {
-            lands: &self.lands,
-            tracks,
-            vias,
-            arcs: &self.arcs,
-            copper_order: &self.order,
-            via_groups: Some(&self.via_groups),
-        };
+        let items = CopperItems { lands: &self.lands, tracks, vias, arcs: &self.arcs, copper_order: &self.order, via_groups: Some(&self.via_groups) };
         let Some(builder) = self.builder.take() else {
             self.stage = Stage::Done;
             return;
@@ -893,9 +886,10 @@ impl<'a> BoardView<'a> {
             }
         }
         let board = &project.board;
-        let pads = board.footprints().iter().any(|fp| fp.pad_overrides.values().any(crate::board::definition::RectPad::has_dynamic_unconnected_inner))
-            || (board.definitions.values().any(|def| any_dynamic_pad(def.pads.iter()))
-                && board.footprints().iter().any(|fp| board.definition_for(fp).is_some_and(|def| any_dynamic_pad(def.pads.iter()))));
+        let pads =
+            board.footprints().iter().any(|fp| fp.pad_overrides.values().any(crate::board::definition::RectPad::has_dynamic_unconnected_inner))
+                || (board.definitions.values().any(|def| any_dynamic_pad(def.pads.iter()))
+                    && board.footprints().iter().any(|fp| board.definition_for(fp).is_some_and(|def| any_dynamic_pad(def.pads.iter()))));
         let flags = Dynamic { vias: self.vias().iter().any(Via::has_dynamic_unconnected_inner), pads };
         Cache::lock(project).flags = Some((Arc::downgrade(board), flags));
         flags
