@@ -58,10 +58,10 @@ fn preference_defaults_off_persists_in_storage_and_is_searchable_in_appearance()
     click(&mut h, "Preferences");
     // Search "hatch" last so the checkbox row sits alone at the top of the scroll area when clicked.
     for keyword in ["appearance", "preview", "placed", "routing", "drawing", "hatch"] {
-        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search settings").click();
         h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        h.get_by_role(egui::accesskit::Role::TextInput).type_text(keyword);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search settings").type_text(keyword);
         h.run();
         h.run();
         assert!(
