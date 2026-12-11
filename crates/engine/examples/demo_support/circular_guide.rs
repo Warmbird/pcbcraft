@@ -40,6 +40,8 @@ pub fn session() -> Result<Session, Box<dyn std::error::Error>> {
                         stroke_nm: 100_000,
                         fill: engine::library_graphics::Fill::None,
                     },
+                    height_min_nm: None,
+                    height_max_nm: None,
                 },
             },
         },
