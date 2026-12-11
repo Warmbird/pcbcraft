@@ -2055,7 +2055,7 @@ fn paint_arc(
         painter
     };
     let hatched = state == PreviewState::CommitHatched;
-    let mut pieces = Vec::new();
+    let mut bands = Vec::new();
     const MAX_PIECES: usize = 256;
     let Ok(geometry) = ArcGeometry::from_track(arc) else { return };
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
@@ -2101,14 +2101,14 @@ fn paint_arc(
             labels.cover_track([leg[0], leg[1]], width);
         }
         if hatched {
-            pieces.push(points);
+            bands.push(points);
         } else {
             painter.add(egui::Shape::line(points, egui::Stroke::new(width, color)));
         }
     }
     if hatched {
         // Each visible piece is one round-capped band, so its ends need no separate discs.
-        pcbcraft_chrome::preview_style::hatched_stroke_paths(painter, &pieces, width, color);
+        pcbcraft_chrome::preview_style::hatched_stroke_paths(painter, &bands, width, color);
         return;
     }
     for endpoint in [start, end].into_iter().filter(|&point| visible.contains(point)) {
