@@ -337,7 +337,9 @@ mod tests {
         let hatches = output
             .shapes
             .iter()
-            .filter(|s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == color && (stroke.width - hatch_width).abs() < 0.01))
+            .filter(
+                |s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == color && (stroke.width - hatch_width).abs() < 0.01),
+            )
             .count();
         let solid = output
             .shapes

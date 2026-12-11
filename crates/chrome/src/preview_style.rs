@@ -927,7 +927,8 @@ mod tests {
         let arc = |center: Pos2, radius: f32, from: f32, to: f32| -> Vec<Pos2> {
             (0..=256).map(|i| center + Vec2::angled(from + (to - from) * i as f32 / 256.0) * radius).collect()
         };
-        let pieces = vec![arc(pos2(600.0, 400.0), 300.0, 0.0, 3.0), arc(pos2(600.0, 400.0), 380.0, 3.2, 6.0), arc(pos2(5000.0, 5000.0), 50.0, 0.0, 3.0)];
+        let pieces =
+            vec![arc(pos2(600.0, 400.0), 300.0, 0.0, 3.0), arc(pos2(600.0, 400.0), 380.0, 3.2, 6.0), arc(pos2(5000.0, 5000.0), 50.0, 0.0, 3.0)];
         let ink = Color32::from_rgb(220, 80, 60);
         for width in [1.5_f32, 40.0_f32] {
             let mut emitted = 0;
