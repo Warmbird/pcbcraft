@@ -119,7 +119,7 @@ fn pcb_track_routing_three_states_off_vs_on() {
         .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via],"locked":true,"expected_revision":revision}));
     h.run();
 
-    let copper = pcbcraft_chrome::Tokens::get().board_front;
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let legacy_preview = pcbcraft_chrome::board::copper_emphasis(copper, Some(true));
     let dim_track = legacy_preview.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
 
@@ -189,7 +189,7 @@ fn pcb_drawing_and_via_preview_hatch_only_unconfirmed_when_enabled() {
     h.hover_at(via_pt);
     h.run();
     let via_box = egui::Rect::from_center_size(via_pt, egui::vec2(30.0, 30.0));
-    let through = pcbcraft_chrome::Tokens::get().board_through;
+    let through = pcbcraft_chrome::canvas_scheme::active().via;
     assert_eq!(hatch_strokes_in(&h, via_box, Some(through)), 0, "OFF: standalone via preview must not hatch");
     h.state_mut().preferences.hatch_unconfirmed_previews = true;
     h.run();
@@ -262,7 +262,7 @@ fn pcb_drawing_edit_move_preserves_legacy_color_when_off_and_hatches_when_on() {
     assert!(drawing.stroke_nm.is_some(), "silkscreen rectangle must be a stroked drawing");
 
     let canvas = h.get_by_label("PCB canvas").rect();
-    let accent = pcbcraft_chrome::Tokens::get().accent;
+    let accent = pcbcraft_chrome::canvas_scheme::active().selection;
     let lightened_accent = pcbcraft_chrome::board::copper_emphasis(accent, Some(true));
     assert_ne!(accent, lightened_accent);
 
