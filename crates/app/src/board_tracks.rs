@@ -2034,6 +2034,9 @@ fn visible_arc_ranges(center: Pos2, radius: f64, start: f64, sweep: f64, rect: R
 }
 
 /// Sample visible parts only. The native contact and clearance queries use the exact circle.
+/// `state` picks the preview style: `CommitHatched` paints the sampled pieces as one hatched
+/// band each (an arc the next click places), `DeferredDimmed` paints them at deferred opacity,
+/// and `Solid` is the placed-copper stroke.
 fn paint_arc(
     painter: &egui::Painter,
     camera: &Camera,
@@ -2041,7 +2044,18 @@ fn paint_arc(
     arc: &ArcTrack,
     color: egui::Color32,
     labels: &mut pcbcraft_chrome::board::TrackLabels,
+    state: pcbcraft_chrome::board::PreviewState,
 ) {
+    use pcbcraft_chrome::board::PreviewState;
+    let dimmed;
+    let painter = if state == PreviewState::DeferredDimmed {
+        dimmed = pcbcraft_chrome::board::deferred_preview_painter(painter);
+        &dimmed
+    } else {
+        painter
+    };
+    let hatched = state == PreviewState::CommitHatched;
+    let mut pieces = Vec::new();
     const MAX_PIECES: usize = 256;
     let Ok(geometry) = ArcGeometry::from_track(arc) else { return };
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
@@ -2086,7 +2100,16 @@ fn paint_arc(
         for leg in points.windows(2) {
             labels.cover_track([leg[0], leg[1]], width);
         }
-        painter.add(egui::Shape::line(points, egui::Stroke::new(width, color)));
+        if hatched {
+            pieces.push(points);
+        } else {
+            painter.add(egui::Shape::line(points, egui::Stroke::new(width, color)));
+        }
+    }
+    if hatched {
+        // Each visible piece is one round-capped band, so its ends need no separate discs.
+        pcbcraft_chrome::preview_style::hatched_stroke_paths(painter, &pieces, width, color);
+        return;
     }
     for endpoint in [start, end].into_iter().filter(|&point| visible.contains(point)) {
         painter.circle_filled(endpoint, width / 2., color);
@@ -2197,7 +2220,15 @@ pub(super) fn paint(
         let track = match stroke {
             Ok(track) => track,
             Err(arc) => {
-                paint_arc(&painter, camera, rect, arc, pcbcraft_chrome::board::copper_emphasis(color, emphasized), labels);
+                paint_arc(
+                    &painter,
+                    camera,
+                    rect,
+                    arc,
+                    pcbcraft_chrome::board::copper_emphasis(color, emphasized),
+                    labels,
+                    pcbcraft_chrome::board::PreviewState::Solid,
+                );
                 continue;
             }
         };
@@ -2562,7 +2593,7 @@ pub(super) fn paint_draft(
     hatch_unconfirmed_previews: bool,
 ) {
     if state.radius.active {
-        radius::paint(painter, response, camera, view, state, appearance);
+        radius::paint(painter, response, camera, view, state, appearance, hatch_unconfirmed_previews);
         if !state.radius.approaching() && state.draft.is_none() {
             return;
         }

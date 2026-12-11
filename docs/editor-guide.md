@@ -231,7 +231,8 @@ and the Footprint and Symbol Editors:
   segments and vertices of an in-progress track route, multi-vertex drawing,
   wire or bus polyline.
 - **Hatched:** unconfirmed preview geometry that will be placed on the next
-  click (active track route sections, previewed vias, unconfirmed board
+  click (active track route sections, numeric-radius and circular-guide arcs
+  with their tangent leads, previewed vias, unconfirmed board
   drawings/outlines/zones, footprint placement/move/paste/drag and shove
   previews, schematic wire/bus/bus entry/label/sheet/symbol/clipboard and
   move previews, and footprint/symbol editor drawing and placement previews).

@@ -415,6 +415,145 @@ pub fn hatched_polyline(p: &Painter, points: &[Pos2], closed: bool, width: f32, 
     }
 }
 
+/// Paint click-to-commit hatched round-capped stroked paths that share one hatch budget, such as
+/// the sampled visible pieces of an arc track. Unlike [`hatched_polyline`], a wide path is one band
+/// (one translucent fill, one set of 45° stripes and one crisp outline with round end caps), so a
+/// finely sampled curve shows no seams between its samples. Thin paths paint a centerline with
+/// cross-ticks spaced evenly along the whole path. Returns the hatch strokes emitted, at most
+/// [`MAX_HATCH_STROKES_PER_PRIMITIVE`] over all `paths`; paths outside the clip emit none.
+pub fn hatched_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color: Color32) -> usize {
+    let clip = p.clip_rect();
+    if !clip.is_positive() {
+        return 0;
+    }
+    let width = width.max(1.0);
+    let r = width * 0.5;
+    let paths: Vec<Vec<Pos2>> = paths
+        .iter()
+        .map(|path| {
+            let mut kept: Vec<Pos2> = Vec::with_capacity(path.len());
+            for &point in path.iter().filter(|point| point.is_finite()) {
+                if kept.last().is_none_or(|last: &Pos2| last.distance_sq(point) > 1e-6) {
+                    kept.push(point);
+                }
+            }
+            kept
+        })
+        .filter(|path| path.len() >= 2 && Rect::from_points(path).expand(r + THIN_TICK_HALF_LEN + 1.0).intersects(clip))
+        .collect();
+    let mut remaining = MAX_HATCH_STROKES_PER_PRIMITIVE;
+    if width < THIN_LINE_THRESHOLD {
+        let visible_clip = clip.expand(THIN_TICK_HALF_LEN + width);
+        let segments: Vec<[Pos2; 2]> =
+            paths.iter().flat_map(|path| path.windows(2).filter_map(|leg| clip_segment_to_rect(leg[0], leg[1], visible_clip))).collect();
+        let total: f32 = segments.iter().map(|[a, b]| a.distance(*b)).sum();
+        let step = HATCH_SPACING.max(total / MAX_HATCH_STROKES_PER_PRIMITIVE as f32);
+        let line_stroke = Stroke::new(width.max(1.25), color.gamma_multiply(0.8));
+        for path in &paths {
+            p.add(Shape::line(path.clone(), line_stroke));
+        }
+        let tick_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
+        let d1 = vec2(std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2);
+        let d2 = vec2(std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2);
+        // Walk the visible length once and drop a tick every `step`, so short samples of a curve
+        // never crowd the ticks together.
+        let mut next = step * 0.5;
+        for [a, b] in segments {
+            let len = a.distance(b);
+            if len <= f32::EPSILON {
+                continue;
+            }
+            let dir = (b - a) / len;
+            let tick = if dir.dot(d1).abs() > 0.85 { d2 } else { d1 } * THIN_TICK_HALF_LEN;
+            while next <= len && remaining > 0 {
+                let center = a + dir * next;
+                p.line_segment([center - tick, center + tick], tick_stroke);
+                remaining -= 1;
+                next += step;
+            }
+            next -= len;
+        }
+        return MAX_HATCH_STROKES_PER_PRIMITIVE - remaining;
+    }
+    let fill = color.gamma_multiply(HATCH_FILL_OPACITY);
+    let hatch_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
+    let outline_stroke = Stroke::new(HATCH_OUTLINE_WIDTH, color);
+    for path in &paths {
+        let outline = stroke_band_outline(path, r);
+        let mut mesh = Mesh::default();
+        for &point in &outline {
+            mesh.colored_vertex(point, fill);
+        }
+        // The band is a strip of quads between its two offset sides, closed by two cap fans.
+        let n = path.len();
+        let caps = CAP_STEPS as u32 - 1;
+        let right = |i: usize| i as u32;
+        let left = |i: usize| (n + CAP_STEPS - 1 + (n - 1 - i)) as u32;
+        for i in 0..n - 1 {
+            mesh.add_triangle(right(i), right(i + 1), left(i + 1));
+            mesh.add_triangle(right(i), left(i + 1), left(i));
+        }
+        let end_cap = n as u32;
+        let start_cap = (2 * n) as u32 + caps;
+        let mut fan = |center: Pos2, from: u32, first: u32, to: u32| {
+            let hub = mesh.vertices.len() as u32;
+            mesh.colored_vertex(center, fill);
+            let ring = std::iter::once(from).chain(first..first + caps).chain(std::iter::once(to)).collect::<Vec<_>>();
+            for pair in ring.windows(2) {
+                mesh.add_triangle(hub, pair[0], pair[1]);
+            }
+        };
+        fan(path[n - 1], right(n - 1), end_cap, left(n - 1));
+        fan(path[0], left(0), start_cap, right(0));
+        p.add(Shape::mesh(mesh));
+        polygon_hatch_strokes(&outline, &[], clip, |seg| {
+            if remaining > 0 {
+                p.line_segment(seg, hatch_stroke);
+                remaining -= 1;
+            }
+        });
+        p.add(Shape::closed_line(outline, outline_stroke));
+    }
+    MAX_HATCH_STROKES_PER_PRIMITIVE - remaining
+}
+
+/// Segments per semicircular end cap of [`stroke_band_outline`].
+const CAP_STEPS: usize = 8;
+
+/// The closed outline of a round-capped band of half-width `r` around an open centerline of at
+/// least two distinct points: the right side forward, the end cap, the left side backward and the
+/// start cap (`2 * points.len() + 2 * (CAP_STEPS - 1)` points).
+fn stroke_band_outline(points: &[Pos2], r: f32) -> Vec<Pos2> {
+    let n = points.len();
+    let direction = |i: usize| (points[i + 1] - points[i]).normalized();
+    let normals: Vec<Vec2> = (0..n)
+        .map(|i| {
+            let tangent = match i {
+                0 => direction(0),
+                i if i == n - 1 => direction(n - 2),
+                i => {
+                    let sum = direction(i - 1) + direction(i);
+                    if sum.length_sq() > 1e-6 { sum.normalized() } else { direction(i) }
+                }
+            };
+            vec2(-tangent.y, tangent.x)
+        })
+        .collect();
+    let mut outline = Vec::with_capacity(2 * n + 2 * (CAP_STEPS - 1));
+    outline.extend((0..n).map(|i| points[i] - normals[i] * r));
+    let cap = |outline: &mut Vec<Pos2>, center: Pos2, outward: Vec2| {
+        let base = outward.angle();
+        for step in 1..CAP_STEPS {
+            let angle = base + std::f32::consts::PI * (step as f32 / CAP_STEPS as f32 - 0.5);
+            outline.push(center + Vec2::angled(angle) * r);
+        }
+    };
+    cap(&mut outline, points[n - 1], direction(n - 2));
+    outline.extend((0..n).rev().map(|i| points[i] + normals[i] * r));
+    cap(&mut outline, points[0], -direction(0));
+    outline
+}
+
 /// Collect clipped diagonal hatch strokes for a circle or annulus `(center, radius, inner_radius)`.
 /// Strictly bounded by [`MAX_HATCH_STROKES_PER_PRIMITIVE`].
 pub fn circle_hatch_strokes(center: Pos2, radius: f32, inner_radius: f32, clip: Rect, mut emit: impl FnMut([Pos2; 2])) -> usize {
@@ -777,5 +916,44 @@ mod tests {
             let upper = if width < THIN_LINE_THRESHOLD { 255 + MAX_HATCH_STROKES_PER_PRIMITIVE } else { MAX_HATCH_STROKES_PER_PRIMITIVE };
             assert!(line_segments <= upper, "width={width} emitted {line_segments} line segments (upper={upper})");
         }
+    }
+
+    /// A finely sampled arc band is one hatched primitive: one outline, a shared stroke budget
+    /// across its visible pieces, and nothing emitted for pieces outside the clip.
+    #[test]
+    fn stroke_paths_paint_one_band_per_piece_with_a_shared_bound() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0, 800.0));
+        let arc = |center: Pos2, radius: f32, from: f32, to: f32| -> Vec<Pos2> {
+            (0..=256).map(|i| center + Vec2::angled(from + (to - from) * i as f32 / 256.0) * radius).collect()
+        };
+        let pieces = vec![arc(pos2(600.0, 400.0), 300.0, 0.0, 3.0), arc(pos2(600.0, 400.0), 380.0, 3.2, 6.0), arc(pos2(5000.0, 5000.0), 50.0, 0.0, 3.0)];
+        let ink = Color32::from_rgb(220, 80, 60);
+        for width in [1.5_f32, 40.0_f32] {
+            let mut emitted = 0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                emitted = hatched_stroke_paths(&ui.painter().with_clip_rect(clip), &pieces, width, ink);
+            });
+            output.textures_delta.clear();
+            let hatches = output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, Shape::LineSegment { stroke, .. } if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.01))
+                .count();
+            assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&emitted), "width={width} emitted {emitted}");
+            assert_eq!(hatches, emitted, "width={width}");
+            if width >= THIN_LINE_THRESHOLD {
+                let outlines = output.shapes.iter().filter(|shape| matches!(&shape.shape, Shape::Path(path) if path.closed)).count();
+                assert_eq!(outlines, 2, "one outline per visible piece, none per sample");
+                assert_eq!(output.shapes.iter().filter(|shape| matches!(shape.shape, Shape::Mesh(_))).count(), 2);
+            }
+        }
+        let mut offscreen = usize::MAX;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            offscreen = hatched_stroke_paths(&ui.painter().with_clip_rect(clip), &pieces[2..], 40.0, ink);
+        });
+        output.textures_delta.clear();
+        assert_eq!(offscreen, 0, "an off-screen piece emits no hatch stroke");
+        assert!(!output.shapes.iter().any(|shape| matches!(shape.shape, Shape::Mesh(_))), "an off-screen piece paints no fill");
     }
 }
