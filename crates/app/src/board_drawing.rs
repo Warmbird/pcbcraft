@@ -666,12 +666,15 @@ pub(super) fn paint(
         }
         if let Some((center, radius)) = pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing) {
             let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
-            painter.circle_stroke(
-                camera.screen(center, rect),
-                radius as f32 * scale,
-                egui::Stroke::new(drawing.stroke_nm.map_or(1., |w| w as f32 * scale).max(1.), color),
-            );
+            let (center, radius) = (camera.screen(center, rect), radius as f32 * scale);
+            let width = drawing.stroke_nm.map_or(1., |w| w as f32 * scale).max(1.);
+            if preview_state == PreviewState::CommitHatched {
+                // A moved or pasted circle the next click places: hatched in its layer color.
+                pcbcraft_chrome::preview_style::hatched_ring(painter, center, radius, width, color);
+            } else {
+                let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+                painter.circle_stroke(center, radius, egui::Stroke::new(width, color));
+            }
             continue;
         }
         let screen: Vec<_> = drawing.points.iter().map(|point| camera.screen(*point, rect)).collect();

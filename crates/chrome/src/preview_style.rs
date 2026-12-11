@@ -634,6 +634,114 @@ pub fn hatched_circle(p: &Painter, center: Pos2, radius: f32, inner_radius: f32,
     }
 }
 
+/// Most centerline samples [`hatched_ring`] takes over all its visible pieces.
+const MAX_RING_SAMPLES: usize = 256;
+
+/// Paint a click-to-commit hatched stroked circle (a ring of centerline `radius` and stroke
+/// `width`, such as a full-circle board drawing under a move or paste preview). A wide ring that
+/// lies wholly inside the clip is one annulus: a translucent fill, diagonal stripes between its
+/// inner and outer edges and crisp outlines on both edges. A thin ring, or a ring the clip cuts,
+/// is sampled only along its visible pieces (at most [`MAX_RING_SAMPLES`] samples in all) and
+/// painted through [`hatched_stroke_paths`]. Returns the hatch strokes emitted, at most
+/// [`MAX_HATCH_STROKES_PER_PRIMITIVE`]; a ring outside the clip emits none.
+pub fn hatched_ring(p: &Painter, center: Pos2, radius: f32, width: f32, color: Color32) -> usize {
+    use std::f32::consts::{PI, TAU};
+
+    let clip = p.clip_rect();
+    let width = width.max(1.0);
+    let half = width * 0.5;
+    if !clip.is_positive() || !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return 0;
+    }
+    let outer = radius + half;
+    if !Rect::from_center_size(center, Vec2::splat(outer * 2.0)).intersects(clip.expand(1.0)) {
+        return 0;
+    }
+    // A clip wholly inside the inner edge sees none of the ring.
+    let inner = radius - half;
+    let farthest = [clip.left_top(), clip.right_top(), clip.left_bottom(), clip.right_bottom()]
+        .into_iter()
+        .map(|corner| corner.distance(center))
+        .fold(0.0_f32, f32::max);
+    if inner > 0.0 && farthest < inner - 1.0 {
+        return 0;
+    }
+    let visible = clip.expand(half + THIN_TICK_HALF_LEN + 1.0);
+    let wholly_visible = visible.contains_rect(Rect::from_center_size(center, Vec2::splat(radius * 2.0)));
+    // The angular step keeps the chord within an eighth of a pixel of the circle.
+    let sagitta_step = (2.0 * (1.0 - 0.125 / radius.max(1.0)).clamp(-1.0, 1.0).acos()).clamp(1e-4, PI / 4.0);
+    let point = |angle: f32| center + Vec2::angled(angle) * radius;
+    if wholly_visible && width >= THIN_LINE_THRESHOLD {
+        let samples = ((TAU / sagitta_step).ceil() as usize).clamp(16, MAX_RING_SAMPLES);
+        let fill = color.gamma_multiply(HATCH_FILL_OPACITY);
+        let inner = inner.max(0.0);
+        let mut mesh = Mesh::default();
+        for i in 0..samples {
+            let direction = Vec2::angled(TAU * i as f32 / samples as f32);
+            mesh.colored_vertex(center + direction * outer, fill);
+            mesh.colored_vertex(center + direction * inner, fill);
+        }
+        for i in 0..samples as u32 {
+            let j = (i + 1) % samples as u32;
+            mesh.add_triangle(2 * i, 2 * j, 2 * j + 1);
+            mesh.add_triangle(2 * i, 2 * j + 1, 2 * i + 1);
+        }
+        p.add(Shape::mesh(mesh));
+        let hatch_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
+        let emitted = circle_hatch_strokes(center, outer, inner, clip, |seg| {
+            p.line_segment(seg, hatch_stroke);
+        });
+        p.circle_stroke(center, outer, Stroke::new(HATCH_OUTLINE_WIDTH, color));
+        if inner > 0.0 {
+            p.circle_stroke(center, inner, Stroke::new(HATCH_OUTLINE_WIDTH, color));
+        }
+        return emitted;
+    }
+    // Cut the circle where its centerline crosses the expanded clip and keep the windows whose
+    // middle is inside: at most 8 crossings, so at most 8 windows (1 when nothing crosses).
+    let mut cuts: Vec<f32> = Vec::with_capacity(8);
+    for x in [visible.left(), visible.right()] {
+        let cosine = (x - center.x) / radius;
+        if (-1.0..=1.0).contains(&cosine) {
+            cuts.extend([cosine.acos(), -cosine.acos()]);
+        }
+    }
+    for y in [visible.top(), visible.bottom()] {
+        let sine = (y - center.y) / radius;
+        if (-1.0..=1.0).contains(&sine) {
+            cuts.extend([sine.asin(), PI - sine.asin()]);
+        }
+    }
+    let mut cuts: Vec<f32> = cuts.into_iter().map(|angle| angle.rem_euclid(TAU)).collect();
+    cuts.sort_by(f32::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    let windows: Vec<[f32; 2]> = if cuts.is_empty() {
+        if visible.contains(point(0.0)) { vec![[0.0, TAU]] } else { Vec::new() }
+    } else {
+        (0..cuts.len())
+            .map(|i| [cuts[i], if i + 1 < cuts.len() { cuts[i + 1] } else { cuts[0] + TAU }])
+            .filter(|&[a, b]| b - a > 1e-6 && visible.contains(point((a + b) * 0.5)))
+            .collect()
+    };
+    if windows.is_empty() {
+        return 0;
+    }
+    let length: f32 = windows.iter().map(|[a, b]| b - a).sum();
+    let step = sagitta_step.max(length / (MAX_RING_SAMPLES - windows.len()) as f32);
+    let mut budget = MAX_RING_SAMPLES - windows.len();
+    let paths: Vec<Vec<Pos2>> = windows
+        .iter()
+        .enumerate()
+        .map(|(index, &[a, b])| {
+            let reserve = windows.len() - index - 1;
+            let pieces = (((b - a) / step).ceil() as usize).clamp(1, (budget - reserve).max(1));
+            budget = budget.saturating_sub(pieces);
+            (0..=pieces).map(|i| point(a + (b - a) * i as f32 / pieces as f32)).collect()
+        })
+        .collect();
+    hatched_stroke_paths(p, &paths, width, color)
+}
+
 /// Collect clipped 45° diagonal hatch strokes filling the interior of `points` minus `holes`.
 /// Strictly bounded by [`MAX_HATCH_STROKES_PER_PRIMITIVE`].
 pub fn polygon_hatch_strokes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, mut emit: impl FnMut([Pos2; 2])) -> usize {
@@ -956,5 +1064,66 @@ mod tests {
         output.textures_delta.clear();
         assert_eq!(offscreen, 0, "an off-screen piece emits no hatch stroke");
         assert!(!output.shapes.iter().any(|shape| matches!(shape.shape, Shape::Mesh(_))), "an off-screen piece paints no fill");
+    }
+    /// A hatched ring is one bounded primitive whether it is wholly on screen (an annulus with
+    /// both edges outlined), cut by the clip (only its visible pieces are sampled) or thin, and
+    /// emits nothing when the clip misses it or lies wholly inside its hole.
+    #[test]
+    fn hatched_ring_is_bounded_and_clipped_in_every_case() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0, 800.0));
+        let ink = Color32::from_rgb(220, 80, 60);
+        let paint = |center: Pos2, radius: f32, width: f32| {
+            let mut emitted = usize::MAX;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                emitted = hatched_ring(&ui.painter().with_clip_rect(clip), center, radius, width, ink);
+            });
+            output.textures_delta.clear();
+            (emitted, output.shapes)
+        };
+        let hatches = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, Shape::LineSegment { stroke, .. } if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.01))
+                .count()
+        };
+        // Wholly visible and wide: one annulus fill, both edges outlined, stripes inside the band.
+        let (emitted, shapes) = paint(pos2(600.0, 400.0), 200.0, 30.0);
+        assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&emitted));
+        assert_eq!(hatches(&shapes), emitted);
+        assert_eq!(shapes.iter().filter(|shape| matches!(shape.shape, Shape::Mesh(_))).count(), 1);
+        assert_eq!(shapes.iter().filter(|shape| matches!(shape.shape, Shape::Circle(_))).count(), 2);
+        for shape in &shapes {
+            if let Shape::LineSegment { points, stroke } = &shape.shape
+                && (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.01
+            {
+                let middle = points[0].lerp(points[1], 0.5).distance(pos2(600.0, 400.0));
+                assert!((184.0..=216.0).contains(&middle), "a stripe stays in the band, not the hole: {middle}");
+            }
+        }
+        // Huge, cut by the clip, wide or thin: sampled pieces, shared stroke bound, all bands bounded.
+        for width in [1.5_f32, 60.0] {
+            let (emitted, shapes) = paint(pos2(600.0, 100_400.0), 100_000.0, width);
+            assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&emitted), "width={width} emitted {emitted}");
+            assert_eq!(hatches(&shapes), emitted, "width={width}");
+            // Thin pieces are centerlines of their samples; wide ones are band outlines (two sides
+            // plus two caps of CAP_STEPS - 1 points each, at most 8 pieces).
+            let points: usize = shapes.iter().map(|shape| if let Shape::Path(path) = &shape.shape { path.points.len() } else { 0 }).sum();
+            assert!((1..=2 * MAX_RING_SAMPLES + 16 * CAP_STEPS).contains(&points), "width={width} painted {points} path points");
+        }
+        // Thin and wholly visible: one centerline with ticks.
+        let (emitted, shapes) = paint(pos2(600.0, 400.0), 200.0, 1.5);
+        assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&emitted));
+        assert_eq!(hatches(&shapes), emitted);
+        // Off screen, and a clip wholly inside the hole: nothing at all.
+        for (center, radius) in [(pos2(5000.0, 5000.0), 100.0), (pos2(600.0, 400.0), 50_000.0)] {
+            let (emitted, shapes) = paint(center, radius, 30.0);
+            assert_eq!(emitted, 0);
+            let painted = shapes
+                .iter()
+                .filter(|shape| matches!(shape.shape, Shape::Mesh(_) | Shape::Circle(_) | Shape::Path(_) | Shape::LineSegment { .. }))
+                .count();
+            assert_eq!(painted, 0, "radius={radius}");
+        }
     }
 }

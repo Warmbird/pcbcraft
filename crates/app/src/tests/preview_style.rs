@@ -303,6 +303,87 @@ fn pcb_drawing_edit_move_preserves_legacy_color_when_off_and_hatches_when_on() {
     assert_eq!(count_segments_with_color(&h, lightened_accent), 0);
 }
 
+/// A full-circle board drawing (two antipodal arcs) keeps main's solid selection ring when it
+/// is placed, and under a paste preview paints exactly that ring with the preference OFF and a
+/// hatched ring in its layer color with the preference ON.
+#[test]
+fn pcb_circle_drawing_paste_preview_hatches_only_when_enabled() {
+    let mut h = routable_board();
+    h.state_mut().views.active.camera.set_zoom(2.0);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    h.run();
+    let silk_layer = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen)
+        .expect("silkscreen layer")
+        .id;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({
+            "layer":silk_layer,
+            "points":[{"x_nm":-3_000_000,"y_nm":0},{"x_nm":3_000_000,"y_nm":0}],
+            "arcs":[
+                {"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"},
+                {"edge":1,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}
+            ],
+            "closed":true,
+            "stroke_nm":150_000,
+            "expected_revision":revision
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let circle = h.state().session.project().unwrap().boards().next().unwrap().drawings()[0].clone();
+    assert!(pcbcraft_engine::board::circular_guide::drawing_geometry(&circle).is_some(), "the drawing is a full circle");
+
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let accent = pcbcraft_chrome::canvas_scheme::active().selection;
+    let accent_rings = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Circle(ring) if ring.stroke.color == accent && ring.radius > 20.))
+            .count()
+    };
+
+    // Placed and selected, preference ON: main's solid accent ring, no hatch.
+    h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+        drawings: std::collections::BTreeSet::from([circle.id]),
+        ..Default::default()
+    });
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    assert_eq!(hatch_strokes_in(&h, canvas, None), 0, "ON: a placed circle stays solid");
+    assert!(accent_rings(&h) >= 1, "ON: a placed selected circle keeps its accent ring");
+
+    // Paste preview with the preference OFF: main's accent ring, no hatch.
+    h.state_mut().preferences.hatch_unconfirmed_previews = false;
+    h.state_mut().duplicate_board_clipboard();
+    h.run();
+    click(&mut h, "Paste");
+    assert!(h.state().views.active.board.clipboard.active(), "the paste preview is armed");
+    h.hover_at(board_at(&h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }));
+    h.run();
+    let off_rings = accent_rings(&h);
+    assert!(off_rings >= 1, "OFF: the pasted circle preview keeps main's accent ring");
+    assert_eq!(hatch_strokes_in(&h, canvas, None), 0, "OFF: the pasted circle preview must not hatch");
+
+    // The same preview with the preference ON: hatched in its layer color, one accent ring fewer.
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    assert!(hatch_strokes_in(&h, canvas, None) >= 4, "ON: the pasted circle preview renders hatched");
+    assert!(accent_rings(&h) < off_rings, "ON: the pasted circle preview no longer paints the solid accent ring");
+}
+
 /// Schematic wire routing keeps already-fixed corners solid and hatches the unconfirmed tail;
 /// schematic symbol placement preview hatches when enabled while placed symbols remain solid.
 #[test]
