@@ -1072,7 +1072,7 @@ mod tests {
         let tool = Tool::Hierarchy { kind: Kind::Label, id: None, offset: Vec2::ZERO, revision: 0, held: false };
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.));
-            paint(ui.painter(), rect, &Camera::default(), &project, Some(&tool), Some(rect.center()), None);
+            paint(ui.painter(), rect, &Camera::default(), &project, Some(&tool), Some(rect.center()), None, false, false);
         });
         output.textures_delta.clear();
         pcbcraft_chrome::theme::apply(&ctx, true);

@@ -1725,6 +1725,7 @@ fn paint_pin_type_labels(
 /// A symbol's Background fill uses the shared symbol-body colour. Lettering anchored on one of
 /// the drawing's Solid fills uses canvas-coloured ink where needed for contrast.
 /// `footprint` draws the selection box in the canvas scheme's selection colour.
+#[allow(clippy::too_many_arguments)]
 fn paint(
     painter: &egui::Painter,
     primitive: &Primitive,

@@ -228,13 +228,13 @@ distinguish geometry across three states in PCB Layout, the Schematic Editor,
 and the Footprint and Symbol Editors:
 
 - **Solid (unchanged):** already-placed geometry, including already-fixed
-  segments and vertices of an in-progress track route, multi-vertex drawing, or
-  wire polyline.
+  segments and vertices of an in-progress track route, multi-vertex drawing,
+  wire or bus polyline.
 - **Hatched:** unconfirmed preview geometry that will be placed on the next
   click (active track route sections, previewed vias, unconfirmed board
   drawings/outlines/zones, footprint placement/move/paste/drag and shove
-  previews, schematic wire/label/sheet/symbol/clipboard previews, and
-  footprint/symbol editor drawing and placement previews).
+  previews, schematic wire/bus/bus entry/label/sheet/symbol/clipboard and
+  move previews, and footprint/symbol editor drawing and placement previews).
 - **Dimmed:** unhatched low-opacity preview for trailing geometry excluded from
   the immediate click (such as sections 2+ and trailing vias while holding
   **Shift** or hovering **Place next section** during track routing).
