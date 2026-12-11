@@ -6,7 +6,7 @@ use crate::{
     schematic_canvas::{Camera, Click, Tool},
 };
 use egui::{Key, Modifiers, Pos2, Rect, Response, Stroke, Ui};
-use pcbcraft_chrome::{Tokens, theme};
+use pcbcraft_chrome::{Tokens, preview_style, theme};
 use pcbcraft_engine::{
     Project,
     buses::{self as engine, Direction},
@@ -141,8 +141,21 @@ fn extend_capped(points: &mut Vec<Point>, at: Point) -> bool {
 }
 
 /// Paint buses heavy, entries as plain diagonal strokes, open bus and entry ends as small
-/// squares, a moved item at its pointer offset and the active tool's preview.
-pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: Option<Item>) {
+/// squares, a moved item at its pointer offset and the active tool's preview. With `hatch`
+/// (the hatched-preview preference), what the next click or release places is hatched: the leg
+/// from the last fixed bus point to the pointer, the entry under the pointer and a moved item,
+/// while the bus points already clicked stay solid in the placed bus colour.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint(
+    ui: &Ui,
+    rect: Rect,
+    camera: &Camera,
+    project: &Project,
+    tool: Option<&Tool>,
+    pointer: Option<Point>,
+    selected: Option<Item>,
+    hatch: bool,
+) {
     let drawing = matches!(tool, Some(Tool::Bus { .. } | Tool::BusEntry { .. }));
     if project.buses().is_empty() && project.bus_entries().is_empty() && !drawing {
         return;
@@ -158,15 +171,24 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
         _ => point,
     };
     let color = |item: Item| if selected == Some(item) { tokens.accent } else { tokens.schematic_wire };
+    let moved = |item: Item| hatch && pointer.is_some() && matches!(tool, Some(Tool::BusMove { item: moving, .. }) if *moving == item);
     for bus in project.buses() {
         let item = Item::Bus(bus.id);
-        let points = bus.points.iter().map(|&p| screen(shift(item, p))).collect();
-        painter.add(egui::Shape::line(points, Stroke::new(heavy, color(item))));
+        let points: Vec<_> = bus.points.iter().map(|&p| screen(shift(item, p))).collect();
+        if moved(item) {
+            preview_style::hatched_polyline(&painter, &points, false, heavy, color(item));
+        } else {
+            painter.add(egui::Shape::line(points, Stroke::new(heavy, color(item))));
+        }
     }
     for entry in project.bus_entries() {
         let item = Item::Entry(entry.id);
-        let (a, b) = (shift(item, entry.at), shift(item, entry.wire_end()));
-        painter.line_segment([screen(a), screen(b)], Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color(item)));
+        let ends = [screen(shift(item, entry.at)), screen(shift(item, entry.wire_end()))];
+        if moved(item) {
+            preview_style::hatched_segment(&painter, ends, theme::SCHEMATIC_SYMBOL_STROKE, color(item));
+        } else {
+            painter.line_segment(ends, Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color(item)));
+        }
     }
     if tool.is_none() {
         let half = theme::SCHEMATIC_DANGLING_HALF_SIZE;
@@ -176,10 +198,23 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
         }
     }
     match (tool, pointer) {
+        (Some(Tool::Bus { points, .. }), Some(to)) if !points.is_empty() && hatch => {
+            // The points already clicked are solid; the leg the next click adds is hatched.
+            if points.len() >= 2 {
+                painter.add(egui::Shape::line(points.iter().copied().map(screen).collect(), Stroke::new(heavy, tokens.schematic_wire)));
+            }
+            let mut tail = points[points.len() - 1..].to_vec();
+            extend(&mut tail, to);
+            let tail: Vec<_> = tail.into_iter().map(screen).collect();
+            preview_style::hatched_polyline(&painter, &tail, false, heavy, tokens.accent);
+        }
         (Some(Tool::Bus { points, .. }), Some(to)) if !points.is_empty() => {
             let mut chain = points.clone();
             extend(&mut chain, to);
             painter.add(egui::Shape::line(chain.into_iter().map(screen).collect(), Stroke::new(heavy, tokens.accent)));
+        }
+        (Some(Tool::BusEntry { direction, .. }), Some(at)) if hatch => {
+            preview_style::hatched_segment(&painter, [screen(at), screen(entry_end(at, *direction))], theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent);
         }
         (Some(Tool::BusEntry { direction, .. }), Some(at)) => {
             painter.line_segment([screen(at), screen(entry_end(at, *direction))], Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent));
@@ -516,5 +551,60 @@ mod tests {
         assert_eq!(nearest(Some((0.0, entry)), Some((4.0, bus))), Some(entry));
         assert_eq!(nearest(None, Some((4.0, bus))), Some(bus));
         assert_eq!(nearest(None, None), None);
+    }
+
+    /// With hatched previews on, the bus points already clicked stay solid in the placed bus
+    /// colour and only the leg the next click adds is hatched; off, the draft keeps its single
+    /// accent line with no hatching.
+    #[test]
+    fn bus_draft_hatches_only_the_unconfirmed_leg_when_enabled() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let project = session.snapshot().unwrap();
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let camera = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let step = 8 * pcbcraft_engine::schematic::GRID_NM;
+        let p = |x, y| Point { x_nm: x * step, y_nm: y * step };
+        let tool = Tool::Bus { revision: session.revision(), points: vec![p(-2, 0), p(-1, 0)] };
+        let render = |hatch: bool| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint(ui, rect, &camera, &project, Some(&tool), Some(p(1, 0)), None, hatch);
+            });
+            output.textures_delta.clear();
+            output.shapes.into_iter().map(|clipped| clipped.shape).collect::<Vec<_>>()
+        };
+        let tokens = Tokens::drawing();
+        assert_ne!(tokens.accent, tokens.schematic_wire);
+        let hatches = |shapes: &[egui::Shape]| -> Vec<Pos2> {
+            shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == tokens.accent && (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() < 0.01 =>
+                    {
+                        Some(points[0].lerp(points[1], 0.5))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let has_path = |shapes: &[egui::Shape], color| {
+            shapes.iter().any(|shape| matches!(shape, egui::Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(color)))
+        };
+        let fixed_end = camera.screen(p(-1, 0), rect);
+        assert!(camera.screen(p(1, 0), rect).x - fixed_end.x > 20.0, "the unconfirmed leg must be long enough to hatch");
+
+        let off = render(false);
+        assert!(hatches(&off).is_empty(), "off: the bus draft is not hatched");
+        assert!(has_path(&off, tokens.accent), "off: the bus draft keeps its accent line");
+        assert!(!has_path(&off, tokens.schematic_wire), "off: no solid placed-colour leg is added");
+
+        let on = render(true);
+        let strokes = hatches(&on);
+        assert!(!strokes.is_empty(), "on: the leg the next click adds is hatched");
+        assert!(strokes.iter().all(|mid| mid.x >= fixed_end.x - 4.0), "on: the clicked bus points are never hatched");
+        assert!(has_path(&on, tokens.schematic_wire), "on: the clicked bus points stay solid in the placed bus colour");
     }
 }

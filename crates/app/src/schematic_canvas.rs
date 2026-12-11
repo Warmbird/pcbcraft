@@ -568,7 +568,7 @@ pub(crate) fn show(
         &preview_wires,
     );
     let bus_pointer = response.hover_pos().or_else(|| response.interact_pointer_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect));
-    crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus);
+    crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus, display.hatch_unconfirmed_previews);
     if group_preview.is_some()
         && let Some(target) = reshape_target
         && !matches!(target, Anchor::Free(_))
