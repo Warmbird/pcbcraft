@@ -246,12 +246,19 @@ fn ratsnest_class_settings_hide_color_and_round_trip_in_view_state() {
     assert_eq!(settings.colors_hex().get(&a.to_string()).map(String::as_str), Some("#FF0000"));
 
     // Deterministic multi-class tie-break by (name, id).
-    settings.set_color(b, Some([0x00, 0x00, 0xFF])).unwrap();
-    let mut catalog = pcbcraft_engine::net_classes::Catalog::default();
-    catalog.definitions.push(pcbcraft_engine::net_classes::Definition { id: a, name: "Power".into(), rules: Default::default() });
-    catalog.definitions.push(pcbcraft_engine::net_classes::Definition { id: b, name: "Analog".into(), rules: Default::default() });
-    assert_eq!(settings.color(&[a, b], &catalog), Some(egui::Color32::from_rgb(0x00, 0x00, 0xFF)), "Analog sorts before Power");
-    assert_eq!(settings.color(&[b, a], &catalog), Some(egui::Color32::from_rgb(0x00, 0x00, 0xFF)));
+    let mut class_session = session();
+    let rev = class_session.revision();
+    class_session.apply(pcbcraft_engine::net_classes::CREATE, &json!({"name": "Power", "rules": {}, "expected_revision": rev})).unwrap();
+    let rev = class_session.revision();
+    class_session.apply(pcbcraft_engine::net_classes::CREATE, &json!({"name": "Analog", "rules": {}, "expected_revision": rev})).unwrap();
+    let catalog = class_session.project().unwrap().net_classes();
+    let power_id = catalog.definitions.iter().find(|d| d.name == "Power").unwrap().id;
+    let analog_id = catalog.definitions.iter().find(|d| d.name == "Analog").unwrap().id;
+    let mut multi = RatsnestClasses::default();
+    multi.set_color(power_id, Some([0xFF, 0x00, 0x00])).unwrap();
+    multi.set_color(analog_id, Some([0x00, 0x00, 0xFF])).unwrap();
+    assert_eq!(multi.color(&[power_id, analog_id], catalog), Some(egui::Color32::from_rgb(0x00, 0x00, 0xFF)), "Analog sorts before Power");
+    assert_eq!(multi.color(&[analog_id, power_id], catalog), Some(egui::Color32::from_rgb(0x00, 0x00, 0xFF)));
 
     // Hide/show/only/all preserve configured colors.
     settings.apply(RatsnestClassChange::Hide(b)).unwrap();

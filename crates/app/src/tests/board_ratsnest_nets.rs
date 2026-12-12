@@ -616,7 +616,7 @@ fn net_class_ratsnest_color_visibility_ui_commands_and_persistence() {
 
     // Inspect editor reports both class visibility and class colours, and project is untouched.
     let view_id = h.state().views.active.id().0;
-    let inspected = h.state().inspect_editor();
+    let inspected = crate::window_commands::inspect_editor(h.state());
     let view_entry = inspected["views"].as_array().unwrap().iter().find(|v| v["id"] == view_id).unwrap();
     assert_eq!(
         view_entry["board"]["ratsnest_classes"],
@@ -641,7 +641,7 @@ fn net_class_ratsnest_color_visibility_ui_commands_and_persistence() {
     assert!(!reopened.state().files.dirty(&reopened.state().session));
 
     // Live window commands: show all clears visibility while keeping class colour; null resets colour.
-    let ctx = reopened.ctx().clone();
+    let ctx = reopened.ctx.clone();
     let reopened_view = reopened.state().views.active.id().0;
     assert!(
         reopened
@@ -713,7 +713,6 @@ fn five_pad_cross_mst_paints_four_airwires_and_live_routing_updates_count() {
     // 5 unjoined pads -> 4 MST airwires painted on canvas.
     assert_eq!(airwires(&h).len(), 4);
 
-    // Route the Center -> North link through production track command -> 3 airwires remain.
     let (front, center, north) = {
         let project = h.state().session.project().unwrap();
         let board = project.board_view(project.board_target().unwrap()).unwrap();
@@ -727,6 +726,35 @@ fn five_pad_cross_mst_paints_four_airwires_and_live_routing_updates_count() {
         let pad_pos = |idx: usize| fps[idx].pads.iter().find(|p| p.number == "2").unwrap().center;
         (front, pad_pos(0), pad_pos(1))
     };
+
+    // Start an uncommitted interactive route from Center and hover over North: the live MST
+    // preview merges the two islands and drops rendered airwires from 4 to 3 BEFORE commit!
+    let canvas_rect = h.get_by_label("PCB canvas").rect();
+    let to_screen = |h: &Harness<'_, PcbApp>, pt: Point| h.state().views.active.camera.screen(pt, canvas_rect);
+    let rev_before_draft = h.state().session.revision();
+    h.key_press(Key::X);
+    h.run();
+    let center_px = to_screen(&h, center);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: center_px,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    h.run();
+    assert!(h.state().views.active.board.tracks.routing(), "route draft started on center pad");
+    let north_px = to_screen(&h, north);
+    h.hover_at(north_px);
+    h.run_steps(60);
+    assert_eq!(h.state().session.revision(), rev_before_draft, "route preview has not committed");
+    assert_eq!(airwires(&h).len(), 3, "live routing preview to North pad drops rendered MST airwires from 4 to 3");
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(airwires(&h).len(), 4, "cancelling route draft restores all 4 MST airwires");
+
+    // Route the Center -> North link through production track command -> 3 airwires remain.
     let rev = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::board::track::ADD_TRACKS,
