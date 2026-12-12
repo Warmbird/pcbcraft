@@ -8709,6 +8709,9 @@
                   "none"
                 ]
               },
+              "mask_opening": {
+                "type": "boolean"
+              },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
@@ -9547,6 +9550,9 @@
                   "solid",
                   "none"
                 ]
+              },
+              "mask_opening": {
+                "type": "boolean"
               },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
@@ -16443,6 +16449,9 @@
                   "solid",
                   "none"
                 ]
+              },
+              "mask_opening": {
+                "type": "boolean"
               },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
@@ -26030,6 +26039,9 @@
                   "solid",
                   "none"
                 ]
+              },
+              "mask_opening": {
+                "type": "boolean"
               },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,

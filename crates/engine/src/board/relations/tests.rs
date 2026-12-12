@@ -2038,6 +2038,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(options.remove("min_width_nm").is_some());
                 let limit = json!({"type": "integer", "minimum": 0, "maximum": board::zones::MAX_ISLAND_AREA_NM2});
                 assert_eq!(options.remove("min_unconnected_island_area_nm2"), Some(limit), "{name}");
+                assert_eq!(options.remove("mask_opening"), Some(json!({"type": "boolean"})), "{name}");
                 let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":crate::non_nil_uuid_schema()});
                 assert_eq!(props.remove("layers"), Some(layers), "{name}");
                 let params = now["params"].as_object_mut().unwrap();

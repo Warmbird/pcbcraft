@@ -414,10 +414,11 @@ fn zone_mask_opening_round_trips_in_format_89_and_omits_when_off() {
     assert!(reopened.board.zones[0].options.mask_opening);
 
     // Format 89 coexists with format 88 solder mask rules.
+    let board_id = s.project().unwrap().board_target().unwrap().board;
     apply(
         &mut s,
         crate::SET_RULES,
-        json!({"rules":crate::board::rules::Values::default(),"solder_mask":{"min_mask_sliver_nm":100_000}}),
+        json!({"board":board_id,"rules":crate::board::rules::Values::default(),"solder_mask":{"min_mask_sliver_nm":100_000}}),
     );
     let with_rule = documents(&s);
     assert_eq!(board_format(&with_rule), ZONE_MASK_OPENING_BOARD_FORMAT);
@@ -439,6 +440,6 @@ fn zone_mask_opening_round_trips_in_format_89_and_omits_when_off() {
     // Turning mask_opening off steps back to format 88 (for the rule); clearing the rule restores plain bytes.
     apply(&mut s, SET_ZONE, json!({"zone":zone.id,"options":zone.options}));
     assert_eq!(board_format(&documents(&s)), MASK_RULE_BOARD_FORMAT);
-    apply(&mut s, crate::SET_RULES, json!({"rules":crate::board::rules::Values::default(),"solder_mask":{}}));
+    apply(&mut s, crate::SET_RULES, json!({"board":board_id,"rules":crate::board::rules::Values::default(),"solder_mask":{}}));
     assert_eq!(documents(&s), plain);
 }

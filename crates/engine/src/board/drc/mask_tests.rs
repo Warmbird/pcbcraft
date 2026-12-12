@@ -256,7 +256,7 @@ fn saved_mask_rule_round_trips_and_unset_keeps_bytes() {
     let start = plain_text.find("pcbcraft-board/").unwrap();
     let end = start + plain_text[start..].find('"').unwrap();
     relabelled.insert(path.clone(), format!("{}pcbcraft-board/88{}", &plain_text[..start], &plain_text[end..]).into_bytes());
-    assert!(decode_documents(&relabelled).unwrap_err().contains("that format requires one"));
+    assert!(decode_documents(&relabelled).unwrap_err().contains("requires one"));
     for mask in ["\"solder_mask\":{}", "\"solder_mask\":null", "\"solder_mask\":{\"min_mask_sliver_nm\":-5}"] {
         let mut documents = saved.clone();
         documents.insert(path.clone(), text.replace(authored, mask).into_bytes());
@@ -495,9 +495,10 @@ fn zone_mask_opening_drives_silkscreen_and_sliver_drc_on_both_paths() {
     for x in [0, 25_400_000] {
         s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
+    let symbols: Vec<String> = s.project().unwrap().symbols().map(|symbol| symbol.id()).collect();
     s.apply(
         crate::CONNECT_PINS,
-        &json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":s.revision()}),
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
     )
     .unwrap();
     let layers = view(&s).layers();

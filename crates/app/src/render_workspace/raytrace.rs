@@ -636,7 +636,7 @@ mod tests {
             .iter()
             .position(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front))
             .unwrap();
-        let hidden_copper = u128::MAX & !scene::layer_bit(outer);
+        let hidden_copper = !scene::layer_bit(outer);
         let mut preview = super::super::gpu::PreviewCache::new(&after_snapshot, after_board, after_rev).unwrap();
         let (_, opened_no_copper) =
             preview.scene(after_board, base_request(after_board.target, after_rev, after_gen, hidden_copper), Some(&after_fill), &colors).unwrap();
