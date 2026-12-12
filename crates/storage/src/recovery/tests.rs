@@ -130,25 +130,65 @@ fn ten_edits_survive_a_kill() {
     assert!(saved_files.keys().all(|path| !path.to_string_lossy().contains("kill-test")));
 }
 
-/// A variant's field override is recorded and recovered with the project: the committed
-/// override, Base renames made after it and a timed snapshot are all recovered, and the
-/// recovered documents equal what Save writes, override included.
+/// A variant's field overrides and pinned substitution are recorded and recovered with the
+/// project: the committed overrides and substitution, Base renames made after them and a timed
+/// snapshot are all recovered, the recovered documents equal what Save writes (including the
+/// substitute's pinned part record), and a session without the source library inspects and exports
+/// the recovered variant offline.
 #[test]
 fn base_edits_are_recovered_while_a_variant_holds_an_override() {
-    use pcbcraft_engine::{CREATE_VARIANT, SET_SYMBOL_FIELDS, SET_VARIANT_OVERRIDES, persistence::encode_documents};
+    use pcbcraft_engine::{
+        BOM, CREATE_VARIANT, INSPECT_VARIANTS, SET_SYMBOL_FIELDS, SET_VARIANT_OVERRIDES, SET_VARIANT_SUBSTITUTION, library::sources,
+        part_instances::PLACE_PART, persistence::encode_documents,
+    };
     let dir = tempfile::tempdir().unwrap();
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
-    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let base_part = include_str!("../../../../examples/native-parts/parts/resistor.json");
+    let mut alt_part: Value = serde_json::from_str(base_part).unwrap();
+    alt_part["id"] = json!("resistor-alt");
+    alt_part["name"] = json!("Resistor resistor-alt");
+    let documents: BTreeMap<String, String> = [
+        ("library.json", include_str!("../../../../examples/native-parts/library.json").to_owned()),
+        ("symbols/resistor.json", include_str!("../../../../examples/native-parts/symbols/resistor.json").to_owned()),
+        ("footprints/resistor-0603.json", include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").to_owned()),
+        ("categories/resistor.json", include_str!("../../../../examples/native-parts/categories/resistor.json").to_owned()),
+        ("parts/resistor.json", base_part.to_owned()),
+        ("parts/resistor-alt.json", alt_part.to_string()),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path.into(), text))
+    .collect();
+    session.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+    let digest = |session: &mut Session, id: &str| {
+        let part = session.execute(sources::RESOLVE_PART, &json!({"library":"parts-demo","definition":id,"definition_revision":1})).unwrap();
+        part["digest"].as_str().unwrap().to_owned()
+    };
+    let base_digest = digest(&mut session, "resistor");
+    let alt_digest = digest(&mut session, "resistor-alt");
+    let place = json!({
+        "library": "parts-demo",
+        "definition": "resistor",
+        "definition_revision": 1,
+        "definition_digest": base_digest,
+        "x_nm": 0,
+        "y_nm": 0,
+        "expected_revision": session.revision(),
+    });
+    session.apply(PLACE_PART, &place).unwrap();
     let symbol = last_symbol(&session);
     let component = session.project().unwrap().components().next().unwrap().id();
     let recorder = Arc::new(JournalRecorder::start(dir.path().to_owned(), "entry".to_owned()).unwrap());
     session.observe_edits(Some(recorder.clone()));
     let variant = "11111111-0000-4000-8000-000000000001";
     session.apply(CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":session.revision()})).unwrap();
-    let overrides = json!({"variant":variant,"overrides":{component.clone():{"description":"Lite build"}},"expected_revision":session.revision()});
+    let fields = json!({"value":"1 kOhm","description":"Lite build"});
+    let overrides = json!({"variant":variant,"overrides":{component.clone():fields},"expected_revision":session.revision()});
     session.apply(SET_VARIANT_OVERRIDES, &overrides).unwrap();
-    assert!(encode_documents(session.snapshot().unwrap()).is_ok(), "Save keeps the override");
+    let substitute = json!({"library":"parts-demo","definition":"resistor-alt","definition_revision":1,"definition_digest":alt_digest});
+    let params = json!({"variant":variant,"component":component,"substitute":substitute,"expected_revision":session.revision()});
+    session.apply(SET_VARIANT_SUBSTITUTION, &params).unwrap();
+    assert!(encode_documents(session.snapshot().unwrap()).is_ok(), "Save keeps the override and substitution");
     session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R7","expected_revision":session.revision()})).unwrap();
     recorder.sync().unwrap();
     assert_eq!(recorder.fault(), None);
@@ -161,14 +201,24 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
     session.observe_edits(None);
     Arc::try_unwrap(recorder).unwrap().finish().unwrap();
 
+    let expected_variants = session.execute(INSPECT_VARIANTS, &json!({})).unwrap();
+    let expected_bom = session.execute(BOM, &json!({"variant":variant})).unwrap();
     let recovered = recover(dir.path(), "entry").unwrap();
     assert_eq!(recovered.stop, None);
     assert_eq!(recovered.documents, encode_documents(session.snapshot().unwrap()).unwrap());
+    assert!(recovered.documents.contains_key("library/parts/parts-demo/resistor-alt.r1.json"));
     assert_eq!(recovered.project.components().next().unwrap().reference(), "R8");
     let variants = recovered.project.assembly_variants();
     assert_eq!((variants.len(), variants[0].name.as_str()), (1, "Lite"));
-    assert_eq!(variants[0].overrides, session.project().unwrap().assembly_variants()[0].overrides, "the override is recovered");
+    assert_eq!(variants[0].overrides, session.project().unwrap().assembly_variants()[0].overrides, "the overrides are recovered");
     assert_eq!(variants[0].overrides.len(), 1);
+    assert_eq!(variants[0].substitutions, session.project().unwrap().assembly_variants()[0].substitutions, "the substitution is recovered");
+    assert_eq!(variants[0].substitutions.len(), 1);
+
+    let mut reopened = Session::default();
+    reopened.open_snapshot(recovered.project);
+    assert_eq!(reopened.execute(INSPECT_VARIANTS, &json!({})).unwrap(), expected_variants);
+    assert_eq!(reopened.execute(BOM, &json!({"variant":variant})).unwrap(), expected_bom);
 }
 
 /// Tokenized board setup Apply recovers its document changes without recording spent authority.
