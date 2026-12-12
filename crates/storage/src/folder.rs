@@ -982,7 +982,8 @@ mod tests {
         assert_eq!(load(&root).unwrap(), authored);
         assert_eq!(preview(&root).unwrap(), authored);
         let reopened = decode_documents(&load(&root).unwrap()).unwrap();
-        assert_eq!(reopened.simulation_setups, session.project().unwrap().simulation_setups);
+        assert_eq!(reopened.simulation_setup(), session.project().unwrap().simulation_setup());
+        assert!(reopened.simulation_setup().is_some());
 
         let recycled = dir.path().join("recycled");
         trash_archived_folder_with(&root, &authored, |source| fs::rename(source, &recycled).map_err(error)).unwrap();
