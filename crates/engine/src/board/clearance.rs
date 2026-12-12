@@ -197,6 +197,8 @@ pub struct Object {
     pub(crate) net: Option<String>,
     /// An opening is an obstacle but never a conductor or a member of any island.
     pub mechanical: bool,
+    /// Hole center and finished drill diameter when this pad is marked castellated.
+    pub castellated_hole: Option<(Point, i64)>,
     /// Additional spacing requested by this pad's footprint or explicit pad process setting.
     pub(crate) local_clearance_nm: i64,
 }
@@ -802,6 +804,7 @@ mod tie_clearance_tests {
             island,
             net: None,
             mechanical: false,
+            castellated_hole: None,
             local_clearance_nm: 0,
         };
         let items = vec![
@@ -874,6 +877,7 @@ mod tie_clearance_tests {
                 island: 0,
                 net: None,
                 mechanical: false,
+                castellated_hole: None,
                 local_clearance_nm: 0,
             }
         };
@@ -1167,6 +1171,7 @@ impl BoardGeometry {
                 intended_nets: intrinsic[index].map(|net| vec![net]).unwrap_or_else(|| node_nets[index].clone()),
                 net: land.net.clone().or_else(|| names[island].clone()),
                 mechanical: false,
+                castellated_hole: land.castellated_hole,
                 at,
             });
         }
@@ -1181,6 +1186,7 @@ impl BoardGeometry {
                 intended_nets: node_nets[lands.len() + index].clone(),
                 net: names[island].clone(),
                 mechanical: false,
+                castellated_hole: None,
                 local_clearance_nm: 0,
                 at: Point { x_nm: track.start.x_nm / 2 + track.end.x_nm / 2, y_nm: track.start.y_nm / 2 + track.end.y_nm / 2 },
             });
@@ -1198,6 +1204,7 @@ impl BoardGeometry {
                 net: names[island].clone(),
                 at: via.at,
                 mechanical: false,
+                castellated_hole: None,
                 local_clearance_nm: 0,
             });
         }
@@ -1213,6 +1220,7 @@ impl BoardGeometry {
                 net: names[island].clone(),
                 at: geometry.midpoint(),
                 mechanical: false,
+                castellated_hole: None,
                 local_clearance_nm: 0,
             });
         }
@@ -1235,6 +1243,7 @@ impl BoardGeometry {
                             net: None,
                             at: hole.center,
                             mechanical: true,
+                            castellated_hole: None,
                             local_clearance_nm: 0,
                         });
                     };
@@ -1259,6 +1268,7 @@ impl BoardGeometry {
                         net: None,
                         at,
                         mechanical: true,
+                        castellated_hole: None,
                         local_clearance_nm: 0,
                     });
                 }
@@ -1281,6 +1291,7 @@ impl BoardGeometry {
                 island: usize::MAX - 1 - index,
                 net: None,
                 mechanical: false,
+                castellated_hole: None,
                 local_clearance_nm: 0,
             });
         }

@@ -1023,8 +1023,12 @@ impl BoardView<'_> {
         } else {
             None
         };
-        let (plated, non_plated) =
-            if selection.drill() { (self.plated_drill_hits()?, self.non_plated_drill_hits()?) } else { (BTreeMap::new(), BTreeMap::new()) };
+        let (plated, castellated, non_plated) = if selection.drill() {
+            let (plated, castellated) = self.plated_drill_hits()?;
+            (plated, castellated, self.non_plated_drill_hits()?)
+        } else {
+            (BTreeMap::new(), Vec::new(), BTreeMap::new())
+        };
         let frame_id = same_coordinates_id(origin);
         let base = selection.0.map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
         let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
@@ -1248,11 +1252,14 @@ impl BoardView<'_> {
         let span = order.len();
         let drill_chart = DrillChart::new(&plated, &non_plated);
         if selection.drill() {
-            files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
+            files.push(Output {
+                name: format!("{base}-PTH.drl"),
+                contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated, castellated),
+            });
             if !non_plated.is_empty() {
                 files.push(Output {
                     name: format!("{base}-NPTH.drl"),
-                    contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated),
+                    contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated, Vec::new()),
                 });
             }
         }
@@ -1275,9 +1282,10 @@ impl BoardView<'_> {
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
-    /// Group via hits, plated pad drills and finished plated slots by tool diameter.
-    fn plated_drill_hits(self) -> Result<DrillHits, String> {
+    /// Group via hits, plated pad drills and finished plated slots by tool diameter, and collect castellated hole centers.
+    fn plated_drill_hits(self) -> Result<(DrillHits, Vec<Point>), String> {
         let mut holes = DrillHits::new();
+        let mut castellated = Vec::new();
         for via in self.vias() {
             holes.entry(via.drill_nm).or_default().push([via.at; 2]);
         }
@@ -1287,12 +1295,15 @@ impl BoardView<'_> {
                     return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
                 }
                 holes.entry(drill).or_default().push([pad.center; 2]);
+                if pad.castellated {
+                    castellated.push(pad.center);
+                }
             }
             if let Some(slot) = pad.plated_slot {
                 add_routed_opening(&mut holes, slot, "Plated")?;
             }
         }
-        Ok(holes)
+        Ok((holes, castellated))
     }
 
     /// Resolve mechanical openings from the pinned footprint with no copper or pad projection.
@@ -1419,7 +1430,14 @@ fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_m
 /// The header carries X2 file attributes as XNC standard comments (`; #@! `, XNC 2021.11 §4.1):
 /// the generating software, the shared coordinate frame of this export's Gerber layers (Gerber
 /// §5.6.5) and the file function spanning copper layers 1 to `copper_layers` (§5.6.3).
-fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, mut holes: DrillHits) -> String {
+fn drill_file(
+    frame: Frame,
+    same_coordinates: &str,
+    plating: DrillPlating,
+    copper_layers: usize,
+    mut holes: DrillHits,
+    mut castellated: Vec<Point>,
+) -> String {
     let (description, kind, function) = match plating {
         DrillPlating::Plated => ("plated", "PLATED", format!("Plated,1,{copper_layers},PTH")),
         DrillPlating::NonPlated => ("non-plated", "NON_PLATED", format!("NonPlated,1,{copper_layers},NPTH")),
@@ -1428,6 +1446,17 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, coppe
     let _ = writeln!(text, "; #@! TF.GenerationSoftware,PCBcraft,PCBcraft,{}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(text, "; #@! TF.SameCoordinates,{same_coordinates}");
     let _ = writeln!(text, "; #@! TF.FileFunction,{function}");
+    if plating == DrillPlating::Plated && !castellated.is_empty() {
+        castellated.sort_by_key(|point| (point.x_nm, point.y_nm));
+        for point in castellated.into_iter().map(|point| frame.to_output(point)) {
+            let _ = writeln!(
+                text,
+                "; CASTELLATED X{} Y{}",
+                mm(point.x_nm, DRILL_COORDINATE_DECIMALS),
+                mm(point.y_nm, DRILL_COORDINATE_DECIMALS)
+            );
+        }
+    }
     text.push_str("FMAT,2\nMETRIC\n");
     for (index, diameter) in holes.keys().enumerate() {
         let _ = writeln!(text, "T{}C{}", index + 1, mm(*diameter, DRILL_DECIMALS));

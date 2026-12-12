@@ -26,6 +26,7 @@ fn resolved_copper_keeps_the_ring_hole_when_filling_and_checking_island_contacts
         island: 0,
         net: None,
         mechanical: false,
+        castellated_hole: None,
         local_clearance_nm: 0,
     };
     assert_eq!(region(&object.contour, 0).unwrap(), *material);

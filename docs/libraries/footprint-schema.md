@@ -16,10 +16,11 @@ commands that respect this flag. The historical format-15
 placement schema below remains frozen and does not accept this newer field.
 
 Historical board format 15 adds local reference position and print overrides.
-These fields are optional in current boards. New footprint exports and publications use `pcbcraft-footprint/22` for any supported
+These fields are optional in current boards. New footprint exports and publications use `pcbcraft-footprint/23` for any supported
 mix of pads and holes, with or without an [assembly orientation](#assembly-orientation)
-statement, [assembly label](#assembly-label) settings, or
-[courtyard heights and requirements](#courtyard-heights-and-required-courtyards).
+statement, [assembly label](#assembly-label) settings,
+[courtyard heights and requirements](#courtyard-heights-and-required-courtyards), or
+[castellated plated through-hole pads](#castellated-plated-through-hole-pads).
 Published and project-pinned revisions retain their original formats and addresses.
 
 | Document | Format | Machine-readable schema |
@@ -35,7 +36,8 @@ Published and project-pinned revisions retain their original formats and address
 | Historical footprint definition with user-layer artwork and other extended records | `pcbcraft-footprint/14` | [Format 14 schema](../schemas/footprint-v14.schema.json) |
 | Historical format 14 definition with windowed paste openings | `pcbcraft-footprint/15` | [Format 15 schema](../schemas/footprint-v15.schema.json) |
 | Historical footprint definition, including the format 14 records and windowed paste openings, with optional assembly label settings | `pcbcraft-footprint/21` | [Format 21 schema](../schemas/footprint-v21.schema.json) |
-| Current write format for any footprint: format 21 plus optional courtyard height bands and courtyard requirement | `pcbcraft-footprint/22` | [Format 22 schema](../schemas/footprint-v22.schema.json) |
+| Historical footprint definition: format 21 plus optional courtyard height bands and courtyard requirement | `pcbcraft-footprint/22` | [Format 22 schema](../schemas/footprint-v22.schema.json) |
+| Current write format for any footprint: format 22 plus optional castellated plated through-hole pads | `pcbcraft-footprint/23` | [Format 23 schema](../schemas/footprint-v23.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -109,16 +111,16 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `revision` | Integer 1…4,294,967,295 | Immutable content revision |
 | `name`, `license` | Nonempty trimmed strings, at most 200 UTF-8 bytes each | Display name and license declaration |
 | `source` | Required `kind`, `reference`, `locator` strings | Provenance, preserved when pinned |
-| `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole in formats 4 and 6; a non-plated hole or an `artwork` or `silkscreen` entry in format 7; and in formats 14, 21 and 22 any of those or a mechanical slot, outline cutout or segment, rule area, reference image, `layer_artwork` entry or visible field with a layer | Physical lands with optional plated circular or obround holes |
-| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5 through 10, 14, 15, 21 and 22, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
+| `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole in formats 4 and 6; a non-plated hole or an `artwork` or `silkscreen` entry in format 7; and in formats 14, 21, 22 and 23 any of those or a mechanical slot, outline cutout or segment, rule area, reference image, `layer_artwork` entry or visible field with a layer | Physical lands with optional plated circular or obround holes |
+| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5 through 10, 14, 15, 21, 22 and 23, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
 | `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
 | `silkscreen` | Optional 1…64 centerline paths | Physical paths checked against solder-mask openings on the board |
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
-| `orientation` | Optional in formats 7 through 10, 14, 15, 21 and 22; forbidden in earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
-| `assembly_label` | Optional record, formats 21 and 22 only | Assembly label settings; see [Assembly label](#assembly-label) |
-| `courtyard_required` | Optional `true` in format 22 (omitted when false) | Report a footprint with pads but no courtyard |
+| `orientation` | Optional in formats 7 through 10, 14, 15, 21, 22 and 23; forbidden in earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
+| `assembly_label` | Optional record, formats 21, 22 and 23 only | Assembly label settings; see [Assembly label](#assembly-label) |
+| `courtyard_required` | Optional `true` in formats 22 and 23 (omitted when false) | Report a footprint with pads but no courtyard |
 
 Source strings are nonempty, trimmed and free of control characters. Their UTF-8
 byte limits are 64 for `kind`, 2,048 for `reference` and 1,024 for `locator`.
@@ -128,7 +130,7 @@ Pad numbers and mapping identifiers retain their spelling, including `01`.
 They contain 1…8 ASCII letters, digits, `+`, `-` or `_`. The
 [footprint guide](footprint-library.md#definition-and-placement-contract)
 defines the existing land shapes, copper bindings and drill relationships.
-In formats 5 through 10, 14, 15, 21 and 22 a pad may use `plated_slot` in place of `drill_nm`, only with
+In formats 5 through 10, 14, 15, 21, 22 and 23 a pad may use `plated_slot` in place of `drill_nm`, only with
 `copper: "all_copper"`. Its anchor is the pad centre. `width_nm` is the finished
 opening width and `length_nm` is the full end-to-end length, including both
 round caps. Both use the existing footprint dimension bounds and length must be
@@ -439,8 +441,23 @@ openings. An omitted opening closes the derived aperture, and an unspecified
 opening uses the usual pad-derived geometry. PCB Layout uses board-local Pad
 Properties overrides keyed by the placed footprint and pad number. Footprint
 Editor changes define reusable defaults. Several paste openings on one face,
-for a windowed thermal-pad stencil, need format 15, 21 or 22; see
+for a windowed thermal-pad stencil, need format 15, 21, 22 or 23; see
 [windowed paste openings](footprint-schema-v14.md#windowed-paste-openings).
+
+## Castellated plated through-hole pads
+
+Format 23 (`pcbcraft-footprint/23`) adds an optional boolean `castellated` field
+on circular plated through-hole pads (`copper: "all_copper"` with `drill_nm`)
+to mark half-cut edge pads. Set it to `true` or omit it; explicit `false` is
+not valid. Ordinary pads omit the field; footprints without castellated pads
+also write in format 23 as the current write format while existing files retain
+their published format and bytes.
+`castellated: true` is refused on surface pads (`component_side`), plated slots,
+non-plated mechanical holes, and board-local pad overrides. A board override
+cannot remove the designation from a pinned library pad either. Format 23 carries
+castellated pads alongside orientation metadata, assembly label settings,
+courtyard height metadata, per-layer `pad_stack` entries, and format 14/15 records.
+Editable footprint drafts carrying a castellated pad save in `pcbcraft-library-item/14`.
 
 ## Semantic validation
 
@@ -461,10 +478,12 @@ other fields or project state.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
-- An `orientation` statement appears only in footprint formats 7 through 10, 14, 15, 21 and 22, and its
+- An `orientation` statement appears only in footprint formats 7 through 10, 14, 15, 21, 22 and 23, and its
   `pin_1`, when given, names one of the definition's pads.
-- An `assembly_label` record appears only in footprint formats 21 and 22, omits empty
+- An `assembly_label` record appears only in footprint formats 21, 22 and 23, omits empty
   settings, and keeps `stroke_width_nm` at most half `height_nm`.
+- `castellated: true` appears only in footprint format 23 on circular plated
+  through-hole pads (`copper: "all_copper"` with `drill_nm`).
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.
 - Placement IDs and component references resolve in the owning board/project.
@@ -481,7 +500,9 @@ A draft with a per-layer pad stack uses `pcbcraft-library-item/9`, format-14
 extended footprint records use `pcbcraft-library-item/10`, and windowed paste
 openings use `pcbcraft-library-item/11`.
 A courtyard height band or `courtyard_required` moves the draft to
-`pcbcraft-library-item/13`, which also carries every format-11 feature.
+`pcbcraft-library-item/13`, which also carries every format-11 feature, and any
+castellated pad moves the draft to `pcbcraft-library-item/14`, which also carries
+every format-13 feature.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with
 zero pads. Export validates the published definition against the footprint contract.
@@ -492,7 +513,7 @@ the default reference offset and subsequent exports retain its new revision.
 
 ## Compatibility and versioning
 
-Formats 1, 4, 5, 6, 7, 8, 9, 10, 14, 15 and 21 remain readable; pinned copies and bundled library
+Formats 1, 4, 5, 6, 7, 8, 9, 10, 14, 15, 21 and 22 remain readable; pinned copies and bundled library
 definitions keep their published format and bytes. Format 1 accepts surface and
 round plated lands. Format 4 requires a circular non-plated hole and excludes
 plated slots. Format 5 requires at least one plated slot and permits circular
@@ -506,13 +527,15 @@ user-layer artwork and the other extended records, and format 15 is format 14 wi
 one pad. Format 21 carries every format 14 record, optional windowed paste openings,
 polygon geometry, optional per-layer pad stacks, `orientation` and `assembly_label`
 settings. Format 22 adds optional courtyard height bands and `courtyard_required`
-to format 21 in one write format. Only formats 7 through 10, 14, 15, 21 and 22
-accept `orientation`, only formats 21 and 22 accept `assembly_label`, and only
-format 22 accepts courtyard height bands and `courtyard_required`. The exporter
-writes format 22 for every new or forked footprint, upgrading any legacy
+to format 21. Format 23 extends format 22 with optional `castellated: true` on
+circular plated through-hole pads as the sole current write format. Only formats
+7 through 10, 14, 15, 21, 22 and 23 accept `orientation`, only formats 21, 22 and
+23 accept `assembly_label`, only formats 22 and 23 accept courtyard height bands
+and `courtyard_required`, and only format 23 accepts `castellated`. The exporter
+writes format 23 for every new or forked footprint, upgrading any legacy
 opposite-face land into `pad_stack`, even after a slot, non-plated hole, label
-setting or courtyard metadata is removed. New exports require a reader that
-supports format 22.
+setting, courtyard metadata or castellation is removed. New exports require a
+reader that supports format 23.
 
 The `reference_offset` extension follows the existing format-1 optional field
 convention. Earlier binaries reject unknown fields and cannot read definitions
@@ -562,14 +585,14 @@ when it has pads and draws no courtyard. The field is written only when true;
 explicit `false` is rejected.
 
 A definition carrying a courtyard height band or `courtyard_required: true`
-uses `pcbcraft-footprint/22`, which is the current write format and carries
-every format 21 feature alongside optional courtyard height metadata. Earlier
+uses `pcbcraft-footprint/22` or `pcbcraft-footprint/23`. Earlier
 formats (including format 21) refuse courtyard height bands and
-`courtyard_required`. A format 22 footprint without pads needs at least one
+`courtyard_required`. A format 22 or 23 footprint without pads needs at least one
 non-plated hole, artwork, silkscreen path, or extended format-14 content.
-Earlier readers refuse format 22 rather than silently dropping a height.
+Earlier readers refuse formats 22 and 23 rather than silently dropping a height
+or castellation.
 Removing every band and the flag omits those fields while new exports continue
-to write format 22; existing files retain their published format and bytes.
+to write format 23; existing files retain their published format and bytes.
 Clipboard envelopes keep their existing format numbers, because the footprint
 definitions they embed carry their own formats.
 Editable library-item drafts embed primitives rather than definitions, so a

@@ -775,7 +775,7 @@ fn assembly_label_native_codec_round_trips_format_21() {
         downgraded["format"] = json!(format);
         assert_eq!(
             read_saved(&serde_json::to_vec(&downgraded).unwrap()).unwrap_err(),
-            "assembly label settings require footprint format 21 or 22",
+            "assembly label settings require pcbcraft-footprint/21, pcbcraft-footprint/22 or pcbcraft-footprint/23",
             "{format}"
         );
     }
@@ -861,11 +861,18 @@ fn current_format_carries_format_14_records_and_bounds_their_body() {
     assert_eq!(*read_saved(&saved).unwrap(), definition, "format 21 carries a slot and label settings");
 
     definition.format = USER_ARTWORK_FORMAT.into();
-    assert_eq!(write_saved(&definition).unwrap_err(), "assembly label settings require footprint format 21 or 22");
+    assert_eq!(
+        write_saved(&definition).unwrap_err(),
+        "assembly label settings require pcbcraft-footprint/21, pcbcraft-footprint/22 or pcbcraft-footprint/23"
+    );
     definition.assembly_label = None;
     assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 14 still reads without label settings");
     definition.format = ORIENTATION_FORMAT.into();
-    assert!(write_saved(&definition).unwrap_err().contains("require pcbcraft-footprint/14, pcbcraft-footprint/21 or pcbcraft-footprint/22"));
+    assert!(
+        write_saved(&definition)
+            .unwrap_err()
+            .contains("require pcbcraft-footprint/14, pcbcraft-footprint/21, pcbcraft-footprint/22 or pcbcraft-footprint/23")
+    );
 
     definition.format = CURRENT_FORMAT.into();
     definition.layer_artwork.push(Artwork::Shape {
@@ -1790,4 +1797,497 @@ fn reference_preview_warns_without_trimming_the_ink() {
     assert_eq!(paths, printed, "fabrication and the preview retain the same strokes");
     item.reference_offset = Some(Point { x_nm: 0, y_nm: -100_000 });
     assert!(!preview(&item).1, "moving out of the clearance clears the warning");
+}
+
+/// Build a 10-hole module footprint through shared authoring commands: ten 0.8 mm circular
+/// plated through-hole pads on a 1.27 mm pitch along `x = 0`, plus an optional interior SMD
+/// pad to verify that non-castellated sibling pads keep normal outline checks.
+fn castellated_module_item(castellated: bool, extra_pad_x_nm: Option<i64>) -> crate::authoring::Item {
+    module_item_with_lands(castellated, extra_pad_x_nm, None)
+}
+
+fn module_item_with_lands(
+    castellated: bool,
+    extra_pad_x_nm: Option<i64>,
+    first_opposite_land: Option<crate::board::padstack::LandGeometry>,
+) -> crate::authoring::Item {
+    use crate::authoring::{Action, Item, Kind, Primitive};
+    let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    editor.execute(editor.revision(), Action::Delete { objects: vec![1, 2] }).unwrap();
+    for index in 0..10_i64 {
+        let pad = RectPad {
+            number: (index + 1).to_string(),
+            center: Point { x_nm: 0, y_nm: (index + 1) * 1_270_000 },
+            width_nm: 1_500_000,
+            height_nm: 1_500_000,
+            rotation: 0,
+            shape: PadShape::Circle,
+            copper: CopperBinding::AllCopper,
+            corner_radius_nm: 0,
+            drill_nm: Some(800_000),
+            plated_slot: None,
+            machining: Vec::new(),
+            opposite_copper: if index == 0 { first_opposite_land.clone() } else { None },
+            pad_stack: None,
+            process: None,
+            castellated,
+        };
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+    }
+    if let Some(x_nm) = extra_pad_x_nm {
+        let pad = RectPad {
+            number: "11".into(),
+            center: Point { x_nm, y_nm: 6_000_000 },
+            width_nm: 800_000,
+            height_nm: 800_000,
+            rotation: 0,
+            shape: PadShape::Rectangle,
+            copper: CopperBinding::ComponentSide,
+            corner_radius_nm: 0,
+            drill_nm: None,
+            plated_slot: None,
+            machining: Vec::new(),
+            opposite_copper: None,
+            pad_stack: None,
+            process: None,
+            castellated: false,
+        };
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+    }
+    editor.snapshot().as_ref().clone()
+}
+
+/// Place a footprint built through shared commands onto a configured board with a closed
+/// 20 mm x 20 mm rectangular outline whose left edge lies on `x = 0`.
+fn place_castellated_board(item: &crate::authoring::Item, x_nm: i64) -> Session {
+    place_castellated_board_at(item, x_nm, 0)
+}
+
+fn place_castellated_board_at(item: &crate::authoring::Item, x_nm: i64, y_nm: i64) -> Session {
+    let definition = item.footprint().unwrap();
+    let mut s = session();
+    let manifest =
+        json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Castellated module fixture","license":definition.license})
+            .to_string();
+    let native = item.export_native().unwrap().to_string();
+    s.execute("library.load_source", &json!({"source":"castellated-fixture","documents":{"library.json":manifest,"footprints/module.json":native}}))
+        .unwrap();
+    symbol(&mut s, "resistor");
+    let component = s.project().unwrap().components().next().unwrap().id();
+    let unused: Vec<_> = definition.pads.iter().skip(2).map(|pad| &pad.number).collect();
+    s.apply(
+        crate::ASSIGN_FOOTPRINT,
+        &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"unconnected_pads":unused,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x_nm,"y_nm":y_nm,"expected_revision":s.revision()})).unwrap();
+    let project = s.project().unwrap();
+    let outline_layer = project
+        .board_view(project.board_target().unwrap())
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer": outline_layer,
+            "closed": true,
+            "points": [
+                {"x_nm": 0, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 20_000_000},
+                {"x_nm": 0, "y_nm": 20_000_000}
+            ],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    s
+}
+
+/// Done test: a module footprint with 10 castellated 0.8 mm plated holes on a 1.27 mm pitch
+/// centered on the board outline passes DRC with 0 outline findings and lists all 10
+/// castellated positions in the plated drill file header; the identical unflagged footprint
+/// produces 10 `edge_clearance` findings and 0 castellation header lines.
+#[test]
+fn castellated_module_edge_passes_drc_and_writes_drill_header() {
+    let flagged_item = castellated_module_item(true, None);
+    assert_eq!(flagged_item.format(), "pcbcraft-library-item/14");
+    assert_eq!(flagged_item.export_native().unwrap()["format"], CURRENT_FORMAT);
+
+    let flagged = place_castellated_board(&flagged_item, 0);
+    let sync = flagged.check_design(&json!({})).unwrap();
+    assert_eq!(sync["counts"]["outside_board"].as_u64().unwrap_or(0), 0, "{sync}");
+    assert_eq!(sync["counts"]["edge_clearance"].as_u64().unwrap_or(0), 0, "{sync}");
+    assert_eq!(json!(design_check_job_report(&flagged, &json!({}))), sync);
+
+    let outputs = flagged.export_fabrication(&json!({})).unwrap();
+    let pth = outputs.iter().find(|file| file.name.ends_with("-PTH.drl")).unwrap();
+    let cast_lines: Vec<&str> = pth.contents.lines().filter(|line| line.starts_with("; CASTELLATED ")).collect();
+    assert_eq!(cast_lines.len(), 10, "expected 10 castellated header comments:\n{}", pth.contents);
+    for (index, line) in cast_lines.iter().enumerate() {
+        let y_mm = format!("{:.6}", ((index + 1) as f64) * 1.27);
+        assert_eq!(*line, format!("; CASTELLATED X0.000000 Y-{y_mm}"));
+    }
+    assert!(pth.contents.contains("T1C0.800\n"), "plated 0.8 mm drill tool must remain:\n{}", pth.contents);
+
+    let unflagged_item = castellated_module_item(false, None);
+    assert_eq!(unflagged_item.format(), "pcbcraft-library-item/1");
+    assert_eq!(unflagged_item.export_native().unwrap()["format"], CURRENT_FORMAT);
+
+    let mut pads = flagged_item.footprint().unwrap().pads;
+    for pad in &mut pads {
+        assert!(pad.castellated);
+        pad.castellated = false;
+    }
+    assert_eq!(pads, unflagged_item.footprint().unwrap().pads, "only the markers should differ");
+
+    let unflagged = place_castellated_board(&unflagged_item, 0);
+    let control = unflagged.check_design(&json!({})).unwrap();
+    assert_eq!(control["counts"]["outside_board"].as_u64().unwrap_or(0), 0, "{control}");
+    assert_eq!(control["counts"]["edge_clearance"].as_u64().unwrap_or(0), 10, "{control}");
+    assert_eq!(json!(design_check_job_report(&unflagged, &json!({}))), control);
+
+    let control_outputs = unflagged.export_fabrication(&json!({})).unwrap();
+    let control_pth = control_outputs.iter().find(|file| file.name.ends_with("-PTH.drl")).unwrap();
+    assert!(!control_pth.contents.contains("; CASTELLATED "), "unflagged board must omit castellation header:\n{}", control_pth.contents);
+    let expected_hits: Vec<_> = (1..=10).map(|i| format!("X0.000000Y-{:.6}", f64::from(i) * 1.27)).collect();
+    for file in [pth, control_pth] {
+        let hits: Vec<_> = file.contents.lines().filter(|line| line.starts_with('X')).collect();
+        assert_eq!(hits, expected_hits, "plated drill coordinates in {}", file.name);
+    }
+}
+
+/// Castellated exemption applies only within half the finished drill diameter of a closed
+/// outline edge (our choice) and never exempts non-castellated sibling pads on the same part.
+#[test]
+fn castellated_boundary_distance_and_sibling_pad_rules() {
+    // At exactly drill_nm / 2 (0.4 mm inside the left edge), all 10 castellated holes pass.
+    let at_limit = place_castellated_board(&castellated_module_item(true, Some(5_000_000)), 400_000);
+    let report = at_limit.check_design(&json!({})).unwrap();
+    assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 0, "{report}");
+    assert_eq!(report["counts"]["edge_clearance"].as_u64().unwrap_or(0), 0, "{report}");
+    assert_eq!(json!(design_check_job_report(&at_limit, &json!({}))), report);
+
+    // 1 nm past half the drill diameter (0.400001 mm inside) reports all 10 as not on the edge.
+    // Split pad 1 into two copper groups without adding another physical hole.
+    let opposite =
+        crate::board::padstack::LandGeometry { width_nm: 1_300_000, height_nm: 1_300_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+    let past_limit = place_castellated_board(&module_item_with_lands(true, Some(5_000_000), Some(opposite)), 400_001);
+    let report = past_limit.check_design(&json!({})).unwrap();
+    assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 10, "{report}");
+    assert_eq!(report["counts"]["edge_clearance"].as_u64().unwrap_or(0), 0, "{report}");
+    for violation in report["violations"].as_array().unwrap() {
+        if violation["kind"] == "outside_board" {
+            assert!(violation["message"].as_str().unwrap().contains("not on the board edge"), "{violation}");
+        }
+    }
+    // Force the two copper groups of pad 1 into separate outline batches.
+    let mut job = past_limit.design_check_job(&json!({})).unwrap();
+    assert!((0..2048).any(|_| job.step(1)));
+    assert_eq!(json!(job.take_report().unwrap()), report);
+
+    // Centered on the right edge (x = 20 mm, where half-open ray-casting returns false) also passes.
+    let right_edge = place_castellated_board(&castellated_module_item(true, None), 20_000_000);
+    let report = right_edge.check_design(&json!({})).unwrap();
+    assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 0, "{report}");
+    assert_eq!(report["counts"]["edge_clearance"].as_u64().unwrap_or(0), 0, "{report}");
+    assert_eq!(json!(design_check_job_report(&right_edge, &json!({}))), report);
+
+    // Centered outside the board at x = -drill_nm / 2 (hole spans [-0.8, 0] mm, zero board overlap)
+    // reports all 10 castellated holes as outside the board outline.
+    let tangent_outside = place_castellated_board(&castellated_module_item(true, None), -400_000);
+    let report = tangent_outside.check_design(&json!({})).unwrap();
+    assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 10, "{report}");
+    assert_eq!(report["counts"]["edge_clearance"].as_u64().unwrap_or(0), 0, "{report}");
+    for violation in report["violations"].as_array().unwrap() {
+        if violation["kind"] == "outside_board" {
+            assert!(violation["message"].as_str().unwrap().contains("outside the Board Outline"), "{violation}");
+        }
+    }
+    assert_eq!(json!(design_check_job_report(&tangent_outside, &json!({}))), report);
+
+    // A castellated pad centered outside a convex corner at (-282_842, -282_842) (hypot < 400_000 nm
+    // from (0, 0) but hole center off-board) is reported as outside the board outline.
+    let corner_item = {
+        use crate::authoring::{Action, Item, Kind, Primitive};
+        let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        editor.execute(editor.revision(), Action::Delete { objects: vec![1, 2] }).unwrap();
+        for pad in [
+            RectPad {
+                number: "1".into(),
+                center: Point { x_nm: 0, y_nm: 0 },
+                width_nm: 1_500_000,
+                height_nm: 1_500_000,
+                rotation: 0,
+                shape: PadShape::Circle,
+                copper: CopperBinding::AllCopper,
+                corner_radius_nm: 0,
+                drill_nm: Some(800_000),
+                plated_slot: None,
+                machining: Vec::new(),
+                opposite_copper: None,
+                pad_stack: None,
+                process: None,
+                castellated: true,
+            },
+            RectPad {
+                number: "2".into(),
+                center: Point { x_nm: 10_000_000, y_nm: 10_000_000 },
+                width_nm: 800_000,
+                height_nm: 800_000,
+                rotation: 0,
+                shape: PadShape::Rectangle,
+                copper: CopperBinding::ComponentSide,
+                corner_radius_nm: 0,
+                drill_nm: None,
+                plated_slot: None,
+                machining: Vec::new(),
+                opposite_copper: None,
+                pad_stack: None,
+                process: None,
+                castellated: false,
+            },
+        ] {
+            editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+        }
+        editor.snapshot().as_ref().clone()
+    };
+    let outside_corner = place_castellated_board_at(&corner_item, -282_842, -282_842);
+    let report = outside_corner.check_design(&json!({})).unwrap();
+    assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 1, "{report}");
+    assert_eq!(report["counts"]["edge_clearance"].as_u64().unwrap_or(0), 0, "{report}");
+    let hit = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "outside_board").unwrap();
+    assert!(hit["items"][0].as_str().unwrap().ends_with(":1"), "{hit}");
+    assert!(hit["message"].as_str().unwrap().contains("outside the Board Outline"), "{hit}");
+    assert_eq!(json!(design_check_job_report(&outside_corner, &json!({}))), report);
+
+    // Far outside the board also reports all 10 castellated holes as outside the board outline.
+    let off_board = place_castellated_board(&castellated_module_item(true, None), -2_000_000);
+    let report = off_board.check_design(&json!({})).unwrap();
+    assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 10, "{report}");
+    assert_eq!(json!(design_check_job_report(&off_board, &json!({}))), report);
+
+    // A non-castellated sibling pad too close to the edge (0.5 mm center, 0.8 mm wide -> 0.1 mm gap < 0.3 mm)
+    // is still reported as `edge_clearance` while the 10 castellated pads remain exempt.
+    let sibling_near = place_castellated_board(&castellated_module_item(true, Some(500_000)), 0);
+    let report = sibling_near.check_design(&json!({})).unwrap();
+    assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 0, "{report}");
+    assert_eq!(report["counts"]["edge_clearance"].as_u64().unwrap_or(0), 1, "{report}");
+    let edge_hit = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "edge_clearance").unwrap();
+    assert!(edge_hit["items"][0].as_str().unwrap().ends_with(":11"), "{edge_hit}");
+    assert_eq!(json!(design_check_job_report(&sibling_near, &json!({}))), report);
+}
+
+/// Validation refuses `castellated: true` on non-plated holes, SMD pads, plated slots, wrong
+/// footprint formats, and board-local pad overrides without altering session state.
+#[test]
+fn castellated_validation_format_and_board_override_refusals() {
+    let mut valid_value = castellated_module_item(true, None).export_native().unwrap();
+    assert!(read_saved(&serde_json::to_vec(&valid_value).unwrap()).is_ok());
+
+    // The schema and the loader require omission, not explicit false, on ordinary siblings.
+    let mut mixed = valid_value.clone();
+    mixed["pads"][1].as_object_mut().unwrap().remove("castellated");
+    assert!(read_saved(&serde_json::to_vec(&mixed).unwrap()).is_ok());
+    mixed["pads"][1]["castellated"] = json!(false);
+    assert!(read_saved(&serde_json::to_vec(&mixed).unwrap()).unwrap_err().contains("omit castellated"));
+
+    // Wrong format with castellated pad.
+    for wrong in [ORIENTATION_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, ASSEMBLY_LABEL_FORMAT, COURTYARD_HEIGHT_FORMAT] {
+        let mut bad = valid_value.clone();
+        bad["format"] = json!(wrong);
+        let err = read_saved(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+        assert!(err.contains("castellated"), "format {wrong} must reject castellated pad: {err}");
+    }
+
+    // Current write format (format 23) also accepts footprints without castellated pads.
+    let no_cast = castellated_module_item(false, None).export_native().unwrap();
+    assert_eq!(no_cast["format"], CURRENT_FORMAT);
+    assert!(read_saved(&serde_json::to_vec(&no_cast).unwrap()).is_ok());
+
+    // SMD pad marked castellated.
+    let mut smd = valid_value.clone();
+    smd["pads"][0]["copper"] = json!("component_side");
+    smd["pads"][0].as_object_mut().unwrap().remove("drill_nm");
+    let smd_err = read_saved(&serde_json::to_vec(&smd).unwrap()).unwrap_err();
+    assert!(smd_err.contains("rectangle geometry"), "{smd_err}");
+
+    // Plated slot marked castellated.
+    let mut slot = valid_value.clone();
+    slot["pads"][0].as_object_mut().unwrap().remove("drill_nm");
+    slot["pads"][0]["plated_slot"] = json!({"width_nm": 400_000, "length_nm": 800_000, "rotation_mdeg": 0});
+    let slot_err = read_saved(&serde_json::to_vec(&slot).unwrap()).unwrap_err();
+    assert!(slot_err.contains("rectangle geometry"), "{slot_err}");
+
+    // Non-plated hole with castellated field.
+    valid_value["non_plated_holes"] = json!([{"center": {"x_nm": 5_000_000, "y_nm": 5_000_000}, "diameter_nm": 1_000_000, "castellated": true}]);
+    let npth_err = read_saved(&serde_json::to_vec(&valid_value).unwrap()).unwrap_err();
+    assert!(npth_err.contains("unknown field `castellated`"), "{npth_err}");
+
+    for pinned in [false, true] {
+        let mut s = place_castellated_board(&castellated_module_item(pinned, None), 0);
+        let history = (s.revision(), s.undo.len(), s.redo.len());
+        let before_snapshot = s.snapshot().unwrap();
+        let project = s.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let footprint_id = view.footprints().next().unwrap().id;
+        let mut replacement = view.pad_properties(&footprint_id, "2").unwrap().default.clone();
+        replacement.castellated = !pinned;
+        let err = s
+            .apply(
+                "pcb.set_pad_properties",
+                &json!({"footprint": footprint_id, "pad": "2", "properties": replacement, "expected_revision": history.0}),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::CommandError::InvalidParams(ref reason) if reason.contains("do not support castellated pads")), "{err:?}");
+        assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before_snapshot));
+    }
+}
+
+/// Castellated pads combine cleanly with format 22 courtyard height bands and `courtyard_required`,
+/// support zero-copper plated barrels, and respect curved (arc) closed board outlines.
+#[test]
+fn castellated_arc_outline_zero_copper_barrel_and_height_metadata() {
+    use crate::authoring::{Action, Item, Kind, Primitive};
+    use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack};
+
+    let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    editor.execute(editor.revision(), Action::Delete { objects: vec![1, 2] }).unwrap();
+    let barrel_only_stack = Box::new(PadStack {
+        copper: vec![
+            CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted },
+            CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Omitted },
+        ],
+        ..PadStack::default()
+    });
+    for pad in [
+        RectPad {
+            number: "1".into(),
+            center: Point { x_nm: 0, y_nm: 0 },
+            width_nm: 1_500_000,
+            height_nm: 1_500_000,
+            rotation: 0,
+            shape: PadShape::Circle,
+            copper: CopperBinding::AllCopper,
+            corner_radius_nm: 0,
+            drill_nm: Some(800_000),
+            plated_slot: None,
+            machining: Vec::new(),
+            opposite_copper: None,
+            pad_stack: Some(barrel_only_stack),
+            process: None,
+            castellated: true,
+        },
+        RectPad {
+            number: "2".into(),
+            center: Point { x_nm: -5_000_000, y_nm: 0 },
+            width_nm: 800_000,
+            height_nm: 800_000,
+            rotation: 0,
+            shape: PadShape::Rectangle,
+            copper: CopperBinding::ComponentSide,
+            corner_radius_nm: 0,
+            drill_nm: None,
+            plated_slot: None,
+            machining: Vec::new(),
+            opposite_copper: None,
+            pad_stack: None,
+            process: None,
+            castellated: false,
+        },
+    ] {
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+    }
+    editor
+        .execute(
+            editor.revision(),
+            Action::Insert { primitive: Primitive::Artwork { artwork: banded(GraphicPurpose::Courtyard, 1_000_000, Some(0), Some(1_200_000)) } },
+        )
+        .unwrap();
+    let mut item = editor.snapshot().as_ref().clone();
+    item.courtyard_required = true;
+    assert_eq!(item.format(), "pcbcraft-library-item/14");
+    let encoded = item.encode().unwrap();
+    assert_eq!(Item::decode(&encoded).unwrap(), item);
+    let native = item.export_native().unwrap();
+    assert_eq!(native["format"], CURRENT_FORMAT);
+    assert_eq!(native["courtyard_required"], true);
+    assert_eq!(native["pads"][0]["castellated"], true);
+
+    let place_on_circle = |x_nm: i64| {
+        let definition = item.footprint().unwrap();
+        let mut s = session();
+        let manifest =
+            json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Arc castellated fixture","license":definition.license})
+                .to_string();
+        let native_text = item.export_native().unwrap().to_string();
+        s.execute("library.load_source", &json!({"source":"arc-cast-fixture","documents":{"library.json":manifest,"footprints/module.json":native_text}}))
+            .unwrap();
+        symbol(&mut s, "resistor");
+        let component = s.project().unwrap().components().next().unwrap().id();
+        s.apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+        s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let project = s.project().unwrap();
+        let outline_layer = project
+            .board_view(project.board_target().unwrap())
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        s.apply(
+            crate::ADD_DRAWING,
+            &json!({
+                "layer": outline_layer,
+                "closed": true,
+                "points": [{"x_nm": 0, "y_nm": -10_000_000}, {"x_nm": 0, "y_nm": 10_000_000}],
+                "arcs": [
+                    {"edge": 0, "center": {"x_nm": 0, "y_nm": 0}, "direction": "clockwise"},
+                    {"edge": 1, "center": {"x_nm": 0, "y_nm": 0}, "direction": "clockwise"}
+                ],
+                "expected_revision": s.revision()
+            }),
+        )
+        .unwrap();
+        s
+    };
+
+    // Centered directly on the circular arc outline at (10 mm, 0): 0 outline findings.
+    let on_arc = place_on_circle(10_000_000);
+    let report = on_arc.check_design(&json!({})).unwrap();
+    assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 0, "{report}");
+    assert_eq!(report["counts"]["edge_clearance"].as_u64().unwrap_or(0), 0, "{report}");
+    assert_eq!(json!(design_check_job_report(&on_arc, &json!({}))), report);
+
+    // Inside by drill_nm / 2 + 1 nm: reported as not on the board edge.
+    let too_far_in = place_on_circle(9_599_999);
+    let report = too_far_in.check_design(&json!({})).unwrap();
+    assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 1, "{report}");
+    assert!(
+        report["violations"].as_array().unwrap().iter().any(|v| v["kind"] == "outside_board" && v["message"].as_str().unwrap().contains("not on the board edge")),
+        "{report}"
+    );
+    assert_eq!(json!(design_check_job_report(&too_far_in, &json!({}))), report);
+
+    // Outside by 1 nm: reported as outside the Board Outline.
+    let outside = place_on_circle(10_000_001);
+    let report = outside.check_design(&json!({})).unwrap();
+    assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 1, "{report}");
+    assert!(
+        report["violations"].as_array().unwrap().iter().any(|v| v["kind"] == "outside_board" && v["message"].as_str().unwrap().contains("outside the Board Outline")),
+        "{report}"
+    );
+    assert_eq!(json!(design_check_job_report(&outside, &json!({}))), report);
 }

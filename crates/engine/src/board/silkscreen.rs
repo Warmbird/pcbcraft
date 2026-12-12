@@ -76,6 +76,7 @@ pub fn preview(settings: Settings) -> Result<Preview, String> {
             opposite_copper: None,
             pad_stack: None,
             process: None,
+            castellated: false,
         })
         .collect::<Vec<_>>();
     let mut paths = lettering("R1", -2_000_000, settings);

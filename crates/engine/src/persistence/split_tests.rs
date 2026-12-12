@@ -1455,6 +1455,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
             opposite_copper: None,
             pad_stack: None,
             process: None,
+            castellated: false,
         })
         .collect();
     let ordinary_def = Arc::new(FootprintDefinition {
@@ -1532,6 +1533,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                     ..PadStack::default()
                 })),
                 process: None,
+                castellated: false,
             },
             RectPad {
                 number: "2".into(),
@@ -1548,6 +1550,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                castellated: false,
             },
         ],
         non_plated_holes: Vec::new(),

@@ -395,6 +395,7 @@ mod tests {
             net: None,
             local_clearance_nm: 0,
             mechanical: false,
+            castellated_hole: None,
         }
     }
 

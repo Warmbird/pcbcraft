@@ -211,18 +211,20 @@ The [footprint format specification](footprint-schema.md) defines field ownershi
 reference defaults and overrides, coordinate transforms and compatibility, with
 machine-readable schemas for canonical definitions and physical placements.
 
-New exports and published revisions use `pcbcraft-footprint/22`, which supports
+New exports and published revisions use `pcbcraft-footprint/23`, which supports
 all of the pad, hole and per-layer pad-stack types below, the extended geometry
 and records of the [format 14 contract](footprint-schema-v14.md), such as
 concave pads, non-plated slots and user-layer artwork, optional assembly
-orientation and label settings, and
-[courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards).
+orientation and label settings,
+[courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards),
+and optional [castellated plated through-hole pads](footprint-schema.md#castellated-plated-through-hole-pads).
 Existing files retain their original format
 (including historical `pcbcraft-footprint/8` for opposite-face lands,
 `pcbcraft-footprint/9` for per-layer copper or process openings,
 `pcbcraft-footprint/10` for convex polygon pads, `pcbcraft-footprint/14` for
-extended records, `pcbcraft-footprint/15` for windowed paste openings and
-`pcbcraft-footprint/21` for assembly label settings); use the
+extended records, `pcbcraft-footprint/15` for windowed paste openings,
+`pcbcraft-footprint/21` for assembly label settings and `pcbcraft-footprint/22`
+for courtyard heights and requirements); use the
 document's `format` field to select its schema. A native footprint document has `library`, `id`, positive `revision`, `name`,
 `license`, `source`, `pads` and `graphics`. `source` records `kind: "original"`,
 `reference` and `locator`; it describes provenance and is never fetched on load.
@@ -242,16 +244,20 @@ The slot has independent finished width, full length and rotation. It remains
 on all copper layers when the footprint is rotated or moved to the back. The
 hole must fit inside the land; the design check reports the smallest copper
 margin around the opening. A [format 8 footprint](footprint-schema.md) can override the opposite-face
-copper of a circular plated pad. In formats 9, 10, 14, 15, 21 and 22, **Pad Properties** can override
+copper of a circular plated pad. In formats 9, 10, 14, 15, 21, 22 and 23, **Pad Properties** can override
 copper on individual layers and define separate mask and paste openings.
-A format 15, 21 or 22 pad can carry a [windowed paste pattern](footprint-schema-v14.md#windowed-paste-openings)
+A format 15, 21, 22 or 23 pad can carry a [windowed paste pattern](footprint-schema-v14.md#windowed-paste-openings)
 of several paste openings on one face.
 The connector's barrel still spans the board when an inner land is omitted.
+In format 23, a circular plated through-hole pad may set `castellated: true`
+(edited with the **Castellated** checkbox in the footprint editor) to mark a
+half-cut edge pad; `castellated` is refused on surface pads, plated slots,
+non-plated holes, and board-local pad overrides. Ordinary pads omit the field.
 Fabrication export writes straight plated and non-plated slots in their
 respective drill files, using the finished slot width. See the
 [format 14 contract](footprint-schema-v14.md#pads-and-finished-openings) for
 non-plated slots. Footprints allow up to 1,024 distinct pads,
-and formats 4, 6, 7, 14, 21 and 22 also support footprints made only of mechanical holes.
+and formats 4, 6, 7, 14, 21, 22 and 23 also support footprints made only of mechanical holes.
 Each format allows up to 64 graphics. Graphics use the
 same rectangular geometry and a `purpose` of
 `fabrication`, `silkscreen` or `courtyard`. Coordinates and dimensions are bounded
@@ -261,7 +267,7 @@ In the Footprint Editor, choose **Draw → Non-plated hole**, place the center,
 then edit its center and finished diameter in Properties. The shared editor
 accepts the same `non_plated_hole` primitive through `app.library_edit`. These
 holes belong to the footprint and carry no schematic terminal mapping. An assembly
-orientation statement is supported in footprint formats 7 through 10, 14, 15, 21 and 22, with any supported mix of holes. When
+orientation statement is supported in footprint formats 7 through 10, 14, 15, 21, 22 and 23, with any supported mix of holes. When
 placed, holes follow rotation, side changes and movement. Board inspection lists their
 transformed centers and diameters, separately from pads. Routing and design
 checks treat the circle as a mechanical obstacle without adding a net.
@@ -278,8 +284,9 @@ legacy definitions. These fields were introduced in `pcbcraft-footprint/1`. Old 
 will reject unknown fields/shapes rather than silently dropping them. Later
 authored fields take a new format instead: `pcbcraft-footprint/7` adds the optional
 [assembly orientation](footprint-schema.md#assembly-orientation) statement, and the earlier formats refuse it.
-`pcbcraft-footprint/21` retains orientation and adds optional [assembly label settings](footprint-schema.md#assembly-label), and
-`pcbcraft-footprint/22` adds optional [courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards).
+`pcbcraft-footprint/21` retains orientation and adds optional [assembly label settings](footprint-schema.md#assembly-label),
+`pcbcraft-footprint/22` adds optional [courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards), and
+`pcbcraft-footprint/23` adds optional [castellated plated through-hole pads](footprint-schema.md#castellated-plated-through-hole-pads).
 
 Placement supplies the built-in definition ID and an explicit `mapping` object
 from symbol terminal ID to one pad-number string or a nonempty list of pad-number

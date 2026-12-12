@@ -343,6 +343,8 @@ struct Findings {
     listed: BTreeMap<Key, Violation>,
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
+    // Retained across outline batches: one physical pad may produce several copper groups.
+    checked_castellations: std::collections::HashSet<String>,
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
     before: usize,
@@ -1125,6 +1127,51 @@ impl BoardView<'_> {
             });
         }
         for item in items {
+            if let Some((hole_center, drill_nm)) = item.castellated_hole {
+                // All copper groups of one placed pad share a single finished hole.
+                if !found.checked_castellations.insert(item.name.clone()) {
+                    continue;
+                }
+                let on_closed_edge = edges.iter().any(|edge| {
+                    edge.closed
+                        && match edge.arc {
+                            Some(arc) => point_on_arc(hole_center, arc),
+                            None => courtyard::segments_meet(hole_center, hole_center, edge.start, edge.end),
+                        }
+                });
+                if !on_closed_edge && !outline.on_board(hole_center) {
+                    found.push(Violation {
+                        kind: Kind::OutsideBoard,
+                        message: "Castellated hole center lies outside the Board Outline".into(),
+                        at: hole_center,
+                        items: vec![item.name.clone()],
+                        nets: Vec::new(),
+                    });
+                    continue;
+                }
+                // Equality is intentional: an interior hole may just touch the outline from inside.
+                let limit_nm = drill_nm as f64 / 2.;
+                let distance = if on_closed_edge {
+                    0.
+                } else {
+                    let center = Contour::capsule(hole_center, hole_center, 0.);
+                    edges.iter().filter(|edge| edge.closed).map(|edge| edge.measure(&center).0).fold(f64::INFINITY, f64::min)
+                };
+                if distance > limit_nm {
+                    found.push(Violation {
+                        kind: Kind::OutsideBoard,
+                        message: format!(
+                            "Castellated hole is {} from the board edge, beyond the {} half-hole-diameter limit (not on the board edge)",
+                            mm(distance.max(0.)),
+                            mm(limit_nm)
+                        ),
+                        at: hole_center,
+                        items: vec![item.name.clone()],
+                        nets: Vec::new(),
+                    });
+                }
+                continue;
+            }
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
             let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
             if let Some((at, around)) = outline.off_board(&item.contour) {

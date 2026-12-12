@@ -47,6 +47,8 @@ const WINDOWED_PASTE_ITEM_FORMAT: &str = "pcbcraft-library-item/11";
 const SOURCED_SYMBOL_FORMAT: &str = "pcbcraft-library-item/12";
 /// Library item format 11 plus courtyard height bands or a courtyard requirement.
 const COURTYARD_HEIGHT_ITEM_FORMAT: &str = "pcbcraft-library-item/13";
+/// Library item format for footprint drafts containing a castellated plated through-hole pad.
+const CASTELLATED_ITEM_FORMAT: &str = "pcbcraft-library-item/14";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -696,6 +698,7 @@ impl Item {
                             opposite_copper: None,
                             pad_stack: None,
                             process: None,
+                            castellated: false,
                         },
                     },
                 );
@@ -885,8 +888,8 @@ impl Item {
         self.objects.values().any(courtyard::is_courtyard_primitive)
     }
 
-    /// Whether the draft records a courtyard height band or requires a courtyard; only
-    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`] carries these fields.
+    /// Whether the draft records a courtyard height band or requires a courtyard;
+    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`] and [`CASTELLATED_ITEM_FORMAT`] carry these fields.
     fn has_courtyard_height_content(&self) -> bool {
         self.courtyard_required
             || self.objects.values().any(|object| match object {
@@ -898,9 +901,13 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
-    /// Courtyard height content selects format 13 (keeping every format 11 feature); separate paste openings select
-    /// format 11 (keeping every format 10 feature), so drafts without either keep their existing format and bytes.
+    /// Castellated pads select format 14 (keeping every format 13 feature); courtyard height content selects
+    /// format 13 (keeping every format 11 feature); separate paste openings select format 11 (keeping every
+    /// format 10 feature), so drafts without those keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.castellated)) {
+            return CASTELLATED_ITEM_FORMAT;
+        }
         if self.has_courtyard_height_content() {
             return COURTYARD_HEIGHT_ITEM_FORMAT;
         }
@@ -1067,7 +1074,7 @@ impl Item {
                 }
             }
             // Upgrade any legacy opposite-face land into a per-layer pad stack before writing
-            // format 22; an invalid pad carrying both representations stays untouched for validation.
+            // the current footprint format; an invalid pad carrying both representations stays untouched for validation.
             for pad in &mut pads {
                 pad.adopt_legacy_stack();
             }
@@ -1156,6 +1163,7 @@ impl Item {
                 | WINDOWED_PASTE_ITEM_FORMAT
                 | SOURCED_SYMBOL_FORMAT
                 | COURTYARD_HEIGHT_ITEM_FORMAT
+                | CASTELLATED_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol && self.original_source.is_some() && self.format != SOURCED_SYMBOL_FORMAT)
             || (self.kind == Kind::Symbol
@@ -1167,6 +1175,7 @@ impl Item {
                         | USER_ARTWORK_ITEM_FORMAT
                         | WINDOWED_PASTE_ITEM_FORMAT
                         | COURTYARD_HEIGHT_ITEM_FORMAT
+                        | CASTELLATED_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()
@@ -1278,7 +1287,7 @@ impl Item {
         }
         let scope = footprint::HeightKeyScope::enter();
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if scope.saw_null() && (item.kind != Kind::Footprint || item.format != COURTYARD_HEIGHT_ITEM_FORMAT) {
+        if scope.saw_null() && (item.kind != Kind::Footprint || !matches!(item.format.as_str(), COURTYARD_HEIGHT_ITEM_FORMAT | CASTELLATED_ITEM_FORMAT)) {
             return Err("Invalid or oversized native library item.".into());
         }
         if item.unit_order.is_empty() && !item.other_units.is_empty() {

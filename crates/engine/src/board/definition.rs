@@ -40,13 +40,14 @@ pub(crate) const WINDOWED_PASTE_FORMAT: &str = "pcbcraft-footprint/15";
 /// Historical format 15 content, with paste openings optional and per-layer pad stacks in
 /// place of legacy opposite copper, plus optional assembly label settings.
 pub(crate) const ASSEMBLY_LABEL_FORMAT: &str = "pcbcraft-footprint/21";
-/// The sole write format: format 21 plus optional courtyard height bands and the courtyard
-/// requirement flag.
-pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/22";
+/// Historical format 21 plus optional courtyard height bands and the courtyard requirement flag.
+pub(crate) const COURTYARD_HEIGHT_FORMAT: &str = "pcbcraft-footprint/22";
+/// The sole write format: format 22 plus optional castellated plated through-hole pads.
+pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/23";
 /// Highest courtyard height above the board surface that a footprint may record: 100 mm.
 pub(crate) const MAX_HEIGHT_NM: i64 = MAX_OFFSET_NM;
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 12] = [
+pub(crate) const FORMATS: [&str; 13] = [
     LEGACY_FORMAT,
     NPTH_FORMAT,
     SLOT_FORMAT,
@@ -58,6 +59,7 @@ pub(crate) const FORMATS: [&str; 12] = [
     USER_ARTWORK_FORMAT,
     WINDOWED_PASTE_FORMAT,
     ASSEMBLY_LABEL_FORMAT,
+    COURTYARD_HEIGHT_FORMAT,
     CURRENT_FORMAT,
 ];
 const MAX_MECHANICAL_HOLES: usize = 128;
@@ -133,6 +135,19 @@ pub struct RectPad {
     pub pad_stack: Option<Box<super::padstack::PadStack>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub process: Option<super::pad_process::Process>,
+    /// Circular plated through-hole pad intended to straddle and be half-cut by the board outline.
+    #[serde(default, skip_serializing_if = "is_false", deserialize_with = "present_castellation")]
+    pub castellated: bool,
+}
+
+/// Omit the default `false` castellation flag so footprints without castellations keep identical bytes.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// The native schema represents intent by true or omission, never by explicit false.
+fn present_castellation<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? { Ok(true) } else { Err(serde::de::Error::custom("omit castellated on an ordinary pad")) }
 }
 
 /// A slot field must contain actual slot geometry; omit the field for other pad types.
@@ -885,6 +900,7 @@ impl RectPad {
             opposite_copper: None,
             pad_stack: None,
             process: None,
+            castellated: false,
         };
         if pad.valid() { Ok(pad) } else { Err("The polygon exceeds footprint pad bounds.".into()) }
     }
@@ -967,6 +983,9 @@ impl RectPad {
 
     /// Require an enclosed anchor for SMD polygons and exactly one enclosed opening on plated pads.
     pub(crate) fn valid(&self) -> bool {
+        if self.castellated && (self.copper != CopperBinding::AllCopper || self.drill_nm.is_none()) {
+            return false;
+        }
         let land = self.land();
         if !land.continuous_copper()
             || self.shape.has_paste_anchor_addback()
@@ -1305,29 +1324,38 @@ impl FootprintDefinition {
         })
     }
 
+    /// Whether any physical pad is marked castellated (half-cut plated through-hole).
+    pub fn has_castellated_pads(&self) -> bool {
+        self.pads.iter().any(|pad| pad.castellated)
+    }
+
     /// Keep historical feature requirements while allowing any supported mix in formats 6 and
-    /// later. Formats 7 through 10, 14, 15, 21 and 22 allow orientation; format 8 requires legacy
-    /// opposite copper; format 9 requires a per-layer pad stack; format 10 requires convex polygon
-    /// geometry; format 14 accepts the extended records and either land representation; format 15
-    /// is format 14 that requires separate paste openings on a pad face; format 21 is format 15
-    /// content, with paste openings optional and per-layer pad stacks in place of legacy opposite
-    /// copper, plus optional assembly label settings. Format 22 is the current write format: format
-    /// 21 plus optional courtyard height bands and courtyard requirements.
+    /// later. Formats 7 through 10, 14, 15, 21, 22 and 23 allow orientation; format 8 requires
+    /// legacy opposite copper; format 9 requires a per-layer pad stack; format 10 requires convex
+    /// polygon geometry; format 14 accepts the extended records and either land representation;
+    /// format 15 is format 14 that requires separate paste openings on a pad face; format 21 is
+    /// format 15 content, with paste openings optional and per-layer pad stacks in place of legacy
+    /// opposite copper, plus optional assembly label settings; format 22 adds optional courtyard
+    /// height bands and courtyard requirements. Format 23 is the current write format: format 22
+    /// plus optional castellated plated through-hole pads.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
         self.validate_format_with(false)
     }
 
     /// Like [`Self::validate_format`], also rejecting explicit `null` height keys in formats
-    /// older than [`CURRENT_FORMAT`].
+    /// older than [`COURTYARD_HEIGHT_FORMAT`].
     pub(crate) fn validate_format_with(&self, null_height_present: bool) -> Result<(), String> {
         if !FORMATS.contains(&self.format.as_str()) {
             return Err(format!("unsupported footprint format {}", self.format));
         }
-        if (self.has_height_content() || null_height_present) && self.format != CURRENT_FORMAT {
-            return Err(format!("courtyard height bands and courtyard requirements require {CURRENT_FORMAT}"));
+        if self.has_castellated_pads() && self.format != CURRENT_FORMAT {
+            return Err(format!("castellated pads require {CURRENT_FORMAT}"));
         }
-        if self.assembly_label.is_some() && !matches!(self.format.as_str(), ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT) {
-            return Err("assembly label settings require footprint format 21 or 22".into());
+        if (self.has_height_content() || null_height_present) && !matches!(self.format.as_str(), COURTYARD_HEIGHT_FORMAT | CURRENT_FORMAT) {
+            return Err(format!("courtyard height bands and courtyard requirements require {COURTYARD_HEIGHT_FORMAT} or {CURRENT_FORMAT}"));
+        }
+        if self.assembly_label.is_some() && !matches!(self.format.as_str(), ASSEMBLY_LABEL_FORMAT | COURTYARD_HEIGHT_FORMAT | CURRENT_FORMAT) {
+            return Err(format!("assembly label settings require {ASSEMBLY_LABEL_FORMAT}, {COURTYARD_HEIGHT_FORMAT} or {CURRENT_FORMAT}"));
         }
         let has_format_14_content = !self.user_layers.is_empty()
             || !self.layer_artwork.is_empty()
@@ -1349,18 +1377,19 @@ impl FootprintDefinition {
             || !self.mechanical_slots.is_empty();
         let has_paste_openings = self.pads.iter().any(RectPad::has_paste_openings);
         if (self.format == WINDOWED_PASTE_FORMAT && !has_paste_openings)
-            || (has_paste_openings && !matches!(self.format.as_str(), WINDOWED_PASTE_FORMAT | ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT))
+            || (has_paste_openings
+                && !matches!(self.format.as_str(), WINDOWED_PASTE_FORMAT | ASSEMBLY_LABEL_FORMAT | COURTYARD_HEIGHT_FORMAT | CURRENT_FORMAT))
         {
             return Err(format!(
-                "separate paste openings require {WINDOWED_PASTE_FORMAT}, {ASSEMBLY_LABEL_FORMAT} or {CURRENT_FORMAT}, and {WINDOWED_PASTE_FORMAT} requires a pad with separate paste openings"
+                "separate paste openings require {WINDOWED_PASTE_FORMAT}, {ASSEMBLY_LABEL_FORMAT}, {COURTYARD_HEIGHT_FORMAT} or {CURRENT_FORMAT}, and {WINDOWED_PASTE_FORMAT} requires a pad with separate paste openings"
             ));
         }
         if matches!(self.format.as_str(), USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT) {
             return Ok(());
         }
-        if has_format_14_content && !matches!(self.format.as_str(), ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT) {
+        if has_format_14_content && !matches!(self.format.as_str(), ASSEMBLY_LABEL_FORMAT | COURTYARD_HEIGHT_FORMAT | CURRENT_FORMAT) {
             return Err(format!(
-                "extended footprint artwork, concave pads, outline paths, slots, machining and process rules require {USER_ARTWORK_FORMAT}, {ASSEMBLY_LABEL_FORMAT} or {CURRENT_FORMAT}"
+                "extended footprint artwork, concave pads, outline paths, slots, machining and process rules require {USER_ARTWORK_FORMAT}, {ASSEMBLY_LABEL_FORMAT}, {COURTYARD_HEIGHT_FORMAT} or {CURRENT_FORMAT}"
             ));
         }
         let has_polygon = self.pads.iter().any(RectPad::has_polygon);
@@ -1368,13 +1397,14 @@ impl FootprintDefinition {
             // Historical polygon definitions also permit either representation of the other lands.
             return if has_polygon { Ok(()) } else { Err("footprint format does not match its polygon pad geometry".into()) };
         }
-        if has_polygon && !matches!(self.format.as_str(), ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT) {
+        if has_polygon && !matches!(self.format.as_str(), ASSEMBLY_LABEL_FORMAT | COURTYARD_HEIGHT_FORMAT | CURRENT_FORMAT) {
             return Err("footprint format does not match its polygon pad geometry".into());
         }
         let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
         let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
         if (self.format == PADSTACK_FORMAT) != has_legacy_stack
-            || (has_layer_stack && !matches!(self.format.as_str(), LAYER_PADSTACK_FORMAT | ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT))
+            || (has_layer_stack
+                && !matches!(self.format.as_str(), LAYER_PADSTACK_FORMAT | ASSEMBLY_LABEL_FORMAT | COURTYARD_HEIGHT_FORMAT | CURRENT_FORMAT))
             || (self.format == LAYER_PADSTACK_FORMAT && !has_layer_stack)
         {
             return Err("footprint format does not match its authored pad stack".into());
@@ -1383,7 +1413,13 @@ impl FootprintDefinition {
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
                 return Err(format!("footprint format must be {ORIENTATION_FORMAT} or later for a definition with an orientation statement"));
             }
-            MIXED_HOLES_FORMAT | ORIENTATION_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT | ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT => true,
+            MIXED_HOLES_FORMAT
+            | ORIENTATION_FORMAT
+            | PADSTACK_FORMAT
+            | LAYER_PADSTACK_FORMAT
+            | ASSEMBLY_LABEL_FORMAT
+            | COURTYARD_HEIGHT_FORMAT
+            | CURRENT_FORMAT => true,
             LEGACY_FORMAT => self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             NPTH_FORMAT => !self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             SLOT_FORMAT => self.has_plated_slots(),
@@ -1468,7 +1504,12 @@ impl FootprintDefinition {
                     && !self.fields.iter().any(|field| field.visible && field.layer.is_some())
                     && (!matches!(
                         self.format.as_str(),
-                        ORIENTATION_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT | ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT
+                        ORIENTATION_FORMAT
+                            | USER_ARTWORK_FORMAT
+                            | WINDOWED_PASTE_FORMAT
+                            | ASSEMBLY_LABEL_FORMAT
+                            | COURTYARD_HEIGHT_FORMAT
+                            | CURRENT_FORMAT
                     ) || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())

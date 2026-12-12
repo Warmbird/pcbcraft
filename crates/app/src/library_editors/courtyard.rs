@@ -1402,6 +1402,7 @@ mod tests {
                             opposite_copper: None,
                             pad_stack: None,
                             process: None,
+                            castellated: false,
                         },
                     },
                 },
@@ -2616,6 +2617,7 @@ mod tests {
                         opposite_copper: None,
                         pad_stack: None,
                         process: None,
+                        castellated: false,
                     },
                 });
             }
@@ -2702,7 +2704,7 @@ mod tests {
         let doc = &h.state().library_editors.documents[&id];
         assert_eq!(doc.error, None);
         let exported = doc.session.snapshot().export_native().unwrap();
-        assert_eq!(exported["format"], "pcbcraft-footprint/22");
+        assert_eq!(exported["format"], "pcbcraft-footprint/23");
         let mut expected = legacy["graphics"].clone();
         expected[rect]["height_min_nm"] = json!(200_000);
         expected[rect]["height_max_nm"] = json!(800_000);

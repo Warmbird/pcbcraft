@@ -10,7 +10,7 @@ cancelling the form changes no project data.
 | --- | --- | --- |
 | Copper clearance | 0.2 mm | Minimum spacing between different intended nets |
 | Minimum track width | 0.15 mm | Hard minimum checked against existing tracks |
-| Board edge clearance | 0.3 mm | Minimum copper-to-outline spacing |
+| Board edge clearance | 0.3 mm | Minimum copper-to-outline spacing (exempt for castellated plated through-hole pads whose hole center lies on or inside the closed board outline within half the finished drill diameter of a closed outline edge) |
 | Minimum annular ring | 0.1 mm | Minimum radial via copper around the drill |
 | Minimum / maximum via diameter | 0.050001 / 10 mm | Supported outer-diameter bounds |
 | Minimum / maximum via drill | 0.05 / 9.999999 mm | Supported drill-diameter bounds |
@@ -133,3 +133,18 @@ through shared commands, along with [persistent assignments](../formats/net-clas
 baseline with applicable class limits and retain both sources. Relationship
 constraints and fabrication profiles remain under #77 and its follow-on issues;
 this does not claim impedance, current-capacity or manufacturing verification.
+
+## Castellated holes
+
+A circular plated through-hole pad marked `castellated: true` in its footprint
+definition (`pcbcraft-footprint/23`) is exempt from both `outside_board` and
+`edge_clearance` findings when its hole center lies on or inside the closed
+Board Outline and within half its finished drill diameter (`drill_nm / 2`) of a
+closed Board Outline edge. The edge may cross the finished hole or be tangent to
+an interior hole at exactly that distance. Other pads on the same footprint,
+copper-to-copper clearance, shorts, and annular-ring checks are not exempt. A
+castellated hole whose center lies outside the Board Outline or farther than
+`drill_nm / 2` inside from every closed Board Outline edge is reported as an
+`outside_board` finding. Plated Excellon drill output keeps the holes as plated
+hits and adds one `; CASTELLATED X.. Y..` header comment per castellated hole in
+sorted board order; boards without castellated pads omit these comments.

@@ -106,6 +106,8 @@ pub struct PadView {
     /// Finished plated slot resolved after placement mirroring and rotation.
     pub plated_slot: Option<super::slot::ResolvedPlatedSlot>,
     pub through_hole: bool,
+    /// Circular plated through-hole pad marked castellated (half-cut at board outline).
+    pub castellated: bool,
     /// Snapshot-local connectivity label, matching Net Inspector; not a persisted net identity.
     pub net: Option<String>,
     /// Accepted board membership, or whole-project connectivity index on a legacy board.
@@ -796,6 +798,7 @@ impl<'a> BoardView<'a> {
                                 .and_then(|p| p.plated_slot)
                                 .and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                             through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
+                            castellated: physical.is_some_and(|p| p.castellated),
                             net,
                             net_membership,
                         }

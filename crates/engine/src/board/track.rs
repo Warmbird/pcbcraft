@@ -451,6 +451,8 @@ pub(crate) struct Land {
     /// Physical layer group within one electrical pad.
     pub(super) group: usize,
     pub(super) asymmetric_drill: Option<(Point, i64)>,
+    /// Hole center and finished drill diameter for a castellated plated through-hole pad.
+    pub(super) castellated_hole: Option<(Point, i64)>,
     pub(super) center: Point,
     shape: PadShape,
     analytic: Option<super::view::AnalyticLand>,
@@ -760,6 +762,7 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
     let membership = pad.net_membership;
     let center = pad.center;
     let plated_slot = pad.plated_slot;
+    let castellated_hole = pad.castellated.then_some(pad.drill_nm).flatten().map(|diameter| (center, diameter));
     let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, asymmetric_drill| Land {
         key,
         corners: land.corners,
@@ -769,6 +772,7 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
         plated_slot,
         group,
         asymmetric_drill,
+        castellated_hole,
         center: land.center,
         shape: land.shape,
         analytic: land.analytic,
