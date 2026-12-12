@@ -551,10 +551,7 @@ fn net_class_ratsnest_color_visibility_ui_commands_and_persistence() {
     run_edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"GND","rules":{}}));
     let (signal_class, gnd_class) = {
         let catalog = h.state().session.project().unwrap().net_classes();
-        (
-            catalog.definitions.iter().find(|d| d.name == "Signal").unwrap().id,
-            catalog.definitions.iter().find(|d| d.name == "GND").unwrap().id,
-        )
+        (catalog.definitions.iter().find(|d| d.name == "Signal").unwrap().id, catalog.definitions.iter().find(|d| d.name == "GND").unwrap().id)
     };
     let net_target = |h: &mut Harness<'_, PcbApp>, net: Uuid| {
         let app = h.state_mut();
@@ -650,10 +647,7 @@ fn net_class_ratsnest_color_visibility_ui_commands_and_persistence() {
             .is_err(),
         "unknown net class is refused"
     );
-    reopened
-        .state_mut()
-        .run_window_command(&ctx, "view.set_ratsnest_class", &json!({"view":reopened_view,"action":"all"}))
-        .unwrap();
+    reopened.state_mut().run_window_command(&ctx, "view.set_ratsnest_class", &json!({"view":reopened_view,"action":"all"})).unwrap();
     reopened.run();
     assert_eq!(airwires_with_color(&reopened, Some(red)).len(), 1, "All keeps custom class colour");
     assert_eq!(airwires(&reopened).len(), 1, "GND airwire returns after All");
@@ -676,13 +670,7 @@ fn five_pad_cross_mst_paints_four_airwires_and_live_routing_updates_count() {
     h.state_mut().run("project.new", &json!({"create_board":true}));
     let rev = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":rev}));
-    let offsets = [
-        (0_i64, 0_i64),
-        (0_i64, 10_000_000_i64),
-        (0_i64, -10_000_000_i64),
-        (-10_000_000_i64, 0_i64),
-        (10_000_000_i64, 0_i64),
-    ];
+    let offsets = [(0_i64, 0_i64), (0_i64, 10_000_000_i64), (0_i64, -10_000_000_i64), (-10_000_000_i64, 0_i64), (10_000_000_i64, 0_i64)];
     let mut symbols = Vec::new();
     for (i, (x_nm, y_nm)) in offsets.into_iter().enumerate() {
         let rev = h.state().session.revision();
@@ -736,12 +724,7 @@ fn five_pad_cross_mst_paints_four_airwires_and_live_routing_updates_count() {
     h.run();
     let center_px = to_screen(&h, center);
     for pressed in [true, false] {
-        h.event(egui::Event::PointerButton {
-            pos: center_px,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        });
+        h.event(egui::Event::PointerButton { pos: center_px, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
     }
     h.run();
     assert!(h.state().views.active.board.tracks.routing(), "route draft started on center pad");

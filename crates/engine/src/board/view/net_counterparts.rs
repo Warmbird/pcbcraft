@@ -61,8 +61,7 @@ impl BoardView<'_> {
             return Vec::new();
         };
         let classes = self.project.net_classes();
-        let ids: BTreeSet<_> =
-            record.class_bindings.iter().map(|binding| binding.class).filter(|class| classes.get(*class).is_some()).collect();
+        let ids: BTreeSet<_> = record.class_bindings.iter().map(|binding| binding.class).filter(|class| classes.get(*class).is_some()).collect();
         ids.into_iter().collect()
     }
 

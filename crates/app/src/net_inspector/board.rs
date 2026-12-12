@@ -140,8 +140,7 @@ impl NetInspector {
                                         let eye = pcbcraft_chrome::board::ratsnest_class_visibility(ui, &def.name, visible);
                                         automation::publish(ui, &eye, format!("net_inspector:{}:ratsnest_class:{}", view.0, def.id));
                                         if eye.clicked() {
-                                            let change =
-                                                if visible { RatsnestClassChange::Hide(def.id) } else { RatsnestClassChange::Show(def.id) };
+                                            let change = if visible { RatsnestClassChange::Hide(def.id) } else { RatsnestClassChange::Show(def.id) };
                                             action = Some(BoardAction::RatsnestClass(change));
                                         }
                                     }

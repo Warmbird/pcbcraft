@@ -196,13 +196,12 @@ impl BoardView<'_> {
             preview_shapes.push((preview.tip_layer, PadContour::capsule(preview.tip, preview.tip, 0.0)));
         }
         let touches_any = |layers: &[Uuid], contour: &PadContour| -> bool {
-            preview_shapes.iter().any(|(layer, shape)| {
-                layer.is_none_or(|l| layers.contains(&l)) && super::track::linear_copper_touches(shape, contour)
-            })
+            preview_shapes
+                .iter()
+                .any(|(layer, shape)| layer.is_none_or(|l| layers.contains(&l)) && super::track::linear_copper_touches(shape, contour))
         };
-        let touches_all_layers = |contour: &PadContour| -> bool {
-            preview_shapes.iter().any(|(_, shape)| super::track::linear_copper_touches(shape, contour))
-        };
+        let touches_all_layers =
+            |contour: &PadContour| -> bool { preview_shapes.iter().any(|(_, shape)| super::track::linear_copper_touches(shape, contour)) };
 
         let mut pad_nodes = BTreeMap::<(String, String), Vec<usize>>::new();
         for (idx, endpoint) in islands.endpoints.iter().enumerate() {
@@ -282,10 +281,7 @@ impl BoardView<'_> {
         }
 
         let chosen = mst_edges_sync(&islands.endpoints, &islands.nodes, &mut islands.parent);
-        Ok(chosen
-            .into_iter()
-            .map(|(lo, hi)| Airwire { net, from: islands.endpoints[lo].clone(), to: islands.endpoints[hi].clone() })
-            .collect())
+        Ok(chosen.into_iter().map(|(lo, hi)| Airwire { net, from: islands.endpoints[lo].clone(), to: islands.endpoints[hi].clone() }).collect())
     }
 
     /// Recompute exact Euclidean MST airwires for the given accepted nets while a footprint is
@@ -322,8 +318,15 @@ impl BoardView<'_> {
         let mut lines = Vec::new();
         for &net in nets {
             let Some(state) = baseline.nets.get(net) else { continue };
-            let mut islands =
-                build_net_islands_sync(self, state, net, copper, &internal_groups, jumper_islands.get(&net).map(Vec::as_slice), Some((footprint, &transform)));
+            let mut islands = build_net_islands_sync(
+                self,
+                state,
+                net,
+                copper,
+                &internal_groups,
+                jumper_islands.get(&net).map(Vec::as_slice),
+                Some((footprint, &transform)),
+            );
             let chosen = mst_edges_sync(&islands.endpoints, &islands.nodes, &mut islands.parent);
             for (lo, hi) in chosen {
                 lines.push(Airwire { net, from: islands.endpoints[lo].clone(), to: islands.endpoints[hi].clone() });

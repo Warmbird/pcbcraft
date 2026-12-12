@@ -174,11 +174,7 @@ impl RatsnestClasses {
     /// In normal mode (`only == false`), hiding any of a net's classes hides that net's airwires.
     /// In show-only mode (`only == true`), a net is drawn only if at least one of its classes is shown.
     pub(super) fn hides(&self, classes: &[uuid::Uuid]) -> bool {
-        if self.only {
-            !classes.iter().any(|class| self.classes.contains(class))
-        } else {
-            classes.iter().any(|class| self.classes.contains(class))
-        }
+        if self.only { !classes.iter().any(|class| self.classes.contains(class)) } else { classes.iter().any(|class| self.classes.contains(class)) }
     }
 
     /// Whether the view shows only the listed net classes.

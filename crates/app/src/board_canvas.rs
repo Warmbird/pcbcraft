@@ -887,18 +887,9 @@ pub(super) fn show(
                 Some(crate::board_appearance::RouteContact::Copper(id)) => conn.copper_membership(id),
                 Some(crate::board_appearance::RouteContact::Pad(name)) => footprints
                     .iter()
-                    .find_map(|fp| {
-                        fp.pads
-                            .iter()
-                            .find(|pad| pad.center == start_pt)
-                            .and_then(|pad| conn.pad_membership(&fp.id, &pad.number))
-                    })
+                    .find_map(|fp| fp.pads.iter().find(|pad| pad.center == start_pt).and_then(|pad| conn.pad_membership(&fp.id, &pad.number)))
                     .or_else(|| {
-                        ratsnest
-                            .lines
-                            .iter()
-                            .find(|line| line.from.position == start_pt || line.to.position == start_pt)
-                            .map(|line| line.net)
+                        ratsnest.lines.iter().find(|line| line.from.position == start_pt || line.to.position == start_pt).map(|line| line.net)
                     })
                     .or_else(|| {
                         let target_name = name.as_deref()?;
@@ -906,8 +897,7 @@ pub(super) fn show(
                     }),
                 None => None,
             };
-            routed_net
-                .and_then(|net_idx| project.ratsnest_live_for_net(&conn.copper, net_idx, &preview).ok().map(|lines| (net_idx, lines)))
+            routed_net.and_then(|net_idx| project.ratsnest_live_for_net(&conn.copper, net_idx, &preview).ok().map(|lines| (net_idx, lines)))
         } else {
             None
         };
@@ -947,10 +937,7 @@ pub(super) fn show(
                 } else {
                     &[]
                 };
-                let hidden = || {
-                    style_airwires
-                        && (state.ratsnest_nets.hides(net_id) || (has_class_filter && state.ratsnest_classes.hides(classes)))
-                };
+                let hidden = || style_airwires && (state.ratsnest_nets.hides(net_id) || (has_class_filter && state.ratsnest_classes.hides(classes)));
                 if !airwire_drawn(overlay, selected, hidden) {
                     return;
                 }

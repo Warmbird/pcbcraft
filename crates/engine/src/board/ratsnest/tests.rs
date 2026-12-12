@@ -204,11 +204,11 @@ fn five_pad_cross_fixture() -> (Session, uuid::Uuid) {
         .unwrap()
         .id;
     let offsets = [
-        (0_i64, 0_i64),            // Center
-        (0_i64, 10_000_000_i64),   // North
-        (0_i64, -10_000_000_i64),  // South
-        (-10_000_000_i64, 0_i64),  // West
-        (10_000_000_i64, 0_i64),   // East
+        (0_i64, 0_i64),           // Center
+        (0_i64, 10_000_000_i64),  // North
+        (0_i64, -10_000_000_i64), // South
+        (-10_000_000_i64, 0_i64), // West
+        (10_000_000_i64, 0_i64),  // East
     ];
     for index in 0..offsets.len() {
         session.apply(PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
@@ -246,10 +246,7 @@ fn five_pad_cross_fixture() -> (Session, uuid::Uuid) {
     let project = session.project().unwrap();
     let at = project.terminal_position(project.symbols[0].terminals()[0]).unwrap();
     session
-        .apply(
-            crate::net_labels::ADD,
-            &json!({"name":"CROSS","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}),
-        )
+        .apply(crate::net_labels::ADD, &json!({"name":"CROSS","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}))
         .unwrap();
     session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
     (session, front)
@@ -388,17 +385,9 @@ fn live_footprint_move_preview_updates_mst_topology() {
     let full = view.ratsnest().unwrap();
     let net = full.lines[0].net;
     // Find the North pad's footprint (0, 10mm) and drag it to (12mm, 0) beside East (10mm, 0).
-    let north_fp = full
-        .lines
-        .iter()
-        .flat_map(|l| [&l.from, &l.to])
-        .find(|ep| ep.position == Point { x_nm: 0, y_nm: 10_000_000 })
-        .unwrap()
-        .footprint
-        .clone();
-    let moved = view
-        .ratsnest_live_for_moved_footprint(&copper, &[net], &north_fp, |_| Point { x_nm: 12_000_000, y_nm: 0 })
-        .unwrap();
+    let north_fp =
+        full.lines.iter().flat_map(|l| [&l.from, &l.to]).find(|ep| ep.position == Point { x_nm: 0, y_nm: 10_000_000 }).unwrap().footprint.clone();
+    let moved = view.ratsnest_live_for_moved_footprint(&copper, &[net], &north_fp, |_| Point { x_nm: 12_000_000, y_nm: 0 }).unwrap();
     assert_eq!(moved.len(), 4);
     // MST now connects (12mm, 0) to East (10mm, 0) (2 mm) instead of Center (12 mm): total 32 mm.
     assert!((total_length_nm(&moved) - 32_000_000.0).abs() <= 1_000.0, "expected 32 mm, got {}", total_length_nm(&moved));

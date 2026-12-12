@@ -697,11 +697,7 @@ impl PcbApp {
         let Some(DocumentTarget::Board(target)) = editor.target() else { return };
         let Some(board) = self.session.project().and_then(|project| project.board_view(target)) else { return };
         let Some(def) = board.net_classes().get(class) else { return };
-        let color = editor
-            .board
-            .ratsnest_classes
-            .class_color(class)
-            .unwrap_or_else(|| pcbcraft_chrome::canvas_scheme::active().ratsnest);
+        let color = editor.board.ratsnest_classes.class_color(class).unwrap_or_else(|| pcbcraft_chrome::canvas_scheme::active().ratsnest);
         let [r, g, b, _] = color.to_array();
         self.dialog = crate::Dialog::BoardColor(Edit {
             source,
