@@ -2921,7 +2921,8 @@ fn multi_layer_zone_shape_findings_name_each_layer_and_clear_after_cleanup() -> 
     let tip = Point { x_nm: 60_000_000, y_nm: 5_000_000 };
     let points = [Point { x_nm: 40_000_000, y_nm: 2_366_950 }, tip, Point { x_nm: 40_000_000, y_nm: 7_633_050 }];
     let set_zone = super::super::zones::SET_ZONE;
-    s.apply(set_zone, &json!({"zone":zone.id,"layers":[layers[0],layers[1]],"points":points,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    let args = json!({"zone":zone.id,"layers":[layers[0],layers[1]],"points":points,"expected_revision":s.revision()});
+    s.apply(set_zone, &args).map_err(|e| e.to_string())?;
     let before = s.check_design(&json!({})).map_err(|e| e.to_string())?;
     assert_eq!(before["counts"]["zone_acute_angle"], 2, "{before}");
     let layer_names: Vec<String> = view(&s).layers().into_iter().filter(|l| layers[..2].contains(&l.id)).map(|l| l.name).collect();

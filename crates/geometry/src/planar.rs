@@ -753,8 +753,8 @@ impl Regions {
                     .map(|seg| profile::curve_on_frame(&kernel, &frame, 0., seg))
                     .collect::<solidcore::Result<Vec<_>>>()
                     .map_err(kernel_error)?;
-                if let Some(body) = kernel::offset_region(&mut kernel, &curves, distance_nm / NM_PER_MM as f64, !allow_fine_retry).map_err(kernel_error)?
-                {
+                let distance_mm = distance_nm / NM_PER_MM as f64;
+                if let Some(body) = kernel::offset_region(&mut kernel, &curves, distance_mm, !allow_fine_retry).map_err(kernel_error)? {
                     if self.region_count() == 1 {
                         return kernel::finish(&kernel, body);
                     }

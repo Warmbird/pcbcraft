@@ -48,8 +48,12 @@ impl Diagnostics {
     pub(in crate::board) fn step(&mut self, view: BoardView<'_>, canceled: Option<&AtomicBool>) -> Result<Option<Vec<Problem>>, String> {
         check_cancel(canceled)?;
         let Some(zone) = self.fill.zones.get(self.zone) else { return Ok(Some(std::mem::take(&mut self.problems))) };
-        let authored =
-            self.authored_index.get(&zone.id).and_then(|&i| view.zones().get(i)).filter(|z| z.on_layer(zone.layer)).ok_or("Missing authored fill zone")?;
+        let authored = self
+            .authored_index
+            .get(&zone.id)
+            .and_then(|&i| view.zones().get(i))
+            .filter(|z| z.on_layer(zone.layer))
+            .ok_or("Missing authored fill zone")?;
         let Some(island) = zone.islands.get(self.island) else {
             self.zone += 1;
             self.island = 0;

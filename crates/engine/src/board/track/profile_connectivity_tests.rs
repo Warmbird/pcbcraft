@@ -167,12 +167,8 @@ fn stock_connectivity_intact_severed_and_bypass() {
     assert_eq!(severed["counts"], json!({"edge_clearance":1,"zone_sliver":1}));
     let violations = severed["violations"].as_array().unwrap();
     assert_eq!(violations.len(), 2, "{severed}");
-    assert!(
-        violations
-            .iter()
-            .any(|v| *v == json!({"kind":"edge_clearance","at":point(17_100_000, 8_000_000),"items":[original_track],"message":"Copper crosses the Board Outline"})),
-        "{severed}"
-    );
+    let edge = json!({"kind":"edge_clearance","at":point(17_100_000, 8_000_000),"items":[original_track],"message":"Copper crosses the Board Outline"});
+    assert!(violations.iter().any(|v| *v == edge), "{severed}");
     assert!(
         violations.iter().any(|v| {
             v["kind"] == "zone_sliver"
