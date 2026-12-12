@@ -1449,12 +1449,7 @@ fn drill_file(
     if plating == DrillPlating::Plated && !castellated.is_empty() {
         castellated.sort_by_key(|point| (point.x_nm, point.y_nm));
         for point in castellated.into_iter().map(|point| frame.to_output(point)) {
-            let _ = writeln!(
-                text,
-                "; CASTELLATED X{} Y{}",
-                mm(point.x_nm, DRILL_COORDINATE_DECIMALS),
-                mm(point.y_nm, DRILL_COORDINATE_DECIMALS)
-            );
+            let _ = writeln!(text, "; CASTELLATED X{} Y{}", mm(point.x_nm, DRILL_COORDINATE_DECIMALS), mm(point.y_nm, DRILL_COORDINATE_DECIMALS));
         }
     }
     text.push_str("FMAT,2\nMETRIC\n");
