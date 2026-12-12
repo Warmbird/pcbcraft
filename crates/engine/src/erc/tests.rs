@@ -11,14 +11,16 @@ fn stub() -> Session {
     s
 }
 
-/// The registry has a fixed rule order with stable ids and titles, and a run reports the rules in
-/// registry order with exact per-rule and overall totals.
+/// The registry lists rules in fixed order with stable ids and titles, and a run reports the
+/// rules in registry order with exact per-rule and overall totals.
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "power_nets"]);
+    assert_eq!(ids, ["no_connect", "bus", "pin_conflict", "power_nets"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
-    assert_eq!(rules()[1].title, "Power and ground nets");
+    assert_eq!(rules()[1].title, "Bus names and entries");
+    assert_eq!(rules()[2].title, "Pin-type and interface conflicts");
+    assert_eq!(rules()[3].title, "Power and ground nets");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -28,6 +30,12 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[1].title, rules()[1].title);
     assert_eq!(report.rules[1].total_findings, 0);
     assert!(!report.rules[1].truncated);
+    assert_eq!(report.rules[2].title, rules()[2].title);
+    assert_eq!(report.rules[2].total_findings, 0);
+    assert!(!report.rules[2].truncated);
+    assert_eq!(report.rules[3].title, rules()[3].title);
+    assert_eq!(report.rules[3].total_findings, 0);
+    assert!(!report.rules[3].truncated);
     assert!(report.power_nets().is_some());
     assert_eq!(report.total_findings, 2);
     assert_eq!(report.project, s.project().unwrap().id());

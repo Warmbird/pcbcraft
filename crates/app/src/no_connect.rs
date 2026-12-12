@@ -35,6 +35,22 @@ pub(super) struct Inspection {
     pub(super) row_builds: usize,
 }
 
+/// Bus findings shown in the ERC dialog before the no-connect rows.
+const BUS_ROWS: usize = 20;
+
+/// List the bus rule's findings as plain lines: severity, rule and the bus or entry. Their
+/// positions and names stay in the shared report and in `schematic.inspect_buses`.
+fn bus_findings(ui: &mut Ui, report: &pcbcraft_engine::buses::Report) {
+    ui.label(shell::dim(format!("{} · Findings: {}", erc::BUS.title, report.total_findings)));
+    for finding in report.findings.iter().take(BUS_ROWS) {
+        let names = if finding.names.is_empty() { String::new() } else { format!(" ({})", finding.names.join(", ")) };
+        ui.label(format!("{} · {} · {}{names}", finding.severity, finding.rule.replace('_', " "), finding.object));
+    }
+    if report.total_findings > BUS_ROWS {
+        ui.label(shell::dim(format!("{} more bus findings", report.total_findings - BUS_ROWS)));
+    }
+}
+
 impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
         Self {
@@ -202,13 +218,13 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
                 painter,
                 center,
                 camera.unit_step(),
-                if connected || incompatible { Tokens::get().error } else { Tokens::get().schematic_no_connect },
+                if connected || incompatible { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect },
             );
             let target = Attachment::Pin(pcbcraft_engine::no_connect::Target { part: symbol.component_id(), terminal: terminal.number().into() });
             if selected.no_connects.contains(&target) {
-                selection_outline(painter, center, camera.unit_step(), Tokens::get().accent);
+                selection_outline(painter, center, camera.unit_step(), Tokens::drawing().accent);
             } else if highlighted.no_connects.contains(&target) {
-                selection_outline(painter, center, camera.unit_step(), Tokens::get().schematic_highlight);
+                selection_outline(painter, center, camera.unit_step(), Tokens::drawing().schematic_highlight);
             }
             ui.interact(
                 Rect::from_center_size(center, vec2(12., 12.)),
@@ -225,11 +241,11 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
         if !rect.contains(center) {
             continue;
         }
-        cross(painter, center, camera.unit_step(), if conflict { Tokens::get().error } else { Tokens::get().schematic_no_connect });
+        cross(painter, center, camera.unit_step(), if conflict { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect });
         if selected.no_connects.contains(&Attachment::WireEnd(target.clone())) {
-            selection_outline(painter, center, camera.unit_step(), Tokens::get().accent);
+            selection_outline(painter, center, camera.unit_step(), Tokens::drawing().accent);
         } else if highlighted.no_connects.contains(&Attachment::WireEnd(target.clone())) {
-            selection_outline(painter, center, camera.unit_step(), Tokens::get().schematic_highlight);
+            selection_outline(painter, center, camera.unit_step(), Tokens::drawing().schematic_highlight);
         }
         ui.interact(Rect::from_center_size(center, vec2(20., 20.)), ui.scope_id().with(("no_connect_end", &target.junction)), egui::Sense::hover())
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "No connect wire end"));
@@ -275,6 +291,7 @@ impl PcbApp {
             match &run.result {
                 erc::RuleResult::NoConnectCheck(check) => self.push_no_connect_rows(check, &mut rows),
                 erc::RuleResult::PowerNetsCheck(check) => push_power_net_rows(check, &mut rows),
+                erc::RuleResult::BusCheck(_) | erc::RuleResult::PinConflictCheck(_) => {}
             }
         }
         rows
@@ -365,6 +382,9 @@ impl PcbApp {
         }
         let ran = self.session.erc_report();
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
+        let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
+        let conflicts = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.pin_conflict());
+        let conflict_rows = conflicts.map_or(&[][..], |conflicts| conflicts.findings.as_slice());
         let snapshot = self.session.snapshot();
         let rows: &[Row] = match ran.as_ref().filter(|(_, status)| *status == erc::Status::Current) {
             Some((ran_report, _)) => {
@@ -395,18 +415,22 @@ impl PcbApp {
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match &ran {
                 Some((ran, erc::Status::Current)) => {
-                    let rules = ran.rules.iter().map(|run| run.title).collect::<Vec<_>>().join(" · ");
-                    let total_markers = ran.no_connect().map_or(0, |report| report.total_markers);
-                    ui.label(shell::dim(format!("Revision {} · {rules}", ran.revision)));
+                    let rule_titles = ran.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+                    let total_markers = report.map_or(0, |report| report.total_markers);
+                    ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
                     ui.label(format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings));
-                    if ran.total_findings == 0 && total_markers == 0 {
+                    if let Some(conflicts) = conflicts {
+                        ui.label(format!("Pin conflicts · Errors: {} · Warnings: {}", conflicts.error_count, conflicts.warning_count));
+                        if conflicts.findings.len() < conflicts.total_findings {
+                            ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
+                        }
+                    }
+                    let buses = ran.bus().filter(|buses| buses.total_findings > 0);
+                    if ran.total_findings == 0 && total_markers == 0 && buses.is_none() {
                         ui.label("No problems found.");
                     }
-                    if ran.rules.iter().any(|run| run.truncated) {
-                        let shown_markers = ran.no_connect().map_or(0, |report| report.markers.len() + report.wire_markers.len());
-                        let shown_findings = ran.no_connect().map_or(0, |report| report.findings.len() + report.wire_findings.len())
-                            + ran.power_nets().map_or(0, |report| report.findings.len());
-                        ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
+                    if let Some(buses) = buses {
+                        bus_findings(ui, buses);
                     }
                 }
                 Some((ran, erc::Status::Stale)) => {
@@ -420,10 +444,26 @@ impl PcbApp {
             if input.is_none() {
                 ui.label(shell::dim("Open a schematic view to navigate."));
             }
-            let count = rows.len();
+            if let Some((ran, erc::Status::Current)) = &ran
+                && (report.is_some_and(|report| report.truncated) || ran.power_nets().is_some_and(|report| report.truncated))
+            {
+                let shown_markers = report.map_or(0, |report| report.markers.len() + report.wire_markers.len());
+                let shown_findings = report.map_or(0, |report| report.findings.len() + report.wire_findings.len())
+                    + ran.power_nets().map_or(0, |report| report.findings.len());
+                ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
+            }
+            let count = conflict_rows.len() + rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 for index in range {
+                    if let Some(finding) = conflict_rows.get(index) {
+                        let label = format!("{} · {} · {}", finding.severity.as_str(), finding.cell, finding.net);
+                        ui.add(egui::Label::new(label.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(label.as_str());
+                        let detail = format!("{} endpoints · {}", finding.total_members, finding.reason.unwrap_or("Conflicting connection types"));
+                        ui.add(egui::Label::new(detail.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(detail.as_str());
+                        continue;
+                    }
+                    let index = index - conflict_rows.len();
                     let Some(Row { removable, label, summary, positions }) = rows.get(index) else { continue };
                     ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
                     ui.horizontal(|ui| {
