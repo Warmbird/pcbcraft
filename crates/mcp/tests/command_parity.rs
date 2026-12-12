@@ -1022,8 +1022,16 @@ fn stitch_zones_cases(coverage: &mut Coverage) {
     let copper: Vec<_> = layers.iter().filter(|l| l["purpose"] == "copper").map(|l| l["id"].clone()).collect();
     let a = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}))["project"]["schematic"]["symbols"][0]["id"].clone();
     let b = seed(&mut s, "schematic.place_resistor", json!({"x_nm":10_000_000,"y_nm":0}))["project"]["schematic"]["symbols"][1]["id"].clone();
-    seed(&mut s, "pcb.place_footprint", json!({"symbol":a,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":2_000_000,"y_nm":2_000_000}));
-    seed(&mut s, "pcb.place_footprint", json!({"symbol":b,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":12_000_000,"y_nm":2_000_000}));
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":a,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":2_000_000,"y_nm":2_000_000}),
+    );
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":b,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":12_000_000,"y_nm":2_000_000}),
+    );
     seed(&mut s, "schematic.connect_pins", json!({"from":{"symbol":a,"terminal":"1"},"to":{"symbol":b,"terminal":"1"}}));
     seed(&mut s, "pcb.initialize_update_baseline", json!({}));
     let mm = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
