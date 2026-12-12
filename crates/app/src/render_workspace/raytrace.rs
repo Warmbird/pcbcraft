@@ -612,7 +612,7 @@ mod tests {
             .session
             .apply(SET_ZONE, &serde_json::json!({"zone":zone.id,"options":options,"expected_revision":rev}))
             .unwrap();
-        assert_eq!(harness.state().session.execute(REFILL_ZONES, &serde_json::json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+        assert_eq!(harness.state_mut().session.execute(REFILL_ZONES, &serde_json::json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
 
         let after_rev = harness.state().session.revision();
         let after_snapshot = harness.state().session.snapshot().unwrap();

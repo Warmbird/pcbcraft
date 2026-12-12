@@ -1221,6 +1221,7 @@ fn zone_mask_opening_matches_fill_tracks_refill_and_undoes() {
     assert!(mask_top_off.pours.is_empty(), "mask_opening off writes no mask pour regions");
     assert!(mask_bot_off.pours.is_empty());
     let pad_flashes_before = mask_top_off.flashes.len() + mask_top_off.rounded_flashes.len();
+    let ratsnest_off = view(&s).ratsnest().unwrap();
 
     // Turning mask_opening on is one undo step and writes exact fill contours to Mask_Top only.
     let rev_on_before = s.revision();
@@ -1241,7 +1242,7 @@ fn zone_mask_opening_matches_fill_tracks_refill_and_undoes() {
     assert_eq!(mask_top_on.flashes.len() + mask_top_on.rounded_flashes.len(), pad_flashes_before, "pad mask openings stay intact");
     assert!(mask_top_on.objects.iter().all(|(_, obj)| obj.net.is_none()), "solder mask carries no copper net attributes");
     // Pads and holes inside the pour stay connected (same ratsnest / connectivity as before).
-    assert!(view(&s).ratsnest().airwires.iter().all(|wire| wire.net != "ACCEPTED"), "ACCEPTED pads stay connected");
+    assert_eq!(view(&s).ratsnest().unwrap().lines, ratsnest_off.lines, "pads inside the pour keep their connectivity");
 
     // Manufacturing review reader opens the archive with curved pour openings on Mask_Top.
     let archive = s.export_fabrication_archive(&json!({})).unwrap();
@@ -1257,7 +1258,7 @@ fn zone_mask_opening_matches_fill_tracks_refill_and_undoes() {
     let mask_only_read = read_gerber(&mask_only_files, TOP_MASK);
     assert_eq!(mask_only_read.pours, top_on.pours);
     s.execute(UNFILL_ZONES, &json!({})).unwrap();
-    assert!(s.export_fabrication(&mask_only).unwrap_err().contains("Copper pours are removed"));
+    assert!(s.export_fabrication(&mask_only).unwrap_err().to_string().contains("Copper pours are removed"));
     assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
 
     // Moving a foreign track that cuts the fill updates the mask opening at the next refill (1 undo step).

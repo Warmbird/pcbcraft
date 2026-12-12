@@ -961,7 +961,7 @@ fn zone_mask_opening_checkbox_commits_once_warns_on_inner_and_undoes() {
     let setup = h.state().session.project().unwrap().board_setup().unwrap();
     let copper_count = setup.copper_stack().count();
     if copper_count < 4 {
-        let mut s = h.state_mut();
+        let s = h.state_mut();
         s.session
             .apply(
                 pcbcraft_engine::INITIALIZE_BOARD_SETUP,
