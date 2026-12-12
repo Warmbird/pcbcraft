@@ -970,8 +970,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let setup_format = pair_class_setup_format || project.format == SIMULATION_SETUP_PROJECT_FORMAT;
     let storage_format =
         project.format == STORAGE_PROJECT_FORMAT || ((variable_format || setup_format || pair_class_format) && project.model_storage.is_some());
-    let simulation_format =
-        pair_class_format || variable_format || setup_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
+    let simulation_format = pair_class_format || variable_format || setup_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
     let simulation_setups = match (setup_format, documents.contains_key(SIMULATION_SETUP_PATH)) {
         (true, true) => {
             let doc: SimulationSetupDocument = parse_versioned(documents, SIMULATION_SETUP_PATH)?;

@@ -602,9 +602,8 @@ fn pair_classes_and_simulation_setups_round_trip_together() {
     let (mut session, pair) = fixture(false);
     let class = Uuid::from_u128(1);
     let sheet = session.project().unwrap().sheet_target().id();
-    let format_of = |documents: &crate::persistence::Documents| -> Value {
-        serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap()["format"].clone()
-    };
+    let format_of =
+        |documents: &crate::persistence::Documents| -> Value { serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap()["format"].clone() };
     apply(&mut session, SET_PAIR_CLASS, json!({"class":class,"name":"Wide","priority":1,"pairs":[pair]}));
     apply(&mut session, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{"playback_speed":2.0}}));
     let both = encode_documents(session.snapshot().unwrap()).unwrap();

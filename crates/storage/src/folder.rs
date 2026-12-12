@@ -966,9 +966,7 @@ mod tests {
         assert_eq!(preview(&root).unwrap(), classes);
 
         let sheet = session.project().unwrap().sheet_target().id();
-        session
-            .apply(SET_SETUP, &json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":session.revision()}))
-            .unwrap();
+        session.apply(SET_SETUP, &json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":session.revision()})).unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
         assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/76"));
         assert!(authored.contains_key(SIMULATION_SETUP_PATH));
