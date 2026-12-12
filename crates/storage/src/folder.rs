@@ -1,7 +1,8 @@
 //! Recoverable publication of the independently diffable project documents.
 
 use pcbcraft_engine::persistence::{
-    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, is_document_path, project_owns_variants,
+    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_STORED_BYTES, SIMULATION_SETUP_PATH, decode_documents, document_limit,
+    is_document_path, project_owns_simulation_setup, project_owns_variants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -397,12 +398,12 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
             claimed
                 .as_ref()
                 .map(|claimed| {
-                    if claimed.size > MAX_DOCUMENT_BYTES {
+                    if claimed.size > document_limit(&change.path) {
                         return Err("Recovery payload exceeds its size limit.".to_owned());
                     }
                     let bytes = recovery.read(&format!("{index}.{suffix}"), claimed.size).map_err(error)?.ok_or("Missing recovery payload")?;
                     total += bytes.len();
-                    if total > MAX_DOCUMENTS_BYTES * 2 || bytes.len() != claimed.size || digest(&bytes) != claimed.sha256 {
+                    if total > MAX_STORED_BYTES * 2 || bytes.len() != claimed.size || digest(&bytes) != claimed.sha256 {
                         return Err("Recovery payload size or digest mismatch.".to_owned());
                     }
                     Ok(bytes)
@@ -439,7 +440,7 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         // This checkpoint exercises a directory being replaced after resolution. Publication
         // remains bound to the captured parent, and the final consistency check refuses adoption.
         checkpoint(&format!("resolved:{relative}"))?;
-        let current = bound.parent.read(&bound.name, MAX_DOCUMENT_BYTES).map_err(error)?;
+        let current = bound.parent.read(&bound.name, document_limit(&relative)).map_err(error)?;
         if current != before && current != after {
             return Err(format!("{relative} changed during recovery; publication stopped."));
         }
@@ -576,6 +577,11 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
             documents.insert(name.to_owned(), bytes);
         }
     }
+    if documents.get(entry_point).is_some_and(|entry| project_owns_simulation_setup(entry))
+        && let Some(bytes) = existing(&root.join(SIMULATION_SETUP_PATH))?
+    {
+        documents.insert(SIMULATION_SETUP_PATH.into(), bytes);
+    }
     if let Some(entry) = documents.get(entry_point)
         && let Some(path) = pcbcraft_engine::persistence::project_board_path(entry)?
         && path != "board.json"
@@ -601,7 +607,7 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
             Err(e) => return Err(error(e)),
         }
     }
-    if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES * multiplier {
+    if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_STORED_BYTES * multiplier {
         return Err("Project folder exceeds its document or size limit.".to_owned());
     }
     Ok(documents)
@@ -646,8 +652,9 @@ fn scan(
         if !is_document_path(&relative) || !metadata.is_file() {
             return Err(format!("{relative}: unexpected project file"));
         }
-        documents.insert(relative, read_regular(&path, MAX_DOCUMENT_BYTES)?);
-        if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES * multiplier {
+        let limit = document_limit(&relative);
+        documents.insert(relative, read_regular(&path, limit)?);
+        if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_STORED_BYTES * multiplier {
             return Err("Project folder exceeds its document or size limit.".to_owned());
         }
     }
@@ -777,7 +784,7 @@ fn bind_directory(root: &crate::bound::Directory, relative: &str) -> Result<Opti
 /// Read through the same no-follow parent binding used for writes, preserving absence.
 fn bound_existing(root: &crate::bound::Directory, relative: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(bound) = bind_document(root, relative, false)? else { return Ok(None) };
-    bound.parent.read(&bound.name, MAX_DOCUMENT_BYTES).map_err(|error| format!("{relative}: {error}"))
+    bound.parent.read(&bound.name, document_limit(relative)).map_err(|error| format!("{relative}: {error}"))
 }
 
 /// Refuse symlinked or non-directory roots and owned subdirectories.
@@ -872,7 +879,7 @@ mod tests {
         assert!(!root.exists());
     }
 
-    /// A pair-class project (project/70) owns `variants/` only while it lists variants. Without
+    /// A pair-class project (project/75) owns `variants/` only while it lists variants. Without
     /// them, a user file there is left alone; the first variant refuses a conflicting file, and
     /// once saved the variants reopen, preview, refuse a stray document and count for Trash.
     #[test]
@@ -887,7 +894,7 @@ mod tests {
             .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
             .unwrap();
         let classes = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/70"));
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/75"));
         save(&root, None, &classes, &mut |_| Ok(())).unwrap();
 
         let id = "00000000-0000-0000-0000-000000000084";
@@ -901,7 +908,7 @@ mod tests {
 
         session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/70"));
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/75"));
         let listed = format!("variants/{id}.json");
         assert!(authored.contains_key(&listed));
         let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
@@ -925,6 +932,57 @@ mod tests {
             assert!(refusal.contains(&stray), "{refusal}");
         }
         fs::remove_file(root.join(&stray)).unwrap();
+
+        let recycled = dir.path().join("recycled");
+        trash_archived_folder_with(&root, &authored, |source| fs::rename(source, &recycled).map_err(error)).unwrap();
+        assert_eq!(load(&recycled).unwrap(), authored);
+    }
+
+    /// A pair-class project without Simulation setups (project/75) leaves an unmanaged
+    /// `simulation.json` untouched; saving the first setup (project/76) refuses to overwrite it,
+    /// and once saved project/76 owns, reloads, previews and recycles `simulation.json`.
+    #[test]
+    fn pair_class_project_owns_simulation_setup_only_under_format_76() {
+        use pcbcraft_engine::{
+            persistence::{SIMULATION_SETUP_PATH, document_format},
+            simulation_setup::SET_SETUP,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pair-class-simulation");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Pair classes"})).unwrap();
+        let class = "00000000-0000-0000-0000-000000000001";
+        session
+            .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
+            .unwrap();
+        let classes = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/75"));
+        save(&root, None, &classes, &mut |_| Ok(())).unwrap();
+
+        let unmanaged = root.join(SIMULATION_SETUP_PATH);
+        let notes = b"Unmanaged simulation notes";
+        fs::write(&unmanaged, notes).unwrap();
+        assert_eq!(load(&root).unwrap(), classes);
+        assert_eq!(preview(&root).unwrap(), classes);
+
+        let sheet = session.project().unwrap().sheet_target().id();
+        session
+            .apply(SET_SETUP, &json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":session.revision()}))
+            .unwrap();
+        let authored = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/76"));
+        assert!(authored.contains_key(SIMULATION_SETUP_PATH));
+        let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
+        assert!(refusal.contains(SIMULATION_SETUP_PATH), "{refusal}");
+        assert_eq!(fs::read(&unmanaged).unwrap(), notes);
+        assert_eq!(load(&root).unwrap(), classes);
+
+        fs::remove_file(&unmanaged).unwrap();
+        save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), authored);
+        assert_eq!(preview(&root).unwrap(), authored);
+        let reopened = decode_documents(&load(&root).unwrap()).unwrap();
+        assert_eq!(reopened.simulation_setups, session.project().unwrap().simulation_setups);
 
         let recycled = dir.path().join("recycled");
         trash_archived_folder_with(&root, &authored, |source| fs::rename(source, &recycled).map_err(error)).unwrap();

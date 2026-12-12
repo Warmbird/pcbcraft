@@ -474,7 +474,7 @@ fn pair_classes_resolve_conflicting_gaps_without_replacing_pairs() {
 
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/70");
+        assert_eq!(entry["format"], "pcbcraft-project/75");
         assert_eq!(entry["net_classes"]["format"], "pcbcraft-net-classes/5");
         assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
         let mut malformed = saved.clone();
@@ -485,7 +485,7 @@ fn pair_classes_resolve_conflicting_gaps_without_replacing_pairs() {
         bad = entry;
         bad["format"] = json!("pcbcraft-project/68");
         malformed.insert(ENTRY_POINT.into(), serde_json::to_vec(&bad).unwrap());
-        assert!(decode_documents(&malformed).unwrap_err().contains("pcbcraft-project/70 and a nonempty pair-class catalog require each other."));
+        assert!(decode_documents(&malformed).unwrap_err().contains("pcbcraft-project/75 and a nonempty pair-class catalog require each other."));
 
         let revision = session.revision();
         let mut preview = params;
@@ -506,8 +506,8 @@ fn pair_classes_resolve_conflicting_gaps_without_replacing_pairs() {
     }
 }
 
-/// A pair class beside an active designator lock selects project/70 in both instance homes.
-/// Reopening keeps both records, retired draft headers are refused, and clearing the lock keeps /70.
+/// A pair class beside an active designator lock selects project/75 in both instance homes.
+/// Reopening keeps both records, retired draft headers are refused, and clearing the lock keeps /75.
 #[test]
 fn pair_classes_and_designator_locks_round_trip_together() {
     for board in [false, true] {
@@ -520,7 +520,7 @@ fn pair_classes_and_designator_locks_round_trip_together() {
         apply(&mut session, crate::SET_SYMBOL_FIELDS, locked_fields);
         let both = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/70");
+        assert_eq!(entry["format"], "pcbcraft-project/75");
         assert_eq!(entry["net_classes"]["pair_classes"][0]["pairs"][0], json!(pair));
         let reopened = decode_documents(&both).unwrap();
         assert_eq!(reopened.net_classes.pair_classes.len(), 1);
@@ -533,7 +533,7 @@ fn pair_classes_and_designator_locks_round_trip_together() {
             malformed.insert(ENTRY_POINT.into(), serde_json::to_vec(&bad).unwrap());
             let error = decode_documents(&malformed).unwrap_err();
             if format == "pcbcraft-project/68" {
-                assert!(error.contains("pcbcraft-project/70 and a nonempty pair-class catalog require each other."), "{error}");
+                assert!(error.contains("pcbcraft-project/75 and a nonempty pair-class catalog require each other."), "{error}");
             }
         }
         session.open_snapshot(reopened);
@@ -542,16 +542,16 @@ fn pair_classes_and_designator_locks_round_trip_together() {
         apply(&mut session, crate::SET_SYMBOL_FIELDS, unlocked_fields);
         let classes_only = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&classes_only[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/70");
+        assert_eq!(entry["format"], "pcbcraft-project/75");
         assert!(entry["components"].as_array().unwrap().iter().all(|part| part.get("designator_locked").is_none()));
         assert_eq!(encode_documents(decode_documents(&classes_only).unwrap()).unwrap(), classes_only);
         assert_eq!(entry["net_classes"]["pair_classes"][0]["pairs"][0], json!(pair));
     }
 }
 
-/// Pair classes and assembly variants share project/70: variants stay optional there, the
+/// Pair classes and assembly variants share project/75: variants stay optional there, the
 /// last pair class falls back to project/69 while a variant remains, and the last variant
-/// keeps project/70 while a pair class remains. An empty variant registry is refused.
+/// keeps project/75 while a pair class remains. An empty variant registry is refused.
 #[test]
 fn pair_classes_and_assembly_variants_select_one_entry_format() {
     for board in [false, true] {
@@ -565,7 +565,7 @@ fn pair_classes_and_assembly_variants_select_one_entry_format() {
         apply(&mut session, crate::CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
         let both = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/70");
+        assert_eq!(entry["format"], "pcbcraft-project/75");
         assert_eq!(entry["assembly_variants"], json!([variant]));
         assert!(both.contains_key(&format!("variants/{variant}.json")));
         let reopened = decode_documents(&both).unwrap();
@@ -587,11 +587,55 @@ fn pair_classes_and_assembly_variants_select_one_entry_format() {
         apply(&mut session, "edit.undo", json!({}));
         apply(&mut session, crate::DELETE_VARIANT, json!({"variant":variant}));
         let classes_only = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(format_of(&classes_only), "pcbcraft-project/70");
+        assert_eq!(format_of(&classes_only), "pcbcraft-project/75");
         assert!(serde_json::from_slice::<Value>(&classes_only[ENTRY_POINT]).unwrap().get("assembly_variants").is_none());
         assert!(!classes_only.keys().any(|path| path.starts_with("variants/")));
         assert_eq!(encode_documents(decode_documents(&classes_only).unwrap()).unwrap(), classes_only);
     }
+}
+
+/// Pair classes and saved Simulation setups combine in project/76: both `pair_classes` and
+/// `simulation.json` are required there, removing the last pair class returns to project/74,
+/// and removing the last setup returns to project/75.
+#[test]
+fn pair_classes_and_simulation_setups_round_trip_together() {
+    let (mut session, pair) = fixture(false);
+    let class = Uuid::from_u128(1);
+    let sheet = session.project().unwrap().sheet_target().id();
+    let format_of = |documents: &crate::persistence::Documents| -> Value {
+        serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap()["format"].clone()
+    };
+    apply(&mut session, SET_PAIR_CLASS, json!({"class":class,"name":"Wide","priority":1,"pairs":[pair]}));
+    apply(&mut session, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{"playback_speed":2.0}}));
+    let both = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(format_of(&both), "pcbcraft-project/76");
+    assert!(both.contains_key(crate::persistence::SIMULATION_SETUP_PATH));
+    let reopened = decode_documents(&both).unwrap();
+    assert_eq!(reopened.net_classes.pair_classes.len(), 1);
+    assert_eq!(reopened.simulation_setups.len(), 1);
+    assert_eq!(encode_documents(reopened).unwrap(), both);
+
+    let mut missing_setup = both.clone();
+    missing_setup.remove(crate::persistence::SIMULATION_SETUP_PATH);
+    assert!(decode_documents(&missing_setup).unwrap_err().contains("pcbcraft-project/76"));
+
+    let mut wrong_header = both.clone();
+    let mut entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
+    entry["format"] = json!("pcbcraft-project/75");
+    wrong_header.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    assert!(decode_documents(&wrong_header).unwrap_err().contains("pcbcraft-project/76"));
+
+    apply(&mut session, REMOVE_PAIR_CLASS, json!({"class":class}));
+    let setup_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(format_of(&setup_only), "pcbcraft-project/74");
+    assert_eq!(encode_documents(decode_documents(&setup_only).unwrap()).unwrap(), setup_only);
+
+    apply(&mut session, "edit.undo", json!({}));
+    apply(&mut session, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{}}));
+    let classes_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(format_of(&classes_only), "pcbcraft-project/75");
+    assert!(!classes_only.contains_key(crate::persistence::SIMULATION_SETUP_PATH));
+    assert_eq!(encode_documents(decode_documents(&classes_only).unwrap()).unwrap(), classes_only);
 }
 
 /// Actual schematic copy serializes and reopens without project-owned pairs/classes, whether
