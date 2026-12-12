@@ -1133,6 +1133,7 @@ impl PcbApp {
                         self.preferences.units,
                         &self.keymap,
                         outline_preview.as_ref(),
+                        self.preferences.hatch_unconfirmed_previews,
                     )
                 })
             })

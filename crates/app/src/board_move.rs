@@ -384,6 +384,7 @@ impl PcbApp {
             // Previews draw the same airwires the view does, per-net filter included.
             ratsnest_nets: view.board.ratsnest_nets.clone(),
             selection: items.footprints,
+            preview_selection: true,
             ..Default::default()
         };
         state.drawing.select_many(items.drawings);
@@ -411,6 +412,7 @@ impl PcbApp {
             self.preferences.units,
             &self.keymap,
             None,
+            self.preferences.hatch_unconfirmed_previews,
         );
         view.board.rotate_requested = 0;
         view.board.flip_requested = false;

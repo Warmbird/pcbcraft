@@ -2132,6 +2132,7 @@ impl PcbApp {
                                     &label,
                                     None,
                                     &self.keymap,
+                                    false,
                                 );
                                 #[cfg(not(target_arch = "wasm32"))]
                                 if let Some(flow) = &view.simulation {

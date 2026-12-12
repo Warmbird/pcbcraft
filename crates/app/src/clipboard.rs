@@ -524,6 +524,7 @@ impl PcbApp {
             label,
             None,
             &self.keymap,
+            true,
         );
         if input_enabled && pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);

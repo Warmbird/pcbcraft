@@ -126,6 +126,11 @@ impl Draft {
     pub(crate) fn back(&mut self) -> bool {
         self.corners.pop().is_some()
     }
+
+    /// Already-fixed wire vertices frozen by earlier clicks in this in-progress wire draft.
+    pub(crate) fn fixed_prefix(&self) -> Option<&[Point]> {
+        self.corners.last().map(Vec::as_slice)
+    }
 }
 
 /// Whether a transient preview keeps the wire identities and endpoints that decide net-wide
@@ -441,6 +446,8 @@ pub(super) fn paint(
     net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     appearances: &Appearances,
     paper: pcbcraft_chrome::paper::Appearance,
+    hatch_unconfirmed_previews: bool,
+    preview_wires: &std::collections::BTreeSet<String>,
 ) {
     let tokens = Tokens::drawing();
     let preview =
@@ -465,6 +472,11 @@ pub(super) fn paint(
         let color = wire_color(override_);
         let width = wire_width(camera, override_);
         let route = pcbcraft_engine::wire::wire_path(wire, from, to);
+        if hatch_unconfirmed_previews && preview_wires.contains(&wire.id()) {
+            let screen_pts: Vec<Pos2> = route.into_iter().map(|pt| camera.screen(pt, rect)).collect();
+            pcbcraft_chrome::preview_style::hatched_polyline(painter, &screen_pts, false, width, color);
+            continue;
+        }
         // A routed wire can cross the canvas/paper boundary; match against both resolved surfaces
         // so no portion can vanish into a same-coloured background.
         let matches_surface = matches_any_surface(color, paper);
@@ -723,10 +735,11 @@ pub(super) fn pick(
     draft: &Draft,
     auto_heal: bool,
     revision: u64,
+    hatch_unconfirmed_previews: bool,
 ) -> Option<(Anchor, bool)> {
     let clicked = response.clicked_by(PointerButton::Primary);
     let pointer = if clicked { response.interact_pointer_pos() } else { response.hover_pos() };
-    let target = preview(painter, rect, project, camera, start, draft, pointer, auto_heal, revision);
+    let target = preview(painter, rect, project, camera, start, draft, pointer, auto_heal, revision, hatch_unconfirmed_previews);
     if response.hovered()
         && let Some(pointer) = pointer
     {
@@ -765,6 +778,7 @@ pub(super) fn preview(
     pointer: Option<Pos2>,
     auto_heal: bool,
     revision: u64,
+    hatch_unconfirmed_previews: bool,
 ) -> Option<Anchor> {
     let tokens = Tokens::drawing();
     let mut cache = draft.target_cache.borrow_mut();
@@ -784,14 +798,21 @@ pub(super) fn preview(
         && let Some(to) = target.and_then(|anchor| anchor.position(project))
         && let Some(path) = draft.path(from, to, auto_heal)
     {
-        paint_emphasized(
-            painter,
-            rect,
-            camera,
-            path,
-            if target.is_some_and(|anchor| targets.connection_allowed(project, anchor)) { tokens.accent } else { tokens.error },
-            theme::SCHEMATIC_SYMBOL_STROKE,
-        );
+        let preview_color = if target.is_some_and(|anchor| targets.connection_allowed(project, anchor)) { tokens.accent } else { tokens.error };
+        if hatch_unconfirmed_previews {
+            // Already-fixed segments frozen by earlier clicks render solid in wire color;
+            // unconfirmed trailing segments leading to the cursor render hatched.
+            let (solid, tail) = draft.fixed_prefix().map(|fixed| split_fixed_prefix(fixed, &path)).unwrap_or_else(|| (Vec::new(), path.clone()));
+            if solid.len() >= 2 {
+                paint_stroked_route(painter, rect, camera, solid, tokens.schematic_wire, theme::SCHEMATIC_SYMBOL_STROKE);
+            }
+            if tail.len() >= 2 {
+                let screen_pts: Vec<Pos2> = tail.iter().map(|pt| camera.screen(*pt, rect)).collect();
+                pcbcraft_chrome::preview_style::hatched_polyline(painter, &screen_pts, false, theme::SCHEMATIC_SYMBOL_STROKE, preview_color);
+            }
+        } else {
+            paint_emphasized(painter, rect, camera, path, preview_color, theme::SCHEMATIC_SYMBOL_STROKE);
+        }
     }
     for &(endpoint, pos) in &targets.endpoints {
         let anchor = Anchor::Existing(endpoint);
@@ -964,4 +985,32 @@ fn paint_stroke(painter: &Painter, rect: Rect, camera: &Camera, points: Vec<Poin
     if points.len() >= 2 {
         painter.add(Shape::line(points.into_iter().map(|point| camera.screen(point, rect)).collect(), stroke));
     }
+}
+
+/// Partition `path` into `(fixed_prefix, unconfirmed_tail)` against already-clicked corners
+/// `fixed`, preserving the split vertex even when `auto_heal` merged a collinear continuation.
+fn split_fixed_prefix(fixed: &[Point], path: &[Point]) -> (Vec<Point>, Vec<Point>) {
+    if fixed.len() < 2 || path.len() < 2 || fixed[0] != path[0] {
+        return (Vec::new(), path.to_vec());
+    }
+    let matched = fixed.iter().zip(path).take_while(|(a, b)| a == b).count();
+    if matched >= fixed.len() {
+        return (path[..matched].to_vec(), path[matched - 1..].to_vec());
+    }
+    if matched >= 1 && matched < path.len() {
+        let a = path[matched - 1];
+        let b = path[matched];
+        let mid = fixed[matched];
+        let on_h = a.y_nm == b.y_nm && mid.y_nm == a.y_nm && ((a.x_nm < mid.x_nm && mid.x_nm < b.x_nm) || (b.x_nm < mid.x_nm && mid.x_nm < a.x_nm));
+        let on_v = a.x_nm == b.x_nm && mid.x_nm == a.x_nm && ((a.y_nm < mid.y_nm && mid.y_nm < b.y_nm) || (b.y_nm < mid.y_nm && mid.y_nm < a.y_nm));
+        if on_h || on_v {
+            let mut solid = path[..matched].to_vec();
+            solid.push(mid);
+            let mut tail = Vec::with_capacity(path.len() - matched + 1);
+            tail.push(mid);
+            tail.extend_from_slice(&path[matched..]);
+            return (solid, tail);
+        }
+    }
+    if matched >= 2 { (path[..matched].to_vec(), path[matched - 1..].to_vec()) } else { (Vec::new(), path.to_vec()) }
 }

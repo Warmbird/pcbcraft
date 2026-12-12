@@ -440,6 +440,9 @@ pub(super) struct BoardState {
     /// Each airwire's persistent net for the per-net ratsnest filter, reused between frames.
     pub(super) airwire_nets: AirwireNets,
     pub(super) selection: std::collections::BTreeSet<String>,
+    /// True on disposable clipboard-paste and mixed-move canvases where selected items are
+    /// unconfirmed previews rather than already-placed geometry.
+    pub(super) preview_selection: bool,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
     /// Nets whose airwires this view hides, by persistent net ID; saved with the view.
     pub(super) ratsnest_nets: RatsnestNets,
