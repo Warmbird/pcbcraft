@@ -49,6 +49,8 @@ pub struct CheckJob {
     courtyards: Vec<super::courtyard::Courtyard>,
     silk: Option<silkscreen::Capture>,
     silk_check: Option<silkscreen::Check>,
+    mask_bridge: Option<mask_bridge::Capture>,
+    mask_bridge_check: Option<mask_bridge::Check>,
     /// Footprint drills captured with the footprint batches, only when a hole rule is set.
     holes: Vec<super::holes::Hole>,
     hole_check: Option<super::holes::HoleCheck>,
@@ -108,6 +110,8 @@ impl Session {
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
+            mask_bridge: None,
+            mask_bridge_check: None,
             holes: Vec::new(),
             hole_check: None,
             report: None,
@@ -141,7 +145,7 @@ impl CheckJob {
     }
     /// Source authority once every checker phase finished; `None` while pending or canceled.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
-        (self.phase == 12).then(|| CompletedCheck(self.source.clone()))
+        (self.phase == 13).then(|| CompletedCheck(self.source.clone()))
     }
     /// Stage-local progress, available without waiting on worker completion.
     pub fn progress(&self) -> CheckProgress {
@@ -156,6 +160,7 @@ impl CheckJob {
             "Board outline",
             "Courtyards",
             "Silkscreen",
+            "Solder-mask bridges",
             "Hole spacing",
             "Finishing report",
             "Complete",
@@ -176,10 +181,15 @@ impl CheckJob {
             5 => count.saturating_mul(count.saturating_sub(1)) / 2,
             7 => count,
             8 => self.courtyards.len().saturating_mul(self.courtyards.len().saturating_sub(1)) / 2,
-            10 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
+            10 => self.mask_bridge_check.as_ref().map_or(1, mask_bridge::Check::len),
+            11 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
             _ => 1,
         };
-        let completed = if self.phase == 10 { self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done) } else { self.work };
+        let completed = match self.phase {
+            10 => self.mask_bridge_check.as_ref().map_or(0, mask_bridge::Check::done),
+            11 => self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done),
+            _ => self.work,
+        };
         CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
     }
     /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
@@ -188,7 +198,7 @@ impl CheckJob {
     /// Zone diagnostics consume material from this check's captured slot, or the isolated
     /// worker on web. A zero budget does no work; take only a complete report, once.
     pub fn step(&mut self, budget: usize) -> bool {
-        if self.phase == 12 {
+        if self.phase == 13 {
             return true;
         }
         if budget == 0 {
@@ -203,8 +213,10 @@ impl CheckJob {
                 let footprints: Vec<_> = view.footprints_batch(&mut self.projection, self.work, budget.min(32)).collect();
                 self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
                 let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
+                let mask_bridge = self.mask_bridge.get_or_insert_with(|| mask_bridge::Capture::new(view));
                 for footprint in &footprints {
                     silk.footprint(view, footprint);
+                    mask_bridge.footprint(view, footprint);
                 }
                 if !self.source.effective.hole_spacing.is_empty() {
                     self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
@@ -223,7 +235,7 @@ impl CheckJob {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
                         self.report = Some(view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message));
-                        self.phase = 12;
+                        self.phase = 13;
                         return true;
                     }
                 }
@@ -400,6 +412,21 @@ impl CheckJob {
             }
             10 => {
                 if let Some(g) = &self.geometry {
+                    let fill = self.zone_fill.as_deref();
+                    if let Some(capture) = self.mask_bridge.take() {
+                        self.mask_bridge_check = Some(capture.finish(view, g, fill, &mut self.found));
+                        return false;
+                    }
+                    if let Some(check) = &mut self.mask_bridge_check
+                        && !check.step(view, g, fill, budget, &mut self.found)
+                    {
+                        return false;
+                    }
+                }
+                self.mask_bridge_check = None;
+            }
+            11 => {
+                if let Some(g) = &self.geometry {
                     let holes = std::mem::take(&mut self.holes);
                     let check =
                         self.hole_check.get_or_insert_with(|| super::holes::HoleCheck::new(view, g, holes, &self.source.effective.hole_spacing));
@@ -409,14 +436,14 @@ impl CheckJob {
                 }
                 self.hole_check = None;
             }
-            11 => {
+            12 => {
                 self.report = Some(std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take()));
             }
             _ => {}
         }
         self.phase += 1;
         self.work = 0;
-        self.phase == 12
+        self.phase == 13
     }
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {

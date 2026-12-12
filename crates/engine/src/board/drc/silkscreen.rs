@@ -41,7 +41,7 @@ fn face(side: Side) -> usize {
 }
 
 /// Append round-ended strokes (including circular-arc edges) and the optional filled interior.
-fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>, arcs: &[DrawingArc]) {
+pub(super) fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>, arcs: &[DrawingArc]) {
     if filled && points.len() >= 3 {
         shapes.push(Contour::polygon(points.into(), 0));
     }
@@ -69,7 +69,7 @@ fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, 
 }
 
 /// Append round-ended strokes and the optional filled interior, as plotted by fabrication.
-fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>) {
+pub(super) fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>) {
     artwork_with_arcs(shapes, points, closed, filled, width, &[]);
 }
 

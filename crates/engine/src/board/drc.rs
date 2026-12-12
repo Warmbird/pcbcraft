@@ -8,7 +8,7 @@
 //! copper when the effective rules set them. Rule values resolve saved board defaults and bounded request-local
 //! overrides through the shared resolver. Results are deterministic, so the same board and rules
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
-//! Silkscreen clearance uses the plotted same-side solder-mask openings.
+//! Silkscreen clearance and solder-mask bridge checks use the plotted same-side solder-mask openings.
 use super::{
     clearance::{BoardGeometry, Object as Item},
     footprint_rule_area::{CopperKeepouts, Restriction},
@@ -255,6 +255,9 @@ pub enum Kind {
     SilkscreenClearance,
     /// A mask opening could not be resolved or measured.
     SilkscreenUnavailable,
+    /// One solder-mask opening, or merged openings on the same face, exposes copper of two or more
+    /// different nets.
+    SolderMaskBridge,
     RuleArea,
 }
 
@@ -283,9 +286,9 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, or the one membership of an unconnected
-    /// finding when it resolves; absent from other kinds. Copper item references above and
-    /// logical terminals here belong to the checked board snapshot.
+    /// Conflicting memberships for short and solder-mask bridge findings, or the one membership
+    /// of an unconnected finding when it resolves; absent from other kinds. Copper item references
+    /// above and logical terminals here belong to the checked board snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
 }
@@ -797,11 +800,15 @@ impl BoardView<'_> {
         Self::check_outline(&self.outline_edges(), items, rules, class_rules.as_ref(), &mut found);
         self.check_courtyards(keepouts.as_ref().ok(), &mut found);
         let mut silk = silkscreen::Capture::new(self);
+        let mut mask_bridge = mask_bridge::Capture::new(self);
         for footprint in self.footprints() {
             silk.footprint(self, &footprint);
+            mask_bridge.footprint(self, &footprint);
         }
         let mut silk = silk.finish(self, &mut found);
         while !silk.step(4096, &mut found) {}
+        let mut mask_bridge = mask_bridge.finish(self, &geometry, fill.as_deref(), &mut found);
+        while !mask_bridge.step(self, &geometry, fill.as_deref(), 4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
 
@@ -1761,8 +1768,12 @@ pub(crate) mod short_tests;
 #[cfg(test)]
 mod hole_tests;
 
+#[cfg(test)]
+mod mask_bridge_tests;
+
 mod courtyard;
 mod holes;
+mod mask_bridge;
 pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
