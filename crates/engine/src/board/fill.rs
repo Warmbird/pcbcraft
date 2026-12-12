@@ -541,12 +541,13 @@ const OPENING_RETRIES: i64 = 3;
 /// # Errors
 /// Returns cancellation, or the kernel's refusal when every retry of an island also fails; no
 /// partially opened material is returned.
-/// The opening radius for `width_nm`: half the width minus one planar tolerance (`0.1 nm`),
-/// so copper exactly `width_nm` wide keeps a `0.2 nm` core while copper `width_nm - 1` wide
+/// The opening radius for `width_nm`: half the width minus four planar tolerances (`0.4 nm`),
+/// so copper exactly `width_nm` wide keeps a `0.8 nm` core (safely above the planar kernel's
+/// `0.2 nm` strip-area cutoff) while copper `width_nm - 1` wide overlaps by `0.2 nm` and
 /// collapses completely. Shared by minimum-width cleanup and copper width diagnostics so
 /// cleaned features never trigger false-positive slivers.
 pub(super) fn opening_radius_nm(width_nm: i64) -> f64 {
-    (width_nm as f64 / 2. - pcbcraft_geometry::planar::TOLERANCE_NM).max(0.)
+    (width_nm as f64 / 2. - 4. * pcbcraft_geometry::planar::TOLERANCE_NM).max(0.)
 }
 
 fn rect([x0, y0, x1, y1]: [i64; 4]) -> Result<Regions, String> {
