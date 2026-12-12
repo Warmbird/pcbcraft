@@ -1857,6 +1857,13 @@ fn module_item_with_lands(
     editor.snapshot().as_ref().clone()
 }
 
+/// Run the resumable checker the editor uses to completion and return its report.
+fn design_check_job_report(s: &Session, params: &Value) -> crate::board::drc::Report {
+    let mut job = s.design_check_job(params).unwrap();
+    assert!((0..256).any(|_| job.step(16)), "the synthetic check finishes");
+    job.take_report().unwrap()
+}
+
 /// Place a footprint built through shared commands onto a configured board with a closed
 /// 20 mm x 20 mm rectangular outline whose left edge lies on `x = 0`.
 fn place_castellated_board(item: &crate::authoring::Item, x_nm: i64) -> Session {
