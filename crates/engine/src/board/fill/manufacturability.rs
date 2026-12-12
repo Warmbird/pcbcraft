@@ -69,7 +69,7 @@ impl IslandCheck {
                     }
                     Err(err) => report(ProblemKind::ShapeCheckUnavailable, self.anchor, format!("Could not check filled copper angles: {err}")),
                 }
-                self.phase = if opening_radius_nm(self.width_nm) > 0 { ShapePhase::Width(WidthCheck::new(self.width_nm)) } else { ShapePhase::Done };
+                self.phase = if opening_radius_nm(self.width_nm) > 0. { ShapePhase::Width(WidthCheck::new(self.width_nm)) } else { ShapePhase::Done };
             }
             ShapePhase::Width(width) => {
                 let result = width.step(region, canceled);
@@ -107,7 +107,7 @@ enum WidthPhase {
 
 impl WidthCheck {
     fn new(width_nm: i64) -> Self {
-        Self { radius: opening_radius_nm(width_nm) as f64, phase: WidthPhase::Whole, points: Vec::new() }
+        Self { radius: opening_radius_nm(width_nm), phase: WidthPhase::Whole, points: Vec::new() }
     }
 
     fn step(&mut self, region: &Regions, canceled: Option<&AtomicBool>) -> Result<Option<Vec<Point>>, String> {
@@ -198,7 +198,7 @@ mod tests {
         // placing the removed scrap's bounding midpoint at 37_500 nm inside the 50 µm web.
         for (region, holes, expected_x) in [(two, 2, 1_000_000), (one, 1, 37_500)] {
             assert_eq!((region.region_count(), region.hole_count()), (1, holes));
-            let (opened, _) = open_island(&region, opening_radius_nm(150_000) as f64, None)?;
+            let (opened, _) = open_island(&region, opening_radius_nm(150_000), None)?;
             assert_eq!((opened.region_count(), opened.hole_count()), (1, holes - 1));
             let mut problems = Vec::new();
             let mut check = IslandCheck::new(Uuid::nil(), 150_000, Point { x_nm: 0, y_nm: 0 }, None);

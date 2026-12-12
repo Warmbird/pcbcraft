@@ -874,7 +874,7 @@ fn late_native_check_keeps_newer_authored_fill_current() {
     let board = view(&session).target;
     let params = json!({"board":board.board});
     let mut late = session.design_check_job(&params).unwrap();
-    while late.progress().stage != "Dimensions and shorts" {
+    while late.progress().stage != "Filling copper zones" {
         assert!(!late.step(7));
     }
     assert!(late.source().is_current(&session));
@@ -2701,7 +2701,7 @@ fn zone_check_handles_a_dense_assembled_plane() -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     let region = Cuts::new(holes).subtract(stock, None)?;
     assert_eq!((region.region_count(), region.hole_count()), (1, 1050));
-    assert!(opening::open_island(&region, opening_radius_nm(150_000) as f64, None).is_err(), "fixture must require windows");
+    assert!(opening::open_island(&region, opening_radius_nm(150_000), None).is_err(), "fixture must require windows");
     let island = &mut filled.zones[0].islands[0];
     island.mesh = region.display_mesh(5_000).map_err(|e| e.to_string())?;
     island.region = region;
@@ -2951,7 +2951,7 @@ fn windowed_opening_matches_whole_island_opening() -> Result<(), String> {
     let s = necked(0);
     let fill = compute(view(&s))?;
     let island = &fill.zones[0].islands[0].region;
-    let radius = opening_radius_nm(150_000) as f64;
+    let radius = opening_radius_nm(150_000);
     let (_, whole_removed) = opening::open_island(island, radius, None)?;
     let whole_area = whole_removed.area().map_err(|e| e.to_string())?.value_nm2;
 

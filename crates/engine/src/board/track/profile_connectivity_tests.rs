@@ -154,6 +154,7 @@ fn stock_connectivity_intact_severed_and_bypass() {
     let after_cut = session.project().unwrap().board_view(target).unwrap();
     // The edit leaves zone IDs, layers and nets unchanged while invalidating the retained slot.
     assert!(super::profile_pad_connections(after_cut, Some(&fill), || Ok(())).unwrap_err().contains("exact current Ready"));
+    let inner_2_zone = session.project().unwrap().board_view(target).unwrap().zones()[1].id;
     let severed = observe(&mut session, target, via, "severed", false);
     // Transitional duality: ratsnest and DRC stay on the authored island model, so the severed
     // bridge still draws no airwire while the row reports the physical severance.
@@ -161,10 +162,25 @@ fn stock_connectivity_intact_severed_and_bypass() {
     assert_eq!(severed_view.ratsnest().unwrap().lines.len(), 0, "ratsnest keeps the authored model");
     let re_poured = session.project().unwrap().board_view(target).unwrap();
     assert!(super::profile_pad_connections(re_poured, Some(&fill), || Ok(())).unwrap_err().contains("exact current Ready"));
-    assert_eq!(severed["counts"], json!({"edge_clearance":1}));
-    assert_eq!(
-        severed["violations"],
-        json!([{"kind":"edge_clearance","at":point(17_100_000, 8_000_000),"items":[original_track],"message":"Copper crosses the Board Outline"}]),
+    // The 7.4 mm cutout's 0.3 mm board-edge clearance leaves a ~99 µm copper web above the
+    // Inner 2 zone's 7.0 mm bottom edge (below the default 150 µm minimum track width).
+    assert_eq!(severed["counts"], json!({"edge_clearance":1,"zone_sliver":1}));
+    let violations = severed["violations"].as_array().unwrap();
+    assert_eq!(violations.len(), 2, "{severed}");
+    assert!(
+        violations
+            .iter()
+            .any(|v| *v == json!({"kind":"edge_clearance","at":point(17_100_000, 8_000_000),"items":[original_track],"message":"Copper crosses the Board Outline"})),
+        "{severed}"
+    );
+    assert!(
+        violations.iter().any(|v| {
+            v["kind"] == "zone_sliver"
+                && v["items"] == json!([inner_2_zone])
+                && v["at"]["x_nm"].as_i64().is_some_and(|x| (16_500_000..=17_500_000).contains(&x))
+                && v["at"]["y_nm"].as_i64().is_some_and(|y| (7_000_000..=7_150_000).contains(&y))
+        }),
+        "{severed}"
     );
 
     edit(

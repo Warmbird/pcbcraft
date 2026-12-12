@@ -531,23 +531,22 @@ const OPENING_RETRIES: i64 = 3;
 /// Islands with no part that wide vanish and are returned as removed, with their area and
 /// bounds before the opening. A width of 0 returns the islands unchanged.
 ///
-/// Copper exactly `width_nm` wide, such as a thermal spoke as wide as the setting, is kept; at
-/// an odd `width_nm`, copper 1 nm narrower is kept too, so the eroded core is at least 2 nm.
-/// Eroding such a feature leaves a core only nanometres wide, which the planar kernel can
-/// refuse to build; when it refuses an island's opening, that island is opened again with a
-/// radius [`OPENING_RETRY_STEP_NM`] smaller, up to [`OPENING_RETRIES`] times. A retried island
+/// Copper exactly `width_nm` wide, such as a thermal spoke as wide as the setting, is kept;
+/// copper narrower by at least 1 nm is removed. Eroding an exact-width feature leaves a
+/// sub-nanometre core, which the planar kernel can refuse to build on complex shapes; when it
+/// refuses an island's opening, that island is opened again with a radius
+/// [`OPENING_RETRY_STEP_NM`] smaller, up to [`OPENING_RETRIES`] times. A retried island
 /// therefore also keeps copper up to twice the reduction narrower than the width.
 ///
 /// # Errors
 /// Returns cancellation, or the kernel's refusal when every retry of an island also fails; no
 /// partially opened material is returned.
-/// The largest whole-nanometre opening radius that leaves a feature exactly `width_nm` wide
-/// a core at least 2 nm wide: the kernel drops a 1 nm core without an error, which would
-/// remove an exact-width island at an odd width. At an odd width, copper 1 nm narrower is
-/// kept too. Shared by minimum-width cleanup and copper width diagnostics so cleaned corners
-/// do not trigger false-positive slivers.
-pub(super) fn opening_radius_nm(width_nm: i64) -> i64 {
-    ((width_nm - 2) / 2).max(0)
+/// The opening radius for `width_nm`: half the width minus one planar tolerance (`0.1 nm`),
+/// so copper exactly `width_nm` wide keeps a `0.2 nm` core while copper `width_nm - 1` wide
+/// collapses completely. Shared by minimum-width cleanup and copper width diagnostics so
+/// cleaned features never trigger false-positive slivers.
+pub(super) fn opening_radius_nm(width_nm: i64) -> f64 {
+    (width_nm as f64 / 2. - pcbcraft_geometry::planar::TOLERANCE_NM).max(0.)
 }
 
 fn rect([x0, y0, x1, y1]: [i64; 4]) -> Result<Regions, String> {
@@ -564,7 +563,7 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
     for island in material.islands() {
         let mut attempt = 0;
         let opened = loop {
-            match open_island(&island, radius - attempt * OPENING_RETRY_STEP_NM, canceled) {
+            match open_island(&island, (radius - (attempt * OPENING_RETRY_STEP_NM) as f64).max(0.), canceled) {
                 Ok(opened) => break opened,
                 Err(error) if error.retry && attempt < OPENING_RETRIES => attempt += 1,
                 Err(error) => return Err(error.message),
@@ -592,16 +591,16 @@ struct OpeningError {
 ///
 /// # Errors
 /// Returns cancellation, or a kernel refusal marked as retryable.
-fn open_island(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> Result<Regions, OpeningError> {
+fn open_island(island: &Regions, radius: f64, canceled: Option<&AtomicBool>) -> Result<Regions, OpeningError> {
     let cancel = |message: String| OpeningError { message, retry: false };
     let kernel = |message: String| OpeningError { message, retry: true };
     check_cancel(canceled).map_err(cancel)?;
-    let core = island.offset_line_arc(-radius).map_err(|e| kernel(e.to_string()))?;
+    let core = island.offset_line_arc_distance(-radius).map_err(|e| kernel(e.to_string()))?;
     if core.is_empty() {
         return Ok(core);
     }
     check_cancel(canceled).map_err(cancel)?;
-    let grown = core.offset_line_arc(radius).map_err(|e| kernel(e.to_string()))?;
+    let grown = core.offset_line_arc_distance(radius).map_err(|e| kernel(e.to_string()))?;
     clip(&grown, island, Operation::Intersection).map_err(kernel)
 }
 

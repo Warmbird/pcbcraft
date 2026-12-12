@@ -195,7 +195,7 @@ fn late_design_check_cannot_reclaim_current_reference_fill() {
     add_zone(&mut s, layers[0], nets[0]);
     let target = view(&s).target;
     let mut old = s.design_check_job(&json!({"board":target.board})).unwrap();
-    while old.progress().stage != "Dimensions and shorts" {
+    while old.progress().stage != "Filling copper zones" {
         assert!(!old.step(4096));
     }
     edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":175_000_000,"y_nm":25_400_000}));
