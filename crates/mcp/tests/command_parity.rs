@@ -831,6 +831,33 @@ fn board_cases(coverage: &mut Coverage) {
         &s,
         &[(pcbcraft_engine::board::via_nets::INSPECT_VIA_CONTACTS, Payload("vias"), json!({"board":board,"vias":[via],"expected_revision":null}))],
     );
+    let (p0, p1) = {
+        let project = s.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let pad_center = |id: &Value| {
+            let id = id.as_str().unwrap();
+            view.footprint(id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap().center
+        };
+        (pad_center(&parts[0].1), pad_center(&parts[1].1))
+    };
+    seed(
+        &mut s,
+        "pcb.add_tracks",
+        json!({
+            "board": board,
+            "layer": copper,
+            "points": [
+                {"x_nm": p0.x_nm, "y_nm": p0.y_nm},
+                {"x_nm": p0.x_nm, "y_nm": 11_000_000},
+                {"x_nm": p1.x_nm, "y_nm": 11_000_000},
+                {"x_nm": p1.x_nm, "y_nm": p1.y_nm},
+            ],
+        }),
+    );
+    coverage.run(
+        &s,
+        &[("pcb.unroute_part", Payload("removed_by_net"), json!({"board":board,"footprint":parts[0].1,"dry_run":true,"expected_revision":null}))],
+    );
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.
