@@ -58,7 +58,14 @@ fn run_mcp(project: &Path, stdin: &str, timing_path: Option<&Path>) -> Vec<u8> {
 fn cli_mcp_timing_env_and_timing_summary_subcommand() {
     let dir = tempfile::tempdir().unwrap();
     let timing_file = dir.path().join("run.jsonl");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors/project.json");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors/project.json");
+    // Materialize a saved copy with persisted schematic object UUIDs so repeated read-only CLI
+    // runs open the same project without allocating fresh random IDs on each process launch.
+    let project_dir = dir.path().join("project");
+    let prepared = pcbcraft_storage::preview(&source).unwrap();
+    let documents = pcbcraft_engine::persistence::encode_documents(prepared).unwrap();
+    pcbcraft_storage::save(&project_dir, None, &documents, &mut |_| Ok(())).unwrap();
+    let fixture = project_dir.join(pcbcraft_engine::persistence::ENTRY_POINT);
 
     let mut transcript = String::new();
     for line in [
