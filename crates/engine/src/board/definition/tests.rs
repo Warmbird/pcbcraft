@@ -2234,8 +2234,8 @@ fn castellated_arc_outline_zero_copper_barrel_and_height_metadata() {
             json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Arc castellated fixture","license":definition.license})
                 .to_string();
         let native_text = item.export_native().unwrap().to_string();
-        s.execute("library.load_source", &json!({"source":"arc-cast-fixture","documents":{"library.json":manifest,"footprints/module.json":native_text}}))
-            .unwrap();
+        let docs = json!({"library.json":manifest,"footprints/module.json":native_text});
+        s.execute("library.load_source", &json!({"source":"arc-cast-fixture","documents":docs})).unwrap();
         symbol(&mut s, "resistor");
         let component = s.project().unwrap().components().next().unwrap().id();
         s.apply(
@@ -2283,7 +2283,11 @@ fn castellated_arc_outline_zero_copper_barrel_and_height_metadata() {
     let report = too_far_in.check_design(&json!({})).unwrap();
     assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 1, "{report}");
     assert!(
-        report["violations"].as_array().unwrap().iter().any(|v| v["kind"] == "outside_board" && v["message"].as_str().unwrap().contains("not on the board edge")),
+        report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["kind"] == "outside_board" && v["message"].as_str().unwrap().contains("not on the board edge")),
         "{report}"
     );
     assert_eq!(json!(design_check_job_report(&too_far_in, &json!({}))), report);
@@ -2293,7 +2297,11 @@ fn castellated_arc_outline_zero_copper_barrel_and_height_metadata() {
     let report = outside.check_design(&json!({})).unwrap();
     assert_eq!(report["counts"]["outside_board"].as_u64().unwrap_or(0), 1, "{report}");
     assert!(
-        report["violations"].as_array().unwrap().iter().any(|v| v["kind"] == "outside_board" && v["message"].as_str().unwrap().contains("outside the Board Outline")),
+        report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["kind"] == "outside_board" && v["message"].as_str().unwrap().contains("outside the Board Outline")),
         "{report}"
     );
     assert_eq!(json!(design_check_job_report(&outside, &json!({}))), report);

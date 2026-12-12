@@ -1287,7 +1287,9 @@ impl Item {
         }
         let scope = footprint::HeightKeyScope::enter();
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if scope.saw_null() && (item.kind != Kind::Footprint || !matches!(item.format.as_str(), COURTYARD_HEIGHT_ITEM_FORMAT | CASTELLATED_ITEM_FORMAT)) {
+        if scope.saw_null()
+            && (item.kind != Kind::Footprint || !matches!(item.format.as_str(), COURTYARD_HEIGHT_ITEM_FORMAT | CASTELLATED_ITEM_FORMAT))
+        {
             return Err("Invalid or oversized native library item.".into());
         }
         if item.unit_order.is_empty() && !item.other_units.is_empty() {
