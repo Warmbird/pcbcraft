@@ -4,7 +4,10 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use super::scene::{self, Colors, Material, Selection};
+use super::{
+    components::{self, ModelSource},
+    scene::{self, Colors, Material, Selection},
+};
 use pcbcraft_board_solid::{Thickness, display_board};
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::{
@@ -52,6 +55,7 @@ pub(super) struct PreviewCache {
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
     artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
     pours: Option<PackedPours>,
+    components: Option<(u64, Bounds, Vec<u8>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +84,7 @@ impl PreviewCache {
             base: None,
             artwork: Default::default(),
             pours: None,
+            components: None,
         })
     }
 
@@ -92,10 +97,12 @@ impl PreviewCache {
     /// same order, which lets the renderer upload a single scene with shared depth.
     pub(super) fn scene(
         &mut self,
+        project: &Project,
         board: BoardView<'_>,
         request: super::native::Request,
         fill: Option<&pcbcraft_engine::board::fill::Fill>,
         colors: &Colors,
+        models: ModelSource<'_>,
     ) -> Result<(Bounds, GpuScene), String> {
         let visible = request.visible_layers;
         let visibility = Visibility { pours: false, ..request.visibility };
@@ -123,12 +130,18 @@ impl PreviewCache {
         let slots = colors.0.keys().enumerate().map(|(index, &id)| (id, PaletteIndex((Material::ALL.len() + index) as u32))).collect();
         let thickness = self.thickness.nm();
         if self.base.as_ref().is_none_or(|(layers, filters, _, _)| (*layers, *filters) != (copper, visibility)) {
-            let (bounds, gpu) =
-                scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None, artwork_only: false }, &slots)?;
+            let (bounds, gpu) = scene(
+                &self.stock,
+                board,
+                thickness,
+                Selection { layers: copper, visibility, fill: None, components: None, artwork_only: false },
+                &slots,
+            )?;
             self.base = Some((copper, visibility, bounds, gpu));
         }
         let (_, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
         let mut merged = base.clone();
+        let mut merged_bounds = *bounds;
         let no_copper = Visibility { substrate: false, tracks: false, pours: false, smd: false, through_hole: false, vias: false, plating: false };
         for (index, (slot, bits)) in self.artwork.iter_mut().zip(artwork).enumerate() {
             if bits == 0 {
@@ -147,6 +160,7 @@ impl PreviewCache {
                     layers: key.layers,
                     visibility: Visibility { tracks: key.tracks, vias: key.vias, ..no_copper },
                     fill: face_fill,
+                    components: None,
                     artwork_only: true,
                 };
                 let (_, gpu) = scene(&self.stock, board, thickness, selection, &slots)?;
@@ -169,7 +183,7 @@ impl PreviewCache {
                     let tris = match cached.layers.entry(bit) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
-                            let selection = Selection { layers: bit, visibility: no_copper, fill: Some(fill), artwork_only: false };
+                            let selection = Selection { layers: bit, visibility: no_copper, fill: Some(fill), components: None, artwork_only: false };
                             let (_, gpu) = scene(&self.stock, board, thickness, selection, &slots)?;
                             entry.insert(gpu.tris)
                         }
@@ -177,6 +191,23 @@ impl PreviewCache {
                     merged.tris.extend_from_slice(tris);
                 }
             }
+        }
+        if self.components.as_ref().is_none_or(|(generation, _, _)| *generation != request.model_roots_generation) {
+            let resolved = components::resolve(project, board, thickness, models, || Ok(()))?;
+            if resolved.is_empty() {
+                self.components = Some((request.model_roots_generation, Bounds::EMPTY, Vec::new()));
+            } else {
+                let selection = Selection { layers: 0, visibility: no_copper, fill: None, components: Some(&resolved), artwork_only: false };
+                let (comp_bounds, gpu) = scene(&self.stock, board, thickness, selection, &slots)?;
+                self.components = Some((request.model_roots_generation, comp_bounds, gpu.tris));
+            }
+        }
+        if let Some((_, comp_bounds, tris)) = &self.components
+            && !tris.is_empty()
+        {
+            merged.tris.extend_from_slice(tris);
+            merged_bounds.add(comp_bounds.min);
+            merged_bounds.add(comp_bounds.max);
         }
         merged.palette = Arc::new(Palette::with_stable(
             Material::ALL
@@ -186,7 +217,7 @@ impl PreviewCache {
                 .chain(colors.0.values().copied().map(scene::mask_copper_tint))
                 .collect(),
         ));
-        Ok((*bounds, merged))
+        Ok((merged_bounds, merged))
     }
 }
 

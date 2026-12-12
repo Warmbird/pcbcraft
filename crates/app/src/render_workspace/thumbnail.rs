@@ -86,7 +86,8 @@ impl Thumbnail {
         let layers =
             layers.iter().enumerate().filter(|(_, layer)| layer.side == Some(Side::Front)).fold(0, |mask, (index, _)| mask | scene::layer_bit(index));
         // Saved previews use authored geometry and never start or depend on a copper-pour job.
-        let selection = Selection { layers, visibility: Visibility { pours: false, ..Visibility::ALL }, fill: None, artwork_only: false };
+        let selection =
+            Selection { layers, visibility: Visibility { pours: false, ..Visibility::ALL }, fill: None, components: None, artwork_only: false };
         scene::visit_with_detail(&stock, board, thickness.nm(), RASTER_OFFSET_MM, detail, selection, |material, _, points, normals| {
             let normal = (normals[0] + normals[1] + normals[2]) * (1.0 / 3.0);
             if normal.dot(back) <= 0.0 {

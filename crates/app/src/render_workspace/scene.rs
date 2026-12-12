@@ -21,6 +21,7 @@ pub(super) enum Material {
     Mask,
     MaskOverCopper,
     Silkscreen,
+    Component,
 }
 
 /// Copper is listed in stack order, followed by the board's authored exterior artwork layers.
@@ -38,7 +39,7 @@ pub(super) fn layer_bit(index: usize) -> u128 {
 }
 
 impl Material {
-    pub(super) const ALL: [Self; 5] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen];
+    pub(super) const ALL: [Self; 6] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen, Self::Component];
     /// Preview colors in sRGB, shared with the material's base color in the ray tracer.
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {
@@ -47,6 +48,7 @@ impl Material {
             Self::MaskOverCopper => mask_copper_tint(Self::Mask.rgba()),
             Self::Silkscreen => [234, 235, 224, 255],
             Self::Copper => [226, 159, 78, 255],
+            Self::Component => [180, 187, 197, 255],
         }
     }
 }
@@ -91,6 +93,7 @@ pub(super) struct Selection<'a> {
     pub(super) layers: u128,
     pub(super) visibility: Visibility,
     pub(super) fill: Option<&'a Fill>,
+    pub(super) components: Option<&'a [super::components::ComponentInstance]>,
     pub(super) artwork_only: bool,
 }
 
@@ -130,13 +133,14 @@ pub(super) fn visit_with_detail(
     selection: Selection<'_>,
     mut emit: impl FnMut(Material, Option<Uuid>, [Vec3; 3], [Vec3; 3]),
 ) -> Result<Bounds, String> {
-    let Selection { layers: visible_layers, visibility, fill, artwork_only } = selection;
+    let Selection { layers: visible_layers, visibility, fill, components, artwork_only } = selection;
     let positions: Vec<_> = mesh.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * 1e-6).collect();
-    let mut bounds = Bounds::EMPTY;
+    let mut stock_bounds = Bounds::EMPTY;
     for &p in &positions {
-        bounds.add(p);
+        stock_bounds.add(p);
     }
-    let center = bounds.center();
+    let center = stock_bounds.center();
+    let mut bounds = Bounds { min: stock_bounds.min - center, max: stock_bounds.max - center };
     let mut append = |material, layer, points: [Vec3; 3], drill: Option<[i64; 2]>| {
         let [a, b, c] = points.map(|p| p - center);
         if let Some(normal) = (b - a).cross(c - a).normalized() {
@@ -198,7 +202,23 @@ pub(super) fn visit_with_detail(
         append(material, Some(layer), points, None)
     })
     .map_err(|err| err.to_string())?;
-    Ok(Bounds { min: bounds.min - center, max: bounds.max - center })
+    if !artwork_only && let Some(components) = components {
+        for instance in components {
+            let transformed: Vec<Vec3> =
+                instance.mesh.positions_nm.iter().map(|&point| super::components::apply_pose_mm(&instance.pose, point)).collect();
+            for &triangle in &instance.mesh.triangles {
+                let points = triangle.map(|index| transformed[index as usize]);
+                let [a, b, c] = points.map(|p| p - center);
+                if let Some(normal) = (b - a).cross(c - a).normalized() {
+                    bounds.add(a);
+                    bounds.add(b);
+                    bounds.add(c);
+                    emit(Material::Component, None, [a, b, c], [normal; 3]);
+                }
+            }
+        }
+    }
+    Ok(bounds)
 }
 
 struct PlatedDrills {

@@ -1,4 +1,4 @@
-use super::{gpu, raytrace};
+use super::{components, gpu, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
 use egui::{Context, Rect, Ui, emath::GuiRounding};
@@ -16,6 +16,7 @@ use solidcraft_viewport::{Camera, StandardView, vec::Bounds};
 use solidcraft_viewport_gpu::view::{GpuScene, SceneSlot};
 use std::{
     collections::BTreeSet,
+    path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
@@ -29,6 +30,7 @@ pub(super) struct Request {
     pub(super) revision: u64,
     pub(super) fill_generation: Option<u64>,
     pub(super) color_generation: u64,
+    pub(super) model_roots_generation: u64,
     pub(super) visible_layers: u128,
     pub(super) visibility: Visibility,
 }
@@ -51,6 +53,8 @@ pub(super) struct SceneInput {
     pub(super) project: Arc<Project>,
     pub(super) fill: Option<Arc<Fill>>,
     pub(super) colors: Arc<super::scene::Colors>,
+    pub(super) model_roots: Arc<[PathBuf]>,
+    pub(super) models: components::ModelCache,
 }
 
 /// Report background work to its pane, including when the host is a detached window.
@@ -98,6 +102,8 @@ pub(crate) struct State {
     use_layout_copper: bool,
     colors: Arc<super::scene::Colors>,
     color_generation: u64,
+    model_roots: Arc<[PathBuf]>,
+    model_roots_generation: u64,
     filters_collapsed: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
@@ -348,6 +354,7 @@ pub(crate) struct Worker {
     render: Option<RenderState>,
     pending: Option<PreviewJob>,
     cache: Option<gpu::PreviewCache>,
+    models: components::ModelCache,
     raytrace: raytrace::Worker,
 }
 
@@ -425,7 +432,8 @@ fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCa
         *cache = Some(gpu::PreviewCache::new(project, board, request.revision)?);
     }
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
-    let (bounds, scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
+    let models = components::ModelSource { roots: &input.model_roots, cache: &input.models };
+    let (bounds, scene) = cache.scene(project, board, request, input.fill.as_deref(), &input.colors, models)?;
     Ok(Mesh { bounds, thickness: cache.thickness, scene })
 }
 
@@ -831,12 +839,24 @@ impl PcbApp {
             state.colors = Arc::new(colors);
             state.color_generation = state.color_generation.wrapping_add(1);
         }
+        let model_roots: Vec<PathBuf> = self
+            .library_sources
+            .registered
+            .iter()
+            .filter(|registration| !registration.path.is_empty())
+            .map(|registration| PathBuf::from(&registration.path))
+            .collect();
+        if state.model_roots.as_ref() != model_roots.as_slice() {
+            state.model_roots = Arc::from(model_roots);
+            state.model_roots_generation = state.model_roots_generation.wrapping_add(1);
+        }
         let current = state.target.map(|target| Request {
             view: id,
             target,
             revision: self.session.revision(),
             fill_generation: completed_fill.as_ref().map(|(generation, _)| *generation),
             color_generation: state.color_generation,
+            model_roots_generation: state.model_roots_generation,
             visible_layers,
             visibility: state.visibility,
         });
@@ -844,6 +864,8 @@ impl PcbApp {
             project: Arc::clone(project),
             fill: completed_fill.map(|(_, fill)| fill),
             colors: Arc::clone(&state.colors),
+            model_roots: Arc::clone(&state.model_roots),
+            models: self.render_worker.models.clone(),
         });
         if let (Some(request), Some(input)) = (current, input.as_ref())
             && state.request != current
@@ -1358,6 +1380,7 @@ mod tests {
             revision: app.session.revision(),
             fill_generation: None,
             color_generation: 0,
+            model_roots_generation: 0,
             visible_layers: 0,
             visibility: Visibility::default(),
         };
@@ -1735,7 +1758,7 @@ mod tests {
 
         let silk_mask = layer_bit(layers(board).iter().position(|l| l.id == silk).unwrap());
         let mut triangles = Vec::new();
-        let selected = Selection { layers: silk_mask, visibility: Visibility::ALL, fill: None, artwork_only: false };
+        let selected = Selection { layers: silk_mask, visibility: Visibility::ALL, fill: None, components: None, artwork_only: false };
         super::super::surfaces::visit(
             board,
             1_600_000,
@@ -1798,7 +1821,8 @@ mod tests {
         let board = session.project().unwrap().boards().next().unwrap();
         let pad = board.footprints().next().unwrap().pads[0].center;
         let mut result = Vec::new();
-        let selection = super::super::scene::Selection { layers: u128::MAX, visibility: Visibility::ALL, fill: None, artwork_only: false };
+        let selection =
+            super::super::scene::Selection { layers: u128::MAX, visibility: Visibility::ALL, fill: None, components: None, artwork_only: false };
         super::super::surfaces::visit(
             board,
             1_600_000,
@@ -2002,6 +2026,7 @@ mod tests {
                 layers: 3,
                 visibility: Visibility { substrate: false, ..Visibility::ALL },
                 fill: None,
+                components: None,
                 artwork_only: false,
             },
             |material, _, points, normals| {

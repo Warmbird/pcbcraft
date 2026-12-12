@@ -275,7 +275,7 @@ fn render_with_fill(board: BoardView<'_>, view: StandardView, size: [u32; 2], fi
     let light = (right * -0.35 + up * 0.55 + back).normalized().unwrap_or(back);
     let visible_layers =
         layers.iter().enumerate().filter(|(_, layer)| layer.side.is_some()).fold(0, |mask, (index, _)| mask | scene::layer_bit(index));
-    let selection = Selection { layers: visible_layers, visibility: Visibility::ALL, fill, artwork_only: false };
+    let selection = Selection { layers: visible_layers, visibility: Visibility::ALL, fill, components: None, artwork_only: false };
     scene::visit_with_detail(&stock, board, thickness.nm(), RASTER_OFFSET_MM, detail, selection, |material, _, points, normals| {
         let normal = (normals[0] + normals[1] + normals[2]) * (1.0 / 3.0);
         if normal.dot(back) <= 0.0 {

@@ -383,6 +383,7 @@ mod tests {
             layers: scene::layer_bit(front),
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
             fill: None,
+            components: None,
             artwork_only: false,
         };
         let mut left = f64::INFINITY;
@@ -526,6 +527,7 @@ mod tests {
             layers: scene::layer_bit(silk_index) | scene::layer_bit(mask_index),
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
             fill: None,
+            components: None,
             artwork_only: false,
         };
         let mut silk_min_y = f64::INFINITY;
