@@ -379,6 +379,7 @@ impl crate::PcbApp {
 mod tests {
     use super::*;
     use crate::PcbApp;
+    use egui::accesskit::Toggled;
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -611,8 +612,8 @@ mod tests {
             rows[1].layer,
             chrome::format_coverage(cov_b)
         );
-        assert_eq!(h.get_by_label(&label_a).accesskit_node().is_selected(), Some(false));
-        assert_eq!(h.get_by_label(&label_b).accesskit_node().is_selected(), Some(false));
+        assert_eq!(h.get_by_label(&label_a).accesskit_node().toggled(), Some(Toggled::False));
+        assert_eq!(h.get_by_label(&label_b).accesskit_node().toggled(), Some(Toggled::False));
 
         // Select a footprint on the board to prove Up/Down steps pours instead of nudging copper.
         let (fp_id, fp_pos_before) = {
@@ -627,8 +628,8 @@ mod tests {
         h.key_press(Key::ArrowDown);
         h.run();
         assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
-        assert_eq!(h.get_by_label(&label_a).accesskit_node().is_selected(), Some(true));
-        assert_eq!(h.get_by_label(&label_b).accesskit_node().is_selected(), Some(false));
+        assert_eq!(h.get_by_label(&label_a).accesskit_node().toggled(), Some(Toggled::True));
+        assert_eq!(h.get_by_label(&label_b).accesskit_node().toggled(), Some(Toggled::False));
         let highlights_a = painted_pour_highlights(&h);
         assert_eq!(highlights_a.len(), 1, "Pour A highlight outline should be painted on the canvas");
 
@@ -636,8 +637,8 @@ mod tests {
         h.key_press(Key::ArrowDown);
         h.run();
         assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_b, layer: top }));
-        assert_eq!(h.get_by_label(&label_a).accesskit_node().is_selected(), Some(false));
-        assert_eq!(h.get_by_label(&label_b).accesskit_node().is_selected(), Some(true));
+        assert_eq!(h.get_by_label(&label_a).accesskit_node().toggled(), Some(Toggled::False));
+        assert_eq!(h.get_by_label(&label_b).accesskit_node().toggled(), Some(Toggled::True));
         let highlights_b = painted_pour_highlights(&h);
         assert_eq!(highlights_b.len(), 1, "Pour B highlight outline should be painted on the canvas");
         assert!(
