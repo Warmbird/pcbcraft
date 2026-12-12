@@ -281,7 +281,11 @@ impl Session {
             Observation::Failed { message, .. } => (serde_json::json!({"state":"unavailable","message":message}), None),
             Observation::Ready { fill, .. } => {
                 let setup = view.setup();
-                let zones = fill.zones.iter().map(|z| zone_report(z, view.zones().iter().find(|authored| authored.id == z.id), setup)).collect::<Vec<_>>();
+                let zones = fill
+                    .zones
+                    .iter()
+                    .map(|z| zone_report(z, view.zones().iter().find(|authored| authored.id == z.id), setup))
+                    .collect::<Vec<_>>();
                 let report = serde_json::json!({"state":"ready","zones":zones,"problems":fill.problems});
                 (report, Some(fill))
             }

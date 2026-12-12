@@ -495,7 +495,7 @@ fn zone_mask_opening_drives_silkscreen_and_sliver_drc_on_both_paths() {
     for x in [0, 25_400_000] {
         s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
-    let symbols: Vec<String> = s.project().unwrap().symbols().map(|symbol| symbol.id()).collect();
+    let symbols: Vec<String> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
     s.apply(
         crate::CONNECT_PINS,
         &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),

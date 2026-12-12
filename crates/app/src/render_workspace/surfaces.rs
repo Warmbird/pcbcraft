@@ -88,11 +88,9 @@ pub(super) fn visit(
                 openings.extend(drawing_strokes(drawing, drawing.stroke_nm.unwrap_or(100_000))?);
             }
             if let (Some(layer), Some(fill)) = (copper_layer, selection.fill) {
-                for zone in fill
-                    .zones
-                    .iter()
-                    .filter(|zone| zone.layer == layer && board.zones().iter().any(|authored| authored.id == zone.id && authored.options.mask_opening))
-                {
+                for zone in fill.zones.iter().filter(|zone| {
+                    zone.layer == layer && board.zones().iter().any(|authored| authored.id == zone.id && authored.options.mask_opening)
+                }) {
                     for island in &zone.islands {
                         openings.push(island.region.reflect_y()?);
                     }
