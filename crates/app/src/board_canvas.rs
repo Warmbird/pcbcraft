@@ -885,11 +885,21 @@ pub(super) fn show(
             let start_pt = preview.segments.first().map_or(preview.tip, |segment| segment.1);
             let routed_net = match state.tracks.route_contact() {
                 Some(crate::board_appearance::RouteContact::Copper(id)) => conn.copper_membership(id),
-                Some(crate::board_appearance::RouteContact::Pad(name)) => ratsnest
-                    .lines
+                Some(crate::board_appearance::RouteContact::Pad(name)) => footprints
                     .iter()
-                    .find(|line| line.from.position == start_pt || line.to.position == start_pt)
-                    .map(|line| line.net)
+                    .find_map(|fp| {
+                        fp.pads
+                            .iter()
+                            .find(|pad| pad.center == start_pt)
+                            .and_then(|pad| conn.pad_membership(&fp.id, &pad.number))
+                    })
+                    .or_else(|| {
+                        ratsnest
+                            .lines
+                            .iter()
+                            .find(|line| line.from.position == start_pt || line.to.position == start_pt)
+                            .map(|line| line.net)
+                    })
                     .or_else(|| {
                         let target_name = name.as_deref()?;
                         ratsnest.lines.iter().find(|line| project.net_membership_name(line.net).as_deref() == Some(target_name)).map(|line| line.net)
@@ -929,37 +939,39 @@ pub(super) fn show(
             None
         };
 
-        let mut paint_line = |line: &pcbcraft_engine::board::ratsnest::Airwire, net_id: Option<uuid::Uuid>, transform_draft: bool| {
-            let selected = airwire_selected(line, selected_reference.as_deref());
-            let classes = if has_class_style {
-                net_id.map(|id| class_cache.entry(id).or_insert_with(|| project.net_class_ids(id)).as_slice()).unwrap_or(&[])
-            } else {
-                &[]
-            };
-            let hidden = || {
-                style_airwires
-                    && (state.ratsnest_nets.hides(net_id) || (has_class_filter && state.ratsnest_classes.hides(classes)))
-            };
-            if !airwire_drawn(overlay, selected, hidden) {
-                return;
-            }
-            let at = |endpoint: &pcbcraft_engine::board::ratsnest::Endpoint| {
-                let point = match draft {
-                    Some((draft, footprint)) if transform_draft && endpoint.footprint == footprint.id => {
-                        preview_point(endpoint.position, footprint.position, footprint.rotation, footprint.bottom, draft)
-                    }
-                    _ => endpoint.position,
+        let mut paint_line =
+            |line: &pcbcraft_engine::board::ratsnest::Airwire, net_id: Option<uuid::Uuid>, transform_draft: bool, emphasized: bool| {
+                let selected = airwire_selected(line, selected_reference.as_deref());
+                let classes = if has_class_style {
+                    net_id.map(|id| class_cache.entry(id).or_insert_with(|| project.net_class_ids(id)).as_slice()).unwrap_or(&[])
+                } else {
+                    &[]
                 };
-                camera.screen(point, rect)
+                let hidden = || {
+                    style_airwires
+                        && (state.ratsnest_nets.hides(net_id) || (has_class_filter && state.ratsnest_classes.hides(classes)))
+                };
+                if !airwire_drawn(overlay, selected, hidden) {
+                    return;
+                }
+                let at = |endpoint: &pcbcraft_engine::board::ratsnest::Endpoint| {
+                    let point = match draft {
+                        Some((draft, footprint)) if transform_draft && endpoint.footprint == footprint.id => {
+                            preview_point(endpoint.position, footprint.position, footprint.rotation, footprint.bottom, draft)
+                        }
+                        _ => endpoint.position,
+                    };
+                    camera.screen(point, rect)
+                };
+                if selected {
+                    let painter = if drag_ends.is_some() { &context } else { &p };
+                    board::selected_airwire(painter, at(&line.from), at(&line.to));
+                } else {
+                    let class_color = if has_class_style { state.ratsnest_classes.color(classes, catalog) } else { None };
+                    let painter = if emphasized { &p } else { &context };
+                    board::airwire_with_color(painter, at(&line.from), at(&line.to), class_color);
+                }
             };
-            if selected {
-                let painter = if drag_ends.is_some() { &context } else { &p };
-                board::selected_airwire(painter, at(&line.from), at(&line.to));
-            } else {
-                let class_color = if has_class_style { state.ratsnest_classes.color(classes, catalog) } else { None };
-                board::airwire_with_color(&context, at(&line.from), at(&line.to), class_color);
-            }
-        };
 
         for (index, line) in ratsnest.lines.iter().enumerate() {
             if live_route_lines.as_ref().is_some_and(|(net_idx, _)| line.net == *net_idx) {
@@ -969,18 +981,18 @@ pub(super) fn show(
                 continue;
             }
             let net_id = airwire_nets.as_ref().and_then(|nets| nets.get(index).copied().flatten());
-            paint_line(line, net_id, live_move_lines.is_none());
+            paint_line(line, net_id, live_move_lines.is_none(), false);
         }
         if let Some((_, lines)) = &live_route_lines {
             for line in lines {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
-                paint_line(line, net_id, false);
+                paint_line(line, net_id, false, true);
             }
         }
         if let Some((_, lines)) = &live_move_lines {
             for line in lines {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
-                paint_line(line, net_id, false);
+                paint_line(line, net_id, false, false);
             }
         }
     }

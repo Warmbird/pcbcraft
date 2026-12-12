@@ -1460,7 +1460,7 @@ mod live {
         WindowCommand {
             id: "view.set_ratsnest_class",
             title: "Net Class Ratsnest Visibility",
-            summary: "Hide or show one net class's airwires in this PCB view, show only that class's, or show every class's again while keeping per-class airwire colors. DRC, copper and connectivity are unchanged; no project data or undo.",
+            summary: "Hide or show one net class's ratsnest lines in this PCB view, show only that class's, or show every class's again while keeping per-class colors. DRC, copper and connectivity are unchanged; no project data or undo.",
             params: &[
                 VIEW,
                 Param {
@@ -1480,7 +1480,7 @@ mod live {
         WindowCommand {
             id: "view.set_ratsnest_class_color",
             title: "Net Class Ratsnest Color",
-            summary: "Set or reset one net class's ratsnest airwire color in this PCB view, stored in the view setup separate from design data. DRC, copper and undo are unchanged.",
+            summary: "Set or reset one net class's ratsnest color in this PCB view, stored in the view setup separate from design data. DRC, copper and undo are unchanged.",
             params: &[
                 VIEW,
                 Param { name: "class", summary: "Defined net-class UUID in this project", required: true, kind: Kind::Object },

@@ -62,6 +62,15 @@ impl Connectivity {
         self.pad_nets.get(&key).copied().or_else(|| self.island_identity(*self.copper.pads.get(&key)?))
     }
 
+    /// Accepted net membership of a pad at its physical board address, even for unnamed nets.
+    pub(super) fn pad_membership(&self, footprint: &str, number: &str) -> Option<usize> {
+        let key = (footprint.to_owned(), number.to_owned());
+        self.pad_nets
+            .get(&key)
+            .map(|&(_, membership)| membership)
+            .or_else(|| self.net_memberships.get(*self.copper.pads.get(&key)?).copied().flatten())
+    }
+
     /// The persistent net and accepted membership of a routed track, via or arc.
     pub(super) fn copper_identity(&self, id: &Uuid) -> Option<(Uuid, usize)> {
         self.island_identity(self.copper.island_for(id)?)
