@@ -213,6 +213,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         arcs: copy_items(&source.arcs).await,
         teardrops: copy_items(&source.teardrops).await,
         matching_groups: source.matching_groups.clone(),
+        external_impedance_results: source.external_impedance_results.clone(),
         definitions: copy_map(&source.definitions).await,
         footprints: copy_items(&source.footprints).await,
         by_component: copy_map(&source.by_component).await,

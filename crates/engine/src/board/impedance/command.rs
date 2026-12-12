@@ -106,7 +106,7 @@ fn parse_cover(value: &Value) -> Result<Option<CoverRequest>, &'static str> {
 }
 
 /// Parse `target`: positive ordered whole-milliohm edges up to 10 kΩ.
-fn parse_target(value: &Value) -> Result<ImpedanceInterval, &'static str> {
+pub(super) fn parse_target(value: &Value) -> Result<ImpedanceInterval, &'static str> {
     const MESSAGE: &str = "must be {min_milliohm, max_milliohm} with 1 <= min <= max <= 10,000,000";
     let band: TargetBand = named_object(value).ok_or(MESSAGE)?;
     if band.min_milliohm == 0 || band.max_milliohm > MAX_MILLIOHM {
@@ -116,7 +116,7 @@ fn parse_target(value: &Value) -> Result<ImpedanceInterval, &'static str> {
 }
 
 /// Parse `error_bound_millionths`: a whole relative bound from 1 to 500,000.
-fn parse_error_bound(value: &Value) -> Result<u32, &'static str> {
+pub(super) fn parse_error_bound(value: &Value) -> Result<u32, &'static str> {
     value
         .as_u64()
         .filter(|bound| (1..=u64::from(MAX_ERROR_BOUND_MILLIONTHS)).contains(bound))

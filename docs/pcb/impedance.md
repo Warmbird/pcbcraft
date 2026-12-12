@@ -142,3 +142,79 @@ compared, and that is different from `too_close_to_call`.
   "target": {"min_milliohm": 45000, "max_milliohm": 55000},
   "error_bound_millionths": 20000}}
 ```
+
+## External impedance results
+
+For structures outside the built-in microstrip estimate—such as stripline,
+differential pairs, coplanar waveguides or fab-verified stackup tables—import
+results produced by an external field solver or controlled document with
+`pcb.import_external_impedance`, inspect them with
+`pcb.inspect_external_impedance`, and delete them with
+`pcb.remove_external_impedance`. All three commands work identically live and
+headless and are kept with `inspect: false`.
+
+### Provenance and status
+
+Every imported record carries:
+
+- Cross-section identity: `name`, copper `layer`, `mode` (`single_ended` or
+  `differential`), `width_nm`, `gap_nm` (required for `differential`, forbidden
+  for `single_ended`), and optional `reference_layers` (up to two distinct
+  copper layers).
+- Imported values: `impedance_milliohm` and optional `uncertainty_milliohm`
+  (strictly less than `impedance_milliohm`), `effective_dk_millionths` (above
+  `1_000_000`) and `delay_fs_per_mm`.
+- Required `provenance`: `source`, `source_id`, `source_revision`, `method`,
+  `date` (`YYYY-MM-DD`, valid Gregorian date) and optional `notes`.
+- `stack_revision`: the board's current canonical electrical stackup
+  fingerprint (`v1:<64 hex>`) returned by `pcb.inspect_external_impedance`.
+
+Imported results always report `status: "imported"` (with an explicit label
+stating that the value was imported, not computed by PCBCraft) while the
+board's current `stack_revision` matches and every referenced copper layer
+still exists. They are never presented as PCBCraft-calculated estimates.
+
+### Stackup invalidation and authority
+
+`stack_revision` hashes every electrically relevant part of `BoardSetup`:
+copper layer order and finished copper thickness/tolerances, dielectric
+thickness/tolerances and ply/core constructions, pinned material Dk/Df reports,
+and front/back solder mask thickness and Dk. Display-only edits (such as
+renaming a layer) and copper routing do not change `stack_revision`.
+
+- `pcb.import_external_impedance` rejects a stale `stack_revision` before
+  mutating the board.
+- Any subsequent stackup, dielectric, material, copper or solder-mask edit
+  changes `stack_revision` and automatically marks affected stored records
+  `status: "stale"` with explicit `stale_reasons`, while preserving the
+  historical values and provenance. Pass `replace_id` with the new
+  `stack_revision` to refresh a record in place.
+- Importing and removing are single-step undoable and support `dry_run: true`.
+
+### Band decision for imported results
+
+Pass `target` (and optionally `error_bound_millionths`) to
+`pcb.inspect_external_impedance` to compare each record against a target band
+using the same `keep` / `change` / `too_close_to_call` interval rule:
+
+- A `stale` record always returns `band.decision: null` with a reason.
+- A current `imported` record with neither `uncertainty_milliohm` nor
+  `error_bound_millionths` is an unqualified point value and returns
+  `band.decision: null` with a reason.
+- A current `imported` record with `uncertainty_milliohm` (and/or
+  `error_bound_millionths`) evaluates its interval against `target`.
+
+```json
+{"command": "pcb.import_external_impedance", "inspect": false, "params": {
+  "board": "<board uuid>", "expected_revision": 4,
+  "name": "L3 90 ohm differential", "layer": "<copper layer uuid>",
+  "mode": "differential", "width_nm": 125000, "gap_nm": 150000,
+  "reference_layers": ["<ref1 uuid>", "<ref2 uuid>"],
+  "impedance_milliohm": 90000, "uncertainty_milliohm": 1800,
+  "provenance": {
+    "source": "Polar Si9000e", "source_id": "FAB-4L-90D",
+    "source_revision": "rev-2", "method": "2D BEM field solver",
+    "date": "2026-12-12"
+  },
+  "stack_revision": "<current_stack_revision>"}}
+```

@@ -492,6 +492,26 @@ enum ParamKind {
     ImpedanceTarget,
     /// A caller-stated relative model error in millionths.
     ImpedanceErrorBound,
+    /// Non-nil UUID of an imported external impedance result or copper layer.
+    ExternalImpedanceId,
+    /// Display name of an imported external impedance result.
+    ExternalImpedanceName,
+    /// Coupling mode of an imported external impedance result (`single_ended` or `differential`).
+    ExternalImpedanceMode,
+    /// Positive trace width or pair gap in nanometres (1 nm to 100 mm).
+    ExternalImpedanceLength,
+    /// Up to two distinct copper reference layer UUIDs for an imported external impedance result.
+    ExternalImpedanceLayers,
+    /// Positive impedance or uncertainty value in milliohms (1 to 10,000,000).
+    ExternalImpedanceMilliohm,
+    /// Optional effective Dk in millionths (above 1,000,000 up to 1,000,000,000).
+    ExternalImpedanceDk,
+    /// Optional propagation delay in femtoseconds per mm (1 to 100,000,000).
+    ExternalImpedanceDelay,
+    /// Provenance metadata (source, source_id, source_revision, method, date, optional notes).
+    ExternalImpedanceProvenance,
+    /// Canonical electrical stackup fingerprint (`v1:<64 hex>`).
+    ExternalImpedanceStackRevision,
     /// Sparse schematic wire appearance patch, or null to reset to theme defaults.
     NetAppearance,
     /// Distinct scoped nets in one batch edit.
@@ -840,6 +860,16 @@ impl ParamKind {
             Self::ImpedanceCover => board::impedance::cover_schema(),
             Self::ImpedanceTarget => board::impedance::target_schema(),
             Self::ImpedanceErrorBound => board::impedance::error_bound_schema(),
+            Self::ExternalImpedanceId => non_nil_uuid_schema(),
+            Self::ExternalImpedanceName => board::impedance::external::name_schema(),
+            Self::ExternalImpedanceMode => board::impedance::external::mode_schema(),
+            Self::ExternalImpedanceLength => board::impedance::external::length_schema(),
+            Self::ExternalImpedanceLayers => board::impedance::external::reference_layers_schema(),
+            Self::ExternalImpedanceMilliohm => board::impedance::external::milliohm_schema(),
+            Self::ExternalImpedanceDk => board::impedance::external::effective_dk_schema(),
+            Self::ExternalImpedanceDelay => board::impedance::external::delay_schema(),
+            Self::ExternalImpedanceProvenance => board::impedance::external::provenance_schema(),
+            Self::ExternalImpedanceStackRevision => board::impedance::external::stack_revision_schema(),
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
@@ -1504,6 +1534,20 @@ impl ParamKind {
             Self::ImpedanceCover => board::impedance::validate_cover(value),
             Self::ImpedanceTarget => board::impedance::validate_target(value),
             Self::ImpedanceErrorBound => board::impedance::validate_error_bound(value),
+            Self::ExternalImpedanceId => serde_json::from_value::<uuid::Uuid>(value.clone())
+                .ok()
+                .filter(|id| !id.is_nil())
+                .map(|_| ())
+                .ok_or("must identify a record by non-nil UUID"),
+            Self::ExternalImpedanceName => board::impedance::external::validate_name_param(value),
+            Self::ExternalImpedanceMode => board::impedance::external::validate_mode_param(value),
+            Self::ExternalImpedanceLength => board::impedance::external::validate_length_param(value),
+            Self::ExternalImpedanceLayers => board::impedance::external::validate_reference_layers_param(value),
+            Self::ExternalImpedanceMilliohm => board::impedance::external::validate_milliohm_param(value),
+            Self::ExternalImpedanceDk => board::impedance::external::validate_effective_dk_param(value),
+            Self::ExternalImpedanceDelay => board::impedance::external::validate_delay_param(value),
+            Self::ExternalImpedanceProvenance => board::impedance::external::validate_provenance_param(value),
+            Self::ExternalImpedanceStackRevision => board::impedance::external::validate_stack_revision_param(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
@@ -4985,6 +5029,126 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::impedance::IMPORT_EXTERNAL_IMPEDANCE,
+        title: "Import External Impedance",
+        summary: "Import or replace an external impedance result from a field solver or external document with required provenance (source, source_id, source_revision, method, date) bound to the board's current stack_revision. Rejects stale stack_revision authority and invalid layers. Status is reported as imported until a stackup, dielectric, material, copper or solder-mask edit marks the preserved historical record stale. Undoable; supports dry_run.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "name",
+                required: true,
+                summary: "Display name for the imported cross-section result (1 to 256 trimmed characters)",
+                kind: ParamKind::ExternalImpedanceName,
+            },
+            Param { name: "layer", required: true, summary: "Copper signal layer UUID from the board stackup", kind: ParamKind::ExternalImpedanceId },
+            Param { name: "mode", required: true, summary: "single_ended or differential", kind: ParamKind::ExternalImpedanceMode },
+            Param {
+                name: "width_nm",
+                required: true,
+                summary: "Solved trace width in integer nanometres (1 nm to 100 mm)",
+                kind: ParamKind::ExternalImpedanceLength,
+            },
+            Param {
+                name: "gap_nm",
+                required: false,
+                summary: "Solved edge-to-edge pair spacing in nanometres; required for differential and forbidden for single_ended",
+                kind: ParamKind::ExternalImpedanceLength,
+            },
+            Param {
+                name: "reference_layers",
+                required: false,
+                summary: "Up to two distinct copper reference layer UUIDs from the board stackup",
+                kind: ParamKind::ExternalImpedanceLayers,
+            },
+            Param {
+                name: "impedance_milliohm",
+                required: true,
+                summary: "Imported characteristic or differential impedance in whole milliohms (1 to 10,000,000)",
+                kind: ParamKind::ExternalImpedanceMilliohm,
+            },
+            Param {
+                name: "uncertainty_milliohm",
+                required: false,
+                summary: "Optional symmetric ± uncertainty in whole milliohms, strictly less than impedance_milliohm",
+                kind: ParamKind::ExternalImpedanceMilliohm,
+            },
+            Param {
+                name: "effective_dk_millionths",
+                required: false,
+                summary: "Optional effective dielectric constant in millionths (above 1,000,000)",
+                kind: ParamKind::ExternalImpedanceDk,
+            },
+            Param {
+                name: "delay_fs_per_mm",
+                required: false,
+                summary: "Optional propagation delay in femtoseconds per millimetre",
+                kind: ParamKind::ExternalImpedanceDelay,
+            },
+            Param {
+                name: "provenance",
+                required: true,
+                summary: "External provenance: source, source_id, source_revision, method, date (YYYY-MM-DD) and optional notes",
+                kind: ParamKind::ExternalImpedanceProvenance,
+            },
+            Param {
+                name: "stack_revision",
+                required: true,
+                summary: "Current electrical stackup fingerprint (v1:<64 hex>) from pcb.inspect_external_impedance; stale values are rejected",
+                kind: ParamKind::ExternalImpedanceStackRevision,
+            },
+            Param {
+                name: "replace_id",
+                required: false,
+                summary: "Existing imported external impedance result UUID to replace in place",
+                kind: ParamKind::ExternalImpedanceId,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and report the import without editing the board or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: board::impedance::INSPECT_EXTERNAL_IMPEDANCE,
+        title: "Inspect External Impedance",
+        summary: "Inspect imported external impedance results on a board together with the board's current stack_revision, each record's provenance, current imported vs stale status, stale reasons and optional band decision against a target band. Read-only.",
+        params: &[
+            BOARD,
+            Param {
+                name: "id",
+                required: false,
+                summary: "Optional imported external impedance result UUID to inspect",
+                kind: ParamKind::ExternalImpedanceId,
+            },
+            Param { name: "target", required: false, summary: "Optional target impedance band in milliohms", kind: ParamKind::ImpedanceTarget },
+            Param {
+                name: "error_bound_millionths",
+                required: false,
+                summary: "Optional relative model error in millionths used with target when evaluating a band decision",
+                kind: ParamKind::ImpedanceErrorBound,
+            },
+        ],
+    },
+    Command {
+        id: board::impedance::REMOVE_EXTERNAL_IMPEDANCE,
+        title: "Remove External Impedance",
+        summary: "Remove one imported external impedance result from a board in one undoable step. Supports dry_run.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "id", required: true, summary: "Imported external impedance result UUID to remove", kind: ParamKind::ExternalImpedanceId },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and report the removal without editing the board or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
         summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
@@ -7035,6 +7199,9 @@ impl Session {
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
             | board::impedance::ESTIMATE_IMPEDANCE
+            | board::impedance::IMPORT_EXTERNAL_IMPEDANCE
+            | board::impedance::INSPECT_EXTERNAL_IMPEDANCE
+            | board::impedance::REMOVE_EXTERNAL_IMPEDANCE
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
@@ -7182,6 +7349,8 @@ impl Session {
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
+                    let external_impedance = board.inspect_external_impedance();
+                    if !external_impedance.is_empty() { value["external_impedance_results"] = json!(external_impedance); }
                     if projection.in_boards() { value["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
                     value
                 }).collect::<Vec<_>>(),
@@ -7533,6 +7702,28 @@ impl Session {
         if id == board::impedance::ESTIMATE_IMPEDANCE {
             self.validate_project_command(id, params)?;
             return self.estimate_impedance_query(params);
+        }
+        if id == board::impedance::INSPECT_EXTERNAL_IMPEDANCE {
+            self.validate_project_command(id, params)?;
+            return self.inspect_external_impedance_query(params);
+        }
+        if id == board::impedance::IMPORT_EXTERNAL_IMPEDANCE {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.import_external_impedance(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
+        }
+        if id == board::impedance::REMOVE_EXTERNAL_IMPEDANCE {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.remove_external_impedance(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
         }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
@@ -8144,6 +8335,9 @@ impl Session {
                     | board::replication::MATCH_BLOCK_TARGETS
                     // Reads the stackup and one track record only, never arc or teardrop copper.
                     | board::impedance::ESTIMATE_IMPEDANCE
+                    | board::impedance::IMPORT_EXTERNAL_IMPEDANCE
+                    | board::impedance::INSPECT_EXTERNAL_IMPEDANCE
+                    | board::impedance::REMOVE_EXTERNAL_IMPEDANCE
             );
         if check_copper_geometry
             && !matches!(
@@ -8266,6 +8460,9 @@ impl Session {
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
                 | board::impedance::ESTIMATE_IMPEDANCE
+                | board::impedance::IMPORT_EXTERNAL_IMPEDANCE
+                | board::impedance::INSPECT_EXTERNAL_IMPEDANCE
+                | board::impedance::REMOVE_EXTERNAL_IMPEDANCE
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
@@ -8819,6 +9016,15 @@ impl Session {
             }
             board::impedance::ESTIMATE_IMPEDANCE => {
                 self.estimate_impedance_query(params)?;
+            }
+            board::impedance::INSPECT_EXTERNAL_IMPEDANCE => {
+                self.inspect_external_impedance_query(params)?;
+            }
+            board::impedance::IMPORT_EXTERNAL_IMPEDANCE => {
+                self.import_external_impedance(params)?;
+            }
+            board::impedance::REMOVE_EXTERNAL_IMPEDANCE => {
+                self.remove_external_impedance(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

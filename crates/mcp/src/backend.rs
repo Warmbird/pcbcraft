@@ -691,6 +691,9 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                 | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
                 | pcbcraft_engine::board::impedance::ESTIMATE_IMPEDANCE
+                | pcbcraft_engine::board::impedance::IMPORT_EXTERNAL_IMPEDANCE
+                | pcbcraft_engine::board::impedance::INSPECT_EXTERNAL_IMPEDANCE
+                | pcbcraft_engine::board::impedance::REMOVE_EXTERNAL_IMPEDANCE
                 | pcbcraft_engine::board::route::PLAN_ROUTE
                 | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                 | pcbcraft_engine::UNROUTE_CONNECTION

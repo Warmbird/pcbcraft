@@ -12773,6 +12773,147 @@
         "type": "object"
       }
     },
+    "pcb.import_external_impedance": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "delay_fs_per_mm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "effective_dk_millionths": {
+            "exclusiveMinimum": 1000000,
+            "maximum": 1000000000,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gap_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "impedance_milliohm": {
+            "maximum": 10000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "single_ended",
+              "differential"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "provenance": {
+            "additionalProperties": false,
+            "properties": {
+              "date": {
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "type": "string"
+              },
+              "method": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "notes": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "source": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "source_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "source_revision": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "source_id",
+              "source_revision",
+              "method",
+              "date"
+            ],
+            "type": "object"
+          },
+          "reference_layers": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 2,
+            "minItems": 0,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "replace_id": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
+          "stack_revision": {
+            "pattern": "^v1:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "uncertainty_milliohm": {
+            "maximum": 10000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "width_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "name",
+          "layer",
+          "mode",
+          "width_nm",
+          "impedance_milliohm",
+          "provenance",
+          "stack_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.initialize_board_setup": {
       "params": {
         "additionalProperties": false,
@@ -13825,6 +13966,51 @@
         "required": [
           "expected_revision"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.inspect_external_impedance": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "error_bound_millionths": {
+            "maximum": 500000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
+          "target": {
+            "additionalProperties": false,
+            "properties": {
+              "max_milliohm": {
+                "maximum": 10000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "min_milliohm": {
+                "maximum": 10000000,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "min_milliohm",
+              "max_milliohm"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -19042,6 +19228,36 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.remove_external_impedance": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "id"
+        ],
         "type": "object"
       }
     },

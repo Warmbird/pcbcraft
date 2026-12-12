@@ -688,14 +688,30 @@ than drop it.
 ### Solder mask rules
 
 Boards whose rules set a [minimum solder mask sliver](../pcb/board-rules.md) use
-`pcbcraft-board/88`, with the value in the rules' `solder_mask` object. Format 88
+`pcbcraft-board/88` (or `pcbcraft-board/89` when the board also stores external
+impedance results), with the value in the rules' `solder_mask` object. Format 88
 accepts every format 87 record, each optional, slanted relation witnesses, via
-stitch groups and drawing arcs included, and requires the rule. Every other header
-refuses it. The writer checks for this rule first, so it takes precedence over the
-format any other record selects. Builds whose newest board format is 87 or lower
-report such a board as saved by a newer release. Boards without the rule keep their
-format and bytes, and clearing it returns the board to the format its other records
-need.
+stitch groups and drawing arcs included, and requires the rule. Every earlier header
+refuses it. Builds whose newest board format is 87 or lower report such a board
+as saved by a newer release. Boards without the rule keep their format and bytes,
+and clearing it returns the board to the format its other records need.
+
+### External impedance results
+
+Boards that store [imported external impedance results](../pcb/impedance.md#external-impedance-results)
+use `pcbcraft-board/89`, with a nonempty `external_impedance_results` array
+ordered by UUID. Format 89 accepts every format 88 record (including optional
+`solder_mask` rules) and requires a nonempty `external_impedance_results` array;
+every earlier header refuses it. Each record stores its stable UUID, cross-section
+layer/mode/width/gap/reference layers, imported impedance and optional
+uncertainty/effective Dk/delay, required provenance (`source`, `source_id`,
+`source_revision`, `method`, `date`, optional `notes`) and import-time
+`stack_revision` fingerprint. Historical records whose stackup has since changed
+remain readable and report `status: "stale"` on reopen. Builds whose newest
+board format is 88 or lower report such a board as saved by a newer release.
+Boards without external impedance results keep their earlier format and bytes,
+and removing the last imported result returns the board to the format its other
+records need.
 
 ### Straight-via teardrop intents
 

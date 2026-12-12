@@ -6,11 +6,16 @@
 //! [`microstrip`] states its own scope and applies no default error bound.
 
 mod command;
+pub mod external;
 pub mod microstrip;
 
 pub use command::ESTIMATE_IMPEDANCE;
 pub(crate) use command::{
     cover_schema, error_bound_schema, section_schema, target_schema, validate_cover, validate_error_bound, validate_section, validate_target,
+};
+pub use external::{
+    CouplingMode, ExternalImpedanceResult, ExternalImpedanceStatus, ExternalProvenance, IMPORT_EXTERNAL_IMPEDANCE, INSPECT_EXTERNAL_IMPEDANCE,
+    REMOVE_EXTERNAL_IMPEDANCE, stack_revision,
 };
 
 /// A nonempty closed interval in ohms with finite, strictly positive endpoints.

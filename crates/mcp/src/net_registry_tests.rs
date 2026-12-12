@@ -1413,6 +1413,92 @@ fn impedance_estimate_shares_live_and_headless_reports() {
     assert_eq!(impedance["band"]["decision"], "keep");
 }
 
+/// External impedance import, inspection and removal share identical contracts and results across
+/// live and headless MCP hosts, with `inspect: false` respected and ReadOnly scope enforced.
+#[test]
+fn external_impedance_shares_live_and_headless_mcp_contracts() {
+    use pcbcraft_engine::board::impedance::{IMPORT_EXTERNAL_IMPEDANCE, INSPECT_EXTERNAL_IMPEDANCE, REMOVE_EXTERNAL_IMPEDANCE};
+    use pcbcraft_engine::board::setup::LayerPurpose;
+    use pcbcraft_engine::error_codes::ErrorCode;
+    let RoutedPair { project, board, .. } = routed_pair();
+    let copper: Vec<_> =
+        project.board_setup().unwrap().layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let mut headless = Headless::with_project(project.clone());
+    let mut reader = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, Some(project.clone()));
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        for id in [IMPORT_EXTERNAL_IMPEDANCE, INSPECT_EXTERNAL_IMPEDANCE, REMOVE_EXTERNAL_IMPEDANCE] {
+            assert!(catalog.as_array().unwrap().iter().any(|entry| entry["id"] == id), "missing {id}");
+        }
+    }
+    let inspect_query = json!({"command":INSPECT_EXTERNAL_IMPEDANCE,"inspect":false,"params":{"board":board}});
+    let initial_live = call_editor(&mut live, &json!({"method":"engine.execute","params":inspect_query})).unwrap();
+    assert_eq!(headless.call("engine.execute", inspect_query.clone()).unwrap(), initial_live);
+    assert_eq!(reader.call("engine.execute", inspect_query.clone()).unwrap(), initial_live);
+    let stack_rev = initial_live["external_impedance"]["current_stack_revision"].as_str().unwrap().to_owned();
+    let import_params = |expected_revision: u64| {
+        json!({
+            "command": IMPORT_EXTERNAL_IMPEDANCE,
+            "inspect": false,
+            "params": {
+                "board": board,
+                "expected_revision": expected_revision,
+                "name": "L1 50 ohm Polar Si9000e",
+                "layer": copper[0],
+                "mode": "single_ended",
+                "width_nm": 200_000,
+                "reference_layers": [copper[1]],
+                "impedance_milliohm": 50_200,
+                "uncertainty_milliohm": 1_000,
+                "provenance": {
+                    "source": "Polar Si9000e",
+                    "source_id": "CASE-L1-50R",
+                    "source_revision": "rev-2",
+                    "method": "2D BEM field solver",
+                    "date": "2026-12-12"
+                },
+                "stack_revision": stack_rev
+            }
+        })
+    };
+    let read_only_error = reader.call("engine.execute", import_params(initial_live["revision"].as_u64().unwrap())).unwrap_err();
+    assert_eq!(read_only_error.code(), ErrorCode::OutOfScope.as_str());
+    let live_rev = live.session.revision();
+    let imported_live = call_editor(&mut live, &json!({"method":"engine.execute","params":import_params(live_rev)})).unwrap();
+    assert_eq!(imported_live["external_impedance_result"]["status"], "imported");
+    assert_eq!(imported_live["external_impedance_result"]["provenance"]["source"], "Polar Si9000e");
+    assert_eq!(imported_live["external_impedance_result"]["provenance"]["source_id"], "CASE-L1-50R");
+    assert_eq!(imported_live["external_impedance_result"]["provenance"]["source_revision"], "rev-2");
+    let imported_headless = headless.call("engine.execute", import_params(initial_live["revision"].as_u64().unwrap())).unwrap();
+    assert_eq!(imported_headless["external_impedance_result"]["status"], "imported");
+    let target_query = json!({
+        "command": INSPECT_EXTERNAL_IMPEDANCE,
+        "inspect": false,
+        "params": {"board": board, "target": {"min_milliohm": 45_000, "max_milliohm": 55_000}}
+    });
+    let inspected_live = call_editor(&mut live, &json!({"method":"engine.execute","params":target_query})).unwrap();
+    assert_eq!(inspected_live["external_impedance"]["counts"], json!({"total": 1, "imported": 1, "stale": 0}));
+    assert_eq!(inspected_live["external_impedance"]["results"][0]["band"]["decision"], "keep");
+    let id = imported_live["external_impedance_result"]["id"].clone();
+    let remove_rev = live.session.revision();
+    let removed = call_editor(
+        &mut live,
+        &json!({"method":"engine.execute","params":{
+            "command": REMOVE_EXTERNAL_IMPEDANCE,
+            "inspect": false,
+            "params": {"board": board, "expected_revision": remove_rev, "id": id}
+        }}),
+    )
+    .unwrap();
+    assert_eq!(removed["removed"]["id"], id);
+    let after = call_editor(&mut live, &json!({"method":"engine.execute","params":inspect_query})).unwrap();
+    assert_eq!(after["external_impedance"]["counts"], json!({"total": 0, "imported": 0, "stale": 0}));
+}
+
 /// A candidate preview returns authored matches on both adapters with project inspection off,
 /// publishes the same constrained pattern schema, respects modal guards, and refuses malformed
 /// patterns identically on live and headless adapters without mutating state.

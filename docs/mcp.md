@@ -603,6 +603,20 @@ and an explicit `error_bound_millionths`, `band.decision` is `keep`, `change` or
 `too_close_to_call`. The read-only report is identical headless and live and
 kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
 
+`pcb.import_external_impedance`, `pcb.inspect_external_impedance` and
+`pcb.remove_external_impedance` manage impedance results imported from an
+external field solver or controlled document. Every import records required
+provenance (`source`, `source_id`, `source_revision`, `method`, `date`, optional
+`notes`) and binds to the board's current `stack_revision`; stale
+`stack_revision` authority is refused. Stored records report `status: "imported"`
+distinct from PCBCraft-calculated estimates until a physical stackup, dielectric,
+material, copper or solder-mask edit marks them `status: "stale"` while keeping
+their historical provenance. Inspection is allowed in `read_only` scope, supports
+optional `target` band comparison (refusing stale records and unqualified point
+values), and all three commands are identical headless and live and kept with
+`inspect: false`; see
+[External impedance results](pcb/impedance.md#external-impedance-results).
+
 `pcb.tune_track_length` replaces one straight track segment with a meander of
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
 to `target_length_nm`, in one undo step through `pcb.replace_track_path`.
