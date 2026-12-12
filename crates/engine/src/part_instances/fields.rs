@@ -187,7 +187,7 @@ impl Session {
             None
         } else {
             let prepared = self.prepare_change(candidate)?;
-            crate::persistence::check_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+            crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
             (params["dry_run"].as_bool() != Some(true)).then_some(prepared)
         };
         let revision = prepared.as_ref().map_or(self.revision, |prepared| (self.revision + 1).max(prepared.highest));

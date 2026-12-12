@@ -275,7 +275,7 @@ impl Session {
             candidate.numeric_id_high_water = Some(candidate.allocation_high_water());
         }
         super::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
-        crate::persistence::check_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
+        crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
         self.change(candidate)?;
         Ok(())
     }
@@ -386,7 +386,7 @@ impl Session {
         transaction.assign_selected_package(id)?;
         let candidate = transaction.open_project()?.clone();
         super::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
-        crate::persistence::check_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
+        crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
         self.change(candidate)?;
         Ok(())
     }
