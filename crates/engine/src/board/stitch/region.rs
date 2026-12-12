@@ -579,11 +579,10 @@ async fn prepare(project: Arc<Project>, target: BoardTarget, params: &Value, can
     let mut zone_fills = Vec::new();
     for zone in &zones {
         for &layer in &zone.layers {
-            let filled = baseline_fill
-                .zones
-                .iter()
-                .find(|entry| entry.id == zone.id && entry.layer == layer)
-                .ok_or_else(|| CommandError::Unavailable(format!("cannot verify stitching vias: zone fill is unavailable for zone {}", zone.id)))?;
+            let filled =
+                baseline_fill.zones.iter().find(|entry| entry.id == zone.id && entry.layer == layer).ok_or_else(|| {
+                    CommandError::Unavailable(format!("cannot verify stitching vias: zone fill is unavailable for zone {}", zone.id))
+                })?;
             zone_fills.push(filled);
         }
     }

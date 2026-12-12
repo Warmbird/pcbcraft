@@ -930,7 +930,7 @@ fn zone_stitching_reports_survive_disabled_inspection_live_and_headless() {
     let other_target = view.net_class_target_for_copper(&format!("{fp}:2")).unwrap().unwrap();
     let layers = setup.project().unwrap().board_view(board).unwrap().layers();
     let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let copper: Vec<_> = view.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
     let mm = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
     let rectangle = |x0: i64, y0: i64, x1: i64, y1: i64| json!([mm(x0, y0), mm(x1, y0), mm(x1, y1), mm(x0, y1)]);
     apply(&mut setup, pcbcraft_engine::ADD_DRAWING, json!({"layer":outline,"points":rectangle(-5, -5, 25, 35),"closed":true}));

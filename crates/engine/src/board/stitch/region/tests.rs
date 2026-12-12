@@ -67,7 +67,7 @@ fn four_layer_fixture() -> (Session, [Uuid; 2], Vec<Uuid>, Value) {
     s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
     let layers = view(&s).layers();
     let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let copper: Vec<_> = view(&s).setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
     assert_eq!(copper.len(), 4);
     s.apply(crate::ADD_DRAWING, &json!({"layer":outline,"points":rectangle(-5, -5, 25, 35),"closed":true,"expected_revision":s.revision()})).unwrap();
     let fps: Vec<_> = view(&s).footprints().map(|fp| fp.id.clone()).collect();
