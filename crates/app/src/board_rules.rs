@@ -1,8 +1,10 @@
 //! A disposable rule draft uses the shared settings modal and engine transaction.
 use crate::{Dialog, PcbApp, ViewInput};
 use pcbcraft_chrome::{controls, rule_form as form, shell, units};
-use pcbcraft_engine::board::{rules::Values, view::BoardTarget};
-use pcbcraft_engine::net_classes::Property;
+use pcbcraft_engine::board::{
+    rules::{Field as RuleField, Values, set_rules_params},
+    view::BoardTarget,
+};
 use serde_json::json;
 
 /// Captured revision and exact source integers keep stale drafts and rounded units from editing.
@@ -20,7 +22,7 @@ pub(super) struct Edit {
 /// One labelled dimension retains its source precision until the user edits its text.
 #[derive(Debug)]
 struct Field {
-    property: Property,
+    field: RuleField,
     label: &'static str,
     original: i64,
     captured: i64,
@@ -31,13 +33,13 @@ struct Field {
 impl Edit {
     /// Capture immutable board values for either a standalone modal or an embedded setup page.
     pub(super) fn capture(source: ViewInput, board: pcbcraft_engine::board::view::BoardView<'_>, unit: units::Unit) -> Self {
-        let values = json!(board.effective_rules().values);
-        let fields = Property::ALL
+        let values = board.effective_rules().values;
+        let fields = RuleField::ALL
             .into_iter()
-            .map(|property| {
-                let original = values[property.as_str()].as_i64().unwrap_or_default();
+            .map(|field| {
+                let original = field.value(&values);
                 let text = units::edit_label(original, unit);
-                Field { property, label: crate::rule_diagram::label(property), original, captured: original, initial: text.clone(), text }
+                Field { field, label: crate::rule_diagram::field_label(field), original, captured: original, initial: text.clone(), text }
             })
             .collect();
         Self {
@@ -63,13 +65,13 @@ impl Edit {
         self.builtin || self.values().is_ok()
     }
     /// Produce shared command values without publishing or changing history.
-    pub(super) fn rules(&self) -> Result<serde_json::Value, String> {
-        if self.builtin { Ok(serde_json::Value::Null) } else { self.values().map(|values| json!(values)) }
+    pub(super) fn rules(&self) -> Result<Option<Values>, String> {
+        if self.builtin { Ok(None) } else { self.values().map(Some) }
     }
     /// Detect edits in this page without losing exact original text at display-unit boundaries.
     pub(super) fn changed(&self) -> bool {
         self.builtin != self.original_builtin
-            || self.values().map_or(true, |values| self.fields.iter().any(|field| field.property.value(&values) != field.captured))
+            || self.values().map_or(true, |values| self.fields.iter().any(|field| field.field.value(&values) != field.captured))
     }
     /// Paint editor content only; the host supplies navigation, scrolling and actions.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool) {
@@ -90,7 +92,7 @@ impl Edit {
             }
         });
         for preferred in [false, true] {
-            let mut fields: Vec<_> = edit.fields.iter_mut().filter(|field| field.property.is_preference() == preferred).collect();
+            let mut fields: Vec<_> = edit.fields.iter_mut().filter(|field| field.field.is_preference() == preferred).collect();
             form::rows(
                 ui,
                 if preferred { "board_preferences" } else { "board_limits" },
@@ -101,14 +103,14 @@ impl Edit {
                     form::Cell::Rule => {
                         ui.label(field.label);
                     }
-                    form::Cell::Diagram => crate::rule_diagram::show(ui, field.property),
+                    form::Cell::Diagram => crate::rule_diagram::show_field(ui, field.field),
                     form::Cell::Value => {
                         form::length_field(ui, &mut field.text, !edit.builtin, field.label);
                     }
                     form::Cell::Source => {
                         ui.label(shell::dim(if preferred {
                             "Preference"
-                        } else if field.property.is_maximum() {
+                        } else if field.field.is_maximum() {
                             "Upper limit"
                         } else {
                             "Lower limit"
@@ -127,9 +129,9 @@ impl Edit {
     /// Stage exact built-in dimensions when resetting intent, so disabled fields display the
     /// values Apply will restore. Cancelling still retains the original authored record.
     fn reset_values(&mut self) {
-        let values = json!(Values::default());
+        let values = Values::default();
         for field in &mut self.fields {
-            field.original = values[field.property.as_str()].as_i64().unwrap_or_default();
+            field.original = field.field.value(&values);
             field.initial = units::edit_label(field.original, self.unit);
             field.text = field.initial.clone();
         }
@@ -139,8 +141,8 @@ impl Edit {
     /// Preserve untouched integers while parsing edited fields in the captured display unit.
     fn values(&self) -> Result<Values, String> {
         let mut value = json!({});
-        for Field { property, original, initial, text, .. } in &self.fields {
-            value[property.as_str()] =
+        for Field { field, original, initial, text, .. } in &self.fields {
+            value[field.as_str()] =
                 json!(if initial == text { *original } else { units::parse_length(text, self.unit).map_err(|e| e.to_string())? });
         }
         let values: Values = serde_json::from_value(value).map_err(|e| e.to_string())?;
@@ -173,11 +175,11 @@ impl PcbApp {
 
     /// Submit board-default values for an explicitly addressed source through the shared command.
     /// Both containing hosts receive errors without losing their drafts or refreshing stale input.
-    pub(super) fn apply_board_rule_values(&mut self, source: ViewInput, board: BoardTarget, rules: serde_json::Value) -> Result<(), String> {
+    pub(super) fn apply_board_rule_values(&mut self, source: ViewInput, board: BoardTarget, rules: Option<Values>) -> Result<(), String> {
         if !self.views.view(source.view()).is_some_and(|view| view.accepts(source, &self.session)) {
             return Err("The project or view changed. Close and reopen Rules to continue.".into());
         }
-        self.run(pcbcraft_engine::SET_RULES, &json!({"board":board.board,"expected_revision":source.revision,"rules":rules}));
+        self.run(pcbcraft_engine::SET_RULES, &set_rules_params(board.board, source.revision, rules));
         self.message.take().map_or(Ok(()), Err)
     }
 
@@ -276,6 +278,8 @@ mod tests {
             assert!(field.rect().width() <= 140.1 && field.rect().left() >= diagram.rect().right());
             click(&mut h, "Use built-in defaults");
             replace(&mut h, "Copper clearance", "0.35 mm");
+            replace(&mut h, "Maximum plated pad drill", "5 mm");
+            replace(&mut h, "Minimum non-plated drill", "0.5 mm");
             replace(&mut h, "Preferred track width", "0.400001 mm");
             let revision = h.state().session.revision();
             click(&mut h, "Apply");
@@ -283,6 +287,8 @@ mod tests {
             assert_eq!(h.state().session.revision(), revision + 1);
             let board = h.state().session.project().unwrap().boards().next().unwrap();
             assert_eq!(board.effective_rules().values.clearance_nm, 350_000);
+            assert_eq!(board.effective_rules().values.max_plated_drill_nm, 5_000_000);
+            assert_eq!(board.effective_rules().values.min_non_plated_drill_nm, 500_000);
             assert_eq!(h.state().views.active.board.tracks.width_nm, 400_001);
             let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
             h.state_mut().begin_board_rules();

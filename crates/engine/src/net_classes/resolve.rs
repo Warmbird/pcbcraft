@@ -78,7 +78,12 @@ pub struct PairResolution {
 pub(super) fn relationships(values: &Rules) -> Vec<(Vec<Property>, &'static str)> {
     use Property::*;
     let mut result = Vec::new();
-    for (min, max) in [(MinViaDiameterNm, MaxViaDiameterNm), (MinViaDrillNm, MaxViaDrillNm)] {
+    for (min, max) in [
+        (MinViaDiameterNm, MaxViaDiameterNm),
+        (MinViaDrillNm, MaxViaDrillNm),
+        (MinPlatedDrillNm, MaxPlatedDrillNm),
+        (MinPlatedSlotWidthNm, MaxPlatedSlotWidthNm),
+    ] {
         if let (Some(lo), Some(hi)) = (values.get(&min), values.get(&max))
             && lo > hi
         {

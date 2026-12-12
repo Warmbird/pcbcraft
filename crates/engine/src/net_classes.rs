@@ -38,6 +38,10 @@ pub enum Property {
     MaxViaDiameterNm,
     MinViaDrillNm,
     MaxViaDrillNm,
+    MinPlatedDrillNm,
+    MaxPlatedDrillNm,
+    MinPlatedSlotWidthNm,
+    MaxPlatedSlotWidthNm,
     PreferredTrackWidthNm,
     PreferredViaDiameterNm,
     PreferredViaDrillNm,
@@ -45,7 +49,7 @@ pub enum Property {
 
 impl Property {
     /// Stable vocabulary order, independent of file order and class display names.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 15] = [
         Self::ClearanceNm,
         Self::MinTrackWidthNm,
         Self::EdgeClearanceNm,
@@ -54,6 +58,10 @@ impl Property {
         Self::MaxViaDiameterNm,
         Self::MinViaDrillNm,
         Self::MaxViaDrillNm,
+        Self::MinPlatedDrillNm,
+        Self::MaxPlatedDrillNm,
+        Self::MinPlatedSlotWidthNm,
+        Self::MaxPlatedSlotWidthNm,
         Self::PreferredTrackWidthNm,
         Self::PreferredViaDiameterNm,
         Self::PreferredViaDrillNm,
@@ -70,6 +78,10 @@ impl Property {
             Self::MaxViaDiameterNm => "max_via_diameter_nm",
             Self::MinViaDrillNm => "min_via_drill_nm",
             Self::MaxViaDrillNm => "max_via_drill_nm",
+            Self::MinPlatedDrillNm => "min_plated_drill_nm",
+            Self::MaxPlatedDrillNm => "max_plated_drill_nm",
+            Self::MinPlatedSlotWidthNm => "min_plated_slot_width_nm",
+            Self::MaxPlatedSlotWidthNm => "max_plated_slot_width_nm",
             Self::PreferredTrackWidthNm => "preferred_track_width_nm",
             Self::PreferredViaDiameterNm => "preferred_via_diameter_nm",
             Self::PreferredViaDrillNm => "preferred_via_drill_nm",
@@ -88,6 +100,10 @@ impl Property {
             | Self::MaxViaDiameterNm
             | Self::MinViaDrillNm
             | Self::MaxViaDrillNm
+            | Self::MinPlatedDrillNm
+            | Self::MaxPlatedDrillNm
+            | Self::MinPlatedSlotWidthNm
+            | Self::MaxPlatedSlotWidthNm
             | Self::PreferredTrackWidthNm
             | Self::PreferredViaDiameterNm
             | Self::PreferredViaDrillNm => true,
@@ -101,7 +117,7 @@ impl Property {
 
     /// Hard maximums intersect by taking the smallest applicable value; other limits take the largest.
     pub fn is_maximum(self) -> bool {
-        matches!(self, Self::MaxViaDiameterNm | Self::MaxViaDrillNm)
+        matches!(self, Self::MaxViaDiameterNm | Self::MaxViaDrillNm | Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm)
     }
 
     /// Supported geometry range, before relationships between dimensions are evaluated.
@@ -113,6 +129,8 @@ impl Property {
                 (track::MIN_VIA_DRILL_NM + 1, track::MAX_VIA_DIAMETER_NM)
             }
             Self::MinViaDrillNm | Self::MaxViaDrillNm | Self::PreferredViaDrillNm => (track::MIN_VIA_DRILL_NM, track::MAX_VIA_DIAMETER_NM - 1),
+            Self::MinPlatedDrillNm | Self::MinPlatedSlotWidthNm => (0, crate::board::rules::MAX_HOLE_DRILL_NM),
+            Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm => (1, crate::board::rules::MAX_HOLE_DRILL_NM),
             _ => (0, crate::schematic::MAX_CENTER_NM),
         }
     }
@@ -128,9 +146,35 @@ impl Property {
             Self::MaxViaDiameterNm => values.max_via_diameter_nm,
             Self::MinViaDrillNm => values.min_via_drill_nm,
             Self::MaxViaDrillNm => values.max_via_drill_nm,
+            Self::MinPlatedDrillNm => values.min_plated_drill_nm,
+            Self::MaxPlatedDrillNm => values.max_plated_drill_nm,
+            Self::MinPlatedSlotWidthNm => values.min_plated_slot_width_nm,
+            Self::MaxPlatedSlotWidthNm => values.max_plated_slot_width_nm,
             Self::PreferredTrackWidthNm => values.preferred_track_width_nm,
             Self::PreferredViaDiameterNm => values.preferred_via_diameter_nm,
             Self::PreferredViaDrillNm => values.preferred_via_drill_nm,
+        }
+    }
+
+    /// Map this net-class property to its corresponding board-default field.
+    pub fn board_field(self) -> crate::board::rules::Field {
+        use crate::board::rules::Field;
+        match self {
+            Self::ClearanceNm => Field::ClearanceNm,
+            Self::MinTrackWidthNm => Field::MinTrackWidthNm,
+            Self::EdgeClearanceNm => Field::EdgeClearanceNm,
+            Self::MinAnnularRingNm => Field::MinAnnularRingNm,
+            Self::MinViaDiameterNm => Field::MinViaDiameterNm,
+            Self::MaxViaDiameterNm => Field::MaxViaDiameterNm,
+            Self::MinViaDrillNm => Field::MinViaDrillNm,
+            Self::MaxViaDrillNm => Field::MaxViaDrillNm,
+            Self::MinPlatedDrillNm => Field::MinPlatedDrillNm,
+            Self::MaxPlatedDrillNm => Field::MaxPlatedDrillNm,
+            Self::MinPlatedSlotWidthNm => Field::MinPlatedSlotWidthNm,
+            Self::MaxPlatedSlotWidthNm => Field::MaxPlatedSlotWidthNm,
+            Self::PreferredTrackWidthNm => Field::PreferredTrackWidthNm,
+            Self::PreferredViaDiameterNm => Field::PreferredViaDiameterNm,
+            Self::PreferredViaDrillNm => Field::PreferredViaDrillNm,
         }
     }
 }

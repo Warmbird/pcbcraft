@@ -36,13 +36,21 @@ calculations in this vocabulary. Empty rule sets are valid classifications.
 | `max_via_diameter_nm` | Routed via outer diameter upper bound | Smallest applicable maximum |
 | `min_via_drill_nm` | Routed via drill lower bound | Largest applicable minimum |
 | `max_via_drill_nm` | Routed via drill upper bound | Smallest applicable maximum |
+| `min_plated_drill_nm` | Plated circular pad drill lower bound; zero disables this minimum | Largest applicable minimum |
+| `max_plated_drill_nm` | Plated circular pad drill upper bound | Smallest applicable maximum |
+| `min_plated_slot_width_nm` | Plated slot finished width lower bound; zero disables this minimum | Largest applicable minimum |
+| `max_plated_slot_width_nm` | Plated slot finished width upper bound | Smallest applicable maximum |
 | `preferred_track_width_nm` | Upcoming routed track size, not existing copper | Class preference, otherwise addressed board preference, otherwise built-in |
 | `preferred_via_diameter_nm` | Upcoming routed via outer diameter | Same preference precedence |
 | `preferred_via_drill_nm` | Upcoming routed via drill diameter | Same preference precedence |
 
 Per-property ranges match `board::rules::Values` and command discovery: track
 widths cannot exceed 10 mm, via outer diameters range from 0.050001 to 10 mm,
-and via drills range from 0.05 to 9.999999 mm. Preferred track width has the
+via drills range from 0.05 to 9.999999 mm, plated pad drills and plated slot
+widths range from 0 to 100 mm for minimums and 1 nm to 100 mm for maximums.
+Non-plated hole drill limits (`min_non_plated_drill_nm` and
+`max_non_plated_drill_nm`) are board-level rules only because non-plated holes
+belong to no electrical net. Preferred track width has the
 existing supported geometry minimum, 0.01 mm. Clearance, edge clearance and
 annular ring permit zero through the supported coordinate range. Limits describe
 supported representation, not fabrication qualification. Class validation refuses

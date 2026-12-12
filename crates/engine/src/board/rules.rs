@@ -6,8 +6,30 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
+/// Largest supported hole drill or slot width, matching footprint hole geometry bounds (100 mm).
+pub const MAX_HOLE_DRILL_NM: i64 = super::definition::MAX_OFFSET_NM;
 /// Replace the addressed board's defaults, or remove authored defaults with explicit null.
 pub const SET_RULES: &str = "pcb.set_rules";
+/// Core hard dimensions inside the `pcb.set_rules` `rules` payload (version-1 contract).
+pub(crate) const CORE_LIMIT_FIELDS: &[&str] = &[
+    "clearance_nm",
+    "min_track_width_nm",
+    "edge_clearance_nm",
+    "min_annular_ring_nm",
+    "min_via_diameter_nm",
+    "max_via_diameter_nm",
+    "min_via_drill_nm",
+    "max_via_drill_nm",
+];
+/// Per-hole-kind plated pad, plated slot and non-plated hole drill limits.
+pub const HOLE_DRILL_LIMIT_FIELDS: &[&str] = &[
+    "min_plated_drill_nm",
+    "max_plated_drill_nm",
+    "min_plated_slot_width_nm",
+    "max_plated_slot_width_nm",
+    "min_non_plated_drill_nm",
+    "max_non_plated_drill_nm",
+];
 /// Hard dimensions accepted as request-local diagnostic overrides.
 pub const LIMIT_FIELDS: &[&str] = &[
     "clearance_nm",
@@ -18,9 +40,124 @@ pub const LIMIT_FIELDS: &[&str] = &[
     "max_via_diameter_nm",
     "min_via_drill_nm",
     "max_via_drill_nm",
+    "min_plated_drill_nm",
+    "max_plated_drill_nm",
+    "min_plated_slot_width_nm",
+    "max_plated_slot_width_nm",
+    "min_non_plated_drill_nm",
+    "max_non_plated_drill_nm",
 ];
 /// Preferred upcoming dimensions are independent of hard bounds and existing authored copper.
 pub const PREFERENCE_FIELDS: &[&str] = &["preferred_track_width_nm", "preferred_via_diameter_nm", "preferred_via_drill_nm"];
+
+/// Default upper bound for plated pad, plated slot and non-plated hole drills.
+fn default_max_hole_drill_nm() -> i64 {
+    MAX_HOLE_DRILL_NM
+}
+
+/// Every board-default dimensional field in stable display and inspection order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Field {
+    ClearanceNm,
+    MinTrackWidthNm,
+    EdgeClearanceNm,
+    MinAnnularRingNm,
+    MinViaDiameterNm,
+    MaxViaDiameterNm,
+    MinViaDrillNm,
+    MaxViaDrillNm,
+    MinPlatedDrillNm,
+    MaxPlatedDrillNm,
+    MinPlatedSlotWidthNm,
+    MaxPlatedSlotWidthNm,
+    MinNonPlatedDrillNm,
+    MaxNonPlatedDrillNm,
+    PreferredTrackWidthNm,
+    PreferredViaDiameterNm,
+    PreferredViaDrillNm,
+}
+
+impl Field {
+    /// Stable vocabulary order, independent of file order and display labels.
+    pub const ALL: [Self; 17] = [
+        Self::ClearanceNm,
+        Self::MinTrackWidthNm,
+        Self::EdgeClearanceNm,
+        Self::MinAnnularRingNm,
+        Self::MinViaDiameterNm,
+        Self::MaxViaDiameterNm,
+        Self::MinViaDrillNm,
+        Self::MaxViaDrillNm,
+        Self::MinPlatedDrillNm,
+        Self::MaxPlatedDrillNm,
+        Self::MinPlatedSlotWidthNm,
+        Self::MaxPlatedSlotWidthNm,
+        Self::MinNonPlatedDrillNm,
+        Self::MaxNonPlatedDrillNm,
+        Self::PreferredTrackWidthNm,
+        Self::PreferredViaDiameterNm,
+        Self::PreferredViaDrillNm,
+    ];
+
+    /// Exact JSON field name shared with persisted board rules and commands.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClearanceNm => "clearance_nm",
+            Self::MinTrackWidthNm => "min_track_width_nm",
+            Self::EdgeClearanceNm => "edge_clearance_nm",
+            Self::MinAnnularRingNm => "min_annular_ring_nm",
+            Self::MinViaDiameterNm => "min_via_diameter_nm",
+            Self::MaxViaDiameterNm => "max_via_diameter_nm",
+            Self::MinViaDrillNm => "min_via_drill_nm",
+            Self::MaxViaDrillNm => "max_via_drill_nm",
+            Self::MinPlatedDrillNm => "min_plated_drill_nm",
+            Self::MaxPlatedDrillNm => "max_plated_drill_nm",
+            Self::MinPlatedSlotWidthNm => "min_plated_slot_width_nm",
+            Self::MaxPlatedSlotWidthNm => "max_plated_slot_width_nm",
+            Self::MinNonPlatedDrillNm => "min_non_plated_drill_nm",
+            Self::MaxNonPlatedDrillNm => "max_non_plated_drill_nm",
+            Self::PreferredTrackWidthNm => "preferred_track_width_nm",
+            Self::PreferredViaDiameterNm => "preferred_via_diameter_nm",
+            Self::PreferredViaDrillNm => "preferred_via_drill_nm",
+        }
+    }
+
+    /// Whether this field is a nonbinding route-size preference rather than a hard limit.
+    pub fn is_preference(self) -> bool {
+        matches!(self, Self::PreferredTrackWidthNm | Self::PreferredViaDiameterNm | Self::PreferredViaDrillNm)
+    }
+
+    /// Whether this hard limit is an upper bound rather than a lower bound.
+    pub fn is_maximum(self) -> bool {
+        matches!(
+            self,
+            Self::MaxViaDiameterNm | Self::MaxViaDrillNm | Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm | Self::MaxNonPlatedDrillNm
+        )
+    }
+
+    /// Read the corresponding dimension from a resolved or authored `Values` record.
+    pub fn value(self, values: &Values) -> i64 {
+        match self {
+            Self::ClearanceNm => values.clearance_nm,
+            Self::MinTrackWidthNm => values.min_track_width_nm,
+            Self::EdgeClearanceNm => values.edge_clearance_nm,
+            Self::MinAnnularRingNm => values.min_annular_ring_nm,
+            Self::MinViaDiameterNm => values.min_via_diameter_nm,
+            Self::MaxViaDiameterNm => values.max_via_diameter_nm,
+            Self::MinViaDrillNm => values.min_via_drill_nm,
+            Self::MaxViaDrillNm => values.max_via_drill_nm,
+            Self::MinPlatedDrillNm => values.min_plated_drill_nm,
+            Self::MaxPlatedDrillNm => values.max_plated_drill_nm,
+            Self::MinPlatedSlotWidthNm => values.min_plated_slot_width_nm,
+            Self::MaxPlatedSlotWidthNm => values.max_plated_slot_width_nm,
+            Self::MinNonPlatedDrillNm => values.min_non_plated_drill_nm,
+            Self::MaxNonPlatedDrillNm => values.max_non_plated_drill_nm,
+            Self::PreferredTrackWidthNm => values.preferred_track_width_nm,
+            Self::PreferredViaDiameterNm => values.preferred_via_diameter_nm,
+            Self::PreferredViaDrillNm => values.preferred_via_drill_nm,
+        }
+    }
+}
 
 /// Integer nanometres with explicit minimum/maximum and preferred semantics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +179,24 @@ pub struct Values {
     pub min_via_drill_nm: i64,
     /// Hard upper bound on routed via drill diameter.
     pub max_via_drill_nm: i64,
+    /// Hard lower bound on plated circular pad drill diameter; zero disables this diagnostic.
+    #[serde(default)]
+    pub min_plated_drill_nm: i64,
+    /// Hard upper bound on plated circular pad drill diameter.
+    #[serde(default = "default_max_hole_drill_nm")]
+    pub max_plated_drill_nm: i64,
+    /// Hard lower bound on plated slot finished width; zero disables this diagnostic.
+    #[serde(default)]
+    pub min_plated_slot_width_nm: i64,
+    /// Hard upper bound on plated slot finished width.
+    #[serde(default = "default_max_hole_drill_nm")]
+    pub max_plated_slot_width_nm: i64,
+    /// Hard lower bound on non-plated circular hole diameter; zero disables this diagnostic.
+    #[serde(default)]
+    pub min_non_plated_drill_nm: i64,
+    /// Hard upper bound on non-plated circular hole diameter.
+    #[serde(default = "default_max_hole_drill_nm")]
+    pub max_non_plated_drill_nm: i64,
     /// Initial upcoming track width, independently validated against hard limits.
     pub preferred_track_width_nm: i64,
     /// Initial upcoming via outer diameter.
@@ -51,7 +206,7 @@ pub struct Values {
 }
 
 impl Default for Values {
-    /// Preserve released DRC tolerances and route sizes; via bounds match supported geometry.
+    /// Preserve released DRC tolerances and route sizes; hole bounds match supported geometry.
     fn default() -> Self {
         Self {
             clearance_nm: super::drc::DEFAULT_CLEARANCE_NM,
@@ -62,6 +217,12 @@ impl Default for Values {
             max_via_diameter_nm: track::MAX_VIA_DIAMETER_NM,
             min_via_drill_nm: track::MIN_VIA_DRILL_NM,
             max_via_drill_nm: track::MAX_VIA_DIAMETER_NM - 1,
+            min_plated_drill_nm: 0,
+            max_plated_drill_nm: MAX_HOLE_DRILL_NM,
+            min_plated_slot_width_nm: 0,
+            max_plated_slot_width_nm: MAX_HOLE_DRILL_NM,
+            min_non_plated_drill_nm: 0,
+            max_non_plated_drill_nm: MAX_HOLE_DRILL_NM,
             preferred_track_width_nm: track::DEFAULT_WIDTH_NM,
             preferred_via_diameter_nm: track::DEFAULT_VIA_DIAMETER_NM,
             preferred_via_drill_nm: track::DEFAULT_VIA_DRILL_NM,
@@ -93,6 +254,12 @@ impl Values {
             ("Maximum via diameter", self.max_via_diameter_nm, track::MIN_VIA_DRILL_NM + 1, track::MAX_VIA_DIAMETER_NM),
             ("Minimum via drill", self.min_via_drill_nm, track::MIN_VIA_DRILL_NM, track::MAX_VIA_DIAMETER_NM - 1),
             ("Maximum via drill", self.max_via_drill_nm, track::MIN_VIA_DRILL_NM, track::MAX_VIA_DIAMETER_NM - 1),
+            ("Minimum plated pad drill", self.min_plated_drill_nm, 0, MAX_HOLE_DRILL_NM),
+            ("Maximum plated pad drill", self.max_plated_drill_nm, 1, MAX_HOLE_DRILL_NM),
+            ("Minimum plated slot width", self.min_plated_slot_width_nm, 0, MAX_HOLE_DRILL_NM),
+            ("Maximum plated slot width", self.max_plated_slot_width_nm, 1, MAX_HOLE_DRILL_NM),
+            ("Minimum non-plated hole drill", self.min_non_plated_drill_nm, 0, MAX_HOLE_DRILL_NM),
+            ("Maximum non-plated hole drill", self.max_non_plated_drill_nm, 1, MAX_HOLE_DRILL_NM),
         ] {
             length_in_range(field, value, min, max)?;
         }
@@ -101,6 +268,15 @@ impl Values {
         }
         if self.max_via_drill_nm < self.min_via_drill_nm {
             return Err("Maximum via drill must be at least the minimum via drill.".into());
+        }
+        if self.max_plated_drill_nm < self.min_plated_drill_nm {
+            return Err("Maximum plated pad drill must be at least the minimum plated pad drill.".into());
+        }
+        if self.max_plated_slot_width_nm < self.min_plated_slot_width_nm {
+            return Err("Maximum plated slot width must be at least the minimum plated slot width.".into());
+        }
+        if self.max_non_plated_drill_nm < self.min_non_plated_drill_nm {
+            return Err("Maximum non-plated hole drill must be at least the minimum non-plated hole drill.".into());
         }
         if self.min_via_drill_nm + (2 * self.min_annular_ring_nm).max(1) > self.max_via_diameter_nm {
             return Err("Maximum via diameter must accommodate the minimum via drill plus twice the minimum annular ring.".into());
@@ -221,25 +397,55 @@ impl<'a> BoardView<'a> {
     }
 }
 
-/// The shared catalog accepts complete values or explicit null to restore built-in behavior.
+/// Supported integer range schema for one named board rule field.
+pub(crate) fn field_schema(name: &str) -> Value {
+    let (min, max) = match name {
+        "min_track_width_nm" => (0, track::MAX_WIDTH_NM),
+        "preferred_track_width_nm" => (track::MIN_WIDTH_NM, track::MAX_WIDTH_NM),
+        "min_via_drill_nm" | "max_via_drill_nm" | "preferred_via_drill_nm" => (track::MIN_VIA_DRILL_NM, track::MAX_VIA_DIAMETER_NM - 1),
+        "min_via_diameter_nm" | "max_via_diameter_nm" | "preferred_via_diameter_nm" => (track::MIN_VIA_DRILL_NM + 1, track::MAX_VIA_DIAMETER_NM),
+        "min_plated_drill_nm" | "min_plated_slot_width_nm" | "min_non_plated_drill_nm" => (0, MAX_HOLE_DRILL_NM),
+        "max_plated_drill_nm" | "max_plated_slot_width_nm" | "max_non_plated_drill_nm" => (1, MAX_HOLE_DRILL_NM),
+        _ => (0, crate::schematic::MAX_CENTER_NM),
+    };
+    json!({"type":"integer","minimum":min,"maximum":max})
+}
+
+/// The shared catalog accepts the version-1 core values or explicit null to restore built-in
+/// behavior; optional per-hole-kind drill limits are supplied as top-level command parameters.
 pub(crate) fn schema() -> Value {
-    let properties: BTreeMap<_, _> = LIMIT_FIELDS
-        .iter()
-        .chain(PREFERENCE_FIELDS)
-        .map(|name| {
-            let (min, max) = match *name {
-                "min_track_width_nm" => (0, track::MAX_WIDTH_NM),
-                "preferred_track_width_nm" => (track::MIN_WIDTH_NM, track::MAX_WIDTH_NM),
-                "min_via_drill_nm" | "max_via_drill_nm" | "preferred_via_drill_nm" => (track::MIN_VIA_DRILL_NM, track::MAX_VIA_DIAMETER_NM - 1),
-                "min_via_diameter_nm" | "max_via_diameter_nm" | "preferred_via_diameter_nm" => {
-                    (track::MIN_VIA_DRILL_NM + 1, track::MAX_VIA_DIAMETER_NM)
-                }
-                _ => (0, crate::schematic::MAX_CENTER_NM),
-            };
-            (*name, json!({"type":"integer","minimum":min,"maximum":max}))
-        })
-        .collect();
-    json!({"oneOf":[{"type":"null"},{"type":"object","properties":properties,"required":LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).collect::<Vec<_>>(),"additionalProperties":false}]})
+    let properties: BTreeMap<_, _> = CORE_LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).map(|name| (*name, field_schema(name))).collect();
+    json!({"oneOf":[{"type":"null"},{"type":"object","properties":properties,"required":CORE_LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).collect::<Vec<_>>(),"additionalProperties":false}]})
+}
+
+/// Build a schema-strict `pcb.set_rules` parameter object from full values or reset `None`.
+pub fn set_rules_params(board: Uuid, expected_revision: u64, values: Option<Values>) -> Value {
+    let Some(values) = values else {
+        return json!({"board": board, "expected_revision": expected_revision, "rules": null});
+    };
+    json!({
+        "board": board,
+        "expected_revision": expected_revision,
+        "rules": {
+            "clearance_nm": values.clearance_nm,
+            "min_track_width_nm": values.min_track_width_nm,
+            "edge_clearance_nm": values.edge_clearance_nm,
+            "min_annular_ring_nm": values.min_annular_ring_nm,
+            "min_via_diameter_nm": values.min_via_diameter_nm,
+            "max_via_diameter_nm": values.max_via_diameter_nm,
+            "min_via_drill_nm": values.min_via_drill_nm,
+            "max_via_drill_nm": values.max_via_drill_nm,
+            "preferred_track_width_nm": values.preferred_track_width_nm,
+            "preferred_via_diameter_nm": values.preferred_via_diameter_nm,
+            "preferred_via_drill_nm": values.preferred_via_drill_nm,
+        },
+        "min_plated_drill_nm": values.min_plated_drill_nm,
+        "max_plated_drill_nm": values.max_plated_drill_nm,
+        "min_plated_slot_width_nm": values.min_plated_slot_width_nm,
+        "max_plated_slot_width_nm": values.max_plated_slot_width_nm,
+        "min_non_plated_drill_nm": values.min_non_plated_drill_nm,
+        "max_non_plated_drill_nm": values.max_non_plated_drill_nm,
+    })
 }
 
 impl Session {
@@ -249,9 +455,30 @@ impl Session {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let next = if params["rules"].is_null() {
+            if HOLE_DRILL_LIMIT_FIELDS.iter().any(|name| params.get(*name).is_some()) {
+                return Err(CommandError::InvalidParams("Cannot supply hole drill limits when resetting board rules to null.".into()));
+            }
             None
         } else {
-            let values: Values = serde_json::from_value(params["rules"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+            let mut values: Values = serde_json::from_value(params["rules"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+            let rules_obj = params["rules"].as_object();
+            for name in HOLE_DRILL_LIMIT_FIELDS {
+                if let Some(given) = params.get(*name) {
+                    if rules_obj.is_some_and(|obj| obj.contains_key(*name)) {
+                        return Err(CommandError::InvalidParams(format!("Specify {name} either in rules or at top level, not both.")));
+                    }
+                    let value = given.as_i64().ok_or_else(|| CommandError::InvalidParams(format!("{name} must be integer nanometres.")))?;
+                    match *name {
+                        "min_plated_drill_nm" => values.min_plated_drill_nm = value,
+                        "max_plated_drill_nm" => values.max_plated_drill_nm = value,
+                        "min_plated_slot_width_nm" => values.min_plated_slot_width_nm = value,
+                        "max_plated_slot_width_nm" => values.max_plated_slot_width_nm = value,
+                        "min_non_plated_drill_nm" => values.min_non_plated_drill_nm = value,
+                        "max_non_plated_drill_nm" => values.max_non_plated_drill_nm = value,
+                        _ => {}
+                    }
+                }
+            }
             values.validate().map_err(CommandError::InvalidParams)?;
             if project.board.rules.as_ref().is_some_and(|settings| settings.values == values) {
                 return Ok(());

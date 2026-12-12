@@ -77,6 +77,9 @@ fn label(kind: Kind) -> &'static str {
         Kind::TrackWidth => "Track width",
         Kind::ViaDiameter => "Via diameter",
         Kind::ViaDrill => "Via drill",
+        Kind::PlatedDrill => "Plated drill",
+        Kind::PlatedSlotWidth => "Plated slot width",
+        Kind::NonPlatedDrill => "Non-plated drill",
         Kind::AnnularRing => "Annular ring",
         Kind::Unconnected => "Unconnected",
         Kind::NoOutline => "No outline",
@@ -309,5 +312,15 @@ mod tests {
         assert!(first.result.as_ref().unwrap().outdated);
         assert!(first.markers(Some(target)).is_empty());
         assert_eq!(first.notice.as_deref(), Some("Board changed; check discarded"));
+    }
+
+    /// Drill range findings carry distinct labels for plated pads, plated slots, non-plated holes
+    /// and vias in the GUI DRC presentation.
+    #[test]
+    fn drill_range_finding_labels_are_distinct() {
+        assert_eq!(label(Kind::ViaDrill), "Via drill");
+        assert_eq!(label(Kind::PlatedDrill), "Plated drill");
+        assert_eq!(label(Kind::PlatedSlotWidth), "Plated slot width");
+        assert_eq!(label(Kind::NonPlatedDrill), "Non-plated drill");
     }
 }

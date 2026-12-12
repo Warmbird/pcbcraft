@@ -69,7 +69,8 @@ representative `at` point and `items`), `counts` per kind and the `total`, listi
 most 1000 findings. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
-`clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
+`clearance`, `track_width`, `via_diameter`, `via_drill`, `plated_drill`,
+`plated_slot_width`, `non_plated_drill`, `annular_ring`, `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance` and `courtyard_overlap`.
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
 union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while
