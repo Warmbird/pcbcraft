@@ -434,16 +434,16 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     edit_json(&mut bad, ENTRY_POINT, |v| v["fabrication_profiles"] = json!([[], [], []]));
     assert!(decode_documents(&bad).is_err());
 
-    // 4. board/59 or /64 with fabrication_profile is refused; board/79 without it or with null/array is refused.
+    // 4. board/59 or /64 with fabrication_profile is refused; board/88 without it or with null/array is refused.
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["format"] = json!(CURRENT_BOARD_FORMAT));
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 79"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 88"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| {
         v.as_object_mut().unwrap().remove("fabrication_profile");
     });
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 79"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 88"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["fabrication_profile"] = Value::Null);

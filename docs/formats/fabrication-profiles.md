@@ -9,7 +9,7 @@ name or a file path.
 This document defines the portable profile schema (`pcbcraft-fabrication-profile/1`), validation
 rules, canonical JSON import/export (`pcbcraft_engine::board::fabrication_profile::FabricationProfile`),
 project-level immutable pinning (`pcbcraft-project/72`) and single-board profile pinning
-(`pcbcraft-board/79`). Rule-floor resolution, re-pin rule diff previews and DRC checks belong to
+(`pcbcraft-board/88`). Rule-floor resolution, re-pin rule diff previews and DRC checks belong to
 later slices; see the
 [PCB representation design](../design/pcb-representation.md#project-settings-and-fabrication-profiles).
 
@@ -37,8 +37,11 @@ later slices; see the
   an offered stackup's embedded setup (for example, material pins and provenance). JSON arrays are
   used for lists, not for positional records. This restriction is specific to the profile codec;
   it does not change the native board reader.
-- Omitted fields remain unspecified (`None`). Explicit `0` on clearances or annular ring is distinct
-  from omission and is preserved on round-trip export.
+- Omitted fields remain unspecified (`None`). Explicit `0` is distinct from omission and is
+  preserved on round-trip export for fields that permit zero: `copper_to_edge_clearance_nm`,
+  `min_pad_or_mask_clearance_nm` and `min_annular_ring_nm` (on holes and via capabilities). All
+  other dimensional limits, including `min_copper_spacing_nm` and
+  `min_hole_to_hole_clearance_nm`, must be at least `1` nm.
 
 ## Top-level structure
 
@@ -69,11 +72,13 @@ later slices; see the
 - `version_date` must be a valid Gregorian calendar date in `YYYY-MM-DD` form (`1900-01-01` onward),
   including leap-year validation.
 - `provenance` uses the offline material `Source` structure (`document`, optional `revision`,
-  optional `locator`). Locators are descriptive citations only: machine-local paths (`file:`,
-  leading `/`, `\`, `~/`, Windows drive paths) and URL userinfo credentials (`scheme://user@host`)
-  are refused on the profile, on materials embedded in `offered_stackups` and on the source of
-  every nested material report (`tg`, `dielectric`, `thermal_conductivity`, `cte`,
-  `dielectric_strength` and `cti`).
+  optional `locator`). Locators are descriptive citations only: machine-local and
+  working-directory-relative paths (`file:`, leading `/`, `\`, `~`, `~/`, `~\`, explicit relative
+  `.` / `..` / `./` / `.\` / `../` / `..\`, and Windows drive-absolute or drive-relative paths such
+  as `C:\...` or `C:...`), URL userinfo credentials (`scheme://user@host`) and URL query strings
+  (`?`, such as signed download links; use a stable citation URL instead) are refused on the
+  profile, on materials embedded in `offered_stackups` and on the source of every nested material
+  report (`tg`, `dielectric`, `thermal_conductivity`, `cte`, `dielectric_strength` and `cti`).
 
 ## Constraint groups
 
@@ -118,6 +123,6 @@ later slices; see the
   design rules, copper geometry, materials or output recipes, and never silently floats to a newer
   revision.
 - Saving a project with a nonempty `fabrication_profiles` catalog writes `pcbcraft-project/72`,
-  and saving a board with a pinned `fabrication_profile` writes `pcbcraft-board/79`. Projects and
+  and saving a board with a pinned `fabrication_profile` writes `pcbcraft-board/88`. Projects and
   boards that do not use fabrication profiles continue writing their existing formats byte-identically.
   On open, the loader verifies every active head, board pin reference and canonical SHA-256 digest.

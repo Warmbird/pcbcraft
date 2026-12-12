@@ -416,7 +416,7 @@ resolution. The engine imports and exports standalone
 [`pcbcraft-fabrication-profile/1` JSON](../formats/fabrication-profiles.md),
 pins immutable revisions in the project catalog (`pcbcraft-project/72`) via
 `pcb.set_fabrication_profile`, and pins one exact `(profile, revision, digest)` on
-a board (`pcbcraft-board/79`) via `pcb.pin_fabrication_profile` in one command and
+a board (`pcbcraft-board/88`) via `pcb.pin_fabrication_profile` in one command and
 one undo step. Rule-floor resolution, re-pin rule diff previews and profile-backed
 DRC checks remain planned.
 
