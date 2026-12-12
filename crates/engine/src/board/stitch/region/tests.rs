@@ -376,7 +376,7 @@ fn unsuitable_requests_are_refused() {
     assert_eq!(s.project().unwrap().via_net_state(address), "retired");
     refused(&mut s, [front_other, back_other], json!({}), "invalid_params", "is not active");
 
-    let layer = view(&s).zones().iter().find(|zone| zone.id == zones[1]).unwrap().layer;
+    let layer = view(&s).zones().iter().find(|zone| zone.id == zones[1]).unwrap().layers[0];
     s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zones[0],"layer":layer,"expected_revision":s.revision()})).unwrap();
     refused(&mut s, zones, json!({}), "invalid_params", "at least two copper layers");
 }

@@ -527,7 +527,7 @@ async fn prepare(project: Arc<Project>, target: BoardTarget, params: &Value, can
     if zones.iter().any(|zone| zone.net != net) {
         return Err(CommandError::InvalidParams("stitched zones must share one net".into()));
     }
-    if zones.iter().map(|zone| zone.layer).collect::<BTreeSet<_>>().len() < 2 {
+    if zones.iter().flat_map(|zone| zone.layers.iter().copied()).collect::<BTreeSet<_>>().len() < 2 {
         return Err(CommandError::InvalidParams("stitched zones must lie on at least two copper layers".into()));
     }
     let address = NetAddress { project: project.id, scope: project.net_scope(), net };
@@ -576,16 +576,17 @@ async fn prepare(project: Arc<Project>, target: BoardTarget, params: &Value, can
         }
     };
 
-    let zone_fills = unique
-        .iter()
-        .map(|id| {
-            baseline_fill
+    let mut zone_fills = Vec::new();
+    for zone in &zones {
+        for &layer in &zone.layers {
+            let filled = baseline_fill
                 .zones
                 .iter()
-                .find(|zone| zone.id == *id)
-                .ok_or_else(|| CommandError::Unavailable(format!("cannot verify stitching vias: zone fill is unavailable for zone {id}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+                .find(|entry| entry.id == zone.id && entry.layer == layer)
+                .ok_or_else(|| CommandError::Unavailable(format!("cannot verify stitching vias: zone fill is unavailable for zone {}", zone.id)))?;
+            zone_fills.push(filled);
+        }
+    }
 
     let sites = overlap_sites(&zone_fills, pitch_nm, diameter_nm / 2 + diameter_nm % 2, &canceled).await?;
     let occupied: BTreeSet<_> = project.board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();

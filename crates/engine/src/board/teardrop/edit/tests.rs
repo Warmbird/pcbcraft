@@ -172,6 +172,10 @@ fn command_adds_eight_reports_two_and_round_trips_intent() {
     wrong_version.insert(path, serde_json::to_vec(&board_json).unwrap());
     assert!(matches!(decode_documents(&wrong_version), Err(error) if error.contains("teardrops require board format 37")));
     assert_eq!(view(&session).require_linear_copper().unwrap_err(), crate::board::teardrop::UNSUPPORTED);
+    let query = session.query_board_objects(target, "true").unwrap_err();
+    assert_eq!(query, crate::board::query::Error::UnsupportedTeardrops);
+    assert_eq!(query.to_string(), crate::board::teardrop::UNSUPPORTED);
+    assert_eq!(session.revision(), applied_revision);
     let groups = view(&session).setup().unwrap().layer_groups();
     assert_eq!(
         session.execute(crate::INSPECT_LAYER_GROUPS, &json!({"board":target.board})).unwrap(),
@@ -203,7 +207,7 @@ fn command_adds_eight_reports_two_and_round_trips_intent() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_docs);
 }
 
-/// A stitch group keeps straight-via teardrops in board format 77. Like other via edits,
+/// A stitch group keeps straight-via teardrops in board format 86. Like other via edits,
 /// stitch commands are unavailable once teardrops are stored.
 #[test]
 fn stitch_format_keeps_teardrops() {
