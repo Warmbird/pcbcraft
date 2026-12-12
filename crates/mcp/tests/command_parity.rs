@@ -730,6 +730,11 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.gloss_tracks", Payload("gloss_tracks"), json!({"board":board,"tracks":[track],"dry_run":true,"expected_revision":null})),
+            (
+                "pcb.retrace_tracks",
+                EditReport("retrace_tracks"),
+                json!({"board":board,"tracks":[track],"widen":{"steps_nm":{(copper.as_str().unwrap()):[400_000]}},"expected_revision":null}),
+            ),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (
                 "pcb.plan_route",
