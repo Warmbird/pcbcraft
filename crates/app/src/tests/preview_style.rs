@@ -367,9 +367,10 @@ fn pcb_circle_drawing_paste_preview_hatches_only_when_enabled() {
 
     // Paste preview with the preference OFF: main's accent ring, no hatch.
     h.state_mut().preferences.hatch_unconfirmed_previews = false;
+    // A graphic-only fragment needs no paste options: Duplicate arms the placement at once.
     h.state_mut().duplicate_board_clipboard();
     h.run();
-    click(&mut h, "Paste");
+    assert_eq!(h.state().message, None);
     assert!(h.state().views.active.board.clipboard.active(), "the paste preview is armed");
     h.hover_at(board_at(&h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }));
     h.run();
