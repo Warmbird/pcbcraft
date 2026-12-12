@@ -684,8 +684,10 @@ fn read_command_keeps_result(id: &str) -> bool {
 fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
     let pair_preview = matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
         && params["params"]["dry_run"].as_bool() == Some(true);
+    let creepage_preview = id == pcbcraft_engine::creepage::SET_REQUIREMENT && params["params"]["dry_run"].as_bool() == Some(true);
     params["inspect"].as_bool() == Some(false)
         && !pair_preview
+        && !creepage_preview
         && !pcbcraft_engine::is_document_preview(id, &params["params"])
         && !pcbcraft_engine::schematic::align::is_preview(id, &params["params"])
         && !(id == pcbcraft_engine::ADD_TRACKS
@@ -697,6 +699,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
             pcbcraft_engine::nets::INSPECT_CLASSES
                 | pcbcraft_engine::nets::FIND_CLASS_CANDIDATES
                 | pcbcraft_engine::nets::intent::INSPECT
+                | pcbcraft_engine::creepage::INSPECT_REQUIREMENTS
                 | pcbcraft_engine::nets::SHEET_OVERVIEW
                 | pcbcraft_engine::nets::INSPECT_APPEARANCE
                 | pcbcraft_engine::board::class_rules::ROUTE_RULES

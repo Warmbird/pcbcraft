@@ -62,6 +62,16 @@ one Undo step and uses
 `electrical_intent.set`, and the page reads the same report as
 `electrical_intent.inspect`.
 
+**Insulation requirements** declares one [pairwise insulation requirement](../formats/insulation-requirements.md)
+between two distinct net classes. Choose **First net class** and **Second net class**
+(or select an entry under **Declared pairs**), check **Declare insulation requirement**,
+choose the insulation type and any optional pollution degree, material group, or
+overvoltage category, and choose **Save insulation requirement**. Unselected optional
+fields stay **Missing (not declared)** and are never defaulted. **Status** shows
+per-field provenance and confirms that no clearance, creepage, or standard table
+check runs yet. Each save uses `creepage.set_requirement` in one Undo step and
+reads the same report as `creepage.inspect_requirements`.
+
 Bare pins, free unnamed wire/copper groups and selections spanning distinct nets
 cannot provide one assignment target. Conflicting physical copper and accepted
 memberships spanning a pending logical split also refuse selection-based

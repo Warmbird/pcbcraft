@@ -31,10 +31,10 @@ pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT, SIMULATION_PROJECT_FORMAT,
-    VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, encode_documents, has_current_write_formats,
-    is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root, project_owns_variants,
-    project_registered_board_id,
+    INSULATION_PROJECT_FORMAT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT,
+    SIMULATION_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, encode_documents,
+    has_current_write_formats, is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root,
+    project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -557,6 +557,9 @@ impl Encoder {
         }
         if !project.net_classes.definitions.is_empty() {
             return Err("Net classes require split documents or a packed archive.".into());
+        }
+        if !project.insulation_requirements.is_empty() {
+            return Err("Insulation requirements require split documents or a packed archive.".into());
         }
         if project.net_registry.has_authored_intent() {
             return Err("Authored electrical intent requires split documents or a packed archive.".into());
@@ -1178,6 +1181,7 @@ fn validate_with_hierarchy(
         net_registry: Arc::default(),
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
+        insulation_requirements: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),

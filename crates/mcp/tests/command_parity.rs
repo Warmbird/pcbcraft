@@ -595,11 +595,29 @@ fn classification_cases(coverage: &mut Coverage) {
     let class = seed(&mut s, "net_classes.create", json!({"name":"Power","rules":{"clearance_nm":500_000}}))["project"]["net_classes"]["definitions"]
         [0]["id"]
         .clone();
+    let other_class = seed(&mut s, "net_classes.create", json!({"name":"Mains","rules":{}}))["project"]["net_classes"]["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] != class)
+        .unwrap()["id"]
+        .clone();
     let group = seed(&mut s, "part_groups.create", json!({"name":"Control"}))["project"]["part_groups"]["groups"][0]["id"].clone();
     let part = s.project().unwrap().part_instance_addresses().next().unwrap();
     coverage.run(
         &s,
         &[
+            ("creepage.inspect_requirements", Payload("requirements"), json!({})),
+            (
+                "creepage.set_requirement",
+                Edit,
+                json!({
+                    "class_a": class,
+                    "class_b": other_class,
+                    "requirement": {"insulation": "basic", "pollution_degree": 2, "material_group": "IIIb", "overvoltage_category": "III"},
+                    "expected_revision": null
+                }),
+            ),
             ("net_classes.remove", Edit, json!({"class":class,"expected_revision":null})),
             ("net_classes.update", Edit, json!({"class":class,"name":"Signal","rules":{"clearance_nm":450_000},"expected_revision":null})),
             ("nets.inspect_classes", Payload("net_assignments"), json!({"target":target})),

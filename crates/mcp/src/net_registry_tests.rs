@@ -1592,3 +1592,167 @@ fn create_pair_replies_with_the_record_in_live_and_headless() {
         assert!(reply["pair"].get("state").is_none());
     }
 }
+
+/// End-to-end MCP workflow for pairwise net-class insulation requirements:
+/// creates `basic`, PD2, group `IIIb`, OVC `III` between `MAINS_L1` and `MAINS_L2`,
+/// saves and reopens through native folder and archive codecs, verifies identical record
+/// and provenance flags, checks that an omitted `pollution_degree` reads back as `missing`
+/// (never `2`), and refuses repeated wire JSON keys before normalization.
+#[test]
+fn pairwise_insulation_requirements_mcp_round_trip_provenance_and_wire_guard() {
+    use pcbcraft_engine::{
+        creepage,
+        error_codes::ErrorCode,
+        net_classes,
+        persistence::{decode_documents, decode_packed, encode_documents, encode_packed},
+    };
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board": false}));
+    let initial = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(initial.clone());
+    let mut live_session = Session::default();
+    live_session.open_snapshot(initial);
+    let mut live = OpenEditor { session: live_session, blocked: false };
+
+    // Both hosts discover the shared creepage commands.
+    for id in [creepage::SET_REQUIREMENT, creepage::INSPECT_REQUIREMENTS] {
+        let catalogs = [
+            headless.call("engine.commands", json!({})).unwrap(),
+            call_editor(&mut live, &json!({"method": "engine.commands"})).unwrap(),
+        ];
+        assert!(catalogs.iter().all(|c| c.as_array().unwrap().iter().any(|cmd| cmd["id"] == id)));
+    }
+
+    // Create MAINS_L1, MAINS_L2, and SELV net classes via MCP on headless.
+    let create = |host: &mut Headless, name: &str| -> String {
+        let rev = host.call("project.inspect", json!({})).unwrap()["revision"].clone();
+        let out = host
+            .call(
+                "engine.execute",
+                json!({"command": net_classes::CREATE, "params": {"name": name, "rules": {}, "expected_revision": rev}}),
+            )
+            .unwrap();
+        out["project"]["net_classes"]["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|def| def["name"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mains_l1 = create(&mut headless, "MAINS_L1");
+    let mains_l2 = create(&mut headless, "MAINS_L2");
+    let selv = create(&mut headless, "SELV");
+
+    // Author basic, PD2, group IIIb, OVC III between MAINS_L1 and MAINS_L2 via MCP.
+    let rev = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    let set_full = json!({
+        "command": creepage::SET_REQUIREMENT,
+        "inspect": false,
+        "params": {
+            "expected_revision": rev,
+            "class_a": mains_l1,
+            "class_b": mains_l2,
+            "requirement": {
+                "insulation": "basic",
+                "pollution_degree": 2,
+                "material_group": "IIIb",
+                "overvoltage_category": "III"
+            }
+        }
+    });
+    headless.call("engine.execute", set_full.clone()).unwrap();
+
+    // Stale revision is rejected with coded stale_revision error.
+    let stale = headless.call("engine.execute", set_full).unwrap_err();
+    assert_eq!(stale.code(), ErrorCode::StaleRevision.as_str());
+
+    // Author a second pair with omitted pollution_degree to prove it stays missing (never 2).
+    let rev = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    headless
+        .call(
+            "engine.execute",
+            json!({
+                "command": creepage::SET_REQUIREMENT,
+                "inspect": false,
+                "params": {
+                    "expected_revision": rev,
+                    "class_a": mains_l1,
+                    "class_b": selv,
+                    "requirement": {
+                        "insulation": "reinforced",
+                        "material_group": "I"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+    // Inspect before save.
+    let query_mains = json!({
+        "command": creepage::INSPECT_REQUIREMENTS,
+        "inspect": false,
+        "params": {"class_a": mains_l2, "class_b": mains_l1}
+    });
+    let query_partial = json!({
+        "command": creepage::INSPECT_REQUIREMENTS,
+        "inspect": false,
+        "params": {"class_a": mains_l1, "class_b": selv}
+    });
+    let before_mains = headless.call("engine.execute", query_mains.clone()).unwrap();
+    let before_partial = headless.call("engine.execute", query_partial.clone()).unwrap();
+    assert_eq!(before_mains["requirement"]["insulation"], "basic");
+    assert_eq!(before_mains["requirement"]["pollution_degree"], 2);
+    assert_eq!(before_mains["requirement"]["material_group"], "IIIb");
+    assert_eq!(before_mains["requirement"]["overvoltage_category"], "III");
+    assert_eq!(
+        before_mains["provenance"],
+        json!({
+            "insulation": "declared",
+            "pollution_degree": "declared",
+            "material_group": "declared",
+            "overvoltage_category": "declared"
+        })
+    );
+    assert_eq!(before_mains["scope"], "target_only");
+    assert_eq!(before_mains["verification"], "unverified");
+
+    assert_eq!(before_partial["requirement"]["insulation"], "reinforced");
+    assert_eq!(before_partial["requirement"]["pollution_degree"], Value::Null);
+    assert_eq!(before_partial["provenance"]["pollution_degree"], "missing");
+    assert_eq!(before_partial["provenance"]["material_group"], "declared");
+    assert_eq!(before_partial["provenance"]["overvoltage_category"], "missing");
+
+    // Save and reopen through both folder documents and packed `.pc` archive.
+    let saved_docs = encode_documents(headless.project().unwrap()).unwrap();
+    let reopened_folder = decode_documents(&saved_docs).unwrap();
+    let packed = encode_packed(headless.project().unwrap()).unwrap();
+    let reopened_packed = decode_packed(&packed).unwrap().project;
+
+    for reopened in [reopened_folder, reopened_packed] {
+        let mut host = Headless::with_project(reopened);
+        let after_mains = host.call("engine.execute", query_mains.clone()).unwrap();
+        let after_partial = host.call("engine.execute", query_partial.clone()).unwrap();
+        assert_eq!(after_mains["requirement"], before_mains["requirement"]);
+        assert_eq!(after_mains["provenance"], before_mains["provenance"]);
+        assert_eq!(after_mains["pair"], before_mains["pair"]);
+        assert_eq!(after_mains["verification"], "unverified");
+        assert_eq!(after_partial["requirement"], before_partial["requirement"]);
+        assert_eq!(after_partial["provenance"], before_partial["provenance"]);
+        assert_eq!(after_partial["requirement"]["pollution_degree"], Value::Null);
+        assert_eq!(after_partial["provenance"]["pollution_degree"], "missing");
+    }
+
+    // Wire duplicate-key guard refuses repeated keys in `creepage.set_requirement`.
+    let mut server = crate::Server::new(Box::new(Headless::with_project(headless.project().unwrap())));
+    let rev_now = headless.call("project.inspect", json!({})).unwrap()["revision"].as_u64().unwrap();
+    let dup_line = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"execute","arguments":{{"command":"{}","inspect":false,"params":{{"expected_revision":{rev_now},"class_a":"{mains_l1}","class_b":"{mains_l2}","requirement":{{"insulation":"basic","pollution_degree":1,"pollution_degree":2}}}}}}}}}}"#,
+        creepage::SET_REQUIREMENT
+    );
+    let refused: Value = serde_json::from_str(&server.handle_line(&dup_line).unwrap()).unwrap();
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params");
+}

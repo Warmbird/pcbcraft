@@ -78,14 +78,17 @@ fn has_raw_remap_item(message: &Value) -> bool {
         && params["arguments"]["params"]["item"].is_object()
 }
 
-/// An electrical intent edit needs its original JSON: normalization keeps only the last of two
-/// repeated members, so a second `working_voltage` could silently replace or clear the first.
+/// An electrical intent or insulation requirement edit needs its original JSON: normalization
+/// keeps only the last of two repeated members, so a second field could silently overwrite the first.
 fn has_raw_intent_edit(message: &Value) -> bool {
     let params = &message["params"];
     message.get("id").is_some()
         && message["method"] == "tools/call"
         && params["name"] == "execute"
-        && params["arguments"]["command"] == pcbcraft_engine::nets::intent::SET
+        && matches!(
+            params["arguments"]["command"].as_str(),
+            Some(pcbcraft_engine::nets::intent::SET | pcbcraft_engine::creepage::SET_REQUIREMENT)
+        )
         && params["arguments"]["params"].is_object()
 }
 

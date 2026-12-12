@@ -54,6 +54,10 @@ pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
 pub const MODEL_PROJECT_FORMAT: &str = "pcbcraft-project/70";
 /// The project vocabulary with optional variants/models plus instance-owned simulation source settings.
 pub const SIMULATION_PROJECT_FORMAT: &str = "pcbcraft-project/71";
+/// The project vocabulary with optional variants, pinned models and simulation source settings plus
+/// pairwise net-class insulation requirements. Written only when at least one requirement exists,
+/// so projects without insulation requirements keep their earlier format and bytes.
+pub const INSULATION_PROJECT_FORMAT: &str = "pcbcraft-project/73";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -307,7 +311,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
 }
 
 /// Whether a native project entry point owns the top-level `variants` folder:
-/// `pcbcraft-project/69` always does, and versions 70 and 71 do when they carry a non-null
+/// `pcbcraft-project/69` always does, and versions 70, 71 and 73 do when they carry a non-null
 /// `assembly_variants` field.
 pub fn project_owns_variants(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -318,7 +322,8 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).ok().is_some_and(|header| {
         header.format == VARIANT_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT) && header.assembly_variants.is_some())
+            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | INSULATION_PROJECT_FORMAT)
+                && header.assembly_variants.is_some())
     })
 }
 
@@ -328,8 +333,15 @@ fn has_pinned_models(project: &Project) -> bool {
 }
 
 /// Select the oldest current envelope that represents all authored data.
-fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_source_settings: bool) -> &'static str {
-    if has_source_settings {
+fn project_write_format_for(
+    has_variants: bool,
+    has_pinned_models: bool,
+    has_source_settings: bool,
+    has_insulation_requirements: bool,
+) -> &'static str {
+    if has_insulation_requirements {
+        INSULATION_PROJECT_FORMAT
+    } else if has_source_settings {
         SIMULATION_PROJECT_FORMAT
     } else if has_pinned_models {
         MODEL_PROJECT_FORMAT
@@ -346,6 +358,7 @@ fn project_write_format(project: &Project) -> &'static str {
         !project.assembly_variants().is_empty(),
         has_pinned_models(project),
         project.components.values().any(|part| part.simulation_source.is_some()),
+        !project.insulation_requirements.is_empty(),
     )
 }
 
@@ -404,6 +417,8 @@ struct ProjectDocument {
     schematic_instances: Option<StoredInstances>,
     #[serde(default, deserialize_with = "present")]
     net_classes: Option<crate::net_classes::Catalog>,
+    #[serde(default, deserialize_with = "crate::creepage::stored_requirements")]
+    insulation_requirements: Option<Vec<crate::creepage::InsulationRequirement>>,
     #[serde(default, deserialize_with = "present")]
     part_groups: Option<crate::part_groups::Catalog>,
     #[serde(default, deserialize_with = "present")]
@@ -472,7 +487,8 @@ impl ProjectDocument {
             | CURRENT_PROJECT_FORMAT
             | VARIANT_PROJECT_FORMAT
             | MODEL_PROJECT_FORMAT
-            | SIMULATION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | SIMULATION_PROJECT_FORMAT
+            | INSULATION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -784,7 +800,17 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
-    let simulation_format = project.format == SIMULATION_PROJECT_FORMAT;
+    let insulation_format = project.format == INSULATION_PROJECT_FORMAT;
+    let insulation_requirements = match (insulation_format, project.insulation_requirements.take()) {
+        (true, Some(requirements)) if !requirements.is_empty() => requirements,
+        (false, None) => Vec::new(),
+        _ => {
+            return Err(format!(
+                "{ENTRY_POINT}: insulation_requirements requires {INSULATION_PROJECT_FORMAT} and a nonempty list; {INSULATION_PROJECT_FORMAT} requires it."
+            ));
+        }
+    };
+    let simulation_format = insulation_format || project.format == SIMULATION_PROJECT_FORMAT;
     if !simulation_format && project.components.iter().any(|part| part.simulation_source.is_some()) {
         return Err(format!("{ENTRY_POINT}: simulation source settings require {SIMULATION_PROJECT_FORMAT}."));
     }
@@ -946,6 +972,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             return Err("Empty net-class catalogs must be omitted.".into());
         }
         catalog.definitions.sort_by_key(|class| class.id);
+    }
+    if !insulation_requirements.is_empty() {
+        let Some(catalog) = net_classes.as_ref() else {
+            return Err(format!("{ENTRY_POINT}: insulation_requirements requires a net_classes catalog."));
+        };
+        crate::creepage::validate_stored(&insulation_requirements, catalog).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     }
     if !no_connect_format && project.components.iter().any(|part| part.no_connects.is_some()) {
         return Err(format!("{ENTRY_POINT}: no_connects are not allowed in {incoming_format}."));
@@ -1423,6 +1455,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_registry: Arc::default(),
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
+        insulation_requirements: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
@@ -2449,6 +2482,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if let Some(catalog) = net_classes {
         project_data.net_classes = Arc::new(catalog);
     }
+    if !insulation_requirements.is_empty() {
+        project_data.insulation_requirements = Arc::new(insulation_requirements);
+    }
     if let Some(catalog) = part_groups {
         project_data.part_groups = Arc::new(catalog);
     }
@@ -2660,7 +2696,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = SIMULATION_PROJECT_FORMAT;
+    const NEWEST: &'static str = INSULATION_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3141,6 +3177,8 @@ impl DocumentsEncoder {
                     }
                     p.net_classes.validate()?;
                     let has_classes = !p.net_classes.definitions.is_empty();
+                    crate::creepage::validate_stored(&p.insulation_requirements, &p.net_classes)?;
+                    let has_insulation_requirements = !p.insulation_requirements.is_empty();
                     if self.header.has_bindings && !has_classes {
                         return Err("Net class assignments require their class catalog.".into());
                     }
@@ -3176,8 +3214,12 @@ impl DocumentsEncoder {
                     for variant in p.assembly_variants() {
                         self.documents.insert(variant_path(variant.id), variant.encode()?);
                     }
-                    let format =
-                        project_write_format_for(!p.assembly_variants().is_empty(), self.header.has_pinned_models, self.header.has_source_settings);
+                    let format = project_write_format_for(
+                        !p.assembly_variants().is_empty(),
+                        self.header.has_pinned_models,
+                        self.header.has_source_settings,
+                        has_insulation_requirements,
+                    );
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
@@ -3192,6 +3234,14 @@ impl DocumentsEncoder {
                             writeln!(self.bytes, "      {}{comma}", json(class)?).map_err(|e| e.to_string())?;
                         }
                         self.bytes.extend_from_slice(b"    ]\n  },\n");
+                    }
+                    if has_insulation_requirements {
+                        self.bytes.extend_from_slice(b"  \"insulation_requirements\": [\n");
+                        for (index, requirement) in p.insulation_requirements.iter().enumerate() {
+                            let comma = if index + 1 == p.insulation_requirements.len() { "" } else { "," };
+                            writeln!(self.bytes, "    {}{comma}", json(requirement)?).map_err(|e| e.to_string())?;
+                        }
+                        self.bytes.extend_from_slice(b"  ],\n");
                     }
                     if has_part_groups {
                         // Same bounded one-entry-per-line layout as the net-class catalog.

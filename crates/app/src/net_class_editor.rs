@@ -7,6 +7,8 @@ use pcbcraft_engine::{
     Project,
     board::view::BoardTarget,
     net_classes::{self, ContributionStatus, Definition, Property, Resolution, Rules, Source},
+    board::materials::MaterialGroup,
+    creepage::{self, InsulationType, OvervoltageCategory, PollutionDegree},
     nets::{Anchor, ClassBinding, ClassTarget, intent},
 };
 use serde_json::{Value, json};
@@ -18,6 +20,7 @@ enum Page {
     Classes,
     Net,
     Voltage,
+    Insulation,
 }
 
 /// Text keeps its original integer even when the displayed unit rounds it.
@@ -86,6 +89,26 @@ struct VoltageDraft {
     report: Value,
 }
 
+/// Editable pairwise insulation declaration; omitted optional fields stay None (missing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InsulationFields {
+    declared: bool,
+    insulation: InsulationType,
+    pollution_degree: Option<PollutionDegree>,
+    material_group: Option<MaterialGroup>,
+    overvoltage_category: Option<OvervoltageCategory>,
+}
+
+/// One class-pair draft beside the inspected report it was loaded from.
+#[derive(Debug)]
+struct InsulationDraft {
+    class_a: Uuid,
+    class_b: Uuid,
+    fields: InsulationFields,
+    original: InsulationFields,
+    report: Value,
+}
+
 /// A modal owns one view/revision and immutable inspection snapshot. No idle-frame graph work.
 #[derive(Debug)]
 pub(super) struct Edit {
@@ -106,6 +129,9 @@ pub(super) struct Edit {
     owners: Vec<Owner>,
     references: Vec<(Uuid, String)>,
     voltage: Option<VoltageDraft>,
+    insulation_a: Option<Uuid>,
+    insulation_b: Option<Uuid>,
+    insulation: Option<InsulationDraft>,
     selection_error: Option<String>,
     error: Option<String>,
 }
@@ -289,6 +315,9 @@ impl Edit {
             owners,
             references,
             voltage: None,
+            insulation_a: None,
+            insulation_b: None,
+            insulation: None,
             selection_error: selected.err(),
             error: None,
         };
@@ -297,6 +326,11 @@ impl Edit {
         }
         if let Some(index) = owner_index {
             edit.load_voltage(index)?;
+        }
+        if let Some(first) = edit.project.insulation_requirements().first() {
+            edit.insulation_a = Some(first.class_a);
+            edit.insulation_b = Some(first.class_b);
+            let _ = edit.load_insulation();
         }
         Ok(edit)
     }
@@ -356,6 +390,50 @@ impl Edit {
         };
         json!({"working_voltage":{"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference}})
     }
+    /// Load one class pair's insulation requirement through the shared inspection path.
+    fn load_insulation(&mut self) -> Result<(), String> {
+        let (Some(a), Some(b)) = (self.insulation_a, self.insulation_b) else {
+            self.insulation = None;
+            return Ok(());
+        };
+        if a == b {
+            self.insulation = None;
+            return Ok(());
+        }
+        let (a, b) = creepage::canonical_pair(a, b).map_err(|error| error.to_string())?;
+        let report = self.project.inspect_insulation_requirement(a, b).map_err(|error| error.to_string())?;
+        let saved = &report["requirement"];
+        let fields = if saved.is_null() {
+            InsulationFields {
+                declared: false,
+                insulation: InsulationType::Basic,
+                pollution_degree: None,
+                material_group: None,
+                overvoltage_category: None,
+            }
+        } else {
+            let insulation = serde_json::from_value(saved["insulation"].clone()).map_err(|error| error.to_string())?;
+            let pollution_degree = serde_json::from_value(saved["pollution_degree"].clone()).map_err(|error| error.to_string())?;
+            let material_group = serde_json::from_value(saved["material_group"].clone()).map_err(|error| error.to_string())?;
+            let overvoltage_category = serde_json::from_value(saved["overvoltage_category"].clone()).map_err(|error| error.to_string())?;
+            InsulationFields { declared: true, insulation, pollution_degree, material_group, overvoltage_category }
+        };
+        self.insulation = Some(InsulationDraft { class_a: a, class_b: b, original: fields.clone(), fields, report });
+        self.error = None;
+        Ok(())
+    }
+    /// Build the `creepage.set_requirement` payload. An undeclared requirement clears the pair.
+    fn insulation_payload(&self, fields: &InsulationFields) -> Value {
+        if !fields.declared {
+            return Value::Null;
+        }
+        json!({
+            "insulation": fields.insulation,
+            "pollution_degree": fields.pollution_degree,
+            "material_group": fields.material_group,
+            "overvoltage_category": fields.overvoltage_category,
+        })
+    }
     /// Use exact class UUIDs for selection and retain all sparse source integers in the draft.
     fn load_class(&mut self, id: Option<Uuid>) {
         self.draft = Some(ClassDraft::new(id.and_then(|id| self.project.net_classes().get(id)), self.baseline(), self.unit));
@@ -368,6 +446,7 @@ impl Edit {
             Page::Classes => self.draft.as_ref().is_some_and(|draft| draft.changed(self.unit)),
             Page::Net => self.classes != self.original_classes,
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| draft.fields != draft.original),
+            Page::Insulation => self.insulation.as_ref().is_some_and(|draft| draft.fields != draft.original),
         }
     }
 
@@ -733,6 +812,192 @@ fn class_label(project: &Project, class: &Definition) -> String {
     }
 }
 
+/// Author and inspect one pairwise net-class insulation requirement through `creepage`.
+/// Optional fields stay explicitly missing when omitted, and status always marks the
+/// declaration as target-only and unverified.
+fn insulation_page(
+    ui: &mut egui::Ui,
+    edit: &mut Edit,
+    dirty: bool,
+    pick_a: &mut Option<Uuid>,
+    pick_b: &mut Option<Uuid>,
+    scope: &str,
+) -> bool {
+    let classes = &edit.project.net_classes().definitions;
+    if classes.len() < 2 {
+        ui.label(shell::dim("Create at least two net classes to declare pairwise insulation requirements."));
+        return false;
+    }
+    let name_of = |id: Option<Uuid>, fallback: &str| {
+        id.and_then(|id| edit.project.net_classes().get(id)).map_or_else(|| fallback.to_owned(), |c| class_label(&edit.project, c))
+    };
+    ui.add_enabled_ui(!dirty, |ui| {
+        properties::field(ui, "First net class", |ui| {
+            let trigger = controls::Choice::from_id_salt("insulation_class_a")
+                .width(ui.available_width())
+                .selected_text(name_of(*pick_a, "Choose first net class"))
+                .show_ui(ui, |ui| {
+                    for class in classes {
+                        let label = class_label(&edit.project, class);
+                        let option = ui.selectable_value(pick_a, Some(class.id), &label);
+                        automation::publish(ui, &option, format!("{scope}:class_a:{}", class.id));
+                    }
+                })
+                .response
+                .accessible_name("First net class");
+            automation::publish(ui, &trigger, format!("{scope}:class_a"));
+        });
+        properties::field(ui, "Second net class", |ui| {
+            let trigger = controls::Choice::from_id_salt("insulation_class_b")
+                .width(ui.available_width())
+                .selected_text(name_of(*pick_b, "Choose second net class"))
+                .show_ui(ui, |ui| {
+                    for class in classes {
+                        let label = class_label(&edit.project, class);
+                        let option = ui.selectable_value(pick_b, Some(class.id), &label);
+                        automation::publish(ui, &option, format!("{scope}:class_b:{}", class.id));
+                    }
+                })
+                .response
+                .accessible_name("Second net class");
+            automation::publish(ui, &trigger, format!("{scope}:class_b"));
+        });
+    });
+    if !edit.project.insulation_requirements().is_empty() {
+        form::section(ui, "Declared pairs", |ui| {
+            ui.add_enabled_ui(!dirty, |ui| {
+                for req in edit.project.insulation_requirements() {
+                    let label = format!(
+                        "{} ↔ {} · {}",
+                        name_of(Some(req.class_a), "Unknown"),
+                        name_of(Some(req.class_b), "Unknown"),
+                        req.insulation.label()
+                    );
+                    let selected = edit.insulation.as_ref().is_some_and(|d| d.class_a == req.class_a && d.class_b == req.class_b);
+                    let button = ui.selectable_label(selected, &label);
+                    automation::publish(ui, &button, format!("{scope}:pair:{}:{}", req.class_a, req.class_b));
+                    if button.clicked() {
+                        *pick_a = Some(req.class_a);
+                        *pick_b = Some(req.class_b);
+                    }
+                }
+            });
+        });
+    }
+    let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert insulation requirement changes")).inner;
+    automation::publish(ui, &revert, format!("{scope}:revert"));
+    let discard = revert.clicked();
+    if pick_a.is_some() && *pick_a == *pick_b {
+        ui.label(shell::dim("Choose two distinct net classes."));
+        return discard;
+    }
+    let Some(draft) = &mut edit.insulation else {
+        ui.label(shell::dim("Choose two distinct net classes to inspect or declare an insulation requirement."));
+        return discard;
+    };
+    let pair_scope = format!("{scope}:{}:{}", draft.class_a, draft.class_b);
+    form::section(ui, "Requirement", |ui| {
+        let declared = controls::checkbox(ui, &mut draft.fields.declared, "Declare insulation requirement");
+        automation::publish(ui, &declared, format!("{pair_scope}:declared"));
+        ui.add_enabled_ui(draft.fields.declared, |ui| {
+            properties::field(ui, "Insulation type", |ui| {
+                let trigger = controls::Choice::from_id_salt("insulation_type")
+                    .width(200.)
+                    .selected_text(draft.fields.insulation.label())
+                    .show_ui(ui, |ui| {
+                        for kind in InsulationType::ALL {
+                            let option = ui.selectable_value(&mut draft.fields.insulation, kind, kind.label());
+                            automation::publish(ui, &option, format!("{pair_scope}:insulation:{}", kind.as_str()));
+                        }
+                    })
+                    .response
+                    .accessible_name("Insulation type");
+                automation::publish(ui, &trigger, format!("{pair_scope}:insulation"));
+            });
+            properties::field(ui, "Pollution degree", |ui| {
+                let selected = draft.fields.pollution_degree.map_or_else(|| "Missing (not declared)".to_owned(), |pd| format!("PD{}", pd.as_u8()));
+                let trigger = controls::Choice::from_id_salt("insulation_pollution_degree")
+                    .width(200.)
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        let missing = ui.selectable_value(&mut draft.fields.pollution_degree, None, "Missing (not declared)");
+                        automation::publish(ui, &missing, format!("{pair_scope}:pollution_degree:missing"));
+                        for pd in PollutionDegree::ALL {
+                            let option = ui.selectable_value(&mut draft.fields.pollution_degree, Some(pd), format!("PD{}", pd.as_u8()));
+                            automation::publish(ui, &option, format!("{pair_scope}:pollution_degree:{}", pd.as_u8()));
+                        }
+                    })
+                    .response
+                    .accessible_name("Pollution degree");
+                automation::publish(ui, &trigger, format!("{pair_scope}:pollution_degree"));
+            });
+            properties::field(ui, "Material group", |ui| {
+                let selected = draft.fields.material_group.map_or("Missing (not declared)", MaterialGroup::name);
+                let trigger = controls::Choice::from_id_salt("insulation_material_group")
+                    .width(200.)
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        let missing = ui.selectable_value(&mut draft.fields.material_group, None, "Missing (not declared)");
+                        automation::publish(ui, &missing, format!("{pair_scope}:material_group:missing"));
+                        for group in [MaterialGroup::One, MaterialGroup::Two, MaterialGroup::ThreeA, MaterialGroup::ThreeB] {
+                            let option = ui.selectable_value(&mut draft.fields.material_group, Some(group), group.name());
+                            automation::publish(ui, &option, format!("{pair_scope}:material_group:{}", group.name()));
+                        }
+                    })
+                    .response
+                    .accessible_name("Material group");
+                automation::publish(ui, &trigger, format!("{pair_scope}:material_group"));
+            });
+            properties::field(ui, "Overvoltage category", |ui| {
+                let selected = draft.fields.overvoltage_category.map_or("Missing (not declared)", OvervoltageCategory::as_str);
+                let trigger = controls::Choice::from_id_salt("insulation_overvoltage_category")
+                    .width(200.)
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        let missing = ui.selectable_value(&mut draft.fields.overvoltage_category, None, "Missing (not declared)");
+                        automation::publish(ui, &missing, format!("{pair_scope}:overvoltage_category:missing"));
+                        for ovc in OvervoltageCategory::ALL {
+                            let option = ui.selectable_value(&mut draft.fields.overvoltage_category, Some(ovc), ovc.as_str());
+                            automation::publish(ui, &option, format!("{pair_scope}:overvoltage_category:{}", ovc.as_str()));
+                        }
+                    })
+                    .response
+                    .accessible_name("Overvoltage category");
+                automation::publish(ui, &trigger, format!("{pair_scope}:overvoltage_category"));
+            });
+        });
+    });
+    form::section(ui, "Status", |ui| {
+        let declared_saved = !draft.report["requirement"].is_null();
+        let source = if declared_saved { "Entered on this class pair" } else { "Not declared" };
+        properties::field(ui, "Source", |ui| ui.label(source).accessible_name(format!("Insulation source: {source}")));
+        let scope_text = "Target only (declaration)";
+        properties::field(ui, "Scope", |ui| ui.label(shell::dim(scope_text)).accessible_name(format!("Insulation scope: {scope_text}")));
+        let verification = "Unverified: no clearance, creepage or standard table check runs yet";
+        properties::field(ui, "Checked", |ui| {
+            ui.label(shell::dim(verification)).accessible_name(format!("Insulation verification: {verification}"))
+        });
+        let provenance = &draft.report["provenance"];
+        let prov_label = |key: &str| match provenance[key].as_str() {
+            Some("declared") => "Declared",
+            _ => "Missing",
+        };
+        for (label, key) in [
+            ("Insulation provenance", "insulation"),
+            ("Pollution degree provenance", "pollution_degree"),
+            ("Material group provenance", "material_group"),
+            ("Overvoltage category provenance", "overvoltage_category"),
+        ] {
+            let value = prov_label(key);
+            properties::field(ui, label, |ui| ui.label(value).accessible_name(format!("{label}: {value}")));
+        }
+        if dirty {
+            ui.label(shell::dim("Unsaved insulation requirement"));
+        }
+    });
+    discard
+}
+
 /// Navigation intents produced by shared editor content; the containing host applies them.
 #[derive(Debug)]
 pub(super) struct Actions {
@@ -742,6 +1007,8 @@ pub(super) struct Actions {
     pick_class: Option<Uuid>,
     pick_net: Option<usize>,
     pick_owner: Option<usize>,
+    pick_insulation_a: Option<Uuid>,
+    pick_insulation_b: Option<Uuid>,
     pub(super) board_defaults: bool,
     net_color: Option<(BoardTarget, Uuid, String)>,
 }
@@ -757,6 +1024,7 @@ impl Edit {
             Page::Classes => "Save class",
             Page::Net => "Assign classes",
             Page::Voltage => "Save working voltage",
+            Page::Insulation => "Save insulation requirement",
         }
     }
     /// Validate only this editor's staged fields; other setup pages retain independent drafts.
@@ -768,6 +1036,7 @@ impl Edit {
                 let confirm = draft.fields.declared && split_review(&draft.report);
                 (self.changed() || confirm) && (!draft.fields.declared || !draft.fields.value.trim().is_empty())
             }),
+            Page::Insulation => self.insulation.is_some() && self.changed(),
         }
     }
     /// A containing host may retain unsaved content while refreshing after its own validated
@@ -786,6 +1055,8 @@ impl Edit {
         let mut pick_class = edit.selected_class;
         let mut pick_net = edit.net_index;
         let mut pick_owner = edit.voltage.as_ref().map(|draft| draft.owner);
+        let mut pick_insulation_a = edit.insulation_a;
+        let mut pick_insulation_b = edit.insulation_b;
         let mut new_class = false;
         let mut board_defaults = false;
         let mut net_color = None;
@@ -798,6 +1069,7 @@ impl Edit {
                     (Page::Classes, "classes", "Class definitions"),
                     (Page::Net, "net", "Effective net rules"),
                     (Page::Voltage, "voltage", "Working voltage"),
+                    (Page::Insulation, "insulation", "Insulation requirements"),
                 ],
                 &format!("{scope}:page"),
             )
@@ -912,6 +1184,9 @@ impl Edit {
                 }
             }
             Page::Voltage => discard = voltage_page(ui, edit, dirty, &mut pick_owner, &format!("{scope}:voltage")),
+            Page::Insulation => {
+                discard = insulation_page(ui, edit, dirty, &mut pick_insulation_a, &mut pick_insulation_b, &format!("{scope}:insulation"));
+            }
         }
         if let Some(error) = &edit.error {
             ui.label(shell::error(error));
@@ -922,7 +1197,7 @@ impl Edit {
             ui.label(shell::error(error));
         }
 
-        Actions { page, new_class, discard, pick_class, pick_net, pick_owner, board_defaults, net_color }
+        Actions { page, new_class, discard, pick_class, pick_net, pick_owner, pick_insulation_a, pick_insulation_b, board_defaults, net_color }
     }
 }
 
@@ -1020,7 +1295,7 @@ impl PcbApp {
     /// Apply one editor's typed actions through shared commands. A true result means this host
     /// successfully submitted its own command; errors retain the draft and stale sources refuse.
     pub(super) fn apply_rule_actions(&mut self, ctx: &egui::Context, edit: &mut Edit, actions: Actions, submit: bool) -> bool {
-        let Actions { page, new_class, discard, pick_class, pick_net, pick_owner, .. } = actions;
+        let Actions { page, new_class, discard, pick_class, pick_net, pick_owner, pick_insulation_a, pick_insulation_b, .. } = actions;
         if discard {
             match edit.page {
                 Page::Classes => {
@@ -1037,6 +1312,12 @@ impl PcbApp {
                 }
                 Page::Voltage => {
                     if let Some(draft) = &mut edit.voltage {
+                        draft.fields = draft.original.clone();
+                    }
+                    edit.error = None;
+                }
+                Page::Insulation => {
+                    if let Some(draft) = &mut edit.insulation {
                         draft.fields = draft.original.clone();
                     }
                     edit.error = None;
@@ -1064,11 +1345,19 @@ impl PcbApp {
         {
             edit.error = Some(error);
         }
+        if pick_insulation_a != edit.insulation_a || pick_insulation_b != edit.insulation_b {
+            edit.insulation_a = pick_insulation_a;
+            edit.insulation_b = pick_insulation_b;
+            if let Err(error) = edit.load_insulation() {
+                edit.error = Some(error);
+            }
+        }
         if submit && current && valid && edit.page == page {
             let old_ids: BTreeSet<_> = edit.project.net_classes().definitions.iter().map(|class| class.id).collect();
             let selected = edit.selected_class;
             let chosen_net = edit.net_index.and_then(|index| edit.nets.get(index)).map(|net| net.target.clone());
             let chosen_owner = edit.voltage.as_ref().and_then(|draft| edit.owners.get(draft.owner)).map(|owner| owner.target.clone());
+            let chosen_insulation = (edit.insulation_a, edit.insulation_b);
             match edit.page {
                 Page::Classes => {
                     if let Some(draft) = &edit.draft {
@@ -1102,6 +1391,17 @@ impl PcbApp {
                         self.run(intent::SET, &params);
                     }
                 }
+                Page::Insulation => {
+                    if let Some(draft) = &edit.insulation {
+                        let params = json!({
+                            "expected_revision": edit.source.revision,
+                            "class_a": draft.class_a,
+                            "class_b": draft.class_b,
+                            "requirement": edit.insulation_payload(&draft.fields),
+                        });
+                        self.run(creepage::SET_REQUIREMENT, &params);
+                    }
+                }
             }
             if let Some(error) = self.message.take() {
                 edit.error = Some(error);
@@ -1133,6 +1433,13 @@ impl PcbApp {
                                 && let Err(error) = refreshed.load_voltage(index)
                             {
                                 refreshed.error = Some(error);
+                            }
+                            if edit.page == Page::Insulation {
+                                refreshed.insulation_a = chosen_insulation.0;
+                                refreshed.insulation_b = chosen_insulation.1;
+                                if let Err(error) = refreshed.load_insulation() {
+                                    refreshed.error = Some(error);
+                                }
                             }
                             *edit = refreshed;
                         }

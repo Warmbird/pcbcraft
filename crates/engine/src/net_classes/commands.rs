@@ -50,6 +50,11 @@ impl Session {
             if catalog.get(id).is_none() {
                 return Err(CommandError::NotFound("Unknown net class.".into()));
             }
+            if original.insulation_requirements.iter().any(|req| req.references(id)) {
+                return Err(CommandError::InvalidParams(
+                    "The class is referenced by a pairwise insulation requirement; clear that requirement before removal.".into(),
+                ));
+            }
             let referenced = registry.records.iter().any(|record| record.class_bindings.iter().any(|binding| binding.class == id));
             if let Some(value) = params.get("rebind") {
                 let replacement: Uuid = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;

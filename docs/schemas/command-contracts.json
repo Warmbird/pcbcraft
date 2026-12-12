@@ -92,6 +92,130 @@
         "type": "object"
       }
     },
+    "creepage.inspect_requirements": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "class": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "class_a": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "class_b": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "creepage.set_requirement": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "class_a": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "class_b": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requirement": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "insulation": {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "functional",
+                          "basic",
+                          "supplementary",
+                          "double",
+                          "reinforced"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "material_group": {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "I",
+                          "II",
+                          "IIIa",
+                          "IIIb"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "overvoltage_category": {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "I",
+                          "II",
+                          "III",
+                          "IV"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "pollution_degree": {
+                    "oneOf": [
+                      {
+                        "maximum": 4,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "expected_revision",
+          "class_a",
+          "class_b",
+          "requirement"
+        ],
+        "type": "object"
+      }
+    },
     "edit.redo": {
       "params": {
         "additionalProperties": false,
