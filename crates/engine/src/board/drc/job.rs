@@ -1,5 +1,12 @@
 //! Resumable read-only checker work shared by native workers and browser frame budgets.
-use super::*;
+use super::{
+    super::fill::{self, Diagnostics},
+    *,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used, reason = "opt-in diagnostic fails on invalid fixture setup; preserve the matched measurement source")]
@@ -53,9 +60,11 @@ pub struct CheckJob {
     holes: Vec<super::holes::Hole>,
     hole_check: Option<super::holes::HoleCheck>,
     report: Option<Report>,
-    zone_worker: Option<super::super::fill::FillJob>,
-    zone_problems: Option<Vec<super::super::fill::Problem>>,
-    zone_fill: Option<std::sync::Arc<super::super::fill::Fill>>,
+    canceled: Arc<AtomicBool>,
+    zone_worker: Option<fill::FillJob>,
+    zone_problems: Option<Vec<fill::Problem>>,
+    zone_fill: Option<Arc<fill::Fill>>,
+    zone_diagnostics: Option<Diagnostics>,
 }
 
 impl Session {
@@ -79,6 +88,7 @@ impl Session {
         snapshot: std::sync::Arc<crate::Project>,
         fill: super::super::fill::CheckerFill,
     ) -> CheckJob {
+        let canceled = fill.worker.as_ref().map_or_else(Arc::default, fill::FillJob::cancellation);
         CheckJob {
             source: CheckSource {
                 fill_authority: fill.authority,
@@ -111,9 +121,11 @@ impl Session {
             holes: Vec::new(),
             hole_check: None,
             report: None,
+            canceled,
             zone_worker: fill.worker,
             zone_problems: None,
             zone_fill: fill.ready,
+            zone_diagnostics: None,
         }
     }
 }
@@ -141,10 +153,26 @@ impl CheckJob {
     }
     /// Source authority once every checker phase finished; `None` while pending or canceled.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
-        (self.phase == 12).then(|| CompletedCheck(self.source.clone()))
+        (self.phase == 12 && !self.canceled.load(Ordering::Acquire)).then(|| CompletedCheck(self.source.clone()))
+    }
+    /// The host and any in-flight fill or shape calculation observe this same flag.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.canceled.clone()
     }
     /// Stage-local progress, available without waiting on worker completion.
     pub fn progress(&self) -> CheckProgress {
+        if self.phase == 4 {
+            if let Some(job) = &self.zone_worker
+                && self.zone_problems.is_none()
+            {
+                return job.progress();
+            }
+            if let Some(diagnostics) = &self.zone_diagnostics {
+                // Adaptive window and scrap work has no known total.
+                let (stage, completed) = diagnostics.window_progress().map_or(("Checking zone copper", 0), |n| ("Checking zone width windows", n));
+                return CheckProgress { stage, completed, total: 0 };
+            }
+        }
         let stage = [
             "Preparing board",
             "Copper contacts",
@@ -182,19 +210,40 @@ impl CheckJob {
         let completed = if self.phase == 10 { self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done) } else { self.work };
         CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
     }
-    /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
-    /// Footprint projection uses ranges of at most 32 placements; remaining preparation/
-    /// finalization stages yield at phase boundaries and retain supported model/report bounds.
+    /// Advance at most `budget` pair/outline or zone diagnostic units, yielding at phase
+    /// boundaries. Footprint projection uses ranges of at most 32 placements. A single
+    /// kernel call cannot be interrupted, but zone work samples cancellation between calls.
     /// Zone diagnostics consume material from this check's captured slot, or the isolated
-    /// worker on web. A zero budget does no work; take only a complete report, once.
+    /// worker on web. A zero budget does no work. Completion returns no partial findings;
+    /// take the report once.
     pub fn step(&mut self, budget: usize) -> bool {
+        self.step_reporting(budget, &mut |_| {})
+    }
+
+    /// Advance at most `budget` units while reporting intermediate zone fill and zone
+    /// diagnostic progress during the batch. Canceled work emits no completion report.
+    pub fn step_reporting(&mut self, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
+        let done = self.step_inner(budget, report);
+        if !self.canceled.load(Ordering::Acquire) {
+            report(self.progress());
+        }
+        done
+    }
+
+    fn step_inner(&mut self, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
+        if self.canceled.load(Ordering::Acquire) {
+            self.phase = 12;
+            self.report = None;
+            return true;
+        }
         if self.phase == 12 {
             return true;
         }
         if budget == 0 {
             return false;
         }
-        let Some(view) = self.source.snapshot.board_view(self.source.target) else {
+        let snapshot = self.source.snapshot.clone();
+        let Some(view) = snapshot.board_view(self.source.target) else {
             return false;
         };
         let rules = self.source.effective.values;
@@ -276,30 +325,21 @@ impl CheckJob {
                 }
             }
             4 => {
+                if self.zone_problems.is_none() && !self.step_zones(view, budget, report) {
+                    return false;
+                }
+                if self.canceled.load(Ordering::Acquire) {
+                    self.phase = 12;
+                    self.report = None;
+                    return true;
+                }
+                // Preserve original finding order; never add findings from a pending cursor.
                 view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
                 if let Some(g) = &self.geometry {
                     view.check_plated_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
-                    let problems = if let Some(problems) = self.zone_problems.take() {
-                        // An isolated browser worker has supplied both diagnostics and material.
-                        problems
-                    } else if let Some(mut job) = self.zone_worker.take() {
-                        // Native work can compute into its captured slot, never reclaim the live
-                        // slot from a newer snapshot. Diagnostics share that exact material.
-                        job.step(budget);
-                        match job.take_result() {
-                            Ok(Some(fill)) => {
-                                let problems = super::super::fill::diagnostics_for_fill(view, g, rules, &fill);
-                                self.zone_fill = Some(fill);
-                                problems
-                            }
-                            Ok(None) => super::super::fill::unavailable(view, "Copper fill changed during design check.".into()),
-                            Err(message) => super::super::fill::unavailable(view, message),
-                        }
-                    } else {
-                        // No job was captured for empty or explicitly unfilled boards.
-                        super::super::fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into())
-                    };
-                    BoardView::add_zone_problems(problems, &mut self.found);
+                    if let Some(problems) = self.zone_problems.take() {
+                        BoardView::add_zone_problems(problems, &mut self.found);
+                    }
                     let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
                     view.check_shorts(&g.lands, members, &g.items, &mut self.found);
                 }
@@ -418,9 +458,79 @@ impl CheckJob {
         self.work = 0;
         self.phase == 12
     }
+    fn step_zones(&mut self, view: BoardView<'_>, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
+        if view.zones().is_empty() {
+            self.zone_problems = Some(Vec::new());
+            return true;
+        }
+        if self.zone_diagnostics.is_none() {
+            let Some(mut worker) = self.zone_worker.take() else {
+                self.zone_problems = Some(fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into()));
+                return true;
+            };
+            if !worker.step_reporting(1, report) {
+                self.zone_worker = Some(worker);
+                return false;
+            }
+            let fill = match worker.take_result() {
+                Ok(Some(fill)) => fill,
+                Ok(None) => {
+                    if !self.canceled.load(Ordering::Acquire) {
+                        self.zone_problems = Some(fill::unavailable(view, "Copper fill changed during design check.".into()));
+                    }
+                    return true;
+                }
+                Err(message) => {
+                    self.zone_problems = Some(fill::unavailable(view, message));
+                    return true;
+                }
+            };
+            self.zone_fill = Some(fill.clone());
+            if let Some(g) = &self.geometry {
+                match Diagnostics::new(view, g, self.source.effective.values, fill) {
+                    Ok(diagnostics) => self.zone_diagnostics = Some(diagnostics),
+                    Err(message) => {
+                        self.zone_problems = Some(fill::unavailable(view, message));
+                        return true;
+                    }
+                }
+            }
+            return self.zone_diagnostics.is_none();
+        }
+        if self.zone_diagnostics.is_some() {
+            for step_index in 0..budget {
+                if self.canceled.load(Ordering::Acquire) {
+                    return true;
+                }
+                let Some(diagnostics) = self.zone_diagnostics.as_mut() else {
+                    break;
+                };
+                let step = diagnostics.step(view, Some(&self.canceled));
+                if self.canceled.load(Ordering::Acquire) {
+                    return true;
+                }
+                match step {
+                    Ok(None) => {
+                        if step_index + 1 < budget {
+                            report(self.progress());
+                            if self.canceled.load(Ordering::Acquire) {
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(Some(problems)) => self.zone_problems = Some(problems),
+                    Err(message) => self.zone_problems = Some(fill::unavailable(view, message)),
+                }
+                self.zone_diagnostics = None;
+                return true;
+            }
+        }
+        false
+    }
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {
-        self.report.take()
+        self.report.take().filter(|_| !self.canceled.load(Ordering::Acquire))
     }
 }
 

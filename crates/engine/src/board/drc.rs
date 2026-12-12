@@ -217,6 +217,12 @@ pub enum Kind {
     ThermalSpokes,
     /// Current zone geometry could not be calculated or validated completely.
     ZoneFillUnavailable,
+    /// Retained copper zone fill has a convex corner below the fill-angle limit.
+    ZoneAcuteAngle,
+    /// Retained copper zone fill has a thin island, neck, web or sliver narrower than the checked width.
+    ZoneSliver,
+    /// Retained zone copper geometry prevented a complete angle or width diagnostic.
+    ZoneShapeCheckUnavailable,
     /// Retained zone fill that fabrication export cannot write as Gerber regions.
     ZoneFabrication,
     /// Applicable hard requirements contradict, so the affected checking result is incomplete.
@@ -710,6 +716,9 @@ impl BoardView<'_> {
                 ProblemKind::RemovedIslandPads => Kind::ZoneDisconnected,
                 ProblemKind::ThermalSpokes => Kind::ThermalSpokes,
                 ProblemKind::Unavailable => Kind::ZoneFillUnavailable,
+                ProblemKind::AcuteAngle => Kind::ZoneAcuteAngle,
+                ProblemKind::Sliver => Kind::ZoneSliver,
+                ProblemKind::ShapeCheckUnavailable => Kind::ZoneShapeCheckUnavailable,
                 ProblemKind::Clearance => Kind::Clearance,
                 ProblemKind::BoardEdge => Kind::EdgeClearance,
                 ProblemKind::Fabrication => Kind::ZoneFabrication,

@@ -672,11 +672,92 @@ fn circular_stroke_supports_long_sweeps_and_large_expansion() {
 fn worker_rejects_a_stale_kernel_pin() {
     let stock = rectangle(0, 0, MM, MM);
     let bytes = stock.worker_bytes().unwrap();
-    let (version, pin, regions): (u32, String, serde_json::Value) = serde_json::from_slice(&bytes).unwrap();
+    let (version, pin, regions, assembled): (u32, String, serde_json::Value, bool) = serde_json::from_slice(&bytes).unwrap();
     assert!(include_str!("../../../../Cargo.toml").contains(&format!("rev = \"{pin}\"")));
-    let stale = serde_json::to_vec(&(version, "73bdb6cdd39efc3899fb54e7217289a630a89efe", regions)).unwrap();
+    let stale = serde_json::to_vec(&(version, "73bdb6cdd39efc3899fb54e7217289a630a89efe", regions, assembled)).unwrap();
     assert!(Regions::from_worker_bytes(&stale).is_err());
     assert_eq!(Regions::from_worker_bytes(&bytes).unwrap(), stock);
+}
+
+/// Complete inward collapse of a single region returns proved empty material, while in a
+/// multi-region set only the collapsing regions disappear and wider regions survive unchanged.
+/// Outward offset failures continue to return `operation_failed`.
+#[test]
+fn complete_inward_collapse_returns_empty_and_preserves_surviving_regions() {
+    let sliver = rectangle(0, 0, 100_000, 4 * MM);
+    assert!(sliver.offset(-75_000).unwrap().is_empty());
+    assert!(sliver.offset_distance(-74_999.5).unwrap().is_empty());
+
+    let small_circle = Regions::circle([0, 0], 100_000).unwrap();
+    assert!(small_circle.offset(-75_000).unwrap().is_empty());
+    let exact_circle = Regions::circle([0, 0], 150_000).unwrap();
+    assert!(exact_circle.offset(-75_000).unwrap().is_empty());
+
+    let outer = Regions::circle([0, 0], 2 * MM).unwrap();
+    let hole = Regions::circle([0, 0], 1_800_000).unwrap();
+    let thin_ring = outer.boolean(&hole, Operation::Difference).unwrap();
+    assert!(thin_ring.offset(-75_000).unwrap().is_empty());
+
+    let wide = rectangle(5 * MM, 0, 4 * MM, 4 * MM);
+    let mixed = Regions::union_all(&[sliver, wide]).unwrap();
+    assert_eq!(mixed.region_count(), 2);
+    let eroded = mixed.offset(-75_000).unwrap();
+    assert_eq!(eroded.region_count(), 1);
+    area_is(&eroded, 3.85 * 3.85);
+    assert_eq!(eroded.contains([50_000, 2 * MM]).unwrap(), Some(false));
+    assert_eq!(eroded.contains([7 * MM, 2 * MM]).unwrap(), Some(true));
+
+    let overflow = rectangle(MAX_LENGTH_NM - MM, 0, MM, MM);
+    assert_eq!(overflow.offset(MM).unwrap_err().code(), ErrorCode::OperationFailed);
+}
+
+/// Worker transport retains the assembled-plane flag so dense planes above the single-operand
+/// segment cap keep hole pruning in `intersect_window` and `prepare_enclosed` after decode.
+#[test]
+fn worker_transport_preserves_assembled_window_pruning() {
+    let stock = rectangle(-3 * MM, -3 * MM, 16 * MM, 8 * MM);
+    let pad = Regions::rounded_core(&[[0, 0], [150_000, 0], [150_000, 150_000], [0, 150_000]], 25_000.).unwrap();
+    let cutters: Vec<_> = (0..1050).map(|i| pad.place_profile([-2 * MM + (i % 50) * 290_000, -2 * MM + (i / 50) * 290_000]).unwrap()).collect();
+    let assembled = stock.subtract_independent_enclosed(&cutters).unwrap().unwrap();
+    assert!(assembled.assembled);
+    assert_eq!((assembled.region_count(), assembled.hole_count()), (1, 1050));
+
+    let bytes = assembled.worker_bytes().unwrap();
+    let decoded = Regions::from_worker_bytes(&bytes).unwrap();
+    assert!(decoded.assembled);
+    assert_eq!(decoded, assembled);
+    assert_eq!(decoded.worker_bytes().unwrap(), bytes);
+
+    let quadrant = [-3 * MM, -3 * MM, 5 * MM, MM];
+    let direct = assembled.intersect_window(quadrant).unwrap();
+    let transported = decoded.intersect_window(quadrant).unwrap();
+    assert_eq!(transported.hole_count(), direct.hole_count());
+    assert!((transported.area().unwrap().value_nm2 - direct.area().unwrap().value_nm2).abs() < 1_000.);
+
+    let plain = Regions::from_worker_bytes(&stock.worker_bytes().unwrap()).unwrap();
+    assert!(!plain.assembled);
+
+    let mut tampered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    tampered[3] = serde_json::Value::Bool(false);
+    let unassembled_dense = serde_json::to_vec(&tampered).unwrap();
+    assert_eq!(Regions::from_worker_bytes(&unassembled_dense).unwrap_err().code(), ErrorCode::OperationFailed);
+
+    let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    legacy[0] = serde_json::Value::from(1_u32);
+    let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+    assert_eq!(Regions::from_worker_bytes(&legacy_bytes).unwrap_err().code(), ErrorCode::InvalidParams);
+}
+
+/// Eroding a strip to a sub-nanometre core and regrowing it keeps the strip material
+/// instead of failing planar face reconstruction on the thin intermediate loop.
+#[test]
+fn sub_nanometre_core_survives_erosion_and_regrowth() {
+    let strip = rectangle(0, 0, MM, 150_000);
+    let eroded = strip.offset_distance(-74_999.75).unwrap();
+    assert_eq!(eroded.region_count(), 1);
+    let regrown = eroded.offset_distance(74_999.75).unwrap();
+    assert_eq!(regrown.region_count(), 1);
+    assert_eq!(regrown.contains([500_000, 75_000]).unwrap(), Some(true));
 }
 
 /// Sum of the absolute triangle areas of a display mesh, in mm².

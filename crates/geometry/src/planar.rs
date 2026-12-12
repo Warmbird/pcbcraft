@@ -6,7 +6,7 @@
 //! Operations return a complete replacement or an error without changing either operand.
 
 use pcbcraft_units::{MAX_LENGTH_NM, NM_PER_MM};
-use solidcore::{primitive::primitive_creation::p1::offset_profile, prism::profile};
+use solidcore::prism::profile;
 use solidcore_record::{Loop2, Plane, Region2, Vec2};
 use std::sync::{Arc, OnceLock};
 
@@ -16,10 +16,12 @@ mod arrangement;
 mod bounds;
 mod bulge;
 mod clearance;
+mod corners;
 mod display;
 mod kernel;
 mod land;
 mod material_offset;
+mod opening;
 mod overlay;
 mod stroke;
 
@@ -135,7 +137,7 @@ impl Regions {
     /// Encode ephemeral worker transport for this kernel pin. This opaque representation is
     /// private to identically built worker/host modules and must never enter native files.
     pub fn worker_bytes(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(&(1_u32, WORKER_KERNEL_PIN, &self.regions)).map_err(|e| invalid(&e.to_string()))
+        serde_json::to_vec(&(2_u32, WORKER_KERNEL_PIN, &self.regions, self.assembled)).map_err(|e| invalid(&e.to_string()))
     }
 
     /// Validate ephemeral worker transport before admitting it to the geometry cache. The
@@ -144,11 +146,16 @@ impl Regions {
         if bytes.len() > 8 * 1024 * 1024 {
             return Err(invalid("planar worker payload is too large"));
         }
-        let (version, pin, regions): (u32, String, Vec<Region2>) = serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
-        if version != 1 || pin != WORKER_KERNEL_PIN {
+        let (version, pin, regions, assembled): (u32, String, Vec<Region2>, bool) =
+            serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
+        if version != 2 || pin != WORKER_KERNEL_PIN {
             return Err(invalid("incompatible planar worker payload"));
         }
-        guard("planar worker transport", || checked_assembled(regions))
+        guard("planar worker transport", || {
+            let mut value = if assembled { checked_assembled(regions)? } else { checked(regions)? };
+            value.assembled = assembled;
+            Ok(value)
+        })
     }
     /// Expand an existing physical copper core by its exact represented radius, including
     /// half-nanometre values. Repeated capsule/point vertices are collapsed before choosing
@@ -259,6 +266,11 @@ impl Regions {
     /// Number of separate regions; each can contain its own holes.
     pub fn region_count(&self) -> usize {
         self.regions.len()
+    }
+
+    /// Number of interior void loops across all material regions.
+    pub fn hole_count(&self) -> usize {
+        self.regions.iter().map(|region| region.holes.len()).sum()
     }
 
     /// Owned individual regions, retaining holes, for island filtering and connectivity.
@@ -599,6 +611,60 @@ impl Regions {
         overlay::assembled(arrangement::difference_many(self, cuts)?).ok()
     }
 
+    /// Intersect with an axis-aligned box in board nm. For a face assembled from independent
+    /// clearance cuts, omit only holes proved disjoint from the box before constructing the
+    /// local Boolean operand. Retained boundary curves are unchanged, not tessellated.
+    pub fn intersect_window(&self, [x0, y0, x1, y1]: [i64; 4]) -> Result<Self> {
+        if x0 >= x1 || y0 >= y1 {
+            return Err(invalid("planar window must have positive width and height"));
+        }
+        let window = Self::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])?;
+        if !self.assembled {
+            return self.boolean(&window, Operation::Intersection);
+        }
+        guard("planar window", || {
+            kernel::check_operand_health(self)?;
+            let envelope = window.profile_bounds()[0][0];
+            let overlaps = |profile| bounds::near(envelope, profile, BOX_RESERVE_MM);
+            let strictly_inside = |profile: bounds::Bounds| {
+                profile[0] > envelope[0] + BOX_RESERVE_MM
+                    && profile[1] > envelope[1] + BOX_RESERVE_MM
+                    && profile[2] < envelope[2] - BOX_RESERVE_MM
+                    && profile[3] < envelope[3] - BOX_RESERVE_MM
+            };
+            let guaranteed_segments: usize = self
+                .regions
+                .iter()
+                .zip(self.profile_bounds())
+                .filter(|(_, profiles)| overlaps(profiles[0]))
+                .flat_map(|(region, profiles)| {
+                    region.holes.iter().zip(&profiles[1..]).filter(|(_, profile)| strictly_inside(**profile)).map(|(hole, _)| hole.segs.len())
+                })
+                .sum();
+            if guaranteed_segments > profile::MAX_SEGMENTS {
+                return Err(GeometryError::new(
+                    ErrorCode::OperationFailed,
+                    format!(
+                        "planar window keeps at least {guaranteed_segments} interior hole segments, more than the {} one profile may hold",
+                        profile::MAX_SEGMENTS
+                    ),
+                ));
+            }
+            let regions = self
+                .regions
+                .iter()
+                .zip(self.profile_bounds())
+                .filter(|(_, profiles)| overlaps(profiles[0]))
+                .map(|(region, profiles)| Region2 {
+                    outer: region.outer.clone(),
+                    holes: region.holes.iter().zip(&profiles[1..]).filter(|(_, profile)| overlaps(**profile)).map(|(hole, _)| hole.clone()).collect(),
+                })
+                .collect();
+            let local = Self { regions, assembled: true, ..Self::default() };
+            kernel::boolean(&local, &window, Operation::Intersection)
+        })
+    }
+
     /// Unite a batch in balanced kernel rounds, converting each source region once. Holes
     /// remain attached to their own material; empty inputs produce empty material.
     pub fn union_all(inputs: &[Self]) -> Result<Self> {
@@ -621,13 +687,11 @@ impl Regions {
     /// corners. Hole boundaries move in the opposite sense to outer boundaries. A fresh kernel
     /// owns all temporary B-reps, so a failed operation cannot poison a later offset or operand.
     ///
-    /// The pinned kernel may refuse degenerate/collapsed offsets or profiles it cannot read
-    /// back. Such a refusal is `operation_failed`, not an empty-fill or successful-clearance
-    /// claim. Callers must keep that result unavailable until a complete calculation succeeds.
+    /// Complete inward collapse of a region — when erosion removes all of its material and
+    /// SolidCore proves zero trimmed offset curves remain — produces empty material for that
+    /// region. Any other kernel failure, including outward offset failures or unreadable output
+    /// profiles, is returned as `operation_failed` rather than treated as empty material.
     pub fn offset(&self, distance_nm: i64) -> Result<Self> {
-        if distance_nm.unsigned_abs() > MAX_LENGTH_NM as u64 {
-            return Err(invalid("offset exceeds the supported range"));
-        }
         self.offset_distance(distance_nm as f64)
     }
 
@@ -648,14 +712,36 @@ impl Regions {
             })
     }
 
-    /// Preserve fractional physical pad radii at the kernel boundary; authored dimensions
-    /// continue to use the public whole-nanometre offset entry point.
-    fn offset_distance(&self, distance_nm: f64) -> Result<Self> {
+    /// Same rounded offset as [`Self::offset`], allowing a computed fractional distance at
+    /// the kernel boundary. Non-finite or out-of-range distances are rejected.
+    pub fn offset_distance(&self, distance_nm: f64) -> Result<Self> {
+        self.offset_distance_checked(distance_nm, false)
+    }
+
+    /// Fractional-distance counterpart to [`Self::offset_line_arc`]: when the input consists
+    /// only of lines and circular arcs, any kernel result that introduces a free-form curve is
+    /// refused in favor of the fine-tolerance or analytic line/arc path.
+    pub fn offset_line_arc_distance(&self, distance_nm: f64) -> Result<Self> {
+        self.offset_distance_checked(distance_nm, true)
+    }
+
+    fn offset_distance_checked(&self, distance_nm: f64, preserve_line_arc: bool) -> Result<Self> {
+        if !distance_nm.is_finite() || distance_nm.abs() > MAX_LENGTH_NM as f64 {
+            return Err(invalid("offset exceeds the supported range"));
+        }
         if self.is_empty() || distance_nm == 0. {
             return Ok(self.clone());
         }
-        guard("planar offset", || {
-            let mut kernel = kernel::context();
+        let segments: usize = self.regions.iter().flat_map(Region2::loops).map(|lp| lp.segs.len()).sum();
+        if segments > profile::MAX_SEGMENTS {
+            return Err(GeometryError::new(
+                ErrorCode::OperationFailed,
+                format!("planar offset operand has {segments} boundary segments, more than the {} one profile may hold", profile::MAX_SEGMENTS),
+            ));
+        }
+        let require_line_arc = preserve_line_arc && is_line_arc_only(&self.regions);
+        let run_offset = |fine: bool| {
+            let mut kernel = if fine { kernel::fine_context() } else { kernel::context() };
             let frame = solidcore_convert::plane(&Plane::XY);
             let mut regions = Vec::new();
             // Offset each material region, then union the results: expanded islands can merge.
@@ -667,23 +753,39 @@ impl Regions {
                     .map(|seg| profile::curve_on_frame(&kernel, &frame, 0., seg))
                     .collect::<solidcore::Result<Vec<_>>>()
                     .map_err(kernel_error)?;
-                let body = offset_profile(
-                    &mut kernel,
-                    &curves,
-                    TOLERANCE_MM,
-                    distance_nm.abs() / NM_PER_MM as f64,
-                    if distance_nm < 0. { 1 } else { 2 },
-                    true,
-                    false,
-                )
-                .map_err(kernel_error)?;
-                if self.region_count() == 1 {
-                    return kernel::finish(&kernel, body);
+                if let Some(body) = kernel::offset_region(&mut kernel, &curves, distance_nm / NM_PER_MM as f64).map_err(kernel_error)? {
+                    if self.region_count() == 1 {
+                        return kernel::finish(&kernel, body);
+                    }
+                    regions.extend(kernel::read(&kernel, &body).map_err(kernel_error)?);
                 }
-                regions.extend(kernel::read(&kernel, &body).map_err(kernel_error)?);
             }
             let expanded = checked(regions)?;
             kernel::union(&mut kernel, &expanded.regions)
+        };
+        let run_kernel = |fine: bool| {
+            guard("planar offset", || run_offset(fine)).and_then(|result| {
+                if require_line_arc && !is_line_arc_only(&result.regions) {
+                    return Err(GeometryError::new(ErrorCode::OperationFailed, "planar offset introduced a free-form boundary curve"));
+                }
+                Ok(result)
+            })
+        };
+        let primary = if has_sub_zone_tol_segment(&self.regions) {
+            run_kernel(true)
+        } else {
+            run_kernel(false).or_else(|error| {
+                if error.code() != ErrorCode::OperationFailed {
+                    return Err(error);
+                }
+                run_kernel(true).map_err(|_| error)
+            })
+        };
+        primary.or_else(|error| {
+            if error.code() != ErrorCode::OperationFailed || self.assembled || segments > 1_024 {
+                return Err(error);
+            }
+            guard("planar line-arc offset", || material_offset::offset(self, distance_nm)).map_err(|_| error)
         })
     }
 
@@ -759,6 +861,26 @@ fn oriented_loop(record: &Loop2, positive: bool) -> Result<Option<Loop2>> {
 /// Round envelopes outward when moving from kernel millimetres to board nanometres.
 fn envelope_nm(b: bounds::Bounds) -> [f64; 4] {
     [(b[0] * 1e6).floor(), (b[1] * 1e6).floor(), (b[2] * 1e6).ceil(), (b[3] * 1e6).ceil()]
+}
+
+/// Default SolidCore `this_zone_tol_3d` in mm (`1e-5` mm = 10 nm) for a default model size.
+const DEFAULT_ZONE_TOL_MM: f64 = 1e-5;
+
+/// True when every boundary segment is a line or circular arc.
+fn is_line_arc_only(regions: &[Region2]) -> bool {
+    use solidcore_record::Seg2;
+    regions.iter().flat_map(Region2::loops).flat_map(|lp| &lp.segs).all(|seg| matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. }))
+}
+
+/// True when any boundary segment is shorter than SolidCore's default 10 nm zone tolerance,
+/// such as an eroded core awaiting regrowth.
+fn has_sub_zone_tol_segment(regions: &[Region2]) -> bool {
+    use solidcore_record::Seg2;
+    regions.iter().flat_map(Region2::loops).flat_map(|lp| &lp.segs).any(|seg| match *seg {
+        Seg2::Line { a, b } => (b.x - a.x).hypot(b.y - a.y) < DEFAULT_ZONE_TOL_MM,
+        Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs() < DEFAULT_ZONE_TOL_MM,
+        _ => false,
+    })
 }
 
 /// Check the complete kernel result before publication; no output bypasses the kernel's

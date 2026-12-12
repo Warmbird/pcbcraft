@@ -171,6 +171,19 @@ electrical authority. An explicitly net-assigned via connects wherever its land
 touches retained fill on a layer it spans. Advanced pour and thermal policies are
 tracked in [#304](https://github.com/tangency-labs/pcbcraft/issues/304).
 
+DRC also checks each retained fill island for convex copper corners below 30°
+(`zone_acute_angle`) and for narrow islands, necks, webs or slivers narrower than
+the zone's minimum width when set, or otherwise the board's minimum track width
+(`zone_sliver`). Ordinary rounded corner caps at non-acute corners (including
+chamfered corners and round-clearance intersections) are ignored, while acute tips,
+narrow bridges, short stubs, tapered fingers and thin webs are reported at their
+analytic locations. If an angle or width check cannot complete on a retained island,
+DRC reports `zone_shape_check_unavailable` rather than silently passing. Dense
+islands that exceed the whole-island profile cap fall back to resumable windowed
+opening and seam merging; native DRC workers advance zone diagnostics within the
+caller's step budget, publish stage progress and check cooperative cancellation
+between kernel calls without leaking partial findings.
+
 Walkaround and track shove check authored copper and mechanical openings. After
 a route commits, fill is recomputed for the new tracks and any displaced copper.
 A shove or drag keeps a via that touches retained fill of its own net in place;

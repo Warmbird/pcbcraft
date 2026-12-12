@@ -126,8 +126,14 @@ impl Work for CheckJob {
     fn step(&mut self, budget: usize) -> bool {
         self.step(budget)
     }
+    fn step_reporting(&mut self, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
+        self.step_reporting(budget, report)
+    }
     fn take_output(&mut self) -> Result<Option<Report>, String> {
         Ok(self.take_report())
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
     }
 }
 impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
@@ -242,7 +248,7 @@ struct Pending<J: Work> {
 pub(crate) struct Queue<J: Work = CheckJob> {
     active: Option<Running<J>>,
     pending: Option<Pending<J>>,
-    #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     use_native: bool,
     pub replaced: u64,
     pub canceled: u64,
@@ -253,7 +259,7 @@ impl<J: Work> Default for Queue<J> {
         Self {
             active: None,
             pending: None,
-            #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+            #[cfg(all(test, not(target_arch = "wasm32")))]
             use_native: false,
             replaced: 0,
             canceled: 0,
@@ -269,12 +275,12 @@ impl<J: Work> std::fmt::Debug for Queue<J> {
 }
 impl<J: Work> Queue<J> {
     /// Run queued work on the desktop background worker thread during native tests.
-    #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub fn enable_native_worker(&mut self) {
         self.use_native = true;
     }
     fn start_request(&self, pending: Pending<J>) -> Running<J> {
-        #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+        #[cfg(all(test, not(target_arch = "wasm32")))]
         {
             if self.use_native {
                 Running::Native(Box::new(native::Running::start_at(pending.request, pending.queued_at)))
@@ -282,7 +288,7 @@ impl<J: Work> Queue<J> {
                 Running::Incremental(Box::new(incremental::Running::start_at(pending.request, pending.queued_at)))
             }
         }
-        #[cfg(all(not(target_arch = "wasm32"), not(all(test, feature = "performance-harness"))))]
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
         {
             Running::start_at(pending.request, pending.queued_at)
         }
@@ -357,17 +363,17 @@ impl<J: Work<Source = CheckSource>> Queue<J> {
         self.source().is_some_and(|s| Some(s.target()) == target && s.is_current(session))
     }
 }
-#[cfg(any(target_arch = "wasm32", all(test, not(feature = "performance-harness"))))]
+#[cfg(target_arch = "wasm32")]
 use incremental::Running;
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 use native::Running;
 
-#[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 enum Running<J: Work> {
     Incremental(Box<incremental::Running<J>>),
     Native(Box<native::Running<J>>),
 }
-#[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl<J: Work> Running<J> {
     /// Returns the selected backend's captured source, or `None` after the incremental request is consumed.
     fn source(&self) -> Option<&J::Source> {
@@ -583,10 +589,10 @@ mod native {
     #[cfg(test)]
     pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
     pub(super) static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
-    struct WorkerSlot;
+    pub(super) struct WorkerSlot;
     impl WorkerSlot {
         /// Refuse excess work immediately rather than allocating another worker thread.
-        fn acquire() -> Option<Self> {
+        pub(super) fn acquire() -> Option<Self> {
             let mut active = ACTIVE_WORKERS.load(Ordering::Acquire);
             loop {
                 if active >= 2 {
@@ -642,7 +648,7 @@ mod native {
                 let report = {
                     let _slot = slot;
                     loop {
-                        if stop.load(Ordering::Relaxed) {
+                        if stop.load(Ordering::Acquire) {
                             break Ok(None);
                         }
                         let done = request.job.step_reporting(256, &mut |progress| {
@@ -650,6 +656,9 @@ mod native {
                                 *p = progress;
                             }
                         });
+                        if stop.load(Ordering::Acquire) {
+                            break Ok(None);
+                        }
                         if done {
                             break request.job.take_output();
                         }
@@ -675,7 +684,7 @@ mod native {
         }
         /// Signal cooperative cancellation without waiting for the current batch.
         pub fn cancel(&mut self) {
-            self.cancel.store(true, Ordering::Relaxed);
+            self.cancel.store(true, Ordering::Release);
         }
         /// Copy the latest progress when available; never block the caller.
         pub fn progress(&self) -> Option<CheckProgress> {
@@ -1241,3 +1250,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "zone_cancel_tests.rs"]
+mod zone_cancel_tests;

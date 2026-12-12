@@ -21,7 +21,10 @@ mod arcs;
 mod cache;
 pub(in crate::board) mod coverage;
 mod cuts;
+mod diagnostics;
 pub(crate) mod inspect;
+mod manufacturability;
+mod opening;
 pub(crate) mod reference;
 mod templates;
 pub mod worker;
@@ -29,6 +32,7 @@ pub(super) use cache::CheckerFill;
 pub use cache::FillJob;
 pub(crate) use cache::{Cache, CapturedZoneFill, Observation as FillObservation, SlotStamp};
 use cuts::{Cuts, near};
+pub(in crate::board) use diagnostics::Diagnostics;
 use templates::{Keepout, Memo, Thermal};
 
 /// Subtract display openings with the same local grouping used by copper fill. Only
@@ -51,6 +55,8 @@ pub const INSPECT_FILL: &str = "pcb.inspect_zone_fill";
 /// spoke does not isolate the pad. A pad reached by at least one but fewer spokes is still
 /// joined by its copper, and is reported as a finding.
 pub const MIN_THERMAL_SPOKES: usize = 2;
+/// Maximum quadtree depth for windowed opening fallback on islands that exceed the whole-profile cap.
+const NECK_WINDOW_DEPTH: u32 = 8;
 
 /// Typed fill diagnostics retain their meaning independently of human-readable messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -62,6 +68,12 @@ pub enum ProblemKind {
     BoardEdge,
     /// A thermal-relief pad reaches the fill with fewer than [`MIN_THERMAL_SPOKES`] spokes.
     ThermalSpokes,
+    /// Retained copper has a convex corner sharper than the fill-angle policy.
+    AcuteAngle,
+    /// Retained copper has a thin island, neck, web or sliver narrower than the checked width.
+    Sliver,
+    /// Retained fill geometry prevented a complete angle or width diagnostic.
+    ShapeCheckUnavailable,
     /// Retained fill that fabrication export cannot write as Gerber regions, such as edges
     /// closer than the §4.14.2 processing tolerance allows; located at the offending feature.
     Fabrication,
@@ -529,14 +541,24 @@ const OPENING_RETRIES: i64 = 3;
 /// # Errors
 /// Returns cancellation, or the kernel's refusal when every retry of an island also fails; no
 /// partially opened material is returned.
+/// The largest whole-nanometre opening radius that leaves a feature exactly `width_nm` wide
+/// a core at least 2 nm wide: the kernel drops a 1 nm core without an error, which would
+/// remove an exact-width island at an odd width. At an odd width, copper 1 nm narrower is
+/// kept too. Shared by minimum-width cleanup and copper width diagnostics so cleaned corners
+/// do not trigger false-positive slivers.
+pub(super) fn opening_radius_nm(width_nm: i64) -> i64 {
+    ((width_nm - 2) / 2).max(0)
+}
+
+fn rect([x0, y0, x1, y1]: [i64; 4]) -> Result<Regions, String> {
+    Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).map_err(|e| e.to_string())
+}
+
 fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool>) -> Result<(Vec<Regions>, Vec<RemovedIsland>), String> {
     if width_nm == 0 {
         return Ok((material.islands().collect(), Vec::new()));
     }
-    // The largest whole-nanometre radius that leaves a feature exactly `width_nm` wide a core
-    // at least 2 nm wide: the kernel drops a 1 nm core without an error, which would remove an
-    // exact-width island at an odd width. At an odd width, copper 1 nm narrower is kept too.
-    let radius = ((width_nm - 2) / 2).max(0);
+    let radius = opening_radius_nm(width_nm);
     let mut kept = Vec::new();
     let mut removed = Vec::new();
     for island in material.islands() {
@@ -784,35 +806,17 @@ pub(super) fn diagnostics(view: BoardView<'_>, geometry: &BoardGeometry, rules: 
     diagnostics_with_fill(view, geometry, rules).1
 }
 
-/// Either dilation direction establishes the same pair clearance. Fall back
-/// to offsetting the other member when a concave clipped loop cannot be offset.
-fn tighter_zone_violation(a: &Regions, b: &Regions, clearance_nm: i64) -> Result<bool, String> {
-    if let (Some(x), Some(y)) = (a.bounds_nm(), b.bounds_nm())
-        && !near(x, y, clearance_nm as f64 + cuts::BOUND_RESERVE_NM)
-    {
-        return Ok(false);
-    }
-    let intersects = |within: &Regions, offsetting: &Regions| {
-        let grown = offsetting.offset(clearance_nm).map_err(|e| format!("Could not expand a plane for clearance checking: {e}"))?;
-        clip(within, &grown, Operation::Intersection)
-            .map(|overlap| !overlap.is_empty())
-            .map_err(|e| format!("Could not compare the expanded planes: {e}"))
-    };
-    intersects(b, a).or_else(|first| intersects(a, b).map_err(|second| format!("{first} / {second}")))
-}
-
 /// Keep analytic findings and the corresponding physical connectivity in one captured result.
 /// A failed fill yields an unavailable-zone finding and no conductive fallback material. Each
-/// retained island also goes through fabrication's Gerber contour conversion in the placement
-/// origin's frame; an island export would refuse becomes a [`ProblemKind::Fabrication`]
-/// finding at the offending feature or the centre of the island's bounds.
+/// retained island also goes through shape checks (acute angles and narrow necks/slivers) and
+/// fabrication's Gerber contour conversion in the placement origin's frame.
 pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values) -> (Option<Arc<Fill>>, Vec<Problem>) {
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
     }
     match view.fill_for_check() {
         Ok(fill) => {
-            let problems = diagnostics_for_fill(view, geometry, rules, &fill);
+            let problems = diagnostics_for_fill(view, geometry, rules, Arc::clone(&fill));
             (Some(fill), problems)
         }
         Err(message) => (None, unavailable(view, message)),
@@ -821,94 +825,14 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
 
 /// Check the fill already captured by the caller. This never reads, claims or populates a
 /// live fill slot, and it keeps a diagnostic failure distinct from absent conductive copper.
-pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: &Fill) -> Vec<Problem> {
+pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: Arc<Fill>) -> Vec<Problem> {
     let inspect = || -> Result<Vec<Problem>, String> {
-        let mut problems = fill.problems.clone();
-        // A successful, source-matched pour has already applied the authoring clearance
-        // and edge inset, including the numerical reserve. Repeat the geometric checks only
-        // where a request asks for more than the corresponding cuts guaranteed.
-        let authored_rules = view.effective_rules().values;
-        let objects = if rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
-        let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
-            .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
-            .transpose()?;
-        // Fabrication writes pours in the placement origin's frame unless an output setup names
-        // another origin; rounding to the file's 1 nm grid differs between frames only at
-        // half-nanometre ties.
-        let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
-        for (index, zone) in fill.zones.iter().enumerate() {
-            let authored = view.zones().iter().find(|z| z.id == zone.id && z.on_layer(zone.layer)).ok_or("Missing authored fill zone")?;
-            for island in &zone.islands {
-                if let Some(inset) = &inset
-                    && !clip(&island.region, inset, Operation::Difference)?.is_empty()
-                {
-                    problems.push(Problem {
-                        kind: ProblemKind::BoardEdge,
-                        zone: zone.id,
-                        message: layer_message(view, authored, zone.layer, "Filled copper violates the board-edge clearance.".into()),
-                        at: authored.points[0],
-                        items: Vec::new(),
-                    });
-                }
-                // Check in the same deterministic priority order used to build the cuts.
-                // Expanding the earlier plane also avoids offsetting a more complex low-priority
-                // island that was already carved around that plane.
-                for other in fill.zones.iter().skip(index + 1).filter(|other| other.net != zone.net && other.layer == zone.layer) {
-                    let guaranteed = zone.clearance_nm.max(other.clearance_nm);
-                    if rules.clearance_nm <= guaranteed - CLEARANCE_RESERVE_NM {
-                        continue;
-                    }
-                    for foreign in &other.islands {
-                        if tighter_zone_violation(&island.region, &foreign.region, rules.clearance_nm)? {
-                            problems.push(Problem {
-                                kind: ProblemKind::Clearance,
-                                zone: zone.id,
-                                message: layer_message(view, authored, zone.layer, "Filled copper violates another zone's clearance.".into()),
-                                at: authored.points[0],
-                                items: vec![other.id.to_string()],
-                            });
-                        }
-                    }
-                }
-                // Check the same island conversion export uses in this frame.
-                if let Err(refusal) = super::fabrication::check_pour_island(&island.region, frame) {
-                    problems.push(Problem {
-                        kind: ProblemKind::Fabrication,
-                        zone: zone.id,
-                        message: layer_message(
-                            view,
-                            authored,
-                            zone.layer,
-                            format!(
-                                "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
-                                refusal.location(),
-                                refusal.reason
-                            ),
-                        ),
-                        at: refusal.at,
-                        items: Vec::new(),
-                    });
-                }
-                let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
-                for other in objects.iter().filter(|o| o.net != Some(zone.net) && o.object.layers.contains(&zone.layer)) {
-                    let guaranteed = other.clearance_nm.max(zone.clearance_nm - CLEARANCE_RESERVE_NM);
-                    if rules.clearance_nm > guaranteed
-                        && near(bounds, other.object.contour.bounds(), rules.clearance_nm as f64 + cuts::BOUND_RESERVE_NM)
-                        && intersects_copper(&island.region, &other.object.contour, rules.clearance_nm)
-                            .map_err(|e| format!("Could not check clearance to {}: {e}", other.object.name))?
-                    {
-                        problems.push(Problem {
-                            kind: ProblemKind::Clearance,
-                            zone: zone.id,
-                            message: layer_message(view, authored, zone.layer, "Filled copper violates another net's clearance.".into()),
-                            at: other.object.at,
-                            items: vec![other.object.name.clone()],
-                        });
-                    }
-                }
+        let mut walk = Diagnostics::new(view, geometry, rules, fill)?;
+        loop {
+            if let Some(problems) = walk.step(view, None)? {
+                return Ok(problems);
             }
         }
-        Ok(problems)
     };
     inspect().unwrap_or_else(|message| unavailable(view, message))
 }

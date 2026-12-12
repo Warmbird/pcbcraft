@@ -110,6 +110,9 @@ fn label(kind: Kind) -> &'static str {
         Kind::ZoneDisconnected => "Disconnected zone island",
         Kind::ThermalSpokes => "Too few thermal spokes",
         Kind::ZoneFillUnavailable => "Zone fill unavailable",
+        Kind::ZoneAcuteAngle => "Acute zone angle",
+        Kind::ZoneSliver => "Narrow zone copper",
+        Kind::ZoneShapeCheckUnavailable => "Zone shape check incomplete",
         Kind::ZoneFabrication => "Zone fill not writable to Gerber",
         Kind::NetClassConflict => "Conflicting net-class rules",
         Kind::ViaNetUnresolved => "Unresolved via net",
@@ -421,8 +424,10 @@ impl Drc {
             if self.waiting {
                 if let Some(progress) = self.queue.progress() {
                     ui.label(progress.stage);
-                    let fraction = progress.completed as f32 / progress.total.max(1) as f32;
-                    pcbcraft_chrome::controls::progress(ui, "drc", fraction);
+                    if progress.total != 0 {
+                        let fraction = progress.completed as f32 / progress.total as f32;
+                        pcbcraft_chrome::controls::progress(ui, "drc", fraction);
+                    }
                 }
             } else if let Some(notice) = &self.notice {
                 ui.label(shell::dim(notice));
