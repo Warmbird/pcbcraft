@@ -5,10 +5,10 @@ use crate::{Dialog, PcbApp, ViewInput, editor_view::DocumentTarget};
 use pcbcraft_chrome::{automation, controls, properties, rule_form as form, shell, units};
 use pcbcraft_engine::{
     Project,
-    board::view::BoardTarget,
-    net_classes::{self, ContributionStatus, Definition, Property, Resolution, Rules, Source},
     board::materials::MaterialGroup,
+    board::view::BoardTarget,
     creepage::{self, InsulationType, OvervoltageCategory, PollutionDegree},
+    net_classes::{self, ContributionStatus, Definition, Property, Resolution, Rules, Source},
     nets::{Anchor, ClassBinding, ClassTarget, intent},
 };
 use serde_json::{Value, json};
@@ -815,14 +815,7 @@ fn class_label(project: &Project, class: &Definition) -> String {
 /// Author and inspect one pairwise net-class insulation requirement through `creepage`.
 /// Optional fields stay explicitly missing when omitted, and status always marks the
 /// declaration as target-only and unverified.
-fn insulation_page(
-    ui: &mut egui::Ui,
-    edit: &mut Edit,
-    dirty: bool,
-    pick_a: &mut Option<Uuid>,
-    pick_b: &mut Option<Uuid>,
-    scope: &str,
-) -> bool {
+fn insulation_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_a: &mut Option<Uuid>, pick_b: &mut Option<Uuid>, scope: &str) -> bool {
     let classes = &edit.project.net_classes().definitions;
     if classes.len() < 2 {
         ui.label(shell::dim("Create at least two net classes to declare pairwise insulation requirements."));
@@ -867,12 +860,8 @@ fn insulation_page(
         form::section(ui, "Declared pairs", |ui| {
             ui.add_enabled_ui(!dirty, |ui| {
                 for req in edit.project.insulation_requirements() {
-                    let label = format!(
-                        "{} ↔ {} · {}",
-                        name_of(Some(req.class_a), "Unknown"),
-                        name_of(Some(req.class_b), "Unknown"),
-                        req.insulation.label()
-                    );
+                    let label =
+                        format!("{} ↔ {} · {}", name_of(Some(req.class_a), "Unknown"), name_of(Some(req.class_b), "Unknown"), req.insulation.label());
                     let selected = edit.insulation.as_ref().is_some_and(|d| d.class_a == req.class_a && d.class_b == req.class_b);
                     let button = ui.selectable_label(selected, &label);
                     automation::publish(ui, &button, format!("{scope}:pair:{}:{}", req.class_a, req.class_b));
@@ -974,9 +963,7 @@ fn insulation_page(
         let scope_text = "Target only (declaration)";
         properties::field(ui, "Scope", |ui| ui.label(shell::dim(scope_text)).accessible_name(format!("Insulation scope: {scope_text}")));
         let verification = "Unverified: no clearance, creepage or standard table check runs yet";
-        properties::field(ui, "Checked", |ui| {
-            ui.label(shell::dim(verification)).accessible_name(format!("Insulation verification: {verification}"))
-        });
+        properties::field(ui, "Checked", |ui| ui.label(shell::dim(verification)).accessible_name(format!("Insulation verification: {verification}")));
         let provenance = &draft.report["provenance"];
         let prov_label = |key: &str| match provenance[key].as_str() {
             Some("declared") => "Declared",

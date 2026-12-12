@@ -1,9 +1,7 @@
 use super::*;
 use crate::{
     CommandError, Session, net_classes,
-    persistence::{
-        CURRENT_PROJECT_FORMAT, ENTRY_POINT, INSULATION_PROJECT_FORMAT, decode_documents, decode_packed, encode_documents, encode_packed,
-    },
+    persistence::{CURRENT_PROJECT_FORMAT, ENTRY_POINT, INSULATION_PROJECT_FORMAT, decode_documents, decode_packed, encode_documents, encode_packed},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -15,18 +13,9 @@ fn apply(session: &mut Session, command: &str, mut args: Value) -> Value {
 }
 
 fn create_class(session: &mut Session, name: &str) -> Uuid {
-    let before: std::collections::BTreeSet<Uuid> =
-        session.project().unwrap().net_classes().definitions.iter().map(|c| c.id).collect();
+    let before: std::collections::BTreeSet<Uuid> = session.project().unwrap().net_classes().definitions.iter().map(|c| c.id).collect();
     apply(session, net_classes::CREATE, json!({"name": name, "rules": {}}));
-    session
-        .project()
-        .unwrap()
-        .net_classes()
-        .definitions
-        .iter()
-        .find(|c| !before.contains(&c.id))
-        .unwrap()
-        .id
+    session.project().unwrap().net_classes().definitions.iter().find(|c| !before.contains(&c.id)).unwrap().id
 }
 
 fn parse_doc(docs: &crate::persistence::Documents, path: &str) -> Value {
@@ -55,9 +44,7 @@ fn pairwise_insulation_set_inspect_clear_dry_run_and_undo() {
     assert!(lo < hi);
 
     // Undeclared pair inspects as null requirement with every field provenance missing.
-    let empty = session
-        .execute(INSPECT_REQUIREMENTS, &json!({"class_a": mains_l2, "class_b": mains_l1}))
-        .unwrap();
+    let empty = session.execute(INSPECT_REQUIREMENTS, &json!({"class_a": mains_l2, "class_b": mains_l1})).unwrap();
     assert_eq!(empty["scope"], "target_only");
     assert_eq!(empty["verification"], "unverified");
     assert_eq!(empty["pair"]["class_a"], json!(lo));
@@ -143,10 +130,7 @@ fn pairwise_insulation_set_inspect_clear_dry_run_and_undo() {
     assert_eq!(fwd["requirement"]["material_group"], "IIIb");
     assert_eq!(fwd["requirement"]["overvoltage_category"], "III");
     assert_eq!(fwd["requirement"]["provenance"], preview["provenance"]);
-    assert_eq!(
-        fwd["requirement"]["status"],
-        json!({"source": "authored_on_class_pair", "scope": "target_only", "verification": "unverified"})
-    );
+    assert_eq!(fwd["requirement"]["status"], json!({"source": "authored_on_class_pair", "scope": "target_only", "verification": "unverified"}));
 
     // Unchanged repeat is a no-op.
     let after_set = session.snapshot().unwrap();
@@ -278,18 +262,11 @@ fn net_class_lifecycle_guards_referenced_insulation_requirements() {
     let b = create_class(&mut session, "MAINS_L2");
     let c = create_class(&mut session, "AUX");
 
-    apply(
-        &mut session,
-        SET_REQUIREMENT,
-        json!({"class_a": a, "class_b": b, "requirement": {"insulation": "double", "pollution_degree": 3}}),
-    );
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a": a, "class_b": b, "requirement": {"insulation": "double", "pollution_degree": 3}}));
 
     // Removing either referenced class is refused (both plain remove and rebind).
     let rev = session.revision();
-    assert!(matches!(
-        session.apply(net_classes::REMOVE, &json!({"class": a, "expected_revision": rev})),
-        Err(CommandError::InvalidParams(_))
-    ));
+    assert!(matches!(session.apply(net_classes::REMOVE, &json!({"class": a, "expected_revision": rev})), Err(CommandError::InvalidParams(_))));
     assert!(matches!(
         session.apply(net_classes::REMOVE, &json!({"class": b, "rebind": c, "expected_revision": rev})),
         Err(CommandError::InvalidParams(_))

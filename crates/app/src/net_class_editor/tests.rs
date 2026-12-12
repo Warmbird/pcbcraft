@@ -778,10 +778,7 @@ fn insulation_requirements_page_authors_inspects_and_round_trips() {
     let mut canonical = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
     use pcbcraft_mcp::Backend;
     let mcp_report = canonical
-        .call(
-            "engine.execute",
-            json!({"command": creepage::INSPECT_REQUIREMENTS, "inspect": false, "params": {"class_a": l1, "class_b": l2}}),
-        )
+        .call("engine.execute", json!({"command": creepage::INSPECT_REQUIREMENTS, "inspect": false, "params": {"class_a": l1, "class_b": l2}}))
         .unwrap();
     assert_eq!(mcp_report["requirement"], full["requirement"]);
     assert_eq!(mcp_report["provenance"], full["provenance"]);

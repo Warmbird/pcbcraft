@@ -272,9 +272,7 @@ fn present_pollution_degree<'de, D: serde::Deserializer<'de>>(deserializer: D) -
 
 /// Decode an optional command string enum: `null` means missing, strings must match the enum.
 fn optional_string_enum<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
-    Option::<String>::deserialize(deserializer)?
-        .map(|value| T::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(value)))
-        .transpose()
+    Option::<String>::deserialize(deserializer)?.map(|value| T::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(value))).transpose()
 }
 
 /// Decode an optional command record: null means clear, and any other value must be a named object.
@@ -289,9 +287,7 @@ fn named_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserial
 }
 
 /// Decode stored `insulation_requirements` in `project.json`: refuses null and positional arrays.
-pub(crate) fn stored_requirements<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<InsulationRequirement>>, D::Error> {
+pub(crate) fn stored_requirements<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<InsulationRequirement>>, D::Error> {
     named_rows(deserializer).map(Some)
 }
 
@@ -349,10 +345,7 @@ struct RequirementInput {
 
 impl RequirementInput {
     fn is_empty(&self) -> bool {
-        self.insulation.is_none()
-            && self.pollution_degree.is_none()
-            && self.material_group.is_none()
-            && self.overvoltage_category.is_none()
+        self.insulation.is_none() && self.pollution_degree.is_none() && self.material_group.is_none() && self.overvoltage_category.is_none()
     }
 }
 
@@ -430,7 +423,8 @@ impl Project {
         let (a, b) = canonical_pair(class_a, class_b)?;
         let def_a = self.net_classes.get(a).ok_or_else(|| CommandError::NotFound(format!("Unknown net class {a}.")))?;
         let def_b = self.net_classes.get(b).ok_or_else(|| CommandError::NotFound(format!("Unknown net class {b}.")))?;
-        let found = self.insulation_requirements.binary_search_by_key(&(a, b), InsulationRequirement::pair).ok().map(|i| &self.insulation_requirements[i]);
+        let found =
+            self.insulation_requirements.binary_search_by_key(&(a, b), InsulationRequirement::pair).ok().map(|i| &self.insulation_requirements[i]);
         let requirement = found.map(|req| req.inspect(&self.net_classes));
         let provenance = found.map_or(RequirementProvenance::MISSING, InsulationRequirement::provenance);
         let requirements = requirement.iter().cloned().collect::<Vec<_>>();
@@ -473,9 +467,7 @@ impl Session {
             Some(input) if input.is_empty() => None,
             Some(input) => {
                 let Some(insulation) = input.insulation else {
-                    return Err(CommandError::InvalidParams(
-                        "Insulation type is required when declaring a pairwise insulation requirement.".into(),
-                    ));
+                    return Err(CommandError::InvalidParams("Insulation type is required when declaring a pairwise insulation requirement.".into()));
                 };
                 Some(InsulationRequirement {
                     class_a: a,
@@ -500,30 +492,22 @@ impl Session {
                 }
                 (Err(index), Some(req)) => {
                     if next.len() >= MAX_REQUIREMENTS {
-                        return Err(CommandError::CapExceeded(format!(
-                            "At most {MAX_REQUIREMENTS} pairwise insulation requirements are supported."
-                        )));
+                        return Err(CommandError::CapExceeded(format!("At most {MAX_REQUIREMENTS} pairwise insulation requirements are supported.")));
                     }
                     next.insert(index, req.clone());
                 }
                 (Err(_), None) => {}
             }
             validate_stored(&next, &original.net_classes).map_err(CommandError::InvalidParams)?;
-            let mut candidate = if original.layout.is_none() {
-                original.with_board_folders(".").map_err(CommandError::InvalidParams)?
-            } else {
-                original.clone()
-            };
+            let mut candidate =
+                if original.layout.is_none() { original.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { original.clone() };
             if !candidate.has_sheet_occurrences() {
                 candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
             }
             candidate.insulation_requirements = Arc::new(next);
             Some(candidate)
         };
-        Ok((
-            request,
-            PreparedSet { pair: (a, b), names: (def_a.name.clone(), def_b.name.clone()), target, candidate },
-        ))
+        Ok((request, PreparedSet { pair: (a, b), names: (def_a.name.clone(), def_b.name.clone()), target, candidate }))
     }
 
     /// Execute `creepage.set_requirement` for `apply` (mutating unless dry_run or unchanged).
@@ -581,12 +565,8 @@ impl Session {
                 if project.net_classes.get(class).is_none() {
                     return Err(CommandError::NotFound(format!("Unknown net class {class}.")));
                 }
-                let rows: Vec<Value> = project
-                    .insulation_requirements
-                    .iter()
-                    .filter(|req| req.references(class))
-                    .map(|req| req.inspect(&project.net_classes))
-                    .collect();
+                let rows: Vec<Value> =
+                    project.insulation_requirements.iter().filter(|req| req.references(class)).map(|req| req.inspect(&project.net_classes)).collect();
                 Ok(json!({
                     "revision": self.revision(),
                     "project": project.id(),
@@ -601,9 +581,7 @@ impl Session {
                 report["revision"] = json!(self.revision());
                 Ok(report)
             }
-            _ => Err(CommandError::InvalidParams(
-                "Supply no filter, `class`, or both `class_a` and `class_b`.".into(),
-            )),
+            _ => Err(CommandError::InvalidParams("Supply no filter, `class`, or both `class_a` and `class_b`.".into())),
         }
     }
 }

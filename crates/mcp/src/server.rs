@@ -85,10 +85,7 @@ fn has_raw_intent_edit(message: &Value) -> bool {
     message.get("id").is_some()
         && message["method"] == "tools/call"
         && params["name"] == "execute"
-        && matches!(
-            params["arguments"]["command"].as_str(),
-            Some(pcbcraft_engine::nets::intent::SET | pcbcraft_engine::creepage::SET_REQUIREMENT)
-        )
+        && matches!(params["arguments"]["command"].as_str(), Some(pcbcraft_engine::nets::intent::SET | pcbcraft_engine::creepage::SET_REQUIREMENT))
         && params["arguments"]["params"].is_object()
 }
 

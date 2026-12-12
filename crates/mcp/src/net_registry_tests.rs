@@ -1616,10 +1616,7 @@ fn pairwise_insulation_requirements_mcp_round_trip_provenance_and_wire_guard() {
 
     // Both hosts discover the shared creepage commands.
     for id in [creepage::SET_REQUIREMENT, creepage::INSPECT_REQUIREMENTS] {
-        let catalogs = [
-            headless.call("engine.commands", json!({})).unwrap(),
-            call_editor(&mut live, &json!({"method": "engine.commands"})).unwrap(),
-        ];
+        let catalogs = [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method": "engine.commands"})).unwrap()];
         assert!(catalogs.iter().all(|c| c.as_array().unwrap().iter().any(|cmd| cmd["id"] == id)));
     }
 
@@ -1627,17 +1624,9 @@ fn pairwise_insulation_requirements_mcp_round_trip_provenance_and_wire_guard() {
     let create = |host: &mut Headless, name: &str| -> String {
         let rev = host.call("project.inspect", json!({})).unwrap()["revision"].clone();
         let out = host
-            .call(
-                "engine.execute",
-                json!({"command": net_classes::CREATE, "params": {"name": name, "rules": {}, "expected_revision": rev}}),
-            )
+            .call("engine.execute", json!({"command": net_classes::CREATE, "params": {"name": name, "rules": {}, "expected_revision": rev}}))
             .unwrap();
-        out["project"]["net_classes"]["definitions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|def| def["name"] == name)
-            .unwrap()["id"]
+        out["project"]["net_classes"]["definitions"].as_array().unwrap().iter().find(|def| def["name"] == name).unwrap()["id"]
             .as_str()
             .unwrap()
             .to_owned()
