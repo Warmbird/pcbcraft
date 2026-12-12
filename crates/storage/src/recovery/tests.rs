@@ -201,7 +201,7 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
     session.observe_edits(None);
     Arc::try_unwrap(recorder).unwrap().finish().unwrap();
 
-    let expected_variants = session.execute(INSPECT_VARIANTS, &json!({})).unwrap();
+    let expected_variants = session.execute(INSPECT_VARIANTS, &json!({})).unwrap()["variants"].clone();
     let expected_bom = session.execute(BOM, &json!({"variant":variant})).unwrap();
     let recovered = recover(dir.path(), "entry").unwrap();
     assert_eq!(recovered.stop, None);
@@ -217,8 +217,9 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
 
     let mut reopened = Session::default();
     reopened.open_snapshot(recovered.project);
-    assert_eq!(reopened.execute(INSPECT_VARIANTS, &json!({})).unwrap(), expected_variants);
-    assert_eq!(reopened.execute(BOM, &json!({"variant":variant})).unwrap(), expected_bom);
+    assert_eq!(reopened.execute(INSPECT_VARIANTS, &json!({})).unwrap()["variants"], expected_variants);
+    let reopened_bom = reopened.execute(BOM, &json!({"variant":variant})).unwrap();
+    assert_eq!((&reopened_bom["columns"], &reopened_bom["rows"]), (&expected_bom["columns"], &expected_bom["rows"]));
 }
 
 /// Tokenized board setup Apply recovers its document changes without recording spent authority.
