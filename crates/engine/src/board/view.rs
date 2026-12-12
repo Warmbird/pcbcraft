@@ -701,8 +701,7 @@ impl<'a> BoardView<'a> {
         footprint: &'a super::Footprint,
         accepted: Option<&BTreeMap<(u64, &'a str), usize>>,
     ) -> Option<FootprintView<'a>> {
-        let accepted =
-            self.project.board.baseline.as_deref().zip(accepted).map(|(baseline, index)| (baseline, AcceptedTerminals::Borrowed(index)));
+        let accepted = self.project.board.baseline.as_deref().zip(accepted).map(|(baseline, index)| (baseline, AcceptedTerminals::Borrowed(index)));
         self.resolve_with(std::iter::once(footprint), accepted, ProjectionArtwork::All).next()
     }
 

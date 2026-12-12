@@ -105,6 +105,7 @@ from each pad to its net's inner-layer zone in one undo step. `execute` returns
 and `track_ids` once applied) and `refused` rows with a `reason`, even with
 project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
 [Fan out pads to planes](../pcb/fanout.md#fan-out-pads-to-planes).
+
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
 representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
