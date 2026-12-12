@@ -168,7 +168,8 @@ impl Variant {
     pub(crate) fn encode(&self) -> Result<Vec<u8>, String> {
         let text = |value: &str| serde_json::to_string(value).map_err(|error| error.to_string());
         let format = if self.has_entries() { ENTRIES_FORMAT } else { FORMAT };
-        let mut bytes = format!("{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n  \"population\": [", self.id, text(&self.name)?);
+        let mut bytes =
+            format!("{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n  \"population\": [", self.id, text(&self.name)?);
         let lines = |bytes: &mut String, lines: Vec<String>| {
             for (index, line) in lines.iter().enumerate() {
                 bytes.push_str(if index == 0 { "\n    " } else { ",\n    " });

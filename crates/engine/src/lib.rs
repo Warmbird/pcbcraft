@@ -8683,10 +8683,9 @@ impl Session {
         let before =
             persistence::encode_documents(self.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
                 .map_err(CommandError::InvalidParams)?;
-        let after = persistence::encode_documents(
-            candidate.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?,
-        )
-        .map_err(CommandError::InvalidParams)?;
+        let after =
+            persistence::encode_documents(candidate.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
+                .map_err(CommandError::InvalidParams)?;
         let paths: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
         let mut changes = Vec::new();
         for path in paths {
