@@ -5,7 +5,7 @@ use crate::board::{
     arc::geometry::ArcGeometry,
     clearance::index::Tree,
     definition::GraphicPurpose,
-    drawing::DrawingArc,
+    drawing::{Drawing, DrawingArc},
     fabrication::{DEFAULT_SILK_NM, OUTLINE_NM, aperture_copper_faces},
     geometry::ArcEdge,
     setup::{Layer, LayerPurpose, Side},
@@ -14,9 +14,10 @@ use crate::board::{
 use std::{collections::BTreeSet, sync::Arc, vec::IntoIter};
 use uuid::Uuid;
 
-struct Shape {
-    item: Arc<str>,
-    contour: Contour,
+/// One plotted solder-mask opening contour on a single board face.
+pub(super) struct Shape {
+    pub(super) item: Arc<str>,
+    pub(super) contour: Contour,
 }
 
 struct Ink {
@@ -25,14 +26,107 @@ struct Ink {
     strokes: Vec<Contour>,
 }
 
+/// Same-face solder-mask openings as the fabrication package plots them: pad apertures,
+/// footprint and standalone mask artwork, and mechanical slot openings. Silkscreen clearance
+/// and the solder-mask bridge check both collect their openings through this one path.
+pub(super) struct MaskOpenings {
+    layers: Vec<Layer>,
+    /// Outer copper layer of each face; `None` until the board setup resolves.
+    pub(super) copper: [Option<Uuid>; 2],
+    /// First copper pad met before the board setup could resolve its mask openings.
+    pub(super) unresolved_pad: Option<Point>,
+    pub(super) faces: [Vec<Shape>; 2],
+    /// Pads whose aperture could not be resolved: reason, pad center and pad item.
+    pub(super) errors: Vec<(&'static str, Point, String)>,
+}
+
+impl MaskOpenings {
+    /// Match the default fabrication package, which includes both mask faces even
+    /// when the board has no authored mask layer IDs.
+    pub(super) fn new(view: BoardView<'_>) -> Self {
+        let layers = view.layers();
+        let copper = view.setup().map_or([None; 2], aperture_copper_faces);
+        Self { layers, copper, unresolved_pad: None, faces: [Vec::new(), Vec::new()], errors: Vec::new() }
+    }
+
+    /// Append one placed footprint's pad apertures, explicit mask artwork and mechanical slots.
+    pub(super) fn footprint(&mut self, view: BoardView<'_>, footprint: &FootprintView<'_>) {
+        for pad in footprint.pads.iter().filter(|pad| pad.copper.is_some()) {
+            if self.copper[0].is_none() {
+                self.unresolved_pad.get_or_insert(pad.center);
+                continue;
+            }
+            if let Some(error) = pad.aperture_error() {
+                self.errors.push((error, pad.center, format!("{}:{}", footprint.id, pad.number)));
+                continue;
+            }
+            for side in [Side::Front, Side::Back] {
+                let index = face(side);
+                if let Some(land) = pad.solder_mask_opening(side, self.copper[index]) {
+                    self.faces[index].push(Shape { item: Arc::from(format!("{}:{}", footprint.id, pad.number)), contour: land.contour() });
+                }
+            }
+        }
+        for graphic in &footprint.user_graphics {
+            let Some(side) = self.mask_side(graphic.layer) else { continue };
+            let mut shapes = Vec::new();
+            artwork(&mut shapes, &graphic.points, graphic.closed, !graphic.triangles.is_empty(), Some(graphic.stroke_nm));
+            Self::push(&mut self.faces[side], &footprint.id, shapes);
+        }
+        let board = &view.project().board;
+        let raw = view.placement(&footprint.id);
+        if let Some((raw, definition)) = raw.and_then(|raw| Some((raw, board.definition_for(raw)?))) {
+            for (index, slot) in definition.mechanical_slots.iter().enumerate() {
+                let Some(placed) = slot.resolve(raw.point(slot.center), raw.rotation, raw.bottom) else { continue };
+                let [a, b] = placed.cap_centres();
+                for (side, enabled) in [(usize::from(raw.bottom), slot.mounting_mask), (usize::from(!raw.bottom), slot.opposite_mask)] {
+                    if enabled {
+                        self.faces[side].push(Shape {
+                            item: Arc::from(format!("{}:slot:{}", footprint.id, index + 1)),
+                            contour: Contour::capsule(a, b, placed.width_nm() as f64 / 2.),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Append one standalone drawing when it lies on a mask layer; returns whether it did.
+    pub(super) fn drawing(&mut self, drawing: &Drawing) -> bool {
+        let Some(side) = self.mask_side(drawing.layer) else { return false };
+        Self::push(&mut self.faces[side], &drawing.id.to_string(), drawing_artwork(drawing));
+        true
+    }
+
+    /// Face of a mask layer, or `None` for any other layer.
+    fn mask_side(&self, layer: Uuid) -> Option<usize> {
+        self.layers.iter().find(|candidate| candidate.id == layer && candidate.purpose == LayerPurpose::Mask)?.side.map(face)
+    }
+
+    fn push(to: &mut Vec<Shape>, item: &str, contours: Vec<Contour>) {
+        let item = Arc::from(item);
+        to.extend(contours.into_iter().map(|contour| Shape { item: Arc::clone(&item), contour }));
+    }
+}
+
+/// Plotted strokes and fill of one standalone drawing, text included.
+fn drawing_artwork(drawing: &Drawing) -> Vec<Contour> {
+    let mut shapes = Vec::new();
+    if drawing.text.is_some() {
+        for path in drawing.text_paths() {
+            artwork(&mut shapes, &path, false, false, drawing.stroke_nm);
+        }
+    } else {
+        let stroke = if drawing.filled { drawing.stroke_nm } else { drawing.stroke_nm.or(Some(OUTLINE_NM)) };
+        artwork_with_arcs(&mut shapes, &drawing.points, drawing.closed, drawing.filled, stroke, &drawing.arcs);
+    }
+    shapes
+}
+
 /// Collect the resolved openings and physical legend paths, grouped by face and object.
 pub(super) struct Capture {
-    layers: Vec<Layer>,
-    copper: [Option<Uuid>; 2],
-    unresolved_pad: Option<Point>,
-    openings: [Vec<Shape>; 2],
+    openings: MaskOpenings,
     ink: Vec<Ink>,
-    errors: Vec<Violation>,
 }
 
 /// Front and back have independent mask openings even when the copper belongs to one pad.
@@ -41,7 +135,7 @@ fn face(side: Side) -> usize {
 }
 
 /// Append round-ended strokes (including circular-arc edges) and the optional filled interior.
-pub(super) fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>, arcs: &[DrawingArc]) {
+fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>, arcs: &[DrawingArc]) {
     if filled && points.len() >= 3 {
         shapes.push(Contour::polygon(points.into(), 0));
     }
@@ -69,114 +163,60 @@ pub(super) fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], clo
 }
 
 /// Append round-ended strokes and the optional filled interior, as plotted by fabrication.
-pub(super) fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>) {
+fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>) {
     artwork_with_arcs(shapes, points, closed, filled, width, &[]);
 }
 
 impl Capture {
-    /// Match the default fabrication package, which includes both mask faces even
-    /// when the board has no authored mask layer IDs.
     pub(super) fn new(view: BoardView<'_>) -> Self {
-        let layers = view.layers();
-        let copper = view.setup().map_or([None; 2], aperture_copper_faces);
-        Self { layers, copper, unresolved_pad: None, openings: [Vec::new(), Vec::new()], ink: Vec::new(), errors: Vec::new() }
+        Self { openings: MaskOpenings::new(view), ink: Vec::new() }
     }
 
     /// Append one placed footprint's pad apertures, explicit mask artwork, and full legend.
     pub(super) fn footprint(&mut self, view: BoardView<'_>, footprint: &FootprintView<'_>) {
         let mut strokes = Vec::new();
         for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen) {
-            artwork(&mut strokes, &graphic.points, graphic.closed, false, Some(graphic.stroke_nm.unwrap_or(DEFAULT_SILK_NM)));
+            // Filled artwork checks its whole interior, as fabrication plots it.
+            let filled = !graphic.triangles.is_empty();
+            let points = match graphic.points.as_slice() {
+                [first, .., last] if filled && first == last => &graphic.points[..graphic.points.len() - 1],
+                points => points,
+            };
+            artwork(&mut strokes, points, graphic.closed, filled, Some(graphic.stroke_nm.unwrap_or(DEFAULT_SILK_NM)));
         }
         if !strokes.is_empty() {
             self.ink.push(Ink { item: Arc::from(footprint.id.as_str()), side: usize::from(footprint.bottom), strokes });
         }
-        for pad in footprint.pads.iter().filter(|pad| pad.copper.is_some()) {
-            if self.copper[0].is_none() {
-                self.unresolved_pad.get_or_insert(pad.center);
-                continue;
-            }
-            if let Some(error) = pad.aperture_error() {
-                self.errors.push(unavailable(error, pad.center, vec![format!("{}:{}", footprint.id, pad.number)]));
-                continue;
-            }
-            for side in [Side::Front, Side::Back] {
-                let index = face(side);
-                if let Some(land) = pad.solder_mask_opening(side, self.copper[index]) {
-                    self.openings[index].push(Shape { item: Arc::from(format!("{}:{}", footprint.id, pad.number)), contour: land.contour() });
-                }
-            }
-        }
-        for graphic in &footprint.user_graphics {
-            let Some(side) =
-                self.layers.iter().find(|layer| layer.id == graphic.layer && layer.purpose == LayerPurpose::Mask).and_then(|layer| layer.side)
-            else {
-                continue;
-            };
-            let mut shapes = Vec::new();
-            artwork(&mut shapes, &graphic.points, graphic.closed, !graphic.triangles.is_empty(), Some(graphic.stroke_nm));
-            Self::openings(&mut self.openings[face(side)], &footprint.id, shapes);
-        }
-        let board = &view.project().board;
-        let raw = view.placement(&footprint.id);
-        if let Some((raw, definition)) = raw.and_then(|raw| Some((raw, board.definition_for(raw)?))) {
-            for (index, slot) in definition.mechanical_slots.iter().enumerate() {
-                let Some(placed) = slot.resolve(raw.point(slot.center), raw.rotation, raw.bottom) else { continue };
-                let [a, b] = placed.cap_centres();
-                for (side, enabled) in [(usize::from(raw.bottom), slot.mounting_mask), (usize::from(!raw.bottom), slot.opposite_mask)] {
-                    if enabled {
-                        self.openings[side].push(Shape {
-                            item: Arc::from(format!("{}:slot:{}", footprint.id, index + 1)),
-                            contour: Contour::capsule(a, b, placed.width_nm() as f64 / 2.),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    fn openings(to: &mut Vec<Shape>, item: &str, contours: Vec<Contour>) {
-        let item = Arc::from(item);
-        to.extend(contours.into_iter().map(|contour| Shape { item: Arc::clone(&item), contour }));
+        self.openings.footprint(view, footprint);
     }
 
     /// Append standalone legend and mask markings, then index only the opening envelopes.
     pub(super) fn finish(mut self, view: BoardView<'_>, found: &mut Findings) -> Check {
         for drawing in view.drawings() {
-            let Some(layer) = self.layers.iter().find(|layer| layer.id == drawing.layer) else { continue };
+            if self.openings.drawing(&drawing) {
+                continue;
+            }
+            let Some(layer) = self.openings.layers.iter().find(|layer| layer.id == drawing.layer) else { continue };
             let Some(side) = layer.side.map(face) else { continue };
-            if !matches!(layer.purpose, LayerPurpose::Silkscreen | LayerPurpose::Mask) {
+            if layer.purpose != LayerPurpose::Silkscreen {
                 continue;
             }
-            let mut shapes = Vec::new();
-            if drawing.text.is_some() {
-                for path in drawing.text_paths() {
-                    artwork(&mut shapes, &path, false, false, drawing.stroke_nm);
-                }
-            } else {
-                let stroke = if drawing.filled { drawing.stroke_nm } else { drawing.stroke_nm.or(Some(OUTLINE_NM)) };
-                artwork_with_arcs(&mut shapes, &drawing.points, drawing.closed, drawing.filled, stroke, &drawing.arcs);
-            }
-            if shapes.is_empty() {
-                continue;
-            }
-            let id = drawing.id.to_string();
-            if layer.purpose == LayerPurpose::Mask {
-                Self::openings(&mut self.openings[side], &id, shapes);
-            } else {
-                self.ink.push(Ink { item: Arc::from(id), side, strokes: shapes });
+            let shapes = drawing_artwork(&drawing);
+            if !shapes.is_empty() {
+                self.ink.push(Ink { item: Arc::from(drawing.id.to_string()), side, strokes: shapes });
             }
         }
+        let MaskOpenings { unresolved_pad, faces, errors, .. } = self.openings;
         if !self.ink.is_empty() {
-            if let Some(at) = self.unresolved_pad {
+            if let Some(at) = unresolved_pad {
                 found.push(unavailable("initialize the board setup to resolve pad mask openings", at, Vec::new()));
             }
-            for error in self.errors {
-                found.push(error);
+            for (reason, at, item) in errors {
+                found.push(unavailable(reason, at, vec![item]));
             }
         }
-        let trees = self.openings.each_ref().map(|openings| Tree::new(openings.iter().map(|shape| shape.contour.bounds()).collect()));
-        Check { ink: self.ink.into_iter(), openings: self.openings, trees, current: None, clearance: view.silkscreen().pad_clearance_nm as f64 }
+        let trees = faces.each_ref().map(|openings| Tree::new(openings.iter().map(|shape| shape.contour.bounds()).collect()));
+        Check { ink: self.ink.into_iter(), openings: faces, trees, current: None, clearance: view.silkscreen().pad_clearance_nm as f64 }
     }
 }
 
@@ -390,5 +430,31 @@ mod tests {
         let files = configured["fabrication"]["files"].as_array().unwrap();
         assert_eq!(files.len(), 1);
         assert!(files[0]["name"].as_str().unwrap().ends_with("-Silkscreen_Top.gbr"));
+    }
+
+    /// A filled silkscreen rectangle on a part footprint covers the pad's mask opening inside
+    /// it, so DRC reports it; the same rectangle as an outline stays clear of the opening.
+    #[test]
+    fn filled_footprint_silkscreen_checks_its_interior() {
+        let schematic = r#"(kicad_sch (version 20231120)
+          (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+          (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#;
+        let findings = |fill: &str| {
+            let board = format!(
+                r#"(kicad_pcb (version 20260206)
+                  (gr_rect (start 0 0) (end 25 25) (layer "Edge.Cuts"))
+                  (footprint "Test:Mark" (at 10 10) (layer "F.Cu") (property "Reference" "R1")
+                    (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+                    (fp_rect (start -2 -2) (end 2 2) (stroke (width 0.12) (type solid)) (fill {fill}) (layer "F.SilkS"))))"#
+            );
+            let imported = kicad_import::board::import(kicad_import::import(schematic, "Filled legend").unwrap(), &board).unwrap();
+            let mut session = Session::default();
+            session.open_snapshot(imported.project);
+            let report = session.check_design(&json!({})).unwrap();
+            report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "silkscreen_clearance").count()
+        };
+        assert_eq!(findings("none"), 0, "the outline is 1.5 mm from the opening");
+        assert_eq!(findings("solid"), 1, "the filled interior covers the opening");
     }
 }

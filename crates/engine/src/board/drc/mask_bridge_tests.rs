@@ -131,6 +131,13 @@ fn single_mask_opening_bridging_two_nets_reports_solder_mask_bridge() {
     assert!(finding.items.contains(&expected_a));
     assert!(finding.items.contains(&expected_b));
     assert!(finding.items.windows(2).all(|pair| pair[0] < pair[1]));
+    for net in &finding.nets {
+        assert!(finding.message.contains(&format!("net {}", net.net + 1)), "{}", finding.message);
+    }
+    // The marker sits in the opening strip, between the two exposed pads.
+    let half = 200_000;
+    let inside = |v: i64, a: i64, b: i64| (a.min(b) - half..=a.max(b) + half).contains(&v);
+    assert!(inside(finding.at.x_nm, pad_a.x_nm, pad_b.x_nm) && inside(finding.at.y_nm, pad_a.y_nm, pad_b.y_nm), "{:?}", finding.at);
 
     // Also check a single mask opening bridging two tracks of different nets away from the pads.
     let mut s2 = resistors_board(2, 2, 4 * MM, false);

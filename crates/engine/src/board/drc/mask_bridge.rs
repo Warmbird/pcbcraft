@@ -5,9 +5,7 @@ use super::{BoardView, Contour, Findings, Kind, Point, ShortNet, Violation, midp
 use crate::board::{
     arc::geometry::CONTACT_TOLERANCE_NM,
     clearance::{BoardGeometry, ObjectKind, index::Tree},
-    fabrication::{OUTLINE_NM, aperture_copper_faces},
     fill::Fill,
-    setup::{Layer, LayerPurpose, Side},
     update::TerminalKey,
     view::FootprintView,
 };
@@ -36,132 +34,52 @@ impl Opening {
     }
 }
 
-/// Front and back faces have independent solder-mask openings and outer copper layers.
-fn face(side: Side) -> usize {
-    usize::from(side == Side::Back)
-}
-
-/// Collect plotted solder-mask openings on both faces during footprint projection.
+/// Collect the plotted solder-mask openings shared with the silkscreen clearance check during
+/// footprint projection.
 pub(super) struct Capture {
-    layers: Vec<Layer>,
-    copper: [Option<Uuid>; 2],
-    openings: [Vec<Opening>; 2],
-    errors: Vec<Violation>,
+    openings: silkscreen::MaskOpenings,
 }
 
 impl Capture {
-    /// Capture outer copper layers matching fabrication export. Boards without initialized setup
-    /// have no outer copper layers to expose.
     pub(super) fn new(view: BoardView<'_>) -> Self {
-        let layers = view.layers();
-        let copper = view.setup().map_or([None; 2], aperture_copper_faces);
-        Self { layers, copper, openings: [Vec::new(), Vec::new()], errors: Vec::new() }
+        Self { openings: silkscreen::MaskOpenings::new(view) }
     }
 
     /// Append one placed footprint's pad apertures, explicit mask artwork, and mechanical slot
     /// mask openings.
     pub(super) fn footprint(&mut self, view: BoardView<'_>, footprint: &FootprintView<'_>) {
-        if self.copper[0].is_none() && self.copper[1].is_none() {
-            return;
-        }
-        for pad in footprint.pads.iter().filter(|pad| pad.copper.is_some()) {
-            if let Some(error) = pad.aperture_error() {
-                self.errors.push(unavailable(error, pad.center, vec![format!("{}:{}", footprint.id, pad.number)]));
-                continue;
-            }
-            for side in [Side::Front, Side::Back] {
-                let index = face(side);
-                if self.copper[index].is_none() {
-                    continue;
-                }
-                if let Some(land) = pad.solder_mask_opening(side, self.copper[index]) {
-                    self.openings[index].push(Opening::new(Arc::from(format!("{}:{}", footprint.id, pad.number)), land.contour()));
-                }
-            }
-        }
-        for graphic in &footprint.user_graphics {
-            let Some(side) =
-                self.layers.iter().find(|layer| layer.id == graphic.layer && layer.purpose == LayerPurpose::Mask).and_then(|layer| layer.side)
-            else {
-                continue;
-            };
-            let index = face(side);
-            if self.copper[index].is_none() {
-                continue;
-            }
-            let mut shapes = Vec::new();
-            silkscreen::artwork(&mut shapes, &graphic.points, graphic.closed, !graphic.triangles.is_empty(), Some(graphic.stroke_nm));
-            Self::push_openings(&mut self.openings[index], &footprint.id, shapes);
-        }
-        let board = &view.project().board;
-        let raw = view.placement(&footprint.id);
-        if let Some((raw, definition)) = raw.and_then(|raw| Some((raw, board.definition_for(raw)?))) {
-            for (slot_index, slot) in definition.mechanical_slots.iter().enumerate() {
-                let Some(placed) = slot.resolve(raw.point(slot.center), raw.rotation, raw.bottom) else { continue };
-                let [a, b] = placed.cap_centres();
-                for (side, enabled) in [(usize::from(raw.bottom), slot.mounting_mask), (usize::from(!raw.bottom), slot.opposite_mask)] {
-                    if enabled && self.copper[side].is_some() {
-                        self.openings[side].push(Opening::new(
-                            Arc::from(format!("{}:slot:{}", footprint.id, slot_index + 1)),
-                            Contour::capsule(a, b, placed.width_nm() as f64 / 2.),
-                        ));
-                    }
-                }
-            }
-        }
+        self.openings.footprint(view, footprint);
     }
 
-    fn push_openings(to: &mut Vec<Opening>, item: &str, contours: Vec<Contour>) {
-        let item = Arc::from(item);
-        to.extend(contours.into_iter().map(|contour| Opening::new(Arc::clone(&item), contour)));
-    }
-
-    /// Add open vias and standalone mask drawings, then index each active face's openings,
-    /// outer-layer copper and filled zone islands.
+    /// Add standalone mask drawings and open vias, then index each active face's openings,
+    /// outer-layer copper and filled zone islands. Boards without an initialized setup have no
+    /// outer copper layers to expose.
     pub(super) fn finish(mut self, view: BoardView<'_>, geometry: &BoardGeometry, fill: Option<&Fill>, found: &mut Findings) -> Check {
-        for error in self.errors {
-            found.push(error);
+        for drawing in view.drawings() {
+            self.openings.drawing(&drawing);
         }
-        if self.copper[0].is_none() && self.copper[1].is_none() {
+        let silkscreen::MaskOpenings { copper, faces, errors, .. } = self.openings;
+        if copper == [None; 2] {
             return Check::empty();
         }
+        for (reason, at, item) in errors {
+            found.push(unavailable(reason, at, vec![item]));
+        }
+        let mut faces = faces.map(|shapes| shapes.into_iter().map(|shape| Opening::new(shape.item, shape.contour)).collect::<Vec<_>>());
         for via in view.vias() {
             let Some(protection) = view.via_protection(via) else { continue };
-            for side in [Side::Front, Side::Back] {
-                let index = face(side);
-                if self.copper[index].is_some() && protection.opens_mask(side == Side::Back) {
-                    self.openings[index]
-                        .push(Opening::new(Arc::from(via.id.to_string()), Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)));
+            for (index, face) in faces.iter_mut().enumerate() {
+                if copper[index].is_some() && protection.opens_mask(index == 1) {
+                    face.push(Opening::new(Arc::from(via.id.to_string()), Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)));
                 }
             }
         }
-        for drawing in view.drawings() {
-            let Some(layer) = self.layers.iter().find(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Mask) else {
-                continue;
-            };
-            let Some(side) = layer.side.map(face) else { continue };
-            if self.copper[side].is_none() {
-                continue;
-            }
-            let mut shapes = Vec::new();
-            if drawing.text.is_some() {
-                for path in drawing.text_paths() {
-                    silkscreen::artwork(&mut shapes, &path, false, false, drawing.stroke_nm);
-                }
-            } else {
-                let stroke = if drawing.filled { drawing.stroke_nm } else { drawing.stroke_nm.or(Some(OUTLINE_NM)) };
-                silkscreen::artwork_with_arcs(&mut shapes, &drawing.points, drawing.closed, drawing.filled, stroke, &drawing.arcs);
-            }
-            if !shapes.is_empty() {
-                Self::push_openings(&mut self.openings[side], &drawing.id.to_string(), shapes);
-            }
-        }
-        let has_outer_zones = fill.is_some_and(|fill| fill.zones.iter().any(|zone| self.copper.contains(&Some(zone.layer))));
+        let has_outer_zones = fill.is_some_and(|fill| fill.zones.iter().any(|zone| copper.contains(&Some(zone.layer))));
         let intent = has_outer_zones.then(|| view.project().accepted_net_memberships());
-        let [front_openings, back_openings] = self.openings;
+        let [front_openings, back_openings] = faces;
         let faces = [
-            FaceCheck::new(0, self.copper[0], front_openings, geometry, fill, intent.as_ref()),
-            FaceCheck::new(1, self.copper[1], back_openings, geometry, fill, intent.as_ref()),
+            FaceCheck::new(0, copper[0], front_openings, geometry, fill, intent.as_ref()),
+            FaceCheck::new(1, copper[1], back_openings, geometry, fill, intent.as_ref()),
         ];
         let total = faces.iter().map(FaceCheck::total_work).sum();
         Check { faces, active: 0, total, done: 0, intent }

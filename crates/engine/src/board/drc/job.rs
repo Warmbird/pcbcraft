@@ -14,15 +14,30 @@ use crate::board::{
 
 pub use super::super::work::{Progress as CheckProgress, Source as CheckSource};
 
-/// Authority of a design-rule check that reached completion. Only [`CheckJob`] constructs one,
-/// so downstream output runs cannot mistake a pending or canceled job for a completed pass.
-#[derive(Clone)]
-pub struct CompletedCheck(CheckSource);
+/// Source and violation summary of a finished DRC, including the rule inputs it used.
+/// Only [`CheckJob`] constructs one, so downstream output runs cannot mistake a pending
+/// or canceled job for a completed pass.
+#[derive(Clone, Debug)]
+pub struct CompletedCheck {
+    source: CheckSource,
+    violation_count: usize,
+}
 
 impl CompletedCheck {
     /// Source authority of the completed check; compare against a session or captured run.
     pub fn source(&self) -> &CheckSource {
-        &self.0
+        &self.source
+    }
+
+    /// Total DRC violations produced by this finished check.
+    pub fn violation_count(&self) -> usize {
+        self.violation_count
+    }
+
+    /// Whether the live session still matches the board, opening, revision and fill
+    /// authority that produced this check.
+    pub fn is_current(&self, session: &Session) -> bool {
+        self.source.is_current(session)
     }
 }
 
@@ -51,6 +66,7 @@ pub struct CheckJob {
     silk_check: Option<silkscreen::Check>,
     mask_bridge: Option<mask_bridge::Capture>,
     mask_bridge_check: Option<mask_bridge::Check>,
+    completed_violations: Option<usize>,
     /// Footprint drills captured with the footprint batches, only when a hole rule is set.
     holes: Vec<super::holes::Hole>,
     hole_check: Option<super::holes::HoleCheck>,
@@ -112,6 +128,7 @@ impl Session {
             silk_check: None,
             mask_bridge: None,
             mask_bridge_check: None,
+            completed_violations: None,
             holes: Vec::new(),
             hole_check: None,
             report: None,
@@ -143,9 +160,14 @@ impl CheckJob {
     pub fn source(&self) -> &CheckSource {
         &self.source
     }
-    /// Source authority once every checker phase finished; `None` while pending or canceled.
+    /// Keep the source and violation summary of a finished check, before or after consuming
+    /// its report, without keeping the job or its scratch geometry. Returns `None` until
+    /// every checker phase has finished.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
-        (self.phase == 13).then(|| CompletedCheck(self.source.clone()))
+        (self.phase == 13)
+            .then_some(self.completed_violations)
+            .flatten()
+            .map(|violation_count| CompletedCheck { source: self.source.clone(), violation_count })
     }
     /// Stage-local progress, available without waiting on worker completion.
     pub fn progress(&self) -> CheckProgress {
@@ -234,7 +256,9 @@ impl CheckJob {
                 match arcs {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
-                        self.report = Some(view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message));
+                        let report = view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message);
+                        self.completed_violations = Some(report.total);
+                        self.report = Some(report);
                         self.phase = 13;
                         return true;
                     }
@@ -437,7 +461,9 @@ impl CheckJob {
                 self.hole_check = None;
             }
             12 => {
-                self.report = Some(std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take()));
+                let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
+                self.completed_violations = Some(report.total);
+                self.report = Some(report);
             }
             _ => {}
         }
