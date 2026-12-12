@@ -174,6 +174,7 @@ fn captured_fabrication_run_identifies_content_across_openings() {
             OriginSource::Recipe { recipe: RECIPE },
             "",
             None,
+            FabricationOptions::default(),
         )
         .unwrap();
     let capture_header = format!("{captured_date}{project_id}");
@@ -237,6 +238,7 @@ fn captured_drill_only_recipe_accepts_a_native_uuid_without_gerber_support() {
             OriginSource::Recipe { recipe: RECIPE },
             "",
             None,
+            FabricationOptions::default(),
         )
         .unwrap();
     assert_eq!(generated.files(), expected.files.as_slice());

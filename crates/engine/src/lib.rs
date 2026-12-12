@@ -5054,7 +5054,7 @@ const CATALOG: &[Command] = &[
                 name: "drill_maps",
                 required: false,
                 summary: "When true, also generate Gerber X2 drill files (-PTH.gbr, optional -NPTH.gbr) and -Drillmap.gbr with a symbol chart",
-                kind: ParamKind::Bool,
+                kind: ParamKind::Flag,
             },
             Param {
                 name: "drill_chart_offset_mm",

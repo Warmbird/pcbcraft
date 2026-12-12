@@ -1355,6 +1355,12 @@ impl BoardView<'_> {
         Ok(Fabrication { origin, files, drill_chart, drill_map_chart, outline: outline_view })
     }
 
+    /// Collect plated drill hits combined across vias and component pads, keyed by finished diameter.
+    fn plated_drill_hits(self) -> Result<DrillHits, String> {
+        let (vias, pads) = self.plated_drill_groups()?;
+        Ok(combine_drill_hits(&vias, &pads))
+    }
+
     /// Group via hits separately from plated pad drills and plated slots so Gerber drill files
     /// tag `ViaDrill` and `ComponentDrill` accurately while Excellon merges them by diameter.
     fn plated_drill_groups(self) -> Result<(DrillHits, DrillHits), String> {
@@ -1426,7 +1432,7 @@ fn flash_drill_group(gerber: &mut Gerber, holes: &DrillHits, function: ApertureF
         sorted.sort_by_key(|[a, b]| (a.x_nm, a.y_nm, b.x_nm, b.y_nm));
         for [a, b] in sorted {
             if a == b {
-                gerber.flash(a, aperture, function);
+                gerber.flash(a, aperture.clone(), function);
             } else {
                 gerber.stroke(&[a, b], width, Some(function));
             }
