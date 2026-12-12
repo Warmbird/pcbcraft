@@ -252,6 +252,10 @@ pub(crate) const STITCH_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/86";
 /// boards whose dimensions use axis edges keep their earlier format. This format requires such a
 /// witness.
 pub(crate) const SLANTED_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/87";
+/// Format 87 vocabulary with every record optional plus board-local drill-map symbol overrides
+/// (`drill_map_symbols`). Written whenever `drill_map_symbols` is non-empty, and requires it, so
+/// boards without overrides keep their existing format.
+pub(crate) const DRILL_MAP_FORMAT: &str = "pcbcraft-board/88";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -672,6 +676,8 @@ struct BoardDocument {
     rules: Option<crate::board::rules::Settings>,
     #[serde(default, deserialize_with = "present")]
     placement_origin: Option<crate::board::origin::Origin>,
+    #[serde(default, deserialize_with = "present")]
+    drill_map_symbols: Option<crate::board::fabrication::drill_map_chart::Overrides>,
     #[serde(default, deserialize_with = "present")]
     assembly_profiles: Option<Vec<crate::board::assembly_profile::Adoption>>,
     #[serde(default, deserialize_with = "present")]
@@ -1515,6 +1521,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             pour_keepouts: None,
             rules: None,
             placement_origin: None,
+            drill_map_symbols: None,
             assembly_profiles: None,
             setup: None,
             silkscreen: None,
@@ -1541,19 +1548,29 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let curved_drawings = board.format == CURVED_DRAWING_BOARD_FORMAT;
     let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;
     let slanted_format = board.format == SLANTED_RELATION_BOARD_FORMAT;
-    // Formats 85, 86 and 87 carry the whole current vocabulary, each record optional.
-    let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format;
+    let drill_map_format = board.format == DRILL_MAP_FORMAT;
+    // Formats 85, 86, 87 and 88 carry the whole current vocabulary, each record optional.
+    let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format || drill_map_format;
+    if drill_map_format && board.drill_map_symbols.is_none() {
+        return Err(format!("board.json: {DRILL_MAP_FORMAT} requires drill_map_symbols"));
+    }
+    if let Some(symbols) = &board.drill_map_symbols {
+        if !drill_map_format || symbols.is_empty() {
+            return Err(format!("board.json: drill_map_symbols requires {DRILL_MAP_FORMAT} and a nonempty object."));
+        }
+        crate::board::fabrication::drill_map_chart::validate(symbols)?;
+    }
     let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     let has_drawing_arcs = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| !item.arcs.is_empty()));
     if (curved_drawings && !has_drawing_arcs) || (has_drawing_arcs && !curved_vocabulary) {
         return Err(format!(
-            "board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, {STITCH_GROUP_BOARD_FORMAT} or {SLANTED_RELATION_BOARD_FORMAT}, and {CURVED_DRAWING_BOARD_FORMAT} requires at least one drawing arc"
+            "board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, {STITCH_GROUP_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {DRILL_MAP_FORMAT}, and {CURVED_DRAWING_BOARD_FORMAT} requires at least one drawing arc"
         ));
     }
     let has_stitch_groups = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some()));
-    if (stitch_group_format && !has_stitch_groups) || (has_stitch_groups && !stitch_group_format && !slanted_format) {
+    if (stitch_group_format && !has_stitch_groups) || (has_stitch_groups && !stitch_group_format && !slanted_format && !drill_map_format) {
         return Err(format!(
-            "board.json: via stitch groups require board format {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
+            "board.json: via stitch groups require board format {DRILL_MAP_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
         ));
     }
     if board.setup.is_none() && has_stitch_groups {
@@ -1612,7 +1629,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format && !curved_vocabulary {
-            return Err("board.json: pad_override_format is a board format 83, 84, 85, 86 or 87 record".into());
+            return Err("board.json: pad_override_format is a board format 83, 84, 85, 86, 87 or 88 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
@@ -2010,7 +2027,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            SLANTED_RELATION_BOARD_FORMAT
+            DRILL_MAP_FORMAT
+            | SLANTED_RELATION_BOARD_FORMAT
             | EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
             | CURVED_DRAWING_BOARD_FORMAT
@@ -2041,7 +2059,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            SLANTED_RELATION_BOARD_FORMAT
+            DRILL_MAP_FORMAT
+            | SLANTED_RELATION_BOARD_FORMAT
             | EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
             | CURVED_DRAWING_BOARD_FORMAT
@@ -2166,8 +2185,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             "board.json: driving relations require board format 80, 82, 83, 84, 85, 86 or 87, and format 80 requires a driving relation".into()
         );
     }
-    if slanted_format != relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
-        return Err(format!("board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT}, and that format requires one"));
+    let has_slanted = relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted);
+    if (slanted_format && !has_slanted) || (has_slanted && !slanted_format && !drill_map_format) {
+        return Err(format!(
+            "board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT} or {DRILL_MAP_FORMAT}, and {SLANTED_RELATION_BOARD_FORMAT} requires one"
+        ));
     }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
@@ -2400,6 +2422,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).silkscreen = board.silkscreen;
     Arc::make_mut(&mut project_data.board).rules = board.rules;
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
+    Arc::make_mut(&mut project_data.board).drill_map_symbols = board.drill_map_symbols.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
     Arc::make_mut(&mut project_data.board).via_protection = board.via_protection;
@@ -2682,7 +2705,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = SLANTED_RELATION_BOARD_FORMAT;
+    const NEWEST: &'static str = DRILL_MAP_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -4483,6 +4506,7 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
         && (!board.reference_intent.is_empty()
             || checks.drawing_format.has_curved
             || checks.has_stitch_groups
+            || !board.drill_map_symbols.is_empty()
             || board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted))
         && !checks.placement_format.has_pad_overrides
     {
@@ -4495,6 +4519,10 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
     if let Some(origin) = &board.placement_origin {
         origin.validate()?;
         writeln!(bytes, "  \"placement_origin\": {},", serde_json::to_string(origin).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    }
+    if !board.drill_map_symbols.is_empty() {
+        crate::board::fabrication::drill_map_chart::validate(&board.drill_map_symbols)?;
+        writeln!(bytes, "  \"drill_map_symbols\": {},", json(&board.drill_map_symbols)?).map_err(|e| e.to_string())?;
     }
     if !board.assembly_profiles.is_empty() {
         writeln!(bytes, "  \"assembly_profiles\": {},", json(&board.assembly_profiles)?).map_err(|e| e.to_string())?;
@@ -4661,7 +4689,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
+    if !board.drill_map_symbols.is_empty() {
+        DRILL_MAP_FORMAT
+    } else if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
         SLANTED_RELATION_BOARD_FORMAT
     } else if has_stitch_groups {
         STITCH_GROUP_BOARD_FORMAT

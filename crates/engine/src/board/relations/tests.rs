@@ -1942,7 +1942,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("hole_spacing").is_some());
             }
             board::fabrication::EXPORT_FABRICATION => {
-                assert!(props.remove("recipe").is_some());
+                for field in ["recipe", "drill_maps", "drill_chart_offset_mm"] {
+                    assert!(props.remove(field).is_some(), "{field}");
+                }
                 let params = now["params"].as_object_mut().unwrap();
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));

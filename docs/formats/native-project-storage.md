@@ -603,7 +603,7 @@ least one named group in `setup.stackup.layer_groups`. It retains every earlier 
 circular copper and footprint locks. Within `setup.stackup`, `layer_groups` stores
 only authored named groups (group UUID, name and copper-layer UUIDs); derived
 groups are computed and never stored. Earlier headers reject `layer_groups`, even
-when empty. In formats 42, 43, 59–73, 75 and 79–87 the field is optional and disappears when the last
+when empty. In formats 42, 43, 59–73, 75 and 79–88 the field is optional and disappears when the last
 group is removed. Formats 27–33, 36 and 38–40 remain unsupported.
 
 ### Via stitch groups
@@ -638,7 +638,7 @@ parameters. Vertices, net membership and rule reports are never written to the
 board. Encoding orders the records by UUID; decoding rejects duplicate
 identities/sites, dangling attachments and unrepresentable parameters or shapes.
 Older board formats reject the new array. Format 37 does not permit circular
-tracks. Formats 42, 43, 59–73, 75 and 79–87 store teardrops as an optional array.
+tracks. Formats 42, 43, 59–73, 75 and 79–88 store teardrops as an optional array.
 See [straight via teardrops](../pcb/teardrop-records.md) for the command and current limits.
 
 ### Curved board drawings
@@ -799,7 +799,7 @@ content. It supports optional origin, rules, zones and earlier fields. Extended
 stack fields, explicit via assignments, material reports, circular copper arcs
 and footprint locks require at least formats 23, 24, 25, 26 and 34, respectively.
 These higher formats accept adoptions, and headers before 22 reject them.
-Adoptions are optional in formats 42, 43, 59–73, 75 and 79–87.
+Adoptions are optional in formats 42, 43, 59–73, 75 and 79–88.
 
 The project retains at most 64 identities (including retired watermarks), 128
 content revisions and 4096 corrections across retained revisions. An edit retires
@@ -835,7 +835,7 @@ Board format `pcbcraft-board/25` adds thermal conductivity, thermal expansion,
 dielectric strength and CTI reports to embedded materials. It supports every earlier
 field, including stack fields, assigned via intent, assembly profiles, a placement origin and board rules, and
 requires at least one such report. Older headers reject them. Formats 26, 34 and
-35 can retain reports. Reports are optional in formats 42, 43, 59–73, 75 and 79–87.
+35 can retain reports. Reports are optional in formats 42, 43, 59–73, 75 and 79–88.
 Historical setup profile version 3 requires at least one report. Current
 setup profiles make them optional. See [thermal and insulation reports](../pcb/board-materials.md#thermal-and-insulation-reports).
 
@@ -845,7 +845,7 @@ Board format `pcbcraft-board/20` adds a required nonempty `zones` array and acce
 all board/19 fields, with board rules optional. A zone board with a placement
 origin uses at least format 21; assembly profiles, extended stack fields, assigned
 vias, material reports, circular copper arcs and footprint locks require at least
-historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43, 59–73, 75 and 79–87 preserve
+historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43, 59–73, 75 and 79–88 preserve
 all of these records when present. An absent array in board/20, an empty or
 null zone array in any supported format,
 or zones in a format below 20, is refused. Zones are
@@ -907,7 +907,7 @@ axis edges keeps its earlier header and bytes.
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
-to the format 42 vocabulary. Formats 59–73, 75 and 79–87 retain it unchanged. It is written only when at least one placed
+to the format 42 vocabulary. Formats 59–73, 75 and 79–88 retain it unchanged. It is written only when at least one placed
 pad or via carries a test-point mark, and is never stored empty. Each record has
 a `target` of the form
 `{"kind":"pad","footprint":"footprint-7","pad":"1"}` or
@@ -950,7 +950,7 @@ multi-layer zone, or to `pcbcraft-board/82` with a zone minimum width or a
 driving relation. Format 71 also accepts the format 68 records, including via
 protection. Earlier headers, including formats 69 and 70, refuse
 `matching_groups`, and format 71 requires at least one group; formats 72, 73,
-75 and 79–87 accept groups without requiring them. Builds that predate format 71
+75 and 79–88 accept groups without requiring them. Builds that predate format 71
 identify a grouped board as a newer board format. A board that also has a
 [via stitch group](#via-stitch-groups) uses `pcbcraft-board/86`, which accepts
 matching groups without requiring them.
@@ -979,10 +979,21 @@ A board that also has [via stitch groups](#via-stitch-groups) saves under
 `pcbcraft-board/86`, which accepts the intent, exact lineage and drawing arcs
 without requiring them. A board where a dimension stores a slanted relation
 witness uses `pcbcraft-board/87`, which accepts every format 86 record, via
-stitch groups and drawing arcs included, each optional. The writer picks by
-feature precedence: a slanted witness first, then via stitch groups, then
-drawing arcs, then exact lineage, then reference intent. Clearing the intent
-restores the canonical bytes for the remaining features.
+stitch groups and drawing arcs included, each optional. A board with
+board-local [drill-map symbol overrides](../manufacturing/drill-files.md#optional-gerber-drill-maps-and-drill-drawing)
+uses `pcbcraft-board/88`, which accepts every format 87 record (each optional)
+and requires a nonempty `drill_map_symbols` object mapping `pth:<diameter_nm>` /
+`npth:<diameter_nm>` keys to 1–3 uppercase ASCII alphanumeric symbols starting
+with a letter. Format 88 also accepts an optional `"pad_override_format": true`
+marker so clearing the last drill-map symbol restores `pcbcraft-board/60` on a
+board that had previously retained format 60 after clearing its last pad
+override; `pad_override_format` is never written as `false` or `null`, and is
+refused on earlier headers. Earlier board headers refuse `drill_map_symbols`,
+and format 88 refuses an empty `drill_map_symbols` object. The writer picks by
+feature precedence: drill-map symbol overrides first, then a slanted witness,
+then via stitch groups, then drawing arcs, then exact lineage, then reference
+intent. Clearing the overrides or intent restores the canonical bytes for the
+remaining features.
 
 ## Document ownership
 

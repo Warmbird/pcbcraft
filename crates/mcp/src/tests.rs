@@ -3767,8 +3767,25 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     let files = result["fabrication"]["files"].as_array().unwrap();
     assert!(files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-Outline.gbr")));
     assert!(files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-PTH.drl")));
+    assert!(!files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-PTH.gbr")));
+    assert!(!files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-Drillmap.gbr")));
     assert_eq!(result["revision"], before["revision"]);
     assert!(result.get("project").is_none());
+
+    let mapped = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"drill_maps":true},"inspect":false}),
+    );
+    assert_ne!(mapped["isError"], true, "{mapped}");
+    let mapped_result = body(&mapped);
+    let mapped_files = mapped_result["fabrication"]["files"].as_array().unwrap();
+    assert!(mapped_files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-PTH.gbr")));
+    assert!(mapped_files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-Drillmap.gbr")));
+    assert!(mapped_result["fabrication"]["drill_map_chart"]["rows"].is_array());
+    assert!(mapped_result["fabrication"]["drill_map_chart"]["csv"].is_string());
+    assert_eq!(mapped_result["revision"], before["revision"]);
+    assert!(mapped_result.get("project").is_none());
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 

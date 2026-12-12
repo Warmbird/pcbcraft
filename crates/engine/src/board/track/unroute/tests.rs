@@ -88,6 +88,12 @@ fn unroute_tee_preserves_shared_trunk() {
     session
         .apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[trunk.id],"locked":true,"expected_revision":session.revision()}))
         .unwrap();
+    session
+        .apply(
+            crate::SET_DRILL_MAP_SYMBOLS,
+            &json!({"board":args["board"],"symbols":{"pth:1000000":"A1"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
     trunk.locked = true;
     assert!(view(&session).ratsnest().unwrap().lines.iter().all(|line| line.net != net));
     let revision = session.revision();
@@ -105,6 +111,7 @@ fn unroute_tee_preserves_shared_trunk() {
     let applied = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(applied["removed"], preview["removed"]);
     assert_eq!(session.revision(), revision + 1);
+    assert_eq!(view(&session).drill_map_symbols().get("pth:1000000").map(String::as_str), Some("A1"));
     assert_eq!(view(&session).tracks(), &[trunk]);
     assert_eq!(view(&session).vias().iter().map(|via| via.id).collect::<Vec<_>>(), vec![standalone]);
     let ratsnest = view(&session).ratsnest().unwrap();

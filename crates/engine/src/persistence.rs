@@ -614,6 +614,7 @@ impl Encoder {
             || !project.board.vias.is_empty()
             || project.board.rules.is_some()
             || project.board.placement_origin.is_some()
+            || !project.board.drill_map_symbols.is_empty()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
             || project.board.setup.is_some()
@@ -1806,5 +1807,15 @@ mod tests {
             assert!(decode(&serde_json::to_vec(&value).unwrap()).is_err(), "{path}");
         }
         assert!(decode(&vec![b' '; MAX_PROJECT_BYTES + 1]).is_err());
+    }
+
+    /// Legacy single-file save cannot represent board-local drill-map symbol overrides.
+    #[test]
+    fn legacy_single_file_refuses_drill_map_symbols() {
+        let mut session = fixture();
+        session
+            .apply(crate::SET_DRILL_MAP_SYMBOLS, &json!({"symbols":{"pth:1000000":"A1"},"expected_revision":session.revision()}))
+            .unwrap();
+        assert!(encode(session.snapshot().unwrap()).is_err());
     }
 }

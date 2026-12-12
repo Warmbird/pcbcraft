@@ -26,6 +26,7 @@
 //! contour form and its error bound. Export refuses a board whose pours were removed, are
 //! still being poured or failed, rather than writing stale or missing copper.
 mod drill_chart;
+pub(crate) mod drill_map_chart;
 mod file_attributes;
 mod object_attributes;
 mod outline_view;
@@ -35,6 +36,7 @@ mod via_schedule;
 pub(super) use pours::check_island as check_pour_island;
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
+pub use self::drill_map_chart::{MapChart, Row as DrillMapChartRow};
 use self::object_attributes::{Object, RoutedNets};
 pub use self::outline_view::OutlineView;
 pub use self::run::{CapturedRun, DrcFreshness, GeneratedRun, RunRecord};
@@ -47,7 +49,7 @@ use super::{
     setup::{Layer, LayerPurpose, Side, Stratum},
     view::{BoardView, PadLand},
 };
-use crate::{CommandError, Session, schematic::Point};
+use crate::{CommandError, Project, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -94,9 +96,21 @@ pub struct Fabrication {
     pub files: Vec<Output>,
     /// Every tool of the drill files among `files`, with its hole count; empty without drill files.
     pub drill_chart: DrillChart,
+    /// Optional drill-map symbol chart, present only when Gerber drill maps were requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drill_map_chart: Option<MapChart>,
     /// The closed outline contours of the profile file and the board's overall dimensions;
     /// `None` for outputs that do not draw the board edge, such as assembly layers.
     pub outline: Option<OutlineView>,
+}
+
+/// Optional fabrication output settings. Default output keeps the existing file set unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FabricationOptions {
+    /// Also write Gerber X2 drill files (`-PTH.gbr`, optional `-NPTH.gbr`) and `-Drillmap.gbr`.
+    pub drill_maps: bool,
+    /// Vertical offset for the drill-map legend below the outline, in nanometres (positive is down).
+    pub drill_chart_offset_nm: i64,
 }
 
 const OUTLINE_REQUIRED: &str = "Draw a closed Board Outline before generating fabrication outputs.";
@@ -215,6 +229,9 @@ enum ApertureFunction {
     PartBody,
     PartCourtyard,
     PartPin,
+    ViaDrill,
+    ComponentDrill,
+    MechanicalDrill,
 }
 
 const DELETE_APERTURE_FUNCTION: &str = "%TD.AperFunction*%\n";
@@ -234,6 +251,9 @@ impl ApertureFunction {
             Self::PartBody => "ComponentOutline,Body",
             Self::PartCourtyard => "ComponentOutline,Courtyard",
             Self::PartPin => "ComponentPin",
+            Self::ViaDrill => "ViaDrill",
+            Self::ComponentDrill => "ComponentDrill",
+            Self::MechanicalDrill => "MechanicalDrill",
         };
         let _ = writeln!(text, "%TA.AperFunction,{value}*%");
     }
@@ -941,7 +961,12 @@ impl BoardView<'_> {
     /// than acquiring an arbitrary or incomplete net name.
     /// Straight slots are routed in the drill file for their plating.
     pub fn fabrication(self) -> Result<Fabrication, String> {
-        self.fabrication_selection(Selection::default(), OriginSource::OutputSetup, "", None)
+        self.fabrication_with_options(FabricationOptions::default())
+    }
+
+    /// Build fabrication files for this board with optional Gerber drill-map settings.
+    pub fn fabrication_with_options(self, options: FabricationOptions) -> Result<Fabrication, String> {
+        self.fabrication_selection(Selection::default(), OriginSource::OutputSetup, "", None, options)
     }
 
     /// Produce exactly the selected output kinds, with a consistent coordinate frame.
@@ -959,7 +984,11 @@ impl BoardView<'_> {
         origin_source: OriginSource,
         snapshot_header: &str,
         zone_fill: Option<&CapturedZoneFill>,
+        options: FabricationOptions,
     ) -> Result<Fabrication, String> {
+        if options.drill_maps && (!selection.drill() || !(-100_000_000..=100_000_000).contains(&options.drill_chart_offset_nm)) {
+            return Err("Drill maps require drill output and a chart offset between -100 and 100 mm.".into());
+        }
         self.require_post_machining_support()?;
         let layers = self.layers();
         if let Some(content) = selection.0 {
@@ -1008,9 +1037,23 @@ impl BoardView<'_> {
             }
         }
         let profile_selected = selection.purpose(&layers, LayerPurpose::Outline, None);
+        let profile_drawings = self.profile_drawings()?;
         let closed_outline: Vec<_> =
-            self.profile_drawings()?.into_iter().filter(|drawing| drawing.closed && selection.layer(drawing.layer)).collect();
+            profile_drawings.iter().filter(|drawing| drawing.closed && selection.layer(drawing.layer)).cloned().collect();
         if profile_selected && closed_outline.is_empty() {
+            return Err(OUTLINE_REQUIRED.into());
+        }
+        let chart_anchor = options
+            .drill_maps
+            .then(|| {
+                profile_drawings
+                    .iter()
+                    .filter(|drawing| drawing.closed)
+                    .flat_map(|drawing| drawing.points.iter().copied())
+                    .reduce(|anchor, point| Point { x_nm: anchor.x_nm.min(point.x_nm), y_nm: anchor.y_nm.max(point.y_nm) })
+            })
+            .flatten();
+        if options.drill_maps && chart_anchor.is_none() {
             return Err(OUTLINE_REQUIRED.into());
         }
         let origin = match selection.0.and_then(|content| content.origin) {
@@ -1023,8 +1066,13 @@ impl BoardView<'_> {
         } else {
             None
         };
-        let (plated, non_plated) =
-            if selection.drill() { (self.plated_drill_hits()?, self.non_plated_drill_hits()?) } else { (BTreeMap::new(), BTreeMap::new()) };
+        let (via_holes, pad_holes, non_plated) = if selection.drill() {
+            let (vias, pads) = self.plated_drill_groups()?;
+            (vias, pads, self.non_plated_drill_hits()?)
+        } else {
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+        };
+        let plated = combine_drill_hits(&via_holes, &pad_holes);
         let frame_id = same_coordinates_id(origin);
         let base = selection.0.map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
         let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
@@ -1247,6 +1295,34 @@ impl BoardView<'_> {
         }
         let span = order.len();
         let drill_chart = DrillChart::new(&plated, &non_plated);
+        let mut drill_map_chart = None;
+        let mut optional_drill_files = Vec::new();
+        if options.drill_maps {
+            let chart = MapChart::new(&drill_chart, span, &board.drill_map_symbols)?;
+            let mut pth_gerber = Gerber::new(frame);
+            flash_drill_group(&mut pth_gerber, &via_holes, ApertureFunction::ViaDrill);
+            flash_drill_group(&mut pth_gerber, &pad_holes, ApertureFunction::ComponentDrill);
+            optional_drill_files.push(Output {
+                name: format!("{base}-PTH.gbr"),
+                contents: pth_gerber.finish(&format!("Plated,1,{span},PTH"), "Positive", &frame_id, snapshot_header),
+            });
+            if !non_plated.is_empty() {
+                let mut npth_gerber = Gerber::new(frame);
+                flash_drill_group(&mut npth_gerber, &non_plated, ApertureFunction::MechanicalDrill);
+                optional_drill_files.push(Output {
+                    name: format!("{base}-NPTH.gbr"),
+                    contents: npth_gerber.finish(&format!("NonPlated,1,{span},NPTH"), "Positive", &frame_id, snapshot_header),
+                });
+            }
+            let mut map = Gerber::new(frame);
+            chart.mark_holes(&mut map, &plated, &non_plated)?;
+            chart.draw_legend(&mut map, chart_anchor.ok_or(OUTLINE_REQUIRED)?, options.drill_chart_offset_nm);
+            optional_drill_files.push(Output {
+                name: format!("{base}-Drillmap.gbr"),
+                contents: map.finish("Drillmap", "Positive", &frame_id, snapshot_header),
+            });
+            drill_map_chart = Some(chart);
+        }
         if selection.drill() {
             files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
             if !non_plated.is_empty() {
@@ -1255,6 +1331,7 @@ impl BoardView<'_> {
                     contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated),
                 });
             }
+            files.extend(optional_drill_files);
         }
         if selection.drill() {
             for (plated, suffix) in [(false, NPTH_MACHINING_SUFFIX), (true, PTH_MACHINING_SUFFIX)] {
@@ -1272,27 +1349,35 @@ impl BoardView<'_> {
             files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header)?.files);
         }
         unique_file_names(&mut files, copper_count);
-        Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
+        if options.drill_maps {
+            review::check_optional_outputs(&files, selection.0.is_some())?;
+        }
+        Ok(Fabrication { origin, files, drill_chart, drill_map_chart, outline: outline_view })
     }
 
-    /// Group via hits, plated pad drills and finished plated slots by tool diameter.
-    fn plated_drill_hits(self) -> Result<DrillHits, String> {
-        let mut holes = DrillHits::new();
+    /// Group via hits separately from plated pad drills and plated slots so Gerber drill files
+    /// tag `ViaDrill` and `ComponentDrill` accurately while Excellon merges them by diameter.
+    fn plated_drill_groups(self) -> Result<(DrillHits, DrillHits), String> {
+        let mut vias = DrillHits::new();
         for via in self.vias() {
-            holes.entry(via.drill_nm).or_default().push([via.at; 2]);
+            if via.drill_nm < DRILL_UNIT_NM / 2 {
+                return Err(format!("Plated drill diameter {} nm rounds to zero at the 0.001 mm output resolution.", via.drill_nm));
+            }
+            vias.entry(via.drill_nm).or_default().push([via.at; 2]);
         }
+        let mut pads = DrillHits::new();
         for pad in self.footprints().flat_map(|footprint| footprint.pads) {
             if let Some(drill) = pad.drill_nm {
                 if drill < DRILL_UNIT_NM / 2 {
                     return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
                 }
-                holes.entry(drill).or_default().push([pad.center; 2]);
+                pads.entry(drill).or_default().push([pad.center; 2]);
             }
             if let Some(slot) = pad.plated_slot {
-                add_routed_opening(&mut holes, slot, "Plated")?;
+                add_routed_opening(&mut pads, slot, "Plated")?;
             }
         }
-        Ok(holes)
+        Ok((vias, pads))
     }
 
     /// Resolve mechanical openings from the pinned footprint with no copper or pad projection.
@@ -1321,6 +1406,33 @@ impl BoardView<'_> {
 
 /// Tool diameter mapped to the cap centres of each finished opening. Equal centres are a drill.
 type DrillHits = BTreeMap<i64, Vec<[Point; 2]>>;
+
+/// Merge two drill-hit maps by tool diameter without discarding duplicate coordinates.
+fn combine_drill_hits(first: &DrillHits, second: &DrillHits) -> DrillHits {
+    let mut combined = first.clone();
+    for (diameter, points) in second {
+        combined.entry(*diameter).or_default().extend_from_slice(points);
+    }
+    combined
+}
+
+/// Write circular drill hits as Gerber flashes and routed slots as Gerber linear strokes,
+/// using the same 0.001 mm rounded tool diameters and exact whole-nanometre coordinates as XNC.
+fn flash_drill_group(gerber: &mut Gerber, holes: &DrillHits, function: ApertureFunction) {
+    for (diameter, points) in holes {
+        let width = written_drill_nm(*diameter);
+        let aperture = Aperture::Circle(width);
+        let mut sorted = points.clone();
+        sorted.sort_by_key(|[a, b]| (a.x_nm, a.y_nm, b.x_nm, b.y_nm));
+        for [a, b] in sorted {
+            if a == b {
+                gerber.flash(a, aperture, function);
+            } else {
+                gerber.stroke(&[a, b], width, Some(function));
+            }
+        }
+    }
+}
 
 /// Preserve a finished slot, refusing widths or cap centres lost before output.
 fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSlot, plating: &str) -> Result<(), String> {
@@ -1499,6 +1611,56 @@ fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, 
     writer.finish().map(|cursor| cursor.into_inner()).map_err(|e| e.to_string())
 }
 
+impl Project {
+    /// Capture one immutable project snapshot's fabrication outputs and manifest into a ZIP,
+    /// suitable for background worker threads without blocking live session edits.
+    pub fn export_fabrication_archive(&self, params: &Value) -> Result<Archive, CommandError> {
+        if requested_recipe(params)?.is_some() {
+            return Err(CommandError::InvalidParams("Saved output recipes require a live session capture.".into()));
+        }
+        let captured = self.fabrication_with_pour(params, |_, _| Ok(()))?;
+        let archive = match captured.archive {
+            Some(archive) => archive,
+            None => {
+                zip_selection(&captured.fabrication.files, has_selection(params)).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)?
+            }
+        };
+        if captured.fabrication.drill_map_chart.is_some() && archive.bytes().len() > review::MAX_ZIP_BYTES {
+            return Err(CommandError::Unavailable("Fabrication ZIP with drill map exceeds 64 MiB; export without the drill map.".into()));
+        }
+        Ok(archive)
+    }
+
+    fn fabrication_with_pour(
+        &self,
+        params: &Value,
+        pour: impl FnOnce(BoardView<'_>, Selection<'_>) -> Result<(), CommandError>,
+    ) -> Result<Captured, CommandError> {
+        let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
+        let options = parse_options(params)?;
+        let board = params.get("board").and_then(Value::as_str);
+        let configured_board = content.as_ref().map(|content| content.board.to_string());
+        let target = self.resolve_board(board.or(configured_board.as_deref()))?;
+        if content.as_ref().is_some_and(|content| content.board != target.board) {
+            return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
+        }
+        let view = self.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let selection = Selection(content.as_ref());
+        pour(view, selection)?;
+        let fabrication = view.fabrication_selection(selection, OriginSource::OutputSetup, "", None, options).map_err(CommandError::Unavailable)?;
+        let archive = match content.as_ref().filter(|content| content.assembly_layers) {
+            Some(_) => {
+                let bytes = zip_selection(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?;
+                Some(Archive::reviewed(bytes).map_err(|error| {
+                    CommandError::Unavailable(format!("Manufacturing cannot open this package, so no files were generated: {error}"))
+                })?)
+            }
+            None => None,
+        };
+        Ok(Captured { fabrication, archive })
+    }
+}
+
 impl Session {
     /// Generate the addressed board's fabrication files without editing anything. This is the
     /// command path: in a read-only session a zone fill not yet calculated is poured in memory
@@ -1519,19 +1681,14 @@ impl Session {
         if let Some(recipe) = requested_recipe(params)? {
             return self.generate_fabrication_recipe(params, recipe, false)?.into_archive().map_err(CommandError::Unavailable);
         }
-        let captured = self.fabrication(params, false)?;
-        match captured.archive {
-            Some(archive) => Ok(archive),
-            None => {
-                zip_selection(&captured.fabrication.files, has_selection(params)).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)
-            }
-        }
+        self.open_project()?.export_fabrication_archive(params)
     }
 
     /// Capture and run one saved output recipe for the addressed board. With `pour_missing` in a
     /// read-only session, a zone fill not yet calculated is poured in memory before the capture,
     /// as [`Self::fabrication`] does for a supplied configuration.
     fn generate_fabrication_recipe(&self, params: &Value, recipe: Uuid, pour_missing: bool) -> Result<GeneratedRun, CommandError> {
+        let options = parse_options(params)?;
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         if pour_missing {
@@ -1544,7 +1701,7 @@ impl Session {
         if capture.target() != target {
             return Err(CommandError::InvalidParams("The output recipe belongs to a different board.".into()));
         }
-        capture.generate().map_err(CommandError::Unavailable)
+        capture.generate_with_options(options).map_err(CommandError::Unavailable)
     }
 
     /// Generate the addressed board's files and the origin they use, without editing. A package
@@ -1555,30 +1712,8 @@ impl Session {
     /// in a read-only session, a board whose zone fill has not been calculated is poured in
     /// memory first; otherwise a pending fill is refused.
     fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
-        let project = self.open_project()?;
-        let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
-        let board = params.get("board").and_then(Value::as_str);
-        let configured_board = content.as_ref().map(|content| content.board.to_string());
-        let target = project.resolve_board(board.or(configured_board.as_deref()))?;
-        if content.as_ref().is_some_and(|content| content.board != target.board) {
-            return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
-        }
-        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let selection = Selection(content.as_ref());
-        if pour_missing {
-            self.pour_missing_fill(view, selection)?;
-        }
-        let fabrication = view.fabrication_selection(selection, OriginSource::OutputSetup, "", None).map_err(CommandError::Unavailable)?;
-        let archive = match content.as_ref().filter(|content| content.assembly_layers) {
-            Some(_) => {
-                let bytes = zip_selection(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?;
-                Some(Archive::reviewed(bytes).map_err(|error| {
-                    CommandError::Unavailable(format!("Manufacturing cannot open this package, so no files were generated: {error}"))
-                })?)
-            }
-            None => None,
-        };
-        Ok(Captured { fabrication, archive })
+        self.open_project()?
+            .fabrication_with_pour(params, |view, selection| if pour_missing { self.pour_missing_fill(view, selection) } else { Ok(()) })
     }
 
     /// Return file text, resolved origin, the drill chart, the outline view and the same member
@@ -1587,24 +1722,32 @@ impl Session {
         if let Some(recipe) = requested_recipe(params)? {
             let generated = self.generate_fabrication_recipe(params, recipe, true)?;
             let record = generated.record();
-            return Ok(json!({
+            let mut report = json!({
                 "files": generated.files(),
                 "origin": record.origin,
                 "drill_chart": generated.drill_chart(),
                 "outline": generated.outline(),
                 "manifest": record.manifest,
                 "run": record,
-            }));
+            });
+            if let Some(chart) = generated.drill_map_chart() {
+                report["drill_map_chart"] = json!(chart);
+            }
+            return Ok(report);
         }
         let fabrication = self.fabrication(params, true)?.fabrication;
         let manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
-        Ok(json!({
+        let mut report = json!({
             "files": fabrication.files,
             "origin": fabrication.origin,
             "drill_chart": fabrication.drill_chart,
             "outline": fabrication.outline,
             "manifest": manifest,
-        }))
+        });
+        if let Some(chart) = fabrication.drill_map_chart {
+            report["drill_map_chart"] = json!(chart);
+        }
+        Ok(report)
     }
 
     /// In a read-only session, pour the board's zones in memory when `selection` writes copper
@@ -1634,6 +1777,23 @@ impl Session {
         };
         Err(CommandError::Unavailable(format!("Copper zones could not be poured: {failure} No fabrication files were generated.")))
     }
+}
+
+/// Parse optional drill-map export settings from command parameters.
+fn parse_options(params: &Value) -> Result<FabricationOptions, CommandError> {
+    let drill_maps = match params.get("drill_maps") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| CommandError::InvalidParams("drill_maps must be a boolean".into()))?,
+    };
+    let drill_chart_offset_nm = params
+        .get("drill_chart_offset_mm")
+        .map(|value| {
+            drill_map_chart::offset_nm(value)
+                .ok_or_else(|| CommandError::InvalidParams("drill_chart_offset_mm must be between -100 and 100".into()))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    Ok(FabricationOptions { drill_maps, drill_chart_offset_nm })
 }
 
 /// Extract an explicit recipe ID, refusing combinations with an inline configuration.

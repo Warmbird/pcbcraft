@@ -56,7 +56,7 @@ pub use board::assembly::variants::{CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARI
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
-pub use board::fabrication::EXPORT_FABRICATION;
+pub use board::fabrication::{EXPORT_FABRICATION, drill_map_chart::SET_DRILL_MAP_SYMBOLS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
@@ -377,6 +377,8 @@ enum ParamKind {
     BoardRules,
     HoleSpacing,
     PlacementOrigin,
+    DrillMapSymbols,
+    DrillChartOffset,
     TestPointTarget,
     PlacedPadProperties,
     PhysicalPadId,
@@ -722,6 +724,8 @@ impl ParamKind {
             Self::BoardRules => board::rules::schema(),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::PlacementOrigin => board::origin::schema(),
+            Self::DrillMapSymbols => board::fabrication::drill_map_chart::override_schema(),
+            Self::DrillChartOffset => json!({"type":"number","minimum":-100,"maximum":100}),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
                 json!({"type":["object","null"],"description":"Complete footprint pad properties in native coordinates, or null to reset the placed pad"})
@@ -1419,6 +1423,10 @@ impl ParamKind {
             Self::HoleSpacing => Err("must be an object of optional hole_to_hole_nm and hole_to_copper_nm lengths"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
+            Self::DrillMapSymbols if board::fabrication::drill_map_chart::parse(value).is_ok() => Ok(()),
+            Self::DrillMapSymbols => Err("must map pth:<nm> or npth:<nm> keys to 1-3 uppercase ASCII symbols (at most 256)"),
+            Self::DrillChartOffset if board::fabrication::drill_map_chart::offset_nm(value).is_some() => Ok(()),
+            Self::DrillChartOffset => Err("must be a finite millimeter offset between -100 and 100"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
             Self::PlacedPadProperties => Err("must contain valid pad properties or null"),
             Self::PhysicalPadId if value.as_str().and_then(schematic::PinNumber::new).is_some() => Ok(()),
@@ -4405,6 +4413,20 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SET_DRILL_MAP_SYMBOLS,
+        title: "Set Drill Map Symbols",
+        summary: "Replace one board's drill-map symbol overrides in one undo step; an empty object clears overrides.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param {
+                name: "symbols",
+                required: true,
+                summary: "Object mapping pth:<diameter nm> or npth:<diameter nm> keys to 1–3 uppercase ASCII symbols",
+                kind: ParamKind::DrillMapSymbols,
+            },
+        ],
+    },
+    Command {
         id: SET_OUTPUT_RECIPE,
         title: "Set Output Recipe",
         summary: "Save or remove the addressed board output recipe in one undo step. Does not generate files.",
@@ -5013,7 +5035,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. Returns each file's name and text without editing the project. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
+        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers or optional Gerber drill-map layers. Returns each file's name and text without editing the project. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
         params: &[
             BOARD,
             Param {
@@ -5027,6 +5049,18 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Optional saved output recipe UUID for a captured run (cannot be combined with configuration)",
                 kind: ParamKind::OutputRecipeId,
+            },
+            Param {
+                name: "drill_maps",
+                required: false,
+                summary: "When true, also generate Gerber X2 drill files (-PTH.gbr, optional -NPTH.gbr) and -Drillmap.gbr with a symbol chart",
+                kind: ParamKind::Bool,
+            },
+            Param {
+                name: "drill_chart_offset_mm",
+                required: false,
+                summary: "Optional vertical offset (-100 to 100 mm) for the drill-map legend below the outline (positive is down)",
+                kind: ParamKind::DrillChartOffset,
             },
         ],
     },
@@ -6592,6 +6626,7 @@ impl Session {
             | DELETE_FOOTPRINTS
             | SET_RULES
             | SET_PLACEMENT_ORIGIN
+            | SET_DRILL_MAP_SYMBOLS
             | board::arc::SET_ARCS
             | board::arc::TRANSFORM_ARCS
             | board::teardrop::EDIT_TEARDROPS
@@ -7738,6 +7773,7 @@ impl Session {
                 | INSPECT_LAYER_GROUPS
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
+                | SET_DRILL_MAP_SYMBOLS
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
                 | SET_SILKSCREEN
@@ -7923,6 +7959,7 @@ impl Session {
                 | DELETE_FOOTPRINTS
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
+                | SET_DRILL_MAP_SYMBOLS
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
                 | SET_SILKSCREEN
@@ -8228,6 +8265,7 @@ impl Session {
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
+            SET_DRILL_MAP_SYMBOLS => self.set_drill_map_symbols(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
             CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | DELETE_VARIANT => self.edit_variant(id, params)?,

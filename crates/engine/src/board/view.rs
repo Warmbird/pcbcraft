@@ -536,6 +536,11 @@ impl<'a> BoardView<'a> {
         self.project.board.silkscreen.unwrap_or_default()
     }
 
+    /// Explicit drill-map symbol overrides keyed by `<pth|npth>:<diameter nm>`.
+    pub fn drill_map_symbols(self) -> &'a std::collections::BTreeMap<String, String> {
+        &self.project.board.drill_map_symbols
+    }
+
     /// Enumerate authored placement IDs in board order without resolving pads, net names or
     /// technical graphics. Pending-removal placements retain their IDs until an authored edit.
     pub fn footprint_ids(self) -> impl ExactSizeIterator<Item = String> + 'a {

@@ -93,6 +93,7 @@ struct Pending {
 pub(crate) struct Exports {
     pending: Option<Pending>,
     latest: Option<(Source, PathBuf)>,
+    pub(super) drill_map: Option<DrillMapControls>,
     /// Tests capture the archive instead of opening a save dialog.
     #[cfg(test)]
     pub(super) captured: Option<(String, Archive)>,
@@ -101,6 +102,16 @@ pub(crate) struct Exports {
     pub(super) captured_file: Option<(String, Vec<u8>)>,
     #[cfg(test)]
     completion: Option<mpsc::SyncSender<Result<Outcome, String>>>,
+}
+
+/// Draft settings held only while the Manufacture menu is open. Edits bind to the
+/// actual board and revision seen at open, not whichever board is focused at Apply.
+#[derive(Debug)]
+pub(super) struct DrillMapControls {
+    pub board: BoardTarget,
+    pub revision: u64,
+    pub symbols: String,
+    pub offset_mm: f64,
 }
 
 impl Exports {
@@ -149,12 +160,48 @@ impl Exports {
         archive: Archive,
         directory: Option<PathBuf>,
     ) -> Result<(), String> {
+        self.start_capture(ctx, source, name, move || Ok(archive), directory)
+    }
+
+    /// Run `capture` on the desktop save worker (or inline for browser downloads / tests) and
+    /// publish the resulting ZIP. Refuses while this editor's export slot is busy.
+    pub(super) fn start_capture(
+        &mut self,
+        ctx: &egui::Context,
+        source: Source,
+        name: String,
+        capture: impl FnOnce() -> Result<Archive, String> + Send + 'static,
+        directory: Option<PathBuf>,
+    ) -> Result<(), String> {
         self.idle()?;
+        let (send, receive) = mpsc::sync_channel(1);
         #[cfg(test)]
         {
-            self.captured = Some((name.clone(), archive.clone()));
+            let _ = (ctx, directory);
+            self.captured = Some((name, capture()?));
+            self.completion = Some(send);
         }
-        self.spawn(ctx, source.kind, Some(source), name, archive.bytes().to_vec(), directory)
+        #[cfg(not(test))]
+        {
+            let kind = source.kind;
+            let ctx = ctx.clone();
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::Builder::new()
+                .name("fabrication-export".into())
+                .spawn(move || {
+                    let _ = send.send(capture().and_then(|archive| native(kind, &name, archive.bytes(), directory.as_deref())));
+                    ctx.request_repaint();
+                })
+                .map_err(|e| e.to_string())?;
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = directory;
+                let _ = send.send(capture().and_then(|archive| request_file_download(&name, archive.bytes(), request_download)));
+                ctx.request_repaint();
+            }
+        }
+        self.pending = Some(Pending { kind: source.kind, source: Some(source), result: receive });
+        Ok(())
     }
 
     /// Save one BOM file or assembly drawing (`kind`) under its suggested `name`, or request its

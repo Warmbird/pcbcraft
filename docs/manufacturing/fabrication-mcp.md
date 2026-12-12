@@ -49,6 +49,18 @@ and `width_mm` and `height_mm` give them in millimeters rounded to 0.01 mm.
 Neither operation writes files
 or changes the project or revision; `execute` does not build or return a ZIP.
 
+Pass optional `drill_maps: true` (and optional `drill_chart_offset_mm` in
+`-100..=100`) to add optional Gerber X2 drill data (`-PTH.gbr`, and `-NPTH.gbr`
+when non-plated openings exist) and the vector drill-map drawing
+(`-Drillmap.gbr`) to the returned files and manifest, and to include
+`fabrication.drill_map_chart` (`rows` with `tool_key`, `symbol`,
+`finished_diameter`, `tolerance`, `plating`, `method`, `span`, `count`, plus a
+matching `csv` string) in the `execute` report. Tool symbols default
+deterministically (`A`, `B`, …) and can be customized per board with
+`pcb.set_drill_map_symbols`. Requesting `drill_maps: true` when a configuration
+or recipe sets `drill: false` is refused. The optional Gerber drill and drawing
+outputs are read back through the Manufacturing reader before export succeeds.
+
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a
 physical board, supplies the filename stem, lists the Gerber layer UUIDs,

@@ -46,3 +46,36 @@ Vias with a stated [via protection](../pcb/via-protection.md#fabrication-output)
 stay in `-PTH.drl` under their ordinary tool. The package lists them, with their
 IPC-4761 type, in `-Via-Protection.csv` at the same positions and drill sizes,
 and the Manufacturing review refuses a schedule row without a matching plated hit.
+
+## Optional Gerber drill maps and drill drawing
+
+Default fabrication export writes only the XNC drill files (`-PTH.drl`, and
+`-NPTH.drl` when non-plated holes or slots are present) plus any machining and
+via-protection schedules. Pass `drill_maps: true` to `pcb.export_fabrication`
+(or use **Manufacture › Drill map… › Export ZIP with drill map** on desktop) to
+also emit Gerber X2 drill data and a stroke-drawn drill map in the same
+coordinate frame and integrity manifest:
+
+- `<stem>-PTH.gbr` (`%TF.FileFunction,Plated,1,N,PTH*%`): positive-polarity
+  Gerber X2 drill data with circular flashes for plated holes and linear strokes
+  for plated slots, using `%TA.AperFunction,ViaDrill*%` for vias and
+  `%TA.AperFunction,ComponentDrill*%` for component pad drills and plated slots.
+- `<stem>-NPTH.gbr` (`%TF.FileFunction,NonPlated,1,N,NPTH*%`): emitted when
+  `-NPTH.drl` is emitted, with circular flashes for non-plated holes and linear
+  strokes for non-plated slots under `%TA.AperFunction,MechanicalDrill*%`.
+- `<stem>-Drillmap.gbr` (`%TF.FileFunction,Drillmap*%`): a positive-polarity
+  vector drawing that places a clearance-bounded tool symbol at each hole centre
+  and routed slot midpoint and renders a tabular drill legend below the board
+  outline (shifted downward by optional `drill_chart_offset_mm`, range
+  `-100..=100` mm, default `0`).
+
+Both `-PTH.gbr` and `-NPTH.gbr` match their corresponding XNC files at exact
+nanometre coordinates and 0.001 mm rounded tool diameters/widths; they never
+emit deprecated `.AperFunction,Slot`. Tool symbols default to `A`, `B`, … in
+deterministic tool order and can be overridden per board with
+`pcb.set_drill_map_symbols` (keys `pth:<diameter_nm>` / `npth:<diameter_nm>`,
+values 1–3 uppercase ASCII alphanumerics starting with a letter). Exporting with
+`drill_maps: true` refuses if two active tools map to the same symbol, if two
+hits share exact coordinates, if adjacent hits are too close to separate their
+symbols cleanly, or if a saved recipe disables drill output. Default exports
+without `drill_maps: true` are unaffected.

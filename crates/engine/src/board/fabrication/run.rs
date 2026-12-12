@@ -1,6 +1,6 @@
 //! Read-only output recipe capture and generation, independent of any destination.
 
-use super::{Archive, DrillChart, Manifest, OriginSource, OutlineView, Output, Selection};
+use super::{Archive, DrillChart, FabricationOptions, Manifest, MapChart, OriginSource, OutlineView, Output, Selection};
 use crate::{
     CommandError, Project, Session,
     board::{drc::CompletedCheck, fill::CapturedZoneFill, origin::Resolved, output_recipe::Units, rules, view::BoardTarget},
@@ -90,6 +90,7 @@ pub struct RunRecord {
 pub struct GeneratedRun {
     files: Vec<Output>,
     drill_chart: DrillChart,
+    drill_map_chart: Option<MapChart>,
     outline: Option<OutlineView>,
     record: RunRecord,
     archive: Option<Archive>,
@@ -104,6 +105,11 @@ impl GeneratedRun {
     /// Census of tools in the emitted drill files; empty if the recipe excludes drills.
     pub(super) fn drill_chart(&self) -> &DrillChart {
         &self.drill_chart
+    }
+
+    /// Symbol chart for optional Gerber drill maps, when requested.
+    pub(super) fn drill_map_chart(&self) -> Option<&MapChart> {
+        self.drill_map_chart.as_ref()
     }
 
     /// Closed board-outline view in the resolved output frame, when the outline layer was selected.
@@ -124,10 +130,14 @@ impl GeneratedRun {
     /// Pack the generated files into one deterministic ZIP, reusing the reviewed archive
     /// already built when the recipe includes assembly layers.
     pub(super) fn into_archive(self) -> Result<Archive, String> {
-        match self.archive {
-            Some(archive) => Ok(archive),
-            None => super::zip_selection(&self.files, true).map(|bytes| Archive { bytes }),
+        let archive = match self.archive {
+            Some(archive) => archive,
+            None => super::zip_selection(&self.files, true).map(|bytes| Archive { bytes })?,
+        };
+        if self.drill_map_chart.is_some() && archive.bytes().len() > super::review::MAX_ZIP_BYTES {
+            return Err("Fabrication ZIP with drill map exceeds 64 MiB; export without the drill map.".into());
         }
+        Ok(archive)
     }
 }
 
@@ -223,6 +233,11 @@ impl CapturedRun {
     /// encodes the selected manufacturing files; it does not read, write or lock a
     /// destination.
     pub fn generate(&self) -> Result<GeneratedRun, String> {
+        self.generate_with_options(FabricationOptions::default())
+    }
+
+    /// Generate files and provenance from this capture with explicit optional-output flags.
+    pub(super) fn generate_with_options(&self, options: FabricationOptions) -> Result<GeneratedRun, String> {
         let recipe =
             self.project.output_recipes().iter().find(|saved| saved.id == self.recipe).ok_or("The captured output recipe is unavailable.")?;
         if recipe.content.units != Units::Mm {
@@ -232,13 +247,18 @@ impl CapturedRun {
             return Err("Fabrication output recipes cannot run with an assembly profile selection yet.".into());
         }
         let view = self.project.board_view(self.target).ok_or("The captured board is unavailable.")?;
-        let header = if recipe.content.gerber_layers.is_empty() && !recipe.content.assembly_layers {
+        let header = if recipe.content.gerber_layers.is_empty() && !recipe.content.assembly_layers && !options.drill_maps {
             String::new()
         } else {
             super::file_attributes::snapshot_header(&self.project.name, self.project_guid(), self.captured_at_utc(), self.source_revision())?
         };
-        let fabrication =
-            view.fabrication_selection(Selection(Some(&recipe.content)), OriginSource::Recipe { recipe: recipe.id }, &header, Some(&self.zone_fill))?;
+        let fabrication = view.fabrication_selection(
+            Selection(Some(&recipe.content)),
+            OriginSource::Recipe { recipe: recipe.id },
+            &header,
+            Some(&self.zone_fill),
+            options,
+        )?;
         let archive = if recipe.content.assembly_layers {
             let bytes = super::zip_selection(&fabrication.files, true)?;
             Some(Archive::reviewed(bytes).map_err(|error| format!("Manufacturing cannot open this package, so no files were generated: {error}"))?)
@@ -259,7 +279,14 @@ impl CapturedRun {
             drc: self.drc,
             manifest: Manifest::from_outputs(&fabrication.files, true),
         };
-        Ok(GeneratedRun { files: fabrication.files, drill_chart: fabrication.drill_chart, outline: fabrication.outline, record, archive })
+        Ok(GeneratedRun {
+            files: fabrication.files,
+            drill_chart: fabrication.drill_chart,
+            drill_map_chart: fabrication.drill_map_chart,
+            outline: fabrication.outline,
+            record,
+            archive,
+        })
     }
 }
 
