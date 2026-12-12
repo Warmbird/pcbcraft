@@ -3214,7 +3214,8 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
         return Err("the first line must be M48".into());
     }
     let (mut unit, mut header, mut drilling, mut tool, mut ended) = (false, true, false, None, false);
-    let mut slot: Option<(String, String, Option<(String, String)>)> = None;
+    let mut slot_start: Option<[String; 2]> = None;
+    let mut slot_end: Option<[String; 2]> = None;
     let mut routing = false;
     for line in lines {
         if ended {
@@ -3254,25 +3255,25 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
         match line {
             "G90" if !drilling => {}
             "G05" => {
-                if slot.is_some() || routing {
+                if slot_start.is_some() || routing {
                     return Err("unclosed routed slot before G05".into());
                 }
                 drilling = true;
             }
             "M30" => {
-                if slot.is_some() || routing {
+                if slot_start.is_some() || routing {
                     return Err("unclosed routed slot before M30".into());
                 }
                 ended = true;
             }
             "M15" => {
-                if slot.as_ref().is_none_or(|(_, _, end)| end.is_some()) || routing {
+                if slot_start.is_none() || slot_end.is_some() || routing {
                     return Err("M15 without routed slot start".into());
                 }
                 routing = true;
             }
             "M16" => {
-                let Some((sx, sy, Some((ex, ey)))) = slot.take() else {
+                let (Some([sx, sy]), Some([ex, ey])) = (slot_start.take(), slot_end.take()) else {
                     return Err("M16 without routed slot end".into());
                 };
                 if !routing {
@@ -3284,7 +3285,7 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
                 read.slot_records.push((read.tools[&selected].clone(), sx, sy, ex, ey));
             }
             _ if line.starts_with("G00X") => {
-                if !drilling || slot.is_some() || routing {
+                if !drilling || slot_start.is_some() || routing {
                     return Err(format!("unexpected G00: {line}"));
                 }
                 let (x, y) = line.strip_prefix("G00X").and_then(|rest| rest.split_once('Y')).ok_or_else(|| format!("coordinate: {line}"))?;
@@ -3293,7 +3294,7 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
                 }
                 let _ = tool.ok_or_else(|| format!("slot without tool: {line}"))?;
                 drilling = false;
-                slot = Some((x.to_owned(), y.to_owned(), None));
+                slot_start = Some([x.to_owned(), y.to_owned()]);
             }
             _ if line.starts_with("G01X") => {
                 if !routing {
@@ -3303,10 +3304,10 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
                 if parse_xnc_decimal(x, true).is_none() || parse_xnc_decimal(y, true).is_none() {
                     return Err(format!("coordinate: {line}"));
                 }
-                let Some((_, _, end @ None)) = slot.as_mut() else {
+                if slot_end.is_some() {
                     return Err(format!("duplicate G01 in slot: {line}"));
-                };
-                *end = Some((x.to_owned(), y.to_owned()));
+                }
+                slot_end = Some([x.to_owned(), y.to_owned()]);
             }
             _ if line.starts_with('T') => {
                 let number: u32 = line.get(1..).unwrap_or_default().parse().map_err(|_| format!("tool selection: {line}"))?;
