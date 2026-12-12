@@ -270,7 +270,6 @@ pub struct CopperEditJob {
     relation_groups: Option<Vec<Vec<usize>>>,
     unroute: Option<unroute::Planner>,
     stitch: Option<crate::board::stitch::region::Planner>,
-    canceled: Arc<AtomicBool>,
     merge: Option<merge::Planner>,
     fanout: Option<fanout::Planning>,
     merge_report_budget: usize,
@@ -480,7 +479,6 @@ impl Session {
             relation_groups: None,
             unroute: None,
             stitch: None,
-            canceled: Arc::new(AtomicBool::new(false)),
             merge: None,
             fanout: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
@@ -758,10 +756,6 @@ impl CopperEditJob {
     pub fn source(&self) -> &Source {
         &self.context.source
     }
-    /// Shared host cancellation flag sampled by resumable planners and kernel work.
-    pub fn cancellation(&self) -> Arc<AtomicBool> {
-        self.canceled.clone()
-    }
     /// Capture an isolated browser fill+diagnostics request when a copper edit requires a
     /// planar zone pour on `wasm32`, avoiding foreground kernel work on the UI thread.
     pub fn browser_fill_request(&mut self) -> Option<Result<String, String>> {
@@ -856,6 +850,9 @@ impl CopperEditJob {
     /// Finish a cancelled job: drop pending work and any result, so `take_result` returns
     /// `Ok(None)` like other cancelled snapshot jobs.
     fn finish_canceled(&mut self) -> bool {
+        self.stitch = None;
+        self.unroute = None;
+        self.merge = None;
         self.fanout = None;
         self.regeneration = None;
         self.finalize = None;
@@ -876,21 +873,10 @@ impl CopperEditJob {
             return true;
         }
         if self.canceled.load(Ordering::Acquire) {
-            self.stitch = None;
-            self.unroute = None;
-            self.merge = None;
-            self.regeneration = None;
-            self.finalize = None;
-            self.replacement_validation = None;
-            self.result = None;
-            self.phase = PHASE_DONE;
-            return true;
+            return self.finish_canceled();
         }
         if budget == 0 {
             return false;
-        }
-        if self.canceled.load(Ordering::Acquire) {
-            return self.finish_canceled();
         }
         if let Some(search) = self.stop.take() {
             return search.step(self, budget);
@@ -901,18 +887,8 @@ impl CopperEditJob {
         }
         let done = match advanced {
             Ok(done) => done,
-            Err(_) if self.canceled.load(Ordering::Acquire) => {
-                self.stitch = None;
-                self.unroute = None;
-                self.merge = None;
-                self.regeneration = None;
-                self.finalize = None;
-                self.replacement_validation = None;
-                self.result = None;
-                self.phase = PHASE_DONE;
-                true
-            }
             Err(error) => {
+                self.stitch = None;
                 self.regeneration = None;
                 self.finalize = None;
                 self.loop_planner = None;
@@ -2758,7 +2734,6 @@ mod tests {
                 id: via,
                 net_assignment: None,
                 locked: false,
-                stitch_group: None,
                 at,
                 diameter_nm: 500_000,
                 drill_nm: 300_000,
