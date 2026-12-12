@@ -372,6 +372,117 @@ fn multi_layer_loop_removes_redundant_old_vias_and_respects_via_locks() {
     assert_eq!(all_vias(&s), old_vias);
 }
 
+/// Build an old Front-Back-Front route between the first two ACCEPTED pads, flip the third
+/// ACCEPTED pad's footprint to Back, and draw a Back pour of the net named by `pour_net` (the
+/// route's own net when `None`) that touches the old Back leg and the remote Back pad.
+/// Returns the session, front layer, the two route pads, and the old track and via IDs.
+fn pour_fed_remote_pad_board(pour_net: Option<&str>) -> (Session, Uuid, Point, Point, Vec<Uuid>, Vec<Uuid>) {
+    let mut s = tests::routed_fixture();
+    let layers = tests::copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let pads = accepted_pads(&s);
+    let (a, b, remote) = (pads[0], pads[1], pads[2]);
+
+    // The third ACCEPTED pad's footprint moves to Back in place, so it is reachable only on Back.
+    let footprint = tests::view(&s).footprints().find(|fp| fp.pads.iter().any(|pad| pad.center == remote)).unwrap();
+    let (footprint, position) = (footprint.id.clone(), footprint.position);
+    s.apply(
+        crate::SET_FOOTPRINT_TRANSFORM,
+        &json!({"board":board(&s),"footprint":footprint,"x_nm":position.x_nm,"y_nm":position.y_nm,"rotation":0,"side":"back",
+        "expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let remote = tests::view(&s)
+        .footprints()
+        .filter(|fp| fp.id == footprint)
+        .flat_map(|fp| fp.pads.into_iter())
+        .find(|pad| pad.net.as_deref() == Some("ACCEPTED"))
+        .unwrap()
+        .center;
+
+    // Old route: Front from a, Back along y = 6 mm, Front down to b.
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": DEFAULT_WIDTH_NM,
+            "points": detour(a, b, 6 * MM),
+            "layer_changes": [{"at": 1, "layer": back}, {"at": 2, "layer": front}],
+            "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM,
+            "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let old_tracks = all_tracks(&s);
+    let old_vias = all_vias(&s);
+    assert_eq!((old_tracks.len(), old_vias.len()), (3, 2));
+
+    // An L-shaped Back pour: a bar over the old Back leg, and a leg down onto the remote pad.
+    let route_net = tests::view(&s).copper_nets().unwrap()[&old_vias[0]].clone();
+    let net_name = pour_net.unwrap_or(route_net.as_str()).to_owned();
+    let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"].as_str() == Some(net_name.as_str()))
+        .map(|row| row["anchor"].clone())
+        .unwrap();
+    let (left, mid, right) = (a.x_nm + 2 * MM, remote.x_nm - MM / 4, remote.x_nm + MM / 4);
+    let bottom = remote.y_nm - MM / 4;
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"board":board(&s),"layer":back,"target":{"kind":"derived","anchor":anchor},
+        "points":[at(left, 5 * MM), at(mid, 5 * MM), at(mid, bottom), at(right, bottom), at(right, 7 * MM), at(left, 7 * MM)],
+        "expected_revision":s.revision()}),
+    )
+    .unwrap();
+    (s, front, a, b, old_tracks, old_vias)
+}
+
+/// A Front-only bypass keeps the route's own endpoints, but the old Back leg and vias feed a
+/// remote Back pad through a same-net pour. Preview and apply keep that copper and list it.
+#[test]
+fn same_net_pour_feeding_a_remote_pad_keeps_the_old_route() {
+    let (mut s, front, a, b, old_tracks, old_vias) = pour_fed_remote_pad_board(None);
+    let back_leg = tests::view(&s).tracks().iter().find(|track| track.layer != front).unwrap().id;
+    let revision = s.revision();
+    let preview = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), true);
+    assert_eq!(s.revision(), revision, "a preview changes nothing");
+    for report in [preview, reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false)] {
+        assert_eq!(report["changed"], false);
+        assert_eq!(report["removed_tracks"], json!([]));
+        assert_eq!(report["removed_vias"], json!([]));
+        let kept: BTreeSet<Uuid> = serde_json::from_value(report["kept_locked"].clone()).unwrap();
+        // The pour covers the Back leg and the via at b's end (it starts 2 mm right of a).
+        assert!(kept.contains(&back_leg), "the pour-touching Back leg is reported: {kept:?}");
+        assert!(old_vias.iter().any(|via| kept.contains(via)), "the pour-touching via is reported: {kept:?}");
+        assert!(kept.iter().all(|id| old_tracks.contains(id) || old_vias.contains(id)), "only old copper is reported");
+    }
+    let tracks = all_tracks(&s);
+    assert!(old_tracks.iter().all(|track| tracks.contains(track)), "the old route stays");
+    assert_eq!(all_vias(&s), old_vias);
+}
+
+/// Control: the same pour on another net cannot join the old route to anything, so the
+/// ordinary bypass still removes the old route and its vias.
+#[test]
+fn other_net_pour_does_not_keep_the_old_route() {
+    let other = tests::view(&tests::routed_fixture())
+        .footprints()
+        .flat_map(|fp| fp.pads.into_iter())
+        .find_map(|pad| pad.net.filter(|net| net != "ACCEPTED"))
+        .unwrap();
+    let (mut s, front, a, b, old_tracks, old_vias) = pour_fed_remote_pad_board(Some(other.as_str()));
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false);
+    assert_eq!(report["changed"], true);
+    assert_eq!(report["removed_tracks"], json!(old_tracks));
+    assert_eq!(report["removed_vias"], json!(old_vias));
+    assert_eq!(report["kept_locked"], json!([]));
+    assert!(all_vias(&s).is_empty());
+}
+
 /// An unlocked via with an explicit net assignment protects its old chain and is reported in `kept_locked`.
 #[test]
 fn unlocked_via_with_explicit_net_assignment_is_kept_and_reported() {
@@ -526,7 +637,9 @@ fn shorting_reroute_is_refused_without_removing_old_copper() {
         "expected_revision": revision,
     });
     let error = s.execute(ADD_TRACKS, &params).unwrap_err();
-    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("would connect")), "{error:?}");
+    let CommandError::JoinsNets { details, .. } = error else { panic!("{error:?}") };
+    assert_eq!(details["layer"], json!(front));
+    assert_eq!(details["obstacle"]["kind"], "pad");
     assert_eq!(s.revision(), revision);
     assert_eq!(all_tracks(&s), before_tracks);
 }
@@ -1048,6 +1161,7 @@ fn budgeted_loop_removal_yields_and_cancellation_preserves_state() {
     assert_eq!(actual["changed"], expected["changed"]);
     assert_eq!(actual["removed_tracks"], expected["removed_tracks"]);
     assert_eq!(actual["removed_vias"], expected["removed_vias"]);
+    assert_eq!(actual["removed_teardrops"], expected["removed_teardrops"]);
     assert_eq!(actual["kept_narrower"], expected["kept_narrower"]);
     assert_eq!(actual["kept_locked"], expected["kept_locked"]);
 }
@@ -1325,7 +1439,7 @@ fn interior_contact_on_added_segment_preserves_existing_via_and_matches_split_ro
     let mut planner = super::loops::Planner::new(cand_arc, lands, members, added);
     let (cleaned, report_ml) = loop {
         if let Some(done) = planner.step(usize::MAX) {
-            break done;
+            break done.unwrap();
         }
     };
     assert!(report_ml.changed(), "expected old front and back arches to be removed");
@@ -1502,7 +1616,7 @@ fn build_periodic_bay_comb(m_bays: usize, widen_boundary: bool) -> (Session, Uui
     // spine drops boundary `4k+4` to degree 2, merging bay `k+1`'s spine with the protected
     // boundary rung so no dangling stub is created; thus for even `m_bays`, exactly `m_bays / 2`
     // bay spines peel (`(m_bays / 2) * 4 + (3 * m_bays) * 2 = 8 * m_bays` tracks total).
-    debug_assert_eq!(m_bays % 2, 0);
+    debug_assert!(m_bays.is_multiple_of(2));
     let expected_removed = 8 * m_bays;
     (s, front, rail_pts, boundary_ids, expected_removed)
 }
@@ -1585,7 +1699,7 @@ fn build_alternating_rung_comb(k_rungs: usize) -> (Session, Uuid, Vec<Point>, Uu
     let bridge_id = push_track(at(ac.x_nm, spine_y), at(ac.x_nm, rail_y));
     for j in 1..=k_rungs {
         let x = ac.x_nm - (j as i64) * pitch;
-        let dx = if j % 2 == 1 { 250_000 } else { (100_000 + (j as i64) * 50).min(150_000) };
+        let dx = if !j.is_multiple_of(2) { 250_000 } else { (100_000 + (j as i64) * 50).min(150_000) };
         let elbow = at(x + dx, spine_y - 350_000);
         push_track(at(x, spine_y), elbow);
         push_track(elbow, at(x, rail_y));
@@ -1662,11 +1776,12 @@ fn protected_via_comb_peels_without_restarts_and_reports_kept_locked() {
             id: vid,
             net_assignment: None,
             locked: true,
+            stitch_group: None,
             at: at(x, spine_y),
             diameter_nm: 600_000,
             drill_nm: 300_000,
-            protection: None,
             test_points: crate::board::test_points::Flags::default(),
+            protection: None,
         });
         locked_via_ids.push(vid);
     }
@@ -1785,9 +1900,9 @@ fn reference_greedy_remove(tracks: &[Track], vias: &[Via], added: &BTreeSet<Uuid
             adj[vi].iter().all(|&(ei, _)| !added.contains(&cur[ei].id))
         };
 
-        type CandidateChain = (u128, Reverse<Uuid>, Vec<Uuid>, Vec<Uuid>);
+        type ChainCandidate = (u128, Reverse<Uuid>, Vec<Uuid>, Vec<Uuid>);
         let mut visited_e = vec![false; cur.len()];
-        let mut best: Option<CandidateChain> = None;
+        let mut best: Option<ChainCandidate> = None;
         kept_locked.clear();
         kept_narrower.clear();
 
@@ -2011,11 +2126,12 @@ fn general_peeling_matches_reference_greedy_removal_order() {
                     id: vid,
                     net_assignment: None,
                     locked: v_locked,
+                    stitch_group: None,
                     at: at(x1, spine_y),
                     diameter_nm: 600_000,
                     drill_nm: 300_000,
-                    protection: None,
                     test_points: crate::board::test_points::Flags::default(),
+                    protection: None,
                 });
             }
         }
@@ -2068,7 +2184,7 @@ fn general_peeling_matches_reference_greedy_removal_order() {
         let mut planner = super::loops::Planner::new(cand_arc, lands, members, added);
         let (cleaned, report) = loop {
             if let Some(done) = planner.step(usize::MAX) {
-                break done;
+                break done.unwrap();
             }
         };
 
@@ -2163,4 +2279,989 @@ fn long_unbranched_chain_yields_cooperatively_during_walk_and_merge() {
     let actual = prepared.loop_removal().unwrap().report(board(&s_step), false);
     assert_eq!(actual["removed_tracks"], expected["removed_tracks"]);
     assert_eq!(actual["removed_vias"], expected["removed_vias"]);
+}
+
+/// Regression for cooperative per-poll boundedness across:
+/// - many small disjoint islands (`island.len() < WORK_CHUNK`),
+/// - a single straight rail with hundreds of interior rung contacts (`PairIndex` + interior split + HDT), and
+/// - large non-added rings and long locked/wider chains reported without removal.
+#[test]
+fn bounded_cooperative_yields_across_small_islands_interior_rails_and_blocked_chains() {
+    let w = 100_000i64;
+
+    let assert_same_diff = |actual: &Value, expected: &Value| {
+        assert_eq!(actual["changed"], expected["changed"]);
+        assert_eq!(actual["dry_run"], expected["dry_run"]);
+        assert_eq!(actual["removed_tracks"], expected["removed_tracks"]);
+        assert_eq!(actual["removed_vias"], expected["removed_vias"]);
+        assert_eq!(actual["removed_teardrops"], expected["removed_teardrops"]);
+        assert_eq!(actual["kept_narrower"], expected["kept_narrower"]);
+        assert_eq!(actual["kept_locked"], expected["kept_locked"]);
+        assert_eq!(actual["added_tracks"].as_array().unwrap().len(), expected["added_tracks"].as_array().unwrap().len());
+        assert_eq!(actual["added_vias"].as_array().unwrap().len(), expected["added_vias"].as_array().unwrap().len());
+    };
+
+    // 1) 400 small disjoint 2-track islands plus one tiny loop on the routed pads.
+    let build_many_small_islands = || -> (Session, Uuid, Vec<Point>) {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (a, b) = (pads[0], pads[1]);
+
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let mut next_id = 1u128;
+        let mut push_track = |start: Point, end: Point| {
+            let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+            next_id += 1;
+            board_data.tracks.push(Track { id, layer: front, width_nm: w, start, end, locked: false });
+        };
+
+        // Active 3-segment old route between pads `a` and `b`.
+        push_track(a, at(a.x_nm, 6 * MM));
+        push_track(at(a.x_nm, 6 * MM), at(b.x_nm, 6 * MM));
+        push_track(at(b.x_nm, 6 * MM), b);
+
+        // 400 disjoint 2-segment islands far from the routed pads.
+        for i in 0..400i64 {
+            let base_x = -80 * MM + (i % 40) * 3 * MM;
+            let base_y = 30 * MM + (i / 40) * 3 * MM;
+            push_track(at(base_x, base_y), at(base_x + MM, base_y));
+            push_track(at(base_x + MM, base_y), at(base_x + MM, base_y + MM));
+        }
+        board_data.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+        (s, front, detour(a, b, -4 * MM))
+    };
+
+    let (mut s_small_sync, f_small_sync, pts_small_sync) = build_many_small_islands();
+    let expected_small = reroute(&mut s_small_sync, f_small_sync, w, &pts_small_sync, false);
+    assert_eq!(expected_small["removed_tracks"].as_array().unwrap().len(), 3);
+
+    let (s_small_step, f_small_step, pts_small_step) = build_many_small_islands();
+    let small_params = json!({
+        "board": board(&s_small_step),
+        "layer": f_small_step,
+        "width_nm": w,
+        "points": pts_small_step,
+        "remove_loops": true,
+        "expected_revision": s_small_step.revision(),
+    });
+    let mut job = s_small_step.prepare_copper_edit(ADD_TRACKS, &small_params).unwrap();
+    let mut small_steps = 0usize;
+    while !job.step(1) {
+        if job.progress().stage == "Removing redundant loops" {
+            small_steps += 1;
+        }
+    }
+    assert!(small_steps >= 25, "expected cooperative yields across 400 small islands, got {small_steps}");
+    let actual_small = job.take_result().unwrap().unwrap().loop_removal().unwrap().report(board(&s_small_step), false);
+    assert_same_diff(&actual_small, &expected_small);
+
+    // 2) Single straight added rail touching 300 comb rungs in its interior.
+    let (mut s_comb_sync, f_comb_sync, pts_comb_sync) = build_comb_board(300);
+    let expected_comb = reroute(&mut s_comb_sync, f_comb_sync, w, &pts_comb_sync, false);
+    assert_eq!(expected_comb["removed_tracks"].as_array().unwrap().len(), 600);
+
+    let (s_comb_step, f_comb_step, pts_comb_step) = build_comb_board(300);
+    let comb_params = json!({
+        "board": board(&s_comb_step),
+        "layer": f_comb_step,
+        "width_nm": w,
+        "points": pts_comb_step,
+        "remove_loops": true,
+        "expected_revision": s_comb_step.revision(),
+    });
+    let mut job = s_comb_step.prepare_copper_edit(ADD_TRACKS, &comb_params).unwrap();
+    let mut comb_steps = 0usize;
+    while !job.step(1) {
+        if job.progress().stage == "Removing redundant loops" {
+            comb_steps += 1;
+        }
+    }
+    assert!(comb_steps >= 100, "expected cooperative yields across interior rail splitting and PairIndex, got {comb_steps}");
+    let actual_comb = job.take_result().unwrap().unwrap().loop_removal().unwrap().report(board(&s_comb_step), false);
+    assert_same_diff(&actual_comb, &expected_comb);
+
+    // 3) Large non-added ring + long locked chain and long wider chain reported without removal.
+    let build_blocked_chain = |locked: bool| -> (Session, Uuid, Vec<Point>) {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (a, b) = (pads[0], pads[1]);
+        let segs = 300usize;
+        let dir = if b.x_nm >= a.x_nm { 1i64 } else { -1i64 };
+        let chain_w = if locked { w } else { w * 2 };
+        let chain_step = if locked { 200_000i64 } else { 300_000i64 };
+        let start_pt = at(a.x_nm, -6 * MM);
+        let end_pt = at(a.x_nm + dir * (segs as i64) * chain_step, -6 * MM);
+        let arch_y = -10 * MM;
+
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let mut next_id = 1u128;
+        let mut push_track = |start: Point, end: Point, width_nm: i64, is_locked: bool| {
+            let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+            next_id += 1;
+            board_data.tracks.push(Track { id, layer: front, width_nm, start, end, locked: is_locked });
+        };
+
+        // Pre-existing 602-segment ring hanging above pad `a` (non-added biconnected block).
+        let ring_y0 = 20 * MM;
+        let ring_y1 = 22 * MM;
+        let ring_dx = 200_000i64;
+        let ring_x0 = a.x_nm;
+        let ring_x1 = a.x_nm + dir * (segs as i64) * ring_dx;
+        push_track(a, at(ring_x0, ring_y0), w, false);
+        push_track(at(ring_x0, ring_y0), at(ring_x0, ring_y1), w, false);
+        for i in 0..segs {
+            let x0 = ring_x0 + dir * (i as i64) * ring_dx;
+            let x1 = ring_x0 + dir * ((i + 1) as i64) * ring_dx;
+            push_track(at(x0, ring_y0), at(x1, ring_y0), w, false);
+            push_track(at(x0, ring_y1), at(x1, ring_y1), w, false);
+        }
+        push_track(at(ring_x1, ring_y0), at(ring_x1, ring_y1), w, false);
+
+        // Long protected arch (302 segments) between `start_pt` and `end_pt`, attached to `a` and `b`.
+        push_track(a, start_pt, w, false);
+        push_track(start_pt, at(start_pt.x_nm, arch_y), chain_w, locked);
+        for i in 0..segs {
+            let x0 = start_pt.x_nm + dir * (i as i64) * chain_step;
+            let x1 = start_pt.x_nm + dir * ((i + 1) as i64) * chain_step;
+            push_track(at(x0, arch_y), at(x1, arch_y), chain_w, locked);
+        }
+        push_track(at(end_pt.x_nm, arch_y), end_pt, chain_w, locked);
+        push_track(end_pt, at(end_pt.x_nm, -3 * MM), w, false);
+        push_track(at(end_pt.x_nm, -3 * MM), at(b.x_nm, -3 * MM), w, false);
+        push_track(at(b.x_nm, -3 * MM), b, w, false);
+
+        board_data.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+        (s, front, vec![start_pt, end_pt])
+    };
+
+    for locked in [true, false] {
+        let (mut s_blk_sync, f_blk_sync, pts_blk_sync) = build_blocked_chain(locked);
+        let expected_blk = reroute(&mut s_blk_sync, f_blk_sync, w, &pts_blk_sync, false);
+        assert_eq!(expected_blk["changed"], false);
+        if locked {
+            assert_eq!(expected_blk["kept_locked"].as_array().unwrap().len(), 302);
+            assert_eq!(expected_blk["kept_narrower"].as_array().unwrap().len(), 0);
+        } else {
+            assert_eq!(expected_blk["kept_locked"].as_array().unwrap().len(), 0);
+            assert_eq!(expected_blk["kept_narrower"].as_array().unwrap().len(), 302);
+        }
+
+        let (s_blk_step, f_blk_step, pts_blk_step) = build_blocked_chain(locked);
+        let blk_params = json!({
+            "board": board(&s_blk_step),
+            "layer": f_blk_step,
+            "width_nm": w,
+            "points": pts_blk_step,
+            "remove_loops": true,
+            "expected_revision": s_blk_step.revision(),
+        });
+        let mut job = s_blk_step.prepare_copper_edit(ADD_TRACKS, &blk_params).unwrap();
+        let mut blk_steps = 0usize;
+        while !job.step(1) {
+            if job.progress().stage == "Removing redundant loops" {
+                blk_steps += 1;
+            }
+        }
+        assert!(blk_steps >= 60, "expected cooperative yields across non-added ring and blocked chain (locked={locked}), got {blk_steps}");
+        let actual_blk = job.take_result().unwrap().unwrap().loop_removal().unwrap().report(board(&s_blk_step), false);
+        assert_same_diff(&actual_blk, &expected_blk);
+    }
+}
+
+/// Regression (F5): `pcb.add_tracks` with `remove_loops: true` is supported on boards with
+/// teardrops, removes the redundant loop, and regenerates teardrops cleanly.
+#[test]
+fn add_tracks_remove_loops_regenerates_teardrops() {
+    use crate::board::{
+        setup::LayerPurpose,
+        teardrop::{EDIT_TEARDROPS, Length, Parameters, Record},
+    };
+
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let b = board(&s);
+    let outline = tests::view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [at(-20 * MM, -20 * MM), at(40 * MM, -20 * MM), at(40 * MM, 40 * MM), at(-20 * MM, 40 * MM)];
+    let outline_params = json!({"board": b, "layer": outline, "points": corners, "closed": true, "expected_revision": s.revision()});
+    s.apply(crate::ADD_DRAWING, &outline_params).unwrap();
+
+    // Place a standalone via + track with a teardrop on the board.
+    let via_pt = at(0, 20 * MM);
+    let via_params = json!({"board": b, "at": via_pt, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": s.revision()});
+    s.apply(ADD_VIA, &via_params).unwrap();
+    add(&mut s, front, 100_000, &[via_pt, at(2 * MM, 20 * MM)]);
+    let via_id = all_vias(&s)[0];
+    let stub_id = all_tracks(&s)[0];
+    let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
+    let record = Record { id: Uuid::from_u128(0x7ea5), via: via_id, track: stub_id, parameters };
+    s.execute(EDIT_TEARDROPS, &json!({"board": b, "edits": {"add": [record], "remove": []}, "expected_revision": s.revision()})).unwrap();
+    assert_eq!(tests::view(&s).teardrops(), &[record]);
+
+    // Route an old detour above the pads, then re-route below with `remove_loops: true`.
+    let pads = accepted_pads(&s);
+    let (a, b_pad) = (pads[0], pads[1]);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b_pad, 6 * MM));
+    let groups_before = pad_groups_with_contacts(&s);
+
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b_pad, -4 * MM), false);
+    assert_eq!(report["changed"], true, "{report}");
+    assert_eq!(report["removed_tracks"].as_array().unwrap().len(), 3, "{report}");
+    assert_eq!(pad_groups_with_contacts(&s), groups_before);
+    assert_eq!(tests::view(&s).teardrops(), &[record]);
+}
+
+/// Regression: an added via at A that closes an open front/back chain joined by an existing
+/// via at B must not merge pre-route layers when computing old-bridge flags (so the redundant
+/// old front/back path and via at B are removed), while an existing via at A still protects a
+/// pre-existing front/back ring.
+#[test]
+fn added_via_closing_front_and_back_chain_removes_old_path_while_old_via_protects_ring() {
+    let build_open_chain = |with_old_via_at_a: bool| {
+        let mut s = tests::routed_fixture();
+        let layers = tests::copper_layers(&s);
+        let (front, back) = (layers[0], layers[1]);
+        let pads = accepted_pads(&s);
+        let lead_start = pads[0];
+        let pt_a = at(lead_start.x_nm, lead_start.y_nm + 6 * MM);
+        let pt_b = at(lead_start.x_nm + 8 * MM, lead_start.y_nm + 6 * MM);
+
+        // Old front track A->B, old via at B, old back track B->A: open at A unless an old via sits there.
+        s.apply(
+            ADD_TRACKS,
+            &json!({
+                "board": board(&s),
+                "layer": front,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "points": [pt_a, pt_b, pt_a],
+                "layer_changes": [{"at": 1, "layer": back}],
+                "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM,
+                "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        if with_old_via_at_a {
+            // Place an existing via touching both old tracks near A (offset slightly so the new
+            // route's via at A is not rejected as a duplicate via at the same center).
+            let old_a = at(pt_a.x_nm + 200_000, pt_a.y_nm);
+            s.apply(
+                ADD_VIA,
+                &json!({
+                    "board": board(&s),
+                    "at": old_a,
+                    "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM,
+                    "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+                    "expected_revision": s.revision(),
+                }),
+            )
+            .unwrap();
+        }
+        (s, front, back, lead_start, pt_a)
+    };
+
+    // Case 1: open at A before the route -> front lead ending at A with a new via at A closes
+    // the loop and removes both old tracks and the old via at B.
+    let (mut s_open, front, back, lead_start, pt_a) = build_open_chain(false);
+    let old_tracks = all_tracks(&s_open);
+    let old_vias = all_vias(&s_open);
+    assert_eq!(old_tracks.len(), 2);
+    assert_eq!(old_vias.len(), 1);
+    let reply = s_open
+        .execute(
+            ADD_TRACKS,
+            &json!({
+                "board": board(&s_open),
+                "layer": front,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "points": [lead_start, pt_a],
+                "layer_changes": [{"at": 1, "layer": back}],
+                "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM,
+                "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+                "remove_loops": true,
+                "expected_revision": s_open.revision(),
+            }),
+        )
+        .unwrap();
+    let report = &reply["loop_removal"];
+    assert_eq!(report["changed"], true, "open front/back old chain must be removed when closed by an added via");
+    assert_eq!(report["removed_tracks"], json!(old_tracks));
+    assert_eq!(report["removed_vias"], json!(old_vias));
+    assert_eq!(all_tracks(&s_open).len(), 1);
+    assert_eq!(all_vias(&s_open).len(), 1);
+
+    // Case 2: existing old via already joins the front and back tracks near A -> pre-existing
+    // ring must be preserved.
+    let (mut s_ring, front, back, lead_start, pt_a) = build_open_chain(true);
+    let ring_tracks = all_tracks(&s_ring);
+    let ring_vias = all_vias(&s_ring);
+    assert_eq!(ring_tracks.len(), 2);
+    assert_eq!(ring_vias.len(), 2);
+    let ring_reply = s_ring
+        .execute(
+            ADD_TRACKS,
+            &json!({
+                "board": board(&s_ring),
+                "layer": front,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "points": [lead_start, pt_a],
+                "layer_changes": [{"at": 1, "layer": back}],
+                "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM,
+                "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+                "remove_loops": true,
+                "expected_revision": s_ring.revision(),
+            }),
+        )
+        .unwrap();
+    let ring_report = &ring_reply["loop_removal"];
+    assert_eq!(ring_report["changed"], false, "pre-existing ring joined by an old via at A must be kept");
+    assert_eq!(ring_report["removed_tracks"], json!([]));
+    assert_eq!(ring_report["removed_vias"], json!([]));
+    assert!(ring_tracks.iter().all(|id| all_tracks(&s_ring).contains(id)));
+    assert!(ring_vias.iter().all(|id| all_vias(&s_ring).contains(id)));
+}
+
+/// Regression: loop removal must never delete old copper that is the sole physical bridge
+/// connecting pads — both when a new route only touches old track tips without touching the
+/// pads themselves, and when two pads touch one deleted track's end cap.
+#[test]
+fn loop_removal_keeps_old_chain_when_deletion_would_disconnect_pads() {
+    // Subcase A: new route touches old track tips at both ends without touching pad A or pad B.
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let lands_vec = super::lands(tests::view(&s));
+    let land_a = lands_vec.iter().find(|l| l.center == pads[0]).unwrap();
+    let land_b = lands_vec.iter().find(|l| l.center == pads[1]).unwrap();
+    let bounds_a = land_a.contour().bounds();
+    let bounds_b = land_b.contour().bounds();
+    let top_a = bounds_a[3].round() as i64;
+    let top_b = bounds_b[3].round() as i64;
+    let ax = land_a.center.x_nm;
+    let bx = land_b.center.x_nm;
+
+    let width = 600_000i64; // radius = 300_000 nm
+    let old_start = at(ax, top_a + 250_000); // touches pad A above its top edge (overlap 50 um)
+    let old_end = at(bx, top_b + 250_000); // touches pad B above its top edge (overlap 50 um)
+    let new_start = at(ax - 450_000, top_a + 550_000); // touches old_start cap (dist 541 um < 600 um), misses pad A (+250 um above)
+    let new_end = at(bx + 450_000, top_b + 550_000); // touches old_end cap (dist 541 um < 600 um), misses pad B (+250 um above)
+
+    add(&mut s, front, width, &[old_start, at(ax, top_a + 6 * MM), at(bx, top_b + 6 * MM), old_end]);
+    let old_tracks = all_tracks(&s);
+    let before_groups = pad_groups(&s);
+    assert!(before_groups.iter().any(|g| g.contains(&land_a.key) && g.contains(&land_b.key)));
+
+    let tip_route = [
+        new_start,
+        at(ax - 4 * MM, top_a + 550_000),
+        at(ax - 4 * MM, top_a + 10 * MM),
+        at(bx + 4 * MM, top_b + 10 * MM),
+        at(bx + 4 * MM, top_b + 550_000),
+        new_end,
+    ];
+    let kept_report = reroute(&mut s, front, width, &tip_route, false);
+    assert_eq!(kept_report["changed"], false, "old chain bridging pads must be kept when new route misses pads");
+    assert_eq!(kept_report["removed_tracks"], json!([]));
+    assert!(old_tracks.iter().all(|id| all_tracks(&s).contains(id)));
+    assert_eq!(pad_groups(&s), before_groups, "pads must stay connected after tip-only reroute");
+
+    // Control: undo the tip-only reroute and route directly between pad A and pad B -> old chain IS removed.
+    s.apply("edit.undo", &json!({})).unwrap();
+    let removed_report = reroute(&mut s, front, width, &detour(land_a.center, land_b.center, land_a.center.y_nm - 5 * MM), false);
+    assert_eq!(removed_report["changed"], true, "direct pad-to-pad reroute must still remove the redundant old chain");
+    assert_eq!(removed_report["removed_tracks"], json!(old_tracks));
+    assert_eq!(pad_groups(&s), before_groups);
+
+    // Subcase B: two non-touching pads both touch one old track's wide end cap, while the new
+    // route touches only one of those pads (and the other pad across the board).
+    let mut s_cap = super::super::ratsnest::tests::fixture();
+    let cap_symbols: Vec<_> = s_cap.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    s_cap
+        .apply(
+            crate::CONNECT_PINS,
+            &json!({
+                "from": {"symbol": cap_symbols[0], "terminal": "1"},
+                "to": {"symbol": cap_symbols[0], "terminal": "2"},
+                "expected_revision": s_cap.revision(),
+            }),
+        )
+        .unwrap();
+    s_cap
+        .apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s_cap.revision()}))
+        .unwrap();
+    s_cap.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":s_cap.revision()})).unwrap();
+    let front_cap = tests::copper_layers(&s_cap)[0];
+    let cap_lands = super::lands(tests::view(&s_cap));
+    let mut r1_pads: Vec<Point> = tests::view(&s_cap)
+        .footprints()
+        .find(|fp| fp.pads.iter().filter(|p| p.net.as_deref() == Some("ACCEPTED")).count() == 2)
+        .unwrap()
+        .pads
+        .into_iter()
+        .map(|p| p.center)
+        .collect();
+    r1_pads.sort_by_key(|p| p.x_nm);
+    let cap_land_1 = cap_lands.iter().find(|l| l.center == r1_pads[0]).unwrap();
+    let cap_land_2 = cap_lands.iter().find(|l| l.center == r1_pads[1]).unwrap();
+    let x1_max = cap_land_1.contour().bounds()[2].round() as i64;
+    let x2_min = cap_land_2.contour().bounds()[0].round() as i64;
+    let pad_gap = x2_min - x1_max;
+    assert!(pad_gap > 100_000, "expected two non-touching pads on the same footprint, gap={pad_gap}");
+    let p_other = accepted_pads(&s_cap).into_iter().find(|p| *p != r1_pads[0] && *p != r1_pads[1]).unwrap();
+
+    let cap_y = r1_pads[0].y_nm;
+    let cap_width = pad_gap + 200_000; // radius = pad_gap/2 + 100 um -> overlaps both pad 1 and pad 2
+    let cap_r = cap_width / 2;
+    let cap_center = at((x1_max + x2_min) / 2, cap_y);
+    add(&mut s_cap, front_cap, cap_width, &[cap_center, at(cap_center.x_nm, cap_y + 8 * MM), at(p_other.x_nm, cap_y + 8 * MM), p_other]);
+    let cap_old_tracks = all_tracks(&s_cap);
+    let cap_before_groups = pad_groups(&s_cap);
+    assert!(cap_before_groups.iter().any(|g| g.len() >= 3), "both footprint pads and remote pad must start connected via the old end cap");
+
+    // New route starts with its cap touching pad 1 and the old track's start cap, without reaching pad 2.
+    let new_start_x = x1_max - cap_r + 50_000;
+    assert!(new_start_x + cap_r < x2_min, "new route start cap must not touch pad 2");
+    let new_start = at(new_start_x, cap_y);
+    let cap_report =
+        reroute(&mut s_cap, front_cap, cap_width, &[new_start, at(new_start.x_nm, cap_y - 8 * MM), at(p_other.x_nm, cap_y - 8 * MM), p_other], false);
+    assert_eq!(cap_report["changed"], false, "old track bridging two pads through its end cap must not be deleted");
+    assert_eq!(cap_report["removed_tracks"], json!([]));
+    assert!(cap_old_tracks.iter().all(|id| all_tracks(&s_cap).contains(id)));
+    assert_eq!(pad_groups(&s_cap), cap_before_groups, "all three pads must stay connected");
+}
+
+/// Regression: an unlocked via whose explicit net assignment lives only in `board.local_nets`
+/// (with `Via.net_assignment == None`, as produced by the board-only KiCad importer) must be
+/// protected and reported in `kept_locked`, while an unassigned unlocked via remains removable.
+#[test]
+fn board_local_net_assignment_protects_via_during_loop_removal() {
+    use crate::board::local_nets::{LocalNets, Row};
+
+    let build_with_local_net = |assign_local: bool| {
+        let mut s = tests::routed_fixture();
+        let layers = tests::copper_layers(&s);
+        let (front, back) = (layers[0], layers[1]);
+        let pads = accepted_pads(&s);
+        // Free copper away from schematic pads so board.local_nets is the sole net authority
+        // (matching a board-only KiCad import where Via.net_assignment is None).
+        let a = at(pads[0].x_nm, pads[0].y_nm + 14 * MM);
+        let b = at(pads[1].x_nm, pads[1].y_nm + 14 * MM);
+        let v1_at = at(a.x_nm, a.y_nm + 6 * MM);
+        let v2_at = at(b.x_nm, b.y_nm + 6 * MM);
+        s.apply(
+            ADD_TRACKS,
+            &json!({
+                "board": board(&s),
+                "layer": front,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "points": [a, v1_at, v2_at, b],
+                "layer_changes": [{"at": 1, "layer": back}, {"at": 2, "layer": front}],
+                "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM,
+                "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let old_vias = all_vias(&s);
+        assert_eq!(old_vias.len(), 2);
+        assert!(tests::view(&s).vias().iter().all(|v| !v.locked && v.net_assignment.is_none() && v.test_points.is_empty()));
+
+        if assign_local {
+            let mut project = s.project().unwrap().clone();
+            let board_data = std::sync::Arc::make_mut(&mut project.board);
+            board_data.local_nets = std::sync::Arc::new(
+                LocalNets::from_rows(vec![Row::Net { id: 1, name: "LOCAL_VIA_NET".into() }, Row::Copper { object: old_vias[0], net: 1 }], board_data)
+                    .unwrap(),
+            );
+            s.open_snapshot(std::sync::Arc::new(project));
+        }
+        (s, front, a, b, old_vias)
+    };
+
+    // Protected when assigned in board.local_nets (even though Via.net_assignment is None).
+    let (mut s_local, front, a, b, old_vias) = build_with_local_net(true);
+    let kept = reroute(&mut s_local, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
+    assert_eq!(kept["changed"], false, "via with board.local_nets assignment must protect its old chain");
+    assert_eq!(kept["removed_tracks"], json!([]));
+    assert_eq!(kept["removed_vias"], json!([]));
+    assert_eq!(kept["kept_locked"], json!([old_vias[0]]));
+    assert_eq!(all_vias(&s_local), old_vias);
+    assert!(s_local.project().unwrap().board.local_nets.copper(old_vias[0]).is_some(), "authored local_nets row must survive");
+
+    // Control: without either assignment, both vias and the old chain are removed.
+    let (mut s_plain, front, a, b, old_vias) = build_with_local_net(false);
+    let removed = reroute(&mut s_plain, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
+    assert_eq!(removed["changed"], true);
+    assert_eq!(removed["removed_vias"], json!(old_vias));
+    assert_eq!(removed["kept_locked"], json!([]));
+    assert!(all_vias(&s_plain).is_empty());
+}
+
+/// Regression: dense contact clusters exceeding the loop-removal contact-pair or interior-contact
+/// expansion bounds are refused with `CapExceeded` without mutating the board.
+#[test]
+fn dense_contact_cluster_refuses_loop_removal_without_mutating_board() {
+    let assert_cap_refused = |mut s: Session, front: Uuid, pts: Vec<Point>| {
+        let rev = s.revision();
+        let before_tracks = all_tracks(&s);
+        let before_undo = s.undo.len();
+        for dry_run in [true, false] {
+            let err = s
+                .execute(
+                    ADD_TRACKS,
+                    &json!({
+                        "board": board(&s),
+                        "layer": front,
+                        "width_nm": DEFAULT_WIDTH_NM,
+                        "points": pts,
+                        "remove_loops": true,
+                        "dry_run": dry_run,
+                        "expected_revision": rev,
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), crate::error_codes::ErrorCode::CapExceeded, "expected CapExceeded (dry_run={dry_run}), got {err}");
+            assert_eq!(s.revision(), rev);
+            assert_eq!(all_tracks(&s), before_tracks);
+            assert_eq!(s.undo.len(), before_undo);
+        }
+    };
+
+    // Case 1: 260 x 260 crossing grid (520 tracks -> 67,600 crossings -> 135,200 interior contacts
+    // > MAX_INTERIOR_CONTACTS = 65,536).
+    {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (a, b) = (pads[0], pads[1]);
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let mut next_id = 1u128;
+        let mut push = |start: Point, end: Point| {
+            let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+            next_id += 1;
+            board_data.tracks.push(Track { id, layer: front, width_nm: 100_000, start, end, locked: false });
+        };
+        let n = 260i64;
+        let pitch = 200_000i64;
+        let base_x = a.x_nm;
+        let base_y = a.y_nm + 4 * MM;
+        let max_x = base_x + (n - 1) * pitch;
+        let max_y = base_y + (n - 1) * pitch;
+        // Connect grid corner to pad a so the new route shares the island.
+        push(a, at(base_x, base_y));
+        for i in 0..n {
+            let y = base_y + i * pitch;
+            push(at(base_x, y), at(max_x, y));
+            let x = base_x + i * pitch;
+            push(at(x, base_y), at(x, max_y));
+        }
+        board_data.tracks.sort_by_key(|t| t.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+        assert_cap_refused(s, front, detour(a, b, -4 * MM));
+    }
+
+    // Case 2: dense hub with 730 spokes sharing one endpoint (730*729/2 = 266,085 contact pairs
+    // > MAX_CONTACT_PAIRS = 262,144, with zero interior contacts).
+    {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (a, b) = (pads[0], pads[1]);
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let mut next_id = 1u128;
+        let mut push = |start: Point, end: Point| {
+            let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+            next_id += 1;
+            board_data.tracks.push(Track { id, layer: front, width_nm: 100_000, start, end, locked: false });
+        };
+        let hub = at(a.x_nm, a.y_nm + 6 * MM);
+        push(a, hub);
+        for i in 0..730i64 {
+            let tip = at(hub.x_nm + (i - 365) * 100_000, hub.y_nm + 4 * MM);
+            push(hub, tip);
+        }
+        board_data.tracks.sort_by_key(|t| t.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+        assert_cap_refused(s, front, detour(a, b, -4 * MM));
+    }
+}
+
+/// Regression: when loop removal deletes an old track/via that carries an authored teardrop,
+/// both dry-run and applied replies report the removed teardrop ID in `removed_teardrops`,
+/// the applied edit removes the teardrop, and one undo restores tracks, vias, and teardrops.
+#[test]
+fn loop_removal_reports_removed_teardrops_identically_for_dry_run_and_apply() {
+    use crate::board::{
+        setup::LayerPurpose,
+        teardrop::{EDIT_TEARDROPS, Length, Parameters, Record},
+    };
+
+    let mut s = tests::routed_fixture();
+    let layers = tests::copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let target_board = board(&s);
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+    let min_x = a.x_nm.min(b.x_nm) - 25 * MM;
+    let max_x = a.x_nm.max(b.x_nm) + 25 * MM;
+    let min_y = a.y_nm.min(b.y_nm) - 25 * MM;
+    let max_y = a.y_nm.max(b.y_nm) + 25 * MM;
+    let outline = tests::view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [at(min_x, min_y), at(max_x, min_y), at(max_x, max_y), at(min_x, max_y)];
+    s.apply(crate::ADD_DRAWING, &json!({"board":target_board,"layer":outline,"points":corners,"closed":true,"expected_revision":s.revision()}))
+        .unwrap();
+
+    let w = 100_000i64;
+    let v1_at = at(a.x_nm, a.y_nm + 8 * MM);
+    let v2_at = at(b.x_nm, b.y_nm + 8 * MM);
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "board": target_board,
+            "layer": front,
+            "width_nm": w,
+            "points": [a, v1_at, v2_at, b],
+            "layer_changes": [{"at": 1, "layer": back}, {"at": 2, "layer": front}],
+            "via_diameter_nm": 500_000,
+            "via_drill_nm": 300_000,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let old_tracks = all_tracks(&s);
+    let old_vias = all_vias(&s);
+    let via_v1 = tests::view(&s).vias().iter().find(|v| v.at == v1_at).unwrap().id;
+    let track_at_v1 = tests::view(&s).tracks().iter().find(|t| t.layer == back && (t.start == v1_at || t.end == v1_at)).unwrap().id;
+
+    let td_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_7ea4);
+    let record = Record {
+        id: td_id,
+        via: via_v1,
+        track: track_at_v1,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    let td_reply =
+        s.execute(EDIT_TEARDROPS, &json!({"board":target_board,"edits":{"add":[record],"remove":[]},"expected_revision":s.revision()})).unwrap();
+    assert_eq!(tests::view(&s).teardrops(), &[record], "teardrop edit reply: {td_reply}");
+
+    let rev_before = s.revision();
+    let preview = reroute(&mut s, front, w, &detour(a, b, a.y_nm - 4 * MM), true);
+    assert_eq!(s.revision(), rev_before);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["changed"], true);
+    assert_eq!(preview["removed_tracks"], json!(old_tracks));
+    assert_eq!(preview["removed_vias"], json!(old_vias));
+    assert_eq!(preview["removed_teardrops"], json!([td_id]));
+    assert_eq!(tests::view(&s).teardrops(), &[record], "dry run must not remove teardrops");
+
+    let applied = reroute(&mut s, front, w, &detour(a, b, a.y_nm - 4 * MM), false);
+    assert_eq!(s.revision(), rev_before + 1);
+    assert_eq!(applied["dry_run"], false);
+    assert_eq!(applied["changed"], true);
+    assert_eq!(applied["removed_tracks"], json!(old_tracks));
+    assert_eq!(applied["removed_vias"], json!(old_vias));
+    assert_eq!(applied["removed_teardrops"], json!([td_id]));
+    assert!(tests::view(&s).teardrops().is_empty(), "applied edit must drop teardrops attached to removed copper");
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(all_tracks(&s), old_tracks);
+    assert_eq!(all_vias(&s), old_vias);
+    assert_eq!(tests::view(&s).teardrops(), &[record], "undo must restore removed teardrops alongside tracks and vias");
+}
+
+/// Regression: command discovery metadata for `pcb.add_tracks` documents that previewing loop
+/// removals requires both `dry_run` and `remove_loops` to be true, and that `replacements` and
+/// `via_moves` (including empty arrays) must be omitted when either flag is true.
+#[test]
+fn command_discovery_describes_dry_run_preview_and_displacement_omission() {
+    let add_tracks_cmd = crate::command(ADD_TRACKS).unwrap();
+    let dry_run_param = add_tracks_cmd.params.iter().find(|p| p.name == "dry_run").unwrap();
+    let remove_loops_param = add_tracks_cmd.params.iter().find(|p| p.name == "remove_loops").unwrap();
+    // Assert the instructions themselves, not only the parameter names: previews need both
+    // flags true, and callers must omit (not send empty) displacement parameters.
+    for clause in [
+        "set both `dry_run` and `remove_loops` to true to preview loop removals",
+        "`dry_run: true` alone reports only added copper",
+        "when either flag is true, omit `replacements` and `via_moves` entirely, including empty arrays",
+    ] {
+        assert!(dry_run_param.summary.contains(clause), "dry_run summary must say {clause:?}: {}", dry_run_param.summary);
+    }
+    let clause = "omit `replacements` and `via_moves` (including empty arrays) when true";
+    assert!(remove_loops_param.summary.contains(clause), "remove_loops summary must say {clause:?}: {}", remove_loops_param.summary);
+}
+
+/// Behavior behind the discovery text: `dry_run` alone reports added copper with empty
+/// removals, and empty `replacements`/`via_moves` arrays are refused when either flag is true.
+#[test]
+fn dry_run_alone_previews_no_removals_and_empty_displacements_are_refused() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, 6 * MM));
+    let rev = s.revision();
+    let dry_only = s
+        .execute(
+            ADD_TRACKS,
+            &json!({
+                "board": board(&s),
+                "layer": front,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "points": detour(a, b, -4 * MM),
+                "dry_run": true,
+                "expected_revision": rev,
+            }),
+        )
+        .unwrap();
+    assert_eq!(s.revision(), rev);
+    assert_eq!(dry_only["loop_removal"]["changed"], false);
+    assert_eq!(dry_only["loop_removal"]["removed_tracks"], json!([]));
+    assert_eq!(dry_only["loop_removal"]["removed_vias"], json!([]));
+    assert_eq!(dry_only["loop_removal"]["removed_teardrops"], json!([]));
+    assert_eq!(dry_only["loop_removal"]["added_tracks"].as_array().unwrap().len(), 3);
+
+    for (flag, extra_key) in [("dry_run", "replacements"), ("dry_run", "via_moves"), ("remove_loops", "replacements"), ("remove_loops", "via_moves")]
+    {
+        let mut params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": DEFAULT_WIDTH_NM,
+            "points": detour(a, b, -4 * MM),
+            "expected_revision": rev,
+        });
+        params[flag] = json!(true);
+        params[extra_key] = json!([]);
+        let err = s.execute(ADD_TRACKS, &params).unwrap_err();
+        assert!(matches!(err, CommandError::InvalidParams(_)), "expected InvalidParams for {flag}+empty {extra_key}, got {err}");
+    }
+}
+
+/// Regression: an old segment holding its island's only `board.local_nets` assignment is kept
+/// and reported in `kept_locked`, so removing the loop never erases a board-only island's net;
+/// without the assignment the same route removes the old path.
+#[test]
+fn only_board_local_track_assignment_keeps_its_old_path() {
+    use crate::board::local_nets::{LocalNets, Row};
+
+    let build = |assign: bool| {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        // Free copper away from pads, so board.local_nets is the only net authority.
+        let a = at(pads[0].x_nm, pads[0].y_nm + 14 * MM);
+        let b = at(pads[1].x_nm, a.y_nm);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm + 6 * MM));
+        let old = all_tracks(&s);
+        assert_eq!(old.len(), 3);
+        if assign {
+            let mut project = s.project().unwrap().clone();
+            let board_data = std::sync::Arc::make_mut(&mut project.board);
+            board_data.local_nets = std::sync::Arc::new(
+                LocalNets::from_rows(vec![Row::Net { id: 1, name: "LOCAL_TRACK_NET".into() }, Row::Copper { object: old[1], net: 1 }], board_data)
+                    .unwrap(),
+            );
+            s.open_snapshot(std::sync::Arc::new(project));
+        }
+        (s, front, a, b, old)
+    };
+
+    let (mut s, front, a, b, old) = build(true);
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
+    assert_eq!(report["changed"], false, "the island's only board-local assignment must keep its old path");
+    assert_eq!(report["removed_tracks"], json!([]));
+    assert_eq!(report["kept_locked"], json!([old[1]]));
+    assert_eq!(report["kept_narrower"], json!([]));
+    let tracks = all_tracks(&s);
+    assert!(old.iter().all(|id| tracks.contains(id)));
+    assert!(s.project().unwrap().board.local_nets.copper(old[1]).is_some(), "the assignment row must survive");
+
+    let (mut s, front, a, b, old) = build(false);
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
+    assert_eq!(report["changed"], true);
+    assert_eq!(report["removed_tracks"], json!(old));
+    assert_eq!(report["kept_locked"], json!([]));
+}
+
+/// Regression: a via's board-local row shadowed by an explicit, inactive via net address is not a
+/// surviving assignment, so an old segment carrying the same board-local net keeps its old path;
+/// the same via without an explicit address carries the net, so the old path is removed.
+#[test]
+fn shadowed_via_local_net_does_not_count_as_surviving_assignment() {
+    use crate::board::local_nets::{LocalNets, Row};
+
+    let build = |explicit: bool| {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        // Free copper away from pads, so board.local_nets is the only net authority.
+        let a = at(pads[0].x_nm, pads[0].y_nm + 14 * MM);
+        let b = at(pads[1].x_nm, a.y_nm);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm + 6 * MM));
+        let old = all_tracks(&s);
+        assert_eq!(old.len(), 3);
+        let mut project = s.project().unwrap().clone();
+        // A missing net: the resolver ignores the via's local row and resolves no net.
+        let address = crate::nets::NetAddress { project: project.id, scope: project.net_scope(), net: Uuid::from_u128(0x9876) };
+        assert_eq!(project.via_net_state(address), "missing");
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let via = Uuid::from_u128(0x0000_0000_0000_4000_8000_0002_0000_0001);
+        board_data.vias.push(Via {
+            id: via,
+            net_assignment: explicit.then_some(address),
+            locked: false,
+            stitch_group: None,
+            protection: None,
+            at: a,
+            diameter_nm: DEFAULT_VIA_DIAMETER_NM,
+            drill_nm: DEFAULT_VIA_DRILL_NM,
+            test_points: crate::board::test_points::Flags::default(),
+        });
+        board_data.vias.sort_by_key(|via| via.id);
+        board_data.local_nets = std::sync::Arc::new(
+            LocalNets::from_rows(
+                vec![Row::Net { id: 1, name: "LOCAL_NET".into() }, Row::Copper { object: old[1], net: 1 }, Row::Copper { object: via, net: 1 }],
+                board_data,
+            )
+            .unwrap(),
+        );
+        s.open_snapshot(std::sync::Arc::new(project));
+        (s, front, a, b, old, via)
+    };
+
+    let (mut s, front, a, b, old, via) = build(true);
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
+    assert_eq!(report["changed"], false, "the shadowed via row must not stand in for the old segment's net: {report}");
+    assert_eq!(report["removed_tracks"], json!([]));
+    assert_eq!(report["removed_vias"], json!([]));
+    assert!(report["kept_locked"].as_array().unwrap().contains(&json!(old[1])), "{report}");
+    let tracks = all_tracks(&s);
+    assert!(old.iter().all(|id| tracks.contains(id)));
+    assert!(s.project().unwrap().board.local_nets.copper(old[1]).is_some(), "the assignment row must survive");
+    assert!(all_vias(&s).contains(&via));
+
+    let (mut s, front, a, b, old, via) = build(false);
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
+    assert_eq!(report["changed"], true, "the via's own local row carries the net: {report}");
+    assert_eq!(report["removed_tracks"], json!(old));
+    assert_eq!(report["removed_vias"], json!([]));
+    assert!(all_vias(&s).contains(&via));
+    assert!(s.project().unwrap().board.local_nets.copper(via).is_some(), "the via's row must survive");
+}
+
+/// Build free 0.6 mm copper: an old path `e -> f` above, and an old spur whose tip touches the
+/// old end cap at `e` at (+0.45, -0.30) mm. Returns the old path and spur IDs.
+fn build_end_cap_spur_board() -> (Session, Uuid, Point, Point, Vec<Uuid>, Uuid) {
+    let w = 600_000;
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let e = at(pads[0].x_nm, pads[0].y_nm + 14 * MM);
+    let f = at(pads[1].x_nm, e.y_nm);
+    add(&mut s, front, w, &detour(e, f, e.y_nm + 6 * MM));
+    let old = all_tracks(&s);
+    let spur_tip = at(e.x_nm + 450_000, e.y_nm - 300_000);
+    add(&mut s, front, w, &[spur_tip, at(spur_tip.x_nm, e.y_nm - 2 * MM)]);
+    let spur: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !old.contains(id)).collect();
+    assert_eq!(spur.len(), 1);
+    (s, front, e, f, old, spur[0])
+}
+
+/// Regression: when the new route and an old spur both touch only the old end cap (not each
+/// other), removing the old path would strand the spur, so the old path stays; when the new
+/// route touches the spur directly, the old path is removed and the spur stays connected.
+#[test]
+fn old_spur_touching_only_a_removed_end_cap_keeps_the_old_path() {
+    let w = 600_000;
+    let (mut s, front, e, f, old, spur) = build_end_cap_spur_board();
+    let tip = at(e.x_nm - 450_000, e.y_nm - 300_000);
+    let before = all_tracks(&s);
+    let report = reroute(&mut s, front, w, &[tip, at(tip.x_nm, e.y_nm - 4 * MM), at(f.x_nm, e.y_nm - 4 * MM), f], false);
+    assert_eq!(report["changed"], false, "deleting the old path would isolate the spur");
+    assert_eq!(report["removed_tracks"], json!([]));
+    let tracks = all_tracks(&s);
+    assert!(before.iter().all(|id| tracks.contains(id)), "old path and spur stay");
+
+    let (mut s, front, e, f, old_control, spur_control) = build_end_cap_spur_board();
+    let tip = at(e.x_nm, e.y_nm - 300_000);
+    let report = reroute(&mut s, front, w, &[tip, at(tip.x_nm, e.y_nm - 4 * MM), at(f.x_nm, e.y_nm - 4 * MM), f], false);
+    assert_eq!(report["changed"], true, "the new route reconnects the spur directly");
+    assert_eq!(report["removed_tracks"], json!(old_control));
+    assert!(all_tracks(&s).contains(&spur_control));
+    let _ = (old, spur);
+}
+
+/// Regression: when the connectivity check cancels one loop's removal, a locked old path in a
+/// second loop closed by the same route is still reported in `kept_locked`.
+#[test]
+fn cancelled_removal_keeps_locked_report_of_another_loop() {
+    let w = 600_000;
+    let (mut s, front, e, f, old, _spur) = build_end_cap_spur_board();
+    let g = at(f.x_nm + 4 * MM, f.y_nm);
+    let before = all_tracks(&s);
+    add(&mut s, front, w, &[f, at(f.x_nm + 2 * MM, f.y_nm + 3 * MM), g]);
+    let locked: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before.contains(id)).collect::<BTreeSet<_>>().into_iter().collect();
+    assert_eq!(locked.len(), 2);
+    s.apply(SET_COPPER_LOCKED, &json!({"board":board(&s),"tracks":locked,"locked":true,"expected_revision":s.revision()})).unwrap();
+
+    let tip = at(e.x_nm - 450_000, e.y_nm - 300_000);
+    let report = reroute(&mut s, front, w, &[tip, at(tip.x_nm, e.y_nm - 4 * MM), at(f.x_nm, e.y_nm - 4 * MM), f, g], false);
+    assert_eq!(report["changed"], false, "the spur cancels removal of the first loop");
+    assert_eq!(report["removed_tracks"], json!([]));
+    assert_eq!(report["kept_locked"], json!(locked), "the locked second loop is still reported");
+    let tracks = all_tracks(&s);
+    assert!(old.iter().chain(&locked).all(|id| tracks.contains(id)));
+}
+
+/// The resumable broad-phase build used by loop removal yields every `WORK_CHUNK` steps and
+/// produces exactly the candidate pairs of the one-shot build.
+#[test]
+fn resumable_pair_index_matches_direct_build_and_yields_in_bounded_units() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let contours: Vec<PadContour> = (0..2000i64)
+        .map(|k| {
+            let (x, y) = ((k % 50) * 700_000, (k / 50) * 700_000);
+            PadContour::capsule(at(x, y), at(x + 900_000, y + (k % 3) * 300_000), 200_000.)
+        })
+        .collect();
+    let pairs = |index: &PairIndex| -> BTreeSet<(usize, usize)> {
+        let mut search = Search::default();
+        let mut out = BTreeSet::new();
+        for i in 0..contours.len() {
+            index.begin(&mut search, 0.);
+            loop {
+                match index.next(i, &mut search) {
+                    Hit::Candidate(j) => {
+                        out.insert((j, i));
+                    }
+                    Hit::Pending => {}
+                    Hit::Done => break,
+                }
+            }
+        }
+        out
+    };
+    let direct = PairIndex::new(contours.iter());
+    let mut build = Box::pin(PairIndex::new_async(&contours, 64));
+    let mut context = Context::from_waker(Waker::noop());
+    let mut polls = 0usize;
+    let built = loop {
+        polls += 1;
+        if let Poll::Ready(index) = build.as_mut().poll(&mut context) {
+            break index;
+        }
+    };
+    // n bounds records plus at least n log2(n) merge moves, in units of 64 steps.
+    assert!(polls > contours.len() * 10 / 64, "expected many bounded polls, got {polls}");
+    let expected = pairs(&direct);
+    assert!(!expected.is_empty());
+    assert_eq!(pairs(&built), expected);
 }

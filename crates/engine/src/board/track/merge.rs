@@ -147,9 +147,10 @@ impl Obstacles {
         let mut pads = Vec::new();
         let total_footprints = project.board.footprints.len();
         let mut next = 0;
+        let mut projection = crate::board::view::ProjectionIndex::default();
         while next < total_footprints {
             yield_unit().await;
-            for land in lands_from_footprints(view.footprints_range(next, 32)) {
+            for land in lands_from_footprints(view.footprints_batch(&mut projection, next, 32)) {
                 let contour = land.contour();
                 pads.push((contour.bounds(), contour, land.layers));
             }
@@ -437,6 +438,31 @@ async fn prepare(project: &Project, target: BoardTarget, revision: u64, params: 
     }
     let (candidate, added) = build_candidate(project, &plan).await?;
     Ok(PreparedMerge { candidate, added, report: envelope })
+}
+
+/// Plan and apply collinear/duplicate track merges on `active` directly to `project`, updating
+/// `active` to drop absorbed IDs and returning `Some(next)` only when copper changed.
+pub(super) async fn apply_to_project(
+    project: &Arc<Project>,
+    target: BoardTarget,
+    active: &mut BTreeSet<Uuid>,
+) -> Result<Option<Arc<Project>>, CommandError> {
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let plan = plan(project, view, active).await;
+    if !plan.changed() {
+        return Ok(None);
+    }
+    let (candidate, _) = build_candidate(project, &plan).await?;
+    for (index, id) in plan.removed.iter().enumerate() {
+        if index > 0 && index.is_multiple_of(64) {
+            yield_unit().await;
+        }
+        active.remove(id);
+    }
+    Ok(candidate.map(Arc::new))
 }
 
 /// Apply the planned deletions and reshapes to a private board copy, validating geometry and

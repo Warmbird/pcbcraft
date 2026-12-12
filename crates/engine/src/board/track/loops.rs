@@ -4,11 +4,21 @@
 //! existing copper on the same island, redundant old chains in that cycle are removed in
 //! the same undo step while keeping pad connectivity and copper outside the cycle intact.
 //!
-//! Old paths wider than the new route, containing locked copper, or containing an
-//! internal via with an explicit net assignment or a test-point mark are kept and
-//! reported in the result.
+//! Old paths wider than the new route, containing locked copper, a segment holding the
+//! island's only board-local net assignment, copper touching a copper pour that may carry the
+//! island's net, or an internal via with an explicit net assignment or a test-point mark are
+//! kept and reported in the result. Pours are kept out of the cleanup graph, so copper that a
+//! pour may join to other copper is never deleted. Locks take
+//! precedence: a wider path that also holds protected copper is reported in `kept_locked`
+//! only. Removals that would disconnect any surviving item are cancelled for the island.
 use super::*;
-use crate::board::work::yield_unit;
+use crate::board::{
+    local_nets::LocalNets,
+    pad_groups::{DirectPadTies, allows_direct_pad_tie},
+    work::yield_unit,
+    zones::Zone,
+};
+use pcbcraft_geometry::planar::Regions;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, btree_map::Entry},
@@ -21,6 +31,14 @@ use std::{
 /// Work items processed between cooperative yields during budgeted loop removal.
 const WORK_CHUNK: usize = 64;
 
+/// Maximum touching item pairs processed on one affected island before refusing loop cleanup.
+/// Bounds contact-scan work on dense overlapping clusters without storing a contact-pair buffer.
+const MAX_CONTACT_PAIRS: usize = 262_144;
+
+/// Maximum interior contact split entries (and added-via bridge links) accumulated on one
+/// affected island before refusing loop cleanup. Bounds graph expansion in memory and time.
+const MAX_INTERIOR_CONTACTS: usize = 65_536;
+
 /// Result of loop removal for one `pcb.add_tracks` edit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoopRemovalReport {
@@ -32,16 +50,21 @@ pub struct LoopRemovalReport {
     pub removed_tracks: Vec<Uuid>,
     /// Redundant old vias removed along with their loops, in UUID order.
     pub removed_vias: Vec<Uuid>,
-    /// Old loop track segments kept because the new route is narrower, in UUID order.
+    /// Authored teardrops removed because their attached track or via was removed, in UUID order.
+    pub removed_teardrops: Vec<Uuid>,
+    /// Old loop track segments kept because the new route is narrower and the path holds no
+    /// locked or protected copper (those paths are reported in `kept_locked` only), in UUID order.
     pub kept_narrower: Vec<Uuid>,
-    /// Old loop copper kept by locks or authored via assignments or test-point marks, in UUID order.
+    /// Old loop copper kept by locks, authored via assignments, test-point marks, an island's
+    /// only board-local track assignment, or contact with a copper pour that may carry the
+    /// island's net, in UUID order.
     pub kept_locked: Vec<Uuid>,
 }
 
 impl LoopRemovalReport {
-    /// Whether any old track or via was removed.
+    /// Whether any old track, via or teardrop was removed.
     pub fn changed(&self) -> bool {
-        !self.removed_tracks.is_empty() || !self.removed_vias.is_empty()
+        !self.removed_tracks.is_empty() || !self.removed_vias.is_empty() || !self.removed_teardrops.is_empty()
     }
 
     /// JSON diff returned to command and MCP callers.
@@ -52,6 +75,7 @@ impl LoopRemovalReport {
             "added_vias": self.added_vias,
             "removed_tracks": self.removed_tracks,
             "removed_vias": self.removed_vias,
+            "removed_teardrops": self.removed_teardrops,
             "kept_narrower": self.kept_narrower,
             "kept_locked": self.kept_locked,
             "changed": self.changed(),
@@ -60,10 +84,13 @@ impl LoopRemovalReport {
     }
 }
 
+/// Resumable planner future returning either the updated candidate and report or a cap error.
+type PlannerFuture = Pin<Box<dyn Future<Output = Result<(Arc<Project>, LoopRemovalReport), CommandError>> + Send>>;
+
 /// Own candidate inputs while native or browser work queues advance loop removal in
 /// bounded units. Dropping the planner cancels all remaining work without mutating state.
 pub(super) struct Planner {
-    work: Pin<Box<dyn Future<Output = (Arc<Project>, LoopRemovalReport)> + Send>>,
+    work: PlannerFuture,
     completed: usize,
 }
 
@@ -74,7 +101,7 @@ impl Planner {
     }
 
     /// Consume at most `budget` units, retaining loop-removal state between polls.
-    pub(super) fn step(&mut self, budget: usize) -> Option<(Arc<Project>, LoopRemovalReport)> {
+    pub(super) fn step(&mut self, budget: usize) -> Option<Result<(Arc<Project>, LoopRemovalReport), CommandError>> {
         let mut context = Context::from_waker(Waker::noop());
         for _ in 0..budget {
             match self.work.as_mut().poll(&mut context) {
@@ -98,18 +125,40 @@ async fn remove_redundant_loops_async(
     lands: Arc<Vec<Land>>,
     members: Vec<Vec<usize>>,
     added: BTreeSet<Uuid>,
-) -> (Arc<Project>, LoopRemovalReport) {
-    let added_tracks: BTreeSet<Uuid> = candidate.board.tracks.iter().filter(|t| added.contains(&t.id)).map(|t| t.id).collect();
-    let added_vias: BTreeSet<Uuid> = candidate.board.vias.iter().filter(|v| added.contains(&v.id)).map(|v| v.id).collect();
+) -> Result<(Arc<Project>, LoopRemovalReport), CommandError> {
+    let mut added_tracks = BTreeSet::new();
+    let mut new_width_nm = None;
+    for (step, track) in candidate.board.tracks.iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if added.contains(&track.id) {
+            if new_width_nm.is_none() {
+                new_width_nm = Some(track.width_nm);
+            }
+            added_tracks.insert(track.id);
+        }
+    }
+    let mut added_vias = BTreeSet::new();
+    for (step, via) in candidate.board.vias.iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if added.contains(&via.id) {
+            added_vias.insert(via.id);
+        }
+    }
     let mut report = LoopRemovalReport {
-        added_tracks: added_tracks.iter().copied().collect(),
-        added_vias: added_vias.iter().copied().collect(),
+        added_tracks: collect_set_async(&added_tracks).await,
+        added_vias: collect_set_async(&added_vias).await,
         ..LoopRemovalReport::default()
     };
     if added_tracks.is_empty() {
-        return (candidate, report);
+        return Ok((candidate, report));
     }
-    let new_width_nm = candidate.board.tracks.iter().find(|t| added_tracks.contains(&t.id)).map_or(0, |t| t.width_nm);
+    let new_width_nm = new_width_nm.unwrap_or(0);
+    let direct_pad_ties =
+        candidate.board_target().and_then(|target| candidate.board_view(target)).map_or_else(DirectPadTies::default, DirectPadTies::capture);
     yield_unit().await;
 
     let n_lands = lands.len();
@@ -118,25 +167,42 @@ async fn remove_redundant_loops_async(
     let mut removed_vias = BTreeSet::new();
     let mut kept_narrower = BTreeSet::new();
     let mut kept_locked = BTreeSet::new();
+    let mut member_steps = 0usize;
+    let mut pours = PourScan::new(candidate.board.zones.len());
 
     for island in &members {
+        member_steps = member_steps.saturating_add(1);
+        if member_steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
         let mut island_lands = Vec::new();
         let mut island_tracks = Vec::new();
         let mut island_vias = Vec::new();
         let mut has_added = false;
         let mut has_old_track = false;
+        // Board-local nets carried by island items that always survive loop removal: pads, added
+        // copper, and vias (an old via with a board-local assignment is protected, so never removed).
+        // A via's board-local row counts only when the net resolver uses it: an explicit via net
+        // address shadows that row (`node_membership_with_arcs`), even when the address is inactive.
+        let local_nets = &candidate.board.local_nets;
+        let mut safe_local_nets = BTreeSet::new();
 
-        for (step, &node) in island.iter().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+        for &node in island {
+            member_steps = member_steps.saturating_add(1);
+            if member_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if node < n_lands {
                 island_lands.push(node);
+                if let Some(member) = lands.get(node).and_then(|land| land.role_membership) {
+                    safe_local_nets.insert(member);
+                }
             } else if let Some(ti) = node.checked_sub(n_lands) {
                 if let Some(track) = candidate.board.tracks.get(ti) {
                     island_tracks.push(ti);
                     if added_tracks.contains(&track.id) {
                         has_added = true;
+                        safe_local_nets.extend(local_nets.copper(track.id));
                     } else {
                         has_old_track = true;
                     }
@@ -144,6 +210,9 @@ async fn remove_redundant_loops_async(
                     && let Some(via) = candidate.board.vias.get(vi)
                 {
                     island_vias.push(vi);
+                    if via.net_assignment.is_none() {
+                        safe_local_nets.extend(local_nets.copper(via.id));
+                    }
                     if added_vias.contains(&via.id) {
                         has_added = true;
                     }
@@ -155,40 +224,63 @@ async fn remove_redundant_loops_async(
             continue;
         }
 
+        let pour_items = pours.old_items_in_pours_async(&candidate, &lands, &island_lands, &island_tracks, &island_vias, &added).await;
         let ctx = IslandContext {
             lands: &lands,
             tracks: &candidate.board.tracks,
             vias: &candidate.board.vias,
+            local_nets,
+            safe_local_nets: &safe_local_nets,
+            direct_pad_ties: &direct_pad_ties,
             island_lands: &island_lands,
             island_tracks: &island_tracks,
             island_vias: &island_vias,
             added_tracks: &added_tracks,
             added_vias: &added_vias,
+            pour_items: &pour_items,
             new_width_nm,
         };
-        let outcome = ctx.solve_async().await;
-        removed_tracks.extend(outcome.removed_tracks);
-        removed_vias.extend(outcome.removed_vias);
-        kept_narrower.extend(outcome.kept_narrower);
-        kept_locked.extend(outcome.kept_locked);
+        let outcome = ctx.solve_async().await?;
+        extend_set_async(&mut removed_tracks, outcome.removed_tracks).await;
+        extend_set_async(&mut removed_vias, outcome.removed_vias).await;
+        extend_set_async(&mut kept_narrower, outcome.kept_narrower).await;
+        extend_set_async(&mut kept_locked, outcome.kept_locked).await;
+    }
+
+    let mut removed_teardrops = Vec::new();
+    if !removed_tracks.is_empty() || !removed_vias.is_empty() {
+        for (step, td) in candidate.board.teardrops.iter().enumerate() {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if removed_tracks.contains(&td.track) || removed_vias.contains(&td.via) {
+                removed_teardrops.push(td.id);
+            }
+        }
+        removed_teardrops.sort_unstable();
     }
 
     let mut project = Arc::unwrap_or_clone(candidate);
     if !removed_tracks.is_empty() || !removed_vias.is_empty() {
         let board = Arc::make_mut(&mut project.board);
         if !removed_tracks.is_empty() {
-            board.tracks.retain(|track| !removed_tracks.contains(&track.id));
+            retain_vec_async(&mut board.tracks, |track| !removed_tracks.contains(&track.id)).await;
         }
         if !removed_vias.is_empty() {
-            board.vias.retain(|via| !removed_vias.contains(&via.id));
+            retain_vec_async(&mut board.vias, |via| !removed_vias.contains(&via.id)).await;
         }
     }
 
-    report.removed_tracks = removed_tracks.into_iter().collect();
-    report.removed_vias = removed_vias.into_iter().collect();
-    report.kept_narrower = kept_narrower.into_iter().collect();
-    report.kept_locked = kept_locked.into_iter().collect();
-    (Arc::new(project), report)
+    let removed_tracks_len = removed_tracks.len();
+    let removed_vias_len = removed_vias.len();
+    let kept_narrower_len = kept_narrower.len();
+    let kept_locked_len = kept_locked.len();
+    report.removed_tracks = into_vec_async(removed_tracks, removed_tracks_len).await;
+    report.removed_vias = into_vec_async(removed_vias, removed_vias_len).await;
+    report.removed_teardrops = removed_teardrops;
+    report.kept_narrower = into_vec_async(kept_narrower, kept_narrower_len).await;
+    report.kept_locked = into_vec_async(kept_locked, kept_locked_len).await;
+    Ok((Arc::new(project), report))
 }
 
 /// Per-island loop removal result before applying deletions to the board.
@@ -198,6 +290,10 @@ struct IslandOutcome {
     removed_vias: BTreeSet<Uuid>,
     kept_narrower: BTreeSet<Uuid>,
     kept_locked: BTreeSet<Uuid>,
+    /// Retention reasons found in the first pass over each block, before any removal: exactly
+    /// what applies to the restored graph when the final connectivity check cancels removals.
+    initial_kept_narrower: BTreeSet<Uuid>,
+    initial_kept_locked: BTreeSet<Uuid>,
 }
 
 /// One topological junction vertex after merging touching ports.
@@ -285,8 +381,15 @@ struct UnionFind {
 }
 
 impl UnionFind {
-    fn new(len: usize) -> Self {
-        Self { parent: (0..len).collect() }
+    async fn new_async(len: usize) -> Self {
+        let mut parent = Vec::with_capacity(len);
+        for i in 0..len {
+            if i > 0 && i.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            parent.push(i);
+        }
+        Self { parent }
     }
 
     fn alloc(&mut self) -> usize {
@@ -324,23 +427,299 @@ impl UnionFind {
     }
 }
 
+/// Port union-find and per-track interior contact projections for one topological view
+/// (either the post-route graph or the pre-route old-copper graph).
+struct ContactGraph {
+    uf: UnionFind,
+    interior: Vec<Vec<(f64, usize)>>,
+    interior_contacts: usize,
+}
+
+impl ContactGraph {
+    async fn new_async(port_count: usize, n_tracks: usize) -> Self {
+        Self { uf: UnionFind::new_async(port_count).await, interior: vec![Vec::new(); n_tracks], interior_contacts: 0 }
+    }
+
+    fn push_interior(&mut self, track_local: usize, s: f64, port: usize) -> Result<(), CommandError> {
+        let next = self.interior_contacts.saturating_add(1);
+        if next > MAX_INTERIOR_CONTACTS {
+            return Err(CommandError::CapExceeded(format!(
+                "loop removal exceeds the {MAX_INTERIOR_CONTACTS}-contact expansion bound on one dense island"
+            )));
+        }
+        self.interior_contacts = next;
+        if let Some(slot) = self.interior.get_mut(track_local) {
+            slot.push((s, port));
+        }
+        Ok(())
+    }
+
+    /// Record one touching pair `(lo, hi)` with `lo < hi` into port connectivity and interior
+    /// track projections, enforcing `MAX_INTERIOR_CONTACTS`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_contact(
+        &mut self,
+        lo: usize,
+        hi: usize,
+        track_port_base: usize,
+        contours: &[PadContour],
+        start_caps: &[PadContour],
+        end_caps: &[PadContour],
+        lands: &[Land],
+        tracks: &[Track],
+        vias: &[Via],
+        island_lands: &[usize],
+        island_tracks: &[usize],
+        island_vias: &[usize],
+    ) -> Result<(), CommandError> {
+        let is_track_lo = lo >= track_port_base;
+        let is_track_hi = hi >= track_port_base;
+        match (is_track_lo, is_track_hi) {
+            (false, false) => {
+                // Pad-Pad, Pad-Via, Via-Via.
+                self.uf.union(lo, hi);
+            }
+            (false, true) => {
+                // Point-like item `lo` (Pad or Via) touching Track `t`.
+                let t = hi - track_port_base;
+                let (Some(c_item), Some(sc), Some(ec)) = (contours.get(lo), start_caps.get(t), end_caps.get(t)) else {
+                    return Ok(());
+                };
+                let hit_s = c_item.touches(sc);
+                let hit_e = c_item.touches(ec);
+                if hit_s {
+                    self.uf.union(lo, track_port_base + 2 * t);
+                }
+                if hit_e {
+                    self.uf.union(lo, track_port_base + 2 * t + 1);
+                }
+                if !hit_s
+                    && !hit_e
+                    && let Some(track) = island_tracks.get(t).and_then(|&ti| tracks.get(ti))
+                {
+                    let center = item_center(lo, lands, vias, island_lands, island_vias);
+                    self.push_interior(t, project_s(track, center), lo)?;
+                }
+            }
+            (true, true) => {
+                // Track `t1` touching Track `t2`.
+                let t1 = lo - track_port_base;
+                let t2 = hi - track_port_base;
+                let (Some(sc1), Some(ec1), Some(sc2), Some(ec2), Some(c1), Some(c2)) =
+                    (start_caps.get(t1), end_caps.get(t1), start_caps.get(t2), end_caps.get(t2), contours.get(lo), contours.get(hi))
+                else {
+                    return Ok(());
+                };
+                let p1s = track_port_base + 2 * t1;
+                let p1e = p1s + 1;
+                let p2s = track_port_base + 2 * t2;
+                let p2e = p2s + 1;
+                let mut end_contact = false;
+                if sc1.touches(sc2) {
+                    self.uf.union(p1s, p2s);
+                    end_contact = true;
+                }
+                if sc1.touches(ec2) {
+                    self.uf.union(p1s, p2e);
+                    end_contact = true;
+                }
+                if ec1.touches(sc2) {
+                    self.uf.union(p1e, p2s);
+                    end_contact = true;
+                }
+                if ec1.touches(ec2) {
+                    self.uf.union(p1e, p2e);
+                    end_contact = true;
+                }
+                if !end_contact {
+                    let (Some(tr1), Some(tr2)) =
+                        (island_tracks.get(t1).and_then(|&ti| tracks.get(ti)), island_tracks.get(t2).and_then(|&ti| tracks.get(ti)))
+                    else {
+                        return Ok(());
+                    };
+                    let mut tip_on_interior = false;
+                    if sc1.touches(c2) {
+                        self.push_interior(t2, project_s(tr2, tr1.start), p1s)?;
+                        tip_on_interior = true;
+                    }
+                    if ec1.touches(c2) {
+                        self.push_interior(t2, project_s(tr2, tr1.end), p1e)?;
+                        tip_on_interior = true;
+                    }
+                    if sc2.touches(c1) {
+                        self.push_interior(t1, project_s(tr1, tr2.start), p2s)?;
+                        tip_on_interior = true;
+                    }
+                    if ec2.touches(c1) {
+                        self.push_interior(t1, project_s(tr1, tr2.end), p2e)?;
+                        tip_on_interior = true;
+                    }
+                    if !tip_on_interior {
+                        if self.interior_contacts.saturating_add(2) > MAX_INTERIOR_CONTACTS {
+                            return Err(CommandError::CapExceeded(format!(
+                                "loop removal exceeds the {MAX_INTERIOR_CONTACTS}-contact expansion bound on one dense island"
+                            )));
+                        }
+                        let cross_port = self.uf.alloc();
+                        let (s1, s2) = crossing_params(tr1, tr2);
+                        self.push_interior(t1, s1, cross_port)?;
+                        self.push_interior(t2, s2, cross_port)?;
+                    }
+                }
+            }
+            (true, false) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Zone outlines and the accepted-net map, built on first use and shared by every island of
+/// one loop-removal run.
+///
+/// The cleanup graph holds only pads, tracks and vias. A copper pour can join old copper to
+/// copper that graph does not reach (for example a remote back-layer pad fed through a
+/// same-net pour), so removing that copper could disconnect it even when the new route keeps
+/// the route's own endpoints. Old copper that touches a pour outline is therefore kept unless
+/// the pour provably belongs to another net. The authored outline is used rather than the
+/// current fill: every fill lies inside its outline, and the refill after this edit may reach
+/// copper that a stale or disabled fill does not.
+struct PourScan {
+    /// Outline material per zone, built on first use; a build error counts as touching.
+    outlines: Vec<Option<Result<Regions, String>>>,
+    /// Accepted membership index to persistent net, built on first use; `None` inside when the
+    /// map is unavailable, which leaves every island's net unknown.
+    memberships: Option<Option<BTreeMap<usize, Option<Uuid>>>>,
+}
+
+impl PourScan {
+    fn new(zones: usize) -> Self {
+        Self { outlines: (0..zones).map(|_| None).collect(), memberships: None }
+    }
+
+    /// Old (not `added`) island tracks and vias whose copper touches the outline of a zone that
+    /// may carry this island's net. A track is checked against zones on its own layer; a via
+    /// against every zone. A zone is skipped only when the island's net is known and differs
+    /// from the zone's net; an outline or contact error counts as touching. Yields every
+    /// [`WORK_CHUNK`] item-zone checks; a board without zones returns at once.
+    async fn old_items_in_pours_async(
+        &mut self,
+        project: &Project,
+        lands: &[Land],
+        island_lands: &[usize],
+        island_tracks: &[usize],
+        island_vias: &[usize],
+        added: &BTreeSet<Uuid>,
+    ) -> BTreeSet<Uuid> {
+        let mut touching = BTreeSet::new();
+        let zones = &project.board.zones;
+        if zones.is_empty() {
+            return touching;
+        }
+        let tracks = island_tracks
+            .iter()
+            .filter_map(|&ti| project.board.tracks.get(ti))
+            .map(|track| (track.id, Some(track.layer), PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)));
+        let vias = island_vias
+            .iter()
+            .filter_map(|&vi| project.board.vias.get(vi))
+            .map(|via| (via.id, None, PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)));
+        let mut island_net: Option<Option<Uuid>> = None;
+        let mut steps = 0usize;
+        for (id, layer, contour) in tracks.chain(vias) {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if added.contains(&id) {
+                continue;
+            }
+            let bounds = contour.bounds();
+            for (index, zone) in zones.iter().enumerate() {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if layer.is_some_and(|layer| !zone.on_layer(layer)) || !self.touches(index, zone, &contour, bounds) {
+                    continue;
+                }
+                let net = match island_net {
+                    Some(net) => net,
+                    None => *island_net.insert(self.island_net_async(project, lands, island_lands).await),
+                };
+                if net.is_none_or(|net| net == zone.net) {
+                    touching.insert(id);
+                    break;
+                }
+            }
+        }
+        touching
+    }
+
+    /// Whether `contour` meets the outline of zone `index`; any geometry error counts as contact.
+    fn touches(&mut self, index: usize, zone: &Zone, contour: &PadContour, bounds: [f64; 4]) -> bool {
+        let Some(slot) = self.outlines.get_mut(index) else { return true };
+        match slot.get_or_insert_with(|| crate::board::fill::zone_material(zone)) {
+            Ok(outline) => match outline.may_intersect_box(bounds) {
+                Ok(false) => false,
+                Ok(true) => crate::board::fill::intersects_copper(outline, contour, 0).unwrap_or(true),
+                Err(_) => true,
+            },
+            Err(_) => true,
+        }
+    }
+
+    /// The island's persistent net when every accepted pad membership on it maps to one known
+    /// net; `None` (unknown) when the map is unavailable, a membership has no persistent net,
+    /// or two pads disagree. Pads without an accepted membership are ignored. Yields every
+    /// [`WORK_CHUNK`] pads.
+    async fn island_net_async(&mut self, project: &Project, lands: &[Land], island_lands: &[usize]) -> Option<Uuid> {
+        let memberships = self
+            .memberships
+            .get_or_insert_with(|| {
+                project
+                    .board_target()
+                    .and_then(|target| project.board_view(target))
+                    .and_then(|view| crate::board::fill::persistent_memberships(view).ok())
+            })
+            .as_ref()?;
+        let mut net = None;
+        for (step, member) in island_lands.iter().filter_map(|&land| lands.get(land)?.role_membership).enumerate() {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let id = memberships.get(&member).copied().flatten()?;
+            if net.replace(id).is_some_and(|previous| previous != id) {
+                return None;
+            }
+        }
+        net
+    }
+}
+
 /// Borrowed board data and island membership for one loop-removal solve.
 struct IslandContext<'a> {
     lands: &'a [Land],
     tracks: &'a [Track],
     vias: &'a [Via],
+    local_nets: &'a LocalNets,
+    /// Board-local net memberships held by island items that always survive.
+    safe_local_nets: &'a BTreeSet<usize>,
+    direct_pad_ties: &'a DirectPadTies,
     island_lands: &'a [usize],
     island_tracks: &'a [usize],
     island_vias: &'a [usize],
     added_tracks: &'a BTreeSet<Uuid>,
     added_vias: &'a BTreeSet<Uuid>,
+    /// Old island tracks and vias that touch an authored copper pour which may carry this
+    /// island's net; see [`PourScan::old_items_in_pours_async`].
+    pour_items: &'a BTreeSet<Uuid>,
     new_width_nm: i64,
 }
 
 impl IslandContext<'_> {
     /// Build the topological graph for one island and remove eligible redundant old chains
     /// inside each `added`-containing biconnected block.
-    async fn solve_async(&self) -> IslandOutcome {
+    async fn solve_async(&self) -> Result<IslandOutcome, CommandError> {
         let lands = self.lands;
         let tracks = self.tracks;
         let vias = self.vias;
@@ -357,9 +736,13 @@ impl IslandContext<'_> {
         let mut contours = Vec::with_capacity(n_items);
         let mut bounds = Vec::with_capacity(n_items);
         let mut layers: Vec<Option<Vec<Uuid>>> = Vec::with_capacity(n_items);
+        let mut pad_ties = Vec::new();
+        if !self.direct_pad_ties.is_empty() {
+            pad_ties.reserve(n_pads);
+        }
 
         for (step, &li) in island_lands.iter().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if let Some(land) = lands.get(li) {
@@ -367,10 +750,14 @@ impl IslandContext<'_> {
                 bounds.push(contour.bounds());
                 contours.push(contour);
                 layers.push(Some(land.layers.clone()));
+                if !self.direct_pad_ties.is_empty() {
+                    pad_ties.push(self.direct_pad_ties.member(&land.key));
+                }
             }
         }
+        let mut via_is_added = Vec::with_capacity(n_vias);
         for (step, &vi) in island_vias.iter().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if let Some(via) = vias.get(vi) {
@@ -378,12 +765,14 @@ impl IslandContext<'_> {
                 bounds.push(contour.bounds());
                 contours.push(contour);
                 layers.push(None);
+                via_is_added.push(added_vias.contains(&via.id));
             }
         }
         let mut start_caps = Vec::with_capacity(n_tracks);
         let mut end_caps = Vec::with_capacity(n_tracks);
+        let mut track_is_added = Vec::with_capacity(n_tracks);
         for (step, &ti) in island_tracks.iter().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if let Some(track) = tracks.get(ti) {
@@ -394,144 +783,139 @@ impl IslandContext<'_> {
                 layers.push(Some(vec![track.layer]));
                 start_caps.push(PadContour::capsule(track.start, track.start, radius));
                 end_caps.push(PadContour::capsule(track.end, track.end, radius));
+                track_is_added.push(added_tracks.contains(&track.id));
             }
         }
 
         // Ports: [0..n_pads) pads, [n_pads..n_pads+n_vias) vias, then 2 ports per track (start, end).
         let track_port_base = n_pads + n_vias;
-        let mut uf = UnionFind::new(track_port_base + 2 * n_tracks);
-        let mut interior: Vec<Vec<(f64, usize)>> = vec![Vec::new(); n_tracks];
+        let port_count = track_port_base + 2 * n_tracks;
+        let mut post_graph = ContactGraph::new_async(port_count, n_tracks).await;
+        let mut old_graph = ContactGraph::new_async(port_count, n_tracks).await;
+        let mut post_add_item_uf = UnionFind::new_async(n_items).await;
+        let mut added_via_links: Vec<(usize, usize)> = Vec::new();
 
         // Separate copper groups of one per-layer padstack share one plated barrel,
         // matching `IslandBuilder::join_plated_lands`.
         let mut pad_key_port: BTreeMap<&(String, String), usize> = BTreeMap::new();
         for (local_pi, &li) in island_lands.iter().enumerate() {
-            if local_pi > 0 && local_pi % WORK_CHUNK == 0 {
+            if local_pi > 0 && local_pi.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if let Some(land) = lands.get(li) {
                 if let Some(&first_port) = pad_key_port.get(&land.key) {
-                    uf.union(first_port, local_pi);
+                    post_graph.uf.union(first_port, local_pi);
+                    old_graph.uf.union(first_port, local_pi);
+                    post_add_item_uf.union(first_port, local_pi);
                 } else {
                     pad_key_port.insert(&land.key, local_pi);
                 }
             }
         }
 
-        let pairs = collect_contact_pairs_async(&contours, &bounds, &layers).await;
-        for (step, (i, j)) in pairs.into_iter().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+        // Stream contacts incrementally without materializing an O(N^2) pair buffer. Added vias
+        // connect their touched ports through explicit `is_added` edges rather than unioning
+        // them directly, so pre-route bridge detection never merges layers through a new via
+        // while the affected post-route cycle still includes the new via's bridge.
+        // Large islands build the broad phase in resumable units inside the same work budget;
+        // small islands keep the direct scan.
+        let index = if n_items >= PAIRWISE_BELOW { Some(PairIndex::new_async(&contours, WORK_CHUNK).await) } else { None };
+        let mut search = Search::default();
+        let mut tested = 0usize;
+        let mut contact_pairs = 0usize;
+
+        for i in 1..n_items {
+            tested = tested.saturating_add(1);
+            if tested.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            // Ensure i < j (already true from collect_contact_pairs_async).
-            let is_track_i = i >= track_port_base;
-            let is_track_j = j >= track_port_base;
-            match (is_track_i, is_track_j) {
-                (false, false) => {
-                    // Pad-Pad, Pad-Via, Via-Via.
-                    uf.union(i, j);
-                }
-                (false, true) => {
-                    // Point-like item i (Pad or Via) touching Track t.
-                    let t = j - track_port_base;
-                    let (Some(c_item), Some(sc), Some(ec)) = (contours.get(i), start_caps.get(t), end_caps.get(t)) else {
-                        continue;
-                    };
-                    let hit_s = c_item.touches(sc);
-                    let hit_e = c_item.touches(ec);
-                    if hit_s {
-                        uf.union(i, track_port_base + 2 * t);
-                    }
-                    if hit_e {
-                        uf.union(i, track_port_base + 2 * t + 1);
-                    }
-                    if !hit_s
-                        && !hit_e
-                        && let Some(track) = island_tracks.get(t).and_then(|&ti| tracks.get(ti))
-                        && let Some(slot) = interior.get_mut(t)
-                    {
-                        let center = item_center(i, lands, vias, island_lands, island_vias);
-                        slot.push((project_s(track, center), i));
-                    }
-                }
-                (true, true) => {
-                    // Track t1 touching Track t2.
-                    let t1 = i - track_port_base;
-                    let t2 = j - track_port_base;
-                    let (Some(sc1), Some(ec1), Some(sc2), Some(ec2), Some(c1), Some(c2)) =
-                        (start_caps.get(t1), end_caps.get(t1), start_caps.get(t2), end_caps.get(t2), contours.get(i), contours.get(j))
-                    else {
-                        continue;
-                    };
-                    let p1s = track_port_base + 2 * t1;
-                    let p1e = p1s + 1;
-                    let p2s = track_port_base + 2 * t2;
-                    let p2e = p2s + 1;
-                    let mut end_contact = false;
-                    if sc1.touches(sc2) {
-                        uf.union(p1s, p2s);
-                        end_contact = true;
-                    }
-                    if sc1.touches(ec2) {
-                        uf.union(p1s, p2e);
-                        end_contact = true;
-                    }
-                    if ec1.touches(sc2) {
-                        uf.union(p1e, p2s);
-                        end_contact = true;
-                    }
-                    if ec1.touches(ec2) {
-                        uf.union(p1e, p2e);
-                        end_contact = true;
-                    }
-                    if !end_contact {
-                        let (Some(tr1), Some(tr2)) =
-                            (island_tracks.get(t1).and_then(|&ti| tracks.get(ti)), island_tracks.get(t2).and_then(|&ti| tracks.get(ti)))
-                        else {
-                            continue;
-                        };
-                        let mut tip_on_interior = false;
-                        if sc1.touches(c2) {
-                            if let Some(slot) = interior.get_mut(t2) {
-                                slot.push((project_s(tr2, tr1.start), p1s));
-                            }
-                            tip_on_interior = true;
-                        }
-                        if ec1.touches(c2) {
-                            if let Some(slot) = interior.get_mut(t2) {
-                                slot.push((project_s(tr2, tr1.end), p1e));
-                            }
-                            tip_on_interior = true;
-                        }
-                        if sc2.touches(c1) {
-                            if let Some(slot) = interior.get_mut(t1) {
-                                slot.push((project_s(tr1, tr2.start), p2s));
-                            }
-                            tip_on_interior = true;
-                        }
-                        if ec2.touches(c1) {
-                            if let Some(slot) = interior.get_mut(t1) {
-                                slot.push((project_s(tr1, tr2.end), p2e));
-                            }
-                            tip_on_interior = true;
-                        }
-                        if !tip_on_interior {
-                            let cross_port = uf.alloc();
-                            let (s1, s2) = crossing_params(tr1, tr2);
-                            if let Some(slot) = interior.get_mut(t1) {
-                                slot.push((s1, cross_port));
-                            }
-                            if let Some(slot) = interior.get_mut(t2) {
-                                slot.push((s2, cross_port));
+            let Some(&bi) = bounds.get(i) else { continue };
+            let Some(ci) = contours.get(i) else { continue };
+            let Some(li) = layers.get(i) else { continue };
+
+            if let Some(idx) = &index {
+                idx.begin(&mut search, 0.);
+                loop {
+                    match idx.next(i, &mut search) {
+                        Hit::Pending => {
+                            tested = tested.saturating_add(1);
+                            if tested.is_multiple_of(WORK_CHUNK) {
+                                yield_unit().await;
                             }
                         }
+                        Hit::Candidate(j) => {
+                            tested = tested.saturating_add(1);
+                            if !is_direct_pad_tie_pair(j, i, n_pads, &pad_ties) && test_contact_pair(i, j, bi, ci, li, &contours, &bounds, &layers) {
+                                process_contact_pair(
+                                    j,
+                                    i,
+                                    n_pads,
+                                    track_port_base,
+                                    &via_is_added,
+                                    &track_is_added,
+                                    &contours,
+                                    &start_caps,
+                                    &end_caps,
+                                    lands,
+                                    tracks,
+                                    vias,
+                                    island_lands,
+                                    island_tracks,
+                                    island_vias,
+                                    &mut contact_pairs,
+                                    &mut post_add_item_uf,
+                                    &mut post_graph,
+                                    &mut old_graph,
+                                    &mut added_via_links,
+                                )?;
+                            }
+                            if tested.is_multiple_of(WORK_CHUNK) {
+                                yield_unit().await;
+                            }
+                        }
+                        Hit::Done => break,
                     }
                 }
-                (true, false) => {}
+            } else {
+                for j in 0..i {
+                    tested = tested.saturating_add(1);
+                    if !is_direct_pad_tie_pair(j, i, n_pads, &pad_ties) && test_contact_pair(i, j, bi, ci, li, &contours, &bounds, &layers) {
+                        process_contact_pair(
+                            j,
+                            i,
+                            n_pads,
+                            track_port_base,
+                            &via_is_added,
+                            &track_is_added,
+                            &contours,
+                            &start_caps,
+                            &end_caps,
+                            lands,
+                            tracks,
+                            vias,
+                            island_lands,
+                            island_tracks,
+                            island_vias,
+                            &mut contact_pairs,
+                            &mut post_add_item_uf,
+                            &mut post_graph,
+                            &mut old_graph,
+                            &mut added_via_links,
+                        )?;
+                    }
+                    if tested.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                }
             }
         }
 
-        // Assign compact vertex IDs to each port root.
+        // Pre-route bridge flags computed strictly on pre-existing copper (no added tracks or
+        // added vias), then dropped before post-route block solving to minimize peak memory.
+        let track_is_old_bridge = old_track_bridge_flags_async(n_tracks, track_port_base, &track_is_added, &mut old_graph).await;
+        drop(old_graph);
+
+        // Assign compact vertex IDs to each post-route port root.
         let mut root_to_vert: BTreeMap<usize, usize> = BTreeMap::new();
         let mut verts: Vec<Vertex> = Vec::new();
         let mut vert_of = |port: usize, uf: &mut UnionFind, verts: &mut Vec<Vertex>| -> usize {
@@ -546,34 +930,33 @@ impl IslandContext<'_> {
         };
 
         for p in 0..n_pads {
-            if p > 0 && p % WORK_CHUNK == 0 {
+            if p > 0 && p.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            let v = vert_of(p, &mut uf, &mut verts);
+            let v = vert_of(p, &mut post_graph.uf, &mut verts);
             if let Some(vert) = verts.get_mut(v) {
                 vert.has_pad = true;
             }
         }
-        for (local_vi, &vi) in island_vias.iter().enumerate() {
-            if local_vi > 0 && local_vi % WORK_CHUNK == 0 {
+        for (local_vi, &is_added) in via_is_added.iter().enumerate() {
+            if local_vi > 0 && local_vi.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            let v = vert_of(n_pads + local_vi, &mut uf, &mut verts);
-            if let (Some(vert), Some(via)) = (verts.get_mut(v), vias.get(vi)) {
-                if added_vias.contains(&via.id) {
+            let v = vert_of(n_pads + local_vi, &mut post_graph.uf, &mut verts);
+            if let Some(vert) = verts.get_mut(v) {
+                if is_added {
                     vert.has_added = true;
                 } else {
                     vert.old_vias.push(local_vi);
                 }
             }
         }
-        for (local_ti, &ti) in island_tracks.iter().enumerate() {
-            if local_ti > 0 && local_ti % WORK_CHUNK == 0 {
+        for (local_ti, &is_added) in track_is_added.iter().enumerate() {
+            if local_ti > 0 && local_ti.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            let is_added = tracks.get(ti).is_some_and(|t| added_tracks.contains(&t.id));
-            let vs = vert_of(track_port_base + 2 * local_ti, &mut uf, &mut verts);
-            let ve = vert_of(track_port_base + 2 * local_ti + 1, &mut uf, &mut verts);
+            let vs = vert_of(track_port_base + 2 * local_ti, &mut post_graph.uf, &mut verts);
+            let ve = vert_of(track_port_base + 2 * local_ti + 1, &mut post_graph.uf, &mut verts);
             if is_added {
                 if let Some(vert) = verts.get_mut(vs) {
                     vert.has_added = true;
@@ -587,18 +970,23 @@ impl IslandContext<'_> {
         // Build edges (splitting a track logically if interior contacts exist).
         let mut edges: Vec<Edge> = Vec::new();
         let mut sub_edge_count: Vec<usize> = vec![0; n_tracks];
-        for (local_ti, &ti) in island_tracks.iter().enumerate() {
-            if local_ti > 0 && local_ti % WORK_CHUNK == 0 {
+        let mut split_steps = 0usize;
+        for (local_ti, &is_added) in track_is_added.iter().enumerate() {
+            split_steps = split_steps.saturating_add(1);
+            if split_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            let is_added = tracks.get(ti).is_some_and(|t| added_tracks.contains(&t.id));
-            let vs = vert_of(track_port_base + 2 * local_ti, &mut uf, &mut verts);
-            let ve = vert_of(track_port_base + 2 * local_ti + 1, &mut uf, &mut verts);
+            let vs = vert_of(track_port_base + 2 * local_ti, &mut post_graph.uf, &mut verts);
+            let ve = vert_of(track_port_base + 2 * local_ti + 1, &mut post_graph.uf, &mut verts);
             let mut seq = vec![vs];
-            if let Some(slot) = interior.get_mut(local_ti) {
-                slot.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            if let Some(slot) = post_graph.interior.get_mut(local_ti) {
+                sort_interior_async(slot, &mut split_steps).await;
                 for &(_, port) in slot.iter() {
-                    let vm = vert_of(port, &mut uf, &mut verts);
+                    split_steps = split_steps.saturating_add(1);
+                    if split_steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    let vm = vert_of(port, &mut post_graph.uf, &mut verts);
                     if is_added && let Some(vert) = verts.get_mut(vm) {
                         vert.has_added = true;
                     }
@@ -612,6 +1000,10 @@ impl IslandContext<'_> {
             }
             let mut emitted = 0usize;
             for pair in seq.windows(2) {
+                split_steps = split_steps.saturating_add(1);
+                if split_steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 if let [u, v] = *pair {
                     edges.push(Edge { u, v, track_local: local_ti, is_added });
                     emitted += 1;
@@ -622,19 +1014,37 @@ impl IslandContext<'_> {
             }
         }
 
-        let mut outcome = IslandOutcome::default();
+        // Emit deduplicated `is_added` bridge edges for added vias so their inter-layer
+        // contacts participate in affected cycle selection without merging pre-route vertices.
+        let mut seen_via_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for (step, &(p_va, p_other)) in added_via_links.iter().enumerate() {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let u = vert_of(p_va, &mut post_graph.uf, &mut verts);
+            let v = vert_of(p_other, &mut post_graph.uf, &mut verts);
+            if let Some(vert) = verts.get_mut(u) {
+                vert.has_added = true;
+            }
+            if let Some(vert) = verts.get_mut(v) {
+                vert.has_added = true;
+            }
+            if u != v && seen_via_edges.insert((u.min(v), u.max(v))) {
+                edges.push(Edge { u, v, track_local: usize::MAX, is_added: true });
+            }
+        }
+        drop(seen_via_edges);
+        drop(added_via_links);
+        drop(post_graph);
 
-        // Connectivity before this route: an old edge that already belonged to a multi-edge
-        // biconnected block was part of a pre-existing ring, not copper the new route replaced,
-        // so it is never removed. Computing bridge flags once avoids per-chain BFS traversals.
-        let is_old_bridge = old_bridge_flags_async(verts.len(), &edges).await;
+        let mut outcome = IslandOutcome::default();
 
         // Build the full-island adjacency and run biconnected blocks ONCE on the full island.
         // Non-`added` blocks can never enter an `added`-containing block after removals, and
         // distinct `added`-containing blocks are edge-disjoint and independent.
         let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); verts.len()];
         for (ei, edge) in edges.iter().enumerate() {
-            if ei > 0 && ei % WORK_CHUNK == 0 {
+            if ei > 0 && ei.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if let Some(list) = adj.get_mut(edge.u) {
@@ -646,14 +1056,64 @@ impl IslandContext<'_> {
         }
         let blocks = biconnected_blocks_async(verts.len(), &adj).await;
 
+        let mut block_scan_steps = 0usize;
         for block in blocks {
-            if !block.iter().any(|&ei| edges.get(ei).is_some_and(|e| e.is_added)) {
+            block_scan_steps = block_scan_steps.saturating_add(1);
+            if block_scan_steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let mut has_added = false;
+            for &ei in &block {
+                block_scan_steps = block_scan_steps.saturating_add(1);
+                if block_scan_steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if edges.get(ei).is_some_and(|e| e.is_added) {
+                    has_added = true;
+                    break;
+                }
+            }
+            if !has_added {
                 continue;
             }
-            self.solve_block_async(&block, &verts, &edges, &adj, &sub_edge_count, &is_old_bridge, &mut outcome).await;
+            self.solve_block_async(&block, &verts, &edges, &adj, &sub_edge_count, &track_is_old_bridge, &mut outcome).await;
         }
 
-        outcome
+        // Verify exact surviving-copper connectivity before publishing removals: if deleting the
+        // planned old chains would split any surviving item from the copper it touched (a pad
+        // group when a new route only touched an old track tip, two pads bridged only by a
+        // deleted end cap, or an old spur whose only contact was a deleted end cap), keep the
+        // old copper on this island.
+        if !outcome.removed_tracks.is_empty() || !outcome.removed_vias.is_empty() {
+            let preserves_connectivity = verify_surviving_connectivity_async(
+                n_pads,
+                n_vias,
+                n_items,
+                lands,
+                tracks,
+                vias,
+                island_lands,
+                island_tracks,
+                island_vias,
+                &contours,
+                &bounds,
+                &layers,
+                &pad_ties,
+                index.as_ref(),
+                &mut post_add_item_uf,
+                &outcome,
+            )
+            .await;
+            if !preserves_connectivity {
+                // Cancel only the removals. Restoring every old chain gives back the pre-removal
+                // graph, so the retention reasons that apply are those of the first pass.
+                let initial_kept_locked = std::mem::take(&mut outcome.initial_kept_locked);
+                let initial_kept_narrower = std::mem::take(&mut outcome.initial_kept_narrower);
+                outcome = IslandOutcome { kept_locked: initial_kept_locked, kept_narrower: initial_kept_narrower, ..IslandOutcome::default() };
+            }
+        }
+
+        Ok(outcome)
     }
 
     /// Compress one `added`-containing block into junction-to-junction chains and solve it in
@@ -666,13 +1126,13 @@ impl IslandContext<'_> {
         edges: &[Edge],
         adj: &[Vec<(usize, usize)>],
         sub_edge_count: &[usize],
-        is_old_bridge: &[bool],
+        track_is_old_bridge: &[bool],
         outcome: &mut IslandOutcome,
     ) {
         let mut block_deg: BTreeMap<usize, usize> = BTreeMap::new();
         let mut block_set: BTreeSet<usize> = BTreeSet::new();
         for (step, &ei) in block.iter().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             block_set.insert(ei);
@@ -706,7 +1166,7 @@ impl IslandContext<'_> {
         let mut visited: BTreeSet<usize> = BTreeSet::new();
 
         for (step, &start_ei) in block.iter().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if visited.contains(&start_ei) {
@@ -784,22 +1244,23 @@ impl IslandContext<'_> {
             }
             let u = cv_of(end_u, &mut orig_to_cv, &mut orig_v, &mut cv_pinned);
             let v = cv_of(end_v, &mut orig_to_cv, &mut orig_v, &mut cv_pinned);
-            comp_edges.push(self.build_comp_edge_async(u, v, &chain_edges, &internal_verts, verts, edges, sub_edge_count, is_old_bridge).await);
+            comp_edges.push(self.build_comp_edge_async(u, v, &chain_edges, &internal_verts, verts, edges, sub_edge_count, track_is_old_bridge).await);
         }
 
         let n_cv = orig_v.len();
         let mut cv_to_local = vec![usize::MAX; n_cv];
+        let mut first_pass = true;
         loop {
             yield_unit().await;
 
             // Compact tombstoned chains before rebuilding adjacency so `comp_edges` never grows
             // across passes.
-            comp_edges.retain(|ce| !ce.removed);
+            retain_vec_async(&mut comp_edges, |ce| !ce.removed).await;
 
             // Build adjacency over remaining edges in the compressed graph.
             let mut cadj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_cv];
             for (ci, ce) in comp_edges.iter().enumerate() {
-                if ci > 0 && ci % WORK_CHUNK == 0 {
+                if ci > 0 && ci.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 if let Some(list) = cadj.get_mut(ce.u) {
@@ -813,7 +1274,7 @@ impl IslandContext<'_> {
             // Re-merge any unpinned vertices that dropped to degree 2 after prior removals.
             let mut needs_merge = false;
             for cv in 0..n_cv {
-                if cv > 0 && cv % WORK_CHUNK == 0 {
+                if cv > 0 && cv.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 if !cv_pinned.get(cv).copied().unwrap_or(true)
@@ -830,10 +1291,15 @@ impl IslandContext<'_> {
             }
             if needs_merge {
                 self.merge_deg2_comp_edges(&mut comp_edges, &cadj, &cv_pinned, &orig_v, verts, sub_edge_count).await;
-                comp_edges.retain(|ce| !ce.removed);
-                cadj.iter_mut().for_each(Vec::clear);
+                retain_vec_async(&mut comp_edges, |ce| !ce.removed).await;
+                for (cv, list) in cadj.iter_mut().enumerate() {
+                    if cv > 0 && cv.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    list.clear();
+                }
                 for (ci, ce) in comp_edges.iter().enumerate() {
-                    if ci > 0 && ci % WORK_CHUNK == 0 {
+                    if ci > 0 && ci.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     if let Some(list) = cadj.get_mut(ce.u) {
@@ -852,15 +1318,26 @@ impl IslandContext<'_> {
             let mut cblock_steps = 0usize;
 
             for cblock in cblocks {
-                cblock_steps += 1;
+                cblock_steps = cblock_steps.saturating_add(1);
                 if cblock_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if !cblock.iter().any(|&ci| comp_edges.get(ci).is_some_and(|e| e.is_added)) {
+                let mut has_added = false;
+                for &ci in &cblock {
+                    cblock_steps = cblock_steps.saturating_add(1);
+                    if cblock_steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    if comp_edges.get(ci).is_some_and(|e| e.is_added) {
+                        has_added = true;
+                        break;
+                    }
+                }
+                if !has_added {
                     continue;
                 }
                 for &ci in &cblock {
-                    cblock_steps += 1;
+                    cblock_steps = cblock_steps.saturating_add(1);
                     if cblock_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
@@ -886,7 +1363,7 @@ impl IslandContext<'_> {
             // Vertices with incident edges outside the kept `added` blocks stay permanently pinned,
             // and edges outside `added` blocks are pruned from subsequent compressed passes.
             for cv in 0..n_cv {
-                if cv > 0 && cv % WORK_CHUNK == 0 {
+                if cv > 0 && cv.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 if cadj.get(cv).map_or(0, Vec::len) > kept_deg.get(cv).copied().unwrap_or(0)
@@ -896,7 +1373,7 @@ impl IslandContext<'_> {
                 }
             }
             for (ci, ce) in comp_edges.iter_mut().enumerate() {
-                if ci > 0 && ci % WORK_CHUNK == 0 {
+                if ci > 0 && ci.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 if !in_added_block.get(ci).copied().unwrap_or(false) {
@@ -907,14 +1384,20 @@ impl IslandContext<'_> {
             let mut any_removed = false;
             let mut blocked_locked: Vec<Uuid> = Vec::new();
             let mut blocked_narrower: Vec<Uuid> = Vec::new();
+            let mut added_block_steps = 0usize;
 
             for cblock in added_blocks {
+                added_block_steps = added_block_steps.saturating_add(1);
+                if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 let mut local_verts: Vec<usize> = Vec::new();
                 let mut local_deg: Vec<usize> = Vec::new();
                 let mut local_adj: Vec<Vec<usize>> = Vec::new();
 
-                for (step, &ci) in cblock.iter().enumerate() {
-                    if step > 0 && step % WORK_CHUNK == 0 {
+                for &ci in &cblock {
+                    added_block_steps = added_block_steps.saturating_add(1);
+                    if added_block_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     let Some(ce) = comp_edges.get(ci) else { continue };
@@ -945,7 +1428,8 @@ impl IslandContext<'_> {
                 let local_n = local_verts.len();
                 let mut local_pinned = vec![false; local_n];
                 for (l_idx, &cv) in local_verts.iter().enumerate() {
-                    if l_idx > 0 && l_idx % WORK_CHUNK == 0 {
+                    added_block_steps = added_block_steps.saturating_add(1);
+                    if added_block_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     let deg = local_deg.get(l_idx).copied().unwrap_or(0);
@@ -957,11 +1441,12 @@ impl IslandContext<'_> {
 
                 // Build `added_uf` once per block: shared by both the fast linear pass and the
                 // inline tree-swap check.
-                let mut added_uf = UnionFind::new(local_n);
+                let mut added_uf = UnionFind::new_async(local_n).await;
                 let mut all_old_eligible = true;
                 let mut has_old = false;
-                for (step, &ci) in cblock.iter().enumerate() {
-                    if step > 0 && step % WORK_CHUNK == 0 {
+                for &ci in &cblock {
+                    added_block_steps = added_block_steps.saturating_add(1);
+                    if added_block_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     let Some(ce) = comp_edges.get(ci) else { continue };
@@ -984,8 +1469,9 @@ impl IslandContext<'_> {
                 let mut can_remove_all = has_old && all_old_eligible;
                 if can_remove_all {
                     let mut pinned_root: Option<usize> = None;
-                    for (l_idx, &cv) in local_verts.iter().enumerate() {
-                        if l_idx > 0 && l_idx % WORK_CHUNK == 0 {
+                    'check_all: for (l_idx, &cv) in local_verts.iter().enumerate() {
+                        added_block_steps = added_block_steps.saturating_add(1);
+                        if added_block_steps.is_multiple_of(WORK_CHUNK) {
                             yield_unit().await;
                         }
                         if local_pinned.get(l_idx).copied().unwrap_or(true) {
@@ -998,20 +1484,25 @@ impl IslandContext<'_> {
                                 }
                                 Some(_) => {}
                             }
-                        } else if orig_v
-                            .get(cv)
-                            .and_then(|&ov| verts.get(ov))
-                            .is_some_and(|vert| vert.old_vias.iter().any(|&lv| self.is_protected_via(lv)))
-                        {
-                            can_remove_all = false;
-                            break;
+                        } else if let Some(vert) = orig_v.get(cv).and_then(|&ov| verts.get(ov)) {
+                            for &lv in &vert.old_vias {
+                                added_block_steps = added_block_steps.saturating_add(1);
+                                if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                                    yield_unit().await;
+                                }
+                                if self.is_protected_via(lv) {
+                                    can_remove_all = false;
+                                    break 'check_all;
+                                }
+                            }
                         }
                     }
                 }
 
                 if can_remove_all {
-                    for (step, &ci) in cblock.iter().enumerate() {
-                        if step > 0 && step % WORK_CHUNK == 0 {
+                    for &ci in &cblock {
+                        added_block_steps = added_block_steps.saturating_add(1);
+                        if added_block_steps.is_multiple_of(WORK_CHUNK) {
                             yield_unit().await;
                         }
                         let remove = if let Some(ce) = comp_edges.get_mut(ci)
@@ -1027,13 +1518,18 @@ impl IslandContext<'_> {
                         }
                     }
                     for (l_idx, &cv) in local_verts.iter().enumerate() {
-                        if l_idx > 0 && l_idx % WORK_CHUNK == 0 {
+                        added_block_steps = added_block_steps.saturating_add(1);
+                        if added_block_steps.is_multiple_of(WORK_CHUNK) {
                             yield_unit().await;
                         }
                         if !local_pinned.get(l_idx).copied().unwrap_or(true)
                             && let Some(vert) = orig_v.get(cv).and_then(|&ov| verts.get(ov))
                         {
                             for &lv in &vert.old_vias {
+                                added_block_steps = added_block_steps.saturating_add(1);
+                                if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                                    yield_unit().await;
+                                }
                                 if let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi)) {
                                     outcome.removed_vias.insert(via.id);
                                 }
@@ -1056,8 +1552,9 @@ impl IslandContext<'_> {
                 let mut base_edges: Vec<(usize, usize)> = Vec::with_capacity(cblock.len());
                 let mut elig_heap: BinaryHeap<RemoveKey> = BinaryHeap::new();
 
-                for (step, &ci) in cblock.iter().enumerate() {
-                    if step > 0 && step % WORK_CHUNK == 0 {
+                for &ci in &cblock {
+                    added_block_steps = added_block_steps.saturating_add(1);
+                    if added_block_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     let base_idx = base_edges.len();
@@ -1084,9 +1581,19 @@ impl IslandContext<'_> {
                     }
                     if let Some(ce) = comp_edges.get(ci) {
                         if !ce.locked_ids.is_empty() {
-                            blocked_locked.extend(ce.locked_ids.iter().copied());
+                            for &id in &ce.locked_ids {
+                                added_block_steps = added_block_steps.saturating_add(1);
+                                if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                                    yield_unit().await;
+                                }
+                                blocked_locked.push(id);
+                            }
                         } else if self.new_width_nm < max_width_nm {
                             for &lt in ce.track_counts.keys() {
+                                added_block_steps = added_block_steps.saturating_add(1);
+                                if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                                    yield_unit().await;
+                                }
                                 if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
                                     blocked_narrower.push(track.id);
                                 }
@@ -1153,7 +1660,7 @@ impl IslandContext<'_> {
                         if local_pinned.get(lw).copied().unwrap_or(true) || local_deg.get(lw).copied().unwrap_or(0) != 2 {
                             continue;
                         }
-                        let Some((c1, c2)) = live_two_edges(lw, &mut local_adj, &comp_edges) else {
+                        let Some((c1, c2)) = live_two_edges_async(lw, &mut local_adj, &comp_edges).await else {
                             continue;
                         };
                         if c1 == c2 {
@@ -1225,9 +1732,16 @@ impl IslandContext<'_> {
                 clear_local_map_async(&mut cv_to_local, &local_verts).await;
             }
 
+            // The first pass sees this block's full pre-removal graph: keep its retention reasons
+            // for the case where the final connectivity check restores every old chain.
+            if first_pass {
+                first_pass = false;
+                extend_set_async(&mut outcome.initial_kept_locked, blocked_locked.iter().copied()).await;
+                extend_set_async(&mut outcome.initial_kept_narrower, blocked_narrower.iter().copied()).await;
+            }
             if !any_removed {
-                outcome.kept_locked.extend(blocked_locked);
-                outcome.kept_narrower.extend(blocked_narrower);
+                extend_set_async(&mut outcome.kept_locked, blocked_locked).await;
+                extend_set_async(&mut outcome.kept_narrower, blocked_narrower).await;
                 break;
             }
         }
@@ -1247,7 +1761,7 @@ impl IslandContext<'_> {
     ) {
         let mut internal_cv = vec![false; cadj.len()];
         for cv in 0..cadj.len() {
-            if cv > 0 && cv % WORK_CHUNK == 0 {
+            if cv > 0 && cv.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             let is_int = !cv_pinned.get(cv).copied().unwrap_or(true)
@@ -1267,7 +1781,7 @@ impl IslandContext<'_> {
         let mut merged_additions: Vec<CompEdge> = Vec::new();
 
         for start_ci in 0..n_ce {
-            if start_ci > 0 && start_ci % WORK_CHUNK == 0 {
+            if start_ci > 0 && start_ci.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if visited.get(start_ci).copied().unwrap_or(true) {
@@ -1341,7 +1855,7 @@ impl IslandContext<'_> {
             let mut acc = comp_edges.get_mut(first_ci).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
             let mut cv_iter = merged_internal_cvs.into_iter();
             for (merge_step, next_ci) in iter.enumerate() {
-                if merge_step > 0 && merge_step % WORK_CHUNK == 0 {
+                if merge_step > 0 && merge_step.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 let next_ce = comp_edges.get_mut(next_ci).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
@@ -1349,11 +1863,11 @@ impl IslandContext<'_> {
                 acc = self.merge_two_comp_edges_async(acc, next_ce, end_u, end_v, mid_ov, verts, sub_edge_count).await;
             }
             for (via_step, cv) in cv_iter.enumerate() {
-                if via_step > 0 && via_step % WORK_CHUNK == 0 {
+                if via_step > 0 && via_step.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
                 if let Some(&ov) = orig_v.get(cv) {
-                    self.absorb_vertex_vias(&mut acc, ov, verts);
+                    self.absorb_vertex_vias_async(&mut acc, ov, verts).await;
                 }
             }
             acc.u = end_u;
@@ -1362,7 +1876,12 @@ impl IslandContext<'_> {
             merged_additions.push(acc);
         }
 
-        comp_edges.extend(merged_additions);
+        for (step, ce) in merged_additions.into_iter().enumerate() {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            comp_edges.push(ce);
+        }
     }
 
     /// Merge two old compressed chains across an eliminated vertex using small-to-large
@@ -1397,7 +1916,7 @@ impl IslandContext<'_> {
                         dst.max_width_nm = dst.max_width_nm.max(track.width_nm);
                         dst.length_nm = dst.length_nm.saturating_add(track_length_nm(track));
                         dst.min_id = dst.min_id.min(track.id);
-                        if track.locked {
+                        if self.is_protected_track(track) {
                             dst.locked_ids.push(track.id);
                         }
                     }
@@ -1429,7 +1948,7 @@ impl IslandContext<'_> {
             }
         }
         if mid_ov != usize::MAX {
-            self.absorb_vertex_vias(&mut dst, mid_ov, verts);
+            self.absorb_vertex_vias_async(&mut dst, mid_ov, verts).await;
         }
 
         dst.u = new_u;
@@ -1447,9 +1966,12 @@ impl IslandContext<'_> {
     }
 
     /// Record any old vias at `orig_vert` into `ce.via_locals` and `ce.locked_ids`.
-    fn absorb_vertex_vias(&self, ce: &mut CompEdge, orig_vert: usize, verts: &[Vertex]) {
+    async fn absorb_vertex_vias_async(&self, ce: &mut CompEdge, orig_vert: usize, verts: &[Vertex]) {
         if let Some(vert) = verts.get(orig_vert) {
-            for &lv in &vert.old_vias {
+            for (step, &lv) in vert.old_vias.iter().enumerate() {
+                if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 if ce.via_locals.insert(lv)
                     && self.is_protected_via(lv)
                     && let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi))
@@ -1471,19 +1993,21 @@ impl IslandContext<'_> {
         verts: &[Vertex],
         edges: &[Edge],
         sub_edge_count: &[usize],
-        is_old_bridge: &[bool],
+        track_is_old_bridge: &[bool],
     ) -> CompEdge {
         let mut track_counts: BTreeMap<usize, usize> = BTreeMap::new();
         let mut all_old_bridges = true;
         for (step, &ei) in edge_indices.iter().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            if !is_old_bridge.get(ei).copied().unwrap_or(false) {
-                all_old_bridges = false;
-            }
             if let Some(edge) = edges.get(ei) {
+                if !track_is_old_bridge.get(edge.track_local).copied().unwrap_or(false) {
+                    all_old_bridges = false;
+                }
                 *track_counts.entry(edge.track_local).or_default() += 1;
+            } else {
+                all_old_bridges = false;
             }
         }
 
@@ -1493,7 +2017,7 @@ impl IslandContext<'_> {
         let mut min_id = Uuid::from_u128(u128::MAX);
         let mut locked_ids = Vec::new();
         for (step, (&lt, &count)) in track_counts.iter().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if sub_edge_count.get(lt).copied() != Some(count) {
@@ -1503,19 +2027,25 @@ impl IslandContext<'_> {
                 max_width_nm = max_width_nm.max(track.width_nm);
                 length_nm = length_nm.saturating_add(track_length_nm(track));
                 min_id = min_id.min(track.id);
-                if track.locked {
+                if self.is_protected_track(track) {
                     locked_ids.push(track.id);
                 }
             }
         }
 
         let mut via_locals = BTreeSet::new();
-        for (step, &iv) in internal_verts.iter().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+        let mut via_steps = 0usize;
+        for &iv in internal_verts {
+            via_steps = via_steps.saturating_add(1);
+            if via_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if let Some(vert) = verts.get(iv) {
                 for &lv in &vert.old_vias {
+                    via_steps = via_steps.saturating_add(1);
+                    if via_steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
                     if via_locals.insert(lv)
                         && self.is_protected_via(lv)
                         && let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi))
@@ -1548,18 +2078,34 @@ impl IslandContext<'_> {
         }
     }
 
-    /// Whether an old via carries a lock, explicit net assignment or test-point mark.
+    /// Whether an old track must stay: it is locked, it touches a copper pour that may carry
+    /// the island's net (the pour can join it to copper the pad/track/via graph does not see),
+    /// or it holds a board-local net assignment
+    /// that no surviving pad, via or added copper on this island carries, so deleting it could
+    /// erase the island's only `board.local_nets` membership (finalization drops the row of a
+    /// deleted object and does not move it to replacement copper).
+    fn is_protected_track(&self, track: &Track) -> bool {
+        track.locked
+            || self.pour_items.contains(&track.id)
+            || self.local_nets.copper(track.id).is_some_and(|member| !self.safe_local_nets.contains(&member))
+    }
+
+    /// Whether an old via carries a lock, explicit net assignment (including board-local nets)
+    /// or test-point mark, or touches a copper pour that may carry the island's net.
     fn is_protected_via(&self, local_vi: usize) -> bool {
-        self.island_vias
-            .get(local_vi)
-            .and_then(|&vi| self.vias.get(vi))
-            .is_some_and(|via| via.locked || via.net_assignment.is_some() || !via.test_points.is_empty())
+        self.island_vias.get(local_vi).and_then(|&vi| self.vias.get(vi)).is_some_and(|via| {
+            via.locked
+                || self.pour_items.contains(&via.id)
+                || via.net_assignment.is_some()
+                || self.local_nets.copper(via.id).is_some()
+                || !via.test_points.is_empty()
+        })
     }
 
     /// Record all tracks and internal vias of one removed old chain in `outcome`.
     async fn record_removed_edge_async(&self, ce: &CompEdge, outcome: &mut IslandOutcome) {
         for (step, &lt) in ce.track_counts.keys().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
@@ -1567,7 +2113,7 @@ impl IslandContext<'_> {
             }
         }
         for (step, &lv) in ce.via_locals.iter().enumerate() {
-            if step > 0 && step % WORK_CHUNK == 0 {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi)) {
@@ -1585,7 +2131,7 @@ fn local_idx(cv_to_local: &[usize], cv: usize) -> Option<usize> {
 /// Reset the reusable `cv_to_local` scratch map for the vertices touched by one `cblock`.
 async fn clear_local_map_async(cv_to_local: &mut [usize], local_verts: &[usize]) {
     for (step, &cv) in local_verts.iter().enumerate() {
-        if step > 0 && step % WORK_CHUNK == 0 {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
         if let Some(slot) = cv_to_local.get_mut(cv) {
@@ -1595,11 +2141,135 @@ async fn clear_local_map_async(cv_to_local: &mut [usize], local_verts: &[usize])
 }
 
 /// Compact tombstoned entries from `local_adj[lv]` and return its two live incident edges.
-fn live_two_edges(lv: usize, local_adj: &mut [Vec<usize>], comp_edges: &[CompEdge]) -> Option<(usize, usize)> {
+async fn live_two_edges_async(lv: usize, local_adj: &mut [Vec<usize>], comp_edges: &[CompEdge]) -> Option<(usize, usize)> {
     let list = local_adj.get_mut(lv)?;
-    list.retain(|&ci| comp_edges.get(ci).is_some_and(|ce| !ce.removed));
+    retain_vec_async(list, |&ci| comp_edges.get(ci).is_some_and(|ce| !ce.removed)).await;
     let (&c1, &c2) = list.first().zip(list.get(1))?;
     Some((c1, c2))
+}
+
+/// Cooperatively extend a `BTreeSet` from an iterator, yielding every `WORK_CHUNK` insertions.
+async fn extend_set_async<T: Ord>(dst: &mut BTreeSet<T>, src: impl IntoIterator<Item = T>) {
+    for (step, item) in src.into_iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        dst.insert(item);
+    }
+}
+
+/// Cooperatively copy a `BTreeSet` into a `Vec` in sorted order, yielding every `WORK_CHUNK` items.
+async fn collect_set_async<T: Copy>(src: &BTreeSet<T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(src.len());
+    for (step, &item) in src.iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// Cooperatively collect an iterator into a `Vec`, yielding every `WORK_CHUNK` items.
+async fn into_vec_async<T>(src: impl IntoIterator<Item = T>, cap: usize) -> Vec<T> {
+    let mut out = Vec::with_capacity(cap);
+    for (step, item) in src.into_iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// Cooperatively retain matching elements of `vec` in order, yielding every `WORK_CHUNK` items.
+async fn retain_vec_async<T>(vec: &mut Vec<T>, mut keep: impl FnMut(&T) -> bool) {
+    let old = std::mem::take(vec);
+    let mut kept = Vec::with_capacity(old.len());
+    for (step, item) in old.into_iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if keep(&item) {
+            kept.push(item);
+        }
+    }
+    *vec = kept;
+}
+
+/// Cooperatively sort interior contact projections `(s, port)` by `(s, port)`, yielding
+/// every `WORK_CHUNK` merge or copy steps so a single rail touching many rungs stays bounded.
+async fn sort_interior_async(slot: &mut [(f64, usize)], steps: &mut usize) {
+    let n = slot.len();
+    if n <= 1 {
+        return;
+    }
+    if n <= WORK_CHUNK {
+        slot.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        return;
+    }
+    let mut scratch = vec![(0.0_f64, 0usize); n];
+    let mut width = 1usize;
+    while width < n {
+        let mut left = 0usize;
+        while left < n {
+            let mid = left.saturating_add(width).min(n);
+            let right = left.saturating_add(width.saturating_mul(2)).min(n);
+            let mut i = left;
+            let mut j = mid;
+            let mut k = left;
+            while i < mid && j < right {
+                *steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                let (Some(&a), Some(&b)) = (slot.get(i), slot.get(j)) else { break };
+                if a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).is_le() {
+                    if let Some(dst) = scratch.get_mut(k) {
+                        *dst = a;
+                    }
+                    i += 1;
+                } else {
+                    if let Some(dst) = scratch.get_mut(k) {
+                        *dst = b;
+                    }
+                    j += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                *steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if let (Some(&a), Some(dst)) = (slot.get(i), scratch.get_mut(k)) {
+                    *dst = a;
+                }
+                i += 1;
+                k += 1;
+            }
+            while j < right {
+                *steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if let (Some(&b), Some(dst)) = (slot.get(j), scratch.get_mut(k)) {
+                    *dst = b;
+                }
+                j += 1;
+                k += 1;
+            }
+            left = right;
+        }
+        for (dst, &src) in slot.iter_mut().zip(scratch.iter()) {
+            *steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            *dst = src;
+        }
+        width = width.saturating_mul(2);
+    }
 }
 
 /// Sentinel index for a missing node in treap-backed Euler tour trees.
@@ -1643,10 +2313,14 @@ struct EttLevel {
 }
 
 impl EttLevel {
-    fn new(n_verts: usize, n_edges: usize, level_idx: usize) -> Self {
+    async fn new_async(n_verts: usize, n_edges: usize, level_idx: usize) -> Self {
         let level_seed = (level_idx as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
         let mut nodes = Vec::with_capacity(n_verts);
+        let mut nt_adj = Vec::with_capacity(n_verts);
         for v in 0..n_verts {
+            if v > 0 && v.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
             nodes.push(EttNode {
                 prio: ett_prio(level_seed ^ (v as u64)),
                 left: ETT_NONE,
@@ -1656,8 +2330,9 @@ impl EttLevel {
                 payload: v as u32,
                 flags: ETT_IS_VERT,
             });
+            nt_adj.push(Vec::new());
         }
-        Self { nodes, edge_fwd: vec![ETT_NONE; n_edges], nt_adj: vec![Vec::new(); n_verts], level_seed }
+        Self { nodes, edge_fwd: vec![ETT_NONE; n_edges], nt_adj, level_seed }
     }
 
     fn pull(&mut self, idx: u32) {
@@ -2012,11 +2687,11 @@ impl HdtConnectivity {
         let edge_deleted = vec![false; n_edges];
         let mut edge_in_tree = vec![false; n_edges];
         let edge_level = vec![0usize; n_edges];
-        let mut level0 = EttLevel::new(n_verts, n_edges, 0);
-        let mut uf = UnionFind::new(n_verts);
+        let mut level0 = EttLevel::new_async(n_verts, n_edges, 0).await;
+        let mut uf = UnionFind::new_async(n_verts).await;
 
         for (e, &(u, v)) in edges.iter().enumerate() {
-            if e > 0 && e % WORK_CHUNK == 0 {
+            if e > 0 && e.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             edge_u.push(u);
@@ -2037,11 +2712,12 @@ impl HdtConnectivity {
         Self { n_verts, edge_u, edge_v, edge_deleted, edge_in_tree, edge_level, levels: vec![level0] }
     }
 
-    fn ensure_level(&mut self, lvl: usize) {
+    async fn ensure_level_async(&mut self, lvl: usize) {
         let n_edges = self.edge_u.len();
         while self.levels.len() <= lvl {
             let idx = self.levels.len();
-            self.levels.push(EttLevel::new(self.n_verts, n_edges, idx));
+            let level = EttLevel::new_async(self.n_verts, n_edges, idx).await;
+            self.levels.push(level);
         }
     }
 
@@ -2105,7 +2781,7 @@ impl HdtConnectivity {
                 if let Some(slot) = self.edge_level.get_mut(te) {
                     *slot = lvl + 1;
                 }
-                self.ensure_level(lvl + 1);
+                self.ensure_level_async(lvl + 1).await;
                 let (tu, tv) = (self.edge_u.get(te).copied().unwrap_or(0), self.edge_v.get(te).copied().unwrap_or(0));
                 if let Some(next_ett) = self.levels.get_mut(lvl + 1) {
                     next_ett.link(te, tu, tv, true);
@@ -2152,7 +2828,7 @@ impl HdtConnectivity {
                     if let Some(slot) = self.edge_level.get_mut(f) {
                         *slot = lvl + 1;
                     }
-                    self.ensure_level(lvl + 1);
+                    self.ensure_level_async(lvl + 1).await;
                     if let Some(next_ett) = self.levels.get_mut(lvl + 1) {
                         next_ett.add_nt_edge(f, fu, fv);
                     }
@@ -2164,49 +2840,174 @@ impl HdtConnectivity {
     }
 }
 
-/// Collect all touching item pairs `(i, j)` with `i < j` using the same layer and contour
-/// contact rules as `IslandBuilder`, yielding cooperatively across items.
-async fn collect_contact_pairs_async(contours: &[PadContour], bounds: &[[f64; 4]], layers: &[Option<Vec<Uuid>>]) -> Vec<(usize, usize)> {
-    let n = contours.len();
-    let mut pairs = Vec::new();
-    let index = (n >= PAIRWISE_BELOW).then(|| PairIndex::new(contours.iter()));
-    let mut search = Search::default();
-    let mut tested = 0usize;
-
-    for i in 1..n {
-        if i % WORK_CHUNK == 0 {
-            yield_unit().await;
-        }
-        let Some(&bi) = bounds.get(i) else { continue };
-        let Some(ci) = contours.get(i) else { continue };
-        let Some(li) = layers.get(i) else { continue };
-
-        if let Some(idx) = &index {
-            idx.begin(&mut search, 0.);
-            loop {
-                match idx.next(i, &mut search) {
-                    Hit::Pending => {}
-                    Hit::Candidate(j) => {
-                        tested = tested.saturating_add(1);
-                        if test_contact_pair(i, j, bi, ci, li, contours, bounds, layers) {
-                            pairs.push((j, i));
-                        }
-                        if tested.is_multiple_of(WORK_CHUNK) {
-                            yield_unit().await;
-                        }
-                    }
-                    Hit::Done => break,
-                }
-            }
-        } else {
-            for j in 0..i {
-                if test_contact_pair(i, j, bi, ci, li, contours, bounds, layers) {
-                    pairs.push((j, i));
-                }
-            }
-        }
+/// Whether item index `item` belongs to the newly added route (added via or added track).
+fn is_added_item(item: usize, n_pads: usize, track_port_base: usize, via_is_added: &[bool], track_is_added: &[bool]) -> bool {
+    if item < n_pads {
+        false
+    } else if item < track_port_base {
+        via_is_added.get(item - n_pads).copied().unwrap_or(false)
+    } else {
+        track_is_added.get(item - track_port_base).copied().unwrap_or(false)
     }
-    pairs
+}
+
+/// Whether `(lo, hi)` is an intentional direct pad-to-pad tie edge excluded by `IslandBuilder`.
+fn is_direct_pad_tie_pair(lo: usize, hi: usize, n_pads: usize, pad_ties: &[Option<(usize, usize)>]) -> bool {
+    lo < n_pads
+        && hi < n_pads
+        && !pad_ties.is_empty()
+        && allows_direct_pad_tie(pad_ties.get(lo).copied().flatten(), pad_ties.get(hi).copied().flatten())
+}
+
+/// Process one touching item pair `(lo, hi)` with `lo < hi` incrementally into the post-route
+/// graph, pre-route old-copper graph, added-via bridge list, and item-level connectivity DSU.
+#[allow(clippy::too_many_arguments)]
+fn process_contact_pair(
+    lo: usize,
+    hi: usize,
+    n_pads: usize,
+    track_port_base: usize,
+    via_is_added: &[bool],
+    track_is_added: &[bool],
+    contours: &[PadContour],
+    start_caps: &[PadContour],
+    end_caps: &[PadContour],
+    lands: &[Land],
+    tracks: &[Track],
+    vias: &[Via],
+    island_lands: &[usize],
+    island_tracks: &[usize],
+    island_vias: &[usize],
+    contact_pairs: &mut usize,
+    post_add_item_uf: &mut UnionFind,
+    post_graph: &mut ContactGraph,
+    old_graph: &mut ContactGraph,
+    added_via_links: &mut Vec<(usize, usize)>,
+) -> Result<(), CommandError> {
+    let next_pairs = contact_pairs.saturating_add(1);
+    if next_pairs > MAX_CONTACT_PAIRS {
+        return Err(CommandError::CapExceeded(format!("loop removal exceeds the {MAX_CONTACT_PAIRS}-pair contact bound on one dense island")));
+    }
+    *contact_pairs = next_pairs;
+    post_add_item_uf.union(lo, hi);
+
+    let lo_added = is_added_item(lo, n_pads, track_port_base, via_is_added, track_is_added);
+    let hi_added = is_added_item(hi, n_pads, track_port_base, via_is_added, track_is_added);
+    let lo_added_via = lo >= n_pads && lo < track_port_base && lo_added;
+    let hi_added_via = hi >= n_pads && hi < track_port_base && hi_added;
+
+    if lo_added_via || hi_added_via {
+        record_added_via_contact(
+            lo,
+            hi,
+            lo_added_via,
+            track_port_base,
+            contours,
+            start_caps,
+            end_caps,
+            lands,
+            tracks,
+            vias,
+            island_lands,
+            island_tracks,
+            island_vias,
+            post_graph,
+            added_via_links,
+        )?;
+        return Ok(());
+    }
+
+    post_graph.record_contact(
+        lo,
+        hi,
+        track_port_base,
+        contours,
+        start_caps,
+        end_caps,
+        lands,
+        tracks,
+        vias,
+        island_lands,
+        island_tracks,
+        island_vias,
+    )?;
+
+    if !lo_added && !hi_added {
+        old_graph.record_contact(
+            lo,
+            hi,
+            track_port_base,
+            contours,
+            start_caps,
+            end_caps,
+            lands,
+            tracks,
+            vias,
+            island_lands,
+            island_tracks,
+            island_vias,
+        )?;
+    }
+    Ok(())
+}
+
+/// Record a contact involving an added via as explicit `is_added` bridge links rather than
+/// merging ports across copper layers, preserving layer separation for old-bridge analysis
+/// while keeping the added via's contacts in the post-route cycle graph.
+#[allow(clippy::too_many_arguments)]
+fn record_added_via_contact(
+    lo: usize,
+    hi: usize,
+    lo_is_added_via: bool,
+    track_port_base: usize,
+    contours: &[PadContour],
+    start_caps: &[PadContour],
+    end_caps: &[PadContour],
+    lands: &[Land],
+    tracks: &[Track],
+    vias: &[Via],
+    island_lands: &[usize],
+    island_tracks: &[usize],
+    island_vias: &[usize],
+    post_graph: &mut ContactGraph,
+    added_via_links: &mut Vec<(usize, usize)>,
+) -> Result<(), CommandError> {
+    let (via_item, other) = if lo_is_added_via { (lo, hi) } else { (hi, lo) };
+    let mut push_link = |a: usize, b: usize| -> Result<(), CommandError> {
+        if added_via_links.len() >= MAX_INTERIOR_CONTACTS {
+            return Err(CommandError::CapExceeded(format!(
+                "loop removal exceeds the {MAX_INTERIOR_CONTACTS}-contact expansion bound on one dense island"
+            )));
+        }
+        added_via_links.push((a, b));
+        Ok(())
+    };
+    if other < track_port_base {
+        push_link(via_item, other)?;
+        return Ok(());
+    }
+    let t = other - track_port_base;
+    let (Some(c_via), Some(sc), Some(ec)) = (contours.get(via_item), start_caps.get(t), end_caps.get(t)) else {
+        return Ok(());
+    };
+    let hit_s = c_via.touches(sc);
+    let hit_e = c_via.touches(ec);
+    if hit_s {
+        push_link(via_item, track_port_base + 2 * t)?;
+    }
+    if hit_e {
+        push_link(via_item, track_port_base + 2 * t + 1)?;
+    }
+    if !hit_s
+        && !hit_e
+        && let Some(track) = island_tracks.get(t).and_then(|&ti| tracks.get(ti))
+    {
+        let center = item_center(via_item, lands, vias, island_lands, island_vias);
+        let hit_port = post_graph.uf.alloc();
+        post_graph.push_interior(t, project_s(track, center), hit_port)?;
+        push_link(via_item, hit_port)?;
+    }
+    Ok(())
 }
 
 /// Test whether items `j < i` share a copper layer and touch geometrically.
@@ -2231,6 +3032,148 @@ fn test_contact_pair(
         (None, None) => true,
     };
     share_layer && bi[0] <= bj[2] && bj[0] <= bi[2] && bi[1] <= bj[3] && bj[1] <= bi[3] && ci.touches(cj)
+}
+
+/// Verify that every surviving item (pad, via or track, old or added) stays in one component
+/// with every other surviving item it was connected to before loop removal, through the
+/// surviving copper after applying `outcome`.
+#[allow(clippy::too_many_arguments)]
+async fn verify_surviving_connectivity_async(
+    n_pads: usize,
+    n_vias: usize,
+    n_items: usize,
+    lands: &[Land],
+    tracks: &[Track],
+    vias: &[Via],
+    island_lands: &[usize],
+    island_tracks: &[usize],
+    island_vias: &[usize],
+    contours: &[PadContour],
+    bounds: &[[f64; 4]],
+    layers: &[Option<Vec<Uuid>>],
+    pad_ties: &[Option<(usize, usize)>],
+    index: Option<&PairIndex>,
+    post_add_item_uf: &mut UnionFind,
+    outcome: &IslandOutcome,
+) -> bool {
+    let track_port_base = n_pads + n_vias;
+    let mut surviving = vec![true; n_items];
+    for (local_vi, &vi) in island_vias.iter().enumerate() {
+        if local_vi > 0 && local_vi.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if vias.get(vi).is_some_and(|via| outcome.removed_vias.contains(&via.id))
+            && let Some(slot) = surviving.get_mut(n_pads + local_vi)
+        {
+            *slot = false;
+        }
+    }
+    for (local_ti, &ti) in island_tracks.iter().enumerate() {
+        if local_ti > 0 && local_ti.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if tracks.get(ti).is_some_and(|track| outcome.removed_tracks.contains(&track.id))
+            && let Some(slot) = surviving.get_mut(track_port_base + local_ti)
+        {
+            *slot = false;
+        }
+    }
+
+    let mut surviving_uf = UnionFind::new_async(n_items).await;
+    let mut pad_key_port: BTreeMap<&(String, String), usize> = BTreeMap::new();
+    for (local_pi, &li) in island_lands.iter().enumerate() {
+        if local_pi > 0 && local_pi.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if let Some(land) = lands.get(li) {
+            if let Some(&first_port) = pad_key_port.get(&land.key) {
+                surviving_uf.union(first_port, local_pi);
+            } else {
+                pad_key_port.insert(&land.key, local_pi);
+            }
+        }
+    }
+
+    let mut search = Search::default();
+    let mut tested = 0usize;
+    for i in 1..n_items {
+        tested = tested.saturating_add(1);
+        if tested.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if !surviving.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(&bi) = bounds.get(i) else { continue };
+        let Some(ci) = contours.get(i) else { continue };
+        let Some(li) = layers.get(i) else { continue };
+
+        if let Some(idx) = index {
+            idx.begin(&mut search, 0.);
+            loop {
+                match idx.next(i, &mut search) {
+                    Hit::Pending => {
+                        tested = tested.saturating_add(1);
+                        if tested.is_multiple_of(WORK_CHUNK) {
+                            yield_unit().await;
+                        }
+                    }
+                    Hit::Candidate(j) => {
+                        tested = tested.saturating_add(1);
+                        if surviving.get(j).copied().unwrap_or(false)
+                            && surviving_uf.find(j) != surviving_uf.find(i)
+                            && !is_direct_pad_tie_pair(j, i, n_pads, pad_ties)
+                            && test_contact_pair(i, j, bi, ci, li, contours, bounds, layers)
+                        {
+                            surviving_uf.union(j, i);
+                        }
+                        if tested.is_multiple_of(WORK_CHUNK) {
+                            yield_unit().await;
+                        }
+                    }
+                    Hit::Done => break,
+                }
+            }
+        } else {
+            for j in 0..i {
+                tested = tested.saturating_add(1);
+                if surviving.get(j).copied().unwrap_or(false)
+                    && surviving_uf.find(j) != surviving_uf.find(i)
+                    && !is_direct_pad_tie_pair(j, i, n_pads, pad_ties)
+                    && test_contact_pair(i, j, bi, ci, li, contours, bounds, layers)
+                {
+                    surviving_uf.union(j, i);
+                }
+                if tested.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+            }
+        }
+    }
+
+    // Every surviving item that belonged to the same connected group before loop removal must
+    // remain in the same surviving connected component: pads and added copper, and also old
+    // copper outside the removed cycle (a spur that touched only a deleted end cap is caught
+    // here; one the new route touches directly stays connected and does not block removal).
+    let mut group_surv_root: BTreeMap<usize, usize> = BTreeMap::new();
+    for item in 0..n_items {
+        if item > 0 && item.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if !surviving.get(item).copied().unwrap_or(false) {
+            continue;
+        }
+        let pre_root = post_add_item_uf.find(item);
+        let surv_root = surviving_uf.find(item);
+        match group_surv_root.entry(pre_root) {
+            Entry::Vacant(entry) => {
+                entry.insert(surv_root);
+            }
+            Entry::Occupied(entry) if *entry.get() != surv_root => return false,
+            Entry::Occupied(_) => {}
+        }
+    }
+    true
 }
 
 /// Representative board point of a pad or via item for interior projection.
@@ -2286,34 +3229,103 @@ fn track_length_nm(track: &Track) -> u128 {
     dx.hypot(dy).round() as u128
 }
 
-/// Mark every old (non-added) edge that is a bridge in the pre-route graph: an old edge in a
-/// single-edge biconnected block had no alternate old path before the new route arrived.
-async fn old_bridge_flags_async(n_verts: usize, edges: &[Edge]) -> Vec<bool> {
-    let mut old_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_verts];
-    for (ei, edge) in edges.iter().enumerate() {
-        if ei > 0 && ei % WORK_CHUNK == 0 {
+/// Mark every old track whose pre-route sub-edges were all bridges before any added track or
+/// added via existed: any old track touching a multi-edge biconnected block (or forming a
+/// pre-existing self-loop) belonged to a pre-existing ring and is never removed.
+async fn old_track_bridge_flags_async(n_tracks: usize, track_port_base: usize, track_is_added: &[bool], old_graph: &mut ContactGraph) -> Vec<bool> {
+    let mut root_to_vert: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut old_verts = 0usize;
+    let mut old_vert_of = |port: usize, uf: &mut UnionFind| -> usize {
+        let root = uf.find(port);
+        if let Some(&v) = root_to_vert.get(&root) {
+            return v;
+        }
+        let v = old_verts;
+        old_verts += 1;
+        root_to_vert.insert(root, v);
+        v
+    };
+
+    let mut old_edges: Vec<(usize, usize, usize)> = Vec::new();
+    let mut flags = vec![false; n_tracks];
+    let mut steps = 0usize;
+
+    for (local_ti, &is_added) in track_is_added.iter().enumerate() {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
-        if edge.is_added {
+        if is_added {
             continue;
         }
-        if let Some(list) = old_adj.get_mut(edge.u) {
-            list.push((ei, edge.v));
+        let vs = old_vert_of(track_port_base + 2 * local_ti, &mut old_graph.uf);
+        let ve = old_vert_of(track_port_base + 2 * local_ti + 1, &mut old_graph.uf);
+        let mut seq = vec![vs];
+        if let Some(slot) = old_graph.interior.get_mut(local_ti) {
+            sort_interior_async(slot, &mut steps).await;
+            for &(_, port) in slot.iter() {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                let vm = old_vert_of(port, &mut old_graph.uf);
+                if seq.last().copied() != Some(vm) {
+                    seq.push(vm);
+                }
+            }
         }
-        if let Some(list) = old_adj.get_mut(edge.v) {
-            list.push((ei, edge.u));
+        if seq.last().copied() != Some(ve) {
+            seq.push(ve);
         }
-    }
-    let mut flags = vec![false; edges.len()];
-    for (step, block) in biconnected_blocks_async(n_verts, &old_adj).await.into_iter().enumerate() {
-        if step > 0 && step % WORK_CHUNK == 0 {
-            yield_unit().await;
+        let mut emitted = 0usize;
+        for pair in seq.windows(2) {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if let [u, v] = *pair {
+                old_edges.push((u, v, local_ti));
+                emitted += 1;
+            }
         }
-        if block.len() == 1
-            && let Some(&ei) = block.first()
-            && let Some(slot) = flags.get_mut(ei)
+        if emitted > 0
+            && let Some(slot) = flags.get_mut(local_ti)
         {
             *slot = true;
+        }
+    }
+
+    let mut old_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); old_verts];
+    for (ei, &(u, v, _)) in old_edges.iter().enumerate() {
+        if ei > 0 && ei.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if let Some(list) = old_adj.get_mut(u) {
+            list.push((ei, v));
+        }
+        if let Some(list) = old_adj.get_mut(v) {
+            list.push((ei, u));
+        }
+    }
+
+    let mut block_steps = 0usize;
+    for block in biconnected_blocks_async(old_verts, &old_adj).await {
+        block_steps = block_steps.saturating_add(1);
+        if block_steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if block.len() > 1 {
+            for ei in block {
+                block_steps = block_steps.saturating_add(1);
+                if block_steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if let Some(&(_, _, local_ti)) = old_edges.get(ei)
+                    && let Some(slot) = flags.get_mut(local_ti)
+                {
+                    *slot = false;
+                }
+            }
         }
     }
     flags
@@ -2336,6 +3348,10 @@ async fn biconnected_blocks_async(n_verts: usize, adj: &[Vec<(usize, usize)>]) -
     }
 
     for start in 0..n_verts {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
         if disc.get(start).copied().unwrap_or(1) != 0 || adj.get(start).is_none_or(Vec::is_empty) {
             continue;
         }
@@ -2384,10 +3400,10 @@ async fn biconnected_blocks_async(n_verts: usize, adj: &[Vec<(usize, usize)>]) -
                 }
             } else {
                 let finished = stack.pop();
-                if let (Some(child), Some(parent)) = (finished, stack.last()) {
+                if let (Some(child), Some(parent_u)) = (finished, stack.last().map(|p| p.u)) {
                     let child_low = low.get(child.u).copied().unwrap_or(usize::MAX);
-                    let parent_disc = disc.get(parent.u).copied().unwrap_or(0);
-                    if let Some(pl) = low.get_mut(parent.u)
+                    let parent_disc = disc.get(parent_u).copied().unwrap_or(0);
+                    if let Some(pl) = low.get_mut(parent_u)
                         && child_low < *pl
                     {
                         *pl = child_low;
@@ -2397,6 +3413,10 @@ async fn biconnected_blocks_async(n_verts: usize, adj: &[Vec<(usize, usize)>]) -
                     {
                         let mut block = Vec::new();
                         while let Some(e) = edge_stack.pop() {
+                            steps = steps.saturating_add(1);
+                            if steps.is_multiple_of(WORK_CHUNK) {
+                                yield_unit().await;
+                            }
                             block.push(e);
                             if e == pe {
                                 break;

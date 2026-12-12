@@ -31,6 +31,12 @@ fn add(session: &mut Session, layer: Uuid, width_nm: i64, points: &[Point]) {
     session.apply(ADD_TRACKS, &json!({"layer": layer, "width_nm": width_nm, "points": points, "expected_revision": session.revision()})).unwrap();
 }
 
+/// Set board clearance while keeping all other rule defaults intact.
+fn set_clearance(session: &mut Session, clearance_nm: i64) {
+    let rules = crate::board::rules::Values { clearance_nm, ..Default::default() };
+    session.apply(SET_RULES, &json!({"board": board(session), "rules": rules, "expected_revision": session.revision()})).unwrap();
+}
+
 /// Run `GLOSS_TRACKS` on the selected tracks and return its `gloss_tracks` report, checking
 /// that the reported revision matches the session.
 fn gloss(session: &mut Session, tracks: &[Uuid], strength: &str, dry_run: bool) -> Value {
@@ -64,8 +70,7 @@ fn assert_clearance_and_short_clean(session: &mut Session) {
 #[test]
 fn gloss_reduces_length_on_detour_fixture_and_keeps_drc_clean() {
     let mut s = tests::routed_fixture();
-    let rules = crate::board::rules::Values { clearance_nm: IPC_2221A_B4_50V_SPACING_NM, ..tests::view(&s).effective_rules().values };
-    s.apply(SET_RULES, &json!({"board": board(&s), "rules": rules, "expected_revision": s.revision()})).unwrap();
+    set_clearance(&mut s, IPC_2221A_B4_50V_SPACING_NM);
     let front = tests::copper_layers(&s)[0];
     let p0 = at(0, 10 * MM);
     let p1 = at(0, 14 * MM);
@@ -118,8 +123,7 @@ fn gloss_reduces_length_on_detour_fixture_and_keeps_drc_clean() {
 #[test]
 fn gloss_stays_in_same_homotopy_class_around_obstacle_via() {
     let mut s = tests::routed_fixture();
-    let rules = crate::board::rules::Values { clearance_nm: IPC_2221A_B4_50V_SPACING_NM, ..tests::view(&s).effective_rules().values };
-    s.apply(SET_RULES, &json!({"board": board(&s), "rules": rules, "expected_revision": s.revision()})).unwrap();
+    set_clearance(&mut s, IPC_2221A_B4_50V_SPACING_NM);
     let front = tests::copper_layers(&s)[0];
     // Detour goes above y = 10 mm up to y = 14 mm across x = 0..8 mm.
     let p0 = at(0, 10 * MM);
@@ -269,8 +273,7 @@ fn disjoint_elbow_fixture(count: i64, already_optimal: bool) -> Session {
 /// inner detour has shortened.
 fn nested_detour_fixture(outer_first: bool) -> Session {
     let mut s = tests::routed_fixture();
-    let rules = crate::board::rules::Values { clearance_nm: IPC_2221A_B4_50V_SPACING_NM, ..tests::view(&s).effective_rules().values };
-    s.apply(SET_RULES, &json!({"board": board(&s), "rules": rules, "expected_revision": s.revision()})).unwrap();
+    set_clearance(&mut s, IPC_2221A_B4_50V_SPACING_NM);
     let front = tests::copper_layers(&s)[0];
     let mut project = s.project().unwrap().clone();
     let b = std::sync::Arc::make_mut(&mut project.board);
@@ -591,5 +594,226 @@ fn gloss_homotopy_index_avoids_board_scan_at_scale() {
         );
         let surviving: Vec<_> = selected.iter().step_by(2).copied().collect();
         assert_eq!(gloss(&mut s, &surviving, "strong", false)["changed"], false);
+    }
+}
+
+/// Regression (F1): pull-tight gloss must never pull a track into a footprint rule area
+/// disallowing `Restriction::Tracks`, even though gloss commits via delete + reshape rather
+/// than `ADD_TRACKS`.
+#[test]
+fn gloss_respects_footprint_track_rule_area() {
+    use crate::board::{
+        footprint_rule_area::{Restriction, RuleArea},
+        padstack::CopperSelector,
+    };
+
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let mut project = s.project().unwrap().clone();
+    let board_data = std::sync::Arc::make_mut(&mut project.board);
+    let fp = board_data.footprints()[0].clone();
+    assert_eq!(fp.rotation, 0);
+    assert!(!fp.bottom);
+    let local = |x_nm, y_nm| Point { x_nm: x_nm - fp.x_nm, y_nm: y_nm - fp.y_nm };
+    // Place a track keepout across the direct chord (2..4 mm, 9..12.5 mm) inside the U-detour.
+    let area = RuleArea {
+        id: "gloss-track-keepout".into(),
+        name: Some("Gloss Track Keepout".into()),
+        boundary: vec![local(2 * MM, 9 * MM), local(4 * MM, 9 * MM), local(4 * MM, 12_500_000), local(2 * MM, 12_500_000)],
+        holes: Vec::new(),
+        layers: vec![CopperSelector::Mounting],
+        disallow: vec![Restriction::Tracks],
+    };
+    let def = board_data.definitions.values_mut().find(|def| def.id == fp.definition && def.revision == fp.definition_revision).unwrap();
+    std::sync::Arc::make_mut(def).rule_areas.push(area);
+    s.open_snapshot(std::sync::Arc::new(project));
+
+    let p0 = at(0, 10 * MM);
+    let p1 = at(0, 14 * MM);
+    let p2 = at(6 * MM, 14 * MM);
+    let p3 = at(6 * MM, 10 * MM);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[p0, p1, p2, p3]);
+    let tracks = all_tracks(&s);
+
+    let report = gloss(&mut s, &tracks, "strong", false);
+    // Must not collapse onto the direct horizontal chord at y = 10 mm through the keepout.
+    let max_y = tests::view(&s).tracks().iter().flat_map(|t| [t.start.y_nm, t.end.y_nm]).max().unwrap();
+    assert!(max_y >= 12_500_000, "gloss pulled track through footprint track rule area: max_y={max_y}, report={report}");
+    let drc = s.execute(CHECK_DESIGN, &json!({"board": board(&s)})).unwrap();
+    let counts = drc["design_check"]["counts"].as_object().expect("design check must report counts");
+    for kind in ["clearance", "short", "rule_area"] {
+        if let Some(count) = counts.get(kind) {
+            assert_eq!(count.as_u64(), Some(0), "expected no {kind} findings after gloss: {drc}");
+        }
+    }
+    let surviving = all_tracks(&s);
+    assert_eq!(gloss(&mut s, &surviving, "strong", false)["changed"], false);
+}
+
+/// Regression (F2/F3): `gloss::Planner::step(1)` yields cooperatively across long chains
+/// (decomposition, chunked sorting, attachment check, shortcut search, and report building)
+/// and across many disjoint chains, matching synchronous execution bit-for-bit.
+#[test]
+fn gloss_cooperative_stepping_yields_across_long_chain_and_many_chains() {
+    // 1) Long single 200-segment zig-zag chain.
+    let build_long_chain = || -> Session {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let mut project = s.project().unwrap().clone();
+        let b = std::sync::Arc::make_mut(&mut project.board);
+        let mut pts = Vec::with_capacity(201);
+        for i in 0..=200i64 {
+            let x = (-100 + i) * MM;
+            let y = if i % 2 == 0 { 20 * MM } else { 21 * MM };
+            pts.push(at(x, y));
+        }
+        for (idx, leg) in pts.windows(2).enumerate() {
+            b.tracks.push(Track {
+                id: Uuid::from_u128(0x7500_0000 + idx as u128),
+                layer: front,
+                width_nm: DEFAULT_WIDTH_NM,
+                start: leg[0],
+                end: leg[1],
+                locked: false,
+            });
+        }
+        s.open_snapshot(std::sync::Arc::new(project));
+        s
+    };
+
+    let mut s_sync = build_long_chain();
+    let long_snapshot = s_sync.snapshot().unwrap();
+    let tracks_sync = all_tracks(&s_sync);
+    let expected = gloss(&mut s_sync, &tracks_sync, "weak", false);
+    assert_eq!(expected["changed"], true);
+
+    let mut s_step = Session::default();
+    s_step.open_snapshot(long_snapshot);
+    let tracks_step = all_tracks(&s_step);
+    let params = json!({
+        "board": board(&s_step),
+        "tracks": tracks_step,
+        "scope": "selected",
+        "strength": "weak",
+        "dry_run": false,
+        "expected_revision": s_step.revision(),
+    });
+    let mut job = s_step.prepare_copper_edit(GLOSS_TRACKS, &params).unwrap();
+    let mut gloss_steps = 0usize;
+    while !job.step(1) {
+        if job.progress().stage == "Glossing tracks" {
+            gloss_steps += 1;
+        }
+    }
+    assert!(gloss_steps >= 200, "expected fine-grained cooperative yields on 200-segment chain, got {gloss_steps}");
+    let prepared = job.take_result().unwrap().unwrap();
+    let (_, report) = s_step.commit_copper_edit_with_report(prepared).unwrap();
+    assert_eq!(report.unwrap()["gloss_tracks"], expected);
+    assert_eq!(tests::view(&s_step).tracks(), tests::view(&s_sync).tracks());
+
+    // 2) Many disjoint chains (150 elbows = 300 tracks).
+    let mut m_sync = grid_elbow_fixture(150);
+    let many_snapshot = m_sync.snapshot().unwrap();
+    let m_tracks = all_tracks(&m_sync);
+    let m_expected = gloss(&mut m_sync, &m_tracks, "strong", false);
+    assert_eq!(m_expected["changed"], true);
+
+    let mut m_step = Session::default();
+    m_step.open_snapshot(many_snapshot);
+    let m_params = json!({
+        "board": board(&m_step),
+        "tracks": m_tracks,
+        "scope": "selected",
+        "strength": "strong",
+        "dry_run": false,
+        "expected_revision": m_step.revision(),
+    });
+    let mut m_job = m_step.prepare_copper_edit(GLOSS_TRACKS, &m_params).unwrap();
+    let mut many_steps = 0usize;
+    while !m_job.step(1) {
+        if m_job.progress().stage == "Glossing tracks" {
+            many_steps += 1;
+        }
+    }
+    assert!(many_steps >= 150, "expected cooperative yields across 150 chains, got {many_steps}");
+    let m_prepared = m_job.take_result().unwrap().unwrap();
+    let (_, m_report) = m_step.commit_copper_edit_with_report(m_prepared).unwrap();
+    assert_eq!(m_report.unwrap()["gloss_tracks"], m_expected);
+    assert_eq!(tests::view(&m_step).tracks(), tests::view(&m_sync).tracks());
+}
+
+/// Regression (F6): `pcb.gloss_tracks` applies deletions and reshapes atomically through the
+/// shared copper job without intermediate `RelationStage::Outer` commits, runs outer relation
+/// preparation/publication exactly once, and respects relation-island short refusals.
+#[test]
+fn gloss_preserves_parametric_relations_and_runs_outer_stage_once() {
+    use crate::board::{
+        drc::short_tests::{Bridge, bridged_split_with, shorts},
+        relations::{
+            RelationStage,
+            probes::{Op, trace},
+            tests::{add as add_relation, bytes, origin, pick, unchanged},
+        },
+    };
+
+    // 1) Clean board with a parametric relation on a pad connected to a 3-segment U-detour:
+    // glossing must prepare and publish outer relations exactly once and undo cleanly.
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pad1 = tests::view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number == "1").unwrap().center;
+    let p0 = pad1;
+    let p1 = at(pad1.x_nm - 4 * MM, pad1.y_nm);
+    let p2 = at(pad1.x_nm - 4 * MM, pad1.y_nm + 6 * MM);
+    let p3 = at(pad1.x_nm, pad1.y_nm + 6 * MM);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[p0, p1, p2, p3]);
+    let pad_ref = pick(&mut s, 0, "pad.center", Some("1"));
+    add_relation(&mut s, "horizontal", origin(), pad_ref);
+    let before_bytes = bytes(&s);
+    let tracks = all_tracks(&s);
+    assert_eq!(tracks.len(), 3);
+
+    let (report, ops) = trace(|| gloss(&mut s, &tracks, "strong", false));
+    assert_eq!(report["changed"], true);
+    assert_eq!(tests::view(&s).tracks().len(), 1);
+    let verifies = ops.iter().filter(|op| matches!(op, Op::VerifyReferences)).count();
+    let publishes = ops.iter().filter(|op| matches!(op, Op::Publish(RelationStage::Outer))).count();
+    assert_eq!(verifies, 1, "expected exactly one relation verification pass, got {ops:?}");
+    assert_eq!(publishes, 1, "expected exactly one outer relation publish, got {ops:?}");
+    assert!(!ops.iter().any(|op| matches!(op, Op::Prepare(_))), "expected no intermediate transaction::prepare calls, got {ops:?}");
+    assert_clearance_and_short_clean(&mut s);
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(bytes(&s), before_bytes);
+
+    // 2) Pre-existing shorted relation island with a stacked duplicate branch: glossing must
+    // refuse atomically with `affected_short` via the shared relation check.
+    let mut shorted = bridged_split_with(Bridge::Pads, |s, pt| {
+        let layer = tests::copper_layers(s)[0];
+        let branch = [pt, at(pt.x_nm, pt.y_nm + 2 * MM)];
+        tests::route(s, layer, &branch).unwrap();
+        tests::route(s, layer, &branch).unwrap();
+    });
+    let dup_tracks = all_tracks(&shorted);
+    assert_eq!(dup_tracks.len(), 2);
+    let violations = shorts(&shorted, 0);
+    assert_eq!(violations.len(), 1);
+    let named: Vec<_> = violations[0].items.iter().filter_map(|item| item.split_once(':')).collect();
+    let fp_idx = tests::view(&shorted).footprints().position(|f| f.id == named[0].0).unwrap();
+    let fp_ref = pick(&mut shorted, fp_idx, "fp.origin", None);
+    add_relation(&mut shorted, "aligned", origin(), fp_ref);
+    let shorted_board = board(&shorted);
+    let saved = bytes(&shorted);
+    for strength in ["off", "strong"] {
+        let params = json!({
+            "board": shorted_board,
+            "tracks": dup_tracks,
+            "strength": strength,
+            "expected_revision": shorted.revision(),
+        });
+        let (error, err_ops) = trace(|| unchanged(&mut shorted, |s| s.execute(GLOSS_TRACKS, &params)));
+        assert_eq!(error.details()["reason"], "affected_short", "strength={strength}: {error:?}");
+        assert!(err_ops.iter().any(|op| matches!(op, Op::VerifyReferences)), "{err_ops:?}");
+        assert!(!err_ops.iter().any(|op| matches!(op, Op::Publish(_))), "{err_ops:?}");
+        assert_eq!(bytes(&shorted), saved);
     }
 }
