@@ -142,9 +142,6 @@ impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     fn step(&mut self, budget: usize) -> bool {
         self.step(budget)
     }
-    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-        Some(self.cancellation())
-    }
     #[cfg(target_arch = "wasm32")]
     fn browser_request(&mut self) -> Option<Result<String, String>> {
         self.browser_fill_request()

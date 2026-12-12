@@ -772,13 +772,6 @@ impl Work for RemoteEditJob {
         }
     }
 
-    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-        match self {
-            Self::Copper(job) => Some(job.cancellation()),
-            Self::Footprint(_) => None,
-        }
-    }
-
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(match self {
             Self::Copper(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Copper(Box::new(edit)))),
