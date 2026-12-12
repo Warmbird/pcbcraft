@@ -548,11 +548,8 @@ fn board_rules_mcp_discovery_authorship_and_diagnostics_agree() {
     let drill_set = body(&drill_set);
     assert_eq!(drill_set["project"]["boards"][0]["rules"]["effective"]["values"]["min_non_plated_drill_nm"], 500_000);
     assert_eq!(drill_set["project"]["boards"][0]["rules"]["effective"]["values"]["max_plated_drill_nm"], 5_000_000);
-    let drill_report = body(&call(
-        &mut s,
-        "execute",
-        json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"min_non_plated_drill_nm":600_000}}),
-    ));
+    let drill_report =
+        body(&call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"min_non_plated_drill_nm":600_000}})));
     assert_eq!(drill_report["design_check"]["rules"]["min_non_plated_drill_nm"], 600_000);
     assert_eq!(drill_report["design_check"]["sources"]["min_non_plated_drill_nm"]["kind"], "request");
     assert_eq!(drill_report["design_check"]["sources"]["max_plated_drill_nm"]["kind"], "board");

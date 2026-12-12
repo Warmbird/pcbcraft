@@ -129,10 +129,7 @@ impl Field {
 
     /// Whether this hard limit is an upper bound rather than a lower bound.
     pub fn is_maximum(self) -> bool {
-        matches!(
-            self,
-            Self::MaxViaDiameterNm | Self::MaxViaDrillNm | Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm | Self::MaxNonPlatedDrillNm
-        )
+        matches!(self, Self::MaxViaDiameterNm | Self::MaxViaDrillNm | Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm | Self::MaxNonPlatedDrillNm)
     }
 
     /// Read the corresponding dimension from a resolved or authored `Values` record.

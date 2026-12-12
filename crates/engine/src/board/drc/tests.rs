@@ -506,11 +506,7 @@ fn mixed_holes_board(setup_layers: bool) -> Session {
         &json!({"component":component,"library":library_id,"definition":"mixed-holes-test","definition_revision":1,"mapping":{"1":["1","3","4"],"2":"2"},"expected_revision":s.revision()}),
     )
     .unwrap();
-    s.apply(
-        PLACE_ASSIGNED_FOOTPRINT,
-        &json!({"component":component,"x_nm":2_000_000,"y_nm":3_000_000,"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":2_000_000,"y_nm":3_000_000,"expected_revision":s.revision()})).unwrap();
     s
 }
 
@@ -521,11 +517,7 @@ fn mixed_holes_board(setup_layers: bool) -> Session {
 /// - Direct check and incremental CheckJob agree across budgets; rotated/bottom transforms and unconfigured stackup work.
 #[test]
 fn per_hole_kind_drill_size_ranges_done_test_boundaries_and_parity() {
-    use crate::{
-        SET_RULES,
-        board::rules::set_rules_params,
-        persistence::encode_documents,
-    };
+    use crate::{SET_RULES, board::rules::set_rules_params, persistence::encode_documents};
     let mut s = mixed_holes_board(true);
     let board = s.project().unwrap().board_target().unwrap().board;
     let fp = view(&s).footprints().next().unwrap().id.clone();
@@ -687,11 +679,11 @@ fn net_class_plated_drill_and_slot_limits_and_conflicts() {
     let board = s.project().unwrap().board_target().unwrap().board;
     let fp = view(&s).footprints().next().unwrap().id.clone();
     let pin = s.project().unwrap().symbols()[0].pins()[1]; // mapped to pad "2" (0.3 mm PTH)
-    s.apply(
-        crate::net_labels::ADD,
-        &json!({"name":"PWR","style":"global","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    let p0 = s.project().unwrap().symbols()[0].pins()[0]; // mapped to pads "1", "3" (slot), "4" (SMD)
+    s.apply(crate::net_labels::ADD, &json!({"name":"PWR","style":"global","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    s.apply(crate::net_labels::ADD, &json!({"name":"SHIELD","style":"global","x_nm":p0.x_nm,"y_nm":p0.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
     let project = s.project().unwrap();
     let component = *project.components.keys().next().unwrap();
     let anchor = Anchor {
@@ -702,17 +694,10 @@ fn net_class_plated_drill_and_slot_limits_and_conflicts() {
         object: component,
         terminal: "2".into(),
     };
-    s.apply(
-        net_classes::CREATE,
-        &json!({"name":"PowerDrills","rules":{"min_plated_drill_nm":500_000},"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(net_classes::CREATE, &json!({"name":"PowerDrills","rules":{"min_plated_drill_nm":500_000},"expected_revision":s.revision()})).unwrap();
     let high = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "PowerDrills").unwrap().id;
-    s.apply(
-        nets::SET_CLASSES,
-        &json!({"target":ClassTarget::Derived{anchor:anchor.clone()},"classes":[high],"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(nets::SET_CLASSES, &json!({"target":ClassTarget::Derived{anchor:anchor.clone()},"classes":[high],"expected_revision":s.revision()}))
+        .unwrap();
     let report = s.check_design(&json!({"board": board})).unwrap();
     // Pad 2 (0.3 mm) is on PWR -> flagged by net class 0.5 mm min; Pad 1 (6 mm) passes.
     assert_eq!(report["counts"]["plated_drill"], 1, "{report:#}");
@@ -725,17 +710,9 @@ fn net_class_plated_drill_and_slot_limits_and_conflicts() {
     );
 
     // Add a second class capping max_plated_drill_nm at 0.4 mm -> conflict (min 0.5 > max 0.4) on Pad 2.
-    s.apply(
-        net_classes::CREATE,
-        &json!({"name":"SmallDrills","rules":{"max_plated_drill_nm":400_000},"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(net_classes::CREATE, &json!({"name":"SmallDrills","rules":{"max_plated_drill_nm":400_000},"expected_revision":s.revision()})).unwrap();
     let low = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "SmallDrills").unwrap().id;
-    s.apply(
-        nets::SET_CLASSES,
-        &json!({"target":ClassTarget::Derived{anchor},"classes":[high, low],"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(nets::SET_CLASSES, &json!({"target":ClassTarget::Derived{anchor},"classes":[high, low],"expected_revision":s.revision()})).unwrap();
     let conflict_report = s.check_design(&json!({"board": board})).unwrap();
     assert_eq!(conflict_report["counts"]["net_class_conflict"], 1, "{conflict_report:#}");
     let conflict = conflict_report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "net_class_conflict").unwrap();
@@ -750,17 +727,11 @@ fn net_class_plated_drill_and_slot_limits_and_conflicts() {
         object: component,
         terminal: "1".into(),
     };
-    s.apply(
-        net_classes::CREATE,
-        &json!({"name":"SlotLimits","rules":{"min_plated_slot_width_nm":600_000},"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(net_classes::CREATE, &json!({"name":"SlotLimits","rules":{"min_plated_slot_width_nm":600_000},"expected_revision":s.revision()}))
+        .unwrap();
     let slot_class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "SlotLimits").unwrap().id;
-    s.apply(
-        nets::SET_CLASSES,
-        &json!({"target":ClassTarget::Derived{anchor:slot_anchor},"classes":[slot_class],"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(nets::SET_CLASSES, &json!({"target":ClassTarget::Derived{anchor:slot_anchor},"classes":[slot_class],"expected_revision":s.revision()}))
+        .unwrap();
     let slot_report = s.check_design(&json!({"board": board})).unwrap();
     assert_eq!(slot_report["counts"]["plated_slot_width"], 1, "{slot_report:#}");
     let slot_finding = slot_report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "plated_slot_width").unwrap();
