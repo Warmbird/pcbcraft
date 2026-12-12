@@ -5,7 +5,7 @@ use super::NetInspector;
 use crate::{
     ViewId,
     board_appearance::Connectivity,
-    editor_view::{RatsnestChange, RatsnestNets},
+    editor_view::{RatsnestChange, RatsnestClassChange, RatsnestClasses, RatsnestNets},
 };
 use egui::{Rect, Ui};
 use pcbcraft_chrome::{automation, properties, shell, workspace};
@@ -31,6 +31,10 @@ pub(crate) enum BoardAction {
     Highlight(usize),
     /// Change the view's per-net ratsnest filter.
     Ratsnest(RatsnestChange),
+    /// Change the view's per-net-class ratsnest visibility filter.
+    RatsnestClass(RatsnestClassChange),
+    /// Open the colour picker for one net class's ratsnest airwires in this view.
+    RatsnestClassColor(Uuid),
 }
 
 /// Rows cached against the presentation and ratsnest they were built from, so an unchanged
@@ -104,6 +108,7 @@ impl NetInspector {
         connectivity: &Arc<Connectivity>,
         ratsnest: Option<&Arc<Ratsnest>>,
         filter: &RatsnestNets,
+        classes: &RatsnestClasses,
         area: Rect,
     ) -> Option<BoardAction> {
         if !self.open {
@@ -113,6 +118,8 @@ impl NetInspector {
         self.board.refresh(board, connectivity, ratsnest);
         let accepted = ratsnest.is_some();
         let rows = &self.board.rows;
+        let mut class_defs: Vec<_> = board.project().net_classes().definitions.iter().collect();
+        class_defs.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         let query = &mut self.query;
         let width = if area.width() < 600. { area.width() } else { 260. };
         let mut action = None;
@@ -121,14 +128,67 @@ impl NetInspector {
                 properties::inspector_body(ui);
                 pcbcraft_chrome::controls::search(ui, ui.make_persistent_id("net_search"), query, "Search nets", "Search nets");
                 let needle = query.trim().to_lowercase();
+                if !class_defs.is_empty() {
+                    pcbcraft_chrome::library_sources::heading(ui, "Net classes", class_defs.len());
+                    let default_ratsnest = pcbcraft_chrome::canvas_scheme::active().ratsnest;
+                    for def in class_defs.iter().filter(|def| needle.is_empty() || def.name.to_lowercase().contains(&needle)) {
+                        ui.push_id(("ratsnest_class", def.id), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let visible = !classes.hides_class(def.id);
+                                    if accepted {
+                                        let eye = pcbcraft_chrome::board::ratsnest_class_visibility(ui, &def.name, visible);
+                                        automation::publish(ui, &eye, format!("net_inspector:{}:ratsnest_class:{}", view.0, def.id));
+                                        if eye.clicked() {
+                                            let change =
+                                                if visible { RatsnestClassChange::Hide(def.id) } else { RatsnestClassChange::Show(def.id) };
+                                            action = Some(BoardAction::RatsnestClass(change));
+                                        }
+                                    }
+                                    let custom = classes.class_color(def.id);
+                                    let swatch_tip = if custom.is_some() {
+                                        format!("Change ratsnest airwire color for class {}", def.name)
+                                    } else {
+                                        format!("Set ratsnest airwire color for class {} (currently default)", def.name)
+                                    };
+                                    let swatch = pcbcraft_chrome::controls::swatch_button(
+                                        ui,
+                                        custom.unwrap_or(default_ratsnest),
+                                        &format!("Ratsnest color for class {}", def.name),
+                                        &swatch_tip,
+                                        true,
+                                    );
+                                    automation::publish(ui, &swatch, format!("net_inspector:{}:ratsnest_class_color:{}", view.0, def.id));
+                                    if swatch.clicked() {
+                                        action = Some(BoardAction::RatsnestClassColor(def.id));
+                                    }
+                                    let label_tip = if accepted && !visible {
+                                        format!("Class {} · ratsnest hidden in this view", def.name)
+                                    } else {
+                                        format!("Class {}", def.name)
+                                    };
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        ui.add(egui::Label::new(if visible { shell::body(&def.name) } else { shell::dim(&def.name) }).truncate())
+                                            .on_hover_text(label_tip);
+                                    });
+                                });
+                            });
+                        });
+                    }
+                }
                 pcbcraft_chrome::library_sources::heading(ui, "Board nets", rows.len());
                 if rows.is_empty() {
                     ui.label(shell::dim("No nets with pads on this board"));
                 }
                 let hidden = filter.hidden_count(rows.iter().map(|row| row.id));
-                if accepted && !filter.is_default() {
+                if accepted && (!filter.is_default() || classes.has_hidden_filter()) {
                     ui.horizontal(|ui| {
-                        ui.label(shell::dim(format!("Ratsnest hidden for {hidden} of {}", count(rows.len(), "net", "nets"))));
+                        let summary = if !filter.is_default() {
+                            format!("Ratsnest hidden for {hidden} of {}", count(rows.len(), "net", "nets"))
+                        } else {
+                            "Ratsnest filtered by net class".to_owned()
+                        };
+                        ui.label(shell::dim(summary));
                         let all = pcbcraft_chrome::controls::small_button(ui, "Show all ratsnest");
                         automation::publish(ui, &all, format!("net_inspector:{}:ratsnest:all", view.0));
                         if all.clicked() {

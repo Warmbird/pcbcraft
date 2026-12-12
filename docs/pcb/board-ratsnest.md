@@ -63,6 +63,26 @@ overlay is off, and right-clicking one that resolves to a persistent net offers 
 net's rows.
 The airwires previewed while placing parts from the schematic are not filtered.
 
+## Per-net-class airwire colours and visibility
+
+Each PCB view can also assign a custom airwire colour or hide/show airwires by net class:
+
+- In **View → Nets**, the Net Inspector shows a **Net classes** section above **Board nets**
+  whenever the project defines net classes. Each class row has a colour swatch button (opens the
+  **Ratsnest Class Color** dialog, with **Use default color** to revert) and, once the board has
+  accepted connectivity, an eye toggle that hides or shows that class's airwires.
+- `view.set_ratsnest_class` (`action`: `hide`, `show`, `only` or `all`; `class`: net-class UUID
+  except for `all`) and `view.set_ratsnest_class_color` (`class`: net-class UUID; `color`:
+  `#RRGGBB` or `null` to revert) expose the same per-view settings to live MCP. `inspect_editor`
+  reports them as `board.ratsnest_classes`: `{"only": bool, "classes": [...], "colors": {"<uuid>": "#RRGGBB"}}`.
+- When a net belongs to more than one class with a custom colour, the view chooses deterministically
+  by class name then class UUID. Hiding any of a net's classes hides its airwires (or in **Show only**
+  mode, draws the net only if at least one of its classes is shown); clearing visibility with
+  **Show all ratsnest** or `action: "all"` keeps configured class colours intact.
+- Class colours and visibility are stored in the view's local arrangement setup (plain text,
+  separate from design data) and survive saving and reopening arrangements or switching views.
+  They never modify project files, revisions, DRC checks, outputs or document Undo.
+
 `BoardView::ratsnest()` resolves the accepted baseline's component/terminal groups
 through the actual placed footprints' pin-to-pad mappings and pinned geometry.
 Its endpoint addresses include the project, board, component and terminal, along
@@ -71,22 +91,23 @@ whose schematic source is pending removal keeps its accepted connections until a
 reviewed update accepts that removal. Proposed wire, name and package edits do
 not change accepted membership before Apply.
 
-For each accepted net, the current display approximation sorts available endpoints
-by world X, world Y, component ID and terminal token, then joins consecutive
-endpoints into a spanning chain. There are N−1 lines for N available endpoints,
-including separate endpoint identities at coincident coordinates. Copper tracks
-join pads into islands: a pad and a track connect when they share a copper layer
-and the track's copper overlaps the land, either with an end on the land or with its
-centerline within half its width of a land edge; two tracks on one layer connect when
-their copper overlaps. A through via connects, on every layer, to the tracks, vias and
-pad lands its round pad overlaps. The chain then skips consecutive endpoints whose
-islands are already joined, so a net
-shows one line per island beyond the first and none once fully routed. Sorting costs
-O(T log T) over the accepted terminals rather than constructing every endpoint
-pair. This approximation is deterministic and can be refined independently; it
-is neither a minimum spanning tree nor a clearance or DRC result. Move previews
-keep the committed copper islands until the move is applied.
-Airwire counts do not establish fabrication readiness.
+For each accepted net, the ratsnest computes an exact Euclidean minimum spanning tree
+(MST) over the net's unjoined copper islands. Copper tracks join pads into islands:
+a pad and a track connect when they share a copper layer and the track's copper
+overlaps the land, either with an end on the land or with its centerline within half
+its width of a land edge; two tracks on one layer connect when their copper overlaps.
+A through via connects, on every layer, to the tracks, vias and pad lands its round
+pad overlaps. Prim's algorithm selects the shortest Euclidean pair of pads connecting
+each remaining unjoined island to the growing tree (using exact overflow-free squared
+distance and deterministic `(from, to)` tie-breaking), so K unjoined islands produce
+K−1 shortest airwires and zero once fully routed.
+
+The ratsnest is recomputed after every committed edit (placement, routing, unrouting,
+accepted updates and Undo/Redo), and updated live while routing a track or dragging a
+footprint: an active route draft merges any islands its copper touches and rubber-bands
+the routed net's MST from its moving tip, and a footprint drag recomputes the affected
+nets' MST topology in real time before commit. Airwire counts do not establish
+fabrication readiness.
 
 Unplaced terminals, missing mappings and unavailable physical pads are reported
 separately with their logical addresses. They receive no invented coordinates and

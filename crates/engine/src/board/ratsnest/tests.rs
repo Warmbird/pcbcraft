@@ -190,7 +190,9 @@ fn interleaved_copper_islands_merge_transitively_in_endpoint_order() {
 fn five_pad_cross_fixture() -> (Session, uuid::Uuid) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
-    session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"expected_revision":session.revision()})).unwrap();
+    session
+        .apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
     let front = session
         .project()
         .unwrap()

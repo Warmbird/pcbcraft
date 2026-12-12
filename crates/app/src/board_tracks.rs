@@ -764,6 +764,36 @@ impl State {
     pub(super) fn route_contact(&self) -> Option<&RouteContact> {
         self.draft.as_ref()?.contact.as_ref()
     }
+
+    /// Current live route preview geometry for recomputing the routed net's MST ratsnest while
+    /// routing. Returns `None` when no route draft is active.
+    pub(super) fn live_route_preview(&self) -> Option<pcbcraft_engine::board::ratsnest::RoutePreview> {
+        let draft = self.draft.as_ref()?;
+        let (path, widths) = self.planning.preview(draft, self.width_nm);
+        let tip = *path.last()?;
+        let mut changes = draft.changes.clone();
+        if let Some(next) = self.planning.via_layer()
+            && path.len() > 1
+        {
+            let at = path.len() - 1;
+            if !changes.iter().any(|(existing, _)| *existing == at) {
+                changes.push((at, next.to_owned()));
+            }
+        }
+        let layers = segment_layers(&draft.start, &changes, path.len());
+        let segments = path
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, ends)| {
+                let layer = Uuid::try_parse(layers.get(i)?).ok()?;
+                let width = widths.as_ref().and_then(|w| w.get(i).copied()).unwrap_or(self.width_nm);
+                Some((layer, ends[0], ends[1], width))
+            })
+            .collect();
+        let vias = changes.iter().filter_map(|(at, _)| path.get(*at).copied().map(|pos| (pos, self.via_diameter_nm))).collect();
+        let tip_layer = Uuid::try_parse(&draft.layer).ok();
+        Some(pcbcraft_engine::board::ratsnest::RoutePreview { segments, vias, tip, tip_layer })
+    }
     /// Whether a tool, unfinished route or accepted pending commit owns canvas input.
     pub(super) fn busy(&self) -> bool {
         self.radius.active

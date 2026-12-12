@@ -749,15 +749,17 @@ pub(super) fn show(
     let ratsnest = state.ratsnest(project, source);
     let requested = std::mem::take(&mut state.net_highlight_requested) && enabled;
     let palette = appearance.net_palette(project.target, state.net_colors_visible());
-    // The per-net ratsnest filter resolves each airwire's persistent net through these IDs.
-    let filter_airwires = ratsnest.is_some() && !state.ratsnest_nets.is_default();
+    // Per-net and per-class ratsnest filters and class colours resolve each airwire's persistent net.
+    let style_airwires = ratsnest.is_some() && (!state.ratsnest_nets.is_default() || !state.ratsnest_classes.is_default());
+    let live_routing = ratsnest.is_some() && state.tracks.routing();
     let connectivity = (!state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)
         || requested
         || palette.is_some()
-        || filter_airwires
+        || style_airwires
+        || live_routing
         || highlighted_net.is_some()
         || state.tracks.route_contact().is_some())
-    .then(|| state.copper_connectivity(project, source, palette.is_some() || filter_airwires))
+    .then(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires))
     .transpose();
     let connectivity = match connectivity {
         Ok(value) => value,
@@ -824,7 +826,7 @@ pub(super) fn show(
     let selected_reference = out.reference_pick.clone().or_else(|| out.selection.is_none().then(|| state.reference.selected.clone()).flatten());
     // Without IDs every net is unknown, which hides airwires only while the view shows chosen nets.
     let airwire_nets = match (&ratsnest, &connectivity) {
-        (Some(ratsnest), Some(connectivity)) if filter_airwires => Some(state.airwire_nets.get(ratsnest, connectivity)),
+        (Some(ratsnest), Some(connectivity)) if style_airwires => Some(state.airwire_nets.get(ratsnest, connectivity)),
         _ => None,
     };
     let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection.iter().chain(overlays.counterparts));
@@ -872,15 +874,78 @@ pub(super) fn show(
     {
         let draft = shown.and_then(|draft| footprints.iter().find(|footprint| footprint.id == draft.footprint).map(|footprint| (draft, footprint)));
         let overlay = !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY);
-        for (index, line) in ratsnest.lines.iter().enumerate() {
+        let catalog = project.project().net_classes();
+        let has_class_style = !state.ratsnest_classes.is_default();
+        let has_class_filter = state.ratsnest_classes.has_hidden_filter();
+        let mut class_cache = BTreeMap::<uuid::Uuid, Vec<uuid::Uuid>>::new();
+
+        // Build live airwire overrides when routing a track or dragging a footprint so MST
+        // topology updates immediately before the edit is committed.
+        let live_route_lines = if let (Some(preview), Some(conn)) = (state.tracks.live_route_preview(), connectivity.as_deref()) {
+            let start_pt = preview.segments.first().map_or(preview.tip, |segment| segment.1);
+            let routed_net = match state.tracks.route_contact() {
+                Some(crate::board_appearance::RouteContact::Copper(id)) => conn.copper_membership(id),
+                Some(crate::board_appearance::RouteContact::Pad(name)) => ratsnest
+                    .lines
+                    .iter()
+                    .find(|line| line.from.position == start_pt || line.to.position == start_pt)
+                    .map(|line| line.net)
+                    .or_else(|| {
+                        let target_name = name.as_deref()?;
+                        ratsnest.lines.iter().find(|line| project.net_membership_name(line.net).as_deref() == Some(target_name)).map(|line| line.net)
+                    }),
+                None => None,
+            };
+            routed_net
+                .and_then(|net_idx| project.ratsnest_live_for_net(&conn.copper, net_idx, &preview).ok().map(|lines| (net_idx, lines)))
+        } else {
+            None
+        };
+
+        let live_move_lines = if let Some((draft, footprint)) = draft {
+            let moved_nets: Vec<usize> = ratsnest
+                .lines
+                .iter()
+                .filter(|line| line.from.footprint == footprint.id || line.to.footprint == footprint.id)
+                .map(|line| line.net)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if moved_nets.is_empty() {
+                None
+            } else {
+                let copper_owned = if connectivity.is_none() { project.copper().ok() } else { None };
+                let copper_ref = connectivity.as_deref().map(|c| &c.copper).or(copper_owned.as_ref());
+                copper_ref.and_then(|copper| {
+                    project
+                        .ratsnest_live_for_moved_footprint(copper, &moved_nets, &footprint.id, |point| {
+                            preview_point(point, footprint.position, footprint.rotation, footprint.bottom, draft)
+                        })
+                        .ok()
+                        .map(|lines| (moved_nets, lines))
+                })
+            }
+        } else {
+            None
+        };
+
+        let mut paint_line = |line: &pcbcraft_engine::board::ratsnest::Airwire, net_id: Option<uuid::Uuid>, transform_draft: bool| {
             let selected = airwire_selected(line, selected_reference.as_deref());
-            let hidden = || filter_airwires && state.ratsnest_nets.hides(airwire_nets.as_ref().and_then(|nets| nets.get(index).copied().flatten()));
+            let classes = if has_class_style {
+                net_id.map(|id| class_cache.entry(id).or_insert_with(|| project.net_class_ids(id)).as_slice()).unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let hidden = || {
+                style_airwires
+                    && (state.ratsnest_nets.hides(net_id) || (has_class_filter && state.ratsnest_classes.hides(classes)))
+            };
             if !airwire_drawn(overlay, selected, hidden) {
-                continue;
+                return;
             }
             let at = |endpoint: &pcbcraft_engine::board::ratsnest::Endpoint| {
                 let point = match draft {
-                    Some((draft, footprint)) if endpoint.footprint == footprint.id => {
+                    Some((draft, footprint)) if transform_draft && endpoint.footprint == footprint.id => {
                         preview_point(endpoint.position, footprint.position, footprint.rotation, footprint.bottom, draft)
                     }
                     _ => endpoint.position,
@@ -891,7 +956,31 @@ pub(super) fn show(
                 let painter = if drag_ends.is_some() { &context } else { &p };
                 board::selected_airwire(painter, at(&line.from), at(&line.to));
             } else {
-                board::airwire(&context, at(&line.from), at(&line.to));
+                let class_color = if has_class_style { state.ratsnest_classes.color(classes, catalog) } else { None };
+                board::airwire_with_color(&context, at(&line.from), at(&line.to), class_color);
+            }
+        };
+
+        for (index, line) in ratsnest.lines.iter().enumerate() {
+            if live_route_lines.as_ref().is_some_and(|(net_idx, _)| line.net == *net_idx) {
+                continue;
+            }
+            if live_move_lines.as_ref().is_some_and(|(nets, _)| nets.binary_search(&line.net).is_ok()) {
+                continue;
+            }
+            let net_id = airwire_nets.as_ref().and_then(|nets| nets.get(index).copied().flatten());
+            paint_line(line, net_id, live_move_lines.is_none());
+        }
+        if let Some((_, lines)) = &live_route_lines {
+            for line in lines {
+                let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
+                paint_line(line, net_id, false);
+            }
+        }
+        if let Some((_, lines)) = &live_move_lines {
+            for line in lines {
+                let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
+                paint_line(line, net_id, false);
             }
         }
     }
@@ -1065,7 +1154,7 @@ pub(super) fn show(
                     pointer,
                     (&state.hidden_layers, &colors),
                     state.active_layer.as_deref(),
-                    (&*connectivity, drawn, &state.ratsnest_nets),
+                    (&*connectivity, drawn, &state.ratsnest_nets, &state.ratsnest_classes),
                 );
                 state.ratsnest_menu = target.map(|target| (source, target));
             }
@@ -1103,7 +1192,7 @@ pub(super) fn show(
             if let Some((owner, target)) = &state.ratsnest_menu
                 && *owner == source
             {
-                ratsnest_change = ratsnest_menu(ui, source.view(), target, &state.ratsnest_nets);
+                ratsnest_change = ratsnest_menu(ui, source.view(), target, &state.ratsnest_nets, &state.ratsnest_classes);
                 if ratsnest_change.is_some() {
                     return;
                 }
@@ -1131,8 +1220,14 @@ pub(super) fn show(
         });
         // The same view-local handler as the Net Inspector and `view.set_ratsnest_net`.
         if let Some(change) = ratsnest_change {
+            let show_all = matches!(change, crate::editor_view::RatsnestChange::All);
             match state.ratsnest_nets.apply(change) {
-                Ok(_) => out.ratsnest_applied = Some(source),
+                Ok(_) => {
+                    if show_all {
+                        state.ratsnest_classes.show_all();
+                    }
+                    out.ratsnest_applied = Some(source);
+                }
                 Err(error) => out.error = Some((source, error)),
             }
         }
@@ -1504,12 +1599,18 @@ fn ratsnest_target(
     pointer: Pos2,
     layers: (&BTreeSet<String>, &FootprintColors),
     active: Option<&str>,
-    (connectivity, drawn, filter): (&crate::board_appearance::Connectivity, DrawnAirwires<'_>, &crate::editor_view::RatsnestNets),
+    (connectivity, drawn, filter, classes): (
+        &crate::board_appearance::Connectivity,
+        DrawnAirwires<'_>,
+        &crate::editor_view::RatsnestNets,
+        &crate::editor_view::RatsnestClasses,
+    ),
 ) -> Option<RatsnestTarget> {
     let pad = crate::inspection_selection::pads_at(project, footprints, bounds, camera, rect, pointer, layers).find_map(|pad| {
         let address = pad.inspect();
         connectivity.pad_identity(address["footprint"].as_str()?, address["pad"].as_str()?)
     });
+    let check_classes = classes.has_hidden_filter();
     let (net, membership) = pad
         .or_else(|| {
             crate::board_tracks::copper_choices(pointer, camera, rect, project, layers.0, crate::board_tracks::Kinds::ALL, active)
@@ -1520,7 +1621,12 @@ fn ratsnest_target(
                 .ratsnest?
                 .lines
                 .iter()
-                .filter(|line| airwire_drawn(drawn.overlay, airwire_selected(line, drawn.selected), || filter.hides(connectivity.airwire_net(line))))
+                .filter(|line| {
+                    airwire_drawn(drawn.overlay, airwire_selected(line, drawn.selected), || {
+                        let net = connectivity.airwire_net(line);
+                        filter.hides(net) || (check_classes && classes.hides(&net.map(|id| project.net_class_ids(id)).unwrap_or_default()))
+                    })
+                })
                 .map(|line| (segment_distance(pointer, camera.screen(line.from.position, rect), camera.screen(line.to.position, rect)), line))
                 .filter(|(distance, _)| *distance <= AIRWIRE_PICK_PX)
                 // An airwire without a net identity offers no actions, so it never shadows a
@@ -1540,6 +1646,7 @@ fn ratsnest_menu(
     view: crate::ViewId,
     target: &RatsnestTarget,
     filter: &crate::editor_view::RatsnestNets,
+    classes: &crate::editor_view::RatsnestClasses,
 ) -> Option<crate::editor_view::RatsnestChange> {
     use crate::editor_view::RatsnestChange;
     use pcbcraft_chrome::menu::MenuItem;
@@ -1560,7 +1667,11 @@ fn ratsnest_menu(
         return Some(RatsnestChange::Only(target.net));
     }
     let all_handle = format!("{scope}:all");
-    MenuItem::new("Show all ratsnest").named(&all_handle).enabled(!filter.is_default()).show(ui).then_some(RatsnestChange::All)
+    MenuItem::new("Show all ratsnest")
+        .named(&all_handle)
+        .enabled(!filter.is_default() || classes.has_hidden_filter())
+        .show(ui)
+        .then_some(RatsnestChange::All)
 }
 
 enum Pick {

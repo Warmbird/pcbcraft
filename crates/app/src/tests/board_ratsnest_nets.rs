@@ -513,3 +513,225 @@ fn split_panes_keep_their_ratsnest_filters_across_multilayer_zone_refreshes() {
     assert!(!std::sync::Arc::ptr_eq(&filled, &fill(&h)), "the refill publishes a new fill");
     check(&h, "after the refill");
 }
+
+/// Extract painted airwire segments with a specific resolved stroke colour from the active PCB canvas.
+fn airwires_with_color(h: &Harness<'_, PcbApp>, custom: Option<egui::Color32>) -> Vec<[egui::Pos2; 2]> {
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let expected = pcbcraft_chrome::board::airwire_color(custom);
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::LineSegment { points, stroke } if shape.clip_rect == canvas && stroke.width == 1. && stroke.color == expected => {
+                Some(*points)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Per-net-class airwire colour and visibility work via the Net Inspector UI and live window
+/// commands, honour the configured colour when painting airwires, persist across saved view
+/// arrangement reopen in plain-text storage separate from design data, and never alter project
+/// bytes, revision or DRC checks.
+#[test]
+fn net_class_ratsnest_color_visibility_ui_commands_and_persistence() {
+    let (mut h, _) = two_nets();
+    let nets = ratsnest_nets(&mut h);
+    let na = nets.iter().find(|(_, name, _)| name == "NA").unwrap().0;
+    let nb = nets.iter().find(|(_, name, _)| name == "NB").unwrap().0;
+
+    // Define two net classes ("Signal" for NA, "GND" for NB) through production commands.
+    let run_edit = |h: &mut Harness<'_, PcbApp>, id: &str, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(id, &params);
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    };
+    run_edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"Signal","rules":{}}));
+    run_edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"GND","rules":{}}));
+    let (signal_class, gnd_class) = {
+        let catalog = h.state().session.project().unwrap().net_classes();
+        (
+            catalog.definitions.iter().find(|d| d.name == "Signal").unwrap().id,
+            catalog.definitions.iter().find(|d| d.name == "GND").unwrap().id,
+        )
+    };
+    let net_target = |h: &mut Harness<'_, PcbApp>, net: Uuid| {
+        let app = h.state_mut();
+        let project = app.session.snapshot().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let input = app.views.active.input(&app.session);
+        let conn = app.views.active.board.copper_connectivity(board, input, true).unwrap();
+        let line = board.ratsnest().unwrap().lines.into_iter().find(|line| conn.airwire_net(line) == Some(net)).unwrap();
+        let pad_id = format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap());
+        board.net_class_target_for_copper(&pad_id).unwrap().unwrap()
+    };
+    let na_target = net_target(&mut h, na);
+    let nb_target = net_target(&mut h, nb);
+    run_edit(&mut h, pcbcraft_engine::nets::SET_CLASSES, json!({"target":na_target,"classes":[signal_class]}));
+    run_edit(&mut h, pcbcraft_engine::nets::SET_CLASSES, json!({"target":nb_target,"classes":[gnd_class]}));
+    h.run();
+
+    // Save project to disk through the production saver so local arrangements bind to it.
+    let dir = tempfile::tempdir().unwrap();
+    let project_path = dir.path().join("ratsnest-classes");
+    h.state_mut().files.use_stand_in();
+    h.state_mut().save_project_file(None, &egui::Context::default());
+    h.state_mut().files.finish_stand_in(project_path.clone());
+    h.run();
+
+    let before = document(&h);
+    let drc_before = h.state_mut().session.execute("pcb.check_design", &json!({})).unwrap();
+    assert_eq!(airwires(&h).len(), 2, "both airwires start with the default ratsnest colour");
+
+    // Open Net Inspector and verify Net classes controls are present.
+    click(&mut h, "View");
+    click(&mut h, "Toggle Net Inspector");
+    h.get_by_label("Ratsnest color for class Signal");
+    h.get_by_label("Show ratsnest for class GND");
+
+    // Set Signal class airwire colour to red (#FF0000) via the Net Inspector swatch + dialog.
+    h.get_by_label("Ratsnest color for class Signal").click();
+    h.run();
+    {
+        use egui::accesskit::Role;
+        h.get_by_role_and_label(Role::TextInput, "Hex").click();
+        h.run();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.get_by_role_and_label(Role::TextInput, "Hex").type_text("#FF0000");
+        h.run();
+        h.get_by_label("Apply color").click();
+        h.run();
+    }
+    let red = egui::Color32::from_rgb(0xFF, 0x00, 0x00);
+    assert_eq!(airwires_with_color(&h, Some(red)).len(), 1, "Signal airwire painted in custom red");
+    assert_eq!(airwires(&h).len(), 1, "GND airwire still uses default colour");
+
+    // Hide GND class via the Net Inspector eye toggle.
+    h.get_by_label("Show ratsnest for class GND").click();
+    h.run();
+    assert_eq!(airwires_with_color(&h, Some(red)).len(), 1, "Signal red airwire stays drawn");
+    assert_eq!(airwires(&h).len(), 0, "GND class airwire is hidden");
+    assert!(h.query_by_label("Show all ratsnest").is_some());
+
+    // Inspect editor reports both class visibility and class colours, and project is untouched.
+    let view_id = h.state().views.active.id().0;
+    let inspected = h.state().inspect_editor();
+    let view_entry = inspected["views"].as_array().unwrap().iter().find(|v| v["id"] == view_id).unwrap();
+    assert_eq!(
+        view_entry["board"]["ratsnest_classes"],
+        json!({"only": false, "classes": [gnd_class], "colors": { signal_class.to_string(): "#FF0000" }})
+    );
+    unchanged(&h, &before);
+    assert_eq!(h.state_mut().session.execute("pcb.check_design", &json!({})).unwrap(), drc_before);
+
+    // Saved view arrangement is plain-text JSON separate from design data and survives reopen.
+    let storage = h.state().arrangements.storage_text().expect("arrangement storage saved");
+    assert!(storage.contains(&signal_class.to_string()));
+    assert!(!serde_json::to_string(&before.2).unwrap().contains("ratsnest_classes"));
+
+    let mut fresh = PcbApp { arrangements: crate::arrangements::Arrangements::from_storage(Some(storage)), ..PcbApp::default() };
+    fresh.files.open_path_for_test(&project_path.join("project.json"), fresh.session.revision());
+    let mut reopened =
+        Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(30).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), fresh);
+    reopened.run();
+    assert_eq!(airwires_with_color(&reopened, Some(red)).len(), 1, "custom class colour survives reopen");
+    assert_eq!(airwires(&reopened).len(), 0, "hidden class survives reopen");
+    assert_eq!(encode_documents(reopened.state().session.snapshot().unwrap()).unwrap(), before.2);
+    assert!(!reopened.state().files.dirty(&reopened.state().session));
+
+    // Live window commands: show all clears visibility while keeping class colour; null resets colour.
+    let ctx = reopened.ctx().clone();
+    let reopened_view = reopened.state().views.active.id().0;
+    assert!(
+        reopened
+            .state_mut()
+            .run_window_command(&ctx, "view.set_ratsnest_class", &json!({"view":reopened_view,"action":"hide","class":Uuid::from_u128(999)}))
+            .is_err(),
+        "unknown net class is refused"
+    );
+    reopened
+        .state_mut()
+        .run_window_command(&ctx, "view.set_ratsnest_class", &json!({"view":reopened_view,"action":"all"}))
+        .unwrap();
+    reopened.run();
+    assert_eq!(airwires_with_color(&reopened, Some(red)).len(), 1, "All keeps custom class colour");
+    assert_eq!(airwires(&reopened).len(), 1, "GND airwire returns after All");
+
+    reopened
+        .state_mut()
+        .run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":reopened_view,"class":signal_class,"color":null}))
+        .unwrap();
+    reopened.run();
+    assert_eq!(airwires_with_color(&reopened, Some(red)).len(), 0);
+    assert_eq!(airwires(&reopened).len(), 2, "resetting colour restores default ratsnest stroke");
+}
+
+/// A 5-pad cross net paints 4 MST airwires on canvas, updates live while routing before commit,
+/// and drops to 3 airwires once one link is routed.
+#[test]
+fn five_pad_cross_mst_paints_four_airwires_and_live_routing_updates_count() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":rev}));
+    let offsets = [
+        (0_i64, 0_i64),
+        (0_i64, 10_000_000_i64),
+        (0_i64, -10_000_000_i64),
+        (-10_000_000_i64, 0_i64),
+        (10_000_000_i64, 0_i64),
+    ];
+    let mut symbols = Vec::new();
+    for (i, (x_nm, y_nm)) in offsets.into_iter().enumerate() {
+        let rev = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":(i as i64) * 10_000_000,"y_nm":0,"expected_revision":rev}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x_nm,"y_nm":y_nm,"expected_revision":rev}),
+        );
+    }
+    for i in 1..symbols.len() {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[i],"terminal":"1"},"expected_revision":rev}),
+        );
+    }
+    let rev = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":rev}));
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+
+    // 5 unjoined pads -> 4 MST airwires painted on canvas.
+    assert_eq!(airwires(&h).len(), 4);
+
+    // Route the Center -> North link through production track command -> 3 airwires remain.
+    let (front, center, north) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let front = board
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && l.side == Some(pcbcraft_engine::board::setup::Side::Front))
+            .unwrap()
+            .id;
+        let fps: Vec<_> = board.footprints().collect();
+        let pad_pos = |idx: usize| fps[idx].pads.iter().find(|p| p.number == "2").unwrap().center;
+        (front, pad_pos(0), pad_pos(1))
+    };
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::track::ADD_TRACKS,
+        &json!({"layer":front,"width_nm":pcbcraft_engine::board::track::DEFAULT_WIDTH_NM,"points":[center, north],"expected_revision":rev}),
+    );
+    h.run();
+    assert_eq!(airwires(&h).len(), 3, "routing one cross arm leaves 3 MST airwires on canvas");
+}

@@ -226,3 +226,64 @@ fn ratsnest_net_filter_hides_shows_only_and_stays_out_of_default_records() {
     let restored: ViewState = serde_json::from_value(text).unwrap();
     assert_eq!(restored.ratsnest_nets, saved.ratsnest_nets);
 }
+
+/// Per-net-class ratsnest visibility and airwire colours: default omits `ratsnest_classes`,
+/// visibility changes preserve colours, multi-class colour resolution breaks ties by
+/// `(name, id)`, caps are enforced, and `ViewState` round-trips cleanly.
+#[test]
+fn ratsnest_class_settings_hide_color_and_round_trip_in_view_state() {
+    let (a, b) = (uuid::Uuid::from_u128(101), uuid::Uuid::from_u128(102));
+    let mut settings = RatsnestClasses::default();
+    assert!(settings.is_default());
+    assert!(!settings.has_hidden_filter());
+    assert!(!settings.hides(&[a, b]));
+    assert!(!settings.hides(&[]));
+
+    settings.set_color(a, Some([0xFF, 0x00, 0x00])).unwrap();
+    assert!(!settings.is_default());
+    assert!(!settings.has_hidden_filter(), "colors alone do not hide any airwires");
+    assert_eq!(settings.class_color(a), Some(egui::Color32::from_rgb(0xFF, 0x00, 0x00)));
+    assert_eq!(settings.colors_hex().get(&a.to_string()).map(String::as_str), Some("#FF0000"));
+
+    // Deterministic multi-class tie-break by (name, id).
+    settings.set_color(b, Some([0x00, 0x00, 0xFF])).unwrap();
+    let mut catalog = pcbcraft_engine::net_classes::Catalog::default();
+    catalog.definitions.push(pcbcraft_engine::net_classes::Definition { id: a, name: "Power".into(), rules: Default::default() });
+    catalog.definitions.push(pcbcraft_engine::net_classes::Definition { id: b, name: "Analog".into(), rules: Default::default() });
+    assert_eq!(settings.color(&[a, b], &catalog), Some(egui::Color32::from_rgb(0x00, 0x00, 0xFF)), "Analog sorts before Power");
+    assert_eq!(settings.color(&[b, a], &catalog), Some(egui::Color32::from_rgb(0x00, 0x00, 0xFF)));
+
+    // Hide/show/only/all preserve configured colors.
+    settings.apply(RatsnestClassChange::Hide(b)).unwrap();
+    assert!(settings.has_hidden_filter());
+    assert!(settings.hides(&[a, b]) && settings.hides(&[b]) && !settings.hides(&[a]) && !settings.hides(&[]));
+    settings.apply(RatsnestClassChange::Only(a)).unwrap();
+    assert!(settings.only() && !settings.hides(&[a, b]) && !settings.hides(&[a]) && settings.hides(&[b]) && settings.hides(&[]));
+    settings.apply(RatsnestClassChange::All).unwrap();
+    assert!(!settings.has_hidden_filter());
+    assert_eq!(settings.class_color(a), Some(egui::Color32::from_rgb(0xFF, 0x00, 0x00)), "All keeps colors");
+
+    // Cap enforcement on visibility and color entries.
+    let mut capped = RatsnestClasses::default();
+    for i in 0..MAX_RATSNEST_CLASSES as u128 {
+        let id = uuid::Uuid::from_u128(1000 + i);
+        capped.apply(RatsnestClassChange::Hide(id)).unwrap();
+        capped.set_color(id, Some([1, 2, 3])).unwrap();
+    }
+    assert!(capped.apply(RatsnestClassChange::Hide(a)).is_err());
+    assert!(capped.set_color(a, Some([4, 5, 6])).is_err());
+
+    // ViewState omits default `ratsnest_classes` and round-trips non-default values.
+    let session = session();
+    let mut view = EditorView::new(ViewId(4));
+    view.sync(&session);
+    let default_json = serde_json::to_value(view.saved_state(&session).unwrap()).unwrap();
+    assert!(default_json.get("ratsnest_classes").is_none(), "{default_json}");
+    view.board.ratsnest_classes.set_color(a, Some([0xFF, 0x00, 0x00])).unwrap();
+    view.board.ratsnest_classes.apply(RatsnestClassChange::Hide(b)).unwrap();
+    let saved = view.saved_state(&session).unwrap();
+    assert!(saved.valid());
+    let text = serde_json::to_value(&saved).unwrap();
+    let restored: ViewState = serde_json::from_value(text).unwrap();
+    assert_eq!(restored.ratsnest_classes, saved.ratsnest_classes);
+}

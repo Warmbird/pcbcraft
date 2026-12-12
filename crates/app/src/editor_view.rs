@@ -118,6 +118,153 @@ impl RatsnestNets {
     }
 }
 
+/// Most net classes one view can store in its per-class ratsnest filter or color map.
+pub(super) const MAX_RATSNEST_CLASSES: usize = pcbcraft_engine::net_classes::MAX_CLASSES;
+
+/// One visibility change to a view's per-class ratsnest filter, shared by the Net Inspector and
+/// the `view.set_ratsnest_class` window command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RatsnestClassChange {
+    /// Draw this net class's airwires again.
+    Show(uuid::Uuid),
+    /// Stop drawing this net class's airwires.
+    Hide(uuid::Uuid),
+    /// Draw only this net class's airwires.
+    Only(uuid::Uuid),
+    /// Draw every net class's airwires again (keeping per-class airwire colors intact).
+    All,
+}
+
+/// Per-view net-class ratsnest visibility and airwire colour overrides, keyed by stable net-class
+/// UUID and saved inside the view's arrangement record (plain text, separate from design data).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RatsnestClasses {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    only: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    classes: std::collections::BTreeSet<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    colors: std::collections::BTreeMap<uuid::Uuid, [u8; 3]>,
+}
+
+impl RatsnestClasses {
+    /// Whether this record has neither visibility filters nor custom class airwire colours.
+    pub(super) fn is_default(&self) -> bool {
+        !self.only && self.classes.is_empty() && self.colors.is_empty()
+    }
+
+    /// Whether any per-class visibility filter is active (even if class colours are set).
+    pub(super) fn has_hidden_filter(&self) -> bool {
+        self.only || !self.classes.is_empty()
+    }
+
+    /// Clear visibility filtering while preserving custom per-class airwire colours.
+    pub(super) fn show_all(&mut self) {
+        self.only = false;
+        self.classes.clear();
+    }
+
+    /// Whether a single class is currently hidden by this filter.
+    pub(super) fn hides_class(&self, class: uuid::Uuid) -> bool {
+        self.only != self.classes.contains(&class)
+    }
+
+    /// Whether a net belonging to `classes` is hidden by this filter.
+    /// In normal mode (`only == false`), hiding any of a net's classes hides that net's airwires.
+    /// In show-only mode (`only == true`), a net is drawn only if at least one of its classes is shown.
+    pub(super) fn hides(&self, classes: &[uuid::Uuid]) -> bool {
+        if self.only {
+            !classes.iter().any(|class| self.classes.contains(class))
+        } else {
+            classes.iter().any(|class| self.classes.contains(class))
+        }
+    }
+
+    /// Whether the view shows only the listed net classes.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn only(&self) -> bool {
+        self.only
+    }
+
+    /// The listed net-class UUIDs: hidden classes, or the only shown classes when [`Self::only`] is set.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn classes(&self) -> &std::collections::BTreeSet<uuid::Uuid> {
+        &self.classes
+    }
+
+    /// Custom RGB override for a single net class, if configured in this view.
+    pub(super) fn class_color(&self, class: uuid::Uuid) -> Option<egui::Color32> {
+        self.colors.get(&class).map(|&[r, g, b]| egui::Color32::from_rgb(r, g, b))
+    }
+
+    /// Resolve a net's airwire colour from its bound classes using deterministic `(name, id)`
+    /// priority when a net belongs to more than one coloured class.
+    pub(super) fn color(&self, classes: &[uuid::Uuid], catalog: &pcbcraft_engine::net_classes::Catalog) -> Option<egui::Color32> {
+        classes
+            .iter()
+            .filter_map(|&id| {
+                let &[r, g, b] = self.colors.get(&id)?;
+                let name = catalog.get(id).map_or("", |def| def.name.as_str());
+                Some(((name, id), egui::Color32::from_rgb(r, g, b)))
+            })
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, color)| color)
+    }
+
+    /// Per-class overrides formatted as `#RRGGBB` keyed by class UUID string for inspection.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn colors_hex(&self) -> std::collections::BTreeMap<String, String> {
+        self.colors.iter().map(|(id, &[r, g, b])| (id.to_string(), format!("#{r:02X}{g:02X}{b:02X}"))).collect()
+    }
+
+    /// Apply one visibility change without altering per-class airwire colours.
+    pub(super) fn apply(&mut self, change: RatsnestClassChange) -> Result<(), String> {
+        match change {
+            RatsnestClassChange::Show(class) | RatsnestClassChange::Hide(class) => {
+                let visible = matches!(change, RatsnestClassChange::Show(_));
+                if self.only == visible {
+                    if !self.classes.contains(&class) && self.classes.len() >= MAX_RATSNEST_CLASSES {
+                        return Err(format!(
+                            "A view can list at most {MAX_RATSNEST_CLASSES} net classes in its ratsnest filter; choose Show all ratsnest first."
+                        ));
+                    }
+                    self.classes.insert(class);
+                } else {
+                    self.classes.remove(&class);
+                }
+            }
+            RatsnestClassChange::Only(class) => {
+                self.only = true;
+                self.classes = std::collections::BTreeSet::from([class]);
+            }
+            RatsnestClassChange::All => self.show_all(),
+        }
+        Ok(())
+    }
+
+    /// Set or clear one net class's airwire RGB colour in this view.
+    pub(super) fn set_color(&mut self, class: uuid::Uuid, rgb: Option<[u8; 3]>) -> Result<(), String> {
+        match rgb {
+            Some(rgb) => {
+                if !self.colors.contains_key(&class) && self.colors.len() >= MAX_RATSNEST_CLASSES {
+                    return Err(format!("A view can store at most {MAX_RATSNEST_CLASSES} net-class ratsnest colors."));
+                }
+                self.colors.insert(class, rgb);
+            }
+            None => {
+                self.colors.remove(&class);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bounded check for saved view records.
+    fn valid(&self) -> bool {
+        self.classes.len() <= MAX_RATSNEST_CLASSES && self.colors.len() <= MAX_RATSNEST_CLASSES
+    }
+}
+
 /// Runtime view identity, independent of its document or native window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ViewId(pub(super) u64);
@@ -233,6 +380,9 @@ pub(super) struct ViewState {
     /// Per-net ratsnest filter, saved beside the Ratsnest and Net names keys in `hidden_layers`.
     #[serde(default, skip_serializing_if = "RatsnestNets::is_default")]
     ratsnest_nets: RatsnestNets,
+    /// Per-net-class ratsnest visibility and airwire colours, saved with the view setup.
+    #[serde(default, skip_serializing_if = "RatsnestClasses::is_default")]
+    ratsnest_classes: RatsnestClasses,
 }
 
 /// Existing arrangements predate the card and should show it when first upgraded.
@@ -249,6 +399,7 @@ impl ViewState {
             && self.parked_camera.valid()
             && self.hidden_layers.len() <= 128
             && self.ratsnest_nets.valid()
+            && self.ratsnest_classes.valid()
             && self.hidden_layers.iter().chain(self.active_layer.iter()).all(|id| id.len() <= 128)
     }
 }
@@ -318,12 +469,31 @@ impl AirwireNets {
         nets
     }
 
-    /// How many airwires of `ratsnest` `filter` hides, from the nets the canvas last resolved
-    /// for that same ratsnest snapshot. `None` until the canvas has resolved them, for example
-    /// in the frame the filter first hides a net, so the caller never counts from stale nets.
-    pub(super) fn hidden(&self, ratsnest: &Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, filter: &RatsnestNets) -> Option<usize> {
+    /// How many airwires of `ratsnest` the per-net and per-class filters hide, from the nets
+    /// the canvas last resolved for that same ratsnest snapshot. `None` until the canvas has
+    /// resolved them, so the caller never counts from stale nets.
+    pub(super) fn hidden(
+        &self,
+        ratsnest: &Arc<pcbcraft_engine::board::ratsnest::Ratsnest>,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        nets: &RatsnestNets,
+        classes: &RatsnestClasses,
+    ) -> Option<usize> {
         let entry = self.0.as_ref().filter(|entry| Arc::ptr_eq(&entry.ratsnest, ratsnest))?;
-        Some(entry.nets.iter().filter(|net| filter.hides(**net)).count())
+        let check_classes = classes.has_hidden_filter();
+        Some(
+            entry
+                .nets
+                .iter()
+                .filter(|net| {
+                    nets.hides(**net)
+                        || (check_classes && {
+                            let bound = net.map(|id| board.net_class_ids(id)).unwrap_or_default();
+                            classes.hides(&bound)
+                        })
+                })
+                .count(),
+        )
     }
 }
 
@@ -443,6 +613,8 @@ pub(super) struct BoardState {
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
     /// Nets whose airwires this view hides, by persistent net ID; saved with the view.
     pub(super) ratsnest_nets: RatsnestNets,
+    /// Per-net-class airwire visibility and colours; saved with the view.
+    pub(super) ratsnest_classes: RatsnestClasses,
     /// The Layers panel's pending offer to finish hiding or showing one copper layer's side.
     /// View-local and never saved, like the toggle that raised it.
     pub(super) side_offer: Option<SideOffer>,
@@ -907,6 +1079,7 @@ impl EditorView {
             schematic: self.sheet,
             hidden_layers: self.board.hidden_layers.clone(),
             ratsnest_nets: self.board.ratsnest_nets.clone(),
+            ratsnest_classes: self.board.ratsnest_classes.clone(),
             active_layer: self.board.active_layer.clone(),
             layers_collapsed: self.board.layers_collapsed,
             browser_collapsed: self.board.browser_collapsed,
@@ -941,6 +1114,7 @@ impl EditorView {
         view.parked_camera = Camera::from_state(&state.parked_camera);
         view.board.hidden_layers = state.hidden_layers.clone();
         view.board.ratsnest_nets = state.ratsnest_nets.clone();
+        view.board.ratsnest_classes = state.ratsnest_classes.clone();
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
         view.board.default_outline_active = false;
@@ -1039,6 +1213,7 @@ impl EditorView {
                 router_settings_collapsed: self.board.router_settings_collapsed,
                 hidden_layers: self.board.hidden_layers.clone(),
                 ratsnest_nets: self.board.ratsnest_nets.clone(),
+                ratsnest_classes: self.board.ratsnest_classes.clone(),
                 side_hidden: self.board.side_hidden.clone(),
                 layer_defaults_applied: self.board.layer_defaults_applied,
                 active_layer: self.board.active_layer.clone(),
@@ -1284,6 +1459,7 @@ impl EditorView {
             self.sheet = None;
             // Another document's nets never match, and a stale "show only" would hide every airwire.
             self.board.ratsnest_nets = RatsnestNets::default();
+            self.board.ratsnest_classes = RatsnestClasses::default();
         }
         if self.sheet.is_none() {
             self.sheet = root.as_ref().map(|p| p.sheet_target());
