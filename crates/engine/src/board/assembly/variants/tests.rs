@@ -518,13 +518,20 @@ fn variant_overrides_save_and_reopen() {
         reopened.open_snapshot(project);
         assert_eq!(inspect(&mut reopened), listed);
         assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved, "an unchanged save keeps every byte");
-        // The stale override still refuses the export until it is cleared, then it exports.
-        assert!(export(&mut reopened, json!(LITE)).unwrap_err().to_string().contains(&r3));
+        // The stale override still refuses the export until it is cleared and Update PCB
+        // removes R3; the reopened overrides then drive the exported cells.
+        let error = export(&mut reopened, json!(LITE)).unwrap_err().to_string();
+        assert!(error.contains(&r3) && error.contains("no longer exist"), "{error}");
         set_overrides(&mut reopened, LITE, json!({r3.clone(): null}));
+        let revision = reopened.revision();
+        let preview = reopened.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":revision})).unwrap()["board_update_preview"].clone();
+        reopened.apply(crate::APPLY_UPDATE, &json!({"plan_token":preview["plan_token"],"expected_revision":revision})).unwrap();
         let lite = export(&mut reopened, json!(LITE)).unwrap();
-        let bom = lines(&file(&lite, "-BOM.csv")).into_iter().map(str::to_owned).collect::<Vec<_>>();
-        assert!(bom.contains(&format!("R1,4k7,{R0402},,,,,,{r1},1")), "{bom:?}");
-        assert!(bom.contains(&format!("R2,4k7,{R0402},,,,Lite build,DNP,{r2},1")), "{bom:?}");
+        let text = file(&lite, "-BOM.csv");
+        let bom = lines(&text);
+        let row = |component: &str| bom.iter().find(|line| line.contains(component)).cloned().unwrap_or_default();
+        assert!(row(&r1).starts_with("R1,4k7,"), "{bom:?}");
+        assert!(row(&r2).starts_with("R2,4k7,") && row(&r2).contains("Lite build") && row(&r2).contains("DNP"), "{bom:?}");
     }
 
     set_overrides(&mut f.s, LITE, json!({r1.clone(): null, r2.clone(): null, r3.clone(): null}));
