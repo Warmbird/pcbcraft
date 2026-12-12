@@ -692,7 +692,7 @@ impl Regions {
     /// region. Any other kernel failure, including outward offset failures or unreadable output
     /// profiles, is returned as `operation_failed` rather than treated as empty material.
     pub fn offset(&self, distance_nm: i64) -> Result<Self> {
-        self.offset_distance(distance_nm as f64)
+        self.offset_distance_checked(distance_nm as f64, false, false)
     }
 
     /// Offset a profile made of lines and circular arcs. If the kernel cannot
@@ -715,17 +715,17 @@ impl Regions {
     /// Same rounded offset as [`Self::offset`], allowing a computed fractional distance at
     /// the kernel boundary. Non-finite or out-of-range distances are rejected.
     pub fn offset_distance(&self, distance_nm: f64) -> Result<Self> {
-        self.offset_distance_checked(distance_nm, false)
+        self.offset_distance_checked(distance_nm, false, true)
     }
 
     /// Fractional-distance counterpart to [`Self::offset_line_arc`]: when the input consists
     /// only of lines and circular arcs, any kernel result that introduces a free-form curve is
     /// refused in favor of the fine-tolerance or analytic line/arc path.
     pub fn offset_line_arc_distance(&self, distance_nm: f64) -> Result<Self> {
-        self.offset_distance_checked(distance_nm, true)
+        self.offset_distance_checked(distance_nm, true, true)
     }
 
-    fn offset_distance_checked(&self, distance_nm: f64, preserve_line_arc: bool) -> Result<Self> {
+    fn offset_distance_checked(&self, distance_nm: f64, preserve_line_arc: bool, allow_fine_retry: bool) -> Result<Self> {
         if !distance_nm.is_finite() || distance_nm.abs() > MAX_LENGTH_NM as f64 {
             return Err(invalid("offset exceeds the supported range"));
         }
@@ -753,7 +753,8 @@ impl Regions {
                     .map(|seg| profile::curve_on_frame(&kernel, &frame, 0., seg))
                     .collect::<solidcore::Result<Vec<_>>>()
                     .map_err(kernel_error)?;
-                if let Some(body) = kernel::offset_region(&mut kernel, &curves, distance_nm / NM_PER_MM as f64).map_err(kernel_error)? {
+                if let Some(body) = kernel::offset_region(&mut kernel, &curves, distance_nm / NM_PER_MM as f64, !allow_fine_retry).map_err(kernel_error)?
+                {
                     if self.region_count() == 1 {
                         return kernel::finish(&kernel, body);
                     }
@@ -773,16 +774,18 @@ impl Regions {
         };
         let primary = if has_sub_zone_tol_segment(&self.regions) {
             run_kernel(true)
-        } else {
+        } else if allow_fine_retry {
             run_kernel(false).or_else(|error| {
                 if error.code() != ErrorCode::OperationFailed {
                     return Err(error);
                 }
                 run_kernel(true).map_err(|_| error)
             })
+        } else {
+            run_kernel(false)
         };
         primary.or_else(|error| {
-            if error.code() != ErrorCode::OperationFailed || segments > 1_024 {
+            if !preserve_line_arc || error.code() != ErrorCode::OperationFailed || segments > 1_024 {
                 return Err(error);
             }
             guard("planar line-arc offset", || material_offset::offset(self, distance_nm)).map_err(|_| error)

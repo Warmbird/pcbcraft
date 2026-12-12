@@ -346,11 +346,17 @@ pub(super) fn union(kernel: &mut Kernel, regions: &[Region2]) -> crate::Result<R
 
 /// Offset one planar region's closed curves by signed `distance_mm`, returning `Ok(None)` when
 /// an inward offset (`distance_mm < 0.0`) proves the region collapses completely to empty
-/// material. Outward offsets delegate directly to SolidCore's `offset_profile`; every genuine
+/// material. When `preserve_default_inset` is true, SolidCore's standard `offset_profile` runs
+/// first so integer-nm minimum-width cleanup keeps its exact default kernel cutoff and falls
+/// through to [`inset_region`] only when `offset_profile` errors (such as on complete inward
+/// collapse). Outward offsets delegate directly to SolidCore's `offset_profile`; every genuine
 /// kernel failure and every outward offset failure propagates unchanged.
-pub(super) fn offset_region(kernel: &mut Kernel, curves: &[Curve], distance_mm: f64) -> Result<Option<Brep>> {
+pub(super) fn offset_region(kernel: &mut Kernel, curves: &[Curve], distance_mm: f64, preserve_default_inset: bool) -> Result<Option<Brep>> {
     if distance_mm > 0.0 {
         return offset_profile(kernel, curves, TOLERANCE_MM, distance_mm, 2, true, false).map(Some);
+    }
+    if preserve_default_inset && let Ok(body) = offset_profile(kernel, curves, TOLERANCE_MM, -distance_mm, 1, true, false) {
+        return Ok(Some(body));
     }
     let doing_boolean = kernel.context.doing_boolean();
     kernel.context.set_doing_boolean(true);

@@ -154,7 +154,7 @@ fn stock_connectivity_intact_severed_and_bypass() {
     let after_cut = session.project().unwrap().board_view(target).unwrap();
     // The edit leaves zone IDs, layers and nets unchanged while invalidating the retained slot.
     assert!(super::profile_pad_connections(after_cut, Some(&fill), || Ok(())).unwrap_err().contains("exact current Ready"));
-    let inner_2_zone = session.project().unwrap().board_view(target).unwrap().zones()[1].id;
+    let inner_2_zone = session.project().unwrap().board_view(target).unwrap().zones().iter().find(|zone| zone.layers.contains(&inner_2)).unwrap().id;
     let severed = observe(&mut session, target, via, "severed", false);
     // Transitional duality: ratsnest and DRC stay on the authored island model, so the severed
     // bridge still draws no airwire while the row reports the physical severance.
