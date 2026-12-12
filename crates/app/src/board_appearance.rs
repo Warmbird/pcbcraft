@@ -671,7 +671,7 @@ impl PcbApp {
             .and_then(|editor| editor.board.target)
             .ok_or("The addressed view must show a board")?;
         let board = self.session.project().and_then(|project| project.board_view(target)).ok_or("The view's board is unavailable")?;
-        if board.project().net_classes().get(class).is_none() {
+        if board.net_classes().get(class).is_none() {
             return Err("Unknown net class in this project.".into());
         }
         let editor = self.views.view_mut(view).ok_or("Unknown view")?;
@@ -687,7 +687,7 @@ impl PcbApp {
         let Some(source) = editor.input(&self.session) else { return };
         let Some(DocumentTarget::Board(target)) = editor.target() else { return };
         let Some(board) = self.session.project().and_then(|project| project.board_view(target)) else { return };
-        let Some(def) = board.project().net_classes().get(class) else { return };
+        let Some(def) = board.net_classes().get(class) else { return };
         let color = editor
             .board
             .ratsnest_classes

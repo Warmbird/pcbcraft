@@ -182,7 +182,7 @@ impl PcbApp {
             return Err("This board has no accepted connectivity".into());
         }
         if let RatsnestClassChange::Hide(class) | RatsnestClassChange::Show(class) | RatsnestClassChange::Only(class) = change {
-            let defined = board.project().net_classes().get(class).is_some();
+            let defined = board.net_classes().get(class).is_some();
             let listed = matches!(change, RatsnestClassChange::Show(_)) && view.board.ratsnest_classes.classes().contains(&class);
             if !defined && !listed {
                 return Err("Unknown net class in this project".into());

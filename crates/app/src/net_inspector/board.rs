@@ -118,7 +118,7 @@ impl NetInspector {
         self.board.refresh(board, connectivity, ratsnest);
         let accepted = ratsnest.is_some();
         let rows = &self.board.rows;
-        let mut class_defs: Vec<_> = board.project().net_classes().definitions.iter().collect();
+        let mut class_defs: Vec<_> = board.net_classes().definitions.iter().collect();
         class_defs.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         let query = &mut self.query;
         let width = if area.width() < 600. { area.width() } else { 260. };
@@ -153,11 +153,11 @@ impl NetInspector {
                                     };
                                     let swatch = pcbcraft_chrome::controls::swatch_button(
                                         ui,
-                                        custom.unwrap_or(default_ratsnest),
-                                        &format!("Ratsnest color for class {}", def.name),
-                                        &swatch_tip,
                                         true,
-                                    );
+                                        &format!("Ratsnest color for class {}", def.name),
+                                        custom.unwrap_or(default_ratsnest),
+                                    )
+                                    .on_hover_text(&swatch_tip);
                                     automation::publish(ui, &swatch, format!("net_inspector:{}:ratsnest_class_color:{}", view.0, def.id));
                                     if swatch.clicked() {
                                         action = Some(BoardAction::RatsnestClassColor(def.id));
@@ -168,8 +168,10 @@ impl NetInspector {
                                         format!("Class {}", def.name)
                                     };
                                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                        ui.add(egui::Label::new(if visible { shell::body(&def.name) } else { shell::dim(&def.name) }).truncate())
-                                            .on_hover_text(label_tip);
+                                        ui.add(
+                                            egui::Label::new(if visible { egui::RichText::new(&def.name) } else { shell::dim(&def.name) }).truncate(),
+                                        )
+                                        .on_hover_text(label_tip);
                                     });
                                 });
                             });

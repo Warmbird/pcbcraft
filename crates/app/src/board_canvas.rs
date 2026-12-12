@@ -874,7 +874,7 @@ pub(super) fn show(
     {
         let draft = shown.and_then(|draft| footprints.iter().find(|footprint| footprint.id == draft.footprint).map(|footprint| (draft, footprint)));
         let overlay = !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY);
-        let catalog = project.project().net_classes();
+        let catalog = project.net_classes();
         let has_class_style = !state.ratsnest_classes.is_default();
         let has_class_filter = state.ratsnest_classes.has_hidden_filter();
         let mut class_cache = BTreeMap::<uuid::Uuid, Vec<uuid::Uuid>>::new();
