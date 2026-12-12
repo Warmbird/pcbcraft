@@ -478,3 +478,99 @@ fn gaps_below_one_nanometre_count_as_touching() {
     assert!(finish(sliver_check(pair(600_001), 100_000), 1).is_empty());
     assert_eq!(finish(sliver_check(pair(600_002), 100_000), 1).len(), 1);
 }
+
+/// An outer-layer copper pour with `mask_opening: true` participates in both silkscreen-to-mask
+/// clearance and minimum solder mask sliver checks on both the synchronous and resumable DRC
+/// paths, and turning it off clears those findings. Unfilled zones report unavailable openings
+/// instead of passing silently.
+#[test]
+fn zone_mask_opening_drives_silkscreen_and_sliver_drc_on_both_paths() {
+    use crate::board::{
+        fill::{REFILL_ZONES, UNFILL_ZONES},
+        setup::{LayerPurpose, Side},
+        zones::{ADD_ZONE, Connection, Options, SET_ZONE},
+    };
+
+    let mut s = two_layers();
+    for x in [0, 25_400_000] {
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    s.apply(
+        crate::CONNECT_PINS,
+        &json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let layers = view(&s).layers();
+    let front_copper = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front)).unwrap().id;
+    let front_silk = layers.iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
+    let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let base_options = Options { connection: Connection::Solid, ..Options::default() };
+    let zone_id = s
+        .execute(
+            ADD_ZONE,
+            &json!({
+                "layer": front_copper,
+                "target": {"kind": "derived", "anchor": anchor},
+                "points": [{"x_nm": 2 * MM, "y_nm": 2 * MM}, {"x_nm": 10 * MM, "y_nm": 2 * MM}, {"x_nm": 10 * MM, "y_nm": 10 * MM}, {"x_nm": 2 * MM, "y_nm": 10 * MM}],
+                "options": base_options,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap()["zone_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    // A front silkscreen stroke directly across the pour, and an open via 0.10 mm past the pour edge.
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": front_silk,
+            "points": [{"x_nm": 4 * MM, "y_nm": 6 * MM}, {"x_nm": 8 * MM, "y_nm": 6 * MM}],
+            "stroke_nm": 150_000,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let open_via = via(&mut s, 10_400_000, 6 * MM);
+    open_vias(&mut s);
+    set_rules(&mut s, json!(Values::default()), Some(json!({"min_mask_sliver_nm": 200_000}))).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+
+    // With mask_opening off: neither silkscreen clearance nor mask sliver fires against the pour.
+    let off_report = s.check_design(&json!({})).unwrap();
+    assert!(findings(&off_report, "silkscreen_clearance").is_empty(), "{off_report:#}");
+    assert!(findings(&off_report, "mask_sliver").is_empty(), "{off_report:#}");
+    assert_job_matches(&s, &json!({}));
+
+    // With mask_opening on: both silkscreen clearance and mask sliver (0.10 mm < 0.20 mm) fire on both DRC paths.
+    let exposed = Options { mask_opening: true, ..base_options.clone() };
+    s.apply(SET_ZONE, &json!({"zone":zone_id,"options":exposed,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let on_report = s.check_design(&json!({})).unwrap();
+    let silk_hits = findings(&on_report, "silkscreen_clearance");
+    assert_eq!(silk_hits.len(), 1, "{on_report:#}");
+    assert!(silk_hits[0]["items"].as_array().unwrap().iter().any(|item| item == &json!(zone_id)));
+    let sliver_hits = findings(&on_report, "mask_sliver");
+    assert_eq!(sliver_hits.len(), 1, "{on_report:#}");
+    let sliver_items = sliver_hits[0]["items"].as_array().unwrap();
+    assert!(sliver_items.iter().any(|item| item == &json!(zone_id)));
+    assert!(sliver_items.iter().any(|item| item == &json!(open_via)));
+    assert_job_matches(&s, &json!({}));
+
+    // Unfilled board with mask_opening on reports unavailable mask openings on both paths.
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    let unfilled_report = s.check_design(&json!({})).unwrap();
+    assert!(!findings(&unfilled_report, "silkscreen_unavailable").is_empty(), "{unfilled_report:#}");
+    assert!(!findings(&unfilled_report, "mask_sliver_unavailable").is_empty(), "{unfilled_report:#}");
+    assert_job_matches(&s, &json!({}));
+
+    // Turning mask_opening off clears the findings cleanly.
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    s.apply(SET_ZONE, &json!({"zone":zone_id,"options":base_options,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let cleared_report = s.check_design(&json!({})).unwrap();
+    assert!(findings(&cleared_report, "silkscreen_clearance").is_empty(), "{cleared_report:#}");
+    assert!(findings(&cleared_report, "mask_sliver").is_empty(), "{cleared_report:#}");
+    assert_job_matches(&s, &json!({}));
+}

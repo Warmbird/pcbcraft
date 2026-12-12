@@ -36,12 +36,16 @@ struct Plot {
     selected: Option<u32>,
     at: Option<Point>,
     region: Option<Vec<Point>>,
-    /// An open copper pour region: its contours, with arcs flattened for display.
+    /// An open copper pour or solder-mask pour-opening region: its contours, with arcs flattened
+    /// for display.
     pour: Option<Vec<Vec<Point>>>,
     /// Vertices in the open pour, counted as they are added.
     pour_vertices: usize,
-    /// The attribute dictionary's aperture function is Conductor, which only pours give regions.
+    /// The attribute dictionary's aperture function is Conductor, which copper pours give regions.
     conductor: bool,
+    /// The attribute dictionary's aperture function is Material, which solder-mask pour openings
+    /// give regions on mask layers.
+    material: bool,
     /// G75 has selected multi-quadrant arcs, the only arc mode the writer uses.
     multi_quadrant: bool,
     /// The circular interpolation direction, clockwise when true, while G02 or G03 is active.
@@ -161,7 +165,8 @@ impl Plot {
                 }
             }
             "G36*" if self.region.is_none() && self.pour.is_none() && self.ready() => {
-                if self.conductor {
+                let mask_material = self.material && matches!(self.role, Some(LayerRole::TopMask | LayerRole::BottomMask));
+                if self.conductor || mask_material {
                     self.pour = Some(Vec::new());
                     self.pour_vertices = 0;
                 } else {
@@ -213,6 +218,7 @@ impl Plot {
             {
                 if r.starts_with("%TA.AperFunction,") || r == "%TD.AperFunction*%" || r == "%TD*%" {
                     self.conductor = r == "%TA.AperFunction,Conductor*%";
+                    self.material = r == "%TA.AperFunction,Material*%";
                 }
                 if let Some(value) = r.strip_prefix("%TO.P,").and_then(|value| value.strip_suffix("*%")) {
                     self.pin = pin_attribute(value);

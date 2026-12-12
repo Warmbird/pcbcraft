@@ -1055,9 +1055,16 @@ impl BoardView<'_> {
         let frame_id = same_coordinates_id(origin);
         let base = selection.content().map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
         let snapshot_header = selection.snapshot_header();
-        let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
+        let [front, back] = aperture_copper_faces(setup);
+        let has_mask_pour = [(Side::Front, front), (Side::Back, back)].into_iter().any(|(surface, copper_layer)| {
+            copper_layer.is_some_and(|layer| {
+                selection.purpose(&layers, LayerPurpose::Mask, Some(surface))
+                    && self.zones().iter().any(|zone| zone.options.mask_opening && zone.on_layer(layer))
+            })
+        });
+        let routed_nets = if has_copper || has_mask_pour { RoutedNets::new(self) } else { RoutedNets::default() };
         let nets = &routed_nets;
-        let pours = if has_copper {
+        let pours = if has_copper || has_mask_pour {
             let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
             pours::Pours::new(self, zone_fill, frame, |net, layer| {
                 let layer = copper.iter().find(|candidate| candidate.id == layer).map_or("an unknown layer", |layer| layer.name.as_str());
@@ -1165,7 +1172,6 @@ impl BoardView<'_> {
         }
 
         let copper_count = files.len();
-        let [front, back] = aperture_copper_faces(setup);
         for (side, label, layer) in [("Top", "Mask_Top", front), ("Bot", "Mask_Bottom", back)] {
             let surface = if side == "Top" { Side::Front } else { Side::Back };
             if !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
@@ -1196,6 +1202,9 @@ impl BoardView<'_> {
             }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
             footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Mask, surface, selection);
+            if let Some(layer) = layer {
+                pours.write_mask(&mut gerber, layer);
+            }
             files.push(Output {
                 name: format!("{base}-{label}.gbr"),
                 contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id, snapshot_header),

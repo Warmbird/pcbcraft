@@ -563,6 +563,94 @@ mod tests {
         assert_eq!(with_fill.tris, repoured.tris);
     }
 
+    /// A pour with `mask_opening: true` cuts the front solder mask and removes the
+    /// `Solder mask over copper` tint over that pour, even when outer copper is toggled hidden.
+    #[test]
+    fn solder_mask_opening_exposes_outer_pour_in_3d_scene() {
+        use pcbcraft_engine::board::{
+            fill::REFILL_ZONES,
+            setup::{LayerPurpose, Side},
+            zones::{Options, SET_ZONE},
+        };
+
+        let mut harness = crate::tests::fill_harness();
+        harness.run();
+        let before_snapshot = harness.state().session.snapshot().unwrap();
+        let before_board = before_snapshot.boards().next().unwrap();
+        let (before_gen, before_fill) = before_board.completed_zone_fill().unwrap();
+        let zone = before_board.zones()[0].clone();
+        let colors = Colors::default();
+        let tint_name = "Solder mask over copper";
+
+        let base_request = |target, revision, fill_generation, visible_layers| Request {
+            view: ViewId(0),
+            target,
+            revision,
+            fill_generation: Some(fill_generation),
+            color_generation: 0,
+            visible_layers,
+            visibility: pcbcraft_chrome::render_workspace::Visibility {
+                tracks: false,
+                vias: false,
+                ..pcbcraft_chrome::render_workspace::Visibility::ALL
+            },
+        };
+        let traced_before = build_scene(
+            &before_snapshot,
+            base_request(before_board.target, 0, before_gen, u128::MAX),
+            Some(&before_fill),
+            &colors,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        assert!(traced_before.meshes.iter().any(|mesh| mesh.name == tint_name));
+
+        let rev = harness.state().session.revision();
+        let options = Options { mask_opening: true, ..zone.options };
+        harness
+            .state_mut()
+            .session
+            .apply(SET_ZONE, &serde_json::json!({"zone":zone.id,"options":options,"expected_revision":rev}))
+            .unwrap();
+        assert_eq!(harness.state().session.execute(REFILL_ZONES, &serde_json::json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+
+        let after_rev = harness.state().session.revision();
+        let after_snapshot = harness.state().session.snapshot().unwrap();
+        let after_board = after_snapshot.boards().next().unwrap();
+        let (after_gen, after_fill) = after_board.completed_zone_fill().unwrap();
+        let traced_after = build_scene(
+            &after_snapshot,
+            base_request(after_board.target, after_rev, after_gen, u128::MAX),
+            Some(&after_fill),
+            &colors,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        assert!(
+            traced_after.meshes.iter().all(|mesh| mesh.name != tint_name),
+            "exposed pour has no solder mask over copper tint"
+        );
+
+        // Even with outer copper hidden, the cached mask scene still cuts out the pour opening.
+        let outer = scene::layers(after_board)
+            .iter()
+            .position(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front))
+            .unwrap();
+        let hidden_copper = u128::MAX & !scene::layer_bit(outer);
+        let mut preview = super::super::gpu::PreviewCache::new(&after_snapshot, after_board, after_rev).unwrap();
+        let (_, opened_no_copper) =
+            preview.scene(after_board, base_request(after_board.target, after_rev, after_gen, hidden_copper), Some(&after_fill), &colors).unwrap();
+        let (_, closed_no_copper) = preview
+            .scene(
+                after_board,
+                Request { fill_generation: None, ..base_request(after_board.target, after_rev, after_gen, hidden_copper) },
+                None,
+                &colors,
+            )
+            .unwrap();
+        assert_ne!(opened_no_copper.tris, closed_no_copper.tris, "mask mesh cuts out the pour even when outer copper is hidden");
+    }
+
     /// Measure finished-mask geometry on a real dense board when supplied by the operator.
     #[test]
     #[ignore = "requires PCBCRAFT_MASK_FIXTURE pointing to a dense PCBcraft board archive"]

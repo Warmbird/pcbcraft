@@ -101,9 +101,9 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     let unmasked = with_board_header(&documents(&board_session()), CURRENT_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT);
     assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
-    // Format 88 is the newest header, for solder mask rules, so the newer-release probe uses 89.
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/89");
-    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/89", super::super::documents::MASK_RULE_BOARD_FORMAT));
+    // Format 89 is the newest header, for zone mask openings, so the newer-release probe uses 90.
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/90");
+    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/90", super::super::documents::ZONE_MASK_OPENING_BOARD_FORMAT));
 }
 
 /// Mask entries combine with via protection under format 72 and round-trip both. A board saved
@@ -366,4 +366,79 @@ fn curved_outline_with_a_zone_island_area_limit_round_trips_in_format_85() {
     let restored = documents(&s);
     assert_eq!(board_format(&restored), COMBINED_ISLAND_AREA_BOARD_FORMAT);
     assert_round_trip(&s, &restored);
+}
+
+/// Enabling `mask_opening` on a zone writes format 89, coexists with format 88 solder mask rules,
+/// round-trips byte for byte, and omits the field when off so boards without it keep their earlier
+/// format. Older formats refuse `mask_opening: true`, and format 89 refuses explicit `false` or a
+/// board with no zone mask opening.
+#[test]
+fn zone_mask_opening_round_trips_in_format_89_and_omits_when_off() {
+    use crate::board::zones::{ADD_ZONE, SET_ZONE};
+    use crate::persistence::documents::{MASK_RULE_BOARD_FORMAT, ZONE_MASK_OPENING_BOARD_FORMAT};
+    use crate::{CONNECT_PINS, PLACE_RESISTOR, board::setup::LayerPurpose};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 25_400_000] {
+        apply(&mut s, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+    }
+    apply(&mut s, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let copper = s
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}]);
+    apply(&mut s, ADD_ZONE, json!({"layer":copper,"points":points,"target":{"kind":"derived","anchor":anchor}}));
+    let plain = documents(&s);
+    let path = board_path(&plain);
+    assert_eq!(board_format(&plain), CURRENT_BOARD_FORMAT);
+    assert!(!String::from_utf8_lossy(&plain[&path]).contains("\"mask_opening\""));
+
+    let zone = s.project().unwrap().board.zones[0].clone();
+    let exposed = crate::board::zones::Options { mask_opening: true, ..zone.options.clone() };
+    apply(&mut s, SET_ZONE, json!({"zone":zone.id,"options":exposed}));
+    let opened = documents(&s);
+    assert_eq!(board_format(&opened), ZONE_MASK_OPENING_BOARD_FORMAT);
+    assert_round_trip(&s, &opened);
+    let reopened = decode_documents(&opened).unwrap();
+    assert!(reopened.board.zones[0].options.mask_opening);
+
+    // Format 89 coexists with format 88 solder mask rules.
+    apply(
+        &mut s,
+        crate::SET_RULES,
+        json!({"rules":crate::board::rules::Values::default(),"solder_mask":{"min_mask_sliver_nm":100_000}}),
+    );
+    let with_rule = documents(&s);
+    assert_eq!(board_format(&with_rule), ZONE_MASK_OPENING_BOARD_FORMAT);
+    assert_round_trip(&s, &with_rule);
+    let reopened = decode_documents(&with_rule).unwrap();
+    assert!(reopened.board.zones[0].options.mask_opening);
+    assert_eq!(reopened.board.rules.as_ref().unwrap().solder_mask.min_mask_sliver_nm, Some(100_000));
+
+    // Refusals: format 88 rejects mask_opening, format 89 requires one and forbids explicit false.
+    let as_88 = with_board_header(&opened, ZONE_MASK_OPENING_BOARD_FORMAT, MASK_RULE_BOARD_FORMAT);
+    assert!(decode_documents(&as_88).unwrap_err().contains("mask_opening requires board format"));
+    let empty_89 = with_board_header(&plain, CURRENT_BOARD_FORMAT, ZONE_MASK_OPENING_BOARD_FORMAT);
+    assert!(decode_documents(&empty_89).unwrap_err().contains("requires a zone with mask_opening"));
+    let mut explicit_false = opened.clone();
+    let text = String::from_utf8(explicit_false[&path].clone()).unwrap().replacen("\"mask_opening\":true", "\"mask_opening\":false", 1);
+    explicit_false.insert(path.clone(), text.into_bytes());
+    assert!(decode_documents(&explicit_false).unwrap_err().contains("omitted when false"));
+
+    // Turning mask_opening off steps back to format 88 (for the rule); clearing the rule restores plain bytes.
+    apply(&mut s, SET_ZONE, json!({"zone":zone.id,"options":zone.options}));
+    assert_eq!(board_format(&documents(&s)), MASK_RULE_BOARD_FORMAT);
+    apply(&mut s, crate::SET_RULES, json!({"rules":crate::board::rules::Values::default(),"solder_mask":{}}));
+    assert_eq!(documents(&s), plain);
 }

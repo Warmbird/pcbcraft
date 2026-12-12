@@ -86,6 +86,11 @@ pub struct Options {
     /// which already removes every unconnected island.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_unconnected_island_area_nm2: u64,
+    /// Open the solder mask over this zone's filled copper on outer copper layers (for example a
+    /// chassis bond or shield-can contact). False by default and omitted when saved; inner copper
+    /// layers have no solder mask and produce no opening.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mask_opening: bool,
 }
 /// Serde omits a disabled minimum width or unconnected-island area limit, so boards that do not
 /// use them keep their bytes.
@@ -108,6 +113,7 @@ impl Default for Options {
             remove_unconnected_islands: false,
             min_width_nm: 0,
             min_unconnected_island_area_nm2: 0,
+            mask_opening: false,
         }
     }
 }
@@ -158,6 +164,8 @@ pub enum SettingWarning {
     /// The minimum width is larger than the zone's default thermal spoke width, so the fill can
     /// remove the spokes that use it; a wider pad or footprint override keeps its spokes.
     MinWidthExceedsSpokeWidth,
+    /// Solder mask opening is enabled, but none of the zone's layers is an outer copper layer.
+    MaskOpeningWithoutOuterLayer,
 }
 
 impl SettingWarning {
@@ -166,6 +174,9 @@ impl SettingWarning {
         match self {
             Self::MinWidthExceedsSpokeWidth => {
                 "Minimum width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
+            }
+            Self::MaskOpeningWithoutOuterLayer => {
+                "Solder mask opening applies only to outer copper layers; this zone is on inner copper only and will not open the solder mask."
             }
         }
     }
@@ -241,6 +252,21 @@ impl Zone {
     /// Whether the zone is filled on `layer`.
     pub fn on_layer(&self, layer: Uuid) -> bool {
         self.layers.contains(&layer)
+    }
+
+    /// Non-blocking setting warnings for this zone on its board setup, combining option-only
+    /// warnings with layer-dependent advice such as a solder mask opening on inner copper only.
+    pub fn warnings(&self, setup: Option<&super::setup::BoardSetup>) -> Vec<SettingWarning> {
+        let mut found = self.options.warnings();
+        if self.options.mask_opening
+            && let Some(setup) = setup
+        {
+            let outer = super::fabrication::aperture_copper_faces(setup);
+            if !self.layers.iter().any(|layer| outer.contains(&Some(*layer))) {
+                found.push(SettingWarning::MaskOpeningWithoutOuterLayer);
+            }
+        }
+        found
     }
 
     /// Inspection form: the stored record plus a `layers` list that is always present, so
@@ -857,7 +883,7 @@ pub(crate) fn set_layer_selector() -> Value {
 /// Shared command schema for complete settings; runtime validation enforces the same bounds.
 pub(crate) fn options_schema() -> Value {
     let dimension = json!({"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM});
-    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"},"min_width_nm":{"anyOf":[{"const":0},dimension]},"min_unconnected_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2}}})
+    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"},"min_width_nm":{"anyOf":[{"const":0},dimension]},"min_unconnected_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"mask_opening":{"type":"boolean"}}})
 }
 
 #[cfg(test)]

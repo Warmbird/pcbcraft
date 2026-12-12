@@ -188,17 +188,60 @@ impl Capture {
         }
     }
 
+    /// Append the solder mask openings of filled outer-layer zones whose `mask_opening` option is
+    /// on, using the exact same filled material that fabrication writes to the mask layers. When
+    /// the fill is unavailable for an outer-layer zone that opens the mask, record an unresolved
+    /// opening so legend and mask-sliver checks do not pass on missing openings.
+    fn zone_openings(&mut self, view: BoardView<'_>, fill: Option<&crate::board::fill::Fill>) {
+        let Some(fill) = fill else {
+            for zone in view.zones().iter().filter(|zone| zone.options.mask_opening) {
+                if zone.layers.iter().any(|layer| self.copper.contains(&Some(*layer))) {
+                    self.errors.push((
+                        "copper zone mask openings need filled zones".into(),
+                        zone.points[0],
+                        vec![zone.id.to_string()],
+                    ));
+                }
+            }
+            return;
+        };
+        for zone in &fill.zones {
+            let Some(authored) = view.zones().iter().find(|candidate| candidate.id == zone.id && candidate.options.mask_opening) else {
+                continue;
+            };
+            let Some(side) = self.copper.iter().position(|copper| *copper == Some(zone.layer)) else {
+                continue;
+            };
+            if zone.islands.is_empty() {
+                continue;
+            }
+            let owner = self.owner();
+            let item: Arc<str> = Arc::from(zone.id.to_string());
+            for island in &zone.islands {
+                let anchor = island.region.bounds_nm().map_or(authored.points[0], |[x0, y0, x1, y1]| Point {
+                    x_nm: ((x0 + x1) * 0.5).round() as i64,
+                    y_nm: ((y0 + y1) * 0.5).round() as i64,
+                });
+                self.openings[side].push(Shape {
+                    item: Arc::clone(&item),
+                    owner,
+                    contour: Contour::from_regions(Arc::new(island.region.clone()), anchor),
+                });
+            }
+        }
+    }
+
     /// Append every contour of one opening-producing object under one name and owner.
     fn openings(to: &mut Vec<Shape>, item: &str, owner: usize, contours: Vec<Contour>) {
         let item = Arc::from(item);
         to.extend(contours.into_iter().map(|contour| Shape { item: Arc::clone(&item), owner, contour }));
     }
 
-    /// Append standalone legend and mask markings and the vias left open in the mask, then
+    /// Append standalone legend and mask markings, open via faces and zone mask openings, then
     /// index only the opening envelopes.
     /// Unresolved openings are reported as silkscreen findings only when there is legend to
     /// check; they are retained for the solder mask sliver check either way.
-    pub(super) fn finish(mut self, view: BoardView<'_>, found: &mut Findings) -> Check {
+    pub(super) fn finish(mut self, view: BoardView<'_>, fill: Option<&crate::board::fill::Fill>, found: &mut Findings) -> Check {
         for drawing in view.drawings() {
             let Some(layer) = self.layers.iter().find(|layer| layer.id == drawing.layer) else { continue };
             let Some(side) = layer.side.map(face) else { continue };
@@ -226,6 +269,7 @@ impl Capture {
             }
         }
         self.vias(view);
+        self.zone_openings(view, fill);
         let mut incomplete = Vec::new();
         if let Some(at) = self.unresolved_pad {
             incomplete.push(("initialize the board setup to resolve pad mask openings".to_string(), at, Vec::new()));

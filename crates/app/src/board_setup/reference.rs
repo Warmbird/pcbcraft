@@ -615,6 +615,9 @@ fn show_review(ui: &mut Ui, review: &PlaneZoneReview, unit: units::Unit) {
     if settings.min_island_area_nm2 > 0 {
         ui.label(format!("Minimum island area: {} nm²", settings.min_island_area_nm2));
     }
+    if settings.mask_opening {
+        ui.label("Solder mask opening: On");
+    }
     if let Some(zone) = plan.existing_zone {
         ui.label(format!("Zone {zone} already matches this preview. Confirming it will not edit the board."));
     } else {

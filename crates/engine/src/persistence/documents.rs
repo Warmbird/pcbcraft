@@ -302,6 +302,13 @@ pub(crate) const SLANTED_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/87";
 /// reports the board as newer instead of refusing an unknown rules field. Clearing the rule returns
 /// the board to the format its other records need.
 pub(crate) const MASK_RULE_BOARD_FORMAT: &str = "pcbcraft-board/88";
+/// Format 88 vocabulary with every record optional (solder mask rules, slanted relation witnesses,
+/// via stitch groups and drawing arcs included) plus `mask_opening: true` in zone options. Written
+/// whenever at least one zone opens the solder mask over its fill, and required by one, so a
+/// release that reads formats up to 88 reports the board as newer instead of refusing an unknown
+/// zone option. Turning every zone's mask opening off returns the board to the format its other
+/// records need.
+pub(crate) const ZONE_MASK_OPENING_BOARD_FORMAT: &str = "pcbcraft-board/89";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1770,23 +1777,29 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;
     let slanted_format = board.format == SLANTED_RELATION_BOARD_FORMAT;
     let mask_rule_format = board.format == MASK_RULE_BOARD_FORMAT;
-    // Formats 85 to 88 carry the whole current vocabulary, each record optional.
-    let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format || mask_rule_format;
+    let zone_mask_opening_format = board.format == ZONE_MASK_OPENING_BOARD_FORMAT;
+    // Formats 85 to 89 carry the whole current vocabulary, each record optional.
+    let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format || mask_rule_format || zone_mask_opening_format;
     let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     let has_drawing_arcs = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| !item.arcs.is_empty()));
     if (curved_drawings && !has_drawing_arcs) || (has_drawing_arcs && !curved_vocabulary) {
         return Err(format!(
-            "board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, {STITCH_GROUP_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {MASK_RULE_BOARD_FORMAT}, and {CURVED_DRAWING_BOARD_FORMAT} requires at least one drawing arc"
+            "board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, {STITCH_GROUP_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT} or {ZONE_MASK_OPENING_BOARD_FORMAT}, and {CURVED_DRAWING_BOARD_FORMAT} requires at least one drawing arc"
         ));
     }
     let has_stitch_groups = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some()));
-    if (stitch_group_format && !has_stitch_groups) || (has_stitch_groups && !stitch_group_format && !slanted_format && !mask_rule_format) {
+    if (stitch_group_format && !has_stitch_groups)
+        || (has_stitch_groups && !stitch_group_format && !slanted_format && !mask_rule_format && !zone_mask_opening_format)
+    {
         return Err(format!(
-            "board.json: via stitch groups require board format {MASK_RULE_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
+            "board.json: via stitch groups require board format {ZONE_MASK_OPENING_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
         ));
     }
-    if mask_rule_format != board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule) {
-        return Err(format!("board.json: solder mask rules require board format {MASK_RULE_BOARD_FORMAT}, and that format requires one."));
+    let has_mask_rule = board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule);
+    if (mask_rule_format && !has_mask_rule) || (has_mask_rule && !mask_rule_format && !zone_mask_opening_format) {
+        return Err(format!(
+            "board.json: solder mask rules require board format {MASK_RULE_BOARD_FORMAT} or {ZONE_MASK_OPENING_BOARD_FORMAT}, and {MASK_RULE_BOARD_FORMAT} requires one."
+        ));
     }
     if board.setup.is_none() && has_stitch_groups {
         return Err("board.json: via stitch groups require a board setup.".into());
@@ -2244,7 +2257,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            MASK_RULE_BOARD_FORMAT
+            ZONE_MASK_OPENING_BOARD_FORMAT
+            | MASK_RULE_BOARD_FORMAT
             | SLANTED_RELATION_BOARD_FORMAT
             | EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
@@ -2276,7 +2290,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            MASK_RULE_BOARD_FORMAT
+            ZONE_MASK_OPENING_BOARD_FORMAT
+            | MASK_RULE_BOARD_FORMAT
             | SLANTED_RELATION_BOARD_FORMAT
             | EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
@@ -2403,9 +2418,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         );
     }
     let has_slanted = relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted);
-    if (slanted_format && !has_slanted) || (has_slanted && !slanted_format && !mask_rule_format) {
+    if (slanted_format && !has_slanted) || (has_slanted && !slanted_format && !mask_rule_format && !zone_mask_opening_format) {
         return Err(format!(
-            "board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT} or {MASK_RULE_BOARD_FORMAT}, and {SLANTED_RELATION_BOARD_FORMAT} requires one"
+            "board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT} or {ZONE_MASK_OPENING_BOARD_FORMAT}, and {SLANTED_RELATION_BOARD_FORMAT} requires one"
         ));
     }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
@@ -2722,10 +2737,21 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .unwrap_or_default()
         .iter()
         .map(|zone| {
-            decode_zone(zone, has_island_policy, supports_zone_holes, supports_island_area, supports_zone_min_width, supports_multi_layer_zones)
+            decode_zone(
+                zone,
+                has_island_policy,
+                supports_zone_holes,
+                supports_island_area,
+                supports_zone_min_width,
+                supports_multi_layer_zones,
+                zone_mask_opening_format,
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     let format_number = &board.format["pcbcraft-board/".len()..];
+    if zone_mask_opening_format && zones.iter().all(|zone| !zone.options.mask_opening) {
+        return Err(format!("board.json: board format {format_number} requires a zone with mask_opening"));
+    }
     if island_area_format && zones.iter().all(|zone| zone.options.min_unconnected_island_area_nm2 == 0) {
         return Err(format!("board.json: board format {format_number} requires a zone with min_unconnected_island_area_nm2"));
     }
@@ -2782,6 +2808,7 @@ fn decode_zone(
     supports_island_area: bool,
     supports_min_width: bool,
     supports_multi_layer: bool,
+    supports_mask_opening: bool,
 ) -> Result<crate::board::zones::Zone, String> {
     #[derive(Deserialize)]
     struct ZonePolicy {
@@ -2799,29 +2826,34 @@ fn decode_zone(
         min_unconnected_island_area_nm2: Option<u64>,
         #[serde(default, deserialize_with = "present")]
         min_width_nm: Option<i64>,
+        #[serde(default, deserialize_with = "present")]
+        mask_opening: Option<bool>,
     }
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
     if policy.holes.as_ref().is_some_and(|holes| !supports_zone_holes || holes.is_empty()) {
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
     if policy.layers.is_some() && !supports_multi_layer {
-        return Err("board.json: a zone layers list requires board format 70, 75 or 79–88".into());
+        return Err("board.json: a zone layers list requires board format 70, 75 or 79–89".into());
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–73, 75 and 79–88 zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–73, 75 and 79–89 zone options and forbidden in earlier formats"
         ));
     }
     if let Some(limit) = policy.options.min_unconnected_island_area_nm2
         && (!supports_island_area || limit == 0)
     {
         return Err(
-            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87 or 88 and must be omitted when 0"
+            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88 or 89 and must be omitted when 0"
                 .into(),
         );
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–88 and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–89 and must be omitted when 0".into());
+    }
+    if policy.options.mask_opening.is_some_and(|enabled| !supports_mask_opening || !enabled) {
+        return Err(format!("board.json: mask_opening requires board format {ZONE_MASK_OPENING_BOARD_FORMAT} and must be omitted when false"));
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -2938,7 +2970,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = MASK_RULE_BOARD_FORMAT;
+    const NEWEST: &'static str = ZONE_MASK_OPENING_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -5004,7 +5036,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule) {
+    if board.zones.iter().any(|zone| zone.options.mask_opening) {
+        ZONE_MASK_OPENING_BOARD_FORMAT
+    } else if board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule) {
         MASK_RULE_BOARD_FORMAT
     } else if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
         SLANTED_RELATION_BOARD_FORMAT

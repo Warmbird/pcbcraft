@@ -927,3 +927,56 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     assert_eq!(width(&h), 0);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
+
+/// The Solder mask opening checkbox commits one authored edit, warns when the zone is on inner
+/// copper only, and Undo restores the exact board bytes without the option.
+#[test]
+fn zone_mask_opening_checkbox_commits_once_warns_on_inner_and_undoes() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let opened = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.mask_opening;
+    assert!(!opened(&h));
+
+    h.get_by_role_and_label(Role::CheckBox, "Solder mask opening").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::CheckBox, "Solder mask opening").click();
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert!(opened(&h));
+    let warning = pcbcraft_engine::board::zones::SettingWarning::MaskOpeningWithoutOuterLayer.message();
+    assert!(h.query_by_label(warning).is_none(), "outer copper zone shows no inner-only mask warning");
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert!(!opened(&h));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // Move the zone to an inner layer on a 4-layer board and turn on Solder mask opening: warning appears.
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    let copper_count = setup.copper_stack().count();
+    if copper_count < 4 {
+        let mut s = h.state_mut();
+        s.session
+            .apply(
+                pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+                &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":s.session.revision()}),
+            )
+            .unwrap();
+    }
+    let inner = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().nth(1).unwrap().layer;
+    let zone_id = h.state().session.project().unwrap().boards().next().unwrap().zones()[0].id;
+    run(&mut h, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":zone_id,"layer":inner}));
+    h.run();
+    h.get_by_role_and_label(Role::CheckBox, "Solder mask opening").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::CheckBox, "Solder mask opening").click();
+    h.run();
+    assert!(opened(&h));
+    assert!(h.query_by_label(warning).is_some(), "inner-only zone warns about solder mask opening");
+}

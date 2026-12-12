@@ -1181,3 +1181,186 @@ fn circular_tracks_require_current_zone_pour_and_export_after_refill() {
     assert!(top_layer.marks.iter().any(|mark| matches!(mark, review::Mark::Stroke { diameter_nm: 200_000, .. })));
     assert!(top_layer.marks.iter().any(|mark| matches!(mark, review::Mark::Polygon(_))));
 }
+
+/// A per-zone solder mask opening writes the zone's filled regions onto the matching outer solder
+/// mask Gerber layer with exact contour parity, updates on refill when a foreign track moves across
+/// the pour, removes the mask opening cleanly when turned off or deleted, keeps pads inside the
+/// pour connected, warns on inner-only zones without opening mask, and makes each edit one undo
+/// step.
+#[test]
+fn zone_mask_opening_matches_fill_tracks_refill_and_undoes() {
+    use crate::board::zones::{SET_ZONE, SettingWarning};
+
+    const TOP_MASK: GerberFile = ("-Mask_Top.gbr", "Soldermask,Top", "Negative");
+    const BOTTOM_MASK: GerberFile = ("-Mask_Bottom.gbr", "Soldermask,Bot", "Negative");
+
+    let mut s = notched_board();
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let accepted = pad_target(&s, true);
+    let around = [(-10, -10), (30, -10), (30, 40), (-10, 40)].map(|(x, y)| at(x * MM, y * MM));
+    let base_options = Options { connection: Connection::Thermal, ..Options::default() };
+    let rev0 = s.revision();
+    let zone_id = s
+        .execute(
+            ADD_ZONE,
+            &json!({"target":accepted,"layer":front,"points":around,"options":base_options,"expected_revision":rev0}),
+        )
+        .unwrap()["zone_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+
+    // Initially off: copper pour exists, Mask_Top has no pour regions, pads stay connected.
+    let outputs_off = view(&s).fabrication_outputs().unwrap();
+    let top_off = read_gerber(&outputs_off, TOP_COPPER);
+    let mask_top_off = read_gerber(&outputs_off, TOP_MASK);
+    let mask_bot_off = read_gerber(&outputs_off, BOTTOM_MASK);
+    assert!(!top_off.pours.is_empty());
+    assert!(mask_top_off.pours.is_empty(), "mask_opening off writes no mask pour regions");
+    assert!(mask_bot_off.pours.is_empty());
+    let pad_flashes_before = mask_top_off.flashes.len() + mask_top_off.rounded_flashes.len();
+
+    // Turning mask_opening on is one undo step and writes exact fill contours to Mask_Top only.
+    let rev_on_before = s.revision();
+    let exposed_options = Options { mask_opening: true, ..base_options.clone() };
+    s.apply(SET_ZONE, &json!({"zone":zone_id,"options":exposed_options,"expected_revision":rev_on_before})).unwrap();
+    assert_eq!(s.revision(), rev_on_before + 1);
+    let fill_report = s.execute(REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(fill_report["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(fill_report["zone_fill"]["result"]["zones"][0]["mask_opening"], true);
+    assert!(fill_report["zone_fill"]["result"]["zones"][0].get("warnings").is_none());
+
+    let outputs_on = view(&s).fabrication_outputs().unwrap();
+    let top_on = read_gerber(&outputs_on, TOP_COPPER);
+    let mask_top_on = read_gerber(&outputs_on, TOP_MASK);
+    let mask_bot_on = read_gerber(&outputs_on, BOTTOM_MASK);
+    assert_eq!(mask_top_on.pours, top_on.pours, "Mask_Top opening contours equal Top copper fill exactly");
+    assert!(mask_bot_on.pours.is_empty(), "Front-only zone does not open Back mask");
+    assert_eq!(mask_top_on.flashes.len() + mask_top_on.rounded_flashes.len(), pad_flashes_before, "pad mask openings stay intact");
+    assert!(mask_top_on.objects.iter().all(|(_, obj)| obj.net.is_none()), "solder mask carries no copper net attributes");
+    // Pads and holes inside the pour stay connected (same ratsnest / connectivity as before).
+    assert!(view(&s).ratsnest().airwires.iter().all(|wire| wire.net != "ACCEPTED"), "ACCEPTED pads stay connected");
+
+    // Manufacturing review reader opens the archive with curved pour openings on Mask_Top.
+    let archive = s.export_fabrication_archive(&json!({})).unwrap();
+    let review_pkg = review::Package::read(archive.bytes()).expect("Manufacturing opens archive with pour mask opening");
+    let top_mask_review = review_pkg.layers.iter().find(|layer| layer.role == review::LayerRole::TopMask).unwrap();
+    assert!(top_mask_review.marks.iter().any(|mark| matches!(mark, review::Mark::Polygon(_))));
+
+    // Mask-only output recipe includes the pour's mask opening and refuses when pours are removed.
+    let front_mask_id =
+        view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Mask && layer.side == Some(Side::Front)).unwrap().id;
+    let mask_only = json!({"configuration":{"file_stem":"mask-only","units":"mm","gerber_layers":[front_mask_id],"include_drill":false}});
+    let mask_only_files = s.export_fabrication(&mask_only).unwrap();
+    let mask_only_read = read_gerber(&mask_only_files, TOP_MASK);
+    assert_eq!(mask_only_read.pours, top_on.pours);
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    assert!(s.export_fabrication(&mask_only).unwrap_err().contains("Copper pours are removed"));
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+
+    // Moving a foreign track that cuts the fill updates the mask opening at the next refill (1 undo step).
+    let cutting_track = view(&s)
+        .tracks()
+        .iter()
+        .find(|track| track.layer == front && track.start.x_nm == 4 * MM && track.end.x_nm == 4 * MM)
+        .unwrap()
+        .id;
+    let rev_move_before = s.revision();
+    s.apply(
+        crate::MOVE_TRACKS,
+        &json!({"tracks":[cutting_track],"dx_nm":2 * MM,"dy_nm":0,"expected_revision":rev_move_before}),
+    )
+    .unwrap();
+    assert_eq!(s.revision(), rev_move_before + 1);
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let outputs_moved = view(&s).fabrication_outputs().unwrap();
+    let top_moved = read_gerber(&outputs_moved, TOP_COPPER);
+    let mask_top_moved = read_gerber(&outputs_moved, TOP_MASK);
+    assert_eq!(mask_top_moved.pours, top_moved.pours, "refill updates Mask_Top to match new fill");
+    assert_ne!(mask_top_moved.pours, mask_top_on.pours, "moving the cutting track changed the mask opening");
+
+    // Turning mask_opening off is one undo step and removes the pour region from Mask_Top.
+    let rev_off_before = s.revision();
+    s.apply(SET_ZONE, &json!({"zone":zone_id,"options":base_options,"expected_revision":rev_off_before})).unwrap();
+    assert_eq!(s.revision(), rev_off_before + 1);
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let outputs_cleared = view(&s).fabrication_outputs().unwrap();
+    let mask_top_cleared = read_gerber(&outputs_cleared, TOP_MASK);
+    assert!(mask_top_cleared.pours.is_empty(), "turning mask_opening off removes the mask opening");
+    assert_eq!(mask_top_cleared.flashes.len() + mask_top_cleared.rounded_flashes.len(), pad_flashes_before);
+
+    // Undo each step: (1) undo turning off -> restores moved mask opening; (2) undo track move ->
+    // restores pre-move mask opening; (3) undo turning on -> removes mask opening again.
+    s.apply("edit.undo", &json!(null)).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(read_gerber(&view(&s).fabrication_outputs().unwrap(), TOP_MASK).pours, mask_top_moved.pours);
+
+    s.apply("edit.undo", &json!(null)).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(read_gerber(&view(&s).fabrication_outputs().unwrap(), TOP_MASK).pours, mask_top_on.pours);
+
+    s.apply("edit.undo", &json!(null)).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert!(read_gerber(&view(&s).fabrication_outputs().unwrap(), TOP_MASK).pours.is_empty());
+
+    // Multi-layer zone (Top + Bottom) opens both masks with each layer's own fill; deleting it removes both.
+    let mut both_layers = vec![front, back];
+    both_layers.sort();
+    s.apply(SET_ZONE, &json!({"zone":zone_id,"layers":both_layers,"options":exposed_options,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let multi_outputs = view(&s).fabrication_outputs().unwrap();
+    let bottom_copper: GerberFile = ("-Bottom.gbr", "Copper,L2,Bot", "Positive");
+    assert_eq!(read_gerber(&multi_outputs, TOP_MASK).pours, read_gerber(&multi_outputs, TOP_COPPER).pours);
+    assert_eq!(read_gerber(&multi_outputs, BOTTOM_MASK).pours, read_gerber(&multi_outputs, bottom_copper).pours);
+    assert!(!read_gerber(&multi_outputs, BOTTOM_MASK).pours.is_empty());
+
+    s.apply(DELETE_ZONES, &json!({"zones":[zone_id],"expected_revision":s.revision()})).unwrap();
+    let after_delete = view(&s).fabrication_outputs().unwrap();
+    assert!(read_gerber(&after_delete, TOP_MASK).pours.is_empty());
+    assert!(read_gerber(&after_delete, BOTTOM_MASK).pours.is_empty());
+
+    // Inner-only zone on a 4-layer board: warns, produces no mask opening on either face.
+    let mut four = Session::default();
+    four.apply("project.new", &json!({"create_board":true})).unwrap();
+    four.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":four.revision()})).unwrap();
+    four.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":four.revision()})).unwrap();
+    four.apply(crate::PLACE_RESISTOR, &json!({"x_nm":25_400_000,"y_nm":0,"expected_revision":four.revision()})).unwrap();
+    four.apply(
+        crate::CONNECT_PINS,
+        &json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":four.revision()}),
+    )
+    .unwrap();
+    add_fabrication_drawing(&mut four, LayerPurpose::Outline, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM), at(0, 20 * MM)], true);
+    let stack: Vec<Uuid> = view(&four).setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+    assert_eq!(stack.len(), 4);
+    let inner = stack[1];
+    let anchor = four.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let inner_zone = four
+        .execute(
+            ADD_ZONE,
+            &json!({
+                "layer": inner,
+                "target": {"kind": "derived", "anchor": anchor},
+                "points": [at(2 * MM, 2 * MM), at(18 * MM, 2 * MM), at(18 * MM, 18 * MM), at(2 * MM, 18 * MM)],
+                "options": Options { mask_opening: true, ..Options::default() },
+                "expected_revision": four.revision()
+            }),
+        )
+        .unwrap()["zone_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let inner_fill = four.execute(REFILL_ZONES, &json!({})).unwrap();
+    let row = inner_fill["zone_fill"]["result"]["zones"].as_array().unwrap().iter().find(|z| z["id"] == json!(inner_zone)).unwrap();
+    assert!(row.get("mask_opening").is_none(), "inner copper layer does not open solder mask");
+    let warnings = row["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["reason"], json!(SettingWarning::MaskOpeningWithoutOuterLayer));
+    assert_eq!(warnings[0]["message"], json!(SettingWarning::MaskOpeningWithoutOuterLayer.message()));
+    let inner_outputs = view(&four).fabrication_outputs().unwrap();
+    assert!(read_gerber(&inner_outputs, TOP_MASK).pours.is_empty());
+    assert!(read_gerber(&inner_outputs, BOTTOM_MASK).pours.is_empty());
+}

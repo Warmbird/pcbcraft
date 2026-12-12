@@ -301,15 +301,8 @@ pub(super) fn paint(
     let Pass { active, on_active, dim_inactive } = pass;
     let Some(Ok(fill)) = view.filled_zones() else { return };
     let layers = view.layers();
-    for zone in &fill.zones {
-        let on = Some(zone.layer) == active;
-        if on != on_active || hidden.contains(&zone.layer.to_string()) {
-            continue;
-        }
-        let Some(layer) = layers.iter().find(|l| l.id == zone.layer) else { continue };
-        let color = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer)).gamma_multiply(0.32);
-        let color = pcbcraft_chrome::board::copper_emphasis(color, (dim_inactive && !on && active.is_some()).then_some(false));
-        for island in &zone.islands {
+    let paint_mesh = |islands: &[pcbcraft_engine::board::fill::Island], color: egui::Color32| {
+        for island in islands {
             let mut mesh = egui::Mesh::default();
             mesh.vertices = island
                 .mesh
@@ -323,6 +316,29 @@ pub(super) fn paint(
                 .collect();
             mesh.indices = island.mesh.triangles.iter().flatten().copied().collect();
             p.add(egui::Shape::mesh(mesh));
+        }
+    };
+    for zone in &fill.zones {
+        let Some(layer) = layers.iter().find(|l| l.id == zone.layer) else { continue };
+        let on = Some(zone.layer) == active;
+        if on == on_active && !hidden.contains(&zone.layer.to_string()) {
+            let color =
+                palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer)).gamma_multiply(0.32);
+            let color = pcbcraft_chrome::board::copper_emphasis(color, (dim_inactive && !on && active.is_some()).then_some(false));
+            paint_mesh(&zone.islands, color);
+        }
+        if view.zones().iter().any(|authored| authored.id == zone.id && authored.options.mask_opening)
+            && let Some(side) = layer.side
+            && let Some(mask) = layers
+                .iter()
+                .find(|candidate| candidate.purpose == pcbcraft_engine::board::setup::LayerPurpose::Mask && candidate.side == Some(side))
+        {
+            let mask_on = Some(mask.id) == active;
+            if mask_on == on_active && !hidden.contains(&mask.id.to_string()) {
+                let color = appearance.color(view, mask).gamma_multiply(0.28);
+                let color = pcbcraft_chrome::board::copper_emphasis(color, (dim_inactive && !mask_on && active.is_some()).then_some(false));
+                paint_mesh(&zone.islands, color);
+            }
         }
     }
 }

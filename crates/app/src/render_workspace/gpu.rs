@@ -108,8 +108,8 @@ impl PreviewCache {
                 (LayerPurpose::Copper, side) => {
                     copper |= bit;
                     match side {
-                        Some(Side::Front) if bit != 0 => exterior[0] = (bit, Some(layer.id)),
-                        Some(Side::Back) if bit != 0 => exterior[1] = (bit, Some(layer.id)),
+                        Some(Side::Front) => exterior[0] = (bit, Some(layer.id)),
+                        Some(Side::Back) => exterior[1] = (bit, Some(layer.id)),
                         _ => {}
                     }
                 }
@@ -135,7 +135,9 @@ impl PreviewCache {
                 continue;
             }
             let (face_copper, layer) = exterior.get(index).copied().unwrap_or_default();
-            let face_fill = fill.filter(|fill| fill.zones.iter().any(|zone| Some(zone.layer) == layer));
+            let needs_fill = face_copper != 0
+                || layer.is_some_and(|layer| board.zones().iter().any(|zone| zone.options.mask_opening && zone.on_layer(layer)));
+            let face_fill = fill.filter(|fill| needs_fill && fill.zones.iter().any(|zone| Some(zone.layer) == layer));
             let key = ArtworkKey {
                 layers: bits | face_copper,
                 tracks: face_copper != 0 && visibility.tracks,

@@ -87,6 +87,17 @@ pub(super) fn visit(
             }) {
                 openings.extend(drawing_strokes(drawing, drawing.stroke_nm.unwrap_or(100_000))?);
             }
+            if let (Some(layer), Some(fill)) = (copper_layer, selection.fill) {
+                for zone in fill
+                    .zones
+                    .iter()
+                    .filter(|zone| zone.layer == layer && board.zones().iter().any(|authored| authored.id == zone.id && authored.options.mask_opening))
+                {
+                    for island in &zone.islands {
+                        openings.push(island.region.reflect_y()?);
+                    }
+                }
+            }
             visit_region(&cut(&stock, &openings)?, mask_z, side, Material::Mask, mask.id, chord_nm, &mut emit)?;
             let visible_copper =
                 layers.iter().enumerate().any(|(index, layer)| Some(layer.id) == copper_layer && selection.layers & scene::layer_bit(index) != 0);

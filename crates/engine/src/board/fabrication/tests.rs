@@ -1164,7 +1164,9 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
     let mut pending_function = None;
     let mut object = ReadObject::default();
     let copper = parts[0] == "Copper";
+    let soldermask = parts[0] == "Soldermask";
     let outer = copper && matches!(parts[2], "Top" | "Bot");
+    let allows_pour = |function: &str| function == "Conductor" || (soldermask && function == "Material");
     while let Some(line) = lines.next() {
         if pending_function.is_some() && !line.starts_with("%ADD") && line != "G36*" {
             return Err("aperture function outside definition or region");
@@ -1289,19 +1291,23 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
             if mode != "G01*" {
                 return Err("region leaves circular mode");
             }
-            if function == "Conductor" {
+            if function == "Conductor" || (soldermask && function == "Material") {
                 read.pours.push(
                     contours
                         .iter()
                         .map(|points| points.windows(2).map(|pair| ReadSegment { from: pair[0].0, to: pair[1].0, arc: pair[1].1 }).collect())
                         .collect(),
                 );
-            } else {
-                let [points] = contours.as_slice() else { return Err("invalid region operation") };
-                if points.len() < 4 || points.iter().any(|point| point.1.is_some()) {
-                    return Err("region contour not closed");
+            }
+            if function != "Conductor" {
+                if let [points] = contours.as_slice()
+                    && points.len() >= 4
+                    && points.iter().all(|point| point.1.is_none())
+                {
+                    read.regions.push(points.iter().map(|point| point.0).collect());
+                } else if !(soldermask && function == "Material") {
+                    return Err(if contours.len() != 1 { "invalid region operation" } else { "region contour not closed" });
                 }
-                read.regions.push(points.iter().map(|point| point.0).collect());
             }
             if lines.next() != Some("%TD.AperFunction*%") {
                 return Err("region function not cleared");
@@ -1312,7 +1318,7 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
             }
             multi_quadrant = true;
         } else if matches!(line, "G01*" | "G02*" | "G03*") {
-            if line != "G01*" && (!multi_quadrant || region.as_ref().is_some_and(|(function, _)| *function != "Conductor")) {
+            if line != "G01*" && (!multi_quadrant || region.as_ref().is_some_and(|(function, _)| !allows_pour(function))) {
                 return Err("unsupported circular mode");
             }
             mode = if line == "G01*" {
@@ -1338,7 +1344,7 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
             }
             if let Some((function, contours)) = region.as_mut() {
                 match operation {
-                    "02*" if contours.is_empty() || *function == "Conductor" => contours.push(vec![(point, None)]),
+                    "02*" if contours.is_empty() || allows_pour(function) => contours.push(vec![(point, None)]),
                     "01*" if !contours.is_empty() => {
                         let start: Point = position.ok_or("draw without position")?;
                         let arc = offset.map(|(i, j)| (Point { x_nm: start.x_nm + i, y_nm: start.y_nm + j }, mode == "G02*"));

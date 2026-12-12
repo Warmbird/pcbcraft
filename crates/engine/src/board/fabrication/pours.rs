@@ -204,9 +204,11 @@ struct Piece {
     arc: Option<([f64; 2], f64, bool)>,
 }
 
-/// One filled island of one zone: its net and one closed contour for each of its regions.
+/// One filled island of one zone: its net, whether it opens the outer solder mask, and one closed
+/// contour for each of its regions.
 pub(super) struct Pour {
     net: Uuid,
+    mask_opening: bool,
     pub(super) contours: Vec<Vec<Segment>>,
 }
 
@@ -255,6 +257,8 @@ impl Pours {
         let cut_outs = cut_outs(view)?;
         let mut pours = Self::default();
         for zone in &fill.zones {
+            let authored = view.zones().iter().find(|authored| authored.id == zone.id);
+            let mask_opening = authored.is_some_and(|authored| authored.options.mask_opening);
             let refuse = |refusal: PourRefusal| {
                 format!(
                     "Cannot write the {} (zone {}) to Gerber at {} in board coordinates: {} No fabrication files were generated.",
@@ -279,11 +283,10 @@ impl Pours {
                     }
                 }
                 let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(|mut refusal| {
-                    let authored = view.zones().iter().find(|authored| authored.id == zone.id);
                     refusal.reason += authored.map_or("", |authored| min_width_advice(authored.options.min_width_nm));
                     refuse(refusal)
                 })?;
-                pours.layers.entry(zone.layer).or_default().push(Pour { net: zone.net, contours });
+                pours.layers.entry(zone.layer).or_default().push(Pour { net: zone.net, mask_opening, contours });
             }
         }
         Ok(pours)
@@ -293,6 +296,15 @@ impl Pours {
     pub(super) fn write(&self, gerber: &mut Gerber, layer: Uuid, nets: &RoutedNets) {
         for pour in self.layers.get(&layer).into_iter().flatten() {
             gerber.object(nets.zone(pour.net), |gerber| region(&mut gerber.body, &pour.contours, ApertureFunction::Conductor));
+        }
+    }
+
+    /// Write the solder mask opening regions for pours on `layer` whose zone opens the mask.
+    /// Negative-polarity solder mask files carry no copper net attributes; each opening is a
+    /// dark `Material` region matching the copper pour's exact contours.
+    pub(super) fn write_mask(&self, gerber: &mut Gerber, layer: Uuid) {
+        for pour in self.layers.get(&layer).into_iter().flatten().filter(|pour| pour.mask_opening) {
+            region(&mut gerber.body, &pour.contours, ApertureFunction::Material);
         }
     }
 }

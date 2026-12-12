@@ -45,10 +45,24 @@ selected tracks translate once; unselected track ends on moved pads follow the
 existing footprint movement policy.
 
 With a zone selected, **Properties** edits its net, copper layers, priority,
-clearance override, thermal gap, spoke width, connection style and
-[island removal](#island-removal). Lengths use the selected display units and accept explicit unit suffixes.
+clearance override, thermal gap, spoke width, connection style,
+[island removal](#island-removal) and **Solder mask opening**. Lengths use the selected display units and accept explicit unit suffixes.
 Island area is shown in mm². Each committed change is one undoable transaction;
 the resulting fill is recalculated from the new saved intent.
+
+### Solder mask opening
+
+Check **Solder mask opening** in zone Properties (or set `options.mask_opening: true`
+through `pcb.add_zone` / `pcb.set_zone`) to expose the zone's poured copper on outer
+copper layers (for example for a chassis bond or shield-can contact). The opening
+matches the zone's current filled copper — including clearance cutouts around other-net
+tracks, pads and vias — and updates automatically whenever the pour refills. Turning
+the option off removes the opening from the solder mask layer in one undo step, and
+pads and holes inside the pour stay connected. Fabrication outputs write the opening
+as dark `Material` regions on `Mask_Top` or `Mask_Bottom`, DRC includes it in
+silkscreen-clearance and solder-mask-sliver checks, and 2D/3D board views display it.
+Inner copper layers have no solder mask and produce no opening; enabling the option on
+an inner-only zone shows a non-blocking warning in Properties and `pcb.inspect_zone_fill`.
 
 ### Several copper layers
 

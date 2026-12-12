@@ -131,6 +131,16 @@ pub(super) fn properties(
     changed |= layers_changed;
     let mut options = zone.options.clone();
     edit_options(ui, &mut options, &handle, unit, (revision, false));
+    if options.mask_opening {
+        let preview = Zone { options: options.clone(), ..zone.clone() };
+        for warning in preview
+            .warnings(view.setup())
+            .into_iter()
+            .filter(|warning| *warning == pcbcraft_engine::board::zones::SettingWarning::MaskOpeningWithoutOuterLayer)
+        {
+            controls::warning(ui, &format!("{handle}:mask_opening_warning"), warning.message());
+        }
+    }
     changed |= options != zone.options;
     changed.then(|| {
         let mut params = json!({"zone":zone.id,"layers":layers,"options":options});
@@ -253,6 +263,8 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
         pending |= waiting;
     }
     pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
+    let mask_opening = controls::checkbox(ui, &mut options.mask_opening, "Solder mask opening");
+    automation::publish(ui, &mask_opening, format!("{handle}:mask_opening"));
     // Valid but probably unintended settings, such as a width that removes every spoke.
     for warning in options.warnings() {
         controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
