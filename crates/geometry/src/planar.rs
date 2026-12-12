@@ -782,7 +782,7 @@ impl Regions {
             })
         };
         primary.or_else(|error| {
-            if error.code() != ErrorCode::OperationFailed || self.assembled || segments > 1_024 {
+            if error.code() != ErrorCode::OperationFailed || segments > 1_024 {
                 return Err(error);
             }
             guard("planar line-arc offset", || material_offset::offset(self, distance_nm)).map_err(|_| error)
