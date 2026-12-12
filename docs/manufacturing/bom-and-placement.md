@@ -223,11 +223,13 @@ choice, and refuse that variant's export until cleared. The Variants table lists
 apart from removed parts' choices, because **Clear removed parts** clears choices only;
 clear them with `project.set_variant_overrides` and `project.set_variant_substitution`
 (`null`). A request that only clears overrides always succeeds, even while the part's
-substitute no longer fits it. This version cannot save
-them yet: saving a project whose variants hold overrides or substitutions is
-refused, naming the variant, until they are cleared. Desktop recovery keeps recording
-your other edits while a variant holds them; it cannot keep the overrides and
-substitutions themselves, and says which variants it leaves them out of.
+substitute no longer fits it.
+
+Save keeps a variant's overrides and substitutions in its variant document, and
+stores each substitute's pinned library records (part, symbol, footprints, category,
+manufacturer record and any pinned 3D model record) in the project, as it does for
+the parts placed in the design. A reopened project lists and exports the variant
+without the source library. Desktop recovery keeps them the same way.
 
 ## When the export is refused
 

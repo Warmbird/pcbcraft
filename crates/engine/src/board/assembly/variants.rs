@@ -25,7 +25,7 @@
 use crate::{
     CommandError, Project, Session,
     board::assignment::Assignment,
-    part_instances::{Selection, fields::typed_override, library_fields},
+    part_instances::{Record, Selection, fields::typed_override, library_fields},
     schematic::{
         ElectricalType, PartInstance, PinDefinition,
         fields::{Field, STANDARD},
@@ -68,8 +68,11 @@ pub const NOT_VERIFIED: &str = "not verified";
 pub(crate) const SUBSTITUTION_COLUMNS: [&str; 2] = ["Substitution", "Electrical suitability"];
 /// Component fields a variant may never override.
 const BASE_ONLY: [&str; 2] = ["reference", "footprint"];
-/// The native document format of one variant.
+/// The native document format of a variant with fitted choices only.
 pub(crate) const FORMAT: &str = "pcbcraft-variant/1";
+/// The native document format of a variant that also holds field overrides or substitutions,
+/// the newest this version reads.
+pub(crate) const ENTRIES_FORMAT: &str = "pcbcraft-variant/2";
 
 /// One named variant of the project.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,9 +131,9 @@ impl Variant {
             .unwrap_or(0)
     }
 
-    /// Whether the variant holds overrides or substitutions, which the native document cannot
-    /// store yet.
-    pub fn has_unsaved_entries(&self) -> bool {
+    /// Whether the variant holds overrides or substitutions, which its native document stores
+    /// in [`ENTRIES_FORMAT`].
+    fn has_entries(&self) -> bool {
         !self.overrides.is_empty() || !self.substitutions.is_empty()
     }
 
@@ -157,28 +160,58 @@ impl Variant {
     }
 
     /// The native document: the header, then one choice per line in component order, so a
-    /// changed choice changes one line. Overrides and substitutions have no native storage yet,
-    /// so a variant holding them is refused rather than saved without them.
+    /// changed choice changes one line. A variant with overrides or substitutions is written in
+    /// [`ENTRIES_FORMAT`], which adds one line per part's overrides and one per substitution (the
+    /// substitute's part record: its pinned library part, package, manufacturer record and
+    /// requirements; the records themselves are stored under `library/` by the project writer).
+    /// A variant with neither keeps [`FORMAT`] and its bytes.
     pub(crate) fn encode(&self) -> Result<Vec<u8>, String> {
-        if self.has_unsaved_entries() {
-            return Err(format!(
-                "Variant {} has field overrides or substituted parts, which this version cannot save yet. Clear them with {SET_VARIANT_OVERRIDES} and {SET_VARIANT_SUBSTITUTION} (null) to save the project.",
-                self.name
-            ));
-        }
         let text = |value: &str| serde_json::to_string(value).map_err(|error| error.to_string());
-        let mut bytes =
-            format!("{{\n  \"format\": \"{FORMAT}\",\n  \"id\": \"{}\",\n  \"name\": {},\n  \"population\": [", self.id, text(&self.name)?);
-        for (index, (ordinal, fitted)) in self.population.iter().enumerate() {
-            let comma = if index == 0 { "" } else { "," };
-            bytes.push_str(&format!("{comma}\n    {{\"component\": \"{}\", \"fitted\": {fitted}}}", component_id(*ordinal)));
+        let format = if self.has_entries() { ENTRIES_FORMAT } else { FORMAT };
+        let mut bytes = format!("{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n  \"population\": [", self.id, text(&self.name)?);
+        let lines = |bytes: &mut String, lines: Vec<String>| {
+            for (index, line) in lines.iter().enumerate() {
+                bytes.push_str(if index == 0 { "\n    " } else { ",\n    " });
+                bytes.push_str(line);
+            }
+            bytes.push_str(if lines.is_empty() { "]" } else { "\n  ]" });
+        };
+        let choices = self
+            .population
+            .iter()
+            .map(|(ordinal, fitted)| format!("{{\"component\": \"{}\", \"fitted\": {fitted}}}", component_id(*ordinal)))
+            .collect();
+        lines(&mut bytes, choices);
+        if self.has_entries() {
+            let overrides = self
+                .overrides
+                .iter()
+                .map(|(ordinal, fields)| {
+                    let fields = serde_json::to_string(fields.as_ref()).map_err(|error| error.to_string())?;
+                    Ok(format!("{{\"component\": \"{}\", \"fields\": {fields}}}", component_id(*ordinal)))
+                })
+                .collect::<Result<_, String>>()?;
+            bytes.push_str(",\n  \"overrides\": [");
+            lines(&mut bytes, overrides);
+            let substitutions = self
+                .substitutions
+                .iter()
+                .map(|(ordinal, substitute)| {
+                    let part = serde_json::to_string(&substitute.record()).map_err(|error| error.to_string())?;
+                    Ok(format!("{{\"component\": \"{}\", \"part\": {part}}}", component_id(*ordinal)))
+                })
+                .collect::<Result<_, String>>()?;
+            bytes.push_str(",\n  \"substitutions\": [");
+            lines(&mut bytes, substitutions);
         }
-        bytes.push_str(if self.population.is_empty() { "]\n}\n" } else { "\n  ]\n}\n" });
+        bytes.push_str("\n}\n");
         Ok(bytes.into_bytes())
     }
 
-    /// Read a native document, checking its tag, name and choices; identity checks are the caller's.
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
+    /// Read a native document, checking its tag, name, choices and overrides; identity checks
+    /// are the caller's. Substitutions are returned as part records by component ordinal, for
+    /// the caller to resolve against the project's pinned library records.
+    pub(crate) fn decode(bytes: &[u8]) -> Result<(Self, Vec<(u64, Record)>), String> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Choice {
@@ -187,28 +220,72 @@ impl Variant {
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
+        struct Overrides {
+            component: String,
+            #[serde(deserialize_with = "crate::library::parts::unique_map")]
+            fields: BTreeMap<String, String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Substitution {
+            component: String,
+            part: Record,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Document {
             format: String,
             id: Uuid,
             name: String,
             population: Vec<Choice>,
+            overrides: Option<Vec<Overrides>>,
+            substitutions: Option<Vec<Substitution>>,
         }
         let document: Document = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-        if document.format != FORMAT {
-            return Err(format!("unsupported variant format {}; this version reads {FORMAT}", document.format));
-        }
+        let (overrides, substitutions) = match (document.format.as_str(), document.overrides, document.substitutions) {
+            (FORMAT, None, None) => (Vec::new(), Vec::new()),
+            (FORMAT, ..) => return Err(format!("overrides and substitutions require {ENTRIES_FORMAT}")),
+            (ENTRIES_FORMAT, Some(overrides), Some(substitutions)) if !overrides.is_empty() || !substitutions.is_empty() => {
+                (overrides, substitutions)
+            }
+            (ENTRIES_FORMAT, ..) => {
+                return Err(format!("{ENTRIES_FORMAT} requires overrides and substitutions, at least one of them nonempty"));
+            }
+            (format, ..) => return Err(format!("unsupported variant format {format}; this version reads {FORMAT} and {ENTRIES_FORMAT}")),
+        };
         if document.id.is_nil() {
             return Err("a variant needs a non-nil id".into());
         }
         check_name(&document.name)?;
+        let component = |id: &str| ordinal(id).ok_or_else(|| format!("{id}: not a component ID"));
         let mut population = BTreeMap::new();
         for choice in document.population {
-            let ordinal = ordinal(&choice.component).ok_or_else(|| format!("{}: not a component ID", choice.component))?;
-            if population.insert(ordinal, choice.fitted).is_some() {
+            if population.insert(component(&choice.component)?, choice.fitted).is_some() {
                 return Err(format!("{}: listed twice", choice.component));
             }
         }
-        Ok(Self { id: document.id, name: document.name, population, ..Self::default() })
+        let mut variant = Self { id: document.id, name: document.name, population, ..Self::default() };
+        for entry in overrides {
+            let ordinal = component(&entry.component)?;
+            if entry.fields.is_empty() || entry.fields.len() > MAX_OVERRIDES {
+                return Err(format!("{}: overrides 1 to {MAX_OVERRIDES} fields", entry.component));
+            }
+            if let Some(key) = entry.fields.keys().find(|key| key.is_empty() || BASE_ONLY.contains(&key.as_str())) {
+                return Err(format!("{}: `{key}` cannot be overridden in a variant", entry.component));
+            }
+            if variant.overrides.insert(ordinal, Arc::new(entry.fields)).is_some() {
+                return Err(format!("{}: overrides listed twice", entry.component));
+            }
+        }
+        let mut records = Vec::with_capacity(substitutions.len());
+        for entry in substitutions {
+            let ordinal = component(&entry.component)?;
+            if records.last().is_some_and(|(last, _)| *last >= ordinal) {
+                return Err(format!("{}: substitutions are listed once each, in component order", entry.component));
+            }
+            records.push((ordinal, entry.part));
+        }
+        Ok((variant, records))
     }
 }
 

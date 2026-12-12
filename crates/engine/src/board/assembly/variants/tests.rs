@@ -315,13 +315,31 @@ fn inconsistent_variant_storage_is_refused() {
     // A variant document from a newer release is named as newer, even with fields this one lacks.
     let mut newer = saved.clone();
     let mut value: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    value["format"] = json!("pcbcraft-variant/2");
+    value["format"] = json!("pcbcraft-variant/3");
     value["field_from_the_future"] = json!(true);
     newer.insert(path.clone(), serde_json::to_vec(&value).unwrap());
     assert_eq!(
         decode_documents(&newer).unwrap_err(),
-        format!("{path}: saved by a newer PCBCraft in format pcbcraft-variant/2; this version reads formats up to pcbcraft-variant/1.")
+        format!("{path}: saved by a newer PCBCraft in format pcbcraft-variant/3; this version reads formats up to pcbcraft-variant/2.")
     );
+
+    // Overrides need pcbcraft-variant/2, and /2 needs at least one override or substitution.
+    let mut value: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    value["overrides"] = json!([{"component": "component-1", "fields": {"description": "x"}}]);
+    value["substitutions"] = json!([]);
+    let mut early = saved.clone();
+    early.insert(path.clone(), serde_json::to_vec(&value).unwrap());
+    assert!(decode_documents(&early).unwrap_err().contains("require pcbcraft-variant/2"));
+    value["format"] = json!("pcbcraft-variant/2");
+    value["overrides"] = json!([]);
+    let mut empty = saved.clone();
+    empty.insert(path.clone(), serde_json::to_vec(&value).unwrap());
+    assert!(decode_documents(&empty).unwrap_err().contains("at least one of them nonempty"));
+    // A stored override of a Base-only field is refused, as the command refuses it.
+    value["overrides"] = json!([{"component": "component-1", "fields": {"reference": "R9"}}]);
+    let mut reference = saved.clone();
+    reference.insert(path.clone(), serde_json::to_vec(&value).unwrap());
+    assert!(decode_documents(&reference).unwrap_err().contains("`reference` cannot be overridden"));
 }
 
 /// Variant commands are listed for discovery with their parameters.
@@ -467,23 +485,53 @@ fn a_deleted_part_leaves_a_stale_override() {
     assert_eq!(inspect(&mut f.s)[0]["stale"], json!([]));
 }
 
-/// Saving a project whose variant holds overrides is refused with a clear error rather than
-/// dropping them, while other edits stay possible; clearing them makes it save again.
+/// A variant's field overrides, also a stale one, are saved in its native document
+/// (pcbcraft-variant/2), one line per part, and reopen from the folder documents and the packed
+/// archive to the same variant, BOM and assembly export; an unchanged save keeps every byte.
+/// Clearing them returns the variant to pcbcraft-variant/1 and the earlier bytes.
 #[test]
-fn saving_unsaved_variant_entries_is_refused() {
+fn variant_overrides_save_and_reopen() {
     let mut f = valued();
-    let r1_symbol = f.symbols[2].clone();
-    let r1 = component_of(&f.s, &r1_symbol);
+    let [_, _, r1, r2, _] = f.symbols.clone().map(|symbol| component_of(&f.s, &symbol));
+    let r3_symbol = f.symbols[4].clone();
+    let r3 = component_of(&f.s, &r3_symbol);
     create(&mut f.s, LITE, "Lite");
+    let plain = encode_documents(f.s.snapshot().unwrap()).unwrap();
+    set_overrides(&mut f.s, LITE, json!({r1.clone(): {"value": "4k7"}, r2.clone(): {"value": "4k7", "description": "Lite build"}}));
+    set_overrides(&mut f.s, LITE, json!({r3.clone(): {"manufacturer": "Yageo"}}));
+    populate(&mut f.s, LITE, json!({r2.clone(): false}));
+    apply(&mut f.s, DELETE_SYMBOL, json!({"symbol":r3_symbol}));
+    apply(&mut f.s, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
     let saved = encode_documents(f.s.snapshot().unwrap()).unwrap();
-    set_overrides(&mut f.s, LITE, json!({r1.clone(): {"value": "4k7"}}));
-    let error = encode_documents(f.s.snapshot().unwrap()).unwrap_err();
-    assert!(error.contains("Lite") && error.contains("cannot save yet") && error.contains(SET_VARIANT_OVERRIDES), "{error}");
-    assert!(encode_packed(f.s.snapshot().unwrap()).is_err());
-    apply(&mut f.s, SET_SYMBOL_FIELDS, json!({"symbol":r1_symbol,"value":"22k"}));
-    apply(&mut f.s, SET_SYMBOL_FIELDS, json!({"symbol":r1_symbol,"value":"10k"}));
-    set_overrides(&mut f.s, LITE, json!({r1.clone(): null}));
-    assert_eq!(encode_documents(f.s.snapshot().unwrap()).unwrap(), saved);
+    let path = format!("variants/{LITE}.json");
+    let document = String::from_utf8(saved[&path].clone()).unwrap();
+    assert!(document.contains("\"pcbcraft-variant/2\""), "{document}");
+    assert!(document.contains(&format!("{{\"component\": \"{r1}\", \"fields\": {{\"value\":\"4k7\"}}}}")), "{document}");
+    assert!(document.contains(&format!("{{\"component\": \"{r3}\", \"fields\": {{\"manufacturer\":\"Yageo\"}}}}")), "{document}");
+    assert!(document.contains("\"substitutions\": []"), "{document}");
+
+    let listed = inspect(&mut f.s);
+    assert_eq!(listed[0]["stale"], json!([r3]), "the stale override is kept: {listed}");
+    let packed = encode_packed(f.s.snapshot().unwrap()).unwrap();
+    for project in [decode_documents(&saved).unwrap(), decode_packed(&packed).unwrap().project] {
+        let mut reopened = Session::default();
+        reopened.open_snapshot(project);
+        assert_eq!(inspect(&mut reopened), listed);
+        assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved, "an unchanged save keeps every byte");
+        // The stale override still refuses the export until it is cleared, then it exports.
+        assert!(export(&mut reopened, json!(LITE)).unwrap_err().to_string().contains(&r3));
+        set_overrides(&mut reopened, LITE, json!({r3.clone(): null}));
+        let lite = export(&mut reopened, json!(LITE)).unwrap();
+        let bom = lines(&file(&lite, "-BOM.csv")).into_iter().map(str::to_owned).collect::<Vec<_>>();
+        assert!(bom.contains(&format!("R1,4k7,{R0402},,,,,,{r1},1")), "{bom:?}");
+        assert!(bom.contains(&format!("R2,4k7,{R0402},,,,Lite build,DNP,{r2},1")), "{bom:?}");
+    }
+
+    set_overrides(&mut f.s, LITE, json!({r1.clone(): null, r2.clone(): null, r3.clone(): null}));
+    populate(&mut f.s, LITE, json!({r2.clone(): null}));
+    let cleared = encode_documents(f.s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&cleared[&path]).contains("\"pcbcraft-variant/1\""));
+    assert_eq!(cleared[&path], plain[&path]);
 }
 
 /// A dry run checks and previews an override or substitution edit without publishing it.
@@ -507,9 +555,9 @@ fn a_dry_run_changes_nothing() {
     assert_eq!(f.s.execute(SET_VARIANT_OVERRIDES, &stale).unwrap_err(), CommandError::StaleRevision { current: revision });
 }
 
-/// Edits and fills that are not a save keep working while a variant holds overrides: a footprint
-/// assignment under an accepted baseline, its reviewed update (preview and apply), a group
-/// placement and the browser pour fill worker. Only the save refuses them, and the override is kept throughout.
+/// Edits and fills keep working while a variant holds overrides: a footprint assignment under
+/// an accepted baseline, its reviewed update (preview and apply), a group placement and the
+/// browser pour fill worker. The override is kept throughout and saved with the project.
 #[test]
 fn edits_and_fills_keep_working_while_a_variant_holds_overrides() {
     use crate::board::{
@@ -524,7 +572,7 @@ fn edits_and_fills_keep_working_while_a_variant_holds_overrides() {
     let first = s.project().unwrap().components().next().unwrap().id();
     create(&mut s, LITE, "Lite");
     set_overrides(&mut s, LITE, json!({first.clone(): {"description": "Lite build"}}));
-    assert!(encode_documents(s.snapshot().unwrap()).unwrap_err().contains("cannot save yet"));
+    assert!(encode_documents(s.snapshot().unwrap()).is_ok());
     apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":40_000_000}));
     let component = format!("component-{}", s.project().unwrap().symbols.last().unwrap().component);
     let footprint = definition::basic_components("resistor-0402").unwrap();
@@ -543,7 +591,8 @@ fn edits_and_fills_keep_working_while_a_variant_holds_overrides() {
     let response = fill::worker::execute(&request);
     assert!(job.accept_worker_response(&response).unwrap().is_some());
     assert_eq!(inspect(&mut s)[0]["overrides"][0]["fields"]["description"], "Lite build");
-    assert!(encode_documents(s.snapshot().unwrap()).is_err(), "the save still refuses the override");
+    let saved = decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    assert_eq!(saved.assembly_variants()[0].overrides, s.project().unwrap().assembly_variants()[0].overrides, "the save keeps the override");
 }
 
 /// Native parts for substitution: the demo resistor (Base), a manufacturer alternative of it,
@@ -938,8 +987,7 @@ mod substitution {
     }
 
     /// A value override is checked with the same typed check as a Base edit of the part and is
-    /// refused with the same error; a valid one is stored in its canonical form. Saving a
-    /// project with a substitution is refused until it is cleared.
+    /// refused with the same error; a valid one is stored in its canonical form.
     #[test]
     fn typed_value_overrides_are_checked_like_a_base_edit() {
         let (mut s, component) = fixture();
@@ -965,12 +1013,62 @@ mod substitution {
         assert_eq!(rows(&mut s)[0]["Value"], "1 kΩ");
         assert!(s.project().unwrap().components().all(|part| part.value() != stored), "Base keeps its value");
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): null}}));
-        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
-        substitute(&mut s, &component, alternative).unwrap();
-        let error = encode_documents(s.snapshot().unwrap()).unwrap_err();
-        assert!(error.contains("cannot save yet") && error.contains(SET_VARIANT_SUBSTITUTION), "{error}");
+    }
+
+    /// A project whose variant holds field overrides (a typed value and a component field) and
+    /// a substitution by another pinned library part saves natively: the variant document lists
+    /// both, and the substitute's part record is stored with the project. The folder documents
+    /// and the packed archive reopen in a session without the source library to the same
+    /// variant, mapping verdict, BOM rows and assembly export; an unchanged save keeps every
+    /// byte. A project missing the substitute's part record is refused, naming it.
+    #[test]
+    fn overrides_and_a_pinned_substitution_save_and_reopen_without_the_source_library() {
+        let (mut s, component) = fixture();
+        route(&mut s);
+        apply(
+            &mut s,
+            SET_VARIANT_OVERRIDES,
+            json!({"variant":LITE,"overrides":{component.clone(): {"value": "1 kOhm", "description": "Lite build"}}}),
+        );
+        let other = request(&s, "resistor-alt", None);
+        substitute(&mut s, &component, other).unwrap();
+        let listed = inspect(&mut s);
+        assert_eq!(listed[0]["substitutions"][0]["part"]["id"], "resistor-alt", "{listed}");
+        assert_eq!(listed[0]["substitutions"][0]["mapping"], "mapping-compatible");
+        let bom = rows(&mut s);
+        assert_eq!((bom[0]["Value"].as_str(), bom[0]["Description"].as_str()), ("1 kΩ", "Lite build"), "{bom:?}");
+        let assembly = export(&mut s, json!(LITE)).unwrap();
+
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let path = format!("variants/{LITE}.json");
+        let document = String::from_utf8(saved[&path].clone()).unwrap();
+        assert!(document.contains("\"pcbcraft-variant/2\"") && document.contains("\"resistor-alt\""), "{document}");
+        assert!(document.contains("\"description\":\"Lite build\""), "{document}");
+        let record = "library/parts/parts-demo/resistor-alt.r1.json";
+        assert!(saved.contains_key(record), "{:?}", saved.keys().collect::<Vec<_>>());
+
+        let packed = encode_packed(s.snapshot().unwrap()).unwrap();
+        for project in [decode_documents(&saved).unwrap(), decode_packed(&packed).unwrap().project] {
+            let mut reopened = Session::default();
+            let reference = Reference { library: "parts-demo".into(), id: "resistor-alt".into(), revision: 1 };
+            assert!(reopened.libraries.resolve_part(&reference).is_err(), "the source library is not loaded");
+            reopened.open_snapshot(project);
+            assert_eq!(inspect(&mut reopened), listed);
+            assert_eq!(rows(&mut reopened), bom);
+            assert_eq!(export(&mut reopened, json!(LITE)).unwrap()["files"], assembly["files"]);
+            assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved, "an unchanged save keeps every byte");
+        }
+
+        let mut missing = saved.clone();
+        missing.remove(record);
+        let error = decode_documents(&missing).unwrap_err();
+        assert!(error.contains(&path) && error.contains(record), "{error}");
+
+        // Clearing the substitution and the overrides drops the substitute's record from the save.
         substitute(&mut s, &component, Value::Null).unwrap();
-        assert!(encode_documents(s.snapshot().unwrap()).is_ok());
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): null}}));
+        let cleared = encode_documents(s.snapshot().unwrap()).unwrap();
+        assert!(!cleared.contains_key(record) && String::from_utf8_lossy(&cleared[&path]).contains("\"pcbcraft-variant/1\""));
     }
 
     /// A value override checked against a substitute is checked again against the Base part

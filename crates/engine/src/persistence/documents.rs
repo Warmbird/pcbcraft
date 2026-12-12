@@ -307,6 +307,12 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
 /// Whether any placed part in the project pins a 3D model record.
 fn has_pinned_models(project: &Project) -> bool {
     project.components.values().any(|component| component.part.as_ref().is_some_and(|part| !part.resolved.models.is_empty()))
+        || substitutes_pin_models(project)
+}
+
+/// Whether a variant substitute pins a 3D model record, which the project stores with it.
+fn substitutes_pin_models(project: &Project) -> bool {
+    project.assembly_variants().iter().any(|variant| variant.substitutions.values().any(|substitute| !substitute.resolved.models.is_empty()))
 }
 
 /// Select the entry-point writer generation from pre-scanned facts: project/70 when any placed
@@ -1045,14 +1051,17 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         used.insert(LIFECYCLE_PATH.to_owned());
     }
     let mut assembly_variants = Vec::with_capacity(variant_ids.len());
+    // Substitutes by variant index, resolved once the pinned library records are read.
+    let mut substitute_records = Vec::new();
     for id in variant_ids {
         let path = variant_path(id);
         let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing assembly variant document"))?;
-        refuse_newer_tag(&path, bytes, crate::board::assembly::variants::FORMAT)?;
-        let variant = crate::board::assembly::variants::Variant::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
+        refuse_newer_tag(&path, bytes, crate::board::assembly::variants::ENTRIES_FORMAT)?;
+        let (variant, records) = crate::board::assembly::variants::Variant::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
         if variant.id != id {
             return Err(format!("{path}: variant identity does not match {ENTRY_POINT}"));
         }
+        substitute_records.extend(records.into_iter().map(|(ordinal, record)| (assembly_variants.len(), ordinal, record)));
         assembly_variants.push(variant);
         used.insert(path);
     }
@@ -2205,6 +2214,35 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             selections.insert(component.id, reader.selection(record, symbol, documents, &mut used)?);
         }
     }
+    // A variant's substitute pins its own library records, shared with any component that pins
+    // the same ones; its symbol need not be one a component uses.
+    for (index, ordinal, record) in substitute_records {
+        let variant = &mut assembly_variants[index];
+        let path = variant_path(variant.id);
+        let fail = |error: String| format!("{path}: substitution of component-{ordinal}: {error}");
+        let symbol = crate::part_instances::storage::part_symbol(documents, &record.definition).map_err(fail)?;
+        let key = (symbol.library.clone(), symbol.id.clone(), symbol.revision);
+        let symbol = match symbol_copies.get(&key) {
+            Some(symbol) => Arc::clone(symbol),
+            None => {
+                let symbol_path = format!("library/symbols/{}/{}.r{}.json", key.0, key.1, key.2);
+                if !is_document_path(&symbol_path) {
+                    return Err(fail("invalid symbol identity".into()));
+                }
+                let value: serde_json::Value = parse(documents, &symbol_path)?;
+                refuse_newer_format(&symbol_path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V9)?;
+                let definition = crate::library::read_saved_copy(value).map_err(|error| format!("{symbol_path}: {error}"))?;
+                if (definition.library.as_str(), definition.id.as_str(), definition.revision()) != (key.0.as_str(), key.1.as_str(), key.2) {
+                    return Err(format!("{symbol_path}: saved symbol identity does not match its file name"));
+                }
+                used.insert(symbol_path);
+                symbol_copies.insert(key, Arc::clone(&definition));
+                definition
+            }
+        };
+        let selection = reader.selection(record, symbol, documents, &mut used).map_err(fail)?;
+        variant.substitutions.insert(ordinal, selection);
+    }
     if (!class_format && !parameter_format && !superset_format && no_connect_format != (marker_count != 0))
         || marker_count > crate::no_connect::MAX_MARKERS
     {
@@ -2705,7 +2743,7 @@ impl PairDocumentProbe {
     pub(crate) fn new(project: Arc<Project>, row_bytes: usize) -> Self {
         let home = project.instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
         let has_pairs = project.net_registry.has_pairs();
-        let mut encoder = DocumentsEncoder::new(super::without_unsaved_variant_entries(project));
+        let mut encoder = DocumentsEncoder::new(project);
         encoder.pair_capacity_only = true;
         Self { home, has_pairs, row_bytes, encoder, finished: None }
     }
@@ -2828,6 +2866,8 @@ pub struct DocumentsEncoder {
     net_record_encoding: crate::nets::RecordEncoding,
     registry_validation: crate::nets::RegistryValidation,
     dependency_encoding: crate::part_instances::storage::DependencyEncoding,
+    /// The last variant substitute whose pinned records are stored (variant index, ordinal).
+    substitute_cursor: Option<(usize, u64)>,
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
@@ -2882,6 +2922,7 @@ impl DocumentsEncoder {
             net_record_encoding: crate::nets::RecordEncoding::default(),
             registry_validation: crate::nets::RegistryValidation::default(),
             dependency_encoding: crate::part_instances::storage::DependencyEncoding::default(),
+            substitute_cursor: None,
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
@@ -3099,6 +3140,7 @@ impl DocumentsEncoder {
                     for variant in p.assembly_variants() {
                         self.documents.insert(variant_path(variant.id), variant.encode()?);
                     }
+                    self.header.has_pinned_models |= substitutes_pin_models(p);
                     let format = project_write_format_for(!p.assembly_variants().is_empty(), self.header.has_pinned_models);
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
@@ -3164,7 +3206,26 @@ impl DocumentsEncoder {
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;
                     write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
-                    if p.part_group_memberships.is_empty() {
+                    self.substitute_cursor = None;
+                    self.phase = VARIANT_SUBSTITUTES;
+                }
+                VARIANT_SUBSTITUTES => {
+                    // One pinned dependency of one variant substitute per step, then its symbol,
+                    // so a reopened project resolves the substitute without its source library.
+                    let p = &self.project;
+                    if let Some((index, ordinal)) = next_substitute(p.assembly_variants(), self.substitute_cursor) {
+                        let selection = &p.assembly_variants()[index].substitutions[&ordinal];
+                        if self.dependency_encoding.step(selection, &mut self.documents)? {
+                            let symbol = selection.resolved.symbol.as_ref().ok_or("substituted part without a pinned symbol during save")?;
+                            collect_definition(
+                                &mut self.definitions,
+                                (symbol.library.clone(), symbol.id.clone(), symbol.revision()),
+                                symbol,
+                                "symbol",
+                            )?;
+                            self.substitute_cursor = Some((index, ordinal));
+                        }
+                    } else if p.part_group_memberships.is_empty() {
                         self.phase = 1;
                     } else {
                         self.membership_catalog_ids = p.part_groups.groups.iter().map(|group| group.id).collect();
@@ -3892,6 +3953,22 @@ const BOARD_RELATIONS: u8 = 43;
 const BOARD_MATCHING_GROUPS: u8 = 44;
 const SHEET_BUSES: u8 = 46;
 const SHEET_BUS_ENTRIES: u8 = 47;
+const VARIANT_SUBSTITUTES: u8 = 48;
+
+/// The first variant substitute after `after` (a variant index and component ordinal), in
+/// variant order and then component order, or the first of all for None.
+fn next_substitute(variants: &[crate::board::assembly::variants::Variant], after: Option<(usize, u64)>) -> Option<(usize, u64)> {
+    let start = after.map_or(0, |(index, _)| index);
+    variants.iter().enumerate().skip(start).find_map(|(index, variant)| {
+        let next = match after {
+            Some((current, ordinal)) if current == index => {
+                variant.substitutions.range((std::ops::Bound::Excluded(ordinal), std::ops::Bound::Unbounded)).next()
+            }
+            _ => variant.substitutions.iter().next(),
+        };
+        next.map(|(ordinal, _)| (index, *ordinal))
+    })
+}
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 

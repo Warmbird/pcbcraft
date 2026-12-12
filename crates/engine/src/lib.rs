@@ -8481,9 +8481,9 @@ impl Session {
             return Ok(json!({"revision":self.revision,"provisional":true,"changes":[]}));
         }
         let before =
-            persistence::encode_work_documents(self.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
+            persistence::encode_documents(self.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
                 .map_err(CommandError::InvalidParams)?;
-        let after = persistence::encode_work_documents(
+        let after = persistence::encode_documents(
             candidate.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?,
         )
         .map_err(CommandError::InvalidParams)?;

@@ -142,10 +142,7 @@ impl PcbApp {
         }
         if let Some(recorder) = &autosave.recorder {
             let fault = recorder.writer.fault();
-            autosave.notice = fault
-                .as_ref()
-                .map(|fault| format!("Unsaved work isn’t being kept for recovery: {}", fault.message))
-                .or_else(|| recorder.writer.unrecorded());
+            autosave.notice = fault.as_ref().map(|fault| format!("Unsaved work isn’t being kept for recovery: {}", fault.message));
             let removed = fault.as_ref().is_some_and(|fault| fault.removed);
             if removed {
                 autosave.retry_at = None;
