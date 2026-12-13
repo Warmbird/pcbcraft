@@ -1749,10 +1749,10 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     let reopened = decode_documents(&layered).unwrap();
     assert_eq!(reopened.board.zones[0].layers, layers);
     assert_eq!(encode_documents(reopened).unwrap(), layered);
-    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–88"));
+    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–89"));
     assert!(
         with_header(&layered, "pcbcraft-board/75")
-            .contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87 or 88")
+            .contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88 or 89")
     );
     set_zone_options(&mut s, limited.clone()).unwrap();
     assert_eq!(format(&save(&s)), "pcbcraft-board/81");

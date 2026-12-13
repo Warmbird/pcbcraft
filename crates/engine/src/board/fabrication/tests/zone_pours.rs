@@ -1251,9 +1251,20 @@ fn zone_mask_opening_matches_fill_tracks_refill_and_undoes() {
     assert!(top_mask_review.marks.iter().any(|mark| matches!(mark, review::Mark::Polygon(_))));
 
     // Mask-only output recipe includes the pour's mask opening and refuses when pours are removed.
+    let board = view(&s).target.board;
     let front_mask_id =
         view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Mask && layer.side == Some(Side::Front)).unwrap().id;
-    let mask_only = json!({"configuration":{"file_stem":"mask-only","units":"mm","gerber_layers":[front_mask_id],"drill":false}});
+    let mask_only = json!({
+        "board": board,
+        "configuration": {
+            "name": "Mask only",
+            "board": board,
+            "units": "mm",
+            "file_stem": "mask-only",
+            "gerber_layers": [front_mask_id],
+            "drill": false,
+        },
+    });
     let mask_only_files = s.export_fabrication(&mask_only).unwrap();
     let mask_only_read = read_gerber(&mask_only_files, TOP_MASK);
     assert_eq!(mask_only_read.pours, top_on.pours);

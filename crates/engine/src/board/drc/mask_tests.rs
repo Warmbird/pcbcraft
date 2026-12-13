@@ -528,6 +528,7 @@ fn zone_mask_opening_drives_silkscreen_and_sliver_drc_on_both_paths() {
         &json!({
             "layer": front_silk,
             "points": [{"x_nm": 4 * MM, "y_nm": 6 * MM}, {"x_nm": 8 * MM, "y_nm": 6 * MM}],
+            "closed": false,
             "stroke_nm": 150_000,
             "expected_revision": s.revision(),
         }),

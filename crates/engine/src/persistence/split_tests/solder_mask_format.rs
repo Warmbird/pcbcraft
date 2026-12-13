@@ -431,7 +431,7 @@ fn zone_mask_opening_round_trips_in_format_89_and_omits_when_off() {
     assert_eq!(reopened.board.rules.as_ref().unwrap().solder_mask.unwrap().min_mask_sliver_nm, Some(100_000));
 
     // Refusals: format 88 rejects mask_opening, format 89 requires one and forbids explicit false.
-    let as_88 = with_board_header(&opened, ZONE_MASK_OPENING_BOARD_FORMAT, MASK_RULE_BOARD_FORMAT);
+    let as_88 = with_board_header(&with_rule, ZONE_MASK_OPENING_BOARD_FORMAT, MASK_RULE_BOARD_FORMAT);
     assert!(decode_documents(&as_88).unwrap_err().contains("mask_opening requires board format"));
     let empty_89 = with_board_header(&plain, CURRENT_BOARD_FORMAT, ZONE_MASK_OPENING_BOARD_FORMAT);
     assert!(decode_documents(&empty_89).unwrap_err().contains("requires a zone with mask_opening"));
