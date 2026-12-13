@@ -692,9 +692,9 @@ entries, driving relations, unconnected-island area limits,
 [reference intent](#reference-intent), exact reviewed lineage and
 [circular-arc drawing edges](#curved-board-drawings) each optional, and it
 requires at least one grouped via. Format 87 also accepts the member, without
-requiring it, when a dimension stores a slanted edge, and so do
-[format 88](#solder-mask-rules) and format 89 (when a board pins a fabrication
-profile). Every other header,
+requiring it, when a dimension stores a slanted edge, and so do format 88 (when
+board rules set a solder mask minimum) and format 89 (when a board pins a
+fabrication profile). Every other header,
 including formats 80, 82, 83, 84 and 85, refuses the member, so a release whose
 newest board format is 85 or lower reports a grouped board as saved by a newer
 release. Boards without a
@@ -996,8 +996,8 @@ lineage included), and
 adds segments on slanted edges: both ends differ in x and in y. It is written
 only when a stored witness is slanted, in any row state, and neither a solder
 mask rule nor a fabrication profile takes precedence, and it requires one.
-[Format 88](#solder-mask-rules) and format 89 accept slanted witnesses without
-requiring one.
+[Format 88](#solder-mask-rules) accepts slanted witnesses without requiring one.
+Format 89 also accepts slanted witnesses without requiring one.
 Every other header refuses a slanted witness. A board whose dimensions use only
 axis edges keeps its earlier header and bytes.
 
@@ -1080,10 +1080,10 @@ stitch groups and drawing arcs included, each optional. A board with a pinned
 fabrication profile uses `pcbcraft-board/89`, which accepts every format 88
 record, solder mask rules, slanted witnesses, via stitch groups and drawing arcs
 included, each optional. The writer picks by feature precedence: a pinned
-fabrication profile first, then a [solder mask rule](#solder-mask-rules), then a
-slanted witness, then via stitch groups, then drawing arcs, then exact lineage,
-then reference intent. Clearing the intent restores the canonical bytes for the
-remaining features.
+fabrication profile first, then a solder mask rule, then a slanted witness,
+then via stitch groups, then drawing arcs, then exact lineage, then reference
+intent. Clearing the intent restores the canonical bytes for the remaining
+features.
 
 ## Document ownership
 
