@@ -70,13 +70,13 @@ pub fn document_limit(path: &str) -> usize {
 }
 /// Adds the required authored Simulation setup document to the native project.
 pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
-/// The project/73 vocabulary with a required differential pair class catalog and no Simulation
-/// setup document; assembly variants, pinned 3D models, simulation source settings, model
-/// storage, and variable electrical names stay optional under this header.
-pub(super) const PAIR_CLASS_PROJECT_FORMAT: &str = "pcbcraft-project/75";
-/// Combines a required differential pair class catalog with a required authored Simulation setup
-/// document; earlier optional project records remain optional under this header.
-pub(super) const PAIR_CLASS_SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/76";
+/// Project/74 (each of its optional records still optional) plus net classes with thermal
+/// settings, which it requires. Written only while a class has them, so earlier readers report a
+/// newer file instead of an unknown class field, and other projects keep their header.
+pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/75";
+/// Project/75 (each of its optional records still optional, including class thermal settings and
+/// `simulation_setup`) plus a required differential pair-class catalog.
+pub(super) const PAIR_CLASS_PROJECT_FORMAT: &str = "pcbcraft-project/76";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -387,15 +387,25 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | STORAGE_PROJECT_FORMAT
                     | VARIABLE_NET_PROJECT_FORMAT
                     | SIMULATION_SETUP_PROJECT_FORMAT
+                    | CLASS_THERMAL_PROJECT_FORMAT
                     | PAIR_CLASS_PROJECT_FORMAT
-                    | PAIR_CLASS_SIMULATION_SETUP_PROJECT_FORMAT
             ) && header.assembly_variants.is_some_and(|ids| !ids.is_empty()))
     })
 }
 
-/// Whether this entry point claims the Simulation setup member of its folder or archive.
+/// Whether this entry point claims the Simulation setup member of its folder or archive:
+/// `pcbcraft-project/74` always does, and `/75` and `/76` do when their `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
-    matches!(document_format(entry).as_deref(), Some(SIMULATION_SETUP_PROJECT_FORMAT | PAIR_CLASS_SIMULATION_SETUP_PROJECT_FORMAT))
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        #[serde(default)]
+        simulation_setup: Option<bool>,
+    }
+    serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
+        header.format == SIMULATION_SETUP_PROJECT_FORMAT
+            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | PAIR_CLASS_PROJECT_FORMAT) && header.simulation_setup == Some(true))
+    })
 }
 
 /// Whether any placed part in the project pins a 3D model record.
@@ -404,6 +414,7 @@ fn has_pinned_models(project: &Project) -> bool {
 }
 
 /// Select the oldest current envelope that represents all authored data.
+#[allow(clippy::too_many_arguments)]
 fn project_write_format_for(
     has_variants: bool,
     has_pinned_models: bool,
@@ -411,12 +422,13 @@ fn project_write_format_for(
     has_model_storage: bool,
     has_variable_names: bool,
     has_simulation_setup: bool,
+    has_class_thermal: bool,
     has_pair_classes: bool,
 ) -> &'static str {
-    if has_pair_classes && has_simulation_setup {
-        PAIR_CLASS_SIMULATION_SETUP_PROJECT_FORMAT
-    } else if has_pair_classes {
+    if has_pair_classes {
         PAIR_CLASS_PROJECT_FORMAT
+    } else if has_class_thermal {
+        CLASS_THERMAL_PROJECT_FORMAT
     } else if has_simulation_setup {
         SIMULATION_SETUP_PROJECT_FORMAT
     } else if has_variable_names {
@@ -453,6 +465,7 @@ fn project_write_format(project: &Project) -> &'static str {
         !project.model_storage.is_default(),
         has_variable_net_names(project),
         !project.simulation_setups.is_empty(),
+        project.net_classes.has_thermal(),
         !project.net_classes.pair_classes.is_empty(),
     )
 }
@@ -547,6 +560,9 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
+    /// Project/75 only: true when the Simulation setup document exists, otherwise omitted.
+    #[serde(default, deserialize_with = "present")]
+    simulation_setup: Option<bool>,
     sheets: Vec<SheetReference>,
     components: Vec<ComponentRecord<'static>>,
 }
@@ -645,8 +661,8 @@ impl ProjectDocument {
             | STORAGE_PROJECT_FORMAT
             | VARIABLE_NET_PROJECT_FORMAT
             | SIMULATION_SETUP_PROJECT_FORMAT
-            | PAIR_CLASS_PROJECT_FORMAT
-            | PAIR_CLASS_SIMULATION_SETUP_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | CLASS_THERMAL_PROJECT_FORMAT
+            | PAIR_CLASS_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -962,15 +978,23 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
     // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
-    // Project/75 adds required differential pair classes without Simulation setups; project/76
-    // requires both differential pair classes and sheet Simulation setups.
-    let pair_class_setup_format = project.format == PAIR_CLASS_SIMULATION_SETUP_PROJECT_FORMAT;
-    let pair_class_format = pair_class_setup_format || project.format == PAIR_CLASS_PROJECT_FORMAT;
-    let variable_format = project.format == VARIABLE_NET_PROJECT_FORMAT;
-    let setup_format = pair_class_setup_format || project.format == SIMULATION_SETUP_PROJECT_FORMAT;
-    let storage_format =
-        project.format == STORAGE_PROJECT_FORMAT || ((variable_format || setup_format || pair_class_format) && project.model_storage.is_some());
-    let simulation_format = pair_class_format || variable_format || setup_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
+    // Project/75 accepts every project/74 record, each of them optional, and requires a class
+    // with thermal settings; its `simulation_setup` field says whether the setup document exists.
+    // Project/76 accepts every project/75 record, each of them optional (including class thermal
+    // settings and `simulation_setup`), and requires a nonempty differential pair-class catalog.
+    let pair_class_format = project.format == PAIR_CLASS_PROJECT_FORMAT;
+    let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
+    let variable_format = pair_class_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
+    let setup_format = match (project.format.as_str(), project.simulation_setup) {
+        (SIMULATION_SETUP_PROJECT_FORMAT, None) | (CLASS_THERMAL_PROJECT_FORMAT | PAIR_CLASS_PROJECT_FORMAT, Some(true)) => true,
+        (CLASS_THERMAL_PROJECT_FORMAT | PAIR_CLASS_PROJECT_FORMAT, Some(false)) => {
+            return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
+        }
+        (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
+        (_, None) => false,
+    };
+    let storage_format = project.format == STORAGE_PROJECT_FORMAT || ((variable_format || setup_format) && project.model_storage.is_some());
+    let simulation_format = variable_format || setup_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
     let simulation_setups = match (setup_format, documents.contains_key(SIMULATION_SETUP_PATH)) {
         (true, true) => {
             let doc: SimulationSetupDocument = parse_versioned(documents, SIMULATION_SETUP_PATH)?;
@@ -982,8 +1006,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             doc.sheets
         }
         (true, false) | (false, true) => {
-            let required = if pair_class_format { PAIR_CLASS_SIMULATION_SETUP_PROJECT_FORMAT } else { SIMULATION_SETUP_PROJECT_FORMAT };
-            return Err(format!("{SIMULATION_SETUP_PATH} and {required} require each other."));
+            return Err(format!(
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT} or {PAIR_CLASS_PROJECT_FORMAT}, require each other."
+            ));
         }
         (false, false) => Default::default(),
     };
@@ -1000,7 +1025,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     if !storage_format && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path)) {
         return Err(format!(
-            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {PAIR_CLASS_PROJECT_FORMAT} or {PAIR_CLASS_SIMULATION_SETUP_PROJECT_FORMAT} with model storage."
+            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {CLASS_THERMAL_PROJECT_FORMAT} or {PAIR_CLASS_PROJECT_FORMAT} with model storage."
         ));
     }
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
@@ -1023,7 +1048,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (false, false, None) => Vec::new(),
         _ => {
             return Err(format!(
-                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT}, {SIMULATION_PROJECT_FORMAT}, {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {PAIR_CLASS_PROJECT_FORMAT} or {PAIR_CLASS_SIMULATION_SETUP_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT}, {SIMULATION_PROJECT_FORMAT}, {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {CLASS_THERMAL_PROJECT_FORMAT} or {PAIR_CLASS_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
             ));
         }
     };
@@ -1162,8 +1187,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     }
     if pair_class_format != net_classes.as_ref().is_some_and(|catalog| !catalog.pair_classes.is_empty()) {
-        let required = if setup_format { PAIR_CLASS_SIMULATION_SETUP_PROJECT_FORMAT } else { PAIR_CLASS_PROJECT_FORMAT };
-        return Err(format!("{ENTRY_POINT}: {required} and a nonempty pair-class catalog require each other."));
+        return Err(format!("{ENTRY_POINT}: {PAIR_CLASS_PROJECT_FORMAT} and a nonempty pair-class catalog require each other."));
     }
     if !no_connect_format && project.components.iter().any(|part| part.no_connects.is_some()) {
         return Err(format!("{ENTRY_POINT}: no_connects are not allowed in {incoming_format}."));
@@ -1412,6 +1436,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let class_intent = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_authored_intent);
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
+    }
+    let has_class_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
+    if (class_thermal_format && !has_class_thermal) || (!class_thermal_format && !pair_class_format && has_class_thermal) {
+        return Err(format!("Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, and that format requires them."));
     }
     let has_numbers = stored_registry.is_some_and(crate::nets::Registry::has_generated_numbers);
     if !supports_part_groups {
@@ -2944,7 +2972,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = PAIR_CLASS_SIMULATION_SETUP_PROJECT_FORMAT;
+    const NEWEST: &'static str = PAIR_CLASS_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3533,6 +3561,7 @@ impl DocumentsEncoder {
                         !p.model_storage.is_default(),
                         self.header.has_variable_names,
                         !p.simulation_setups.is_empty(),
+                        p.net_classes.has_thermal(),
                         has_pair_classes,
                     );
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
@@ -3543,7 +3572,11 @@ impl DocumentsEncoder {
                     writeln!(self.bytes, "  \"boards\": {},", json(&records)?).map_err(|e| e.to_string())?;
                     if has_classes || has_pair_classes {
                         // Put each bounded definition on its own line for Git diffs.
-                        writeln!(self.bytes, "  \"net_classes\": {{\n    \"format\": \"{}\",\n    \"definitions\": [", p.net_classes.format)
+                        // The oldest catalog format that expresses the classes: format 5 when
+                        // pair classes are present, format 2 when a class carries thermal
+                        // settings, otherwise format 1.
+                        let format = p.net_classes.content_format();
+                        writeln!(self.bytes, "  \"net_classes\": {{\n    \"format\": \"{format}\",\n    \"definitions\": [")
                             .map_err(|e| e.to_string())?;
                         for (index, class) in p.net_classes.definitions.iter().enumerate() {
                             let comma = if index + 1 == p.net_classes.definitions.len() { "" } else { "," };
@@ -3607,6 +3640,9 @@ impl DocumentsEncoder {
                     }
                     if !p.model_storage.is_default() {
                         writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
+                    }
+                    if (!p.net_classes.pair_classes.is_empty() || p.net_classes.has_thermal()) && !p.simulation_setups.is_empty() {
+                        self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;
                     write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;

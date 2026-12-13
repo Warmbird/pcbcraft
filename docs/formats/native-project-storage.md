@@ -110,11 +110,11 @@ Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 assembly variants optional, `pcbcraft-project/71` when a placed component
 has simulation source settings, `pcbcraft-project/72` while the
 [3D model storage](#3d-model-storage) setting is not all Link, `pcbcraft-project/73`
-when scalar electrical names contain the reserved `${` prefix,
-`pcbcraft-project/74` when a sheet has a saved Simulation setup,
-`pcbcraft-project/75` when a nonempty differential pair-class catalog is present
-without a saved Simulation setup, or `pcbcraft-project/76` when both a nonempty
-differential pair-class catalog and a saved Simulation setup are present), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
+when scalar electrical names contain the reserved `${` prefix, `pcbcraft-project/74`
+when a sheet has a saved Simulation setup, `pcbcraft-project/75` while a net class has
+[thermal settings](net-classes.md#class-thermal-settings), or `pcbcraft-project/76` when a
+nonempty differential pair-class catalog is present, with every earlier record optional),
+and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -242,7 +242,9 @@ net-class definition, stored as an optional `authored_intent` field under the
 [current project format](#native-write-policy), `pcbcraft-project/68`. Board-owned
 net intent requires `pcbcraft-instances/12`; schematic-only net intent stays
 under `schematic_instances.net_registry`. The project envelope versions class
-intent too, so the nested `pcbcraft-net-classes/1` header is unchanged. There is no
+intent too, so the nested `pcbcraft-net-classes/1` header is unchanged. Class
+[thermal settings](net-classes.md#class-thermal-settings) select `pcbcraft-project/75` with a
+nested `pcbcraft-net-classes/2` header, only while a class has them. There is no
 extra file, and physical board, sheet and archive container versions are unchanged.
 
 The payload contains one field, `voltage`, with `magnitude_volts`, `basis` and
@@ -368,11 +370,11 @@ offline with them. The project default and a mode for single models are saved in
   Entries are sorted by exact identity (library, id, revision), each listed once,
   at most 4,096. A project whose setting is all Link omits the field. It uses
   `pcbcraft-project/68`–`/71` unless a scalar electrical name contains the
-  reserved `${` prefix, which selects project/73, has a saved Simulation setup,
-  which selects project/74, has differential pair classes without a Simulation
-  setup, which selects project/75, or has both, which selects project/76.
-  Project/72 requires the field.
-  Projects in format /73–/76 accept it when present. All five formats require it for embedded
+  reserved `${` prefix, which selects project/73, a sheet has a saved Simulation setup,
+  which selects project/74, a net class has thermal settings, which selects project/75,
+  or differential pair classes are present, which selects project/76.
+  Project/72 requires the field. Projects in formats /73–/76 accept it when present. All of
+  these formats require it for embedded
   `assets/<sha256>.step` files.
 - **What Embed copies.** A pinned record is embedded when its mode is Embed, its
   record says `redistribution: allowed`, and its bytes match the record's size and
@@ -1073,8 +1075,8 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting; `/73` for scalar electrical names containing the reserved `${` prefix; `/74` with saved Simulation setups; `/75` with differential pair classes; `/76` with both differential pair classes and saved Simulation setups) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
-| `simulation.json` | `pcbcraft-project-simulation/1`, required with `pcbcraft-project/74` and `pcbcraft-project/76` | Authored analysis settings, playback speed and probe placements keyed by sheet UUID. |
+| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting; `/73` for scalar electrical names containing the reserved `${` prefix; `/74` with saved Simulation setups; `/75` with [class thermal settings](net-classes.md#class-thermal-settings); `/76` with differential pair classes) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `simulation.json` | `pcbcraft-project-simulation/1`, required with `pcbcraft-project/74` and with `/75` or `/76` when its `simulation_setup` is `true` | Authored analysis settings, playback speed and probe placements keyed by sheet UUID. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/15` with buses or bus entries, `/12` with a locked wire, `/16` with a locked wire and a multi-line note, `/17` with a locked wire and buses or bus entries, `/18` with drawings, `/19` with drawings and buses or bus entries, `/20` with drawings and a locked wire; `/13` is unassigned) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
@@ -2570,12 +2572,13 @@ constant, pulse or sine waveform. Its settings follow the component as it is
 moved, renamed or copied. The project also supports the optional assembly
 variants and pinned 3D models from format 70.
 
-Project format `pcbcraft-project/74` (and `pcbcraft-project/76` when
-differential pair classes are also present) requires a root `simulation.json` document
+Project format `pcbcraft-project/74` requires a root `simulation.json` document
 with format `pcbcraft-project-simulation/1`. Its `sheets` object maps existing
 sheet UUIDs to their authored analysis settings, playback speed and probe
 placements. Each setup is limited to 64 KiB and omitted when all settings and
 probes are at their defaults. Solver samples and transient UI state are discarded
 on reopen. Project format 74 retains the source settings and accepts optional
 model storage settings and assets from format 72. Projects with no sheet setup use the earlier applicable
-format. Standalone `.pcsim` files remain supported for setup import and export.
+format. Project formats 75 and 76 accept the same document and set `"simulation_setup": true` in
+`project.json` when it exists; otherwise the field is omitted and a `simulation.json` in the
+folder does not belong to the project. Standalone `.pcsim` files remain supported for setup import and export.

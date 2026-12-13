@@ -299,7 +299,7 @@ impl Catalog {
 
     /// Change only the announced catalog header; do not upgrade a net-only catalog.
     pub(crate) fn select_pair_format(&mut self) {
-        self.format = if self.pair_classes.is_empty() { super::FORMAT } else { FORMAT }.into();
+        self.format = self.content_format().into();
     }
 }
 

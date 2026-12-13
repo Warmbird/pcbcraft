@@ -91,8 +91,9 @@ they do not change layer connectivity, pair identity or routing.
 ## Differential pair classes
 
 A nonempty `net_classes.pair_classes` array uses `pcbcraft-net-classes/5` in
-`pcbcraft-project/75` (or `pcbcraft-project/76` when saved Simulation setups are
-also present). It may accompany an empty ordinary `definitions` array.
+`pcbcraft-project/76`. It may accompany an empty ordinary `definitions` array,
+as well as optional class thermal settings and optional saved Simulation setups
+(`"simulation_setup": true` with `simulation.json`).
 Class and member UUID lists are sorted by UUID; both classes and memberships
 have fixed caps. When present, `layers` maps 1–64 distinct lowercase hyphenated,
 non-nil layer UUIDs to sparse rows. New or changed rows must address current copper.

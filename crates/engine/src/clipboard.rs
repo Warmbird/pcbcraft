@@ -769,7 +769,9 @@ impl Session {
 fn omit_registry_for_clipboard_codec(project: &mut Project) {
     project.net_registry = Arc::default();
     if !project.net_classes.pair_classes.is_empty() {
-        project.net_classes = Arc::new(crate::net_classes::Catalog { definitions: project.net_classes.definitions.clone(), ..Default::default() });
+        let mut classes = crate::net_classes::Catalog { definitions: project.net_classes.definitions.clone(), ..Default::default() };
+        classes.format = classes.content_format().into();
+        project.net_classes = Arc::new(classes);
     }
 }
 

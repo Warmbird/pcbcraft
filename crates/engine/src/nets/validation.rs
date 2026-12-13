@@ -800,6 +800,7 @@ mod tests {
                 name: format!("Class{index}"),
                 rules: Default::default(),
                 authored_intent: Default::default(),
+                thermal: Default::default(),
             })
             .collect();
 

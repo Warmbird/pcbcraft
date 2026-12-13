@@ -879,7 +879,7 @@ mod tests {
         assert!(!root.exists());
     }
 
-    /// A pair-class project (project/75) owns `variants/` only while it lists variants. Without
+    /// A pair-class project (project/76) owns `variants/` only while it lists variants. Without
     /// them, a user file there is left alone; the first variant refuses a conflicting file, and
     /// once saved the variants reopen, preview, refuse a stray document and count for Trash.
     #[test]
@@ -894,7 +894,7 @@ mod tests {
             .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
             .unwrap();
         let classes = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/75"));
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/76"));
         save(&root, None, &classes, &mut |_| Ok(())).unwrap();
 
         let id = "00000000-0000-0000-0000-000000000084";
@@ -908,7 +908,7 @@ mod tests {
 
         session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/75"));
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/76"));
         let listed = format!("variants/{id}.json");
         assert!(authored.contains_key(&listed));
         let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
@@ -938,11 +938,12 @@ mod tests {
         assert_eq!(load(&recycled).unwrap(), authored);
     }
 
-    /// A pair-class project without Simulation setups (project/75) leaves an unmanaged
-    /// `simulation.json` untouched; saving the first setup (project/76) refuses to overwrite it,
-    /// and once saved project/76 owns, reloads, previews and recycles `simulation.json`.
+    /// A pair-class project (project/76) without Simulation setups leaves an unmanaged
+    /// `simulation.json` untouched; saving the first setup sets `simulation_setup: true` and
+    /// refuses to overwrite it, and once saved project/76 owns, reloads, previews and recycles
+    /// `simulation.json`.
     #[test]
-    fn pair_class_project_owns_simulation_setup_only_under_format_76() {
+    fn pair_class_project_owns_simulation_setup_only_when_declared() {
         use pcbcraft_engine::{
             persistence::{SIMULATION_SETUP_PATH, document_format},
             simulation_setup::SET_SETUP,
@@ -956,7 +957,7 @@ mod tests {
             .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
             .unwrap();
         let classes = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/75"));
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/76"));
         save(&root, None, &classes, &mut |_| Ok(())).unwrap();
 
         let unmanaged = root.join(SIMULATION_SETUP_PATH);
