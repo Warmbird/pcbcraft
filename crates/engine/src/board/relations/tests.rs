@@ -867,7 +867,7 @@ fn a_format_intact_f1_fixture_for_baseline_reader_qualification() {
     let saved = bytes(&s);
     assert_eq!(
         serde_json::from_slice::<Value>(&saved[crate::persistence::ENTRY_POINT]).unwrap()["format"],
-        crate::persistence::CURRENT_PROJECT_FORMAT
+        crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT
     );
     let saved_board: Value = serde_json::from_slice(&saved[&test_board_path(&saved)]).unwrap();
     let fixture_board: Value = serde_json::from_slice(&docs["board.json"]).unwrap();

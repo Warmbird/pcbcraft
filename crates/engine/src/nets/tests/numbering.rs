@@ -98,7 +98,7 @@ fn legacy_unnumbered_identities_adopt_without_renumbering_other_nets() {
         sheet.connectivity = Arc::default();
     }
     let docs = encode_documents(Arc::new(legacy)).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&docs[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(serde_json::from_slice::<Value>(&docs[ENTRY_POINT]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     session.open_snapshot(decode_documents(&docs).unwrap());
     let a = name_at(&session, &pins[1]);
     let b = name_at(&session, &pins[4]);

@@ -55,7 +55,7 @@ fn recipe_round_trips_and_undo_restores_recipe_free_bytes() {
     let mut previous_instances: Value = serde_json::from_slice(&before_recipes[&path]).unwrap();
     previous_instances["format"] = json!("pcbcraft-instances/9");
     before_recipes.insert(path.clone(), serde_json::to_vec(&previous_instances).unwrap());
-    assert_eq!(encode_documents(decode_documents(&before_recipes).unwrap()).unwrap(), empty);
+    assert_eq!(encode_documents(crate::persistence::adopt_object_ids(decode_documents(&before_recipes).unwrap()).unwrap()).unwrap(), empty);
 
     let revision = set(&mut session, ID, &content).unwrap();
     assert_eq!(set(&mut session, ID, &content).unwrap(), revision);

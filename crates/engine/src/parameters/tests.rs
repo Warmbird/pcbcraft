@@ -174,7 +174,7 @@ fn parameters_are_stored_one_per_line_and_round_trip() {
     let untouched = saved(s.snapshot().unwrap());
     let entry: Value = serde_json::from_slice(&untouched[ENTRY_POINT]).unwrap();
     assert!(entry.get("parameters").is_none());
-    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     edit(&mut s, SET, json!({"scope":"sheet","sheet":sheet,"name":"Title","value":"Power supply"})).unwrap();
     let documents = saved(s.snapshot().unwrap());
     assert_eq!(documents[ENTRY_POINT], untouched[ENTRY_POINT]);
@@ -186,7 +186,7 @@ fn parameters_are_stored_one_per_line_and_round_trip() {
     let project = s.snapshot().unwrap();
     let documents = saved(project.clone());
     let entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     assert_eq!(entry["parameters"], json!({"Company":"Tangency","Revision":"B"}));
     let reopened = decode_documents(&documents).unwrap();
     assert_eq!(reopened.parameters(), project.parameters());
