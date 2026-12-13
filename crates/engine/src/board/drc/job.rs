@@ -21,15 +21,30 @@ use crate::board::{
 
 pub use super::super::work::{Progress as CheckProgress, Source as CheckSource};
 
-/// Authority of a design-rule check that reached completion. Only [`CheckJob`] constructs one,
-/// so downstream output runs cannot mistake a pending or canceled job for a completed pass.
-#[derive(Clone)]
-pub struct CompletedCheck(CheckSource);
+/// Source and violation summary of a finished DRC, including the rule inputs it used.
+/// Only [`CheckJob`] constructs one, so downstream output runs cannot mistake a pending
+/// or canceled job for a completed pass.
+#[derive(Clone, Debug)]
+pub struct CompletedCheck {
+    source: CheckSource,
+    violation_count: usize,
+}
 
 impl CompletedCheck {
     /// Source authority of the completed check; compare against a session or captured run.
     pub fn source(&self) -> &CheckSource {
-        &self.0
+        &self.source
+    }
+
+    /// Total DRC violations produced by this finished check.
+    pub fn violation_count(&self) -> usize {
+        self.violation_count
+    }
+
+    /// Whether the live session still matches the board, opening, revision and fill
+    /// authority that produced this check.
+    pub fn is_current(&self, session: &Session) -> bool {
+        self.source.is_current(session)
     }
 }
 
@@ -56,9 +71,12 @@ pub struct CheckJob {
     courtyards: Vec<super::courtyard::Courtyard>,
     silk: Option<silkscreen::Capture>,
     silk_check: Option<silkscreen::Check>,
+    completed_violations: Option<usize>,
     /// Footprint drills captured with the footprint batches, only when a hole rule is set.
     holes: Vec<super::holes::Hole>,
     hole_check: Option<super::holes::HoleCheck>,
+    /// The solder mask sliver pass over the silkscreen check's openings.
+    mask_check: Option<super::mask::SliverCheck>,
     report: Option<Report>,
     canceled: Arc<AtomicBool>,
     zone_worker: Option<fill::FillJob>,
@@ -118,8 +136,10 @@ impl Session {
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
+            completed_violations: None,
             holes: Vec::new(),
             hole_check: None,
+            mask_check: None,
             report: None,
             canceled,
             zone_worker: fill.worker,
@@ -151,9 +171,14 @@ impl CheckJob {
     pub fn source(&self) -> &CheckSource {
         &self.source
     }
-    /// Source authority once every checker phase finished; `None` while pending or canceled.
+    /// Keep the source and violation summary of a finished check, before or after consuming
+    /// its report, without keeping the job or its scratch geometry. Returns `None` until
+    /// every checker phase has finished.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
-        (self.phase == 12 && !self.canceled.load(Ordering::Acquire)).then(|| CompletedCheck(self.source.clone()))
+        (self.phase == 13 && !self.canceled.load(Ordering::Acquire))
+            .then_some(self.completed_violations)
+            .flatten()
+            .map(|violation_count| CompletedCheck { source: self.source.clone(), violation_count })
     }
     /// The host and any in-flight fill or shape calculation observe this same flag.
     pub fn cancellation(&self) -> Arc<AtomicBool> {
@@ -184,6 +209,7 @@ impl CheckJob {
             "Board outline",
             "Courtyards",
             "Silkscreen",
+            "Solder mask",
             "Hole spacing",
             "Finishing report",
             "Complete",
@@ -204,10 +230,15 @@ impl CheckJob {
             5 => count.saturating_mul(count.saturating_sub(1)) / 2,
             7 => count,
             8 => self.courtyards.len().saturating_mul(self.courtyards.len().saturating_sub(1)) / 2,
-            10 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
+            10 => self.mask_check.as_ref().map_or(1, super::mask::SliverCheck::len),
+            11 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
             _ => 1,
         };
-        let completed = if self.phase == 10 { self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done) } else { self.work };
+        let completed = match self.phase {
+            10 => self.mask_check.as_ref().map_or(0, super::mask::SliverCheck::done),
+            11 => self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done),
+            _ => self.work,
+        };
         CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
     }
     /// Advance at most `budget` pair/outline or zone diagnostic units, yielding at phase
@@ -232,11 +263,12 @@ impl CheckJob {
 
     fn step_inner(&mut self, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
         if self.canceled.load(Ordering::Acquire) {
-            self.phase = 12;
+            self.phase = 13;
+            self.completed_violations = None;
             self.report = None;
             return true;
         }
-        if self.phase == 12 {
+        if self.phase == 13 {
             return true;
         }
         if budget == 0 {
@@ -271,8 +303,10 @@ impl CheckJob {
                 match arcs {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
-                        self.report = Some(view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message));
-                        self.phase = 12;
+                        let report = view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message);
+                        self.completed_violations = Some(report.total);
+                        self.report = Some(report);
+                        self.phase = 13;
                         return true;
                     }
                 }
@@ -329,7 +363,8 @@ impl CheckJob {
                     return false;
                 }
                 if self.canceled.load(Ordering::Acquire) {
-                    self.phase = 12;
+                    self.phase = 13;
+                    self.completed_violations = None;
                     self.report = None;
                     return true;
                 }
@@ -436,9 +471,19 @@ impl CheckJob {
                 {
                     return false;
                 }
-                self.silk_check = None;
+                if let Some(silk) = self.silk_check.take() {
+                    self.mask_check = Some(super::mask::SliverCheck::new(silk.into_openings(), &self.source.effective.solder_mask));
+                }
             }
             10 => {
+                if let Some(check) = &mut self.mask_check
+                    && !check.step(budget, &mut self.found)
+                {
+                    return false;
+                }
+                self.mask_check = None;
+            }
+            11 => {
                 if let Some(g) = &self.geometry {
                     let holes = std::mem::take(&mut self.holes);
                     let check =
@@ -449,14 +494,16 @@ impl CheckJob {
                 }
                 self.hole_check = None;
             }
-            11 => {
-                self.report = Some(std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take()));
+            12 => {
+                let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
+                self.completed_violations = Some(report.total);
+                self.report = Some(report);
             }
             _ => {}
         }
         self.phase += 1;
         self.work = 0;
-        self.phase == 12
+        self.phase == 13
     }
     fn step_zones(&mut self, view: BoardView<'_>, budget: usize, report: &mut dyn FnMut(CheckProgress)) -> bool {
         if view.zones().is_empty() {

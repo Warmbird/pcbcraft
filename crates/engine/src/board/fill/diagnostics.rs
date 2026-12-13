@@ -140,9 +140,10 @@ impl Clearance {
                     authored,
                     zone.layer,
                     format!(
-                        "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
+                        "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the fill here changes.{}",
                         refusal.location(),
-                        refusal.reason
+                        refusal.reason,
+                        super::super::fabrication::min_width_advice(authored.options.min_width_nm)
                     ),
                 ),
                 at: refusal.at,
