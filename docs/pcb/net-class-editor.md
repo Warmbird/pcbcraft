@@ -136,7 +136,8 @@ Choose **Review pair suggestions… → Build review list** to inspect current
 names without creating pairs or persistent net IDs. The defaults match `_P`/`_N`,
 `+`/`-` and `_DP`/`_DN` exactly, including case. **Use custom suffixes** replaces
 those defaults with one literal positive/negative suffix pair (1–32 Unicode
-code points, trimmed, control-free, non-overlapping). Local labels and ports
+code points, no surrounding whitespace, control-free, and neither suffix may end
+with the other). Local labels and ports
 match within the same sheet occurrence; global names can match across sheets,
 and identical spellings on the same hierarchical nets count as one match. Each
 result shows the exact labels to select in the pair form, even when a different
@@ -158,4 +159,6 @@ capacity, **Cancel** stops the pending save and keeps your draft for editing.
 Removing a class keeps
 all its pairs. A class is authored intent, not a routing change; the
 [resolver](../automation/board-commands.md#differential-pair-classes) reports
-each winning value, its source, and all competing values.
+each winning value, its source, contributing rule IDs and revisions, competing
+values, conflicts, the pair's review state, and evaluation status (`unverified`
+or `unsupported`).

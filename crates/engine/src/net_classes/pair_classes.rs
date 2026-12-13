@@ -76,11 +76,12 @@ impl PairDimensions {
     }
 }
 
-/// Pair classes have their own identity and optional reference to ordinary net rules.
+/// Pair classes have their own identity, positive revision and optional reference to ordinary net rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairClass {
     pub id: Uuid,
+    pub revision: u32,
     pub name: String,
     pub priority: u32,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
@@ -172,6 +173,12 @@ pub(crate) fn members_schema() -> Value {
 }
 
 impl PairClass {
+    /// Increment the record revision without wrapping.
+    pub(crate) fn bump_revision(&mut self) -> Result<(), CommandError> {
+        self.revision = self.revision.checked_add(1).ok_or_else(|| CommandError::CapExceeded("Pair-class revision exhausted.".into()))?;
+        Ok(())
+    }
+
     /// Read the default row independently of any layer overrides.
     fn defaults(&self) -> PairDimensions {
         PairDimensions {
@@ -272,6 +279,9 @@ impl Catalog {
         let mut names = BTreeSet::new();
         for class in &self.pair_classes {
             validate_name(&class.name)?;
+            if class.revision == 0 {
+                return Err("Pair classes need positive revisions.".into());
+            }
             if class.id.is_nil() || self.get(class.id).is_some() || !names.insert(class.name.to_lowercase()) {
                 return Err("Pair classes need distinct names and IDs separate from net classes.".into());
             }
@@ -314,15 +324,20 @@ impl Project {
     }
 
     /// Apply the prepared, UUID-sorted removal list without changing any other class.
-    pub(crate) fn forget_pair_class_membership(&mut self, pair_id: Uuid, affected_classes: &[Uuid]) {
+    pub(crate) fn forget_pair_class_membership(&mut self, pair_id: Uuid, affected_classes: &[Uuid]) -> Result<(), CommandError> {
         if affected_classes.is_empty() {
-            return;
+            return Ok(());
         }
         for class in &mut Arc::make_mut(&mut self.net_classes).pair_classes {
             if affected_classes.binary_search(&class.id).is_ok() {
+                let before = class.pairs.len();
                 class.pairs.retain(|id| *id != pair_id);
+                if class.pairs.len() != before {
+                    class.bump_revision()?;
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -333,28 +348,55 @@ fn optional_id(params: &Value, key: &str) -> Result<Option<Uuid>, CommandError> 
 
 /// Resolve a class-level dimension by explicit priority, then stricter value (larger minimum or
 /// smaller maximum), then stable UUID. Only equal-priority disagreement is a conflict.
-fn dimension(classes: &[&PairClass], select: impl Fn(&PairClass) -> Option<i64>, minimum: bool) -> Value {
+fn dimension(classes: &[&PairClass], select: impl Fn(&PairClass) -> Option<i64>, minimum: bool, verification: &'static str) -> Value {
     let mut rows: Vec<_> = classes.iter().filter_map(|class| select(class).map(|value| (value, *class))).collect();
     rows.sort_by_key(|(value, class)| (Reverse(class.priority), if minimum { -*value } else { *value }, class.id));
     let Some((value, winner)) = rows.first().copied() else { return Value::Null };
     let conflict = rows.iter().skip(1).any(|(other, class)| class.priority == winner.priority && *other != value);
-    json!({"value_nm":value,"winner":winner.id,"conflict":conflict,
-        "opinions":rows.into_iter().map(|(value,class)| json!({"class":class.id,"value_nm":value})).collect::<Vec<_>>()})
+    let opinions: Vec<_> = rows
+        .into_iter()
+        .map(|(value, class)| json!({"class":class.id,"rule":class.id,"revision":class.revision,"source":"class/default","value_nm":value}))
+        .collect();
+    json!({
+        "value_nm": value,
+        "source": "class/default",
+        "winner": winner.id,
+        "rule": winner.id,
+        "revision": winner.revision,
+        "conflict": conflict,
+        "verification": verification,
+        "opinions": opinions,
+    })
+}
+
+/// Combination semantics for one resolved pair dimension.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DimensionKind {
+    Minimum,
+    Maximum,
+    Preference,
 }
 
 /// Rank and provenance of a single possible value, independently of the dimension.
+#[derive(Clone)]
 struct Contribution {
     value: i64,
     level: u8,
     priority: u32,
     class: Option<Uuid>,
+    rule: Option<Uuid>,
+    revision: Option<u32>,
     source: &'static str,
 }
 
 impl Contribution {
-    /// Preserve the winning and losing source, including the class when one provided it.
+    fn board_minimum(value: i64, rule: Option<Uuid>) -> Self {
+        Self { value, level: 6, priority: 0, class: None, rule, revision: None, source: "board_minimum" }
+    }
+
+    /// Preserve the winning and losing source, rule identity and revision when a rule provided it.
     fn report(&self) -> Value {
-        json!({"value_nm":self.value,"source":self.source,"class":self.class})
+        json!({"value_nm":self.value,"source":self.source,"class":self.class,"rule":self.rule,"revision":self.revision})
     }
 }
 
@@ -366,60 +408,170 @@ pub(crate) struct PairResolutionContext {
     pub region: Option<PairDimensions>,
     pub pair_override: Option<PairDimensions>,
     pub board_defaults: PairDimensions,
+    pub board_rule: Option<Uuid>,
+    pub board_min_gap_nm: Option<i64>,
+    pub board_min_width_nm: Option<i64>,
     pub from_endpoint_nm: Option<i64>,
 }
 
-/// Resolve one field by source, explicit priority, stricter value and stable class identity.
-/// Only disagreement at the winning source level and priority is a conflict.
+/// Resolve one field by source, explicit priority, semantics and stable rule identity.
+/// Hard limits tighten (minimums never undercut the board floor); preferences follow precedence
+/// and leave equal-precedence disagreements unresolved instead of treating larger values as stricter.
+/// Also returns the effective lower bound of winning-level opinions for cross-source neck checks.
+#[allow(clippy::too_many_arguments)]
 fn resolve_dimension(
     classes: &[&PairClass],
     catalog: &Catalog,
     ctx: &PairResolutionContext,
     select: impl Fn(PairDimensions) -> Option<i64>,
     net_property: Option<crate::net_classes::Property>,
-    minimum: bool,
-) -> Value {
+    kind: DimensionKind,
+    hard_floor: Option<i64>,
+    verification: &'static str,
+) -> (Value, Option<i64>) {
     let mut rows = Vec::new();
-    let mut add = |value: Option<i64>, level, priority, class, source| {
+    let mut add = |value: Option<i64>, level, priority, class, rule, revision, source| {
         if let Some(value) = value {
-            rows.push(Contribution { value, level, priority, class, source });
+            rows.push(Contribution { value, level, priority, class, rule, revision, source });
         }
     };
-    add(ctx.region.and_then(&select), 0, 0, None, "region");
-    add(ctx.pair_override.and_then(&select), 1, 0, None, "pair_override");
+    add(ctx.region.and_then(&select), 0, 0, None, None, None, "region");
+    add(ctx.pair_override.and_then(&select), 1, 0, None, None, None, "pair_override");
     for class in classes {
         let row = ctx.layer.and_then(|layer| class.layers.get(&layer).copied());
-        add(row.and_then(&select), 2, class.priority, Some(class.id), "class/layer");
-        add(select(class.defaults()), 3, class.priority, Some(class.id), "class/default");
+        add(row.and_then(&select), 2, class.priority, Some(class.id), Some(class.id), Some(class.revision), "class/layer");
+        add(select(class.defaults()), 3, class.priority, Some(class.id), Some(class.id), Some(class.revision), "class/default");
         if let Some((reference, property)) = class.net_class.zip(net_property)
             && let Some(net_class) = catalog.get(reference)
         {
-            add(net_class.rules.get(&property).copied(), 4, class.priority, Some(reference), "net_class");
+            add(net_class.rules.get(&property).copied(), 4, class.priority, Some(reference), Some(reference), Some(net_class.revision), "net_class");
         }
     }
-    add(select(ctx.board_defaults), 5, 0, None, "board_default");
-    rows.sort_by_key(|row| (row.level, Reverse(row.priority), if minimum { -row.value } else { row.value }, row.class));
-    let Some(winner) = rows.first() else { return Value::Null };
-    let conflict = rows.iter().skip(1).any(|row| row.level == winner.level && row.priority == winner.priority && row.value != winner.value);
-    json!({"value_nm":winner.value,"source":winner.source,"winner":winner.class,"conflict":conflict,
-        "opinions":rows.iter().map(Contribution::report).collect::<Vec<_>>()})
+    add(select(ctx.board_defaults), 5, 0, None, ctx.board_rule, None, "board_default");
+    rows.sort_by_key(|row| match kind {
+        DimensionKind::Minimum => (row.level, Reverse(row.priority), -row.value, row.rule),
+        DimensionKind::Maximum => (row.level, Reverse(row.priority), row.value, row.rule),
+        DimensionKind::Preference => (row.level, Reverse(row.priority), 0, row.rule),
+    });
+    let Some(winner) = rows.first().cloned() else { return (Value::Null, None) };
+    let level_conflict = rows.iter().skip(1).any(|row| row.level == winner.level && row.priority == winner.priority && row.value != winner.value);
+    if kind == DimensionKind::Preference && level_conflict {
+        let winning_min = rows.iter().filter(|row| row.level == winner.level && row.priority == winner.priority).map(|row| row.value).min();
+        if let Some(floor) = hard_floor
+            && winning_min.is_some_and(|v| v < floor)
+            && !rows.iter().any(|row| row.source == "board_minimum" && row.value == floor)
+        {
+            rows.push(Contribution::board_minimum(floor, ctx.board_rule));
+        }
+        return (
+            json!({
+                "value_nm": Value::Null,
+                "source": Value::Null,
+                "winner": Value::Null,
+                "rule": Value::Null,
+                "revision": Value::Null,
+                "conflict": true,
+                "verification": verification,
+                "opinions": rows.iter().map(Contribution::report).collect::<Vec<_>>(),
+            }),
+            winning_min,
+        );
+    }
+    let mut conflict = level_conflict;
+    let mut effective = winner;
+    if let Some(floor) = hard_floor
+        && effective.value < floor
+    {
+        conflict = true;
+        let floor_row = Contribution::board_minimum(floor, ctx.board_rule);
+        if let Some(existing) = rows.iter_mut().find(|row| row.source == "board_default" && row.value == floor) {
+            existing.source = "board_minimum";
+        } else if !rows.iter().any(|row| row.source == "board_minimum" && row.value == floor) {
+            rows.push(floor_row.clone());
+        }
+        effective = floor_row;
+    }
+    let bound = Some(effective.value);
+    (
+        json!({
+            "value_nm": effective.value,
+            "source": effective.source,
+            "winner": effective.class,
+            "rule": effective.rule,
+            "revision": effective.revision,
+            "conflict": conflict,
+            "verification": verification,
+            "opinions": rows.iter().map(Contribution::report).collect::<Vec<_>>(),
+        }),
+        bound,
+    )
+}
+
+/// Append one opinion entry if an identical opinion is not already present.
+fn push_unique_opinion(dimension: &mut Value, opinion: &Value) {
+    if let Some(opinions) = dimension.get_mut("opinions").and_then(Value::as_array_mut)
+        && !opinions.iter().any(|existing| existing == opinion)
+    {
+        opinions.push(opinion.clone());
+    }
+}
+
+/// Detect cross-source contradictions where resolved neck exceeds the resolved ordinary dimension
+/// and return the effective dimension for the requested distance from an endpoint.
+fn reconcile_neck(neck: &mut Value, ordinary: &Value, ordinary_bound: Option<i64>, in_neck: bool) -> Value {
+    let contradicts = neck["value_nm"].as_i64().zip(ordinary_bound).is_some_and(|(neck_value, ordinary_value)| neck_value > ordinary_value);
+    if contradicts {
+        neck["conflict"] = json!(true);
+        if let Some(ordinary_opinion) = ordinary["opinions"].as_array().and_then(|ops| ops.first()) {
+            push_unique_opinion(neck, ordinary_opinion);
+        }
+    }
+    if !in_neck || neck.is_null() {
+        return ordinary.clone();
+    }
+    if contradicts {
+        let mut effective = ordinary.clone();
+        effective["conflict"] = json!(true);
+        if let Some(neck_opinion) = neck["opinions"].as_array().and_then(|ops| ops.first()) {
+            push_unique_opinion(&mut effective, neck_opinion);
+        }
+        return effective;
+    }
+    neck.clone()
 }
 
 /// Combine the class catalog with the supplied rule context; a neck value applies only within
 /// the inclusive neck length. The query reports effective and ordinary values separately.
 pub(crate) fn resolve_dimensions(classes: &[&PairClass], catalog: &Catalog, ctx: &PairResolutionContext) -> Value {
-    let gap = resolve_dimension(classes, catalog, ctx, |row| row.gap_nm, None, true);
-    let width = resolve_dimension(classes, catalog, ctx, |row| row.width_nm, Some(super::Property::PreferredTrackWidthNm), true);
-    let neck_gap = resolve_dimension(classes, catalog, ctx, |row| row.neck_gap_nm, None, true);
-    let neck_width = resolve_dimension(classes, catalog, ctx, |row| row.neck_width_nm, None, true);
-    let neck_length = resolve_dimension(classes, catalog, ctx, |row| row.neck_max_length_nm, None, false);
+    let gap_floor = ctx.board_min_gap_nm.or(ctx.board_defaults.gap_nm);
+    let width_floor = ctx.board_min_width_nm;
+    let (gap, gap_bound) = resolve_dimension(classes, catalog, ctx, |row| row.gap_nm, None, DimensionKind::Minimum, gap_floor, "unverified");
+    let (width, width_bound) = resolve_dimension(
+        classes,
+        catalog,
+        ctx,
+        |row| row.width_nm,
+        Some(super::Property::PreferredTrackWidthNm),
+        DimensionKind::Preference,
+        width_floor,
+        "unverified",
+    );
+    let (mut neck_gap, _) = resolve_dimension(classes, catalog, ctx, |row| row.neck_gap_nm, None, DimensionKind::Minimum, gap_floor, "unsupported");
+    let (mut neck_width, _) =
+        resolve_dimension(classes, catalog, ctx, |row| row.neck_width_nm, None, DimensionKind::Preference, width_floor, "unsupported");
+    let (neck_length, _) = resolve_dimension(classes, catalog, ctx, |row| row.neck_max_length_nm, None, DimensionKind::Maximum, None, "unsupported");
     let in_neck = ctx.from_endpoint_nm.zip(neck_length["value_nm"].as_i64()).is_some_and(|(distance, limit)| distance <= limit);
-    let neck_applies = |neck: &Value, ordinary: &Value| {
-        in_neck && neck["value_nm"].as_i64().is_some_and(|neck| ordinary["value_nm"].as_i64().is_none_or(|ordinary| neck <= ordinary))
-    };
-    json!({"gap_nm":gap,"width_nm":width,"neck_gap_nm":neck_gap,"neck_width_nm":neck_width,"neck_max_length_nm":neck_length,
-        "effective_gap_nm":if neck_applies(&neck_gap, &gap) { &neck_gap } else { &gap },
-        "effective_width_nm":if neck_applies(&neck_width, &width) { &neck_width } else { &width }})
+    let effective_gap = reconcile_neck(&mut neck_gap, &gap, gap_bound, in_neck);
+    let effective_width = reconcile_neck(&mut neck_width, &width, width_bound, in_neck);
+    json!({
+        "gap_nm": gap,
+        "width_nm": width,
+        "neck_gap_nm": neck_gap,
+        "neck_width_nm": neck_width,
+        "neck_max_length_nm": neck_length,
+        "effective_gap_nm": effective_gap,
+        "effective_width_nm": effective_width,
+    })
 }
 
 /// Owns a validated, size-checked pair-class candidate. Only the session can adopt it,
@@ -604,8 +756,9 @@ fn build_pair_class_candidate(project: &Project, revision: u64, command: &str, p
         if layers.iter().any(|(id, row)| !current_copper(project, *id) && before.as_ref().and_then(|class| class.layers.get(id)) != Some(row)) {
             return Err(CommandError::InvalidParams("A new or changed override requires a current copper layer.".into()));
         }
-        Some(PairClass {
+        let mut candidate = PairClass {
             id,
+            revision: before.as_ref().map_or(1, |prev| prev.revision),
             name: name.into(),
             priority: integer(&params["priority"])
                 .and_then(|value| u32::try_from(value).ok())
@@ -620,7 +773,13 @@ fn build_pair_class_candidate(project: &Project, revision: u64, command: &str, p
             max_uncoupled_nm: integer(&params["max_uncoupled_nm"]),
             max_skew_nm: integer(&params["max_skew_nm"]),
             pairs,
-        })
+        };
+        if let Some(prev) = &before
+            && candidate != *prev
+        {
+            candidate.bump_revision()?;
+        }
+        Some(candidate)
     };
     let change = json!({"revision":revision,"pair_class_change":{"before":before,"after":after,"changed":before != after}});
     if before == after {
@@ -744,9 +903,9 @@ impl Session {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let id = optional_id(params, "pair")?.ok_or_else(|| CommandError::InvalidParams("Missing pair ID.".into()))?;
-        if project.differential_pairs().binary_search_by_key(&id, |pair| pair.id).is_err() {
-            return Err(CommandError::NotFound("Unknown differential pair.".into()));
-        }
+        let pairs = project.differential_pairs();
+        let pair_index = pairs.binary_search_by_key(&id, |pair| pair.id).map_err(|_| CommandError::NotFound("Unknown differential pair.".into()))?;
+        let pair = &pairs[pair_index];
         let mut classes: Vec<_> = project.net_classes.pair_classes.iter().filter(|class| class.pairs.binary_search(&id).is_ok()).collect();
         classes.sort_by_key(|class| (Reverse(class.priority), class.id));
         let layer = optional_id(params, "layer")?;
@@ -754,13 +913,26 @@ impl Session {
         if layer.is_some_and(|id| board.is_none() || !current_copper(project, id)) {
             return Err(CommandError::InvalidParams("Select an unambiguous current copper layer.".into()));
         }
-        let board_defaults = board.filter(|_| layer.is_some() || project.board_target().is_some()).map_or(PairDimensions::default(), |board| {
-            let values = board.effective_rules().values;
-            PairDimensions { gap_nm: Some(values.clearance_nm), width_nm: Some(values.preferred_track_width_nm), ..PairDimensions::default() }
-        });
+        let active_board = board.filter(|_| layer.is_some() || project.board_target().is_some());
+        let (board_defaults, board_rule, board_min_gap_nm, board_min_width_nm) = match active_board {
+            Some(board) => {
+                let values = board.effective_rules().values;
+                let rule = board.authored_rules().map(|settings| settings.id);
+                (
+                    PairDimensions { gap_nm: Some(values.clearance_nm), width_nm: Some(values.preferred_track_width_nm), ..Default::default() },
+                    rule,
+                    Some(values.clearance_nm),
+                    Some(values.min_track_width_nm),
+                )
+            }
+            None => (PairDimensions::default(), None, None, None),
+        };
         let ctx = PairResolutionContext {
             layer,
             board_defaults,
+            board_rule,
+            board_min_gap_nm,
+            board_min_width_nm,
             from_endpoint_nm: integer(&params["from_endpoint_nm"]),
             pair_override: params.get("pair_override").map(parse_dimensions).transpose()?,
             ..PairResolutionContext::default()
@@ -768,9 +940,17 @@ impl Session {
         let rule_revision = self.revision();
         let mut resolution = resolve_dimensions(&classes, &project.net_classes, &ctx);
         resolution["pair"] = json!(id);
+        resolution["pair_state"] = json!(pair.state);
+        resolution["needs_review"] = json!(matches!(pair.state, crate::nets::PairState::NeedsReview { .. }));
         resolution["classes"] = json!(classes);
-        resolution["max_uncoupled_nm"] = dimension(&classes, |class| class.max_uncoupled_nm, false);
-        resolution["max_skew_nm"] = dimension(&classes, |class| class.max_skew_nm, false);
+        resolution["max_uncoupled_nm"] = dimension(&classes, |class| class.max_uncoupled_nm, false, "unsupported");
+        resolution["max_skew_nm"] = dimension(&classes, |class| class.max_skew_nm, false, "unsupported");
+        let unsupported_requirements: Vec<&'static str> = ["neck_gap_nm", "neck_width_nm", "neck_max_length_nm", "max_uncoupled_nm", "max_skew_nm"]
+            .into_iter()
+            .filter(|field| !resolution[*field].is_null())
+            .collect();
+        resolution["verification"] = json!("unverified");
+        resolution["unsupported_requirements"] = json!(unsupported_requirements);
         resolution["rule_revision"] = json!(rule_revision);
         resolution["stale"] = json!(params["result_revision"].as_u64().is_some_and(|prior| prior != rule_revision));
         Ok(json!({"revision":rule_revision,"pair_class_resolution":resolution}))

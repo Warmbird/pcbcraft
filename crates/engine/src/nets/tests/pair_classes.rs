@@ -15,13 +15,14 @@ fn pair_layer_override_wins() {
     apply(
         &mut s,
         SET_PAIR_CLASS,
-        json!({"class":class,"name":"Lane","priority":1,"pairs":[pair],"gap_nm":150000,
-        "layers":{(layers[2].to_string()):{"gap_nm":200000}}}),
+        json!({"class":class,"name":"Lane","priority":1,"pairs":[pair],"gap_nm":250000,
+        "layers":{(layers[2].to_string()):{"gap_nm":300000}}}),
     );
-    for (layer, value, source) in [(layers[0], 150000, "class/default"), (layers[2], 200000, "class/layer")] {
+    for (layer, value, source) in [(layers[0], 250000, "class/default"), (layers[2], 300000, "class/layer")] {
         let result = resolve(&mut s, pair, json!({"layer":layer}));
         assert_eq!(result["gap_nm"]["value_nm"], value);
         assert_eq!(result["gap_nm"]["source"], source);
+        assert_eq!(result["gap_nm"]["conflict"], false);
     }
     let docs = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
@@ -121,19 +122,19 @@ fn pair_layer_authoring_matches_query_integer_and_target_semantics() {
     let technical = setup.layers().iter().find(|l| l.purpose != crate::board::setup::LayerPurpose::Copper).unwrap().id;
     let class = Uuid::from_u128(1);
     let draft = |layer: Uuid, gap: Value, rev: u64| json!({"class":class,"name":"Signal","priority":0,"pairs":[pair],"expected_revision":rev,"layers":{(layer.to_string()):{"gap_nm":gap}}});
-    let mut valid = draft(copper, json!(1.0), session.revision());
+    let mut valid = draft(copper, json!(250001.0), session.revision());
     valid["priority"] = json!(3.0);
-    valid["width_nm"] = json!(120000.0);
+    valid["width_nm"] = json!(180000.0);
     valid["dry_run"] = json!(true);
     let preview = session.execute(SET_PAIR_CLASS, &valid).unwrap();
-    assert_eq!(preview["pair_class_change"]["after"]["layers"][copper.to_string()]["gap_nm"].as_i64(), Some(1));
+    assert_eq!(preview["pair_class_change"]["after"]["layers"][copper.to_string()]["gap_nm"].as_i64(), Some(250001));
     valid["dry_run"] = json!(false);
     session.apply(SET_PAIR_CLASS, &valid).unwrap();
     let rules = resolve(&mut session, pair, json!({"layer":copper,"from_endpoint_nm":0.0}));
-    assert_eq!(rules["gap_nm"]["value_nm"], 1);
-    assert_eq!(rules["width_nm"]["value_nm"], 120000);
+    assert_eq!(rules["gap_nm"]["value_nm"], 250001);
+    assert_eq!(rules["width_nm"]["value_nm"], 180000);
     assert_eq!(rules["classes"][0]["priority"], 3);
-    assert_eq!(resolve(&mut session, pair, json!({"pair_override":{"gap_nm":2.0}}))["gap_nm"]["value_nm"], 2);
+    assert_eq!(resolve(&mut session, pair, json!({"pair_override":{"gap_nm":250002.0}}))["gap_nm"]["value_nm"], 250002);
     let rev = session.revision();
     let source = session.snapshot().unwrap();
     let history = [session.undo.len(), session.redo.len()];
@@ -751,6 +752,7 @@ fn pair_removal_prunes_memberships_without_removing_class() {
         for class in &mut expected {
             if affected.contains(&class.id) {
                 class.pairs.clear();
+                class.revision += 1;
             }
         }
         assert_eq!(actual, &expected);
@@ -1069,8 +1071,258 @@ fn net_class_remove_rebind_updates_pair_class_reference_and_undoes() {
 
     apply(&mut session, "edit.undo", json!({}));
     assert_eq!(session.project().unwrap().net_classes().pair_classes[0].net_class, Some(old_class));
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].revision, 1);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_docs);
     let undone_res = resolve(&mut session, pair, json!({}));
     assert_eq!(undone_res["width_nm"]["value_nm"], 160_000);
     assert_eq!(undone_res["width_nm"]["winner"], json!(old_class));
+    assert_eq!(undone_res["width_nm"]["rule"], json!(old_class));
+    assert_eq!(undone_res["width_nm"]["revision"], 1);
+}
+
+/// Board minimum clearance and track width act as hard floors for gap, width, neck gap and
+/// neck width: a class or override below the floor cannot weaken it and surfaces a conflict.
+#[test]
+fn pair_board_minimum_floor_prevents_silent_weakening() {
+    let (mut session, pair) = fixture(true);
+    let class = Uuid::from_u128(1);
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": class,
+            "name": "Narrow",
+            "priority": 5,
+            "pairs": [pair],
+            "gap_nm": 120_000,
+            "width_nm": 100_000,
+            "neck_gap_nm": 100_000,
+            "neck_width_nm": 90_000,
+            "neck_max_length_nm": 300_000
+        }),
+    );
+    let inside = resolve(&mut session, pair, json!({"from_endpoint_nm": 100_000}));
+    for field in ["gap_nm", "neck_gap_nm", "effective_gap_nm"] {
+        assert_eq!(inside[field]["value_nm"], crate::board::drc::DEFAULT_CLEARANCE_NM, "{field}");
+        assert_eq!(inside[field]["source"], "board_minimum", "{field}");
+        assert_eq!(inside[field]["conflict"], true, "{field}");
+    }
+    assert!(inside["gap_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["source"] == "class/default" && o["value_nm"] == 120_000));
+    assert!(inside["gap_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["source"] == "board_minimum" && o["value_nm"] == 200_000));
+    for field in ["width_nm", "neck_width_nm", "effective_width_nm"] {
+        assert_eq!(inside[field]["value_nm"], crate::board::drc::DEFAULT_MIN_TRACK_WIDTH_NM, "{field}");
+        assert_eq!(inside[field]["source"], "board_minimum", "{field}");
+        assert_eq!(inside[field]["conflict"], true, "{field}");
+    }
+    assert!(inside["width_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["source"] == "class/default" && o["value_nm"] == 100_000));
+    assert!(inside["width_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["source"] == "board_minimum" && o["value_nm"] == 150_000));
+
+    let override_res = resolve(&mut session, pair, json!({"pair_override": {"gap_nm": 80_000}}));
+    assert_eq!(override_res["gap_nm"]["value_nm"], crate::board::drc::DEFAULT_CLEARANCE_NM);
+    assert_eq!(override_res["gap_nm"]["source"], "board_minimum");
+    assert_eq!(override_res["gap_nm"]["conflict"], true);
+    assert!(override_res["gap_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["source"] == "pair_override" && o["value_nm"] == 80_000));
+}
+
+/// A cross-source neck dimension that exceeds the resolved ordinary dimension exposes a
+/// conflict with both contributing sources rather than silently falling back.
+#[test]
+fn pair_cross_source_neck_contradiction_exposes_conflict() {
+    let (mut session, pair) = fixture(false);
+    let neck_class = Uuid::from_u128(1);
+    let ordinary_class = Uuid::from_u128(2);
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": neck_class,
+            "name": "NeckOnly",
+            "priority": 1,
+            "pairs": [pair],
+            "neck_gap_nm": 200_000,
+            "neck_width_nm": 220_000,
+            "neck_max_length_nm": 500_000
+        }),
+    );
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": ordinary_class,
+            "name": "OrdinaryOnly",
+            "priority": 2,
+            "pairs": [pair],
+            "gap_nm": 100_000,
+            "width_nm": 150_000
+        }),
+    );
+    let inside = resolve(&mut session, pair, json!({"from_endpoint_nm": 200_000}));
+    assert_eq!(inside["neck_gap_nm"]["conflict"], true);
+    assert_eq!(inside["neck_gap_nm"]["opinions"].as_array().unwrap().len(), 2);
+    assert_eq!(inside["effective_gap_nm"]["value_nm"], 100_000);
+    assert_eq!(inside["effective_gap_nm"]["conflict"], true);
+    assert!(inside["effective_gap_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["rule"] == json!(neck_class)));
+    assert!(inside["effective_gap_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["rule"] == json!(ordinary_class)));
+    assert_eq!(inside["neck_width_nm"]["conflict"], true);
+    assert_eq!(inside["effective_width_nm"]["value_nm"], 150_000);
+    assert_eq!(inside["effective_width_nm"]["conflict"], true);
+
+    let outside = resolve(&mut session, pair, json!({"from_endpoint_nm": 600_000}));
+    assert_eq!(outside["neck_gap_nm"]["conflict"], true);
+    assert_eq!(outside["neck_width_nm"]["conflict"], true);
+    assert_eq!(outside["effective_gap_nm"]["value_nm"], 100_000);
+    assert_eq!(outside["effective_gap_nm"]["conflict"], false);
+}
+
+/// Pair width and neck width resolve as routing preferences: equal-priority ties stay
+/// unresolved (`value_nm: null`, `conflict: true`) instead of picking the larger value.
+#[test]
+fn pair_width_resolves_as_preference_without_larger_winning_ties() {
+    let (mut session, pair) = fixture(false);
+    let narrow = Uuid::from_u128(1);
+    let wide = Uuid::from_u128(2);
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": narrow,
+            "name": "Narrow",
+            "priority": 1,
+            "pairs": [pair],
+            "width_nm": 180_000,
+            "neck_width_nm": 120_000,
+            "neck_max_length_nm": 300_000
+        }),
+    );
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": wide,
+            "name": "Wide",
+            "priority": 1,
+            "pairs": [pair],
+            "width_nm": 260_000,
+            "neck_width_nm": 160_000,
+            "neck_max_length_nm": 300_000
+        }),
+    );
+    let tied = resolve(&mut session, pair, json!({"from_endpoint_nm": 100_000}));
+    assert_eq!(tied["width_nm"]["value_nm"], Value::Null);
+    assert_eq!(tied["width_nm"]["winner"], Value::Null);
+    assert_eq!(tied["width_nm"]["source"], Value::Null);
+    assert_eq!(tied["width_nm"]["conflict"], true);
+    assert_eq!(tied["width_nm"]["opinions"].as_array().unwrap().len(), 2);
+    assert_eq!(tied["neck_width_nm"]["value_nm"], Value::Null);
+    assert_eq!(tied["neck_width_nm"]["conflict"], true);
+    assert_eq!(tied["effective_width_nm"]["value_nm"], Value::Null);
+    assert_eq!(tied["effective_width_nm"]["conflict"], true);
+
+    apply(&mut session, SET_PAIR_CLASS, json!({"class":narrow,"name":"Narrow","priority":2,"pairs":[pair],"width_nm":180_000}));
+    let resolved = resolve(&mut session, pair, json!({}));
+    assert_eq!(resolved["width_nm"]["value_nm"], 180_000);
+    assert_eq!(resolved["width_nm"]["winner"], json!(narrow));
+    assert_eq!(resolved["width_nm"]["revision"], 2);
+    assert_eq!(resolved["width_nm"]["conflict"], false);
+}
+
+/// Resolution reports evaluation status (`unverified` / `unsupported`), per-record rule
+/// revisions (including referenced net-class revisions), sources on `max_uncoupled_nm` and
+/// `max_skew_nm`, and the pair's `NeedsReview` state after a topology change without blanket
+/// class inheritance onto newly split branches.
+#[test]
+fn pair_resolution_reports_status_revisions_and_needs_review_after_topology_change() {
+    let (mut session, pins) = circuit(6, false);
+    connect(&mut session, &pins[0], &pins[1]);
+    connect(&mut session, &pins[2], &pins[3]);
+    let positive = promote(&mut session, &pins[0]);
+    let negative = promote(&mut session, &pins[2]);
+    let pair = new_pair_id().unwrap();
+    apply(&mut session, CREATE_PAIR, json!({"pair":pair,"name":"Signal","positive":positive,"negative":negative}));
+
+    apply(&mut session, net_classes::CREATE, json!({"name":"Signals","rules":{"preferred_track_width_nm":170_000}}));
+    let net_class = session.project().unwrap().net_classes().definitions[0].id;
+    apply(&mut session, net_classes::UPDATE, json!({"class":net_class,"name":"Signals","rules":{"preferred_track_width_nm":190_000}}));
+    assert_eq!(session.project().unwrap().net_classes().get(net_class).unwrap().revision, 2);
+
+    let pair_class = Uuid::from_u128(1);
+    let base_args = json!({
+        "class": pair_class,
+        "name": "HighSpeed",
+        "priority": 1,
+        "net_class": net_class,
+        "gap_nm": 220_000,
+        "neck_gap_nm": 180_000,
+        "neck_max_length_nm": 400_000,
+        "max_uncoupled_nm": 500_000,
+        "max_skew_nm": 300_000,
+        "pairs": [pair]
+    });
+    apply(&mut session, SET_PAIR_CLASS, base_args.clone());
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].revision, 1);
+    // No-op edit keeps revision 1.
+    apply(&mut session, SET_PAIR_CLASS, base_args.clone());
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].revision, 1);
+    // Real edit increments revision to 2.
+    let mut edited = base_args;
+    edited["gap_nm"] = json!(240_000);
+    apply(&mut session, SET_PAIR_CLASS, edited);
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].revision, 2);
+
+    // Stored revision 0 or missing revision is rejected on load.
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    for mutate in [
+        Box::new(|obj: &mut serde_json::Map<String, Value>| {
+            obj.insert("revision".into(), json!(0));
+        }) as Box<dyn FnOnce(&mut serde_json::Map<String, Value>)>,
+        Box::new(|obj: &mut serde_json::Map<String, Value>| {
+            obj.remove("revision");
+        }),
+    ] {
+        let mut docs = saved.clone();
+        let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+        mutate(entry["net_classes"]["pair_classes"][0].as_object_mut().unwrap());
+        docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        assert!(decode_documents(&docs).is_err());
+    }
+
+    let report = resolve(&mut session, pair, json!({}));
+    assert_eq!(report["pair_state"], json!({"kind": "active"}));
+    assert_eq!(report["needs_review"], false);
+    assert_eq!(report["verification"], "unverified");
+    assert_eq!(report["unsupported_requirements"], json!(["neck_gap_nm", "neck_max_length_nm", "max_uncoupled_nm", "max_skew_nm"]));
+    assert_eq!(report["gap_nm"]["rule"], json!(pair_class));
+    assert_eq!(report["gap_nm"]["revision"], 2);
+    assert_eq!(report["gap_nm"]["verification"], "unverified");
+    assert_eq!(report["width_nm"]["source"], "net_class");
+    assert_eq!(report["width_nm"]["rule"], json!(net_class));
+    assert_eq!(report["width_nm"]["revision"], 2);
+    assert_eq!(report["width_nm"]["verification"], "unverified");
+    assert_eq!(report["neck_gap_nm"]["verification"], "unsupported");
+    assert_eq!(report["max_uncoupled_nm"]["source"], "class/default");
+    assert_eq!(report["max_uncoupled_nm"]["rule"], json!(pair_class));
+    assert_eq!(report["max_uncoupled_nm"]["revision"], 2);
+    assert_eq!(report["max_uncoupled_nm"]["verification"], "unsupported");
+    assert_eq!(report["max_uncoupled_nm"]["opinions"][0]["source"], "class/default");
+    assert_eq!(report["max_uncoupled_nm"]["opinions"][0]["rule"], json!(pair_class));
+    assert_eq!(report["max_uncoupled_nm"]["opinions"][0]["revision"], 2);
+    assert_eq!(report["max_skew_nm"]["source"], "class/default");
+    assert_eq!(report["max_skew_nm"]["rule"], json!(pair_class));
+    assert_eq!(report["max_skew_nm"]["revision"], 2);
+    assert_eq!(report["max_skew_nm"]["verification"], "unsupported");
+
+    // Mutate topology of the positive member net (connect a new pin to it): the net ID survives,
+    // the pair becomes NeedsReview, membership stays strictly on that pair, and resolve surfaces it.
+    connect(&mut session, &pins[0], &pins[4]);
+    let after_topology = resolve(&mut session, pair, json!({}));
+    assert_eq!(after_topology["needs_review"], true);
+    assert_eq!(after_topology["pair_state"]["kind"], "needs_review");
+    assert!(after_topology["pair_state"]["reason"].as_str().is_some_and(|r| !r.is_empty()));
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].pairs, vec![pair]);
+
+    // Explicit review clears NeedsReview in resolve as well.
+    apply(&mut session, UPDATE_PAIR, json!({"pair":pair,"name":"Signal","positive":positive,"negative":negative,"reviewed":true}));
+    let reviewed = resolve(&mut session, pair, json!({}));
+    assert_eq!(reviewed["needs_review"], false);
+    assert_eq!(reviewed["pair_state"], json!({"kind": "active"}));
 }

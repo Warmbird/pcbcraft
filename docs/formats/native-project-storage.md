@@ -127,8 +127,11 @@ migrations if needed. If a document already uses the format the current writer w
 select for its authored records, Save preserves its exact bytes when that document is
 unchanged, even after an edit elsewhere in the project. An unchanged download uses the
 same preservation rule. Older formats that the writer no longer selects still migrate
-on Save. Clearing the last pair class returns the entry point to /69 when variants
-remain, or else /68, without changing the other native document versions. The unreleased /50 and /58 pair-class drafts are
+on Save. Clearing the last pair class returns the entry point to the highest format that
+the remaining records need (`/70` to `/75` when those records remain, else `/69`
+when variants remain, else `/68`), and the catalog returns to
+`pcbcraft-net-classes/2` or `/1`. Other native document versions do not change.
+The unreleased /50 and /58 pair-class drafts are
 not readable. See the
 [pair class contract](net-registry-storage.md#differential-pair-classes).
 

@@ -94,6 +94,8 @@ A nonempty `net_classes.pair_classes` array uses `pcbcraft-net-classes/5` in
 `pcbcraft-project/76`. It may accompany an empty ordinary `definitions` array,
 as well as optional class thermal settings and optional saved Simulation setups
 (`"simulation_setup": true` with `simulation.json`).
+Each pair class carries a non-nil UUID `id` and a positive `revision` that starts
+at 1 and increments on each edit, net-class rebind or pair-removal prune.
 Class and member UUID lists are sorted by UUID; both classes and memberships
 have fixed caps. When present, `layers` maps 1–64 distinct lowercase hyphenated,
 non-nil layer UUIDs to sparse rows. New or changed rows must address current copper.
@@ -110,9 +112,21 @@ For a dimension the resolver checks the selected region, pair-specific query
 override, pair-class layer row, pair-class default row, referenced net-class
 preferred width (for width), then the board baseline. A class layer row beats
 class defaults for values it supplies; higher priority wins within the same
-level. Equal-priority disagreement is reported and gap uses the stricter larger
-minimum. A result includes its revision, the winner and all contributing
-values. Region selection is a separate caller responsibility; the public
+level. Hard minimums (`gap_nm`, `neck_gap_nm`) tighten on equal-priority ties
+and never undercut the board's minimum clearance (`board_minimum` wins with
+`conflict: true`); maximums (`neck_max_length_nm`, `max_uncoupled_nm`,
+`max_skew_nm`) take the stricter smaller value on equal-priority ties; width
+preferences (`width_nm`, `neck_width_nm`) follow precedence without treating
+larger widths as stricter, leave equal-priority disagreements unresolved
+(`value_nm: null`, `conflict: true`), and never undercut the board's minimum
+track width (`board_minimum` wins with `conflict: true`). A cross-source neck
+dimension above the resolved ordinary dimension flags `conflict: true` with both
+sources and falls back to the ordinary dimension in `effective_*`. Every result
+reports its `rule_revision`, `pair_state` and `needs_review` flag, `verification`
+(`unverified`) and `unsupported_requirements` (for neck, uncoupled and skew
+rules that have no checker yet), and for each dimension its winner, `source`,
+contributing `rule` ID and `revision`, `verification`, and all competing
+opinions. Region selection is a separate caller responsibility; the public
 query does not infer a region.
 
 ## Transactions and reconciliation

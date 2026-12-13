@@ -14,7 +14,9 @@ The dimensional catalog has `format: "pcbcraft-net-classes/1"` and a `definition
 A definition may also carry optional [authored electrical intent](electrical-intent.md),
 which remains separate from `rules` and does not change the catalog format, and
 optional [thermal settings](#class-thermal-settings), which select
-`pcbcraft-net-classes/2`.
+`pcbcraft-net-classes/2`. When a nonempty [differential pair-class](net-registry-storage.md#differential-pair-classes)
+list (`pair_classes`) is present, the catalog selects `pcbcraft-net-classes/5` (with
+optional class thermal settings). Unreleased formats 3 and 4 are not readable.
 Each definition has a non-nil UUID `id`, positive `revision`, editable `name` and
 sparse `rules` object. A class ID also identifies its dimensional rule set;
 individual contributions are qualified by that ID, definition revision and
@@ -190,13 +192,19 @@ Older project headers reject class records; formats 20/21 reject missing, null,
 empty or invalid catalogs. The historical single-document encoder refuses to
 discard classes.
 
-Thermal settings are versioned by the project header and the catalog's own. While at
-least one class has them, the project is written as `pcbcraft-project/75` and its
-catalog as `pcbcraft-net-classes/2`; otherwise the project keeps its earlier header and
-`pcbcraft-net-classes/1`, so projects without them keep their bytes. Format 2 requires a class with thermal settings and format 1 refuses them,
-so each catalog has one encoding. Project/75 likewise requires the settings and other
-project formats refuse them. An older build reports that the project was saved by a
-newer version.
+Thermal settings and differential pair classes are versioned by the project header
+and the catalog's own. While a nonempty `pair_classes` list is present, the project
+is written as `pcbcraft-project/76` and its catalog as `pcbcraft-net-classes/5`,
+which also accepts optional class thermal settings (unreleased catalog formats 3 and
+4 are not readable). Without pair classes, while at least one net class has thermal
+settings, the project is written as `pcbcraft-project/75` and its catalog as
+`pcbcraft-net-classes/2`; otherwise the project keeps its earlier header and
+`pcbcraft-net-classes/1`, so projects without them keep their bytes. Format 5
+requires pair classes, format 2 requires a class with thermal settings (without pair
+classes), and format 1 refuses both, so each catalog has one encoding. Project/75
+requires thermal settings, project/76 accepts them alongside required pair classes,
+and other project formats refuse them. An older build reports that the project was
+saved by a newer version.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit
 adopts current folder/occurrence metadata atomically when needed; Undo restores

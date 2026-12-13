@@ -340,10 +340,14 @@ only that pair's memberships.
 
 `pair_classes.resolve` reads a pair at `expected_revision`, optionally on a
 copper `layer`, at `from_endpoint_nm` from the nearer endpoint, and with a
-sparse query-only `pair_override`. Results retain winning and losing values;
-`result_revision` (same unsigned 64-bit JSON integer token convention) compares
-a cached result with the current rule revision and sets `stale` when they
-differ. The query does not apply rules or alter routing.
+sparse query-only `pair_override`. Results retain winning and losing values with
+their `source`, `rule` ID and `revision`, enforce board hard minimums (`conflict: true`
+when undercut), flag cross-source neck contradictions and equal-priority width
+preference ties, include the pair's `pair_state` and `needs_review` flag, and
+report evaluation status (`verification: "unverified"` / `"unsupported"` and
+`unsupported_requirements`). `result_revision` (same unsigned 64-bit JSON integer
+token convention) compares a cached result with the current rule revision and
+sets `stale` when they differ. The query does not apply rules or alter routing.
 
 ## Explicit net-class rules
 

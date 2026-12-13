@@ -90,6 +90,7 @@ impl Session {
                 for class in &mut catalog.pair_classes {
                     if class.net_class == Some(id) {
                         class.net_class = Some(replacement);
+                        class.bump_revision()?;
                     }
                 }
             } else if referenced {

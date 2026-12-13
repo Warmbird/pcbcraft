@@ -5681,7 +5681,7 @@ const CATALOG: &[Command] = &[
             Param { name: "pairs", kind: ParamKind::PairMembers, required: true, summary: "Complete set of pair UUIDs" },
             Param { name: "net_class", kind: ParamKind::PairId, required: false, summary: "Optional reference to an existing ordinary net class" },
             Param { name: "gap_nm", kind: ParamKind::PairLength, required: false, summary: "Minimum gap in nanometres" },
-            Param { name: "width_nm", kind: ParamKind::PairLength, required: false, summary: "Default width in nanometres" },
+            Param { name: "width_nm", kind: ParamKind::PairLength, required: false, summary: "Preferred width in nanometres" },
             Param { name: "neck_gap_nm", kind: ParamKind::PairLength, required: false, summary: "Gap in the neck" },
             Param { name: "neck_width_nm", kind: ParamKind::PairLength, required: false, summary: "Width in the neck" },
             Param {
