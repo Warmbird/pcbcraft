@@ -410,11 +410,6 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     })
 }
 
-/// Whether any placed part in the project pins a 3D model record.
-fn has_pinned_models(project: &Project) -> bool {
-    project.components.values().any(|component| component.part.as_ref().is_some_and(|part| !part.resolved.models.is_empty()))
-}
-
 /// Select the oldest current envelope that represents all authored data.
 #[allow(clippy::too_many_arguments)]
 fn project_write_format_for(
@@ -446,30 +441,6 @@ fn project_write_format_for(
     } else {
         PRE_OBJECT_ID_PROJECT_FORMAT
     }
-}
-
-/// Detect reserved variable syntax in scalar names. Ordinary strings keep their previous
-/// envelope; the incremental writer gathers this same fact one component/label row at a time.
-fn has_variable_net_names(project: &Project) -> bool {
-    project.components.values().any(|part| part.definition.power_terminal().is_some() && part.value().contains("${"))
-        || project.sheets.iter().any(|sheet| {
-            sheet.net_labels.iter().any(|label| label.style.contact() && label.name.contains("${"))
-                || sheet.labels.iter().any(|label| label.name.contains("${"))
-        })
-}
-
-/// Select the entry-point writer generation for a snapshot.
-fn project_write_format(project: &Project) -> &'static str {
-    project_write_format_for(
-        project.saves_object_ids(),
-        !project.assembly_variants().is_empty(),
-        has_pinned_models(project),
-        project.components.values().any(|part| part.simulation_source.is_some()),
-        !project.model_storage.is_default(),
-        has_variable_net_names(project),
-        !project.simulation_setups.is_empty(),
-        project.net_classes.has_thermal(),
-    )
 }
 
 /// The registered document of one variant, in the project's `variants` folder.
