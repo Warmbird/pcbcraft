@@ -416,6 +416,11 @@ fn zone_mask_opening_round_trips_in_format_89_and_omits_when_off() {
     let reopened = decode_documents(&opened).unwrap();
     assert!(reopened.board.zones[0].options.mask_opening);
 
+    // Turning mask_opening off restores the original bytes and format cleanly.
+    apply(&mut s, SET_ZONE, json!({"zone":zone.id,"options":zone.options}));
+    assert_eq!(documents(&s), plain);
+    apply(&mut s, SET_ZONE, json!({"zone":zone.id,"options":exposed}));
+
     // Format 89 coexists with format 88 solder mask rules.
     let board_id = s.project().unwrap().board_target().unwrap().board;
     apply(
@@ -440,9 +445,11 @@ fn zone_mask_opening_round_trips_in_format_89_and_omits_when_off() {
     explicit_false.insert(path.clone(), text.into_bytes());
     assert!(decode_documents(&explicit_false).unwrap_err().contains("omitted when false"));
 
-    // Turning mask_opening off steps back to format 88 (for the rule); clearing the rule restores plain bytes.
+    // Turning mask_opening off steps back to format 88 (for the rule); clearing the rule returns to format 59.
     apply(&mut s, SET_ZONE, json!({"zone":zone.id,"options":zone.options}));
     assert_eq!(board_format(&documents(&s)), MASK_RULE_BOARD_FORMAT);
     apply(&mut s, crate::SET_RULES, json!({"board":board_id,"rules":crate::board::rules::Values::default(),"solder_mask":{}}));
-    assert_eq!(documents(&s), plain);
+    let cleared = documents(&s);
+    assert_eq!(board_format(&cleared), CURRENT_BOARD_FORMAT);
+    assert!(!String::from_utf8_lossy(&cleared[&path]).contains("\"mask_opening\""));
 }

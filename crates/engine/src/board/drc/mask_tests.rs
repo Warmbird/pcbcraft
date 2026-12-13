@@ -536,7 +536,9 @@ fn zone_mask_opening_drives_silkscreen_and_sliver_drc_on_both_paths() {
     .unwrap();
     let open_via = via(&mut s, 10_400_000, 6 * MM);
     open_vias(&mut s);
-    set_rules(&mut s, json!(Values::default()), Some(json!({"min_mask_sliver_nm": 200_000}))).unwrap();
+    // Default board clearance is 0.20 mm (plus 2 nm reserve), so the fill carves a ~0.20 mm gap
+    // around the other-net open via; a 0.25 mm sliver rule flags that ~0.20 mm strip of mask.
+    set_rules(&mut s, json!(Values::default()), Some(json!({"min_mask_sliver_nm": 250_000}))).unwrap();
     assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
 
     // With mask_opening off: neither silkscreen clearance nor mask sliver fires against the pour.

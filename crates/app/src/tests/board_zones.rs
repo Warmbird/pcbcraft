@@ -4,6 +4,9 @@ use egui::accesskit::Role;
 use pcbcraft_engine::{CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, persistence::encode_documents, schematic::Point};
 /// Build a current unnamed net and configured board without placing artificial project records.
 fn fixture() -> Harness<'static, PcbApp> {
+    fixture_with_layers(2)
+}
+fn fixture_with_layers(copper_layers: u8) -> Harness<'static, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1600., 1000.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -11,7 +14,7 @@ fn fixture() -> Harness<'static, PcbApp> {
         run(&mut h, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
     }
     run(&mut h, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
-    run(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    run(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers":copper_layers,"resolve_existing_footprints":true}));
     h.run();
     click(&mut h, "Choose workspace");
     click(&mut h, "PCB Layout");
@@ -932,7 +935,7 @@ fn zone_minimum_width_enables_edits_and_undoes() {
 /// copper only, and Undo restores the exact board bytes without the option.
 #[test]
 fn zone_mask_opening_checkbox_commits_once_warns_on_inner_and_undoes() {
-    let mut h = fixture();
+    let mut h = fixture_with_layers(4);
     draw(&mut h, true);
     let edge = at(&h, 5_080_000, 0);
     click_canvas_at(&mut h, edge);
@@ -957,18 +960,7 @@ fn zone_mask_opening_checkbox_commits_once_warns_on_inner_and_undoes() {
     assert!(!opened(&h));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 
-    // Move the zone to an inner layer on a 4-layer board and turn on Solder mask opening: warning appears.
-    let setup = h.state().session.project().unwrap().board_setup().unwrap();
-    let copper_count = setup.copper_stack().count();
-    if copper_count < 4 {
-        let s = h.state_mut();
-        s.session
-            .apply(
-                pcbcraft_engine::INITIALIZE_BOARD_SETUP,
-                &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":s.session.revision()}),
-            )
-            .unwrap();
-    }
+    // Move the zone to an inner copper layer and turn on Solder mask opening: warning appears.
     let inner = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().nth(1).unwrap().layer;
     let zone_id = h.state().session.project().unwrap().boards().next().unwrap().zones()[0].id;
     run(&mut h, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":zone_id,"layer":inner}));

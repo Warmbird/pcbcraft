@@ -1339,9 +1339,10 @@ fn zone_mask_opening_matches_fill_tracks_refill_and_undoes() {
     four.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":four.revision()})).unwrap();
     four.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":four.revision()})).unwrap();
     four.apply(crate::PLACE_RESISTOR, &json!({"x_nm":25_400_000,"y_nm":0,"expected_revision":four.revision()})).unwrap();
+    let symbols: Vec<String> = four.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
     four.apply(
         crate::CONNECT_PINS,
-        &json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":four.revision()}),
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":four.revision()}),
     )
     .unwrap();
     add_fabrication_drawing(&mut four, LayerPurpose::Outline, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM), at(0, 20 * MM)], true);
