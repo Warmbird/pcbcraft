@@ -487,12 +487,13 @@ write its result back to `P` with `file.save`, which takes no parameters:
 
 It runs the desktop editor's File › Save through the same storage code, and
 returns when the write is done. Documents the session did not change keep their
-exact bytes, so saving an unedited project changes nothing and moving one part
-changes only that part's lines. Upgrades applied on opening, such as paper for a
-sheet without any or permanent schematic object IDs, do not trigger a write on
-their own; they are written together once the session saves an edit. A
-project saved in an older format is rewritten in the current one by its first
-save, as the desktop editor's Save does. The reply gives the written `path`, its `format`
+exact bytes, so saving an already-current unedited project changes nothing and
+moving one part changes only that part's lines. Opening upgrades (such as paper
+for a sheet without any, bundled library migrations, or upgrading a pre-UUID
+project to `pcbcraft-project/76` with its adopted schematic object IDs) are
+written atomically by the first `file.save`, even if no edit was made, as the
+desktop editor's Save does, while unrelated documents keep their bytes. A second
+unedited `file.save` writes nothing. The reply gives the written `path`, its `format`
 (`folder` or `archive`; Save keeps the opened form) and the session `revision`;
 the revision and Undo history are unchanged. A second `file.save` after more
 edits writes against what the first one saved.

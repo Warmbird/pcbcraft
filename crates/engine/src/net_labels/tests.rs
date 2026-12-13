@@ -432,7 +432,7 @@ fn scalar_variable_names_follow_parameters_without_losing_authored_text() {
     assert_eq!(old.net_labels()[0].name, "${SIGNAL}");
     let docs = persistence::encode_documents(old.clone()).unwrap();
     let header: Value = serde_json::from_slice(&docs[persistence::ENTRY_POINT]).unwrap();
-    assert_eq!(header["format"], "pcbcraft-project/73");
+    assert_eq!(header["format"], persistence::CURRENT_PROJECT_FORMAT);
     let reopened = persistence::decode_documents(&docs).unwrap();
     assert_eq!(reopened.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
     assert_eq!(persistence::encode_documents(reopened).unwrap(), docs);

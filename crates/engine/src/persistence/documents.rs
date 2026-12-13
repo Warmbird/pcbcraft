@@ -43,8 +43,13 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 /// Bound directory metadata as well as payload allocation.
 pub const MAX_DOCUMENTS: usize = 4096;
-/// The base project entry-point version emitted by the native writer.
-pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/68";
+/// The base project entry-point version emitted by the native writer: superset of `/68` through
+/// `/75` with permanent schematic object UUIDs required on every component and sheet schematic
+/// object record.
+pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/76";
+/// The pre-UUID base project entry-point version. Read-only for modern opens (upgraded to
+/// `CURRENT_PROJECT_FORMAT` on save); emitted only by internal pre-UUID helpers.
+pub(crate) const PRE_OBJECT_ID_PROJECT_FORMAT: &str = "pcbcraft-project/68";
 /// The current vocabulary plus registered project assembly variants. Written only when a variant
 /// exists without pinned 3D model records, so projects without variants keep project/68 and their bytes.
 pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
@@ -349,7 +354,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
     let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
     // A model asset that no embedded record adopted is left out, so its documents need a rewrite.
     documents.keys().all(|path| !super::assets::is_model_asset_path(path) || snapshot.asset_payload(path).is_some())
-        && has_format(ENTRY_POINT, project_write_format(snapshot))
+        && has_format(ENTRY_POINT, CURRENT_PROJECT_FORMAT)
         && (snapshot.simulation_setups.is_empty() || has_format(SIMULATION_SETUP_PATH, SIMULATION_SETUP_FORMAT))
         && snapshot.board_document_path().is_none_or(|path| has_format(&path, snapshot.board_write_format()))
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
@@ -385,12 +390,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | VARIABLE_NET_PROJECT_FORMAT
                     | SIMULATION_SETUP_PROJECT_FORMAT
                     | CLASS_THERMAL_PROJECT_FORMAT
+                    | CURRENT_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75` does when its `simulation_setup` field is true.
+/// `pcbcraft-project/74` always does, and `/75` or `/76` does when its `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Header {
@@ -399,7 +405,8 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
         simulation_setup: Option<bool>,
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
-        header.format == SIMULATION_SETUP_PROJECT_FORMAT || (header.format == CLASS_THERMAL_PROJECT_FORMAT && header.simulation_setup == Some(true))
+        header.format == SIMULATION_SETUP_PROJECT_FORMAT
+            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | CURRENT_PROJECT_FORMAT) && header.simulation_setup == Some(true))
     })
 }
 
@@ -409,7 +416,9 @@ fn has_pinned_models(project: &Project) -> bool {
 }
 
 /// Select the oldest current envelope that represents all authored data.
+#[allow(clippy::too_many_arguments)]
 fn project_write_format_for(
+    saves_object_ids: bool,
     has_variants: bool,
     has_pinned_models: bool,
     has_source_settings: bool,
@@ -418,7 +427,9 @@ fn project_write_format_for(
     has_simulation_setup: bool,
     has_class_thermal: bool,
 ) -> &'static str {
-    if has_class_thermal {
+    if saves_object_ids {
+        CURRENT_PROJECT_FORMAT
+    } else if has_class_thermal {
         CLASS_THERMAL_PROJECT_FORMAT
     } else if has_simulation_setup {
         SIMULATION_SETUP_PROJECT_FORMAT
@@ -433,7 +444,7 @@ fn project_write_format_for(
     } else if has_variants {
         VARIANT_PROJECT_FORMAT
     } else {
-        CURRENT_PROJECT_FORMAT
+        PRE_OBJECT_ID_PROJECT_FORMAT
     }
 }
 
@@ -450,6 +461,7 @@ fn has_variable_net_names(project: &Project) -> bool {
 /// Select the entry-point writer generation for a snapshot.
 fn project_write_format(project: &Project) -> &'static str {
     project_write_format_for(
+        project.saves_object_ids(),
         !project.assembly_variants().is_empty(),
         has_pinned_models(project),
         project.components.values().any(|part| part.simulation_source.is_some()),
@@ -673,17 +685,6 @@ fn split_uuids<T>(items: Vec<Identified<T>>, kind: crate::identity::Kind, id: fn
         .collect()
 }
 
-/// Whether every record has a UUID (true), none has (false), or they are mixed (an error).
-fn all_or_none(uuids: &[(crate::identity::Key, Option<Uuid>)], path: &str) -> Result<Option<bool>, String> {
-    let with = uuids.iter().filter(|(_, uuid)| uuid.is_some()).count();
-    match with {
-        0 if uuids.is_empty() => Ok(None),
-        0 => Ok(Some(false)),
-        n if n == uuids.len() => Ok(Some(true)),
-        _ => Err(format!("{path}: every record needs a uuid, or none may have one")),
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SimulationSetupDocument {
@@ -778,14 +779,15 @@ impl ProjectDocument {
             | PRE_APPEARANCE_PROJECT_FORMAT
             | LEGACY_APPEARANCE_PROJECT_FORMAT
             | PRE_INTENT_PROJECT_FORMAT
-            | CURRENT_PROJECT_FORMAT
+            | PRE_OBJECT_ID_PROJECT_FORMAT
             | VARIANT_PROJECT_FORMAT
             | MODEL_PROJECT_FORMAT
             | SIMULATION_PROJECT_FORMAT
             | STORAGE_PROJECT_FORMAT
             | VARIABLE_NET_PROJECT_FORMAT
             | SIMULATION_SETUP_PROJECT_FORMAT
-            | CLASS_THERMAL_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | CLASS_THERMAL_PROJECT_FORMAT
+            | CURRENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1137,11 +1139,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
     // Project/75 accepts every project/74 record, each of them optional, and requires a class
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
+    // Project/76 accepts every project/75 record optionally and requires a schematic object UUID
+    // on every component and sheet schematic object record.
+    let object_id_format = project.format == CURRENT_PROJECT_FORMAT;
     let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
-    let variable_format = class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
+    let variable_format = object_id_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
-        (SIMULATION_SETUP_PROJECT_FORMAT, None) | (CLASS_THERMAL_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT, Some(false)) => {
+        (SIMULATION_SETUP_PROJECT_FORMAT, None) | (CLASS_THERMAL_PROJECT_FORMAT | CURRENT_PROJECT_FORMAT, Some(true)) => true,
+        (CLASS_THERMAL_PROJECT_FORMAT | CURRENT_PROJECT_FORMAT, Some(false)) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
@@ -1161,7 +1166,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1179,7 +1184,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     if !storage_format && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path)) {
         return Err(format!(
-            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} with model storage."
+            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {CLASS_THERMAL_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT} with model storage."
         ));
     }
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
@@ -1192,17 +1197,21 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                     crate::board::assembly::variants::MAX_VARIANTS
                 ));
             }
-            project.format = CURRENT_PROJECT_FORMAT.into();
+            if !object_id_format {
+                project.format = PRE_OBJECT_ID_PROJECT_FORMAT.into();
+            }
             ids
         }
         (false, true, None) => {
-            project.format = CURRENT_PROJECT_FORMAT.into();
+            if !object_id_format {
+                project.format = PRE_OBJECT_ID_PROJECT_FORMAT.into();
+            }
             Vec::new()
         }
         (false, false, None) => Vec::new(),
         _ => {
             return Err(format!(
-                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT}, {STORAGE_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT}, {STORAGE_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {CLASS_THERMAL_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
             ));
         }
     };
@@ -1210,19 +1219,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err(format!("{path}: pinned model records require {MODEL_PROJECT_FORMAT}."));
     }
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
-    let current_format = project.format == CURRENT_PROJECT_FORMAT;
+    let current_format = object_id_format || project.format == PRE_OBJECT_ID_PROJECT_FORMAT;
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
         Some(bytes) if current_format => {
             crate::library::sources::lifecycle::Assessments::decode(bytes).map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
         }
-        Some(_) => return Err(format!("{LIFECYCLE_PATH} requires {CURRENT_PROJECT_FORMAT}.")),
+        Some(_) => return Err(format!("{LIFECYCLE_PATH} requires {PRE_OBJECT_ID_PROJECT_FORMAT} or later.")),
         None => Default::default(),
     };
     let legacy_appearance = project.format == LEGACY_APPEARANCE_PROJECT_FORMAT;
     let pre_intent = project.format == PRE_INTENT_PROJECT_FORMAT;
     let supports_appearance = current_format || pre_intent || legacy_appearance;
     let canonical_instances = match project.format.as_str() {
-        CURRENT_PROJECT_FORMAT => Some(CURRENT_INSTANCES_FORMAT),
+        PRE_OBJECT_ID_PROJECT_FORMAT | CURRENT_PROJECT_FORMAT => Some(CURRENT_INSTANCES_FORMAT),
         PRE_INTENT_PROJECT_FORMAT => Some(PRE_INTENT_INSTANCES_FORMAT),
         PRE_RECIPE_PROJECT_FORMAT | PRE_APPEARANCE_PROJECT_FORMAT | LEGACY_APPEARANCE_PROJECT_FORMAT => Some(PRE_APPEARANCE_INSTANCES_FORMAT),
         _ => None,
@@ -1241,9 +1250,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         );
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
-    // Object UUIDs are optional records of the current envelope and its sheets: all or none.
-    let identified = all_or_none(&saved_uuids, ENTRY_POINT)?;
-    if identified.is_some_and(|with| with && !current_format) {
+    // Schematic object UUIDs are required in project/76 and forbidden in earlier formats.
+    if object_id_format {
+        if saved_uuids.iter().any(|(_, uuid)| uuid.is_none()) {
+            return Err(format!("{ENTRY_POINT}: {CURRENT_PROJECT_FORMAT} requires a uuid on every component"));
+        }
+    } else if saved_uuids.iter().any(|(_, uuid)| uuid.is_some()) {
         return Err(format!("{ENTRY_POINT}: component uuids require {CURRENT_PROJECT_FORMAT}"));
     }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
@@ -1593,8 +1605,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
-    if class_thermal_format != net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal) {
-        return Err(format!("Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, and that format requires them."));
+    let has_class_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
+    if (class_thermal_format && !has_class_thermal) || (!class_thermal_format && !object_id_format && has_class_thermal) {
+        return Err(format!(
+            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT}, and {CLASS_THERMAL_PROJECT_FORMAT} requires them."
+        ));
     }
     let has_numbers = stored_registry.is_some_and(crate::nets::Registry::has_generated_numbers);
     if !supports_part_groups {
@@ -1691,8 +1706,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 reference.file
             ));
         }
-        let sheet_identified = all_or_none(&sheet_uuids, &reference.file)?;
-        if sheet_identified.is_some_and(|with| with && !current_format) {
+        if object_id_format {
+            if sheet_uuids.iter().any(|(_, uuid)| uuid.is_none()) {
+                return Err(format!("{}: {CURRENT_PROJECT_FORMAT} requires a uuid on every schematic object", reference.file));
+            }
+        } else if sheet_uuids.iter().any(|(_, uuid)| uuid.is_some()) {
             return Err(format!("{}: object uuids require {CURRENT_PROJECT_FORMAT}", reference.file));
         }
         saved_uuids.extend(sheet_uuids);
@@ -2927,20 +2945,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if let Some(records) = instance_records {
         project_data.install_sheet_instances(records)?;
     }
-    if current_format && saved_uuids.iter().any(|(_, uuid)| uuid.is_some()) {
-        if saved_uuids.iter().any(|(_, uuid)| uuid.is_none()) {
-            return Err(format!("{ENTRY_POINT}, sheets: every schematic object record needs a uuid, or none may have one"));
-        }
+    if object_id_format {
         let records = saved_uuids.into_iter().map(|(key, uuid)| (key, uuid.unwrap_or_default()));
         let table = crate::identity::ObjectIds::from_records(records).map_err(|error| format!("{ENTRY_POINT}, sheets: {error}"))?;
         project_data.object_ids = Arc::new(table);
         if project_data.object_keys().filter_map(|(kind, counter)| project_data.object_uuid(kind, counter)).any(|id| sheet_ids.contains(&id)) {
             return Err(format!("{ENTRY_POINT}, sheets: an object uuid repeats a project or sheet id"));
         }
-    } else if current_format && saved_uuids.is_empty() {
-        // A current project without schematic objects has nothing to identify: its table is
-        // already complete, so opening it is not an upgrade that holds back the timed Save.
-        project_data.object_ids = Arc::new(crate::identity::ObjectIds::initialized());
     }
     if class_intent {
         for class in &project_data.net_classes.definitions {
@@ -3149,7 +3160,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = CLASS_THERMAL_PROJECT_FORMAT;
+    const NEWEST: &'static str = CURRENT_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3717,6 +3728,7 @@ impl DocumentsEncoder {
                         );
                     }
                     let format = project_write_format_for(
+                        self.identified,
                         !p.assembly_variants().is_empty(),
                         self.header.has_pinned_models,
                         self.header.has_source_settings,
@@ -3794,7 +3806,7 @@ impl DocumentsEncoder {
                     if !p.model_storage.is_default() {
                         writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
-                    if p.net_classes.has_thermal() && !p.simulation_setups.is_empty() {
+                    if (self.identified || p.net_classes.has_thermal()) && !p.simulation_setups.is_empty() {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;

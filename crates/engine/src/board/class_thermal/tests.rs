@@ -128,12 +128,16 @@ fn thermal_settings_select_catalog_format_two_and_round_trip() {
         .unwrap();
     let thermal = encode_documents(s.snapshot().unwrap()).unwrap();
     let entry = document(&thermal, ENTRY_POINT);
-    assert_eq!(entry["format"], "pcbcraft-project/75");
+    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     assert_eq!(entry["net_classes"]["format"], THERMAL_FORMAT);
     assert_eq!(entry["net_classes"]["definitions"][0]["thermal"], json!({"connection":"thermal","spoke_width_nm":250_000}));
     assert_eq!(encode_documents(decode_documents(&thermal).unwrap()).unwrap(), thermal);
     let packed = crate::persistence::encode_packed(s.snapshot().unwrap()).unwrap();
     assert_eq!(crate::persistence::decode_packed(&packed).unwrap().documents, thermal);
+
+    let pre_uuid_thermal = encode_documents(s.snapshot().unwrap().without_held_ids()).unwrap();
+    assert_eq!(document(&pre_uuid_thermal, ENTRY_POINT)["format"], "pcbcraft-project/75");
+    let pre_uuid_plain = encode_documents(decode_documents(&plain).unwrap().without_held_ids()).unwrap();
 
     refused(&thermal, |v| v["net_classes"]["format"] = json!(FORMAT), "Class thermal settings require pcbcraft-net-classes/2");
     refused(&plain, |v| v["net_classes"]["format"] = json!(THERMAL_FORMAT), "requires class thermal settings");
@@ -141,15 +145,15 @@ fn thermal_settings_select_catalog_format_two_and_round_trip() {
     refused(&thermal, |v| v["net_classes"]["definitions"][0]["thermal"]["spoke_width_nm"] = json!(1), "spoke_width_nm must be");
     refused(&thermal, |v| v["net_classes"]["definitions"][0]["thermal"]["spoke_angle_mdeg"] = json!(0), "unknown field");
     for earlier in ["pcbcraft-project/68", "pcbcraft-project/73"] {
-        refused(&thermal, |v| v["format"] = json!(earlier), "Class thermal settings require pcbcraft-project/75");
+        refused(&pre_uuid_thermal, |v| v["format"] = json!(earlier), "Class thermal settings require pcbcraft-project/75");
     }
-    refused(&plain, |v| v["format"] = json!("pcbcraft-project/75"), "that format requires them");
+    refused(&pre_uuid_plain, |v| v["format"] = json!("pcbcraft-project/75"), "requires them");
     // How a reader that knows neither the project format nor the class field reports the file.
     let unknown = |v: &mut Value| {
-        v["format"] = json!("pcbcraft-project/76");
+        v["format"] = json!("pcbcraft-project/77");
         v["net_classes"]["definitions"][0]["thermal_of_the_future"] = json!({});
     };
-    refused(&thermal, unknown, "saved by a newer PCBCraft in format pcbcraft-project/76; this version reads formats up to pcbcraft-project/75");
+    refused(&thermal, unknown, "saved by a newer PCBCraft in format pcbcraft-project/77; this version reads formats up to pcbcraft-project/76");
 
     // Clearing returns to format 1; the definition differs from `plain` only in its revision.
     apply(&mut s, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":{},"thermal":{}})).unwrap();
@@ -209,7 +213,7 @@ fn thermal_settings_keep_a_simulation_setup() {
     let target = s.project().unwrap().sheet_target();
     apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":target.id(),"configuration":{"playback_speed":2.0}})).unwrap();
     let both = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(document(&both, ENTRY_POINT)["format"], "pcbcraft-project/75");
+    assert_eq!(document(&both, ENTRY_POINT)["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     assert_eq!(document(&both, ENTRY_POINT)["simulation_setup"], json!(true));
     assert!(project_owns_simulation_setup(&both[ENTRY_POINT]));
     let reopened = decode_documents(&both).unwrap();

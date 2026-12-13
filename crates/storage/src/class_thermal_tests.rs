@@ -39,18 +39,19 @@ fn class_thermal_settings_and_a_simulation_setup_round_trip_together() {
     session.apply("project.new", &json!({"name":"Both","create_board":true})).unwrap();
     let sheet = session.project().unwrap().sheet_target().id();
     apply(&mut session, SET_SETUP, json!({"sheet":sheet,"configuration":{"playback_speed":2.0}}));
-    let setup_only = round_trip(&session, &folder, None, "pcbcraft-project/74");
+    let current = pcbcraft_engine::persistence::CURRENT_PROJECT_FORMAT;
+    let setup_only = round_trip(&session, &folder, None, current);
 
     let thermal = json!({"connection":"thermal","spoke_width_nm":250_000});
     apply(&mut session, net_classes::CREATE, json!({"name":"Power","rules":{},"thermal":thermal}));
-    let both = round_trip(&session, &folder, Some(&setup_only), "pcbcraft-project/75");
+    let both = round_trip(&session, &folder, Some(&setup_only), current);
     assert_eq!(both[SIMULATION_SETUP_PATH], setup_only[SIMULATION_SETUP_PATH]);
     let reopened = decode_documents(&load(&folder).unwrap()).unwrap();
     assert_eq!(reopened.simulation_setup(), session.project().unwrap().simulation_setup());
     assert_eq!(reopened.net_classes().definitions, session.project().unwrap().net_classes().definitions);
 
     apply(&mut session, SET_SETUP, json!({"sheet":sheet,"configuration":{}}));
-    let thermal_only = round_trip(&session, &folder, Some(&both), "pcbcraft-project/75");
+    let thermal_only = round_trip(&session, &folder, Some(&both), current);
     assert!(!thermal_only.contains_key(SIMULATION_SETUP_PATH) && !folder.join(SIMULATION_SETUP_PATH).exists());
     fs::write(folder.join(SIMULATION_SETUP_PATH), b"user data").unwrap();
     assert_eq!(load(&folder).unwrap(), thermal_only);

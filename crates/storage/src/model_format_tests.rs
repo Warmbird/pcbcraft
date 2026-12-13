@@ -100,11 +100,11 @@ fn write_raw_folder(root: &Path, documents: &pcbcraft_engine::persistence::Docum
 fn pinned_model_folder_and_packed_saves_with_variants() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Pinned model without assembly variants: folder + packed save use project/70, and
+    // 1. Pinned model without assembly variants: folder + packed save use project/76, and
     //    `variants/` remains unowned until the project actually creates a variant.
     let mut session = bound_session(true);
     let model_only = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&model_only[ENTRY_POINT]).as_deref(), Some(MODEL_FORMAT));
+    assert_eq!(document_format(&model_only[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     assert!(model_only.contains_key(MODEL_PATH));
 
     let folder = dir.path().join("model-folder");
@@ -123,7 +123,7 @@ fn pinned_model_folder_and_packed_saves_with_variants() {
     // adding the first variant refuses to clobber an unregistered variant filename.
     session.apply(CREATE_VARIANT, &json!({"variant":LITE,"name":"Lite","expected_revision":session.revision()})).unwrap();
     let with_variant = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&with_variant[ENTRY_POINT]).as_deref(), Some(MODEL_FORMAT));
+    assert_eq!(document_format(&with_variant[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     assert!(with_variant.contains_key(MODEL_PATH));
     assert!(with_variant.contains_key(&format!("variants/{LITE}.json")));
 
@@ -160,11 +160,11 @@ fn pinned_model_folder_and_packed_saves_with_variants() {
     assert_eq!(reopened_packed.assembly_variants().len(), 1);
     assert_eq!(encode_documents(reopened_packed).unwrap(), with_variant);
 
-    // Deleting the part while keeping the variant drops the pinned model and returns to project/69.
+    // Deleting the part while keeping the variant drops the pinned model while keeping project/76.
     let symbol = session.project().unwrap().symbols()[0].id();
     session.apply(DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
     let variant_only = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&variant_only[ENTRY_POINT]).as_deref(), Some(VARIANT_PROJECT_FORMAT));
+    assert_eq!(document_format(&variant_only[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     save(&folder, Some(&with_variant), &variant_only, &mut |_| Ok(())).unwrap();
     assert_eq!(load(&folder).unwrap(), variant_only);
     assert!(!folder.join(MODEL_PATH).exists());
@@ -185,25 +185,45 @@ fn pinned_model_folder_and_packed_saves_with_variants() {
 
     unpinned.apply(CREATE_VARIANT, &json!({"variant":LITE,"name":"Lite","expected_revision":unpinned.revision()})).unwrap();
     let unpinned_variant_docs = encode_documents(unpinned.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&unpinned_variant_docs[ENTRY_POINT]).as_deref(), Some(VARIANT_PROJECT_FORMAT));
+    assert_eq!(document_format(&unpinned_variant_docs[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     save(&unpinned_folder, Some(&unpinned_docs), &unpinned_variant_docs, &mut |_| Ok(())).unwrap();
     assert_eq!(load(&unpinned_folder).unwrap(), unpinned_variant_docs);
     let unpinned_variant_archive = dir.path().join("unpinned-variant.pc");
     in_place::create(unpinned.snapshot().unwrap(), None, unpinned_variant_archive.clone(), Encoding::Zip, false).unwrap();
     assert_eq!(decode_packed(&fs::read(&unpinned_variant_archive).unwrap()).unwrap().documents, unpinned_variant_docs);
 
-    // Deleting the variant restores project/68 cleanly.
+    // Deleting the variant restores the unpinned project/76 documents cleanly.
     unpinned.apply(DELETE_VARIANT, &json!({"variant":LITE,"expected_revision":unpinned.revision()})).unwrap();
     let restored = encode_documents(unpinned.snapshot().unwrap()).unwrap();
     assert_eq!(document_format(&restored[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     save(&unpinned_folder, Some(&unpinned_variant_docs), &restored, &mut |_| Ok(())).unwrap();
     assert_eq!(load(&unpinned_folder).unwrap(), restored);
 
-    // 4. Read gate on BOTH folder open and packed open: project/68 and project/69 refuse
+    // 4. Read gate on BOTH folder open and packed open: pre-UUID project/68 and project/69 refuse
     //    `library/models/...`.
+    let strip_uuids = |documents: &pcbcraft_engine::persistence::Documents| {
+        let mut stripped = documents.clone();
+        for (path, bytes) in &mut stripped {
+            let lists: &[&str] = if path == ENTRY_POINT {
+                &["components"]
+            } else if path.starts_with("sheets/") {
+                &["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"]
+            } else {
+                continue;
+            };
+            let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            for list in lists {
+                for record in value.get_mut(*list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+                    record.as_object_mut().unwrap().remove("uuid");
+                }
+            }
+            *bytes = serde_json::to_vec_pretty(&value).unwrap();
+        }
+        stripped
+    };
     for (name, downgraded) in [
-        ("bad-68", replace_entry_format(&model_only, MODEL_FORMAT, CURRENT_PROJECT_FORMAT)),
-        ("bad-69", replace_entry_format(&with_variant, MODEL_FORMAT, VARIANT_PROJECT_FORMAT)),
+        ("bad-68", replace_entry_format(&strip_uuids(&model_only), CURRENT_PROJECT_FORMAT, "pcbcraft-project/68")),
+        ("bad-69", replace_entry_format(&strip_uuids(&with_variant), CURRENT_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT)),
     ] {
         let bad_folder = dir.path().join(name);
         write_raw_folder(&bad_folder, &downgraded);

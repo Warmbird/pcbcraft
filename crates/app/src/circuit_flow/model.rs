@@ -754,7 +754,7 @@ mod tests {
 
     #[test]
     fn source_properties_override_setup_and_survive_undo_and_save() {
-        use pcbcraft_engine::persistence::{ENTRY_POINT, SIMULATION_PROJECT_FORMAT, decode_documents, encode_documents};
+        use pcbcraft_engine::persistence::{CURRENT_PROJECT_FORMAT, ENTRY_POINT, decode_documents, encode_documents};
 
         let mut session = Session::default();
         session.apply("project.new", &json!({})).unwrap();
@@ -797,7 +797,7 @@ mod tests {
 
         let documents = encode_documents(updated.clone()).unwrap();
         let header: serde_json::Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
-        assert_eq!(header["format"], SIMULATION_PROJECT_FORMAT);
+        assert_eq!(header["format"], CURRENT_PROJECT_FORMAT);
         let reopened = decode_documents(&documents).unwrap();
         assert!((supply(&reopened) - 7.0).abs() < 1e-9);
         assert_eq!(label(&reopened), label(&updated));

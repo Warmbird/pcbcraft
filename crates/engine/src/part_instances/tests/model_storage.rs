@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     library::{parts::ModelRecord, sources::NativeSource},
-    persistence::{Documents, ENTRY_POINT, document_format, has_current_write_formats},
+    persistence::{CURRENT_PROJECT_FORMAT, Documents, ENTRY_POINT, document_format, has_current_write_formats},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -134,7 +134,7 @@ fn embedded_models_save_their_bytes_and_reopen_offline() {
     session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
     let native = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry = String::from_utf8(native[ENTRY_POINT].clone()).unwrap();
-    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(STORAGE_FORMAT));
+    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     assert!(entry.contains("\"model_storage\": {\"default\":\"embed\"},"), "{entry}");
     assert_eq!(native.get(&asset(BODY)).map(Vec::as_slice), Some(BODY));
     assert!(native.contains_key(BODY_RECORD));
@@ -161,7 +161,7 @@ fn embedded_models_save_their_bytes_and_reopen_offline() {
 fn switching_back_to_link_keeps_record_identity_and_alignment() {
     let mut session = fixture(&[("resistor-body", BODY, "allowed")], library(&[BODY]));
     let linked = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&linked[ENTRY_POINT]).as_deref(), Some(MODEL_FORMAT));
+    assert_eq!(document_format(&linked[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     assert!(session.inspect()["project"].get("model_storage").is_none(), "Link is not reported");
     try_set(&mut session, json!({"default":"embed"})).unwrap();
     assert_eq!(session.inspect()["project"]["model_storage"], json!({"default":"embed"}));
@@ -348,10 +348,12 @@ fn model_storage_is_gated_to_project_72() {
     try_set(&mut session, json!({"default":"embed"})).unwrap();
     let native = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry = String::from_utf8(native[ENTRY_POINT].clone()).unwrap();
+    let pre_uuid_native = encode_documents(session.snapshot().unwrap().without_held_ids()).unwrap();
+    let pre_uuid_entry = String::from_utf8(pre_uuid_native[ENTRY_POINT].clone()).unwrap();
 
     for format in [MODEL_FORMAT, SIMULATION_FORMAT] {
-        let mut older = native.clone();
-        older.insert(ENTRY_POINT.into(), entry.replacen(STORAGE_FORMAT, format, 1).into_bytes());
+        let mut older = pre_uuid_native.clone();
+        older.insert(ENTRY_POINT.into(), pre_uuid_entry.replacen(STORAGE_FORMAT, format, 1).into_bytes());
         let error = decode_documents(&older).unwrap_err();
         assert!(error.contains("model_storage") && error.contains(format), "{error}");
     }
@@ -566,7 +568,7 @@ fn a_simulation_only_project_stays_project_71() {
     let mut session = fixture(&[("resistor-body", BODY, "allowed")], library(&[BODY]));
     let settings = add_simulation_source(&mut session);
     let native = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(SIMULATION_FORMAT));
+    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     assert!(!String::from_utf8_lossy(&native[ENTRY_POINT]).contains("model_storage"));
     assert!(!native.keys().any(|path| path.starts_with("assets/")));
 
@@ -585,7 +587,7 @@ fn simulation_sources_and_embedded_models_save_and_reopen_together() {
     try_set(&mut session, json!({"default":"embed"})).unwrap();
     session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
     let native = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(STORAGE_FORMAT));
+    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     assert_eq!(native.get(&asset(BODY)).map(Vec::as_slice), Some(BODY));
 
     let reopened = decode_documents(&native).unwrap();
@@ -605,7 +607,7 @@ fn simulation_sources_and_embedded_models_save_and_reopen_together() {
         .apply(crate::net_labels::ADD, &json!({"name":"${PROJECTNAME}","style":"local","x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
         .unwrap();
     let with_expression = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&with_expression[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/73"));
+    assert_eq!(document_format(&with_expression[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     let reopened = decode_documents(&with_expression).unwrap();
     assert_eq!(reopened.asset_payload(&asset(BODY)), Some(BODY));
     assert_eq!(simulation_sources(&reopened), vec![settings]);

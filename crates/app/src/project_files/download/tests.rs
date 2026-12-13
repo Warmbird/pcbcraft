@@ -35,8 +35,9 @@ fn unchanged_download_advances_the_project_header() {
     let mut previous = current.clone();
     let entry = String::from_utf8(previous[ENTRY_POINT].clone()).unwrap().replacen(CURRENT_PROJECT_FORMAT, "pcbcraft-project/16", 1);
     previous.insert(ENTRY_POINT.into(), entry.into_bytes());
-    let opened = decode_documents(&previous).unwrap();
-    let baseline = original_for_project(opened.clone(), Arc::new(previous), &opened).unwrap();
+    let raw = decode_documents(&previous).unwrap();
+    let opened = prepare_opened(raw.clone()).unwrap();
+    let baseline = original_for_project(raw, Arc::new(previous), &opened).unwrap();
     assert!(baseline.unchanged(&opened).is_none());
     assert_eq!(encode(opened, Some(baseline)), current);
     let reopened = decode_documents(&current).unwrap();
@@ -60,7 +61,7 @@ fn migrated_download_reuses_only_logically_unchanged_documents() {
         assert!(!Arc::ptr_eq(&saved, &current));
         let baseline = original_for_project(saved.clone(), Arc::new(original.clone()), &current).unwrap();
         assert!(baseline.unchanged(&current).is_none(), "migrated input cannot download the old document set");
-        assert_eq!(baseline.unchanged(&saved).unwrap().as_ref(), &original);
+        assert!(baseline.unchanged(&saved).is_none(), "pre-UUID project/68 input needs upgrading to project/76");
         let downloaded = encode(current.clone(), Some(baseline));
         let reopened = decode_documents(&downloaded).unwrap();
         assert!(reopened.has_sheet_occurrences());

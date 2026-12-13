@@ -224,12 +224,12 @@ fn variants_save_and_reopen_and_leave_other_projects_unchanged() {
     let mut f = valued();
     let r1 = component_of(&f.s, &f.symbols[2]);
     let before = encode_documents(f.s.snapshot().unwrap()).unwrap();
-    assert!(String::from_utf8_lossy(&before["project.json"]).contains("\"pcbcraft-project/68\""));
+    assert!(String::from_utf8_lossy(&before["project.json"]).contains(crate::persistence::CURRENT_PROJECT_FORMAT));
     create(&mut f.s, LITE, "Lite");
     populate(&mut f.s, LITE, json!({r1.clone(): false}));
     let saved = encode_documents(f.s.snapshot().unwrap()).unwrap();
     let entry = String::from_utf8_lossy(&saved["project.json"]).into_owned();
-    assert!(entry.contains("\"pcbcraft-project/69\"") && entry.contains(&format!("\"assembly_variants\": [\"{LITE}\"]")), "{entry}");
+    assert!(entry.contains(crate::persistence::CURRENT_PROJECT_FORMAT) && entry.contains(&format!("\"assembly_variants\": [\"{LITE}\"]")), "{entry}");
     let path = format!("variants/{LITE}.json");
     assert!(saved.contains_key(&path), "{:?}", saved.keys().collect::<Vec<_>>());
     let document = String::from_utf8_lossy(&saved[&path]).into_owned();
@@ -275,13 +275,15 @@ fn inconsistent_variant_storage_is_refused() {
     let error = decode_documents(&unregistered).unwrap_err();
     assert!(error.contains(&path), "{error}");
 
-    let entry = String::from_utf8(saved["project.json"].clone()).unwrap();
-    let mut old_header = saved.clone();
+    let pre_uuid_before = encode_documents(decode_documents(&before).unwrap().without_held_ids()).unwrap();
+    let pre_uuid_saved = encode_documents(f.s.snapshot().unwrap().without_held_ids()).unwrap();
+    let entry = String::from_utf8(pre_uuid_saved["project.json"].clone()).unwrap();
+    let mut old_header = pre_uuid_saved.clone();
     old_header.insert("project.json".into(), entry.replace("pcbcraft-project/69", "pcbcraft-project/68").into_bytes());
     assert!(decode_documents(&old_header).unwrap_err().contains("assembly_variants"));
 
-    let mut empty = before.clone();
-    let entry = String::from_utf8(before["project.json"].clone()).unwrap();
+    let mut empty = pre_uuid_before.clone();
+    let entry = String::from_utf8(pre_uuid_before["project.json"].clone()).unwrap();
     empty.insert("project.json".into(), entry.replace("pcbcraft-project/68", "pcbcraft-project/69").into_bytes());
     assert!(decode_documents(&empty).unwrap_err().contains("assembly_variants"));
 

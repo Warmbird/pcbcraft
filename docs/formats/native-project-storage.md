@@ -31,7 +31,8 @@ memberships and instances/7 added the compact UUID dictionary. Project/45 added
 to the registry alongside either membership representation. The
 [current instance format](#board-instance-records) accepts these records
 together and keeps the same header when optional records are removed. Current
-project/68 records may also carry optional [object UUIDs](#object-uuid-records).
+`pcbcraft-project/76` records require [object UUIDs](#object-uuid-records) on
+every component and sheet schematic object record.
 
 Project/23 adds persistent generated net numbers to the same instance registry,
 using instances/4 in its historical board-owned form. A stored record's positive `generated_number`
@@ -104,20 +105,20 @@ does not confirm a durable write and does not clear the editor's dirty state.
 ### Native write policy
 
 Opening or inspecting a supported older project leaves its files untouched.
-Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
-(`pcbcraft-project/69` while the project has
-[assembly variants](#assembly-variants) without pinned 3D model records, and
-`pcbcraft-project/70` while any placed part pins a 3D model record, with
-assembly variants optional, `pcbcraft-project/71` when a placed component
-has simulation source settings, `pcbcraft-project/72` while the
-[3D model storage](#3d-model-storage) setting is not all Link, `pcbcraft-project/73`
-when scalar electrical names contain the reserved `${` prefix, `pcbcraft-project/74`
-when a sheet has a saved Simulation setup, or `pcbcraft-project/75` while a net class has
-[thermal settings](net-classes.md#class-thermal-settings), with every earlier record optional),
-and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
-sheets described under [current sheet records](#current-sheet-records)). A registered board uses
-`pcbcraft-board/59` for `board.json` unless its authored records require one of the
-[other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
+Folder saves and packed exports write `pcbcraft-project/76` for `project.json`
+(a superset of `/68` through `/75` with every earlier optional record—
+[assembly variants](#assembly-variants), pinned 3D model records, simulation
+source settings, [3D model storage](#3d-model-storage), variable `${` scalar
+electrical names, Simulation setups via `"simulation_setup": true`, and net
+class [thermal settings](net-classes.md#class-thermal-settings)—optional, plus
+required [object UUIDs](#object-uuid-records) on every component and sheet
+schematic object record), and `pcbcraft-sheet/10` for each schematic sheet
+(sheet/11, sheet/12 or sheet/14–sheet/20 for the sheets described under
+[current sheet records](#current-sheet-records)). Earlier formats `/68` through
+`/75` remain readable (without object UUIDs) and upgrade to `pcbcraft-project/76`
+on Save. A registered board uses `pcbcraft-board/59` for `board.json` unless its
+authored records require one of the [other current board write formats](#current-board-records).
+The instance document uses `pcbcraft-instances/12`.
 Project version 68 adds optional authored electrical intent to version 63, and
 instances version 12 adds optional board-owned net intent to version 10. Version
 63 added optional net wire appearance to version 62. Version 62 added optional
@@ -1510,10 +1511,12 @@ single-file encoding refuses parameters.
 
 Components, placed symbols, wires, junctions, net labels, hierarchical labels and
 sheet symbols have persistent UUIDs (see [object identity](object-identity.md#schematic-object-uuids)).
-Opening a project without saved schematic UUIDs allocates new random IDs in
-memory. The first Save upgrades the file and persists them, even if no edit was made. New objects also get random UUIDs.
-The UUIDs are an optional `uuid` field in the current project format; no project,
-instance or sheet format number changes for them:
+Opening a project without saved schematic UUIDs (`pcbcraft-project/75` or earlier)
+allocates new random IDs in memory. The first Save (desktop Save, browser Download
+or headless `file.save`) upgrades the file to `pcbcraft-project/76` and persists
+them, even if no edit was made. New objects also get random UUIDs.
+`pcbcraft-project/76` requires a `uuid` field on every component and sheet
+schematic object record; instance and sheet format numbers do not change for them:
 
 ```json
 {"id":2,"library":"basic-components","definition":"resistor","definition_revision":3,"reference_number":1,"reference":"R1","value":"R","uuid":"3f6c1a2e-8b4d-4e5f-9a1b-2c3d4e5f6a7b"}
@@ -1521,17 +1524,18 @@ instance or sheet format number changes for them:
 
 The `uuid` comes last in every component, symbol, junction, wire, net label,
 hierarchical label and sheet symbol record; the record's other fields keep their
-meanings. The writer uses sheet/11 for sheets with explicit parent pin positions
-and sheet/10 otherwise, with or without UUIDs. Board-owned instance documents
-are unchanged. Either every schematic object record of the project and
-all its sheets carries a non-nil `uuid` in lower-case hyphenated form or none
-does; `null`, other text forms and other types are refused. Saved schematic
-UUIDs are unique across these seven kinds in all the project's documents and
-differ from its project and sheet ids. A `uuid` under an older project format is
-refused. A build without UUID support refuses a file that carries them, because
-these documents deny unknown fields. Saving an empty project or deleting the last
-schematic object does not change its format. The diagnostic single-file encoding
-refuses projects with a schematic UUID table.
+meanings. The writer uses the same sheet formats (`sheet/10`, `sheet/11`, `sheet/12`,
+`sheet/14`–`sheet/20`) as before, with `uuid` carried under `pcbcraft-project/76`.
+Board-owned instance documents are unchanged. In `pcbcraft-project/76`, every
+schematic object record of `project.json` and all its sheets must carry a non-nil
+`uuid` in lower-case hyphenated form; missing values, `null`, other text forms and
+other types are refused. Saved schematic UUIDs are unique across these seven kinds
+in all the project's documents and differ from its project and sheet ids. A `uuid`
+under `pcbcraft-project/75` or any earlier project format is refused. Older builds
+that read up to `pcbcraft-project/75` refuse `pcbcraft-project/76` with a
+newer-format error instead of failing on an unknown field. Saving an empty project
+or deleting the last schematic object keeps `pcbcraft-project/76`. The diagnostic
+single-file encoding refuses projects with a schematic UUID table.
 
 ### Part-group records
 

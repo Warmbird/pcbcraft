@@ -376,11 +376,9 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
     Some((scope, path))
 }
 
-/// The on-disk snapshot and storage baseline that `file.save` writes back against, together with
-/// the opening-upgraded snapshot served to the session when `prepare_opened` changed it.
+/// The on-disk snapshot and storage baseline that `file.save` writes back against.
 struct Saved {
     on_disk: Arc<Project>,
-    opened: Option<Arc<Project>>,
     baseline: Baseline,
 }
 
@@ -407,16 +405,15 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 
 /// Open `path` (made absolute against the working folder) through the desktop's reader and
 /// serve the snapshot with the desktop's in-memory opening upgrades applied, such as paper for
-/// a sheet without any or permanent schematic object IDs. Keeping both the raw on-disk snapshot
-/// and the opening-upgraded one lets an unedited `file.save` write nothing on current-format
-/// files while any later edit publishes all opening upgrades atomically against the true
-/// on-disk baseline (never mixing UUID-bearing and UUID-less schematic documents).
+/// a sheet without any or permanent schematic object IDs. Keeping the raw on-disk snapshot
+/// as `on_disk` lets an already-current unedited `file.save` write nothing while any opening
+/// upgrade (such as pre-UUID `pcbcraft-project/68`..`75` to `pcbcraft-project/76`) is written
+/// atomically on the first `file.save`, even without edits, while retaining unrelated documents.
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
     let (on_disk, baseline) = pcbcraft_storage::in_place::open(&path)?;
     let project = prepare_opened(Arc::clone(&on_disk))?;
-    let opened = (!Arc::ptr_eq(&project, &on_disk)).then(|| Arc::clone(&project));
-    Ok(Opened { project, saved: Some(Saved { on_disk, opened, baseline }) })
+    Ok(Opened { project, saved: Some(Saved { on_disk, baseline }) })
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
@@ -468,9 +465,7 @@ fn save_in_place(saved: &mut Option<Saved>, project: Arc<Project>) -> Result<Sav
             "The open project is not the one this session opened; use file.save_as to write it as a new project.",
         ));
     }
-    let unedited_opening = !current.baseline.needs_upgrade() && current.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &project));
-    let to_write = if unedited_opening { Arc::clone(&current.on_disk) } else { Arc::clone(&project) };
-    let (written, next) = match current.baseline.save(to_write, Some(&current.on_disk), &mut |_| Ok(())) {
+    let (written, next) = match current.baseline.save(Arc::clone(&project), Some(&current.on_disk), &mut |_| Ok(())) {
         Ok(written) => written,
         Err(error) => {
             let path = current.baseline.path().display().to_string();
@@ -481,12 +476,8 @@ fn save_in_place(saved: &mut Option<Saved>, project: Arc<Project>) -> Result<Sav
             return Err(Failure::new(ErrorCode::Unavailable, format!("could not save {path}: {message}")));
         }
     };
-    let (result_snapshot, next_saved) = if unedited_opening {
-        (project, Saved { on_disk: written, opened: current.opened.clone(), baseline: next })
-    } else {
-        (Arc::clone(&written), Saved { on_disk: written, opened: None, baseline: next })
-    };
-    let result = SavedProject { snapshot: result_snapshot, path: next_saved.baseline.path().to_owned(), encoding: next_saved.baseline.encoding() };
+    let next_saved = Saved { on_disk: Arc::clone(&written), baseline: next };
+    let result = SavedProject { snapshot: written, path: next_saved.baseline.path().to_owned(), encoding: next_saved.baseline.encoding() };
     *saved = Some(next_saved);
     Ok(result)
 }
@@ -1084,6 +1075,9 @@ mod tests {
                 continue;
             };
             let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            if path == ENTRY_POINT {
+                value["format"] = serde_json::json!("pcbcraft-project/68");
+            }
             for list in lists {
                 for record in value.get_mut(*list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
                     record.as_object_mut().unwrap().remove("uuid");
@@ -1099,21 +1093,49 @@ mod tests {
         }
         let (raw, baseline) = pcbcraft_storage::in_place::open(&path).unwrap();
         assert!(!raw.saves_object_ids(), "fixture must start without schematic object UUIDs");
-        assert!(!baseline.needs_upgrade(), "fixture must already use current format headers");
+        assert!(baseline.needs_upgrade(), "pre-UUID project/68 fixture must need format upgrade to project/76");
         path
     }
 
-    /// Saving a single-document edit (`project.rename` or `schematic.move_symbol`) on a pre-UUID
-    /// current-format project upgrades all schematic documents atomically so the saved project
-    /// reopens cleanly with permanent object IDs, even after an earlier unedited `file.save`.
+    /// Saving a pre-UUID project via headless `file.save` upgrades all schematic documents
+    /// atomically to `pcbcraft-project/76` with the session's adopted object UUIDs, both when
+    /// saved immediately without edits (with a subsequent unedited save writing nothing) and
+    /// when saved after a single-document edit (`project.rename` or `schematic.move_symbol`).
     #[test]
-    fn headless_save_of_pre_uuid_current_project_writes_object_ids_consistently() {
+    fn headless_save_of_pre_uuid_project_writes_object_ids_consistently() {
         for encoding in [Encoding::Json, Encoding::Zip] {
+            // 1. An unedited `file.save` writes the adopted UUIDs and upgrades to project/76.
+            {
+                let dir = tempfile::tempdir().unwrap();
+                let root = std::fs::canonicalize(dir.path()).unwrap();
+                let path = pre_uuid_current_project(&root, encoding);
+                let opened = load_project(&path, SessionScope::Edit).unwrap();
+                let expected_uuids: Vec<_> =
+                    opened.project.object_keys().map(|key| (key, opened.project.object_uuid(key.0, key.1).unwrap())).collect();
+                assert!(!expected_uuids.is_empty());
+                let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(opened));
+
+                let upgraded = save(&mut session);
+                assert_ne!(upgraded["isError"], true, "{upgraded}");
+                let (reopened_raw, reopened_baseline) = pcbcraft_storage::in_place::open(&path).unwrap();
+                assert!(reopened_raw.saves_object_ids(), "{encoding:?} unedited save must persist UUIDs");
+                assert!(!reopened_baseline.needs_upgrade(), "{encoding:?} upgraded project must be current format");
+                for (key, uuid) in &expected_uuids {
+                    assert_eq!(reopened_raw.object_uuid(key.0, key.1), Some(*uuid), "{encoding:?}");
+                }
+
+                // A second unedited `file.save` writes nothing now that the project is upgraded.
+                let after_upgrade = project_bytes(&path);
+                let noop = save(&mut session);
+                assert_ne!(noop["isError"], true, "{noop}");
+                assert_eq!(project_bytes(&path), after_upgrade, "{encoding:?} second unedited save must write nothing");
+            }
+
+            // 2. Direct single-document edits on a pre-UUID project also upgrade atomically.
             for edit_sheet in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
                 let root = std::fs::canonicalize(dir.path()).unwrap();
                 let path = pre_uuid_current_project(&root, encoding);
-                let before = project_bytes(&path);
                 let opened = load_project(&path, SessionScope::Edit).unwrap();
                 let expected_uuids: Vec<_> =
                     opened.project.object_keys().map(|key| (key, opened.project.object_uuid(key.0, key.1).unwrap())).collect();
@@ -1121,14 +1143,6 @@ mod tests {
                 let first_sheet = opened.project.sheet_target().id();
                 let symbol = opened.project.symbols()[0].id();
                 let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(opened));
-
-                // An unedited save leaves the pre-UUID files untouched and keeps the true baseline.
-                let noop = save(&mut session);
-                assert_ne!(noop["isError"], true, "{noop}");
-                assert_eq!(project_bytes(&path), before, "{encoding:?} edit_sheet={edit_sheet}");
-                assert!(!pcbcraft_storage::in_place::open(&path).unwrap().0.saves_object_ids());
-                let revision =
-                    serde_json::from_str::<serde_json::Value>(noop["content"][0]["text"].as_str().unwrap()).unwrap()["revision"].as_u64().unwrap();
 
                 if edit_sheet {
                     let moved = pcbcraft_mcp::call_tool(
@@ -1141,7 +1155,7 @@ mod tests {
                                 "symbol": symbol,
                                 "x_nm": 1_270_000,
                                 "y_nm": 0,
-                                "expected_revision": revision
+                                "expected_revision": 0
                             },
                             "inspect": false
                         }),
@@ -1154,8 +1168,9 @@ mod tests {
 
                 let written = save(&mut session);
                 assert_ne!(written["isError"], true, "{written}");
-                let (reopened_raw, _) = pcbcraft_storage::in_place::open(&path).unwrap();
+                let (reopened_raw, reopened_baseline) = pcbcraft_storage::in_place::open(&path).unwrap();
                 assert!(reopened_raw.saves_object_ids(), "{encoding:?} edit_sheet={edit_sheet}");
+                assert!(!reopened_baseline.needs_upgrade(), "{encoding:?} edit_sheet={edit_sheet}");
                 let reopened = pcbcraft_storage::open(&path).unwrap();
                 assert!(reopened.saves_object_ids(), "{encoding:?} edit_sheet={edit_sheet}");
                 if edit_sheet {

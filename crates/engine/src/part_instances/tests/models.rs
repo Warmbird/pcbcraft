@@ -83,7 +83,7 @@ fn pinned_models(project: &crate::Project) -> Vec<ModelRecord> {
 fn bound_model_records_are_pinned_and_reopen_offline() {
     let mut session = bound_fixture(true);
     let native = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(MODEL_FORMAT));
+    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     assert_eq!(
         native.get(MODEL_PATH).map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
         Some(record("resistor-body", "Resistor body").encode().unwrap())
@@ -109,8 +109,9 @@ fn bound_model_records_are_pinned_and_reopen_offline() {
 fn pinned_model_records_are_read_gated_to_project_70() {
     let session = bound_fixture(true);
     let native = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(MODEL_FORMAT));
-    let downgraded_68 = with_project_format(&native, MODEL_FORMAT, CURRENT_PROJECT_FORMAT);
+    let pre_uuid_native = encode_documents(session.snapshot().unwrap().without_held_ids()).unwrap();
+    assert_eq!(document_format(&pre_uuid_native[ENTRY_POINT]).as_deref(), Some(MODEL_FORMAT));
+    let downgraded_68 = with_project_format(&pre_uuid_native, MODEL_FORMAT, "pcbcraft-project/68");
     let err = decode_documents(&downgraded_68).err().unwrap();
     assert!(err.contains(MODEL_PATH) && err.contains(MODEL_FORMAT), "{err}");
     let packed_68 = encode_packed_documents(downgraded_68).unwrap();
@@ -119,7 +120,7 @@ fn pinned_model_records_are_read_gated_to_project_70() {
 
     let mut with_variant = bound_fixture(true);
     apply(&mut with_variant, CREATE_VARIANT, json!({"variant":LITE,"name":"Lite"}));
-    let variant_native = encode_documents(with_variant.snapshot().unwrap()).unwrap();
+    let variant_native = encode_documents(with_variant.snapshot().unwrap().without_held_ids()).unwrap();
     assert_eq!(document_format(&variant_native[ENTRY_POINT]).as_deref(), Some(MODEL_FORMAT));
     let downgraded_69 = with_project_format(&variant_native, MODEL_FORMAT, VARIANT_PROJECT_FORMAT);
     let err = decode_documents(&downgraded_69).err().unwrap();
@@ -135,15 +136,13 @@ fn pinned_model_records_are_read_gated_to_project_70() {
 }
 
 /// A missing or unreadable pinned record never blocks the open. The binding stays as authored;
-/// when no valid pinned model remains, re-encoding leaves the bad file out and returns
-/// `project.json` to `pcbcraft-project/68`. When another pinned model stays valid, the project
-/// keeps `pcbcraft-project/70` and `has_current_write_formats` stays true.
+/// re-encoding leaves the bad file out and keeps `pcbcraft-project/76`.
 #[test]
 fn missing_or_unreadable_model_records_keep_the_binding_and_open() {
     let session = bound_fixture(true);
     let native = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(MODEL_FORMAT));
-    let mut expected = with_project_format(&native, MODEL_FORMAT, CURRENT_PROJECT_FORMAT);
+    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+    let mut expected = native.clone();
     expected.remove(MODEL_PATH);
     let mut renamed: Json = serde_json::from_slice(&native[MODEL_PATH]).unwrap();
     renamed["id"] = json!("other-body");
@@ -155,7 +154,6 @@ fn missing_or_unreadable_model_records_keep_the_binding_and_open() {
         };
         let reopened = decode_documents(&documents).unwrap();
         assert!(pinned_models(&reopened).is_empty());
-        assert!(!has_current_write_formats(&documents, &reopened));
         let selection = reopened.components().next().unwrap().part.clone().unwrap();
         assert!(selection.resolved.definition.packages["0603"].model.is_some());
         assert_eq!(encode_documents(reopened).unwrap(), expected);
@@ -164,7 +162,7 @@ fn missing_or_unreadable_model_records_keep_the_binding_and_open() {
     let mut two_models = bound_fixture(true);
     add_second_bound_part(&mut two_models);
     let both = encode_documents(two_models.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&both[ENTRY_POINT]).as_deref(), Some(MODEL_FORMAT));
+    assert_eq!(document_format(&both[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     let mut one_damaged = both.clone();
     one_damaged.insert(MODEL_PATH.into(), b"not json".to_vec());
     let reopened = decode_documents(&one_damaged).unwrap();
@@ -175,8 +173,8 @@ fn missing_or_unreadable_model_records_keep_the_binding_and_open() {
     assert_eq!(encode_documents(reopened).unwrap(), expected_remaining);
 }
 
-/// A binding whose record is not loaded still places without a pin and keeps the prior project
-/// format (`pcbcraft-project/68`, or `pcbcraft-project/69` with assembly variants).
+/// A binding whose record is not loaded still places without a pin and saves under the current
+/// project format (`pcbcraft-project/76`).
 #[test]
 fn a_binding_without_a_loaded_record_places_without_a_pin() {
     let mut session = bound_fixture(false);
@@ -192,20 +190,20 @@ fn a_binding_without_a_loaded_record_places_without_a_pin() {
     apply(&mut session, CREATE_VARIANT, json!({"variant":LITE,"name":"Lite"}));
     let with_variant = encode_documents(session.snapshot().unwrap()).unwrap();
     assert!(!with_variant.contains_key(MODEL_PATH));
-    assert_eq!(document_format(&with_variant[ENTRY_POINT]).as_deref(), Some(VARIANT_PROJECT_FORMAT));
+    assert_eq!(document_format(&with_variant[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     assert_eq!(decode_packed(&encode_packed(session.snapshot().unwrap()).unwrap()).unwrap().documents, with_variant);
 }
 
-/// Projects with both pinned model records and assembly variants save under `pcbcraft-project/70`
-/// with `assembly_variants`, round-trip through split and packed codecs, refuse an empty variant
-/// registry, and return to `pcbcraft-project/69` when the last pinned model is removed.
+/// Projects with both pinned model records and assembly variants save under `pcbcraft-project/76`
+/// with `assembly_variants`, round-trip through split and packed codecs, and refuse an empty variant
+/// registry.
 #[test]
 fn pinned_model_records_combine_with_assembly_variants() {
     let mut session = bound_fixture(true);
     apply(&mut session, CREATE_VARIANT, json!({"variant":LITE,"name":"Lite"}));
     let native = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry = String::from_utf8(native[ENTRY_POINT].clone()).unwrap();
-    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(MODEL_FORMAT));
+    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     assert!(entry.contains(&format!("\"assembly_variants\": [\"{LITE}\"]")), "{entry}");
     assert!(native.contains_key(MODEL_PATH));
     assert!(native.contains_key(&format!("variants/{LITE}.json")));
@@ -222,19 +220,19 @@ fn pinned_model_records_combine_with_assembly_variants() {
     empty_variants.insert(ENTRY_POINT.into(), entry.replace(&format!("[\"{LITE}\"]"), "[]").into_bytes());
     assert!(decode_documents(&empty_variants).unwrap_err().contains("assembly_variants"));
 
-    // Deleting the last variant keeps project/70 for the pinned model.
+    // Deleting the last variant keeps the pinned model.
     apply(&mut session, DELETE_VARIANT, json!({"variant":LITE}));
     let without_variant = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&without_variant[ENTRY_POINT]).as_deref(), Some(MODEL_FORMAT));
+    assert_eq!(document_format(&without_variant[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     assert!(!without_variant.contains_key(&format!("variants/{LITE}.json")));
     assert!(without_variant.contains_key(MODEL_PATH));
 
-    // Re-adding the variant and deleting the part drops the pinned model and returns to project/69.
+    // Re-adding the variant and deleting the part drops the pinned model while keeping the variant.
     apply(&mut session, CREATE_VARIANT, json!({"variant":LITE,"name":"Lite"}));
     let symbol = session.project().unwrap().symbols()[0].id();
     apply(&mut session, DELETE_SYMBOL, json!({"symbol":symbol}));
     let variant_only = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(document_format(&variant_only[ENTRY_POINT]).as_deref(), Some(VARIANT_PROJECT_FORMAT));
+    assert_eq!(document_format(&variant_only[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
     assert!(!variant_only.contains_key(MODEL_PATH));
     assert!(variant_only.contains_key(&format!("variants/{LITE}.json")));
     assert_eq!(encode_documents(decode_documents(&variant_only).unwrap()).unwrap(), variant_only);
