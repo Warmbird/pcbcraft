@@ -6,11 +6,27 @@ use std::collections::BTreeMap;
 pub const UNROUTE_PART: &str = "pcb.unroute_part";
 
 #[derive(Default, serde::Serialize)]
-struct NetRemoval {
+struct NetCopper {
     net: usize,
     name: Option<String>,
     tracks: Vec<Uuid>,
     vias: Vec<Uuid>,
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, serde::Serialize)]
+struct PadRef {
+    footprint: String,
+    pad: String,
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd, serde::Serialize)]
+struct LockBlocked {
+    net: usize,
+    name: Option<String>,
+    pads: Vec<String>,
+    locked_tracks: Vec<Uuid>,
+    locked_vias: Vec<Uuid>,
+    connected_pads: Vec<PadRef>,
 }
 
 impl Session {
@@ -27,7 +43,9 @@ impl Session {
 }
 
 struct Planned<'a> {
-    report: Vec<NetRemoval>,
+    removed_by_net: Vec<NetCopper>,
+    kept_by_net: Vec<NetCopper>,
+    lock_blocked: Vec<LockBlocked>,
     context: Option<PartContext<'a>>,
 }
 
@@ -46,13 +64,13 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
     if !view.placement(footprint).is_some_and(|placement| placement.reference_on(project).is_some()) {
         return Err(CommandError::NotFound("Unknown placed footprint on the addressed board.".into()));
     }
-    let Planned { report, context } = plan(view, footprint).await?;
+    let Planned { removed_by_net, kept_by_net, lock_blocked, context } = plan(view, footprint).await?;
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let mut candidate = None;
-    if !report.is_empty() {
+    if !removed_by_net.is_empty() {
         let mut tracks = Vec::new();
         let mut vias = Vec::new();
-        for group in &report {
+        for group in &removed_by_net {
             yield_unit().await;
             for &id in &group.tracks {
                 yield_unit().await;
@@ -78,7 +96,16 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
             .await?;
         }
     }
-    Ok((candidate.filter(|_| !dry_run), json!({"dry_run":dry_run,"footprint":footprint,"removed_by_net":report})))
+    Ok((
+        candidate.filter(|_| !dry_run),
+        json!({
+            "dry_run": dry_run,
+            "footprint": footprint,
+            "removed_by_net": removed_by_net,
+            "kept_by_net": kept_by_net,
+            "lock_blocked": lock_blocked,
+        }),
+    ))
 }
 
 /// Resolve by intrinsic membership, never by the display name, and only walk islands
@@ -88,7 +115,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
     let lands = project_lands(view).await?;
     let (tracks, vias) = (view.tracks(), view.vias());
     if tracks.is_empty() && vias.is_empty() {
-        return Ok(Planned { report: Vec::new(), context: None });
+        return Ok(Planned { removed_by_net: Vec::new(), kept_by_net: Vec::new(), lock_blocked: Vec::new(), context: None });
     }
     let project = view.project();
     let local = &project.board.local_nets;
@@ -109,26 +136,49 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
         }
     }
     if !any_selected {
-        return Ok(Planned { report: Vec::new(), context: None });
+        return Ok(Planned { removed_by_net: Vec::new(), kept_by_net: Vec::new(), lock_blocked: Vec::new(), context: None });
     }
     let contacts = Contacts::new(&lands, tracks, vias).await;
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
     let via = |node: usize| node.checked_sub(via_start).and_then(|index| vias.get(index));
-    let anchor = |node| {
+    let is_locked = |node: usize| {
         if node < pads {
-            !selected(node)
+            false
         } else if node < via_start {
             track(node).is_some_and(|track| track.locked)
         } else {
-            via(node).is_some_and(|via| via.locked || via.net_assignment.is_some())
+            via(node).is_some_and(|via| via.locked)
         }
+    };
+    let retained = |node: usize| {
+        if node < pads {
+            !selected(node)
+        } else if node < via_start {
+            false
+        } else {
+            via(node).is_some_and(|via| via.net_assignment.is_some())
+        }
+    };
+    let anchor = |node: usize| retained(node) || is_locked(node);
+    let net_name = |net: usize| {
+        local.name(net).map(str::to_owned).or_else(|| intent.names.get(&net).cloned()).or_else(|| {
+            if let Some(baseline) = &project.board.baseline {
+                baseline.net_name(net)
+            } else {
+                Some(project.borrowed_electrical_connectivity().net_name(net))
+            }
+        })
     };
 
     let mut seen = vec![false; nodes];
     let mut parent = vec![None; nodes];
     let no_removals = vec![false; nodes];
     let mut protected = vec![false; nodes];
-    let mut report = BTreeMap::new();
+    let mut in_cut = vec![false; nodes];
+    let mut comp_seen = vec![false; nodes];
+    let mut removed_report = BTreeMap::new();
+    let mut kept_report = BTreeMap::new();
+    let mut lock_blocked = Vec::new();
     for root in 0..pads {
         yield_unit().await;
         if !selected(root) || seen.get_mut(root).map(|seen| std::mem::replace(seen, true)) != Some(false) {
@@ -157,36 +207,133 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
             continue;
         }
         let mut cut = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
-        let mut survivors = Vec::new();
+        prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut cut).await;
+        for &removed in &cut {
+            yield_unit().await;
+            if let Some(slot) = in_cut.get_mut(removed) {
+                *slot = true;
+            }
+            push_copper(&mut removed_report, net, removed, &net_name, track, via);
+        }
+        let mut has_lock = false;
         for &node in &island {
             yield_unit().await;
-            if !cut.contains(&node) && (protected.get(node) == Some(&true) || !selected(node)) {
-                survivors.push(node);
+            if node >= pads && in_cut.get(node) != Some(&true) {
+                has_lock |= is_locked(node);
+                push_copper(&mut kept_report, net, node, &net_name, track, via);
             }
         }
-        // Automatic vias on an arm can still be attached to copper that stays, even
-        // indirectly through another via. Only delete vias that lose those contacts.
-        contacts.walk_from(survivors, |_, via| via >= via_start && cut.remove(&via)).await;
-        for removed in cut {
-            yield_unit().await;
-            let group = report.entry(net).or_insert_with(|| NetRemoval {
-                net,
-                name: local.name(net).map(str::to_owned).or_else(|| intent.names.get(&net).cloned()).or_else(|| {
-                    if let Some(baseline) = &project.board.baseline {
-                        baseline.net_name(net)
-                    } else {
-                        Some(project.borrowed_electrical_connectivity().net_name(net))
+        if has_lock {
+            // Find surviving components of `island \ cut` that still touch a selected pad and a lock.
+            let mut locked_comps = Vec::new();
+            for &node in &island {
+                yield_unit().await;
+                if !selected(node) || comp_seen.get_mut(node).map(|seen| std::mem::replace(seen, true)) != Some(false) {
+                    continue;
+                }
+                let comp = contacts
+                    .walk_from(vec![node], |_, next| {
+                        in_cut.get(next) != Some(&true) && comp_seen.get_mut(next).is_some_and(|seen| !std::mem::replace(seen, true))
+                    })
+                    .await;
+                let mut has_comp_lock = false;
+                for &member in &comp {
+                    yield_unit().await;
+                    if is_locked(member) {
+                        has_comp_lock = true;
+                        break;
                     }
-                }),
-                ..NetRemoval::default()
-            });
-            if let Some(track) = track(removed) {
-                group.tracks.push(track.id);
-            } else if let Some(via) = via(removed) {
-                group.vias.push(via.id);
+                }
+                if has_comp_lock {
+                    locked_comps.push(comp);
+                }
+            }
+            if !locked_comps.is_empty() {
+                // Compare against the cut with locks ignored so locks on shared trunks or
+                // multi-attachment detours are not blamed when they did not block detachment.
+                for &node in &island {
+                    yield_unit().await;
+                    if let Some(slot) = protected.get_mut(node) {
+                        *slot = false;
+                    }
+                    if let Some(slot) = parent.get_mut(node) {
+                        *slot = None;
+                    }
+                }
+                if reserve_paths(&contacts, &island, retained, &no_removals, &mut parent, &mut protected).await {
+                    let mut unlocked_cut = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
+                    prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut unlocked_cut).await;
+                    for comp in locked_comps {
+                        let mut comp_pads = BTreeSet::new();
+                        let mut locked_tracks = BTreeSet::new();
+                        let mut locked_vias = BTreeSet::new();
+                        let mut connected_pads = BTreeSet::new();
+                        for member in comp {
+                            yield_unit().await;
+                            if member < pads {
+                                if let Some(land) = lands.get(member) {
+                                    if selected(member) {
+                                        comp_pads.insert(land.key.1.clone());
+                                    } else {
+                                        connected_pads.insert(PadRef { footprint: land.key.0.clone(), pad: land.key.1.clone() });
+                                    }
+                                }
+                            } else if unlocked_cut.contains(&member) {
+                                if let Some(track) = track(member).filter(|track| track.locked) {
+                                    locked_tracks.insert(track.id);
+                                } else if let Some(via) = via(member).filter(|via| via.locked) {
+                                    locked_vias.insert(via.id);
+                                }
+                            }
+                        }
+                        if !locked_tracks.is_empty() || !locked_vias.is_empty() {
+                            lock_blocked.push(LockBlocked {
+                                net,
+                                name: net_name(net),
+                                pads: collect_set(comp_pads).await,
+                                locked_tracks: collect_set(locked_tracks).await,
+                                locked_vias: collect_set(locked_vias).await,
+                                connected_pads: collect_set(connected_pads).await,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
+    let removed_by_net = finalize_groups(removed_report).await;
+    let kept_by_net = finalize_groups(kept_report).await;
+    lock_blocked.sort();
+    let context = (!removed_by_net.is_empty()).then_some(PartContext { lands, contacts, accepted, membership });
+    Ok(Planned { removed_by_net, kept_by_net, lock_blocked, context })
+}
+
+fn push_copper<'a>(
+    report: &mut BTreeMap<usize, NetCopper>,
+    net: usize,
+    node: usize,
+    net_name: &impl Fn(usize) -> Option<String>,
+    track: impl Fn(usize) -> Option<&'a Track>,
+    via: impl Fn(usize) -> Option<&'a Via>,
+) {
+    let group = report.entry(net).or_insert_with(|| NetCopper { net, name: net_name(net), ..NetCopper::default() });
+    if let Some(track) = track(node) {
+        group.tracks.push(track.id);
+    } else if let Some(via) = via(node) {
+        group.vias.push(via.id);
+    }
+}
+
+async fn collect_set<T>(set: BTreeSet<T>) -> Vec<T> {
+    let mut items = Vec::with_capacity(set.len());
+    for item in set {
+        yield_unit().await;
+        items.push(item);
+    }
+    items
+}
+
+async fn finalize_groups(report: BTreeMap<usize, NetCopper>) -> Vec<NetCopper> {
     let mut groups = Vec::with_capacity(report.len());
     for mut group in report.into_values() {
         yield_unit().await;
@@ -194,8 +341,27 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
         group.vias.sort_unstable();
         groups.push(group);
     }
-    let context = (!groups.is_empty()).then_some(PartContext { lands, contacts, accepted, membership });
-    Ok(Planned { report: groups, context })
+    groups
+}
+
+/// Automatic vias on an arm can still be attached to copper that stays, even
+/// indirectly through another via. Only delete vias that lose those contacts.
+async fn prune_surviving_vias(
+    contacts: &Contacts,
+    island: &[usize],
+    protected: &[bool],
+    via_start: usize,
+    selected: impl Fn(usize) -> bool,
+    cut: &mut BTreeSet<usize>,
+) {
+    let mut survivors = Vec::new();
+    for &node in island {
+        yield_unit().await;
+        if !cut.contains(&node) && (protected.get(node) == Some(&true) || !selected(node)) {
+            survivors.push(node);
+        }
+    }
+    contacts.walk_from(survivors, |_, via| via >= via_start && cut.remove(&via)).await;
 }
 
 /// Strict pad overlap on a shared layer makes membership ambiguous, so the island is left alone.

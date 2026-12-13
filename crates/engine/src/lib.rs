@@ -5121,7 +5121,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: UNROUTE_PART,
         title: "Unroute Part",
-        summary: "Remove routed arms from a footprint's assigned pads. Keeps shared paths and locked copper; execute reports removed IDs by net; dry_run changes nothing.",
+        summary: "Remove routed arms from a footprint's assigned pads. Keeps shared paths, locked copper, and assigned vias; reports removed and kept copper by net and any lock-blocked pads; dry_run changes nothing.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,

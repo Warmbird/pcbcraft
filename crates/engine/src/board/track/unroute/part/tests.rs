@@ -20,6 +20,8 @@ struct TwoNets {
     args: Value,
     tee_net: usize,
     second_net: usize,
+    middle_pad: String,
+    tee_other_pads: Vec<Value>,
     trunk: Uuid,
     arm: Uuid,
     branch_via: Uuid,
@@ -85,15 +87,34 @@ fn two_nets() -> TwoNets {
     route(&mut session, front, &[other_start, Point { y_nm, ..other_start }, Point { y_nm, ..other_end }, other_end]).unwrap();
     let second = view(&session).tracks().iter().filter(|t| t.id != trunk && t.id != arm).map(|t| t.id).collect();
     assert!(view(&session).ratsnest().unwrap().lines.is_empty());
+    let mut tee_other_pads = vec![
+        json!({"footprint": left.footprint, "pad": left.pad.number.as_str()}),
+        json!({"footprint": right.footprint, "pad": right.pad.number.as_str()}),
+    ];
+    tee_other_pads.sort_by(|a, b| (a["footprint"].as_str(), a["pad"].as_str()).cmp(&(b["footprint"].as_str(), b["pad"].as_str())));
+    let middle_pad = middle.pad.number.as_str().to_owned();
     let args = json!({"board":board,"footprint":middle.footprint,"expected_revision":session.revision()});
-    TwoNets { session, args, tee_net, second_net: second_line.net, trunk, arm, branch_via, junction_via, isolated_via, second }
+    TwoNets {
+        session,
+        args,
+        tee_net,
+        second_net: second_line.net,
+        middle_pad,
+        tee_other_pads,
+        trunk,
+        arm,
+        branch_via,
+        junction_via,
+        isolated_via,
+        second,
+    }
 }
 
 /// Preview and apply remove the selected pad arms on both nets, preserve the trunk, and one
 /// Undo restores the exact original board including the removed automatic via.
 #[test]
 fn unroute_part_removes_two_nets_in_one_undo() {
-    let TwoNets { mut session, mut args, tee_net, second_net, trunk, arm, branch_via, junction_via, isolated_via, second } = two_nets();
+    let TwoNets { mut session, mut args, tee_net, second_net, trunk, arm, branch_via, junction_via, isolated_via, second, .. } = two_nets();
     let revision = session.revision();
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     args["dry_run"] = json!(true);
@@ -106,10 +127,14 @@ fn unroute_part_removes_two_nets_in_one_undo() {
     assert_eq!(group(tee_net), &json!({"net":tee_net,"name":"ACCEPTED","tracks":[arm],"vias":[branch_via]}));
     assert_eq!(group(second_net)["tracks"], json!(second));
     assert_eq!(group(second_net)["vias"], json!([]));
+    assert_eq!(preview["kept_by_net"], json!([{"net":tee_net,"name":"ACCEPTED","tracks":[trunk],"vias":[junction_via]}]));
+    assert_eq!(preview["lock_blocked"], json!([]));
 
     args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
     assert_eq!(session.revision(), revision + 1);
     assert_eq!(view(&session).tracks().iter().map(|t| t.id).collect::<Vec<_>>(), [trunk]);
     assert_eq!(view(&session).vias().iter().map(|via| via.id).collect::<BTreeSet<_>>(), BTreeSet::from([junction_via, isolated_via]));
@@ -176,11 +201,19 @@ fn removes_arm_at_junction(junction: Junction) {
     args["expected_revision"] = json!(session.revision());
     args["dry_run"] = json!(true);
     let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    let mut kept_tracks: Vec<_> = retained_tracks.iter().map(|t| t.id).collect();
+    kept_tracks.sort_unstable();
+    let mut kept_vias: Vec<_> = retained_vias.iter().filter(|v| v.at == site).map(|v| v.id).collect();
+    kept_vias.sort_unstable();
     assert_eq!(preview["removed_by_net"], json!([{"net":tee_net,"name":"ACCEPTED","tracks":removed,"vias":[]}]));
+    assert_eq!(preview["kept_by_net"], json!([{"net":tee_net,"name":"ACCEPTED","tracks":kept_tracks,"vias":kept_vias}]));
+    assert_eq!(preview["lock_blocked"], json!([]));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
     assert_eq!(view(&session).tracks(), retained_tracks);
     assert_eq!(view(&session).vias(), retained_vias);
     assert_eq!(view(&session).ratsnest().unwrap().lines.iter().filter(|line| line.net == tee_net).count(), 1);
@@ -388,6 +421,7 @@ fn unroute_part_six_routed_nets_in_one_undo() {
     let trunk = [at(&session, 1, "1"), at(&session, 2, "1")];
     let detached = [at(&session, 3, "1"), at(&session, 4, "1")];
     route(&mut session, front, &trunk).unwrap();
+    let trunk_track = view(&session).tracks()[0].id;
     route(&mut session, front, &detached).unwrap();
     route(&mut session, front, &[Point { x_nm: 0, y_nm: 40_000_000 }, Point { x_nm: 8_000_000, y_nm: 40_000_000 }]).unwrap();
     let retained = view(&session).tracks().to_vec();
@@ -424,6 +458,11 @@ fn unroute_part_six_routed_nets_in_one_undo() {
         assert_eq!(group["vias"], json!([]));
     }
     assert!(expected.is_empty());
+    let kept_groups = apply["kept_by_net"].as_array().unwrap();
+    assert_eq!(kept_groups.len(), 1);
+    assert_eq!(kept_groups[0]["tracks"], json!([trunk_track]));
+    assert_eq!(kept_groups[0]["vias"], json!([]));
+    assert_eq!(apply["lock_blocked"], json!([]));
     assert_eq!(view(&session).tracks(), retained);
     assert_eq!(session.revision(), revision + 1);
     session.apply("edit.undo", &json!({})).unwrap();
@@ -431,10 +470,12 @@ fn unroute_part_six_routed_nets_in_one_undo() {
 }
 
 /// A locked arm and via survive as part of their retained path; remaining nets are still
-/// eligible. Repeating the command when nothing else is removable must not add an undo step.
+/// eligible. Preview and apply report kept copper by net and call out the lock-blocked pad.
+/// Repeating the command when nothing else is removable must not add an undo step.
 #[test]
 fn unroute_part_keeps_locked_copper_and_applies_other_net() {
-    let TwoNets { mut session, mut args, second_net, trunk, arm, branch_via, second, .. } = two_nets();
+    let TwoNets { mut session, mut args, tee_net, second_net, middle_pad, tee_other_pads, trunk, arm, branch_via, junction_via, second, .. } =
+        two_nets();
     session
         .apply(
             SET_COPPER_LOCKED,
@@ -445,11 +486,35 @@ fn unroute_part_keeps_locked_copper_and_applies_other_net() {
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     let revision = session.revision();
     args["expected_revision"] = json!(revision);
+    let mut kept_tracks = vec![trunk, arm];
+    kept_tracks.sort_unstable();
+    let mut kept_vias = vec![branch_via, junction_via];
+    kept_vias.sort_unstable();
+    let expected_kept = json!([{"net":tee_net,"name":"ACCEPTED","tracks":kept_tracks,"vias":kept_vias}]);
+    let expected_blocked = json!([{
+        "net": tee_net,
+        "name": "ACCEPTED",
+        "pads": [middle_pad],
+        "locked_tracks": [arm],
+        "locked_vias": [branch_via],
+        "connected_pads": tee_other_pads,
+    }]);
+
+    args["dry_run"] = json!(true);
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(preview["revision"], revision);
+    assert_eq!(preview["removed_by_net"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["removed_by_net"][0]["net"], second_net);
+    assert_eq!(preview["removed_by_net"][0]["tracks"], json!(second));
+    assert_eq!(preview["kept_by_net"], expected_kept);
+    assert_eq!(preview["lock_blocked"], expected_blocked);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+
+    args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_PART, &args).unwrap();
-    let groups = applied["removed_by_net"].as_array().unwrap();
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0]["net"], second_net);
-    assert_eq!(groups[0]["tracks"], json!(second));
+    assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], expected_kept);
+    assert_eq!(applied["lock_blocked"], expected_blocked);
     assert_eq!(view(&session).tracks().len(), 2);
     assert!(view(&session).tracks().iter().any(|t| t.id == trunk));
     assert!(view(&session).tracks().iter().any(|t| t.id == arm && t.locked));
@@ -457,6 +522,8 @@ fn unroute_part_keeps_locked_copper_and_applies_other_net() {
     args["expected_revision"] = json!(revision + 1);
     let noop = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(noop["removed_by_net"], json!([]));
+    assert_eq!(noop["kept_by_net"], expected_kept);
+    assert_eq!(noop["lock_blocked"], expected_blocked);
     assert_eq!(session.revision(), revision + 1);
     session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
@@ -570,7 +637,7 @@ fn unroute_part_readonly_session_refuses_without_mutation() {
 #[test]
 fn unroute_part_supports_pad_overrides_and_omitted_land_barrels() {
     // Subcase A: per-instance pad override on the selected footprint.
-    let TwoNets { mut session, mut args, tee_net, second_net, trunk, arm, branch_via, junction_via, isolated_via, second } = two_nets();
+    let TwoNets { mut session, mut args, tee_net, second_net, trunk, arm, branch_via, junction_via, isolated_via, second, .. } = two_nets();
     let fp = args["footprint"].as_str().unwrap().to_owned();
     let mut props = view(&session).pad_properties(&fp, "1").unwrap().default.clone();
     props.width_nm += 100_000;
@@ -766,10 +833,16 @@ fn unroute_part_removes_collinear_unlocked_arm_on_locked_track() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0]["tracks"], json!([unlocked_arm]));
     assert_eq!(groups[0]["vias"], json!([]));
+    assert_eq!(preview["kept_by_net"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["kept_by_net"][0]["tracks"], json!([locked_trunk]));
+    assert_eq!(preview["kept_by_net"][0]["vias"], json!([]));
+    assert_eq!(preview["lock_blocked"], json!([]));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
     assert_eq!(view(&session).tracks(), retained_tracks);
     assert_eq!(view(&session).ratsnest().unwrap().lines.len(), 1);
     session.apply("edit.undo", &json!({})).unwrap();
@@ -888,7 +961,7 @@ fn unroute_part_skips_conflicting_net_intent_and_retired_via_islands() {
 /// beyond it: only copper on the selected-pad side of the assigned via is removed.
 #[test]
 fn unroute_part_keeps_active_assigned_via_and_far_copper() {
-    let TwoNets { mut session, mut args, tee_net, second_net, arm, branch_via, second, .. } = two_nets();
+    let TwoNets { mut session, mut args, tee_net, second_net, trunk, arm, branch_via, junction_via, second, .. } = two_nets();
     let board = args["board"].clone();
     let arm_track = view(&session).tracks().iter().find(|t| t.id == arm).unwrap().clone();
     let (tip, junction) = if arm_track.start.y_nm > arm_track.end.y_nm { (arm_track.start, arm_track.end) } else { (arm_track.end, arm_track.start) };
@@ -898,6 +971,8 @@ fn unroute_part_keeps_active_assigned_via_and_far_copper() {
     route(&mut session, front, &[tip, anchor]).unwrap();
     let pad_side = view(&session).tracks().iter().find(|t| t.start == tip || t.end == tip).unwrap().id;
     route(&mut session, front, &[anchor, junction]).unwrap();
+    let far_side =
+        view(&session).tracks().iter().find(|t| (t.start == anchor && t.end == junction) || (t.start == junction && t.end == anchor)).unwrap().id;
     session.apply(ADD_VIA, &json!({"board":board,"at":anchor,"expected_revision":session.revision()})).unwrap();
     let anchor_via = view(&session).vias().iter().find(|v| v.at == anchor).unwrap().id;
     let target = target_for_member(&session, tee_net);
@@ -916,10 +991,18 @@ fn unroute_part_keeps_active_assigned_via_and_far_copper() {
     assert_eq!(group(tee_net), &json!({"net":tee_net,"name":"ACCEPTED","tracks":[pad_side],"vias":[]}));
     assert_eq!(group(second_net)["tracks"], json!(second));
     assert_eq!(group(second_net)["vias"], json!([]));
+    let mut expected_kept_tracks = vec![trunk, far_side];
+    expected_kept_tracks.sort_unstable();
+    let mut expected_kept_vias = vec![anchor_via, junction_via];
+    expected_kept_vias.sort_unstable();
+    assert_eq!(preview["kept_by_net"], json!([{"net":tee_net,"name":"ACCEPTED","tracks":expected_kept_tracks,"vias":expected_kept_vias}]));
+    assert_eq!(preview["lock_blocked"], json!([]));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
     assert_eq!(view(&session).tracks(), retained_tracks);
     assert_eq!(view(&session).vias(), retained_vias);
     session.apply("edit.undo", &json!({})).unwrap();
@@ -1439,4 +1522,182 @@ fn unroute_part_supports_internal_jumper_group_pads() {
     let applied = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
     assert_eq!(view(&session).tracks(), retained);
+}
+
+/// Locking only a shared trunk leaves `lock_blocked` empty when the selected arm detaches;
+/// locking both the trunk and the arm blames only the arm lock in `lock_blocked`.
+#[test]
+fn unroute_part_lock_blocked_distinguishes_blocking_lock_from_shared_trunk_lock() {
+    let TwoNets { mut session, mut args, tee_net, middle_pad, tee_other_pads, trunk, arm, branch_via, junction_via, .. } = two_nets();
+    session
+        .apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[trunk],"locked":true,"expected_revision":session.revision()}))
+        .unwrap();
+    args["expected_revision"] = json!(session.revision());
+    args["dry_run"] = json!(true);
+    let trunk_only = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(trunk_only["kept_by_net"], json!([{"net":tee_net,"name":"ACCEPTED","tracks":[trunk],"vias":[junction_via]}]));
+    assert_eq!(trunk_only["lock_blocked"], json!([]));
+
+    session
+        .apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[arm],"locked":true,"expected_revision":session.revision()}))
+        .unwrap();
+    args["expected_revision"] = json!(session.revision());
+    let both_locked = session.execute(UNROUTE_PART, &args).unwrap();
+    let mut kept_tracks = vec![trunk, arm];
+    kept_tracks.sort_unstable();
+    let mut kept_vias = vec![branch_via, junction_via];
+    kept_vias.sort_unstable();
+    assert_eq!(both_locked["kept_by_net"], json!([{"net":tee_net,"name":"ACCEPTED","tracks":kept_tracks,"vias":kept_vias}]));
+    assert_eq!(
+        both_locked["lock_blocked"],
+        json!([{
+            "net": tee_net,
+            "name": "ACCEPTED",
+            "pads": [middle_pad],
+            "locked_tracks": [arm],
+            "locked_vias": [],
+            "connected_pads": tee_other_pads,
+        }])
+    );
+}
+
+/// A locked via on a single-segment arm prevents detaching that pad and is called out in
+/// `lock_blocked` while other nets still unroute; splitting the arm at the locked via lets
+/// the pad-side segment detach cleanly with `lock_blocked` empty and the locked via kept.
+#[test]
+fn unroute_part_locked_via_reports_blocked_detach_and_clears_when_pad_side_detaches() {
+    // Subcase A: locked via sits on the single-segment arm -> pad cannot detach.
+    let TwoNets { mut session, mut args, tee_net, second_net, middle_pad, tee_other_pads, trunk, arm, branch_via, junction_via, second, .. } =
+        two_nets();
+    session
+        .apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"vias":[branch_via],"locked":true,"expected_revision":session.revision()}))
+        .unwrap();
+
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision = session.revision();
+    args["expected_revision"] = json!(revision);
+    args["dry_run"] = json!(true);
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    let removed_groups = preview["removed_by_net"].as_array().unwrap();
+    assert_eq!(removed_groups.len(), 1);
+    assert_eq!(removed_groups[0]["net"], json!(second_net));
+    assert_eq!(removed_groups[0]["tracks"], json!(second));
+    let mut kept_tracks = vec![trunk, arm];
+    kept_tracks.sort_unstable();
+    let mut kept_vias = vec![branch_via, junction_via];
+    kept_vias.sort_unstable();
+    assert_eq!(preview["kept_by_net"], json!([{"net":tee_net,"name":"ACCEPTED","tracks":kept_tracks,"vias":kept_vias}]));
+    assert_eq!(
+        preview["lock_blocked"],
+        json!([{
+            "net": tee_net,
+            "name": "ACCEPTED",
+            "pads": [middle_pad],
+            "locked_tracks": [],
+            "locked_vias": [branch_via],
+            "connected_pads": tee_other_pads,
+        }])
+    );
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
+    assert_eq!(session.revision(), revision + 1);
+    assert!(view(&session).tracks().iter().any(|t| t.id == arm));
+    assert!(view(&session).vias().iter().any(|v| v.id == branch_via && v.locked));
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+
+    // Subcase B: split the arm at the locked via -> pad-side segment detaches, so `lock_blocked` is empty.
+    let front = copper_layers(&session)[0];
+    let arm_track = view(&session).tracks().iter().find(|t| t.id == arm).unwrap().clone();
+    let (tip, junction) = if arm_track.start.y_nm > arm_track.end.y_nm { (arm_track.start, arm_track.end) } else { (arm_track.end, arm_track.start) };
+    let via_at = view(&session).vias().iter().find(|v| v.id == branch_via).unwrap().at;
+    session.apply(DELETE_TRACKS, &json!({"board":args["board"],"tracks":[arm],"expected_revision":session.revision()})).unwrap();
+    route(&mut session, front, &[tip, via_at]).unwrap();
+    let pad_seg = view(&session).tracks().iter().find(|t| t.start == tip || t.end == tip).unwrap().id;
+    route(&mut session, front, &[via_at, junction]).unwrap();
+    let far_seg =
+        view(&session).tracks().iter().find(|t| (t.start == via_at && t.end == junction) || (t.start == junction && t.end == via_at)).unwrap().id;
+
+    let before_b = encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision_b = session.revision();
+    args["expected_revision"] = json!(revision_b);
+    args["dry_run"] = json!(true);
+    let preview_b = session.execute(UNROUTE_PART, &args).unwrap();
+    let removed_b = preview_b["removed_by_net"].as_array().unwrap();
+    assert_eq!(removed_b.len(), 2);
+    let group_b = |net| removed_b.iter().find(|group| group["net"] == json!(net)).unwrap();
+    assert_eq!(group_b(tee_net), &json!({"net":tee_net,"name":"ACCEPTED","tracks":[pad_seg],"vias":[]}));
+    assert_eq!(group_b(second_net)["tracks"], json!(second));
+    let mut kept_tracks_b = vec![trunk, far_seg];
+    kept_tracks_b.sort_unstable();
+    assert_eq!(preview_b["kept_by_net"], json!([{"net":tee_net,"name":"ACCEPTED","tracks":kept_tracks_b,"vias":kept_vias}]));
+    assert_eq!(preview_b["lock_blocked"], json!([]));
+    args["dry_run"] = json!(false);
+    let applied_b = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied_b["removed_by_net"], preview_b["removed_by_net"]);
+    assert_eq!(applied_b["kept_by_net"], preview_b["kept_by_net"]);
+    assert_eq!(applied_b["lock_blocked"], json!([]));
+    assert_eq!(session.revision(), revision_b + 1);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_b);
+}
+
+/// Lock-blocked diagnosis and kept-by-net collection stay cooperatively bounded per step.
+#[test]
+fn unroute_part_lock_blocked_cooperative_step_work_is_bounded() {
+    let TwoNets { mut session, mut args, tee_net, second_net, middle_pad, tee_other_pads, trunk, arm, branch_via, junction_via, second, .. } =
+        two_nets();
+    session
+        .apply(
+            SET_COPPER_LOCKED,
+            &json!({"board":args["board"],"tracks":[arm],"vias":[branch_via],"locked":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    for i in 0..16_i64 {
+        header(&mut session, 10 + i, -120_000_000 + (i % 8) * 15_000_000, -120_000_000 + (i / 8) * 25_000_000);
+    }
+    args["expected_revision"] = json!(session.revision());
+    args["dry_run"] = json!(true);
+    PLAN_ITEMS.with(|count| count.set(0));
+    CANDIDATE_ITEMS.with(|count| count.set(0));
+    let mut job = session.prepare_copper_edit(UNROUTE_PART, &args).unwrap();
+    let mut steps = 0usize;
+    loop {
+        let plan_before = PLAN_ITEMS.with(Cell::get);
+        let cand_before = CANDIDATE_ITEMS.with(Cell::get);
+        let done = job.step(1);
+        steps += 1;
+        assert!(PLAN_ITEMS.with(Cell::get) - plan_before <= 1);
+        assert!(CANDIDATE_ITEMS.with(Cell::get) - cand_before <= 1);
+        if done {
+            break;
+        }
+    }
+    assert!(steps > 100);
+    let (_, report) = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
+    let report = report.unwrap();
+    assert_eq!(report["removed_by_net"].as_array().unwrap().len(), 1);
+    assert_eq!(report["removed_by_net"][0]["net"], second_net);
+    assert_eq!(report["removed_by_net"][0]["tracks"], json!(second));
+    let mut kept_tracks = vec![trunk, arm];
+    kept_tracks.sort_unstable();
+    let mut kept_vias = vec![branch_via, junction_via];
+    kept_vias.sort_unstable();
+    assert_eq!(report["kept_by_net"], json!([{"net":tee_net,"name":"ACCEPTED","tracks":kept_tracks,"vias":kept_vias}]));
+    assert_eq!(
+        report["lock_blocked"],
+        json!([{
+            "net": tee_net,
+            "name": "ACCEPTED",
+            "pads": [middle_pad],
+            "locked_tracks": [arm],
+            "locked_vias": [branch_via],
+            "connected_pads": tee_other_pads,
+        }])
+    );
 }

@@ -91,12 +91,18 @@ report without changing copper, revision or undo. A stale revision returns `stal
 behavior and other refusal cases.
 
 `pcb.unroute_part` takes `board`, `expected_revision` and one `footprint` ID.
-It returns `revision`, `dry_run`, `footprint` and `removed_by_net` even with
-`inspect: false`. Each nonempty group has a snapshot-local `net` index, a
-nullable display `name`, and sorted `tracks` and `vias` UUID lists. The index
-is not a saved net identity. Reports list only actual deletions (or would-be
-deletions in a dry run). An unknown footprint returns `not_found`. See
-[Unroute a part](../pcb/unroute.md#unroute-a-part) for preservation rules.
+It returns `revision`, `dry_run`, `footprint`, `removed_by_net`, `kept_by_net`,
+and `lock_blocked` even with `inspect: false`. Each nonempty net group in
+`removed_by_net` and `kept_by_net` has a snapshot-local `net` index, a nullable
+display `name`, and sorted `tracks` and `vias` UUID lists for the eligible
+islands reached from the footprint's assigned pads (unrelated islands are left
+untouched and omitted). The index is not a saved net identity. When a lock
+prevents fully detaching one or more selected pads, `lock_blocked` lists each
+affected group with its `net`, nullable `name`, selected `pads`, blocking
+`locked_tracks` and `locked_vias`, and any other `connected_pads` still joined
+to them. Set `dry_run: true` to preview the exact same report without changing
+copper, revision, or Undo history. An unknown footprint returns `not_found`.
+See [Unroute a part](../pcb/unroute.md#unroute-a-part) for preservation rules.
 
 `pcb.fanout_pads` takes `board`, `expected_revision`, and either `pads` (pad
 addresses) or `footprint` with optional `nets`. It adds a stub and a through via

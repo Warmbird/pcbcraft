@@ -36,9 +36,14 @@ For pads with different lands by layer or per-instance overrides, contact
 follows the resolved copper on each layer, and a plated barrel connects layers
 where a land is omitted.
 
-Preview with `dry_run: true`. The result lists only removed track and via IDs,
-grouped by the board's current net membership. Locked or shared copper can
-leave a pad partly routed. A nonempty apply on any number of nets is one Undo
-step; an empty result leaves the board and Undo history unchanged. Like
-`pcb.unroute_connection`, the command refuses boards with non-linear copper
-such as circular arcs or teardrops without modifying the board.
+Preview with `dry_run: true`. The result groups both removed and kept track and
+via IDs from the eligible islands reached from the footprint's assigned pads
+by the board's current net membership (`removed_by_net` and `kept_by_net`);
+unrelated islands are untouched and omitted. When locked copper prevents fully
+detaching one or more selected pads, `lock_blocked` calls out each affected
+group with its net, selected `pads`, blocking `locked_tracks` and
+`locked_vias`, and any other `connected_pads` that remain joined to them. A
+nonempty apply on any number of nets is one Undo step; an empty removal leaves
+the board and Undo history unchanged. Like `pcb.unroute_connection`, the
+command refuses boards with non-linear copper such as circular arcs or
+teardrops without modifying the board.
