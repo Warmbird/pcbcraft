@@ -376,9 +376,11 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
     Some((scope, path))
 }
 
-/// The on-disk snapshot and storage baseline that `file.save` writes back against.
+/// The on-disk snapshot and storage baseline that `file.save` writes back against, together with
+/// the opening-upgraded snapshot served to the session when `prepare_opened` changed it.
 struct Saved {
     on_disk: Arc<Project>,
+    opened: Option<Arc<Project>>,
     baseline: Baseline,
 }
 
@@ -405,15 +407,18 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 
 /// Open `path` (made absolute against the working folder) through the desktop's reader and
 /// serve the snapshot with the desktop's in-memory opening upgrades applied, such as paper for
-/// a sheet without any or permanent schematic object IDs. Keeping the raw on-disk snapshot
-/// as `on_disk` lets an already-current unedited `file.save` write nothing while any opening
-/// upgrade (such as pre-UUID `pcbcraft-project/68`..`75` to `pcbcraft-project/76`) is written
-/// atomically on the first `file.save`, even without edits, while retaining unrelated documents.
+/// a sheet without any or permanent schematic object IDs. Keeping both the raw on-disk snapshot
+/// and the opening-upgraded one lets an unedited `file.save` write nothing on already-current
+/// files (for example, sheet paper adoption alone), while any older-format project (including
+/// pre-UUID `pcbcraft-project/68`..`75` upgrading to `pcbcraft-project/76`) is upgraded with its
+/// adopted object IDs on the first `file.save` even without edits, and any later edit publishes
+/// all opening upgrades atomically against the true on-disk baseline.
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
     let (on_disk, baseline) = pcbcraft_storage::in_place::open(&path)?;
     let project = prepare_opened(Arc::clone(&on_disk))?;
-    Ok(Opened { project, saved: Some(Saved { on_disk, baseline }) })
+    let opened = (!Arc::ptr_eq(&project, &on_disk)).then(|| Arc::clone(&project));
+    Ok(Opened { project, saved: Some(Saved { on_disk, opened, baseline }) })
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
@@ -465,7 +470,9 @@ fn save_in_place(saved: &mut Option<Saved>, project: Arc<Project>) -> Result<Sav
             "The open project is not the one this session opened; use file.save_as to write it as a new project.",
         ));
     }
-    let (written, next) = match current.baseline.save(Arc::clone(&project), Some(&current.on_disk), &mut |_| Ok(())) {
+    let unedited_opening = !current.baseline.needs_upgrade() && current.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &project));
+    let to_write = if unedited_opening { Arc::clone(&current.on_disk) } else { Arc::clone(&project) };
+    let (written, next) = match current.baseline.save(to_write, Some(&current.on_disk), &mut |_| Ok(())) {
         Ok(written) => written,
         Err(error) => {
             let path = current.baseline.path().display().to_string();
@@ -476,8 +483,12 @@ fn save_in_place(saved: &mut Option<Saved>, project: Arc<Project>) -> Result<Sav
             return Err(Failure::new(ErrorCode::Unavailable, format!("could not save {path}: {message}")));
         }
     };
-    let next_saved = Saved { on_disk: Arc::clone(&written), baseline: next };
-    let result = SavedProject { snapshot: written, path: next_saved.baseline.path().to_owned(), encoding: next_saved.baseline.encoding() };
+    let (result_snapshot, next_saved) = if unedited_opening {
+        (project, Saved { on_disk: written, opened: current.opened.clone(), baseline: next })
+    } else {
+        (Arc::clone(&written), Saved { on_disk: written, opened: None, baseline: next })
+    };
+    let result = SavedProject { snapshot: result_snapshot, path: next_saved.baseline.path().to_owned(), encoding: next_saved.baseline.encoding() };
     *saved = Some(next_saved);
     Ok(result)
 }
@@ -1040,10 +1051,12 @@ mod tests {
     fn headless_save_of_an_unedited_opened_project_changes_no_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        // Write the fixture's sheet, read without the opening upgrades, in the current format.
+        // Write the fixture's sheet with object IDs adopted (current project/76) but without
+        // sheet paper, so opening only applies the paper upgrade.
         let (unprepared, _) = pcbcraft_storage::in_place::open(&source_project(&root)).unwrap();
+        let current_without_paper = pcbcraft_engine::persistence::adopt_object_ids(unprepared).unwrap();
         let path = root.join("project");
-        pcbcraft_storage::conversion::create(Arc::clone(&unprepared), &path, Encoding::Json).unwrap();
+        pcbcraft_storage::conversion::create(current_without_paper, &path, Encoding::Json).unwrap();
         let (read, _) = pcbcraft_storage::in_place::open(&path).unwrap();
         assert!(!Arc::ptr_eq(&prepare_opened(Arc::clone(&read)).unwrap(), &read), "the project should need an opening upgrade");
         let before = files(&path);
@@ -1145,6 +1158,7 @@ mod tests {
                 let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(opened));
 
                 if edit_sheet {
+                    let revision = session.revision();
                     let moved = pcbcraft_mcp::call_tool(
                         &mut session,
                         "execute",
@@ -1155,7 +1169,7 @@ mod tests {
                                 "symbol": symbol,
                                 "x_nm": 1_270_000,
                                 "y_nm": 0,
-                                "expected_revision": 0
+                                "expected_revision": revision
                             },
                             "inspect": false
                         }),

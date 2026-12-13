@@ -138,7 +138,10 @@ fn unchanged_download_advances_the_sheet_header() {
 fn saved_board_formats_keep_current_raw_bytes_on_download() {
     use pcbcraft_engine::persistence::{decode_packed, encode_packed_documents};
 
-    let seed = migrate_bundled_libraries(decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap()).unwrap();
+    let seed = pcbcraft_engine::persistence::adopt_object_ids(
+        migrate_bundled_libraries(decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap()).unwrap(),
+    )
+    .unwrap();
     let seed = Arc::new(seed.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
     for version in ["42", "43", "59", "85"] {
         let legacy = matches!(version, "42" | "43");

@@ -488,15 +488,18 @@ write its result back to `P` with `file.save`, which takes no parameters:
 It runs the desktop editor's File › Save through the same storage code, and
 returns when the write is done. Documents the session did not change keep their
 exact bytes, so saving an already-current unedited project changes nothing and
-moving one part changes only that part's lines. Opening upgrades (such as paper
-for a sheet without any, bundled library migrations, or upgrading a pre-UUID
-project to `pcbcraft-project/76` with its adopted schematic object IDs) are
-written atomically by the first `file.save`, even if no edit was made, as the
-desktop editor's Save does, while unrelated documents keep their bytes. A second
-unedited `file.save` writes nothing. The reply gives the written `path`, its `format`
-(`folder` or `archive`; Save keeps the opened form) and the session `revision`;
-the revision and Undo history are unchanged. A second `file.save` after more
-edits writes against what the first one saved.
+moving one part changes only that part's lines. Opening-only upgrades on an
+already-current project, such as adding paper to a sheet without any, do not
+trigger a write on their own; they are written together once the session saves
+an edit. A project saved in an older format (including pre-UUID
+`pcbcraft-project/75` and earlier) is rewritten in the current
+`pcbcraft-project/76` format with its adopted schematic object IDs by its first
+`file.save` even without edits, as the desktop editor's Save does, while
+unrelated documents keep their bytes. A second unedited `file.save` writes nothing.
+The reply gives the written `path`, its `format` (`folder` or `archive`; Save
+keeps the opened form) and the session `revision`; the revision and Undo history
+are unchanged. A second `file.save` after more edits writes against what the
+first one saved.
 
 The session records the project's documents (or archive bytes) when it opens it.
 If the project changed on disk since then, or since this session last saved it,
