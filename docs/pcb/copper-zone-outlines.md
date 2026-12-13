@@ -60,7 +60,7 @@ tracks, pads and vias — and updates automatically whenever the pour refills. T
 the option off removes the opening from the solder mask layer in one undo step, and
 pads and holes inside the pour stay connected. Fabrication outputs write the opening
 as dark `Material` regions on the top and bottom solder mask layers, DRC includes it in
-silkscreen-clearance and solder-mask-sliver checks, and 2D/3D board views display it.
+silkscreen clearance and solder mask sliver checks, and 2D/3D board views display it.
 Inner copper layers have no solder mask and produce no opening; enabling the option on
 an inner-only zone shows a non-blocking warning in Properties and `pcb.inspect_zone_fill`.
 
