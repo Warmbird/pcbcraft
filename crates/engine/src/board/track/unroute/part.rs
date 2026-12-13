@@ -2,6 +2,11 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+std::thread_local! {
+    static RESERVE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Unroute copper leading from the pads of one placed footprint on an explicit board.
 pub const UNROUTE_PART: &str = "pcb.unroute_part";
 
@@ -403,12 +408,14 @@ async fn reserve_paths(
     contacts.walk(root, no_removals, parent).await;
     for mut node in anchors.into_iter().skip(1) {
         loop {
+            yield_unit().await;
+            #[cfg(test)]
+            RESERVE_CHECKS.with(|checks| checks.set(checks.get() + 1));
             match protected.get(node) {
                 Some(true) => break,
                 Some(false) => {}
                 None => return false,
             }
-            yield_unit().await;
             let Some(&Some(predecessor)) = parent.get(node) else { return false };
             if let Some(mark) = protected.get_mut(node) {
                 *mark = true;

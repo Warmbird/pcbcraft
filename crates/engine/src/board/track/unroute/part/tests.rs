@@ -1697,3 +1697,49 @@ fn unroute_part_lock_blocked_cooperative_step_work_is_bounded() {
         }])
     );
 }
+/// Already-protected anchors (such as a chain of locked trunk segments between retained pads)
+/// still yield once per check in reserve_paths so step(1) never scans them synchronously.
+#[test]
+fn unroute_part_reserve_paths_yields_on_already_protected_anchors() {
+let TwoNets { mut session, mut args, tee_net, trunk, arm, branch_via, .. } = two_nets();
+let front = copper_layers(&session)[0];
+let trunk_track = view(&session).tracks().iter().find(|t| t.id == trunk).unwrap().clone();
+let arm_track = view(&session).tracks().iter().find(|t| t.id == arm).unwrap().clone();
+let junction = if arm_track.start.y_nm < arm_track.end.y_nm { arm_track.start } else { arm_track.end };
+session.apply(DELETE_TRACKS, &json!({"board":args["board"],"tracks":[trunk],"expected_revision":session.revision()})).unwrap();
+// Replace the trunk with a chain of 64 locked segments from start through junction to end.
+let (a, b) = (trunk_track.start, trunk_track.end);
+let mut points = Vec::with_capacity(65);
+for i in 0..=32_i64 {
+points.push(Point { x_nm: a.x_nm + (junction.x_nm - a.x_nm) * i / 32, y_nm: a.y_nm });
+}
+for i in 1..=32_i64 {
+points.push(Point { x_nm: junction.x_nm + (b.x_nm - junction.x_nm) * i / 32, y_nm: a.y_nm });
+}
+let before_ids: BTreeSet<Uuid> = view(&session).tracks().iter().map(|t| t.id).collect();
+route(&mut session, front, &points).unwrap();
+let chain: Vec<Uuid> = view(&session).tracks().iter().map(|t| t.id).filter(|id| !before_ids.contains(id)).collect();
+assert_eq!(chain.len(), 64);
+session
+.apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":chain,"locked":true,"expected_revision":session.revision()}))
+.unwrap();
+args["expected_revision"] = json!(session.revision());
+args["dry_run"] = json!(true);
+RESERVE_CHECKS.with(|count| count.set(0));
+let mut job = session.prepare_copper_edit(UNROUTE_PART, &args).unwrap();
+loop {
+let before = RESERVE_CHECKS.with(Cell::get);
+let done = job.step(1);
+assert!(RESERVE_CHECKS.with(Cell::get) - before <= 1, "one step checked several reserve_paths anchors");
+if done {
+break;
+}
+}
+// 64 locked trunk segments plus the retained end pad are checked along the path and again as anchors.
+assert!(RESERVE_CHECKS.with(Cell::get) >= 128);
+let (_, report) = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
+let report = report.unwrap();
+let tee_removed = report["removed_by_net"].as_array().unwrap().iter().find(|g| g["net"] == json!(tee_net)).unwrap();
+assert_eq!(tee_removed, &json!({"net":tee_net,"name":"ACCEPTED","tracks":[arm],"vias":[branch_via]}));
+assert_eq!(report["lock_blocked"], json!([]));
+}
