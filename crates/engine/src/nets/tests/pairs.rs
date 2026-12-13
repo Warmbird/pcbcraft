@@ -101,7 +101,7 @@ fn output_recipe_preserves_differential_pairs_and_instance_header() {
     );
     let after = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&after[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
+    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     assert_eq!(after[&path], before[&path]);
     let reopened = decode_documents(&after).unwrap();
     assert_eq!(reopened.output_recipes()[0].id, recipe);

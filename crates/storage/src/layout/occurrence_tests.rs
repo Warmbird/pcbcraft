@@ -148,5 +148,5 @@ fn occurrence_migration_keeps_registered_namespaces_and_user_notes() {
     assert_eq!(after[&board], before[&board]);
     assert_eq!(crate::load(&root).unwrap(), after);
     assert!(!root.join("board.json").exists());
-    assert_eq!(serde_json::from_slice::<Value>(&after[ENTRY_POINT]).unwrap()["format"], pcbcraft_engine::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(serde_json::from_slice::<Value>(&after[ENTRY_POINT]).unwrap()["format"], "pcbcraft-project/68");
 }

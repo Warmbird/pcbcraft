@@ -76,7 +76,7 @@ fn recipe_round_trips_and_undo_restores_recipe_free_bytes() {
     assert_eq!(encode_documents(reopened).unwrap(), saved);
     let mut previous_recipe_format = replace_entry(&saved, |entry| entry["format"] = json!("pcbcraft-project/62"));
     previous_recipe_format.insert(path, serde_json::to_vec(&previous_instances).unwrap());
-    assert_eq!(encode_documents(decode_documents(&previous_recipe_format).unwrap()).unwrap(), saved);
+    assert_eq!(encode_documents(crate::persistence::adopt_object_ids(decode_documents(&previous_recipe_format).unwrap()).unwrap()).unwrap(), saved);
     let packed = decode_packed(&encode_packed(project.clone()).unwrap()).unwrap();
     assert_eq!(packed.project.output_recipes(), project.output_recipes());
     assert_eq!(packed.documents, saved);
