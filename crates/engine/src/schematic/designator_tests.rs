@@ -692,7 +692,10 @@ fn designator_lock_legacy_undo_retains_adopted_allocation_watermark() {
     assert!(before.layout.is_none() && before.numeric_id_high_water.is_none() && !before.has_sheet_occurrences());
     lock(&mut session, true);
     let locked = documents(&session);
-    assert_eq!(serde_json::from_slice::<Value>(&locked[persistence::ENTRY_POINT]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&locked[persistence::ENTRY_POINT]).unwrap()["format"],
+        crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT
+    );
     let watermark = session.project().unwrap().numeric_id_high_water.unwrap();
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&locked).unwrap()).unwrap(), locked);
     edit(&mut session, "edit.undo", Value::Null);
