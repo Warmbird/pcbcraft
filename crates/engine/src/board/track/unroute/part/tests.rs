@@ -1529,18 +1529,14 @@ fn unroute_part_supports_internal_jumper_group_pads() {
 #[test]
 fn unroute_part_lock_blocked_distinguishes_blocking_lock_from_shared_trunk_lock() {
     let TwoNets { mut session, mut args, tee_net, middle_pad, tee_other_pads, trunk, arm, branch_via, junction_via, .. } = two_nets();
-    session
-        .apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[trunk],"locked":true,"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[trunk],"locked":true,"expected_revision":session.revision()})).unwrap();
     args["expected_revision"] = json!(session.revision());
     args["dry_run"] = json!(true);
     let trunk_only = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(trunk_only["kept_by_net"], json!([{"net":tee_net,"name":"ACCEPTED","tracks":[trunk],"vias":[junction_via]}]));
     assert_eq!(trunk_only["lock_blocked"], json!([]));
 
-    session
-        .apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[arm],"locked":true,"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[arm],"locked":true,"expected_revision":session.revision()})).unwrap();
     args["expected_revision"] = json!(session.revision());
     let both_locked = session.execute(UNROUTE_PART, &args).unwrap();
     let mut kept_tracks = vec![trunk, arm];
