@@ -3346,7 +3346,7 @@ impl DocumentsEncoder {
     /// Advance native size preflight one batch, stopping once the affected documents are complete.
     pub(crate) fn step_profile_preflight(&mut self, budget: usize, board: bool) -> Result<bool, String> {
         let done = self.step(budget).map_err(|error| {
-            if self.size_limit_exceeded && matches!(self.phase, 31 | BOARD_RELATIONS | 34 | 30 | 7 | 8) {
+            if self.size_limit_exceeded && matches!(self.phase, 31 | BOARD_RELATIONS | 34 | BOARD_MATCHING_GROUPS | 30 | 7 | 8) {
                 "board document exceeds the 16 MiB limit".to_owned()
             } else {
                 error

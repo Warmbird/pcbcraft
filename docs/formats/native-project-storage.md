@@ -953,7 +953,7 @@ geometry and settings bounds. Options require priority, thermal gap, spoke width
 connection style and minimum island area; omitted clearance inherits the board's
 rules. Formats 59–73, 75 and 79–89 also require the island-removal boolean, even when false.
 Formats 73, 81 and 82 require a nonzero `min_unconnected_island_area_nm2` limit.
-Formats 83–88 accept it optionally.
+Formats 83–89 accept it optionally.
 Format 43 and earlier formats do not accept that field and load with
 connection-based island removal off. Explicit stored null and unknown fields
 are refused. Diagnostic single-file encoding refuses zone intent; folders,
