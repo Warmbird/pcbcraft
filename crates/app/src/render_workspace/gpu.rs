@@ -135,8 +135,8 @@ impl PreviewCache {
                 continue;
             }
             let (face_copper, layer) = exterior.get(index).copied().unwrap_or_default();
-            let needs_fill = face_copper != 0
-                || layer.is_some_and(|layer| board.zones().iter().any(|zone| zone.options.mask_opening && zone.on_layer(layer)));
+            let needs_fill =
+                face_copper != 0 || layer.is_some_and(|layer| board.zones().iter().any(|zone| zone.options.mask_opening && zone.on_layer(layer)));
             let face_fill = fill.filter(|fill| needs_fill && fill.zones.iter().any(|zone| Some(zone.layer) == layer));
             let key = ArtworkKey {
                 layers: bits | face_copper,

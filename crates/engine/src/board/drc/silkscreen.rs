@@ -196,11 +196,7 @@ impl Capture {
         let Some(fill) = fill else {
             for zone in view.zones().iter().filter(|zone| zone.options.mask_opening) {
                 if zone.layers.iter().any(|layer| self.copper.contains(&Some(*layer))) {
-                    self.errors.push((
-                        "copper zone mask openings need filled zones".into(),
-                        zone.points[0],
-                        vec![zone.id.to_string()],
-                    ));
+                    self.errors.push(("copper zone mask openings need filled zones".into(), zone.points[0], vec![zone.id.to_string()]));
                 }
             }
             return;

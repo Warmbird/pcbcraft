@@ -281,11 +281,8 @@ impl Session {
             Observation::Failed { message, .. } => (serde_json::json!({"state":"unavailable","message":message}), None),
             Observation::Ready { fill, .. } => {
                 let setup = view.setup();
-                let zones = fill
-                    .zones
-                    .iter()
-                    .map(|z| zone_report(z, view.zones().iter().find(|authored| authored.id == z.id), setup))
-                    .collect::<Vec<_>>();
+                let zones =
+                    fill.zones.iter().map(|z| zone_report(z, view.zones().iter().find(|authored| authored.id == z.id), setup)).collect::<Vec<_>>();
                 let report = serde_json::json!({"state":"ready","zones":zones,"problems":fill.problems});
                 (report, Some(fill))
             }
@@ -424,11 +421,7 @@ impl FillJob {
 /// `mask_opening: true` when this outer copper layer opens the solder mask, plus a `warnings`
 /// list of `{reason, message}` for valid but probably unintended settings of the authored zone.
 /// Both optional fields are omitted when absent, so zones without them report as before.
-fn zone_report(
-    fill: &ZoneFill,
-    authored: Option<&super::super::zones::Zone>,
-    setup: Option<&super::super::setup::BoardSetup>,
-) -> serde_json::Value {
+fn zone_report(fill: &ZoneFill, authored: Option<&super::super::zones::Zone>, setup: Option<&super::super::setup::BoardSetup>) -> serde_json::Value {
     let mut row = serde_json::json!({"id":fill.id,"net":fill.net,"layer":fill.layer,"islands":fill.islands.len(),"dropped":fill.dropped,"removed":fill.removed});
     if authored.is_some_and(|zone| zone.options.mask_opening)
         && setup.is_some_and(|setup| super::super::fabrication::aperture_copper_faces(setup).contains(&Some(fill.layer)))

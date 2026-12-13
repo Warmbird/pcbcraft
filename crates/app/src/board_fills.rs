@@ -329,9 +329,8 @@ pub(super) fn paint(
         }
         if view.zones().iter().any(|authored| authored.id == zone.id && authored.options.mask_opening)
             && let Some(side) = layer.side
-            && let Some(mask) = layers
-                .iter()
-                .find(|candidate| candidate.purpose == pcbcraft_engine::board::setup::LayerPurpose::Mask && candidate.side == Some(side))
+            && let Some(mask) =
+                layers.iter().find(|candidate| candidate.purpose == pcbcraft_engine::board::setup::LayerPurpose::Mask && candidate.side == Some(side))
         {
             let mask_on = Some(mask.id) == active;
             if mask_on == on_active && !hidden.contains(&mask.id.to_string()) {

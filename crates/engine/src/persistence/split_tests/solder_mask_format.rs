@@ -388,17 +388,7 @@ fn zone_mask_opening_round_trips_in_format_89_and_omits_when_off() {
     }
     apply(&mut s, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
     apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
-    let copper = s
-        .project()
-        .unwrap()
-        .boards()
-        .next()
-        .unwrap()
-        .layers()
-        .into_iter()
-        .find(|layer| layer.purpose == LayerPurpose::Copper)
-        .unwrap()
-        .id;
+    let copper = s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
     let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
     let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}]);
     apply(&mut s, ADD_ZONE, json!({"layer":copper,"points":points,"target":{"kind":"derived","anchor":anchor}}));

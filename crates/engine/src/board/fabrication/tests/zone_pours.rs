@@ -1201,10 +1201,7 @@ fn zone_mask_opening_matches_fill_tracks_refill_and_undoes() {
     let base_options = Options { connection: Connection::Thermal, ..Options::default() };
     let rev0 = s.revision();
     let zone_id = s
-        .execute(
-            ADD_ZONE,
-            &json!({"target":accepted,"layer":front,"points":around,"options":base_options,"expected_revision":rev0}),
-        )
+        .execute(ADD_ZONE, &json!({"target":accepted,"layer":front,"points":around,"options":base_options,"expected_revision":rev0}))
         .unwrap()["zone_id"]
         .as_str()
         .unwrap()
@@ -1273,18 +1270,10 @@ fn zone_mask_opening_matches_fill_tracks_refill_and_undoes() {
     assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
 
     // Moving a foreign track that cuts the fill updates the mask opening at the next refill (1 undo step).
-    let cutting_track = view(&s)
-        .tracks()
-        .iter()
-        .find(|track| track.layer == front && track.start.x_nm == 4 * MM && track.end.x_nm == 4 * MM)
-        .unwrap()
-        .id;
+    let cutting_track =
+        view(&s).tracks().iter().find(|track| track.layer == front && track.start.x_nm == 4 * MM && track.end.x_nm == 4 * MM).unwrap().id;
     let rev_move_before = s.revision();
-    s.apply(
-        crate::MOVE_TRACKS,
-        &json!({"tracks":[cutting_track],"dx_nm":2 * MM,"dy_nm":0,"expected_revision":rev_move_before}),
-    )
-    .unwrap();
+    s.apply(crate::MOVE_TRACKS, &json!({"tracks":[cutting_track],"dx_nm":2 * MM,"dy_nm":0,"expected_revision":rev_move_before})).unwrap();
     assert_eq!(s.revision(), rev_move_before + 1);
     assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
     let outputs_moved = view(&s).fabrication_outputs().unwrap();

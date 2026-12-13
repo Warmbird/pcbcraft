@@ -607,11 +607,7 @@ mod tests {
 
         let rev = harness.state().session.revision();
         let options = Options { mask_opening: true, ..zone.options };
-        harness
-            .state_mut()
-            .session
-            .apply(SET_ZONE, &serde_json::json!({"zone":zone.id,"options":options,"expected_revision":rev}))
-            .unwrap();
+        harness.state_mut().session.apply(SET_ZONE, &serde_json::json!({"zone":zone.id,"options":options,"expected_revision":rev})).unwrap();
         assert_eq!(harness.state_mut().session.execute(REFILL_ZONES, &serde_json::json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
 
         let after_rev = harness.state().session.revision();
@@ -626,16 +622,11 @@ mod tests {
             &CancelToken::default(),
         )
         .unwrap();
-        assert!(
-            traced_after.meshes.iter().all(|mesh| mesh.name != tint_name),
-            "exposed pour has no solder mask over copper tint"
-        );
+        assert!(traced_after.meshes.iter().all(|mesh| mesh.name != tint_name), "exposed pour has no solder mask over copper tint");
 
         // Even with outer copper hidden, the cached mask scene still cuts out the pour opening.
-        let outer = scene::layers(after_board)
-            .iter()
-            .position(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front))
-            .unwrap();
+        let outer =
+            scene::layers(after_board).iter().position(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front)).unwrap();
         let hidden_copper = !scene::layer_bit(outer);
         let mut preview = super::super::gpu::PreviewCache::new(&after_snapshot, after_board, after_rev).unwrap();
         let (_, opened_no_copper) =
