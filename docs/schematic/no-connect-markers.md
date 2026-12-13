@@ -75,6 +75,8 @@ check implementation. The check is also the first rule of the ERC rule registry:
 `schematic.run_erc` evaluates it unchanged, with the same finding keys, followed
 by `bus` (checking bus names and bus entries; see
 [bus wires and entries](net-labels.md#bus-wires-and-entries)),
+`hierarchy_pairing` (reporting unmatched hierarchical labels on sheets without a
+parent placement; see [hierarchical sheets](hierarchical-sheets.md)),
 `no_connect_pin_connected` (reporting an error when a pin whose effective type
 is `no_connect` is connected to any net, which a marker never suppresses), and
 `net_names`. `schematic.check_no_connects` evaluates only the `no_connect` rule
@@ -112,7 +114,8 @@ terminal/sheet positions. It distinguishes valid intentional disconnection,
 unmarked unconnected terminals and dangling wire ends, connected marked targets,
 missing targets and incompatible electrical types. The **Analyze → ERC** dialog shows
 the session's ERC report, the same one MCP reads (covering no-connect markers,
-connected library `no_connect` pins and multiple authored net names), and hides
+bus names and entries, unmatched hierarchical labels, connected library
+`no_connect` pins and multiple authored net names), and hides
 its rows once the schematic changes until it is rerun. It does not claim the
 complete type-conflict or power-driver checks tracked by #47, or incremental
 scheduling under #245/#243.

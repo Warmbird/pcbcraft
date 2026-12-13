@@ -263,11 +263,11 @@ impl Rows {
         let sheets: HashMap<_, _> = project.sheets().map(|sheet| (sheet.target, sheet.name.to_owned())).collect();
         #[cfg(test)]
         SHEET_WORK.set((SHEET_WORK.get().0 + sheets.len(), SHEET_WORK.get().1));
-        Self {
-            pins: report.no_connect().map_or_else(Vec::new, |no_connect| no_connect_rows(project, report, no_connect)),
-            names: report.net_names().map(NetNameIndex::new),
-            sheets,
+        let mut pins = report.no_connect().map_or_else(Vec::new, |no_connect| no_connect_rows(project, report, no_connect));
+        if let Some(pairing) = report.hierarchy_pairing() {
+            pins.extend(hierarchy_pairing_rows(pairing));
         }
+        Self { pins, names: report.net_names().map(NetNameIndex::new), sheets }
     }
 
     /// Resolve a visible placement with one lookup in the report's sheet-name map.
@@ -359,6 +359,12 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
+impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
+    fn from(at: &erc::hierarchy_pairing::Appearance) -> Self {
+        Self { sheet: at.sheet, selection: Selection::default(), at: at.at }
+    }
+}
+
 impl From<&net_names::Placement> for Navigation {
     /// Select the label, or the power symbol, that carries the name.
     fn from(at: &net_names::Placement) -> Self {
@@ -370,10 +376,10 @@ impl From<&net_names::Placement> for Navigation {
     }
 }
 
-/// One bounded display row uses the same stable target for navigation and removal.
+/// One bounded display row uses an optional marker target for removal and sheet positions for navigation.
 #[derive(Debug)]
 struct Row {
-    target: Attachment,
+    target: Option<Attachment>,
     label: String,
     positions: Vec<Navigation>,
     issue: Option<&'static str>,
@@ -619,6 +625,7 @@ fn rule_label(rule: &str) -> &'static str {
         "no_connect_pin_connected" => "No-connect pin is connected",
         "dangling_wire" => "Unterminated wire end",
         "no_connect_not_dangling" => "Marked wire end is connected",
+        erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL => "Hierarchical label has no parent sheet placement",
         net_names::MULTIPLE_NAMES => "Net has more than one name",
         _ => "Unconnected pin",
     }
@@ -651,7 +658,7 @@ fn no_connect_rows(project: &Project, erc_report: &erc::Report, report: &Report)
     let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue| {
         let name = component_reference(project, &target.part).unwrap_or(target.part.as_str());
         Row {
-            target: Attachment::Pin(target.clone()),
+            target: Some(Attachment::Pin(target.clone())),
             label: format!("{name} pin {}", target.terminal),
             positions: appearances.iter().map(Navigation::from).collect(),
             issue,
@@ -661,18 +668,32 @@ fn no_connect_rows(project: &Project, erc_report: &erc::Report, report: &Report)
     rows.extend(erc_report.pin_findings().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
     rows.extend(report.markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| pin_row(&marker.target, &marker.appearances, None)));
     rows.extend(report.wire_findings.iter().map(|finding| Row {
-        target: Attachment::WireEnd(finding.target.clone()),
+        target: Some(Attachment::WireEnd(finding.target.clone())),
         label: "wire end".into(),
         positions: vec![Navigation::from(&finding.appearance)],
         issue: Some(finding.rule),
     }));
     rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| Row {
-        target: Attachment::WireEnd(marker.target.clone()),
+        target: Some(Attachment::WireEnd(marker.target.clone())),
         label: "wire end".into(),
         positions: vec![Navigation::from(&marker.appearance)],
         issue: None,
     }));
     rows
+}
+
+/// Convert unmatched hierarchical label findings into navigable report rows naming the label and sheet path.
+fn hierarchy_pairing_rows(report: &erc::hierarchy_pairing::Report) -> Vec<Row> {
+    report
+        .findings
+        .iter()
+        .map(|finding| Row {
+            target: None,
+            label: format!("{} ({})", finding.name, finding.child.sheet.path),
+            positions: vec![Navigation::from(&finding.appearance)],
+            issue: Some(finding.rule),
+        })
+        .collect()
 }
 
 impl PcbApp {
@@ -825,6 +846,7 @@ impl PcbApp {
         let current_arc = ran.as_ref().filter(|_| current && !busy).map(|(report, _)| report);
         let current_report = current_arc.map(Arc::as_ref);
         let report = current_report.and_then(|report| report.no_connect());
+        let pairing = current_report.and_then(|report| report.hierarchy_pairing());
         let names = current_report.and_then(|report| report.net_names());
         let cached = inspection.rows(current_arc, self.session.snapshot());
         let name_index = cached.and_then(|rows| rows.names.as_ref());
@@ -872,7 +894,10 @@ impl PcbApp {
                     && (report.truncated
                         || erc_report.rules.iter().any(|rule| rule.rule != erc::NET_NAMES.id && rule.rule != erc::BUS.id && rule.truncated))
                 {
-                    let shown_findings = report.findings.len() + report.wire_findings.len() + erc_report.pin_findings().count();
+                    let shown_findings = report.findings.len()
+                        + report.wire_findings.len()
+                        + erc_report.pin_findings().count()
+                        + pairing.map_or(0, |report| report.findings.len());
                     ui.label(format!("Showing {} marker records and {} findings.", report.markers.len() + report.wire_markers.len(), shown_findings));
                 }
                 if let Some(names) = names
@@ -902,7 +927,8 @@ impl PcbApp {
                                 {
                                     navigate = positions.first().cloned();
                                 }
-                                if !matches!(issue, Some("unconnected_pin" | "dangling_wire" | "no_connect_pin_connected"))
+                                if let Some(target) = target
+                                    && !matches!(issue, Some("unconnected_pin" | "dangling_wire" | "no_connect_pin_connected"))
                                     && controls::named_button(
                                         ui,
                                         input.is_some(),

@@ -235,7 +235,10 @@ fn unnamed_bus_is_one_warning() {
     assert_eq!(report.findings.iter().map(|f| (f.rule, f.severity)).collect::<Vec<_>>(), [("bus_unnamed", "warning")]);
     let erc = erc::run(s.project().unwrap(), s.revision());
     assert_eq!(erc.bus().unwrap().total_findings, 1);
-    assert_eq!(erc.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ["no_connect", "bus", "no_connect_pin_connected", "net_names"]);
+    assert_eq!(
+        erc.rules.iter().map(|run| run.rule).collect::<Vec<_>>(),
+        ["no_connect", "bus", "hierarchy_pairing", "no_connect_pin_connected", "net_names"]
+    );
     let mut job = s.prepare_erc(&json!({})).unwrap();
     while !job.step(1) {}
     assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&erc).unwrap());
@@ -551,4 +554,96 @@ fn pdf_draws_buses_and_entries() {
     assert_eq!(heavy(&s), before + 1);
     let after = String::from_utf8_lossy(&schematic_pdf::export(s.project().unwrap(), sheet).unwrap()).matches(" w\n").count();
     assert_eq!(after, plain + 2);
+}
+
+/// Cooperative `ErcJob` evaluates buses and bus entries without triggering a synchronous
+/// `borrowed_electrical_connectivity()` build on a cold snapshot, matches `erc::run`
+/// byte-for-byte across all bus and entry finding kinds, and retires incrementally on `discard`.
+#[test]
+fn cooperative_erc_job_checks_buses_without_warming_named_graph_and_matches_sync() {
+    let (mut s, _, _) = fixture();
+    let sheet = s.project().unwrap().sheet_target().id();
+    // Add an unnamed bus, a conflicting-label bus, and entries covering off_bus, several_buses,
+    // unconnected, unlabeled, not_member, ambiguous, and several_nets.
+    apply(&mut s, DRAW, json!({"points":[point(0, -20 * G), point(20 * G, -20 * G)]}));
+    apply(&mut s, DRAW, json!({"points":[point(0, 30 * G), point(20 * G, 30 * G)]}));
+    apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"A[0..1]","style":"bus","x_nm":0,"y_nm":30 * G}));
+    apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"B[0..1]","style":"bus","x_nm":20 * G,"y_nm":30 * G}));
+    // Off bus.
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":0,"y_nm":-40 * G,"direction":"up_right"}));
+    // Unconnected entry on main bus.
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":10 * G,"y_nm":0,"direction":"up_right"}));
+    // Unlabeled wire at entry end.
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":16 * G,"y_nm":0,"direction":"up_right"}));
+    apply(&mut s, DRAW_WIRE, json!({"from":point(16 * G + 2 * G, 2 * G),"to":point(16 * G + 2 * G, 8 * G),"bends":[]}));
+    // Not a member of the bus.
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":24 * G,"y_nm":0,"direction":"up_right"}));
+    apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"OTHER","style":"local","x_nm":24 * G + 2 * G,"y_nm":2 * G}));
+    // Ambiguous net carrying two members of the bus (also triggers net_names conflict).
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":30 * G,"y_nm":0,"direction":"up_right"}));
+    apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"D0","style":"local","x_nm":30 * G + 2 * G,"y_nm":2 * G}));
+    apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"D1","style":"local","x_nm":30 * G + 2 * G,"y_nm":2 * G}));
+    // Two crossing buses at one entry anchor (several_buses).
+    apply(&mut s, DRAW, json!({"points":[point(36 * G, -6 * G), point(36 * G, 6 * G)]}));
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":36 * G,"y_nm":0,"direction":"down_right"}));
+
+    // Reopen as a cold snapshot so the named connectivity graph cache is empty.
+    let encoded = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut cold_project = persistence::decode_documents(&encoded).unwrap();
+    std::sync::Arc::make_mut(&mut cold_project).named_graph = std::sync::Arc::default();
+    assert!(cold_project.named_graph.get().is_none(), "cold snapshot starts with empty named_graph");
+    let mut cold = Session::default();
+    cold.open_snapshot(cold_project);
+
+    // Step cooperative ERC one unit at a time and confirm every step stays bounded to at most one
+    // observed record and never warms the synchronous connectivity cache.
+    let mut job = cold.prepare_erc(&json!({})).unwrap();
+    let mut steps = 0usize;
+    loop {
+        erc::reset_observed();
+        let done = job.step(1);
+        assert!(erc::observed_count() <= 1, "one cooperative bus ERC step observed {} records", erc::observed_count());
+        assert!(
+            cold.project().unwrap().named_graph.get().is_none(),
+            "cooperative ErcJob must not trigger synchronous borrowed_electrical_connectivity()"
+        );
+        if done {
+            break;
+        }
+        steps += 1;
+    }
+    assert!(steps > 1, "cooperative bus ERC must yield across bounded slices");
+    assert!(cold.project().unwrap().named_graph.get().is_none(), "cooperative ErcJob must leave snapshot.named_graph untouched");
+    let cooperative = job.take_report().unwrap();
+
+    // Mid-run discard on a fresh cold snapshot retires incrementally and never warms the cache.
+    let mut cold_discard_project = persistence::decode_documents(&encoded).unwrap();
+    std::sync::Arc::make_mut(&mut cold_discard_project).named_graph = std::sync::Arc::default();
+    let mut cold_discard = Session::default();
+    cold_discard.open_snapshot(cold_discard_project);
+    let mut discarded = cold_discard.prepare_erc(&json!({})).unwrap();
+    for _ in 0..(steps / 2).max(1) {
+        erc::reset_observed();
+        assert!(!discarded.step(1));
+        assert!(erc::observed_count() <= 1);
+    }
+    discarded.discard();
+    let mut retire_steps = 0usize;
+    loop {
+        erc::reset_observed();
+        let done = discarded.step(1);
+        assert!(erc::observed_count() <= 1, "one bus retirement step observed {} records", erc::observed_count());
+        if done {
+            break;
+        }
+        retire_steps += 1;
+    }
+    assert!(retire_steps > 0, "discarded job must retire its built state cooperatively");
+    assert!(discarded.take_report().is_none());
+    assert!(cold_discard.project().unwrap().named_graph.get().is_none());
+
+    // Compare against synchronous `erc::run` for byte-identical parity.
+    let sync = erc::run(cold.project().unwrap(), cold.revision());
+    assert!(sync.bus().unwrap().total_findings >= 6, "expected multiple bus & entry findings: {:?}", sync.bus().unwrap().findings);
+    assert_eq!(serde_json::to_vec(&cooperative).unwrap(), serde_json::to_vec(&sync).unwrap());
 }

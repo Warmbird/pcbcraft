@@ -1,5 +1,6 @@
 //! Cooperative evaluation. The future retains loop cursors across editor polls; only `step`
 //! drives it. Every visit to a project-sized collection first acquires one allowance.
+mod buses;
 mod net_names;
 
 use super::*;
@@ -150,15 +151,15 @@ struct Contacts<'a> {
     named: BTreeSet<Position>,
     bus_entry_ends: BTreeSet<Position>,
     wire_ends: BTreeMap<(usize, u64), (usize, u64)>,
-    first_authored: Option<&'a str>,
+    first_authored: Option<std::borrow::Cow<'a, str>>,
     multiple_authored: bool,
 }
 impl<'a> Contacts<'a> {
-    fn note_authored(&mut self, name: &'a str) {
+    fn note_authored(&mut self, name: std::borrow::Cow<'a, str>) {
         if !self.multiple_authored {
-            match self.first_authored {
+            match self.first_authored.as_deref() {
                 None => self.first_authored = Some(name),
-                Some(first) if first != name => self.multiple_authored = true,
+                Some(first) if first != name.as_ref() => self.multiple_authored = true,
                 Some(_) => {}
             }
         }
@@ -185,12 +186,13 @@ impl<'a> Contacts<'a> {
     async fn build(&mut self, project: &'a Project, index: &mut no_connect::PinConnectivity, meter: &Meter) {
         for (si, sheet) in project.sheets.iter().enumerate() {
             meter.visit().await;
+            let sheet_target = crate::SheetTarget { project: project.id(), sheet: sheet.sheet_id };
             self.sheets.insert(observe(sheet.sheet_id), si);
             for label in sheet.net_labels.iter() {
                 meter.visit().await;
                 if label.style.contact() {
                     self.named.insert(position(si, label.at));
-                    self.note_authored(&label.name);
+                    self.note_authored(project.resolved_net_name_on_sheet(sheet_target, &label.name));
                 }
             }
             for (i, symbol) in sheet.symbols.iter().enumerate() {
@@ -202,7 +204,7 @@ impl<'a> Contacts<'a> {
                     if symbol.definition.power_terminal() == Some(pin.number.as_str()) {
                         self.named.insert(position(si, pin_position(symbol, pin.offset)));
                         if let Some(component) = project.components.get(&symbol.component) {
-                            self.note_authored(component.value());
+                            self.note_authored(project.resolved_net_name_on_sheet(sheet_target, component.value()));
                         }
                     }
                     if symbol.definition.format_version >= 7
@@ -312,15 +314,92 @@ impl<'a> Contacts<'a> {
     }
 }
 
-async fn collect<'a>(
-    project: &'a Project,
-    revision: u64,
-    meter: &Meter,
-    contacts: &mut Contacts<'a>,
-    index: &mut no_connect::PinConnectivity,
-    net_names_work: &mut net_names::NetNamesWork,
-) -> Report {
-    contacts.build(project, index, meter).await;
+#[derive(Default)]
+struct HierarchyPairingWork {
+    parented: BTreeSet<uuid::Uuid>,
+    kept: BTreeMap<String, hierarchy_pairing::Finding>,
+    findings: Vec<hierarchy_pairing::Finding>,
+}
+impl HierarchyPairingWork {
+    fn retire_one(&mut self) -> bool {
+        self.parented.pop_first().is_some() || self.kept.pop_first().is_some() || self.findings.pop().is_some()
+    }
+    async fn evaluate(&mut self, project: &Project, revision: u64, meter: &Meter) -> hierarchy_pairing::Report {
+        for sheet in project.sheets.iter() {
+            meter.visit().await;
+            for block in sheet.subsheets.iter() {
+                meter.visit().await;
+                self.parented.insert(observe(block).child);
+            }
+        }
+        let mut total_findings = 0;
+        for own in project.sheets.iter() {
+            meter.visit().await;
+            let own = observe(own);
+            if own.labels.is_empty() || self.parented.contains(&own.sheet_id) {
+                continue;
+            }
+            let sheet = crate::SheetTarget { project: project.id(), sheet: own.sheet_id };
+            let sheet_ref = Arc::new(hierarchy_pairing::SheetRef { sheet, name: own.sheet_name.clone(), path: own.sheet_name.clone() });
+            for label in own.labels.iter() {
+                meter.visit().await;
+                let label = observe(label);
+                let label_id = format!("label-{}", label.id);
+                let key = format!("{}/{}/{label_id}", hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL, own.sheet_id);
+                total_findings += 1;
+                let finding = hierarchy_pairing::Finding {
+                    key: key.clone(),
+                    rule: hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL,
+                    severity: "error",
+                    name: label.name.clone(),
+                    direction: label.direction,
+                    child: hierarchy_pairing::ChildSide { sheet: Arc::clone(&sheet_ref), label: label_id, at: label.at },
+                    appearance: hierarchy_pairing::Appearance { sheet, at: label.at },
+                };
+                self.kept.insert(key, finding);
+                if self.kept.len() > hierarchy_pairing::MAX_FINDINGS {
+                    self.kept.pop_last();
+                }
+            }
+        }
+        let truncated = total_findings > self.kept.len();
+        while let Some((_, finding)) = self.kept.pop_first() {
+            meter.visit().await;
+            self.findings.push(observe(finding));
+        }
+        hierarchy_pairing::Report { project: project.id(), revision, findings: std::mem::take(&mut self.findings), total_findings, truncated }
+    }
+}
+
+#[derive(Default)]
+struct Scratch<'a> {
+    index: no_connect::PinConnectivity,
+    contacts: Contacts<'a>,
+    bus_work: buses::BusWork,
+    hierarchy_pairing_work: HierarchyPairingWork,
+    net_names_work: net_names::NetNamesWork,
+}
+impl Scratch<'_> {
+    fn retire_one(&mut self) -> bool {
+        self.index.retire_one()
+            || self.contacts.sheets.pop_first().is_some()
+            || self.contacts.local.pop_first().is_some()
+            || self.contacts.by_number.pop_first().is_some()
+            || self.contacts.parent.pop_first().is_some()
+            || self.contacts.size.pop_first().is_some()
+            || self.contacts.shared.pop_first().is_some()
+            || self.contacts.wired.pop_first().is_some()
+            || self.contacts.named.pop_first().is_some()
+            || self.contacts.bus_entry_ends.pop_first().is_some()
+            || self.contacts.wire_ends.pop_first().is_some()
+            || self.bus_work.retire_one()
+            || self.hierarchy_pairing_work.retire_one()
+            || self.net_names_work.retire_one()
+    }
+}
+
+async fn collect<'a>(project: &'a Project, revision: u64, meter: &Meter, scratch: &mut Scratch<'a>) -> Report {
+    scratch.contacts.build(project, &mut scratch.index, meter).await;
     let mut rules = Vec::new();
     for (i, rule) in RULES.iter().enumerate() {
         meter.stage.store(2 + i, Ordering::Relaxed);
@@ -332,38 +411,28 @@ async fn collect<'a>(
                     if !part.no_connects.is_empty() {
                         for pin in part.definition.pins() {
                             meter.pin().await;
-                            contacts.by_number.insert(pin.number.as_str(), observe(pin));
+                            scratch.contacts.by_number.insert(pin.number.as_str(), observe(pin));
                         }
                         for (token, &expected) in &part.no_connects {
                             meter.visit().await;
-                            let pin = contacts.by_number.get(token.as_str()).copied();
-                            project.check_marker(part, index, &mut report, observe(token), expected, pin);
+                            let pin = scratch.contacts.by_number.get(token.as_str()).copied();
+                            project.check_marker(part, &scratch.index, &mut report, observe(token), expected, pin);
                         }
-                        while !contacts.by_number.is_empty() {
+                        while !scratch.contacts.by_number.is_empty() {
                             meter.visit().await;
-                            let _ = contacts.by_number.pop_first();
+                            let _ = scratch.contacts.by_number.pop_first();
                         }
                     }
                     for pin in part.definition.pins() {
                         meter.pin().await;
-                        project.check_unmarked_pin(part, index, &mut report, observe(pin));
+                        project.check_unmarked_pin(part, &scratch.index, &mut report, observe(pin));
                     }
                 }
-                contacts.wire_findings(project, &mut report, meter).await;
+                scratch.contacts.wire_findings(project, &mut report, meter).await;
                 RuleResult::NoConnectCheck(report)
             }
-            RuleKind::Bus => {
-                let mut report = buses::Report::default();
-                for sheet in project.sheets.iter() {
-                    meter.visit().await;
-                    if !sheet.buses.is_empty() || !sheet.bus_entries.is_empty() {
-                        observe(sheet.sheet_id);
-                        let target = crate::SheetTarget { project: project.id(), sheet: sheet.sheet_id };
-                        project.check_buses_sheet(target, &mut report);
-                    }
-                }
-                RuleResult::BusCheck(report)
-            }
+            RuleKind::Bus => RuleResult::BusCheck(scratch.bus_work.evaluate(project, &scratch.contacts, &mut scratch.net_names_work, meter).await),
+            RuleKind::HierarchyPairing => RuleResult::HierarchyPairing(scratch.hierarchy_pairing_work.evaluate(project, revision, meter).await),
             RuleKind::ConnectedPin => {
                 let mut findings = Vec::new();
                 let mut total_findings = 0;
@@ -371,7 +440,7 @@ async fn collect<'a>(
                     meter.visit().await;
                     for pin in part.definition.pins() {
                         meter.pin().await;
-                        connected_pin(project, part, observe(pin), index, &mut findings, &mut total_findings);
+                        connected_pin(project, part, observe(pin), &scratch.index, &mut findings, &mut total_findings);
                     }
                 }
                 RuleResult::PinFindings(PinFindingsReport {
@@ -382,7 +451,7 @@ async fn collect<'a>(
                     total_findings,
                 })
             }
-            RuleKind::NetNames => RuleResult::NetNames(net_names_work.evaluate(project, contacts, meter).await),
+            RuleKind::NetNames => RuleResult::NetNames(scratch.net_names_work.evaluate(project, &scratch.contacts, meter).await),
         };
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
@@ -393,29 +462,15 @@ async fn collect<'a>(
 async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Option<Report> {
     // Keep project-sized indexes outside the interruptible future. Discarding its loop cursors
     // skips all remaining evaluation, but cannot bypass retirement of the entries already built.
-    let mut index = no_connect::PinConnectivity::default();
-    let mut contacts = Contacts::default();
-    let mut net_names_work = net_names::NetNamesWork::default();
+    let mut scratch = Scratch::default();
     let report = {
-        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut contacts, &mut index, &mut net_names_work));
+        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut scratch));
         poll_fn(|cx| if meter.discard.load(Ordering::Relaxed) { Poll::Ready(None) } else { work.as_mut().poll(cx).map(Some) }).await
     };
     meter.stage.store(2 + RULES.len(), Ordering::Relaxed);
     loop {
         meter.visit().await;
-        if !(index.retire_one()
-            || contacts.sheets.pop_first().is_some()
-            || contacts.local.pop_first().is_some()
-            || contacts.by_number.pop_first().is_some()
-            || contacts.parent.pop_first().is_some()
-            || contacts.size.pop_first().is_some()
-            || contacts.shared.pop_first().is_some()
-            || contacts.wired.pop_first().is_some()
-            || contacts.named.pop_first().is_some()
-            || contacts.bus_entry_ends.pop_first().is_some()
-            || contacts.wire_ends.pop_first().is_some()
-            || net_names_work.retire_one())
-        {
+        if !scratch.retire_one() {
             break;
         }
         observe(());

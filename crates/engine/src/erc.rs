@@ -7,8 +7,9 @@
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
 //! `schematic.check_no_connects` response stay as they were. Subsequent rules check bus names
-//! and bus entry assignments ([`Project::check_buses`]), connected `no_connect`-type pins, and
-//! conflicting authored net names.
+//! and bus entry assignments ([`Project::check_buses`]), unmatched hierarchical labels on
+//! sheets without a parent placement ([`hierarchy_pairing::check`]), connected `no_connect`-type
+//! pins, and conflicting authored net names.
 
 use crate::{CommandError, Project, Session, buses, no_connect, schematic::ElectricalType};
 use serde::Serialize;
@@ -18,9 +19,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-pub mod net_names;
-
 pub mod conflict_table;
+pub mod hierarchy_pairing;
+pub mod net_names;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -41,6 +42,7 @@ pub struct Rule {
 enum RuleKind {
     NoConnect,
     Bus,
+    HierarchyPairing,
     ConnectedPin,
     NetNames,
 }
@@ -50,6 +52,7 @@ impl RuleKind {
         match self {
             Self::NoConnect => no_connect_rule(project, revision, connectivity),
             Self::Bus => bus_rule(project, revision),
+            Self::HierarchyPairing => hierarchy_pairing_rule(project, revision),
             Self::ConnectedPin => no_connect_pin_connected_rule(project, revision, connectivity),
             Self::NetNames => RuleResult::NetNames(net_names::evaluate(project)),
         }
@@ -66,18 +69,21 @@ impl Rule {
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", kind: RuleKind::NoConnect };
 
+/// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
+/// member of their bus.
+pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", kind: RuleKind::Bus };
+
+/// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
+pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", kind: RuleKind::HierarchyPairing };
+
 /// Pin of effective type `no_connect` connected to any net (wire, stub, label or direct contact).
 pub const NO_CONNECT_PIN_CONNECTED: Rule = Rule { id: "no_connect_pin_connected", title: "Connected no-connect pins", kind: RuleKind::ConnectedPin };
 
 /// Net carrying more than one distinct authored label or power symbol name.
 pub const NET_NAMES: Rule = Rule { id: "net_names", title: "Net name conflicts", kind: RuleKind::NetNames };
 
-/// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
-/// member of their bus.
-pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", kind: RuleKind::Bus };
-
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, NO_CONNECT_PIN_CONNECTED, NET_NAMES];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, NO_CONNECT_PIN_CONNECTED, NET_NAMES];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -155,6 +161,11 @@ fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
     RuleResult::BusCheck(project.check_buses())
 }
 
+/// Report hierarchical labels on sheets without a parent placement across the project.
+fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -163,6 +174,8 @@ pub enum RuleResult {
     NoConnectCheck(no_connect::Report),
     /// The bus rule's findings.
     BusCheck(buses::Report),
+    /// Unmatched hierarchical label findings for sheets without a parent placement.
+    HierarchyPairing(hierarchy_pairing::Report),
     /// Pin-addressed findings from a single ERC rule.
     PinFindings(PinFindingsReport),
     /// Net-name conflict findings, listing every conflicting authored name and its placements.
@@ -175,6 +188,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::BusCheck(report) => report.total_findings,
+            Self::HierarchyPairing(report) => report.total_findings,
             Self::PinFindings(report) => report.total_findings,
             Self::NetNames(report) => report.total_findings,
         }
@@ -185,6 +199,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
             Self::BusCheck(report) => report.truncated,
+            Self::HierarchyPairing(report) => report.truncated,
             Self::PinFindings(report) => report.truncated,
             Self::NetNames(report) => report.truncated,
         }
@@ -194,7 +209,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::BusCheck(_) | Self::PinFindings(_) | Self::NetNames(_) => None,
+            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::PinFindings(_) | Self::NetNames(_) => None,
         }
     }
 
@@ -202,7 +217,15 @@ impl RuleResult {
     pub fn bus(&self) -> Option<&buses::Report> {
         match self {
             Self::BusCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::PinFindings(_) | Self::NetNames(_) => None,
+            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::PinFindings(_) | Self::NetNames(_) => None,
+        }
+    }
+
+    /// This result as the hierarchy pairing report, when it is that rule's result.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        match self {
+            Self::HierarchyPairing(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::PinFindings(_) | Self::NetNames(_) => None,
         }
     }
 
@@ -210,7 +233,7 @@ impl RuleResult {
     pub fn pin_findings(&self) -> Option<&PinFindingsReport> {
         match self {
             Self::PinFindings(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::NetNames(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::NetNames(_) => None,
         }
     }
 
@@ -218,7 +241,7 @@ impl RuleResult {
     pub fn net_names(&self) -> Option<&net_names::Report> {
         match self {
             Self::NetNames(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::PinFindings(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::PinFindings(_) => None,
         }
     }
 }
@@ -268,6 +291,11 @@ impl Report {
     /// The bus rule's report.
     pub fn bus(&self) -> Option<&buses::Report> {
         self.rules.iter().find_map(|run| run.result.bus())
+    }
+
+    /// The hierarchy pairing rule's report, which the schematic findings list navigates.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
     }
 
     /// Every pin-addressed finding across all pin-findings rules, in registry order.
@@ -408,6 +436,16 @@ impl Session {
             Some((report, Status::Current)) => json!({"revision": self.revision(), "status": Status::Current, "erc_report": report}),
         })
     }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_observed() {
+    batch::OBSERVED.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn observed_count() -> usize {
+    batch::OBSERVED.get()
 }
 
 #[cfg(test)]

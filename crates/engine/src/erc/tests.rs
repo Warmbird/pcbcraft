@@ -84,11 +84,12 @@ fn stub() -> Session {
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "bus", "no_connect_pin_connected", "net_names"]);
+    assert_eq!(ids, ["no_connect", "bus", "hierarchy_pairing", "no_connect_pin_connected", "net_names"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");
-    assert_eq!(rules()[2].title, "Connected no-connect pins");
-    assert_eq!(rules()[3].title, "Net name conflicts");
+    assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
+    assert_eq!(rules()[3].title, "Connected no-connect pins");
+    assert_eq!(rules()[4].title, "Net name conflicts");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -104,6 +105,9 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[3].title, rules()[3].title);
     assert_eq!(report.rules[3].total_findings, 0);
     assert!(!report.rules[3].truncated);
+    assert_eq!(report.rules[4].title, rules()[4].title);
+    assert_eq!(report.rules[4].total_findings, 0);
+    assert!(!report.rules[4].truncated);
     assert_eq!(report.total_findings, 2);
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -701,8 +705,8 @@ fn wide_nc_symbol(pin_count: usize) -> String {
     .to_string()
 }
 
-/// Index each sheet identity once and probe exactly one child record per block. The other
-/// observed operations on these empty sheets are the 64 individual index retirements.
+/// Index each sheet identity once and probe exactly one child record per block across contacts,
+/// bus, and hierarchy-pairing stages, plus individual index retirements (4 * 64 + 3 * 63 = 445).
 #[test]
 fn hierarchical_erc_steps_index_and_probe_each_child_once() {
     let mut s = Session::default();
@@ -726,7 +730,10 @@ fn hierarchical_erc_steps_index_and_probe_each_child_once() {
             break;
         }
     }
-    assert_eq!(visits, 64 + 63 + 64);
+    // 64 sheet index + 63 child probes (Contacts::build), 64 empty sheet checks (BusWork),
+    // 64 sheet scans + 63 placed-block probes + 64 label scans (HierarchyPairingWork),
+    // and 64 + 63 individual index retirements.
+    assert_eq!(visits, 4 * 64 + 3 * 63);
     assert_eq!(text(&job.take_report().unwrap()), text(&run(s.project().unwrap(), s.revision())));
 }
 
@@ -912,4 +919,51 @@ fn component_by_id_resolves_canonical_ids_and_rejects_malformed_spellings() {
     for invalid in ["", "component-0", "component-01", "component-99999", "symbol-1", "component-abc"] {
         assert!(project.component_by_id(invalid).is_none(), "{invalid:?} must not resolve");
     }
+}
+
+/// `schematic.run_erc` reaches `unmatched_hierarchical_label` through the shared ERC entry point
+/// for a label on an unparented sheet and clears it once the sheet is placed on a parent.
+#[test]
+fn run_erc_reports_unmatched_hierarchical_label_and_clears_when_placed() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name": "Sub", "expected_revision": s.revision()})).unwrap();
+    let sub = s.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    let revision = s.revision();
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap(), ran);
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["total_findings"], 1);
+    let rule = &ran["erc_report"]["rules"][2];
+    assert_eq!(rule["rule"], "hierarchy_pairing");
+    assert_eq!(rule["title"], "Unmatched hierarchical labels");
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["hierarchy_pairing"]["findings"][0];
+    assert_eq!(finding["rule"], hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["name"], "CLK");
+    assert_eq!(finding["child"]["sheet"]["path"], "Sub");
+    assert!(finding.get("parent").is_none());
+
+    // Cooperative ErcJob produces byte-identical hierarchy_pairing output.
+    let mut job = s.prepare_erc(&json!({})).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), ran["erc_report"]);
+
+    s.apply(
+        crate::hierarchy::PLACE_SHEET,
+        &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let after = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(after["erc_report"]["total_findings"], 0);
+    assert_eq!(after["erc_report"]["rules"][2]["total_findings"], 0);
 }
