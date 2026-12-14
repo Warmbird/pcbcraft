@@ -323,21 +323,25 @@ mod regeneration {
             session.apply("edit.undo", &Value::Null).unwrap();
             set(&mut session).unwrap();
             let add = |s: &mut Session| {
-                s.apply(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[Record::from(intent)],"remove":[]}}))
+                s.execute(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[Record::from(intent)],"remove":[]}}))
             };
             if retain {
                 add(&mut session).unwrap();
             }
             let y = if retain { 19_700_000 } else { 19_770_000 };
             session.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":[point(260_000,y),point(260_000,y-50_000)],"expected_revision":session.revision()})).unwrap();
-            let result = if retain {
+            if retain {
                 let obstacle = view(&session).tracks().iter().find(|track| track.start == point(260_000, y)).unwrap().id;
-                session.apply(MOVE_TRACKS, &json!({"tracks":[obstacle],"dx_nm":0,"dy_nm":70_000,"expected_revision":session.revision()}))
+                let result =
+                    session.apply(MOVE_TRACKS, &json!({"tracks":[obstacle],"dx_nm":0,"dy_nm":70_000,"expected_revision":session.revision()}));
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("CopperClearance"), "{error}");
             } else {
-                add(&mut session)
-            };
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("CopperClearance"), "{error}");
+                let report = add(&mut session).unwrap();
+                let reason = &report["teardrops"]["rejected"][0]["reason"];
+                assert!(reason.to_string().contains("copper_clearance"), "{report}");
+                assert!(view(&session).teardrops().is_empty());
+            }
         }
     }
 

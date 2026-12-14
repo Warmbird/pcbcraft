@@ -208,6 +208,14 @@ indices from the same query's `objects()` and returns the effective nanometres
 and the supplying area (including name and ID), or no area if none raised it.
 These are not footprint keepouts or placement groups.
 
+Paired routes check each segment, including the approaches to the pads.
+Rounding corners and regenerating teardrops also use area spacing. Pours
+apply it per layer to the islands left by ordinary cuts; equal-priority
+foreign outlines reserve space from each other before either is filled.
+DRC checks the final island bounds again because cuts and minimum-width
+trimming can change which areas apply. Fabrication capability checks use
+the profile's spacing, not the designer's area minima.
+
 ## Storage
 
 An authored board-default record has `format: "pcbcraft-rules/1"` (or

@@ -472,11 +472,14 @@ fn zone_fill(
     // each of its layers independently.
     // Resolve against separate islands, not the bounding box of the entire zone. Cuts can
     // split them again; diagnostics check the final retained bounds independently.
-    let mut islands = Vec::new();
-    let mut narrow = Vec::new();
-    for mut part in material.islands() {
-        check_cancel(canceled)?;
-        if scoped {
+    let trim = |part: &Regions| open_to_width(part, zone.options.min_width_nm, canceled).map_err(|err| format!("apply minimum width: {err}"));
+    let (islands, narrow) = if !scoped {
+        trim(&material)?
+    } else {
+        let mut islands = Vec::new();
+        let mut narrow = Vec::new();
+        for mut part in material.islands() {
+            check_cancel(canceled)?;
             let stock = part.bounds_nm().ok_or("Unbounded zone island")?;
             let mut extra = Vec::new();
             for other in objects.iter().filter(|o| !o.object.mechanical && o.object.layers.contains(&layer) && o.net != Some(zone.net)) {
@@ -502,11 +505,12 @@ fn zone_fill(
             if !extra.is_empty() {
                 part = Cuts::new(extra).subtract_zone_clearances(part, canceled)?;
             }
+            let (kept, removed) = trim(&part)?;
+            islands.extend(kept);
+            narrow.extend(removed);
         }
-        let (kept, removed) = open_to_width(&part, zone.options.min_width_nm, canceled).map_err(|err| format!("apply minimum width: {err}"))?;
-        islands.extend(kept);
-        narrow.extend(removed);
-    }
+        (islands, narrow)
+    };
     result.dropped += narrow.len();
     result.removed.extend(narrow);
     let mut removed_pad_contacts = BTreeSet::new();
