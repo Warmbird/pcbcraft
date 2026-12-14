@@ -402,28 +402,35 @@ The transfer packager and bundled-library embedding include this directory, and
   including offline. Only `pcbcraft/lifecycle` revision 1 has a default policy:
   draft, released, deprecated and obsolete. Other schemes and unmapped state IDs
   remain unknown until explicitly mapped; labels do not determine release status.
-- `project.lifecycle_findings` lists placed parts whose exact adopted state the
-  policy maps to `warn`, including offline. It changes nothing, so a policy
-  change shows existing placements without editing them.
+- `project.lifecycle_findings` lists findings for placed revisions, including
+  offline. Each entry has a `severity`: `info` for draft, `warning` for
+  deprecated or obsolete revisions with `on_place: "warn"`. Released revisions
+  have no finding. Changing the policy updates the list without editing parts.
+
+The standard mapping enables warnings for deprecated and obsolete revisions.
+Draft is informational only: select the placed symbol to see it in Properties.
+Neither draft nor released triggers a placement warning, even if a supplied
+policy sets `warn` for that disposition. Only the project's adopted assessment
+is consulted, not newer assessments in a loaded library.
 
 When `schematic.place_symbol`, `schematic.place_part` or
 `schematic.place_resistor` adds a part whose exact symbol or part revision has
-an adopted state mapped to `warn`, the placement succeeds and its reply carries
+a deprecated or obsolete disposition mapped to `warn`, placement succeeds and its reply carries
 `findings`: one `placed_revision_state` finding per such revision, naming the
 part `instance`, its `reference`, the exact `revision`, the `state`, the
-adopted `assertion` and `state_source: "lifecycle_assessment"`. No adopted
+adopted `assertion`, `severity: "warning"` and `state_source: "lifecycle_assessment"`. No adopted
 assessment, an `allow` state or an unmapped state adds no finding. A placement
 sent with `inspect: false` returns only the revision; use
 `project.lifecycle_findings` there. `schematic.paste` and `part.set_selection`
 report no finding either; their parts appear in `project.lifecycle_findings`.
 
 In the editor, **File → Project Lifecycle…** shows current policy mappings and
-placement warnings, even offline. To adopt an assertion, load its publishing
+lifecycle findings, even offline. To adopt an assertion, load its publishing
 library, enter the library ID, assertion ID and exact revision, then select
 **Inspect**. Before adopting, choose which states should warn on placement for
 that exact scheme revision. The editor edits the placement action on an existing
 mapping or on the standard mapping; authoring a custom mapping for a new scheme
-uses the command above. The dialog shows progress while it builds warnings or
+uses the command above. The dialog shows progress while it builds findings or
 validates an adoption. **Refresh** replaces unfinished work; **Close** discards
 it. Adoption rechecks the inspected assertion and current project before adding
 an Undo step. Source changes are never automatically adopted.
@@ -433,7 +440,7 @@ without stopping the placement tool or replacing PCB status. It never hides
 another schematic hint: it shows beside the hint of an earlier selection, gives
 way to file operations, and clears on Escape, a new selection, paste, another
 schematic tool or the next edit. Hover over a truncated warning for the full
-text. The placement checks only the newly committed instance, while the warning
+text. The placement checks only the newly committed instance, while the findings
 list is queried on demand. A `warn` state never changes placement eligibility.
 
 These are shared engine commands accessible through MCP. A

@@ -1,6 +1,6 @@
 //! Placement findings from the adopted lifecycle policy. They advise; they never refuse a placement.
 
-use super::{Assessments, Disposition, Key, OnPlace, Reference};
+use super::{Assessments, Key, Reference};
 use crate::{CommandError, PartInstance, Project, Session, library::sources::Kind};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -70,12 +70,7 @@ fn revision_states<'a>(lifecycle: &'a Assessments, part: &'a PartInstance) -> im
         .into_iter()
         .chain(std::iter::once(Key { library: symbol.library.clone(), kind: Kind::Symbol, id: symbol.id.clone(), revision: symbol.revision() }))
         .filter_map(move |revision| {
-            let (assertion, on_place) = lifecycle.on_place(&revision)?;
-            let severity = match lifecycle.disposition(&revision)? {
-                Disposition::Draft => Severity::Info,
-                Disposition::Deprecated | Disposition::Obsolete if on_place == OnPlace::Warn => Severity::Warning,
-                _ => return None,
-            };
+            let (assertion, severity) = lifecycle.finding(&revision)?;
             Some(PlacedRevisionState {
                 severity,
                 kind: PLACED_REVISION_STATE,
@@ -127,7 +122,7 @@ pub struct PlacementReport {
 impl PlacementReport {
     /// Draft findings are available even when the project enables no placement warnings.
     pub fn new(source: Arc<Project>) -> Self {
-        let remaining = if source.lifecycle.is_empty() { 0 } else { source.components.len() };
+        let remaining = if source.lifecycle.has_findings() { source.components.len() } else { 0 };
         Self { source, after: Bound::Unbounded, remaining }
     }
 

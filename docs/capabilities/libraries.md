@@ -60,7 +60,7 @@
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
 - **File → Project Lifecycle…** inspects exact assertions, adopts a project's placement-warning
-  policy and lists warnings offline; ordinary canvas placement shows matching non-blocking warnings.
+  policy and lists findings offline; ordinary canvas placement shows matching non-blocking warnings.
 - [source guide](../libraries/native-library-sources.md).
 
 ### Remaining scope
@@ -215,14 +215,16 @@ writable native library on a worker thread, and the model then appears in
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt
 and undo an exact assessment through shared commands; inspecting an adopted
-assessment works offline. A project policy can map a state to `warn`: placing
+assessment works offline. Draft appears as information in Properties and the
+findings list; released is silent. The standard policy maps deprecated and
+obsolete to `warn`: placing
 such a revision with `schematic.place_symbol`, `schematic.place_part` or
 `schematic.place_resistor` succeeds with a `placed_revision_state` finding.
 `schematic.paste` and `part.set_selection` report no finding; parts they add or
 change, like parts already placed, appear in `project.lifecycle_findings`.
 **File → Project Lifecycle…** inspects assertions, edits project policy
 placement actions on an existing or standard mapping, adopts assessments and
-lists warnings offline; there is no editor for authoring publisher assertions or
+lists findings offline; there is no editor for authoring publisher assertions or
 custom schemes and no placement gate.
 
 Generic-part authoring supports independently optional symbols and footprints in

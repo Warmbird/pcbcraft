@@ -93,6 +93,23 @@ impl Assessments {
         self.policies.get(&assertion.scheme)?.disposition(&assertion.state)
     }
 
+    /// Resolve severity from the pinned mapping, never from a publisher's state spelling.
+    pub(super) fn finding(&self, key: &Key) -> Option<(&Assertion, super::Severity)> {
+        let assertion = self.assertion(key)?;
+        let state = self.policies.get(&assertion.scheme)?.states.iter().find(|state| state.id == assertion.state)?;
+        let severity = match state.disposition {
+            Disposition::Draft => super::Severity::Info,
+            Disposition::Deprecated | Disposition::Obsolete if state.on_place == OnPlace::Warn => super::Severity::Warning,
+            _ => return None,
+        };
+        Some((assertion, severity))
+    }
+
+    /// Avoid scanning placements when none of the adopted revisions can produce a finding.
+    pub(super) fn has_findings(&self) -> bool {
+        self.assertions.keys().any(|key| self.finding(key).is_some())
+    }
+
     /// An absent assessment or an all-allow policy set needs no component lookup.
     pub(super) fn warns_on_placement(&self) -> bool {
         !self.is_empty() && self.policies.values().any(|policy| policy.states.iter().any(|state| state.on_place == OnPlace::Warn))
