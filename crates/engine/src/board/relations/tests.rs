@@ -1943,6 +1943,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
                 assert!(props.remove("solder_mask").is_some());
+                assert_eq!(props.remove("part_spacing"), Some(board::rules::part_spacing_schema()));
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("recipe").is_some());
