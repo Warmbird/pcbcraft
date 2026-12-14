@@ -929,18 +929,30 @@ fn omitted_assertion_history_checks_content_across_registrations() {
 /// The standard scheme with `on_place: warn` for the obsolete state only.
 fn warn_on_obsolete() -> Policy {
     let mut policy = Policy::standard();
-    policy.states.iter_mut().filter(|state| state.id == "obsolete").for_each(|state| state.on_place = OnPlace::Warn);
+    policy.states.iter_mut().filter(|state| state.id != "obsolete").for_each(|state| state.on_place = OnPlace::Allow);
     policy
 }
 
 /// Load the fixture with an obsolete assertion about its symbol and adopt it, with an optional
 /// policy, before anything is placed.
 fn adopted_obsolete(policy: Option<Policy>) -> (Session, Assertion) {
+    adopted_state("obsolete", policy)
+}
+
+fn allow_all() -> Policy {
+    let mut policy = Policy::standard();
+    for state in &mut policy.states {
+        state.on_place = OnPlace::Allow;
+    }
+    policy
+}
+
+fn adopted_state(state: &str, policy: Option<Policy>) -> (Session, Assertion) {
     let (mut documents, draft, _) = source();
     let mut obsolete = draft;
     obsolete.address.revision = 3;
-    obsolete.state = "obsolete".into();
-    obsolete.reason = "Replaced by a newer drawing".into();
+    obsolete.state = state.into();
+    obsolete.reason = "Drawing review".into();
     documents.insert("lifecycle-assertions/drawing-assessment.r3.json".into(), obsolete.encode().unwrap());
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
@@ -961,6 +973,36 @@ fn place(session: &mut Session, key: &Key, x_nm: i64) -> Value {
     session.execute(PLACE_SYMBOL, &request).unwrap()
 }
 
+#[test]
+fn standard_lifecycle_placement_and_offline_inspection() {
+    for (state, severity) in [("released", None), ("draft", Some("info")), ("deprecated", Some("warning")), ("obsolete", Some("warning"))] {
+        let (mut session, assertion) = adopted_state(state, None);
+        let before = session.revision();
+        let reply = place(&mut session, &assertion.target, 0);
+        assert_eq!(session.revision(), before + 1);
+        let project = session.snapshot().unwrap();
+        assert_eq!(project.components().count(), 1);
+        let listed = session.execute(FINDINGS, &json!({})).unwrap()["findings"].clone();
+        assert_eq!(listed.as_array().unwrap().len(), usize::from(severity.is_some()));
+        if let Some(level) = severity {
+            assert_eq!(listed[0]["severity"], level);
+            assert_eq!(listed[0]["state"], state);
+        }
+        if severity == Some("warning") {
+            assert_eq!(reply["findings"], listed);
+        } else {
+            assert!(reply.get("findings").is_none());
+        }
+        let mut offline = Session::default();
+        offline.open_snapshot(decode_documents(&encode_documents(project).unwrap()).unwrap());
+        assert!(offline.libraries().lifecycle_assertion(&assertion.address).is_err());
+        assert_eq!(offline.execute(FINDINGS, &json!({})).unwrap()["findings"], listed);
+        let reopened = offline.project().unwrap();
+        let inspected: Vec<_> = reopened.component_lifecycle_findings(reopened.components().next().unwrap()).collect();
+        assert_eq!(json!(inspected), listed);
+    }
+}
+
 /// `on_place` round trips through the policy and the saved project; absent reads as `allow` and
 /// is not written, and any value but `allow` or `warn`, including `refuse`, is refused unchanged.
 #[test]
@@ -973,7 +1015,7 @@ fn policy_on_place_round_trips() {
     assert_eq!(policy.on_place("draft"), Some(OnPlace::Allow));
     assert_eq!(policy.on_place("obsolete"), Some(OnPlace::Warn));
     assert_eq!(policy.on_place("unmapped"), None);
-    assert!(json!(Policy::standard())["states"].as_array().unwrap().iter().all(|state| state.get("on_place").is_none()));
+    assert!(json!(allow_all())["states"].as_array().unwrap().iter().all(|state| state.get("on_place").is_none()));
 
     let (mut session, obsolete) = adopted_obsolete(Some(policy.clone()));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -1090,7 +1132,7 @@ fn placement_advisories_do_not_visit_unrelated_components() {
     let mut unassessed = large.clone();
     unassessed.lifecycle = Arc::default();
     let mut allow = large.clone();
-    let (allowed, _) = adopted_obsolete(None);
+    let (allowed, _) = adopted_obsolete(Some(allow_all()));
     allow.lifecycle = allowed.project().unwrap().lifecycle.clone();
     for (project, expected) in [(unassessed, 0), (allow, 0), (large, 1)] {
         session.open_snapshot(Arc::new(project));
@@ -1137,7 +1179,7 @@ fn lifecycle_warn_uses_shared_finding_kind() {
     assert_eq!(expected[0].state_source, StateSource::LifecycleAssessment);
     assert_eq!(reply["findings"], json!(expected));
     let keys: Vec<&str> = finding.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys.len(), 7, "{keys:?}");
+    assert_eq!(keys.len(), 8, "{keys:?}");
 }
 
 /// No adopted assessment, an `allow` state or an unmapped state places with no finding.
@@ -1149,7 +1191,7 @@ fn place_allowed_when_no_assessment() {
     assert!(reply.get("findings").is_none());
     assert_eq!(session.snapshot().unwrap().components().count(), 2);
 
-    let (mut allowed, obsolete) = adopted_obsolete(None);
+    let (mut allowed, obsolete) = adopted_obsolete(Some(allow_all()));
     assert_eq!(allowed.snapshot().unwrap().lifecycle().on_place(&obsolete.target).map(|(_, on_place)| on_place), Some(OnPlace::Allow));
     assert!(place(&mut allowed, &obsolete.target, 0).get("findings").is_none());
 
@@ -1165,7 +1207,7 @@ fn place_allowed_when_no_assessment() {
 #[test]
 fn lifecycle_findings_lists_placed_parts() {
     use crate::SessionScope;
-    let (mut session, obsolete) = adopted_obsolete(None);
+    let (mut session, obsolete) = adopted_obsolete(Some(allow_all()));
     place(&mut session, &obsolete.target, 0);
     assert_eq!(session.execute(FINDINGS, &json!({})).unwrap()["findings"], json!([]));
     let mut adopt = params(&session, &obsolete);

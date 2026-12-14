@@ -176,7 +176,10 @@ impl View {
             Pending::Report(mut report, mut warnings) => {
                 let (_visits, done) = report.step(REPORT_ROWS_PER_FRAME, |row| {
                     let key = row.revision;
-                    warnings.push(format!("{}: {} / {:?} {} r{} — {}", row.reference, key.library, key.kind, key.id, key.revision, row.state));
+                    warnings.push(format!(
+                        "{:?} · {}: {} / {:?} {} r{} — {}",
+                        row.severity, row.reference, key.library, key.kind, key.id, key.revision, row.state
+                    ));
                 });
                 #[cfg(test)]
                 {
@@ -237,13 +240,13 @@ impl PcbApp {
         let dismissed = shell::dialog_width(ctx, "project_lifecycle", "Project lifecycle", 480.0, |ui| {
             match &view.pending {
                 Some(Pending::Report(..)) => {
-                    ui.label("Building placement warnings…");
+                    ui.label("Building lifecycle findings…");
                 }
                 Some(Pending::Adopt(_)) => {
                     ui.label("Validating lifecycle adoption…");
                 }
                 None => {
-                    ui.label(format!("{} adopted assessment(s) · {} placement warning(s)", view.assessments, view.warnings.len()));
+                    ui.label(format!("{} adopted assessment(s) · {} lifecycle finding(s)", view.assessments, view.warnings.len()));
                 }
             }
             if stale {
@@ -312,6 +315,10 @@ impl PcbApp {
                         policy.states.len(),
                         |ui, rows| {
                             for state in &mut policy.states[rows] {
+                                if matches!(state.disposition, lifecycle::Disposition::Draft | lifecycle::Disposition::Released) {
+                                    ui.label(format!("{} ({}) · no placement warning", state.label, state.id));
+                                    continue;
+                                }
                                 let label = format!("Warn when placing: {} ({})", state.label, state.id);
                                 let mut warn = state.on_place == OnPlace::Warn;
                                 if ui.add_enabled(can_adopt, egui::Checkbox::new(&mut warn, label.as_str())).on_hover_text(label).changed() {
@@ -492,17 +499,19 @@ mod tests {
         h.state_mut().session.apply("project.new", &json!({"create_board":true})).unwrap();
         h.run();
         let (definition, selection, _, _) = fixture(h.state_mut());
-        let focus_assertion = |h: &mut egui_kittest::Harness<'_, PcbApp>| {
+        let focus_assertion = |h: &mut egui_kittest::Harness<'_, PcbApp>, disable_warning: bool| {
             open(h);
             finish(h);
             inspect(h);
-            click(h, "Warn when placing: Obsolete (obsolete)");
+            if disable_warning {
+                click(h, "Warn when placing: Obsolete (obsolete)");
+            }
             queue_click(h, "Adopt assertion and placement policy");
             h.step();
             finish(h);
         };
-        focus_assertion(&mut h);
-        h.get_by_label("1 adopted assessment(s) · 0 placement warning(s)");
+        focus_assertion(&mut h, false);
+        h.get_by_label("1 adopted assessment(s) · 0 lifecycle finding(s)");
         click(&mut h, "Close");
 
         for (index, part) in [None, Some(selection)].into_iter().enumerate() {
@@ -542,10 +551,10 @@ mod tests {
         // placements silent; the list itself was populated from the same two canvas edits.
         open(&mut h);
         finish(&mut h);
-        h.get_by_label("1 adopted assessment(s) · 2 placement warning(s)");
+        h.get_by_label("1 adopted assessment(s) · 2 lifecycle finding(s)");
         click(&mut h, "Close");
-        focus_assertion(&mut h);
-        h.get_by_label("1 adopted assessment(s) · 0 placement warning(s)");
+        focus_assertion(&mut h, true);
+        h.get_by_label("1 adopted assessment(s) · 0 lifecycle finding(s)");
         click(&mut h, "Close");
         h.state_mut().begin_template(Placement::new(definition));
         h.run();

@@ -14,7 +14,7 @@ pub(crate) use adoption::COMMANDS;
 pub use adoption::{ADOPT, AdoptionJob, Assessments, INSPECT, LOOKUP, PreparedAdoption};
 #[cfg(test)]
 pub(crate) use placement::count_component_iteration;
-pub use placement::{FINDINGS, PLACED_REVISION_STATE, PlacedRevisionState, PlacementReport, StateSource, is_advised_placement};
+pub use placement::{FINDINGS, PLACED_REVISION_STATE, PlacedRevisionState, PlacementReport, Severity, StateSource, is_advised_placement};
 
 /// Native source document format for an immutable publisher assertion revision.
 pub const FORMAT: &str = "pcbcraft-lifecycle-assertion/1";
@@ -125,7 +125,15 @@ impl Policy {
                 ("obsolete", "Obsolete", Obsolete),
             ]
             .into_iter()
-            .map(|(id, label, disposition)| State { id: id.into(), label: label.into(), disposition, on_place: OnPlace::Allow })
+            .map(|(id, label, disposition)| State {
+                id: id.into(),
+                label: label.into(),
+                disposition,
+                on_place: match disposition {
+                    Draft | Released => OnPlace::Allow,
+                    Deprecated | Obsolete => OnPlace::Warn,
+                },
+            })
             .collect(),
         }
     }

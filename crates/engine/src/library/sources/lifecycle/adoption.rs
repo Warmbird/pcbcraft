@@ -55,7 +55,7 @@ pub(crate) const COMMANDS: [Command; 4] = [
     Command {
         id: super::FINDINGS,
         title: "List lifecycle placement findings",
-        summary: "List placed parts whose exact adopted lifecycle state the project policy maps to warn. Works offline without changing the project.",
+        summary: "List lifecycle findings for placed parts. Uses adopted project assessments offline and reports severity for each finding.",
         params: &[],
     },
 ];

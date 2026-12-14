@@ -1,12 +1,12 @@
 //! Placement findings from the adopted lifecycle policy. They advise; they never refuse a placement.
 
-use super::{Assessments, Key, OnPlace, Reference};
+use super::{Assessments, Disposition, Key, OnPlace, Reference};
 use crate::{CommandError, PartInstance, Project, Session, library::sources::Kind};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{ops::Bound, sync::Arc};
 
-/// List placed parts whose adopted lifecycle state the project policy maps to `warn`.
+/// List informational and warning findings for adopted revisions in use.
 pub const FINDINGS: &str = "project.lifecycle_findings";
 /// One finding kind for a placed revision in a state that needs attention, whatever decided the state.
 pub const PLACED_REVISION_STATE: &str = "placed_revision_state";
@@ -19,10 +19,19 @@ pub enum StateSource {
     LifecycleAssessment,
 }
 
-/// A placed part instance and the exact revision whose state the policy maps to `warn`.
+/// Draft is visible during inspection but never triggers a placement warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Info,
+    Warning,
+}
+
+/// A placed part instance and the exact revision assessed by the project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PlacedRevisionState {
     pub kind: &'static str,
+    pub severity: Severity,
     pub instance: String,
     pub reference: String,
     pub revision: Key,
@@ -62,7 +71,13 @@ fn revision_states<'a>(lifecycle: &'a Assessments, part: &'a PartInstance) -> im
         .chain(std::iter::once(Key { library: symbol.library.clone(), kind: Kind::Symbol, id: symbol.id.clone(), revision: symbol.revision() }))
         .filter_map(move |revision| {
             let (assertion, on_place) = lifecycle.on_place(&revision)?;
-            (on_place == OnPlace::Warn).then(|| PlacedRevisionState {
+            let severity = match lifecycle.disposition(&revision)? {
+                Disposition::Draft => Severity::Info,
+                Disposition::Deprecated | Disposition::Obsolete if on_place == OnPlace::Warn => Severity::Warning,
+                _ => return None,
+            };
+            Some(PlacedRevisionState {
+                severity,
                 kind: PLACED_REVISION_STATE,
                 instance: part.id(),
                 reference: part.reference().into(),
@@ -80,7 +95,17 @@ impl Project {
         if !self.lifecycle.warns_on_placement() {
             return Vec::new();
         }
-        self.components.get(&ordinal).into_iter().flat_map(|part| revision_states(&self.lifecycle, part)).collect()
+        self.components
+            .get(&ordinal)
+            .into_iter()
+            .flat_map(|part| self.component_lifecycle_findings(part))
+            .filter(|row| row.severity == Severity::Warning)
+            .collect()
+    }
+
+    /// Inspect one placed component without reading a library or scanning other components.
+    pub fn component_lifecycle_findings<'a>(&'a self, part: &'a PartInstance) -> impl Iterator<Item = PlacedRevisionState> + 'a {
+        revision_states(&self.lifecycle, part)
     }
 
     /// Drain the same placement batches for synchronous command clients.
@@ -100,9 +125,9 @@ pub struct PlacementReport {
 }
 
 impl PlacementReport {
-    /// Capture the project by reference, skipping enumeration entirely for an all-allow policy.
+    /// Draft findings are available even when the project enables no placement warnings.
     pub fn new(source: Arc<Project>) -> Self {
-        let remaining = if source.lifecycle.warns_on_placement() { source.components.len() } else { 0 };
+        let remaining = if source.lifecycle.is_empty() { 0 } else { source.components.len() };
         Self { source, after: Bound::Unbounded, remaining }
     }
 

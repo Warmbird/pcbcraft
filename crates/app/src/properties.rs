@@ -390,11 +390,9 @@ impl PcbApp {
         let enabled = matches!(self.dialog, Dialog::None);
         let units = self.preferences.units;
         let footprint = self.package_label(&current.component);
-        let native_part = self
-            .session
-            .project()
-            .and_then(|project| project.components().find(|part| part.id() == current.component))
-            .is_some_and(|part| part.part.is_some());
+        let selected =
+            self.session.project().and_then(|project| project.components().find(|part| part.id() == current.component).map(|part| (project, part)));
+        let native_part = selected.is_some_and(|(_, part)| part.part.is_some());
         let state = &mut self.views.active.schematic.properties;
         let mut edit = match state.draft.take() {
             Some(edit) if edit.source == current.source && edit.symbol == current.symbol => {
@@ -436,6 +434,12 @@ impl PcbApp {
             |ui| {
                 chrome::inspector_body(ui);
                 chrome::identity(ui, &edit.reference, &edit.value);
+                if let Some((project, part)) = selected {
+                    for row in project.component_lifecycle_findings(part) {
+                        let label = format!("{:?} · {:?}: {}", row.severity, row.revision.kind, row.state);
+                        ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
+                    }
+                }
                 if !enabled {
                     return;
                 }
