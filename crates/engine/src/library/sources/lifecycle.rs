@@ -68,12 +68,23 @@ pub enum Disposition {
 }
 
 /// What placing a part in a state does. Placement is never refused; `warn` adds a finding.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnPlace {
     #[default]
     Allow,
     Warn,
+}
+
+// Derived enum decoding also accepts externally tagged objects such as {"allow":null}.
+impl<'de> Deserialize<'de> for OnPlace {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        match String::deserialize(de)?.as_str() {
+            "allow" => Ok(Self::Allow),
+            "warn" => Ok(Self::Warn),
+            other => Err(serde::de::Error::unknown_variant(other, &["allow", "warn"])),
+        }
+    }
 }
 
 impl OnPlace {

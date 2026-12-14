@@ -1028,11 +1028,23 @@ fn policy_on_place_round_trips() {
     );
     assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
 
+    let mut explicit = json!(policy);
+    explicit["states"][3]["on_place"] = json!("allow");
+    assert_eq!(Policy::from_value(explicit).unwrap(), allow_all());
+
     let before = history_state(&session);
-    for refused in ["refuse", "Warn", "block"] {
+    let mut stored: Value = serde_json::from_slice(&saved["library/lifecycle.json"]).unwrap();
+    let invalid =
+        [json!("refuse"), json!("Warn"), json!("block"), json!({"allow":null}), json!({"warn":null}), Value::Null, json!(false), json!(1), json!([])];
+    for refused in invalid {
         let mut value = json!(policy);
-        value["states"][3]["on_place"] = json!(refused);
-        assert!(Policy::from_value(value.clone()).unwrap_err().contains("unknown variant"), "{refused}");
+        value["states"][3]["on_place"] = refused.clone();
+        let error = Policy::from_value(value.clone()).unwrap_err();
+        if refused.is_string() {
+            assert!(error.contains("unknown variant"), "{refused}");
+        }
+        stored["policies"][0] = value.clone();
+        assert!(Assessments::decode(&serde_json::to_vec(&stored).unwrap()).is_err(), "{refused}");
         let mut adopt = params(&session, &obsolete);
         adopt["policy"] = value;
         assert_eq!(session.execute(ADOPT, &adopt).unwrap_err().code(), crate::error_codes::ErrorCode::InvalidParams, "{refused}");
