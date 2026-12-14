@@ -8359,14 +8359,6 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
-        if library::sources::lifecycle::is_advised_placement(id) {
-            let findings = self.apply_with_placement_findings(id, params)?;
-            let mut inspected = self.inspect();
-            if !findings.is_empty() {
-                inspected["findings"] = json!(findings);
-            }
-            return Ok(inspected);
-        }
         if id == FANOUT_PADS {
             return self.fanout_pads(params);
         }
@@ -8385,12 +8377,17 @@ impl Session {
         if reports_dragged_tracks(id, params) {
             return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()), inspect);
         }
-        if id == part_instances::PLACE_PART {
+        if library::sources::lifecycle::is_advised_placement(id) {
             let before = self.newest_part();
-            self.apply(id, params)?;
-            let mut result = self.inspect();
-            if let Some(placed) = self.placed_part(before) {
+            let findings = self.apply_with_placement_findings(id, params)?;
+            let mut result = inspect(self);
+            if id == part_instances::PLACE_PART
+                && let Some(placed) = self.placed_part(before)
+            {
                 result["placed_part"] = placed;
+            }
+            if !findings.is_empty() {
+                result["findings"] = json!(findings);
             }
             return Ok(result);
         }
