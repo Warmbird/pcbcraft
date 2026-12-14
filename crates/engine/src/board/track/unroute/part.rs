@@ -342,13 +342,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
 }
 
 /// A pad is detached only when none of its projected lands still touches routed copper.
-async fn detached_pads(
-    contacts: &Contacts,
-    nodes: &[usize],
-    pads: usize,
-    selected: impl Fn(usize) -> bool,
-    cut: &BTreeSet<usize>,
-) -> Vec<usize> {
+async fn detached_pads(contacts: &Contacts, nodes: &[usize], pads: usize, selected: impl Fn(usize) -> bool, cut: &BTreeSet<usize>) -> Vec<usize> {
     let mut detached = Vec::new();
     'pads: for &node in nodes {
         yield_unit().await;

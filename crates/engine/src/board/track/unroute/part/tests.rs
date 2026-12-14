@@ -15,7 +15,7 @@ use crate::{
 };
 use std::{cell::Cell, sync::Arc};
 
-fn standalone_arm(back: &str, routing: &str) -> (Session, Value, String) {
+fn standalone_arm(back: &str, routing: &str, automatic_vias: &[i64]) -> (Session, Value, String) {
     let source = format!(
         r#"(kicad_pcb (version 20260206)
         (net 1 "joined")
@@ -28,6 +28,13 @@ fn standalone_arm(back: &str, routing: &str) -> (Session, Value, String) {
     let project = crate::kicad_import::board::import_standalone("Standalone", &source, &mut |_| None).unwrap().project;
     let mut session = Session::default();
     session.open_snapshot(project);
+    // KiCad requires every connected item to agree on its net; add automatic vias natively.
+    for &x_nm in automatic_vias {
+        let at = Point { x_nm, y_nm: 0 };
+        let board = view(&session).target.board;
+        let add = json!({"board":board,"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":session.revision()});
+        session.apply(ADD_VIA, &add).unwrap();
+    }
     let board = view(&session);
     let id = |reference: &str| board.footprints().find(|part| part.reference == reference).unwrap().id;
     let args = json!({"board":board.target.board,"footprint":id("R1"),"expected_revision":session.revision(),"dry_run":true});
@@ -38,13 +45,13 @@ fn standalone_arm(back: &str, routing: &str) -> (Session, Value, String) {
 #[test]
 fn unroute_part_keeps_board_local_via_and_far_track_but_removes_automatic_via() {
     for assigned in [true, false] {
-        let net = if assigned { 1 } else { 0 };
+        let imported_via = if assigned { r#"(via (at 5 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))"# } else { "" };
         let routing = format!(
             r#"(segment (start 0 0) (end 5 0) (width 0.25) (layer "F.Cu") (net 1))
-            (via (at 5 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net {net}))
+            {imported_via}
             (segment (start 5 0) (end 10 0) (width 0.25) (layer "B.Cu") (net 1))"#
         );
-        let (mut session, mut args, _) = standalone_arm("B.Cu", &routing);
+        let (mut session, mut args, _) = standalone_arm("B.Cu", &routing, if assigned { &[] } else { &[5_000_000] });
         let board = view(&session);
         let via = &board.vias()[0];
         assert!(via.net_assignment.is_none());
@@ -80,15 +87,27 @@ fn unroute_part_keeps_board_local_via_and_far_track_but_removes_automatic_via() 
 
 #[test]
 fn unroute_part_reports_lock_even_when_unlocked_via_survives_on_retained_pad() {
-    let routing = r#"(segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))
-        (via (at 9.2 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0))"#;
-    let (mut session, mut args, other) = standalone_arm("F.Cu", routing);
+    check_rescued_via(9_200_000, false);
+    // At the pad center the lock is harmless: only the track lock prevents detachment.
+    check_rescued_via(10_000_000, true);
+}
+
+fn check_rescued_via(x_nm: i64, lock_track: bool) {
+    let routing = r#"(segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))"#;
+    let (mut session, mut args, other) = standalone_arm("F.Cu", routing, &[x_nm]);
     let track = view(&session).tracks()[0].id;
     let via = view(&session).vias()[0].id;
+    let vias = [via];
+    let tracks: Vec<_> = lock_track.then_some(track).into_iter().collect();
+    let blocking_vias: Vec<_> = (!lock_track).then_some(via).into_iter().collect();
     let unlocked = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(unlocked["removed_by_net"][0]["tracks"], json!([track]));
-    assert_eq!(unlocked["kept_by_net"][0]["vias"], json!([via]));
-    session.apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"vias":[via],"locked":true,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(unlocked["kept_by_net"][0]["vias"], json!(vias));
+    let mut lock = json!({"board":args["board"],"vias":vias,"locked":true,"expected_revision":session.revision()});
+    if lock_track {
+        lock["tracks"] = json!(tracks);
+    }
+    session.apply(SET_COPPER_LOCKED, &lock).unwrap();
     args["expected_revision"] = json!(session.revision());
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     for dry_run in [true, false] {
@@ -96,12 +115,12 @@ fn unroute_part_reports_lock_even_when_unlocked_via_survives_on_retained_pad() {
         let report = session.execute(UNROUTE_PART, &args).unwrap();
         assert_eq!(report["removed_by_net"], json!([]));
         assert_eq!(report["kept_by_net"][0]["tracks"], json!([track]));
-        assert_eq!(report["kept_by_net"][0]["vias"], json!([via]));
+        assert_eq!(report["kept_by_net"][0]["vias"], json!(vias));
         assert_eq!(
             report["lock_blocked"],
             json!([{
                 "net":unlocked["removed_by_net"][0]["net"], "name":"joined", "pads":["1"],
-                "locked_tracks":[], "locked_vias":[via], "connected_pads":[{"footprint":other,"pad":"1"}]
+                "locked_tracks":tracks, "locked_vias":blocking_vias, "connected_pads":[{"footprint":other,"pad":"1"}]
             }])
         );
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
