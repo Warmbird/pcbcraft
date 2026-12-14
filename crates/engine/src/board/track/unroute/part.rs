@@ -273,48 +273,47 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                         let mut locked_tracks = BTreeSet::new();
                         let mut locked_vias = BTreeSet::new();
                         let mut connected_pads = BTreeSet::new();
-                        let mut rescued = Vec::new();
-                        for &member in &comp {
+                        // The surviving component joins these pads to copper. Only report pads
+                        // that would actually lose their last contact without locks.
+                        let detached = detached_pads(&contacts, &comp, pads, selected, &unlocked_cut).await;
+                        if detached.is_empty() {
+                            continue;
+                        }
+                        for &node in &detached {
                             yield_unit().await;
-                            if member < pads {
-                                if let Some(land) = lands.get(member) {
-                                    if selected(member) {
-                                        comp_pads.insert(land.key.1.clone());
-                                    } else {
-                                        connected_pads.insert(PadRef { footprint: land.key.0.clone(), pad: land.key.1.clone() });
-                                    }
-                                }
-                            } else if arm_locks.contains(&member) && !unlocked_cut.contains(&member) {
-                                rescued.push(member);
-                            } else if unlocked_cut.contains(&member) {
-                                if let Some(track) = track(member).filter(|track| track.locked) {
-                                    locked_tracks.insert(track.id);
-                                } else if let Some(via) = via(member).filter(|via| via.locked) {
-                                    locked_vias.insert(via.id);
-                                }
+                            if let Some(land) = lands.get(node) {
+                                comp_pads.insert(land.key.1.clone());
                             }
                         }
-                        if !rescued.is_empty() {
-                            let detached = detached_pads(&contacts, &comp, pads, selected, &unlocked_cut).await;
-                            for node in rescued {
+                        for &member in &comp {
+                            yield_unit().await;
+                            if let Some(land) = lands.get(member).filter(|_| !selected(member)) {
+                                connected_pads.insert(PadRef { footprint: land.key.0.clone(), pad: land.key.1.clone() });
+                            }
+                            if !arm_locks.contains(&member) {
+                                continue;
+                            }
+                            // A lock may block by itself, or only together with another anchor.
+                            // Check both directions before blaming a lock on a different arm.
+                            let mut blocks = lock_count == 1;
+                            for alone in [true, false] {
                                 yield_unit().await;
-                                if detached.is_empty() {
+                                if blocks {
                                     break;
                                 }
-                                // With competing locks, isolate this one so a harmless lock at a
-                                // shared junction isn't blamed for a different lock on the arm.
-                                if lock_count > 1 {
-                                    let keep = |item| retained(item) || item == node;
-                                    if !reserve_paths(&contacts, &island, keep, &no_removals, &mut parent, &mut protected).await {
-                                        continue;
-                                    }
-                                    let mut trial = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
-                                    prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut trial).await;
-                                    if detached_pads(&contacts, &detached, pads, selected, &trial).await.len() == detached.len() {
-                                        continue;
-                                    }
+                                let keep = |item| retained(item) || (is_locked(item) && (item == member) == alone);
+                                if !reserve_paths(&contacts, &island, keep, &no_removals, &mut parent, &mut protected).await {
+                                    continue;
                                 }
-                                if let Some(via) = via(node) {
+                                let mut trial = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
+                                prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut trial).await;
+                                let count = detached_pads(&contacts, &detached, pads, selected, &trial).await.len();
+                                blocks = if alone { count < detached.len() } else { count > 0 };
+                            }
+                            if blocks {
+                                if let Some(track) = track(member) {
+                                    locked_tracks.insert(track.id);
+                                } else if let Some(via) = via(member) {
                                     locked_vias.insert(via.id);
                                 }
                             }

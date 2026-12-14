@@ -92,6 +92,64 @@ fn unroute_part_reports_lock_even_when_unlocked_via_survives_on_retained_pad() {
     check_rescued_via(10_000_000, true);
 }
 
+#[test]
+fn unroute_part_excludes_harmless_far_lock_and_unchanged_trunk_pad() {
+    for blocked in [false, true] {
+        // Pad 1 stays on the trunk. Pad 2 detaches at the end of the locked stub.
+        // Optional pad 3 shares the retained junction but has a genuinely locked arm.
+        let extra_pad = if blocked { r#"(pad "3" smd circle (at 20 10) (size 1.2 1.2) (layers "F.Cu") (net "joined"))"# } else { "" };
+        let extra_arm = if blocked { r#"(segment (start 20 0.4) (end 20 10) (width 0.25) (layer "F.Cu") (net 1))"# } else { "" };
+        let source = format!(
+            r#"(kicad_pcb (version 20260206)
+            (net 1 "joined")
+            (footprint "Original:Selected" (layer "F.Cu") (at 0 0) (property "Reference" "U1")
+                (pad "1" smd circle (at 10 0) (size 1.2 1.2) (layers "F.Cu") (net "joined"))
+                (pad "2" smd circle (at 30 0) (size 1.2 1.2) (layers "F.Cu") (net "joined"))
+                {extra_pad})
+            (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
+                (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+            (footprint "Original:Test" (layer "F.Cu") (at 20 0) (property "Reference" "R2")
+                (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+            (segment (start 0 0) (end 19.6 0) (width 0.25) (layer "F.Cu") (net 1))
+            (segment (start 20.4 0) (end 25 0) (width 0.25) (layer "F.Cu") (net 1))
+            (segment (start 25 0) (end 30 0) (width 0.25) (layer "F.Cu") (net 1))
+            {extra_arm})"#
+        );
+        let project = crate::kicad_import::board::import_standalone("Standalone", &source, &mut |_| None).unwrap().project;
+        let mut session = Session::default();
+        session.open_snapshot(project);
+        let board = view(&session);
+        let footprint = board.footprints().find(|part| part.reference == "U1").unwrap().id;
+        let track = |x| board.tracks().iter().find(|track| track.start.x_nm == x).unwrap().id;
+        let mut locks = vec![track(20_400_000)];
+        let blocking = blocked.then(|| track(20_000_000));
+        locks.extend(blocking);
+        let mut kept = locks.clone();
+        kept.push(track(0));
+        kept.sort_unstable();
+        let removed = track(25_000_000);
+        let net = board.project().board.local_nets.copper(removed).unwrap();
+        let board = board.target.board;
+        let lock = json!({"board":board,"tracks":locks,"locked":true,"expected_revision":session.revision()});
+        session.apply(SET_COPPER_LOCKED, &lock).unwrap();
+        for dry_run in [true, false] {
+            let args = json!({"board":board,"footprint":footprint,"dry_run":dry_run,"expected_revision":session.revision()});
+            let report = session.execute(UNROUTE_PART, &args).unwrap();
+            assert_eq!(report["removed_by_net"], json!([{"net":net,"name":"joined","tracks":[removed],"vias":[]}]));
+            assert_eq!(report["kept_by_net"], json!([{"net":net,"name":"joined","tracks":kept,"vias":[]}]));
+            if let Some(arm) = blocking {
+                let groups = report["lock_blocked"].as_array().unwrap();
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0]["pads"], json!(["3"]));
+                assert_eq!(groups[0]["locked_tracks"], json!([arm]));
+                assert_eq!(groups[0]["locked_vias"], json!([]));
+            } else {
+                assert_eq!(report["lock_blocked"], json!([]));
+            }
+        }
+    }
+}
+
 fn check_rescued_via(x_nm: i64, lock_track: bool) {
     let routing = r#"(segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))"#;
     let (mut session, mut args, other) = standalone_arm("F.Cu", routing, &[x_nm]);
