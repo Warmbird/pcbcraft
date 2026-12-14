@@ -150,9 +150,7 @@ impl Property {
 /// Sparse authored intent. Omission means no opinion; zero is an explicit supported value.
 pub type Rules = BTreeMap<Property, i64>;
 
-/// Catalog format written when no class carries thermal settings.
-pub const FORMAT: &str = "pcbcraft-net-classes/1";
-/// Catalog format written only when at least one class carries thermal settings. It is
+/// Catalog format for thermal settings without pair entries. It is
 /// [`FORMAT`] plus the optional `thermal` object on a definition, so builds that know only
 /// format 1 refuse the settings by version instead of dropping them.
 pub const THERMAL_FORMAT: &str = "pcbcraft-net-classes/2";
