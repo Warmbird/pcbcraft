@@ -273,7 +273,9 @@ impl Propagation<'_> {
                 if exempt && !conflicting {
                     continue;
                 }
-                let clearance = query.obstacle_clearance(nets, object);
+                let base = query.obstacle_clearance(nets, object);
+                let clearance =
+                    if object.mechanical { base } else { query.scoped_spacing(base, (contour, layers), (&object.contour, &object.layers)) };
                 let gap = if clearance == hit.clearance_nm {
                     hit.gap_nm
                 } else {
@@ -286,7 +288,9 @@ impl Propagation<'_> {
                     && !hit.touches
                     && islands.contains(&object.island)
                     && let Some(original) = self.original_anchors
-                    && retains_gap(&Contour::capsule(original[piece].point, original[piece + 1].point, contour.radius), contour, &object.contour)
+                    && let old = Contour::capsule(original[piece].point, original[piece + 1].point, contour.radius)
+                    && old.gap(&object.contour) < query.scoped_spacing(base, (&old, layers), (&object.contour, &object.layers)) as f64
+                    && retains_gap(&old, contour, &object.contour)
                 {
                     continue;
                 }

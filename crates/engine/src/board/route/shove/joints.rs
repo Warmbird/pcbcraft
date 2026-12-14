@@ -216,7 +216,8 @@ impl Motion {
             for (&j, other_shape) in self.contours.iter().chain(moved) {
                 super::super::search::yield_unit().await;
                 let other = &query.objects()[j];
-                let clearance = query.obstacle_clearance(&old.intended_nets, other) as f64;
+                let base = query.obstacle_clearance(&old.intended_nets, other);
+                let clearance = query.scoped_spacing(base, (shape, &old.layers), (other_shape, &other.layers)) as f64;
                 if i != j
                     && old.layers.iter().any(|l| other.layers.contains(l))
                     && (shape.touches(other_shape) || shape.gap(other_shape) < clearance)
@@ -227,8 +228,9 @@ impl Motion {
             }
             for (other, layers) in route {
                 super::super::search::yield_unit().await;
+                let base = query.membership_clearance(&old.intended_nets, nets);
                 if layers.iter().any(|l| old.layers.contains(l))
-                    && (shape.touches(other) || shape.gap(other) < query.membership_clearance(&old.intended_nets, nets) as f64)
+                    && (shape.touches(other) || shape.gap(other) < query.scoped_spacing(base, (shape, &old.layers), (other, layers)) as f64)
                 {
                     return Ok(false);
                 }
@@ -349,8 +351,18 @@ pub(in crate::board::route) async fn drag(
                     }
                 }
             }
-            let clearance = query.authority().clearance_nm() as f64;
-            if !chains::legal_stroke(&points, drag_return_spacing(&points, track.width_nm as f64 + clearance)).await {
+            let name = track.id.to_string();
+            let source = Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.);
+            let layers = [track.layer];
+            let object = query.candidates(&source, &layers)?.into_iter().map(|i| &query.objects()[i]).find(|o| o.name == name);
+            let nets = &object.ok_or_else(|| CommandError::Unavailable("Missing drag source.".into()))?.intended_nets;
+            let base = query.membership_clearance(nets, nets);
+            let leg = |i: usize| Contour::capsule(points[i], points[i + 1], track.width_nm as f64 / 2.);
+            let spacing = |a, b| {
+                let clearance = query.scoped_spacing(base, (&leg(a), &layers), (&leg(b), &layers));
+                drag_return_spacing(&points, (track.width_nm + clearance) as f64)
+            };
+            if !chains::legal_stroke_with_spacing(&points, spacing).await {
                 return Err(CommandError::InvalidParams("A dragged path cannot fold back or cross itself.".into()));
             }
             requested.push(Replacement { track: row.track, points: points.clone() });

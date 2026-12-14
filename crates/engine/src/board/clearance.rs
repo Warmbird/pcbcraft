@@ -533,6 +533,14 @@ impl ClearanceQuery {
         self.membership_clearance(probe, spacing).max(obstacle.local_clearance_nm)
     }
 
+    /// Apply board areas to a pair of proposed shapes without changing their inherited nets.
+    pub(super) fn scoped_spacing(&self, base: i64, a: (&Contour, &[Uuid]), b: (&Contour, &[Uuid])) -> i64 {
+        if self.geometry.areas.is_empty() {
+            return base;
+        }
+        super::rule_area::resolve(&self.geometry.areas, base, (a.0.bounds(), a.1), (b.0.bounds(), b.1)).clearance_nm
+    }
+
     /// Bridge spacing memberships never enter a probe's contact-derived net union.
     fn probe_contact_nets<'a>(&self, obstacle: &'a Object) -> &'a [usize] {
         if self.geometry.tie_clearance.bridge_members(obstacle).is_some() { &[] } else { &obstacle.intended_nets }

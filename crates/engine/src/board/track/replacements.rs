@@ -488,8 +488,10 @@ impl Validation {
                         // Allow working out of an existing tight gap one grid step at a time.
                         if self.track_drag
                             && self.final_origins[index].zip(self.final_origins[decision.second]).is_some_and(|(a, b)| {
-                                let original = source.objects()[a].contour.gap(&source.objects()[b].contour);
-                                original > f64::MIN_POSITIVE && decision.gap_nm >= original && original < decision.clearance_nm as f64
+                                let Some(rule) = source.explain_clearance(a, b) else { return false };
+                                let (left, right) = (&source.objects()[a].contour, &source.objects()[b].contour);
+                                let original = left.clearance_gap(right, left.gap(right), rule.clearance_nm as f64);
+                                original > f64::MIN_POSITIVE && decision.gap_nm >= original && original < rule.clearance_nm as f64
                             })
                         {
                             continue;

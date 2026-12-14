@@ -172,18 +172,72 @@ fn hull(mut points: [Point; 4], radius: f64) -> Contour {
 /// Apply pair-specific spacing, allowing a positive tight gap already present in
 /// the source to open. Continued original contact is checked as a retained joint.
 fn obstructs(query: &ClearanceQuery, source: &Object, obstacle: &Object, sweep: &Contour, from: [Point; 2], to: [Point; 2]) -> bool {
-    let required = query.obstacle_clearance(&source.intended_nets, obstacle) as f64;
+    let base = query.obstacle_clearance(&source.intended_nets, obstacle);
     let original = source.contour.gap(&obstacle.contour);
-    let floor = if !obstacle.mechanical && original > f64::MIN_POSITIVE { required.min(original) } else { required };
-    let gap = sweep.clearance_gap(&obstacle.contour, sweep.gap(&obstacle.contour), floor);
-    if gap >= floor && gap > 0. {
-        return false;
-    }
-    if !obstacle.mechanical && original <= 0. {
-        let [before, after] = [from, to].map(|[a, b]| Contour::capsule(a, b, source.contour.radius));
-        if replacements::retains_swept_contact(source, obstacle, sweep, &before, &after, required) {
+    let opening = !obstacle.mechanical
+        && original > f64::MIN_POSITIVE
+        && original < query.scoped_spacing(base, (&source.contour, &source.layers), (&obstacle.contour, &obstacle.layers)) as f64;
+    let blocked = |span: &Contour, required: f64| {
+        let floor = if opening { required.min(original) } else { required };
+        let gap = span.clearance_gap(&obstacle.contour, span.gap(&obstacle.contour), floor);
+        if gap >= floor && gap > 0. {
             return false;
         }
+        if !obstacle.mechanical && original <= 0. {
+            let [before, after] = [from, to].map(|[a, b]| Contour::capsule(a, b, source.contour.radius));
+            if replacements::retains_swept_contact(source, obstacle, span, &before, &after, required) {
+                return false;
+            }
+        }
+        true
+    };
+    if blocked(sweep, base as f64) {
+        return true;
     }
-    true
+    !obstacle.mechanical
+        && query.geometry().areas.iter().any(|area| {
+            area.clearance_nm > base
+                && area.layers.iter().any(|layer| source.layers.contains(layer) && obstacle.layers.contains(layer))
+                && area.outline.contains(obstacle.contour.bounds(), area.containment)
+                && scoped_hull(area, from, to, source.contour.radius, sweep.radius).is_some_and(|span| blocked(&span, area.clearance_nm as f64))
+        })
+}
+
+/// Clip time, not the swept polygon. A capsule's bounds center travels linearly;
+/// entire containment requires both endpoints inside the radius-inset rectangle.
+fn scoped_hull(area: &crate::board::rule_area::RuleArea, from: [Point; 2], to: [Point; 2], radius: f64, guard_radius: f64) -> Option<Contour> {
+    use crate::board::area_outline::Containment;
+    let (mut enter, mut leave) = (0_f64, 1_f64);
+    let mut clip = |a: f64, b: f64, lo: f64, hi: f64| {
+        if lo > hi || a == b {
+            return lo <= a && a <= hi;
+        }
+        let (u, v) = ((lo - a) / (b - a), (hi - a) / (b - a));
+        enter = enter.max(u.min(v));
+        leave = leave.min(u.max(v));
+        enter <= leave
+    };
+    let (min, max) = (area.outline.min, area.outline.max);
+    for axis in [|p: Point| p.x_nm as f64, |p: Point| p.y_nm as f64] {
+        let (lo, hi) = (axis(min), axis(max));
+        let (a, b) = (from.map(axis), to.map(axis));
+        let inside = match area.containment {
+            Containment::Center => clip(a[0].midpoint(a[1]), b[0].midpoint(b[1]), lo, hi),
+            Containment::Entire => (0..2).all(|i| clip(a[i], b[i], lo + radius, hi - radius)),
+        };
+        if !inside {
+            return None;
+        }
+    }
+    // Enclose the fractional endpoints despite rounding them to the board grid.
+    let mut error = 0_f64;
+    let mut lerp = |a: i64, b: i64, t: f64| {
+        let x = a as f64 + (b - a) as f64 * t;
+        error = error.max((x - x.round()).abs());
+        x.round() as i64
+    };
+    let mut at = |t| [0, 1].map(|i: usize| Point { x_nm: lerp(from[i].x_nm, to[i].x_nm, t), y_nm: lerp(from[i].y_nm, to[i].y_nm, t) });
+    let [a, b] = at(enter);
+    let [c, d] = at(leave);
+    Some(hull([a, b, c, d], guard_radius + error * std::f64::consts::SQRT_2))
 }

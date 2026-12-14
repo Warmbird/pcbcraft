@@ -76,6 +76,58 @@ fn commit(s: &mut Session, request: &Request, plan: &Plan) {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+fn spacing_area(s: &mut Session, layer: usize, min: Point, max: Point) {
+    let area = json!({"id":Uuid::from_u128(42),"name":"Spacing","layers":[copper_layers(s)[layer]],"containment":"center",
+        "outline":{"min":min,"max":max},"clearance_nm":500_000});
+    s.apply(
+        crate::SET_RULES,
+        &json!({"board":view(s).target.board,"rules":crate::board::rules::Values::default(),
+        "rule_areas":[area],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+}
+
+/// Only the board area makes this parallel neighbor too close.
+#[test]
+fn board_rule_area_propagates_shove() {
+    for mode in [Mode::Shove, Mode::ShoveVias] {
+        let mut s = board();
+        add(&mut s, vec![p(0, 0), p(200, 0)], 200_000);
+        spacing_area(&mut s, 0, p(90, -10), p(110, 10));
+        let request = Request { head: p(50, 5), target: p(150, 5), width_nm: 200_000, mode, ..request(&s) };
+        let plan = s.plan_route(&query(&s), &request, DEFAULT_BUDGET, &|| false).unwrap();
+        assert!(!plan.replacements.is_empty(), "{plan:?}");
+        commit(&mut s, &request, &plan);
+    }
+}
+
+/// Broad-phase spacing must not leak onto unrelated return legs.
+#[test]
+fn board_rule_area_drag_returns_are_local() {
+    for (layer, x, blocked) in [(0, 100, false), (1, 0, false), (0, 0, true)] {
+        let mut s = board();
+        let id = add(&mut s, vec![p(0, 0), p(50, 0)], 200_000)[0];
+        spacing_area(&mut s, layer, p(x, -10), p(x + 60, 10));
+        let row = json!({"track":id,"start":p(0,0),"end":p(10,6),"bends":[p(50,0),p(50,6)]});
+        let result = s.apply(crate::RESHAPE_TRACKS, &json!({"tracks":[row],"mode":"highlight","expected_revision":s.revision()}));
+        assert_eq!(result.is_err(), blocked, "{result:?}");
+    }
+}
+
+/// An unchanged gap can become illegal, but a genuinely tight source pair can still open.
+#[test]
+fn board_rule_area_drag_requires_an_original_violation() {
+    for (left, y, blocked) in [(69, 0, true), (59, -1, false)] {
+        let mut s = board();
+        let id = add(&mut s, vec![p(20, 0), p(100, 0)], 200_000)[0];
+        add(&mut s, vec![p(30, 5), p(110, 5)], 200_000);
+        spacing_area(&mut s, 0, p(left, -10), p(71, 10));
+        let row = json!({"track":id,"start":p(30,y),"end":p(110,y)});
+        let result = s.apply(crate::RESHAPE_TRACKS, &json!({"tracks":[row],"mode":"highlight","expected_revision":s.revision()}));
+        assert_eq!(result.is_err(), blocked, "{result:?}");
+    }
+}
+
 /// A parallel incoming route pushes one neighbor; the solver retains its endpoints and width.
 #[test]
 fn single_neighbor_is_displaced_without_live_mutation() {

@@ -916,6 +916,8 @@ fn check_candidate(
     let limits = effective.values;
     let clearance = limits.clearance_nm;
     let context = super::class_rules::NetRules::new(after, effective)?.map(|rules| rules.capture(after, &geometry)).transpose()?;
+    let source_context =
+        super::class_rules::NetRules::new(before, before.effective_rules())?.map(|rules| rules.capture(before, &source)).transpose()?;
     let reach = context.as_ref().map_or(clearance, |context| context.max_clearance(clearance));
     let reach = geometry.local_clearance_floor(reach);
     let index_of = |items: &[super::clearance::Object]| items.iter().enumerate().map(|(i, item)| (item.name.clone(), i)).collect::<BTreeMap<_, _>>();
@@ -973,7 +975,8 @@ fn check_candidate(
                 .iter()
                 .flat_map(|a| origin(obstacle.as_str()).into_iter().map(move |b| (a.clone(), b)))
                 .filter_map(|(a, b)| Some((*before_index.get(&a)?, *before_index.get(&b)?)))
-                .filter_map(|(a, b)| source.evaluate(a, b, decision.clearance_nm))
+                .filter_map(|(a, b)| source.clearance_decision(a, b, clearance, source_context.as_ref()))
+                .filter(|old| old.clearance_violation || old.conflicting_nets)
                 .map(|old| old.gap_nm)
                 .fold(f64::INFINITY, f64::min);
             if earlier <= decision.gap_nm + CLEARANCE_SLACK_NM {

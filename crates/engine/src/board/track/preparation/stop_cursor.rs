@@ -395,12 +395,19 @@ mod tests {
     /// clearance violation, including when the track has a fixed return at its other end.
     #[test]
     fn stop_sweep_cannot_pass_between_clear_via_poses() {
-        for anchored in [false, true] {
+        for (anchored, mode, lower) in
+            [(false, "", 0), (true, "", 0), (true, "entire", -500_000), (false, "center", 60_000), (false, "center", 70_000)]
+        {
             let (mut s, _, cursor, id) = fixture(None);
             let board = view(&s).target.board;
-            let rules = crate::board::rules::Values { clearance_nm: 100_000, ..Default::default() };
-            s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":s.revision()})).unwrap();
             let track = view(&s).tracks()[0].clone();
+            let rules = crate::board::rules::Values { clearance_nm: if mode.is_empty() { 100_000 } else { 50_000 }, ..Default::default() };
+            let mut areas = Vec::new();
+            if !mode.is_empty() {
+                areas.push(json!({"id":Uuid::from_u128(42),"name":"Sweep","layers":[track.layer],"containment":mode,
+                    "outline":{"min":{"x_nm":0,"y_nm":lower},"max":{"x_nm":11_000_000,"y_nm":500_000}},"clearance_nm":100_000}));
+            }
+            s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"rule_areas":areas,"expected_revision":s.revision()})).unwrap();
             let grazing = Point { x_nm: track.end.x_nm + 374_999, y_nm: 62_500 };
             let via = |s: &mut Session, at| {
                 s.apply(ADD_VIA, &json!({"board":board,"at":at,"via_diameter_nm":300_000,"via_drill_nm":150_000,"expected_revision":s.revision()}))
@@ -422,7 +429,7 @@ mod tests {
                 let gap = points
                     .windows(2)
                     .fold(f64::INFINITY, |gap, leg| gap.min(Contour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.).gap(&obstacle)));
-                assert_eq!(gap >= rules.clearance_nm as f64, clear, "anchored={anchored}, offset={y}, gap={gap}");
+                assert_eq!(gap >= 100_000., clear, "anchored={anchored}, offset={y}, gap={gap}");
             }
             let context = s.copper_preparation(view.target).unwrap();
             let cursor = StopCursor { geometry, target: (0, 125_000), ..cursor };
@@ -436,6 +443,11 @@ mod tests {
 
             let (edit, probes) = finish(s.prepare_stop_cursor_with(&context, cursor).unwrap());
             let landing = edit.stop_landing().unwrap().offset;
+            if lower > grazing.y_nm {
+                assert_eq!(landing, (0, 125_000));
+                assert!(edit.drag_clearance_collisions().is_empty());
+                continue;
+            }
             assert!((61_000..=61_634).contains(&landing.1), "anchored={anchored}, unexpected landing {landing:?}");
             assert_eq!(edit.drag_clearance_collisions(), &BTreeSet::from([blocker]));
             assert!(probes <= 9, "anchored={anchored}, unexpected number of tested poses {probes}");
