@@ -930,6 +930,9 @@ impl Session {
             ));
         }
         if !before.same_topology(setup) {
+            if let Some(rules) = &project.board.rules {
+                super::rule_area::check_layers(&rules.rule_areas, Some(setup)).map_err(CommandError::InvalidParams)?;
+            }
             super::padstack::validate_topology_change(&project.board, before, setup).map_err(CommandError::InvalidParams)?;
             super::footprint_rule_area::validate_topology_change(&project.board, before, setup).map_err(CommandError::InvalidParams)?;
         }

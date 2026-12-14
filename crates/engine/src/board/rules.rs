@@ -303,7 +303,7 @@ pub fn validate_parallel_runs(runs: &[ParallelRun]) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// Supported vocabulary, currently pcbcraft-rules/1.
+    /// Version 2 when board rule areas are present; otherwise version 1.
     pub format: String,
     /// Stable identity retained while changing this board-default record.
     pub id: Uuid,
@@ -318,6 +318,9 @@ pub struct Settings {
     /// Limits on how long nets may run side by side, absent unless there is one.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_runs")]
     pub parallel_runs: Vec<ParallelRun>,
+    /// Optional scoped copper clearance minimums.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_areas: Vec<super::rule_area::RuleArea>,
 }
 
 /// A saved `parallel_runs` is either omitted or a nonempty list.
@@ -356,7 +359,9 @@ impl Settings {
     /// Unsupported versions, nil identities, contradictory dimensions and an empty or invalid
     /// `hole_spacing` or `solder_mask` object are refused on load.
     pub fn validate(&self) -> Result<(), String> {
-        if self.format != "pcbcraft-rules/1" || self.id.is_nil() {
+        super::rule_area::validate(&self.rule_areas)?;
+        let format = if self.rule_areas.is_empty() { "pcbcraft-rules/1" } else { "pcbcraft-rules/2" };
+        if self.format != format || self.id.is_nil() {
             return Err("Unsupported board rule format or invalid rule identity.".into());
         }
         if let Some(spacing) = &self.hole_spacing {
@@ -581,7 +586,11 @@ impl Session {
         if let Some(missing) = runs.iter().flatten().flat_map(|run| run.classes).flatten().find(|class| project.net_classes().get(*class).is_none()) {
             return Err(CommandError::NotFound(format!("Parallel run limit names an unknown net class: {missing}")));
         }
+        let areas = params.get("rule_areas").map(super::rule_area::parse).transpose().map_err(CommandError::InvalidParams)?;
         let next = if params["rules"].is_null() {
+            if areas.is_some_and(|areas| !areas.is_empty()) {
+                return Err(CommandError::InvalidParams("Rule areas require board defaults.".into()));
+            }
             if runs.is_some_and(|runs| !runs.is_empty()) {
                 return Err(CommandError::InvalidParams("Parallel run limits need board defaults; rules cannot be null.".into()));
             }
@@ -600,8 +609,11 @@ impl Session {
             let saved_mask = project.board.rules.as_ref().and_then(|settings| settings.solder_mask);
             let solder_mask = mask.map_or(saved_mask, |mask| (!mask.is_empty()).then_some(mask));
             let parallel_runs = runs.unwrap_or_else(|| project.board.rules.as_ref().map_or_else(Vec::new, |settings| settings.parallel_runs.clone()));
+            let rule_areas = areas.unwrap_or_else(|| project.board.rules.as_ref().map_or_else(Vec::new, |settings| settings.rule_areas.clone()));
+            super::rule_area::check_layers(&rule_areas, project.board.setup.as_ref()).map_err(CommandError::InvalidParams)?;
             Some(Settings {
-                format: "pcbcraft-rules/1".into(),
+                format: if rule_areas.is_empty() { "pcbcraft-rules/1" } else { "pcbcraft-rules/2" }.into(),
+                rule_areas,
                 id: match &project.board.rules {
                     Some(s) => s.id,
                     None => crate::fresh_id()?,

@@ -75,6 +75,43 @@ fn side_by_side() -> Session {
     s
 }
 
+/// Only the long parallel pair has both centers inside the front-layer area.
+#[test]
+fn board_rule_area_changes_clearance_and_explains_the_winner() {
+    let mut s = side_by_side();
+    let board = view(&s).target.board;
+    let layers = copper_layers(&s);
+    let mut area = json!({"id":Uuid::from_u128(42),"name":"Isolation","layers":[layers[0]],"containment":"center",
+        "outline":{"min":{"x_nm":22*MM,"y_nm":9*MM},"max":{"x_nm":24*MM,"y_nm":11*MM}},"clearance_nm":300_000});
+    let set = |s: &mut Session, area: &Value| apply(s, SET_RULES, json!({"board":board,"rules":Values::default(),"rule_areas":[area]}));
+    let count = |s: &Session| {
+        let report = s.check_design(&json!({})).unwrap();
+        report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "clearance").count()
+    };
+    let before = count(&s);
+    set(&mut s, &area);
+    assert_eq!(count(&s), before + 1);
+    findings(&s);
+    let query = s.clearance_query_with_rules(view(&s).target, &json!({})).unwrap();
+    let pairs = query.pairs();
+    let hit = pairs.decisions.iter().find(|d| d.clearance_violation && d.clearance_nm == 300_000).unwrap();
+    let explanation = query.explain_clearance(hit.first.unwrap(), hit.second).unwrap();
+    assert_eq!(explanation.clearance_nm, hit.clearance_nm);
+    assert_eq!(explanation.area.unwrap().name, "Isolation");
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    area["containment"] = json!("entire");
+    set(&mut s, &area);
+    assert_eq!(count(&s), before);
+    area["containment"] = json!("center");
+    area["layers"] = json!([layers[1]]);
+    set(&mut s, &area);
+    assert_eq!(count(&s), before);
+    area["layers"] = json!([Uuid::from_u128(99)]);
+    let bad = json!({"board":board,"rules":Values::default(),"rule_areas":[area],"expected_revision":s.revision()});
+    assert!(s.apply(SET_RULES, &bad).is_err());
+}
+
 /// One limit of `gap_um` and `length_mm`.
 fn limit(classes: [Option<Uuid>; 2], layers: &str, gap_um: i64, length_mm: i64) -> Value {
     json!({"classes":classes,"layers":layers,"gap_nm":gap_um * 1_000,"length_nm":length_mm * MM})

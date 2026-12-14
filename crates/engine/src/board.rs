@@ -8,6 +8,7 @@ use std::{
 };
 
 pub mod arc;
+pub mod area_outline;
 pub mod artwork_import;
 pub mod assembly;
 pub mod assembly_profile;
@@ -78,6 +79,7 @@ pub mod round_corners;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
+pub mod rule_area;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]

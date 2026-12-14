@@ -2548,6 +2548,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
+    if let Some(rules) = &board.rules {
+        crate::board::rule_area::check_layers(&rules.rule_areas, setup.as_ref())?;
+    }
     // Formats 59 through 71 keep reading the solder mask entries saved before format 72 existed;
     // the next save moves such a board to format 72, 79 with a multi-layer zone, 75 with a zone
     // minimum width, 73 or 81 with a zone island area limit, 82 with both a minimum width and an
@@ -5155,6 +5158,7 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
     }
     if let Some(rules) = &board.rules {
         rules.validate()?;
+        crate::board::rule_area::check_layers(&rules.rule_areas, board.setup.as_ref())?;
         writeln!(bytes, "  \"rules\": {},", serde_json::to_string(rules).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     }
     if let Some(origin) = &board.placement_origin {

@@ -383,6 +383,7 @@ impl ClearanceQuery {
                 fill_unknown_nodes: Vec::new(),
                 tie_clearance: self.geometry.tie_clearance.clone(),
                 tie_probe_source: false,
+                areas: self.geometry.areas.clone(),
                 index: OnceLock::new(),
             }),
             Coverage::Projection,
@@ -498,6 +499,17 @@ impl ClearanceQuery {
     }
     /// Use independent object requirements for the narrow phase, retaining baseline behavior
     /// without constructing class metadata when the snapshot has no physical assignments.
+    /// Explain a captured copper pair by object index, including the winning area's ID and name.
+    pub fn explain_clearance(&self, left: usize, right: usize) -> Option<super::rule_area::Explanation<'_>> {
+        let a = self.objects().get(left)?;
+        let b = self.objects().get(right)?;
+        if left == right || a.mechanical || b.mechanical || !share_layers(&a.layers, &b.layers) {
+            return None;
+        }
+        let base = self.pair_clearance(left, right).max(a.local_clearance_nm);
+        Some(self.geometry.resolve_area(&a.contour, &a.layers, b, base))
+    }
+
     fn pair_clearance(&self, left: usize, right: usize) -> i64 {
         self.authority
             .class_rules
@@ -573,7 +585,7 @@ impl ClearanceQuery {
         replaced: Option<usize>,
     ) -> Result<Results, CommandError> {
         let candidates = self.candidates(contour, layers)?.into_iter().filter(|i| Some(*i) != replaced).map(|i| (i, &self.objects()[i]));
-        self.evaluate_probe_with_source(contour, nets, replaced, candidates)
+        self.evaluate_probe_with_source(contour, layers, nets, replaced, candidates)
     }
 
     /// Remove absent originals before collecting contacted nets as well as before testing gaps.
@@ -585,34 +597,37 @@ impl ClearanceQuery {
         excluded: impl Fn(usize) -> bool,
     ) -> Result<Results, CommandError> {
         let candidates = self.candidates(contour, layers)?.into_iter().filter(|i| !excluded(*i));
-        self.probe_candidates(contour, nets, candidates)
+        self.probe_candidates(contour, layers, nets, candidates)
     }
 
     /// Evaluate broad-phase candidates already collected for this contour and layer set.
     pub(super) fn probe_candidates(
         &self,
         contour: &Contour,
+        layers: &[Uuid],
         nets: &[usize],
         candidates: impl Iterator<Item = usize>,
     ) -> Result<Results, CommandError> {
         let objects = candidates.map(|i| (i, &self.objects()[i]));
-        self.evaluate_probe(contour, nets, objects)
+        self.evaluate_probe(contour, layers, nets, objects)
     }
 
     /// Evaluate stable candidate identities against the same exact rules for base and route overlays.
     fn evaluate_probe<'a>(
         &self,
         contour: &Contour,
+        layers: &[Uuid],
         nets: &[usize],
         objects: impl Iterator<Item = (usize, &'a Object)>,
     ) -> Result<Results, CommandError> {
-        self.evaluate_probe_with_source(contour, nets, None, objects)
+        self.evaluate_probe_with_source(contour, layers, nets, None, objects)
     }
 
     /// Source items carry proof only when they are from the immutable board projection.
     fn evaluate_probe_with_source<'a>(
         &self,
         contour: &Contour,
+        layers: &[Uuid],
         nets: &[usize],
         replaced: Option<usize>,
         objects: impl Iterator<Item = (usize, &'a Object)>,
@@ -637,7 +652,7 @@ impl ClearanceQuery {
                 (*item, unchanged && independent)
             }),
         );
-        let probe = ProbeContext { contour, connected: &connected, bridge_net, incoming_pad };
+        let probe = ProbeContext { contour, layers, connected: &connected, bridge_net, incoming_pad };
         let decisions = gaps
             .into_iter()
             .map(|(index, item, gap)| {
@@ -671,6 +686,7 @@ pub(super) struct BoardGeometry {
     fill_unknown_nodes: Vec<bool>,
     tie_clearance: Arc<TieClearance>,
     tie_probe_source: bool,
+    areas: Vec<super::rule_area::RuleArea>,
     index: OnceLock<Arc<index::Index>>,
 }
 
@@ -830,6 +846,7 @@ mod tie_clearance_tests {
                 logical_islands: vec![0, 0, 2],
             }),
             tie_probe_source: true,
+            areas: Vec::new(),
             index: OnceLock::new(),
         });
 
@@ -937,6 +954,15 @@ thread_local! {
 }
 
 impl BoardGeometry {
+    /// Apply the same scoped minimum to board pairs, probes and explanations.
+    fn resolve_area(&self, contour: &Contour, layers: &[Uuid], item: &Object, base: i64) -> super::rule_area::Explanation<'_> {
+        let base = base.max(item.local_clearance_nm);
+        if self.areas.is_empty() || item.mechanical {
+            return super::rule_area::Explanation { clearance_nm: base, area: None };
+        }
+        super::rule_area::resolve(&self.areas, base, (contour.bounds(), layers), (item.contour.bounds(), &item.layers))
+    }
+
     /// Publish a lazily built immutable index without making another query wait for a builder.
     /// Concurrent first queries may duplicate a bounded build; subsequent queries share one tree.
     fn index(&self) -> Arc<index::Index> {
@@ -1291,7 +1317,16 @@ impl BoardGeometry {
                 local_clearance_nm: 0,
             });
         }
-        Self { items, lands, members, fill_unknown_nodes, tie_clearance: Arc::new(tie_clearance), tie_probe_source: true, index: OnceLock::new() }
+        Self {
+            items,
+            lands,
+            members,
+            fill_unknown_nodes,
+            tie_clearance: Arc::new(tie_clearance),
+            tie_probe_source: true,
+            areas: view.authored_rules().map_or_else(Vec::new, |rules| rules.rule_areas.clone()),
+            index: OnceLock::new(),
+        }
     }
     /// Stream conservative shared-layer bound candidates independently of narrow-phase tests.
     /// Equality stays in the candidate set; neither names nor physical connectivity prune it.
@@ -1344,7 +1379,7 @@ impl BoardGeometry {
     }
     /// Bound every pair search by the largest authored pad request or supplied class rule.
     fn local_clearance_floor(&self, requested: i64) -> i64 {
-        self.items.iter().map(|item| item.local_clearance_nm).fold(requested, i64::max)
+        self.items.iter().map(|item| item.local_clearance_nm).chain(self.areas.iter().map(|area| area.clearance_nm)).fold(requested, i64::max)
     }
 
     /// Build a conservative clearance cursor using the greatest applicable rule. Public
@@ -1410,8 +1445,11 @@ impl BoardGeometry {
     pub(super) fn evaluate(&self, i: usize, j: usize, clearance_nm: i64) -> Option<Decision> {
         let (a, b) = (&self.items[i], &self.items[j]);
         (share_layers(&a.layers, &b.layers) && !(a.mechanical && b.mechanical)).then(|| {
-            let clearance_nm =
-                if a.mechanical || b.mechanical { clearance_nm } else { clearance_nm.max(a.local_clearance_nm).max(b.local_clearance_nm) };
+            let clearance_nm = if a.mechanical || b.mechanical {
+                clearance_nm
+            } else {
+                self.resolve_area(&a.contour, &a.layers, b, clearance_nm.max(a.local_clearance_nm)).clearance_nm
+            };
             let gap = a.contour.clearance_gap(&b.contour, a.contour.gap(&b.contour), clearance_nm as f64);
             let mut decision = decision(Some(i), j, gap, &a.intended_nets, &b.intended_nets, a.island == b.island, clearance_nm);
             self.tie_clearance.apply(&mut decision, a, b);
@@ -1441,6 +1479,7 @@ impl Decision {
 /// Shared inputs for finalizing each disposable probe decision against captured tie rules.
 struct ProbeContext<'a> {
     contour: &'a Contour,
+    layers: &'a [Uuid],
     connected: &'a [usize],
     bridge_net: Option<usize>,
     incoming_pad: Option<&'a Object>,
@@ -1449,6 +1488,7 @@ struct ProbeContext<'a> {
 impl ClearanceQuery {
     /// Finalize one disposable probe decision for either a synchronous or resumable caller.
     fn probe_decision(&self, probe: &ProbeContext<'_>, index: usize, item: &Object, gap: f64, required: i64) -> Decision {
+        let required = self.geometry.resolve_area(probe.contour, probe.layers, item, required).clearance_nm;
         let gap = probe.contour.clearance_gap(&item.contour, gap, required as f64);
         let mut result = decision(None, index, gap, probe.connected, self.probe_contact_nets(item), false, required);
         let unchanged = self.geometry.tie_probe_source && self.objects().get(index).is_some_and(|source| std::ptr::eq(source, item));

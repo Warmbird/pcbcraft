@@ -264,7 +264,7 @@ impl<'a> RouteObstacles<'a> {
                 bridge_net = Some(*net);
             }
         }
-        let probe = ProbeContext { contour, connected: &members, bridge_net, incoming_pad: None };
+        let probe = ProbeContext { contour, layers, connected: &members, bridge_net, incoming_pad: None };
         let mut decisions = Vec::new();
         for (index, gap) in gaps {
             batch.visit().await;
@@ -283,7 +283,7 @@ impl<'a> RouteObstacles<'a> {
     /// Use the same membership union and exact predicates as captured board queries.
     fn probe_membership(&self, contour: &Contour, layers: &[Uuid], nets: &[usize], excluded: Option<usize>) -> Result<Results, CommandError> {
         let objects = self.candidates(contour, layers)?.into_iter().filter(|i| Some(*i) != excluded).map(|i| (i, &self[i]));
-        self.base.evaluate_probe(contour, nets, objects)
+        self.base.evaluate_probe(contour, layers, nets, objects)
     }
 }
 impl std::ops::Index<usize> for RouteObstacles<'_> {

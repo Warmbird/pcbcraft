@@ -269,6 +269,7 @@ impl Overlay<'_> {
             .into_iter()
             .map(|(id, item, gap)| {
                 let required = self.query.obstacle_clearance(&connected, item);
+                let required = self.query.geometry.resolve_area(contour, layers, item, required).clearance_nm;
                 let gap = contour.clearance_gap(&item.contour, gap, required as f64);
                 let mut d = decision(None, 0, gap, &connected, self.query.probe_contact_nets(item), false, required);
                 policy.apply_probe(&mut d, item, bridge_net, incoming_pad.map(|(pad, _)| pad), unchanged(id));

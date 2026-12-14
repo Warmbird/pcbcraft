@@ -1924,9 +1924,6 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
-            crate::net_classes::CREATE | crate::net_classes::UPDATE => {
-                assert!(props.remove("clearance_to").is_some());
-            }
             board::track::ADD_TRACKS => {
                 assert!(props.remove("remove_loops").is_some());
                 assert!(props.remove("dry_run").is_some());
@@ -1948,6 +1945,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("hole_spacing").is_some());
                 assert!(props.remove("solder_mask").is_some());
                 assert!(props.remove("parallel_runs").is_some());
+                assert_eq!(props.remove("rule_areas"), Some(board::rule_area::schema()));
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("recipe").is_some());
@@ -2040,6 +2038,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Optional zone connection settings of a net class (#304).
             crate::net_classes::CREATE | crate::net_classes::UPDATE => {
+                assert!(props.remove("clearance_to").is_some());
                 let length = json!({"type": "integer", "minimum": 10_000, "maximum": 10_000_000});
                 let thermal = json!({
                     "type": "object",

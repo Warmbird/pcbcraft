@@ -95,7 +95,7 @@ impl Motion {
                 break;
             }
             // Non-via contacts can affect the probe's net membership and pair clearances.
-            for hit in query.probe_candidates(shape, &pickup.nets, candidates.into_iter())?.decisions {
+            for hit in query.probe_candidates(shape, layers, &pickup.nets, candidates.into_iter())?.decisions {
                 let i = hit.second;
                 let Some(&id) = eligible.get(&i) else { continue };
                 if !hit.touches && hit.gap_nm >= hit.clearance_nm as f64 {
