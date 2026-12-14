@@ -159,6 +159,24 @@ fn alternates_keep_a_saved_simulation_setup() {
     assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved, "a save after reopening changes nothing");
 }
 
+#[test]
+fn pair_classes_preserve_alternates_and_page_references() {
+    let mut s = fixture();
+    let [r1, _] = resistors(&s);
+    run(&mut s, json!([{"component":r1,"alternates":[vishay(),panasonic()]}]), false).unwrap();
+    let revision = s.revision();
+    s.apply(crate::page_references::SET, &json!({"show":true,"expected_revision":revision})).unwrap();
+    let class = json!({"class":uuid::Uuid::from_u128(1),"name":"Wide","priority":1,"gap_nm":250000,"pairs":[],"expected_revision":s.revision()});
+    s.apply(crate::net_classes::SET_PAIR_CLASS, &class).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(entry(&saved)["format"], "pcbcraft-project/79");
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(listed(&mut reopened, &r1), json!([vishay(), panasonic()]));
+    assert!(reopened.project().unwrap().page_reference_settings().is_some());
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+}
+
 /// Alternates, page references and both at once each reopen with what they hold and save the same
 /// bytes. Turning one off returns to the format of the other.
 #[test]

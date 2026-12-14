@@ -119,7 +119,9 @@ and never undercut the board's minimum clearance (`board_minimum` wins with
 preferences (`width_nm`, `neck_width_nm`) follow precedence without treating
 larger widths as stricter, leave equal-priority disagreements unresolved
 (`value_nm: null`, `conflict: true`), and never undercut the board's minimum
-track width (`board_minimum` wins with `conflict: true`). A cross-source neck
+track width. If all winning preferences fall below that floor, `board_minimum`
+wins with `conflict: true` even on a tie. Mixed ties stay unresolved; the neck
+comparison uses the floor in place of sub-minimum preferences. A cross-source neck
 dimension above the resolved ordinary dimension flags `conflict: true` with both
 sources and falls back to the ordinary dimension in `effective_*`. Every result
 reports its `rule_revision`, `pair_state` and `needs_review` flag, `verification`
