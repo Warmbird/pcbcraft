@@ -5,18 +5,27 @@ use crate::{
     part_groups::part_instance_key,
     schematic::Point,
 };
+use std::collections::BTreeMap;
 use uuid::Uuid;
+
+#[derive(Clone, Copy, Default)]
+struct Limits {
+    same: i64,
+    opposite: i64,
+}
 
 struct Part {
     id: String,
     reference: String,
     groups: Vec<Uuid>,
+    limits: BTreeMap<Uuid, Limits>,
     bottom: bool,
     contours: Vec<Contour>,
 }
 
 #[derive(Default)]
 pub(super) struct Check {
+    matrix: BTreeMap<Uuid, Vec<(Uuid, Limits)>>,
     parts: Vec<Part>,
     first: usize,
     offset: usize,
@@ -29,7 +38,27 @@ impl Check {
         }
         let Some(key) = part_instance_key(&fp.component) else { return };
         let groups = view.project().part_group_memberships().groups_of(key);
-        if !rows.iter().any(|row| groups.contains(&row.class_a) || groups.contains(&row.class_b)) {
+        if self.matrix.is_empty() {
+            for row in rows {
+                let limits = Limits { same: row.same_side_nm, opposite: row.opposite_side_nm };
+                self.matrix.entry(row.class_a).or_default().push((row.class_b, limits));
+                if row.class_a != row.class_b {
+                    self.matrix.entry(row.class_b).or_default().push((row.class_a, limits));
+                }
+            }
+        }
+        // Resolve overlapping memberships once per placement, not once per candidate pair.
+        let mut limits = BTreeMap::<Uuid, Limits>::new();
+        for group in groups {
+            if let Some(neighbours) = self.matrix.get(group) {
+                for &(other, rule) in neighbours {
+                    let entry = limits.entry(other).or_default();
+                    entry.same = entry.same.max(rule.same);
+                    entry.opposite = entry.opposite.max(rule.opposite);
+                }
+            }
+        }
+        if limits.is_empty() {
             return;
         }
         let contours = if let Some(courtyard) = Courtyard::capture(fp) {
@@ -37,13 +66,20 @@ impl Check {
         } else if let Some([x, y, right, bottom]) = placement::copper_bounds(fp) {
             vec![Contour::quadrilateral([(x, y), (right, y), (right, bottom), (x, bottom)].map(|(x_nm, y_nm)| Point { x_nm, y_nm }))]
         } else {
-            vec![Contour::polygon(vec![fp.position].into(), 0)]
+            vec![Contour::quadrilateral([fp.position; 4])]
         };
-        self.parts.push(Part { id: fp.id.clone(), reference: fp.reference.to_string(), groups: groups.to_vec(), bottom: fp.bottom, contours });
+        self.parts.push(Part {
+            id: fp.id.clone(),
+            reference: fp.reference.to_string(),
+            groups: groups.to_vec(),
+            limits,
+            bottom: fp.bottom,
+            contours,
+        });
     }
 
     /// Visit the strict upper triangle once, even for multiply classified parts.
-    pub(super) fn step(&mut self, budget: usize, rows: &[PartSpacing], found: &mut Findings) -> bool {
+    pub(super) fn step(&mut self, budget: usize, found: &mut Findings) -> bool {
         for _ in 0..budget {
             let j = self.first + 1 + self.offset;
             if j >= self.parts.len() {
@@ -57,13 +93,11 @@ impl Check {
             } else {
                 self.offset += 1;
             }
-            let limit = rows
+            let limit = b
+                .groups
                 .iter()
-                .filter(|row| {
-                    (a.groups.contains(&row.class_a) && b.groups.contains(&row.class_b))
-                        || (a.groups.contains(&row.class_b) && b.groups.contains(&row.class_a))
-                })
-                .map(|row| if a.bottom == b.bottom { row.same_side_nm } else { row.opposite_side_nm })
+                .filter_map(|group| a.limits.get(group))
+                .map(|rule| if a.bottom == b.bottom { rule.same } else { rule.opposite })
                 .max()
                 .unwrap_or(0);
             if limit == 0 {

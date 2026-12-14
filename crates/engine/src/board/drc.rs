@@ -310,6 +310,9 @@ pub struct Report {
     /// Solder-mask minimums used by this check; omitted when none is set.
     #[serde(skip_serializing_if = "super::rules::SolderMask::is_empty")]
     pub solder_mask: super::rules::SolderMask,
+    /// Authored class-pair limits used for this check.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub part_spacing: Vec<super::rules::PartSpacing>,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -412,6 +415,7 @@ impl Findings {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
+            part_spacing: effective.part_spacing,
             sources: effective.sources,
             class_rules,
             violations: listed.into_iter().map(|(_, violation)| violation).collect(),
@@ -815,7 +819,7 @@ impl BoardView<'_> {
             silk.footprint(self, &footprint);
             parts.capture(self, &footprint, &effective.part_spacing);
         }
-        while !parts.step(4096, &effective.part_spacing, &mut found) {}
+        while !parts.step(4096, &mut found) {}
         let mut silk = silk.finish(self, &mut found);
         while !silk.step(4096, &mut found) {}
         let mut slivers = mask::SliverCheck::new(silk.into_openings(), &effective.solder_mask);

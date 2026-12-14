@@ -280,6 +280,31 @@ fn part_spacing_0402_to_qfn_but_not_0402_to_0402() {
     assert!(part_spacing_findings(&mut s).is_empty());
 }
 
+#[test]
+fn part_spacing_validates_and_resolves_overlapping_classes_once() {
+    let mut s = spacing_board(["A", "B"], 1_500_000, 2_000_000, 500_000);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let groups: Vec<_> = s.project().unwrap().part_groups().groups.iter().map(|g| g.id).collect();
+    let components: Vec<_> = view(&s).footprints().map(|fp| fp.component).collect();
+    for component in components {
+        s.apply("part_instances.set_groups", &json!({"part_instance":component,"groups":groups,"expected_revision":s.revision()})).unwrap();
+    }
+    let row = |a: uuid::Uuid, b: uuid::Uuid, gap: i64| json!({"class_a":a,"class_b":b,"same_side_nm":gap,"opposite_side_nm":0});
+    let request = |rows: serde_json::Value, rev| json!({"board":board,"expected_revision":rev,"rules":Rules::default(),"part_spacing":rows});
+    let (a, b) = (groups[0], groups[1]);
+    let revision = s.revision();
+    for bad in [json!([row(a, b, 1), row(b, a, 2)]), json!([row(a, b, -1)]), json!([row(uuid::Uuid::from_u128(42), b, 1)])] {
+        assert!(s.apply("pcb.set_rules", &request(bad, revision)).is_err());
+        assert_eq!(s.revision(), revision);
+    }
+    s.apply("pcb.set_rules", &request(json!([row(a, b, 2_000_000), row(a, a, 3_000_000)]), revision)).unwrap();
+    let findings = part_spacing_findings(&mut s);
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].message.contains("1.5 of 3 mm"));
+    s.apply("pcb.set_rules", &request(json!([]), s.revision())).unwrap();
+    assert!(part_spacing_findings(&mut s).is_empty());
+}
+
 fn courtyard_findings(session: &Session) -> Vec<Violation> {
     let report: Report = view(session).check_design(Rules::default());
     report.violations.into_iter().filter(|violation| violation.kind == Kind::CourtyardOverlap).collect()

@@ -325,8 +325,9 @@ pub(crate) const DIMENSION_FOLLOW_BOARD_FORMAT: &str = "pcbcraft-board/90";
 /// Format 90 vocabulary with every record optional (path members and Keep layout included) plus the
 /// `code` member of a board drawing. Written whenever a drawing is a code, and requires one, so a
 /// release that reads formats up to 90 reports the board as newer instead of refusing an unknown member.
-pub(crate) const PART_SPACING_BOARD_FORMAT: &str = "pcbcraft-board/92";
 pub(crate) const CODE_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/91";
+/// Class-pair spacing requires this header so an older reader cannot silently skip a rule.
+pub(crate) const PART_SPACING_BOARD_FORMAT: &str = "pcbcraft-board/92";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";

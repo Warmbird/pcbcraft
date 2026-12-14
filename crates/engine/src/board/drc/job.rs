@@ -418,7 +418,7 @@ impl CheckJob {
                         self.found.push(violation);
                     }
                 }
-                if self.cursor.0 < self.courtyards.len() || !self.parts.step(budget, &self.source.effective.part_spacing, &mut self.found) {
+                if self.cursor.0 < self.courtyards.len() || !self.parts.step(budget, &mut self.found) {
                     return false;
                 }
             }
