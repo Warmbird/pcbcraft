@@ -1321,6 +1321,97 @@ fn place_part_warns_on_part_and_symbol() {
     assert_eq!(session.execute(FINDINGS, &json!({})).unwrap()["findings"], reply["findings"]);
 }
 
+/// Place both units in reverse order so a reply sorted by unit name cannot pass.
+#[test]
+fn place_part_preserves_units_and_advisories_across_inspection_modes() {
+    let obsolete = |kind, id: &str| Assertion {
+        format: FORMAT.into(),
+        address: Reference { library: "parts-demo".into(), id: id.into(), revision: 1 },
+        target: Key { library: "parts-demo".into(), kind, id: "dual-amplifier".into(), revision: 1 },
+        scheme: Policy::standard().scheme,
+        state: "obsolete".into(),
+        reason: "Withdrawn".into(),
+        provenance: Provenance { publisher: "Parts demo".into() },
+    };
+    let part = obsolete(Kind::Part, "part-assessment");
+    let symbol = obsolete(Kind::Symbol, "symbol-assessment");
+    let source = json!({"source":"fixture","documents":{
+        "library.json":include_str!("../../../../../../examples/native-parts/library.json"),
+        "symbols/dual-amplifier.json":include_str!("../../../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        "parts/dual-amplifier.json":include_str!("../../../../../../examples/native-parts/parts/dual-amplifier.json"),
+        "footprints/illustrative-six-pad.json":include_str!("../../../../../../examples/native-parts/footprints/illustrative-six-pad.json"),
+        "lifecycle-assertions/part-assessment.json":part.encode().unwrap(),
+        "lifecycle-assertions/symbol-assessment.json":symbol.encode().unwrap()
+    }});
+    let setup = || {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        session.execute(LOAD, &source).unwrap();
+        for assertion in [&part, &symbol] {
+            session.execute(ADOPT, &params(&session, assertion)).unwrap();
+        }
+        session
+    };
+    let mut inspected = setup();
+    let mut plain = setup();
+    let before = inspected.revision();
+    let reference = Reference { library: "parts-demo".into(), id: "dual-amplifier".into(), revision: 1 };
+    let digest = part_digest(inspected.libraries().resolve_part(&reference).unwrap());
+    let request = json!({"library":reference.library,"definition":reference.id,"definition_revision":reference.revision,
+        "definition_digest":digest,"units":["b","a"],"x_nm":0,"y_nm":0,"expected_revision":before});
+    let mut calls = 0;
+    crate::SESSION_INSPECTIONS.set(0);
+    let reply = inspected
+        .execute_with_inspector(PLACE_PART, &request, |session| {
+            calls += 1;
+            assert!(session.revision() > before);
+            let project = session.project().unwrap();
+            assert_eq!(project.all_symbols().count(), 2);
+            let mut result = session.inspect();
+            result["marker"] = json!(project.components().next().unwrap().id());
+            result
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(crate::SESSION_INSPECTIONS.get(), 1);
+    let compact = plain.execute_without_inspection(PLACE_PART, &request).unwrap();
+    assert_eq!(crate::SESSION_INSPECTIONS.get(), 1);
+    assert_eq!(reply["revision"], inspected.revision());
+    assert_eq!(plain.revision(), inspected.revision());
+    assert_eq!(compact, json!({"revision":plain.revision(),"placed_part":reply["placed_part"]}));
+    for session in [&mut inspected, &mut plain] {
+        let project = session.snapshot().unwrap();
+        assert_eq!(project.components().count(), 1);
+        let component = project.components().next().unwrap();
+        assert_eq!(reply["marker"], component.id());
+        let placed = &reply["placed_part"];
+        assert_eq!(placed["component"], component.id());
+        assert_eq!(placed["reference"], component.reference());
+        let units = placed["units"].as_array().unwrap();
+        assert_eq!(units.len(), 2);
+        assert_eq!(project.all_symbols().count(), 2);
+        for (row, unit) in units.iter().zip(["b", "a"]) {
+            let actual = project.all_symbols().find(|s| s.unit == unit).unwrap();
+            assert_eq!(row["unit"], unit);
+            assert_eq!(row["symbol"], actual.id());
+            assert_eq!(row["display_reference"], actual.display_reference(component.reference()));
+            assert_eq!(row["x_nm"], actual.position.x_nm);
+            assert_eq!(row["y_nm"], actual.position.y_nm);
+        }
+        let findings = reply["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 2);
+        for (row, assertion) in findings.iter().zip([&part, &symbol]) {
+            assert_eq!(row["instance"], component.id());
+            assert_eq!(row["reference"], component.reference());
+            assert_eq!(row["revision"], json!(assertion.target));
+            assert_eq!(row["assertion"], json!(assertion.address));
+            assert_eq!(row["state"], "obsolete");
+            assert_eq!(row["severity"], "warning");
+        }
+        assert_eq!(session.execute(FINDINGS, &json!({})).unwrap()["findings"], reply["findings"]);
+    }
+}
+
 /// Placing the built-in resistor reports a finding when its exact symbol revision is assessed
 /// `warn`. The assessment is published from a copy of Basic components, whose identical items
 /// de-duplicate with the built-in ones.

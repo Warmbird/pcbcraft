@@ -419,9 +419,14 @@ a deprecated or obsolete disposition mapped to `warn`, placement succeeds and it
 `findings`: one `placed_revision_state` finding per such revision, naming the
 part `instance`, its `reference`, the exact `revision`, the `state`, the
 adopted `assertion`, `severity: "warning"` and `state_source: "lifecycle_assessment"`. No adopted
-assessment, an `allow` state or an unmapped state adds no finding. A placement
-sent with `inspect: false` returns only the revision; use
-`project.lifecycle_findings` there. `schematic.paste` and `part.set_selection`
+assessment, an `allow` state or an unmapped state adds no finding.
+
+With or without inspection, `schematic.place_part` returns the revision and
+`placed_part`: the component ID, shared reference and units in placement order,
+including each unit's symbol ID, display reference and position. With inspection,
+any placement warnings accompany these details and the inspected project.
+With `inspect: false`, placement skips inspection and omits inline findings;
+use `project.lifecycle_findings` to read them. `schematic.paste` and `part.set_selection`
 report no finding either; their parts appear in `project.lifecycle_findings`.
 
 In the editor, **File → Project Lifecycle…** shows current policy mappings and

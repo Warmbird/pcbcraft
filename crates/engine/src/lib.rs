@@ -6734,6 +6734,7 @@ pub struct SheetTarget {
 
 #[cfg(test)]
 std::thread_local! {
+    static SESSION_INSPECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DESIGNATOR_METADATA_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -7853,6 +7854,8 @@ impl Session {
         projection: board::projection::BoardProjection,
         prepared: Option<(board::view::BoardTarget, board::via_nets::RoutedInspection)>,
     ) -> Value {
+        #[cfg(test)]
+        SESSION_INSPECTIONS.set(SESSION_INSPECTIONS.get() + 1);
         let mut prepared = prepared;
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({
