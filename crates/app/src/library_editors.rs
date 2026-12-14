@@ -7,6 +7,7 @@ pub(super) mod editing;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod export_tests;
 mod form;
+pub(super) use form::parse_mdeg;
 mod io;
 pub(super) mod land_pattern;
 pub(super) mod pin_list;
@@ -15,6 +16,7 @@ mod pin_type_labels;
 pub(super) mod publishing;
 mod reference_images;
 pub(super) mod remap;
+pub(super) mod simulation_model;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -96,6 +98,8 @@ struct Document {
     navigation_bar: Option<pcbcraft_chrome::canvas_navigation::BarLayout>,
     /// What the pane's window floats over it this frame (the Assistant), which the bar avoids.
     host_cards: Vec<egui::Rect>,
+    /// The pin the open Pin table points at.
+    pin_highlight: Option<canvas::PinHighlight>,
 }
 impl Editors {
     /// Published drawing identity is enough for used-by inspection and creating a part association.
@@ -391,13 +395,15 @@ impl Editors {
                 draft: None,
                 staged_pin_table: None,
                 camera,
-                collapsed: [false, false],
+                // A symbol's Pin table finds pins better than the Browser's list of objects (#1438).
+                collapsed: [kind == Kind::Symbol, false],
                 tool: canvas::Tool::Select,
                 ribbon_tab: 0,
                 error: None,
                 last_change: None,
                 navigation_bar: None,
                 host_cards: Vec::new(),
+                pin_highlight: None,
             },
         );
         self.next_id = id;
@@ -905,6 +911,8 @@ impl PcbApp {
         let publish_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_SAVE);
         let undo_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_UNDO);
         let redo_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_REDO);
+        let draw_views = self.view_controls();
+        let mut strip = None;
         shell::app_bar(
             ui,
             title.as_ref().map(|(name, dirty)| (name.as_str(), *dirty)),
@@ -1001,9 +1009,13 @@ impl PcbApp {
                         });
                     pcbcraft_chrome::automation::publish(ui, &response.response, "definition_file:documents");
                 }
+                strip = draw_views(ui);
             },
             |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
+        if let Some(action) = strip {
+            self.strip_action(ui.ctx(), action);
+        }
         self.apply_utilities(&ctx, picked);
         // Like the project workspaces, Assistant focus withholds editing keys but not Preferences.
         let shortcut_focus = || !ctx.egui_wants_keyboard_input() || pcbcraft_chrome::workspace::browser_has_keyboard_focus(&ctx);
@@ -1034,6 +1046,8 @@ impl PcbApp {
             }
         }
         for intent in intents.into_inner() {
+            // A strip action or an earlier Documents choice may have changed focus this frame.
+            let active = self.library_editors.active;
             // Every intent is a user's menu choice or shortcut; it replaces older messages.
             self.message = None;
             self.library_editors.notice = None;
@@ -1088,7 +1102,7 @@ impl PcbApp {
             .add_enabled_ui(enabled, |ui| {
                 // Messages live in the painted status bar, as in the schematic and board; the band
                 // under the ribbon has no surface of its own.
-                let publication = active.and_then(|id| self.library_publication_status(id));
+                let publication = self.library_editors.active.and_then(|id| self.library_publication_status(id));
                 let (message, notice) = (self.message.as_deref(), self.library_editors.notice.as_deref());
                 if publication.is_some() || message.is_some() || notice.is_some() {
                     shell::status_bar(
@@ -1162,6 +1176,7 @@ impl PcbApp {
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
+        let mut edit_simulation = false;
         let mut browse = false;
         // Other windows may show this document; they repaint when a display toggle changes.
         let display_before = (doc.show_pin_types, doc.show_courtyard);
@@ -1170,7 +1185,7 @@ impl PcbApp {
             title,
             &["Draw", "Library", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
             |ui, shown| match shown {
                 0 => doc.tools(ui),
@@ -1198,6 +1213,20 @@ impl PcbApp {
                         menu_check: None,
                     });
                     file_action = workspace::ribbon_group(ui, "Definition", &tools);
+                    if kind == Kind::Symbol {
+                        workspace::ribbon_separator(ui);
+                        let has_model = doc.session.snapshot().simulation.as_ref().is_some_and(|binding| binding.model.semiconductor().is_some());
+                        let tool = RibbonTool {
+                            icon: ToolIcon::Settings,
+                            label: "Simulation model",
+                            description: "Edit the symbol's SPICE semiconductor parameters",
+                            shortcut: "",
+                            enabled: can_save && has_model,
+                            active: false,
+                            menu_check: None,
+                        };
+                        edit_simulation = workspace::ribbon_group(ui, "Simulation", &[tool]).is_some();
+                    }
                     workspace::ribbon_separator(ui);
                     let browse_tool = [RibbonTool {
                         icon: ToolIcon::Shared("library"),
@@ -1229,12 +1258,14 @@ impl PcbApp {
                 _ => self.queue_view_action(ui.ctx(), self.views.active.id(), crate::editor_windows::ViewAction::OpenWindow),
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if response.search {
             self.open_command_search(ui.ctx());
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
+        } else if edit_simulation {
+            self.message = None;
+            self.library_editors.notice = self.begin_library_simulation_model(id).err();
         } else if browse {
             self.message = None;
             self.library_editors.notice = self.browse_library_beside(ui.ctx(), self.views.active.id()).err();

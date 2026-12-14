@@ -169,7 +169,6 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
-        #[cfg(not(target_arch = "wasm32"))]
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
         Dialog::DeleteLibrary(_) => ("delete_library", Some("Delete library"), fixed(dialog_target!("delete_library", "cancel"))),
         #[cfg(not(target_arch = "wasm32"))]
@@ -197,6 +196,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::SplitSheet(edit) => ("split_sheet", Some("Move to New Sheet"), owned(edit.dismiss_target())),
         Dialog::MergeSheet(edit) => ("merge_sheet", Some("Merge into Parent Sheet"), owned(edit.dismiss_target())),
         Dialog::WireCleanup(edit) => ("wire_cleanup", Some("Clean Up Wires"), owned(edit.dismiss_target())),
+        Dialog::LabelPins(edit) => ("label_pins", Some("Label Pins"), owned(edit.dismiss_target())),
         Dialog::NetLabel(_) => ("net_label", None, fixed("net_label_properties:cancel")),
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
         Dialog::Footprint(_) => ("footprint_assignment", Some("Assign Footprint"), fixed("footprint_assignment:close")),
@@ -209,7 +209,12 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::CopperPour(_) => ("copper_pour", Some("Pouring copper"), fixed(dialog_target!("copper_pour", "cancel"))),
         Dialog::ViaNet(_) => ("via_net", Some("Choose via net"), fixed("via_net_picker:cancel")),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
+        Dialog::ViewPreset(edit) => ("view_preset", None, owned(edit.dismiss_target())),
+        Dialog::Code(_) => ("board_code", Some("New QR Code"), fixed(dialog_target!("board_code", "cancel"))),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some("Chamfer Outline Corners"), owned(edit.dismiss_target())),
+        Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
+        Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
+        Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
@@ -230,6 +235,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::LibraryPinRemap(draft) => (PIN_REMAP.0, PIN_REMAP.1, owned(draft.dismiss_target())),
         Dialog::LibraryPinTable(draft) => ("library_pin_table", Some("Pin table preview"), owned(draft.dismiss_target())),
         Dialog::LibraryPinList(_) => ("library_pin_list", Some("Pin table"), fixed("library_pin_list:cancel")),
+        Dialog::LibrarySimulationModel(_) => ("library_simulation_model", Some("Simulation model"), fixed("library_simulation_model:cancel")),
         Dialog::LibraryLandPattern(draft) => ("library_land_pattern", Some("Check land pattern deviation"), owned(draft.dismiss_target())),
         Dialog::LibraryPublish(_) => ("library_publish", None, fixed("library_publish:cancel")),
         Dialog::PartReference(_) => ("part_reference", None, fixed("part_reference_picker:cancel")),
@@ -250,6 +256,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Preferences(_) => ("preferences", Some("Preferences"), fixed("preferences:cancel")),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Agent { .. } => ("agent", None, fixed(dialog_target!("agent", "cancel"))),
+        #[cfg(not(target_arch = "wasm32"))]
         Dialog::Updates => ("updates", Some(crate::desktop_update::TITLE), fixed(crate::desktop_update::CLOSE)),
         Dialog::About => ("about", Some("About PCBCraft"), fixed(dialog_target!("about", "close"))),
     })
@@ -296,6 +303,7 @@ impl PcbApp {
 
     /// Report the pin remap review that will open in the main window after preflight passes,
     /// with the same document-scoped Cancel target the open dialog publishes.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pin_remap_dialog_report(&self, document: u64) -> DialogReport {
         let (kind, title) = PIN_REMAP;
         let dismiss = owned(crate::library_editors::remap::dismiss_target(document));
@@ -348,7 +356,6 @@ mod tests {
         match dialog {
             Dialog::None => Checked::NotOpen,
             Dialog::AddLibrary(_) | Dialog::ViaZoneNet(_) => Checked::Menu,
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(_) => Checked::Menu,
             Dialog::About
             | Dialog::SaveEncoding
@@ -388,13 +395,19 @@ mod tests {
             | Dialog::SplitSheet(_)
             | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
+            | Dialog::LabelPins(_)
             | Dialog::Footprint(_)
             | Dialog::BoardColor(_)
             | Dialog::Zone(_)
             | Dialog::CopperPour(_)
             | Dialog::ViaNet(_)
             | Dialog::RoutingSize(_)
+            | Dialog::ViewPreset(_)
             | Dialog::OutlineCorners(_)
+            | Dialog::SelectMatching(_)
+            | Dialog::Code(_)
+            | Dialog::ArtworkImport(_)
+            | Dialog::ArrangeCircle(_)
             | Dialog::OutputSetup(_)
             | Dialog::BoardProperties(_)
             | Dialog::EditFields(_)
@@ -403,6 +416,7 @@ mod tests {
             | Dialog::LibraryPinRemap(_)
             | Dialog::LibraryPinTable(_)
             | Dialog::LibraryPinList(_)
+            | Dialog::LibrarySimulationModel(_)
             | Dialog::LibraryLandPattern(_)
             | Dialog::LibraryPublish(_)
             | Dialog::PartReference(_) => Checked::Source,
