@@ -15,6 +15,99 @@ use crate::{
 };
 use std::{cell::Cell, sync::Arc};
 
+fn standalone_arm(back: &str, routing: &str) -> (Session, Value, String) {
+    let source = format!(
+        r#"(kicad_pcb (version 20260206)
+        (net 1 "joined")
+        (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "{back}") (at 10 0) (property "Reference" "R2")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "{back}") (net "joined")))
+        {routing})"#
+    );
+    let project = crate::kicad_import::board::import_standalone("Standalone", &source, &mut |_| None).unwrap().project;
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let board = view(&session);
+    let id = |reference: &str| board.footprints().find(|part| part.reference == reference).unwrap().id;
+    let args = json!({"board":board.target.board,"footprint":id("R1"),"expected_revision":session.revision(),"dry_run":true});
+    let other = id("R2");
+    (session, args, other)
+}
+
+#[test]
+fn unroute_part_keeps_board_local_via_and_far_track_but_removes_automatic_via() {
+    for assigned in [true, false] {
+        let net = if assigned { 1 } else { 0 };
+        let routing = format!(
+            r#"(segment (start 0 0) (end 5 0) (width 0.25) (layer "F.Cu") (net 1))
+            (via (at 5 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net {net}))
+            (segment (start 5 0) (end 10 0) (width 0.25) (layer "B.Cu") (net 1))"#
+        );
+        let (mut session, mut args, _) = standalone_arm("B.Cu", &routing);
+        let board = view(&session);
+        let via = &board.vias()[0];
+        assert!(via.net_assignment.is_none());
+        let via = via.id;
+        let near = board.tracks().iter().find(|track| track.start.x_nm == 0).unwrap().id;
+        let far = board.tracks().iter().find(|track| track.id != near).unwrap().id;
+        let member = board.project().board.local_nets.copper(near).unwrap();
+        assert_eq!(board.project().board.local_nets.copper(via), assigned.then_some(member));
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        let preview = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+        if assigned {
+            assert_eq!(preview["removed_by_net"], json!([{"net":member,"name":"joined","tracks":[near],"vias":[]}]));
+            assert_eq!(preview["kept_by_net"], json!([{"net":member,"name":"joined","tracks":[far],"vias":[via]}]));
+        } else {
+            let mut tracks = [near, far];
+            tracks.sort_unstable();
+            assert_eq!(preview["removed_by_net"], json!([{"net":member,"name":"joined","tracks":tracks,"vias":[via]}]));
+            assert_eq!(preview["kept_by_net"], json!([]));
+        }
+        args["dry_run"] = json!(false);
+        let applied = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+        assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+        let board = view(&session);
+        assert_eq!(board.project().board.local_nets.copper(via), assigned.then_some(member));
+        assert_eq!(board.tracks().iter().any(|track| track.id == far), assigned);
+        assert_eq!(board.vias().iter().any(|item| item.id == via), assigned);
+        session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+#[test]
+fn unroute_part_reports_lock_even_when_unlocked_via_survives_on_retained_pad() {
+    let routing = r#"(segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))
+        (via (at 9.2 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0))"#;
+    let (mut session, mut args, other) = standalone_arm("F.Cu", routing);
+    let track = view(&session).tracks()[0].id;
+    let via = view(&session).vias()[0].id;
+    let unlocked = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(unlocked["removed_by_net"][0]["tracks"], json!([track]));
+    assert_eq!(unlocked["kept_by_net"][0]["vias"], json!([via]));
+    session.apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"vias":[via],"locked":true,"expected_revision":session.revision()})).unwrap();
+    args["expected_revision"] = json!(session.revision());
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    for dry_run in [true, false] {
+        args["dry_run"] = json!(dry_run);
+        let report = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(report["removed_by_net"], json!([]));
+        assert_eq!(report["kept_by_net"][0]["tracks"], json!([track]));
+        assert_eq!(report["kept_by_net"][0]["vias"], json!([via]));
+        assert_eq!(
+            report["lock_blocked"],
+            json!([{
+                "net":unlocked["removed_by_net"][0]["net"], "name":"joined", "pads":["1"],
+                "locked_tracks":[], "locked_vias":[via], "connected_pads":[{"footprint":other,"pad":"1"}]
+            }])
+        );
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 struct TwoNets {
     session: Session,
     args: Value,

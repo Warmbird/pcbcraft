@@ -161,7 +161,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
         } else if node < via_start {
             false
         } else {
-            via(node).is_some_and(|via| via.net_assignment.is_some())
+            via(node).is_some_and(|via| via.net_assignment.is_some() || local.copper(via.id).is_some())
         }
     };
     let anchor = |node: usize| retained(node) || is_locked(node);
@@ -220,15 +220,15 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
             }
             push_copper(&mut removed_report, net, removed, &net_name, track, via);
         }
-        let mut has_lock = false;
+        let mut lock_count = 0;
         for &node in &island {
             yield_unit().await;
             if node >= pads && in_cut.get(node) != Some(&true) {
-                has_lock |= is_locked(node);
+                lock_count += usize::from(is_locked(node));
                 push_copper(&mut kept_report, net, node, &net_name, track, via);
             }
         }
-        if has_lock {
+        if lock_count > 0 {
             // Find surviving components of `island \ cut` that still touch a selected pad and a lock.
             let mut locked_comps = Vec::new();
             for &node in &island {
@@ -256,24 +256,25 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
             if !locked_comps.is_empty() {
                 // Compare against the cut with locks ignored so locks on shared trunks or
                 // multi-attachment detours are not blamed when they did not block detachment.
-                for &node in &island {
-                    yield_unit().await;
-                    if let Some(slot) = protected.get_mut(node) {
-                        *slot = false;
-                    }
-                    if let Some(slot) = parent.get_mut(node) {
-                        *slot = None;
-                    }
-                }
                 if reserve_paths(&contacts, &island, retained, &no_removals, &mut parent, &mut protected).await {
                     let mut unlocked_cut = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
+                    // A via can survive pruning through contact with a retained pad yet its lock
+                    // can change the junction test and prevent the pad-side track from being cut.
+                    let mut arm_locks = BTreeSet::new();
+                    for &node in &unlocked_cut {
+                        yield_unit().await;
+                        if is_locked(node) {
+                            arm_locks.insert(node);
+                        }
+                    }
                     prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut unlocked_cut).await;
                     for comp in locked_comps {
                         let mut comp_pads = BTreeSet::new();
                         let mut locked_tracks = BTreeSet::new();
                         let mut locked_vias = BTreeSet::new();
                         let mut connected_pads = BTreeSet::new();
-                        for member in comp {
+                        let mut rescued = Vec::new();
+                        for &member in &comp {
                             yield_unit().await;
                             if member < pads {
                                 if let Some(land) = lands.get(member) {
@@ -283,10 +284,37 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                                         connected_pads.insert(PadRef { footprint: land.key.0.clone(), pad: land.key.1.clone() });
                                     }
                                 }
+                            } else if arm_locks.contains(&member) && !unlocked_cut.contains(&member) {
+                                rescued.push(member);
                             } else if unlocked_cut.contains(&member) {
                                 if let Some(track) = track(member).filter(|track| track.locked) {
                                     locked_tracks.insert(track.id);
                                 } else if let Some(via) = via(member).filter(|via| via.locked) {
+                                    locked_vias.insert(via.id);
+                                }
+                            }
+                        }
+                        if !rescued.is_empty() {
+                            let detached = detached_pads(&contacts, &comp, pads, selected, &unlocked_cut).await;
+                            for node in rescued {
+                                yield_unit().await;
+                                if detached.is_empty() {
+                                    break;
+                                }
+                                // With competing locks, isolate this one so a harmless lock at a
+                                // shared junction isn't blamed for a different lock on the arm.
+                                if lock_count > 1 {
+                                    let keep = |item| retained(item) || item == node;
+                                    if !reserve_paths(&contacts, &island, keep, &no_removals, &mut parent, &mut protected).await {
+                                        continue;
+                                    }
+                                    let mut trial = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
+                                    prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut trial).await;
+                                    if detached_pads(&contacts, &detached, pads, selected, &trial).await.len() == detached.len() {
+                                        continue;
+                                    }
+                                }
+                                if let Some(via) = via(node) {
                                     locked_vias.insert(via.id);
                                 }
                             }
@@ -311,6 +339,34 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
     lock_blocked.sort();
     let context = (!removed_by_net.is_empty()).then_some(PartContext { lands, contacts, accepted, membership });
     Ok(Planned { removed_by_net, kept_by_net, lock_blocked, context })
+}
+
+/// A pad is detached only when none of its projected lands still touches routed copper.
+async fn detached_pads(
+    contacts: &Contacts,
+    nodes: &[usize],
+    pads: usize,
+    selected: impl Fn(usize) -> bool,
+    cut: &BTreeSet<usize>,
+) -> Vec<usize> {
+    let mut detached = Vec::new();
+    'pads: for &node in nodes {
+        yield_unit().await;
+        if !selected(node) {
+            continue;
+        }
+        for land in contacts.pad_nodes(node) {
+            yield_unit().await;
+            for neighbor in contacts.contacts(land, false).await {
+                yield_unit().await;
+                if neighbor >= pads && !cut.contains(&neighbor) {
+                    continue 'pads;
+                }
+            }
+        }
+        detached.push(node);
+    }
+    detached
 }
 
 fn push_copper<'a>(
@@ -383,7 +439,7 @@ async fn overlaps_pad(contacts: &Contacts, island: &[usize], pads: usize) -> boo
 /// Keep the union of stable shortest paths from the first retained contact to all
 /// others, as the pad-to-pad operation does. Returns false if a retained contact has
 /// no path to the root, so the caller leaves that island untouched. Scratch arrays
-/// are shared by board-wide node ID, but each call visits a disjoint island.
+/// use board-wide node IDs; reset just this island before each lock comparison.
 async fn reserve_paths(
     contacts: &Contacts,
     island: &[usize],
@@ -395,6 +451,12 @@ async fn reserve_paths(
     let mut anchors = Vec::new();
     for &node in island {
         yield_unit().await;
+        if let Some(slot) = protected.get_mut(node) {
+            *slot = false;
+        }
+        if let Some(slot) = parent.get_mut(node) {
+            *slot = None;
+        }
         if anchor(node) {
             anchors.push(node);
         }
