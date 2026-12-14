@@ -10679,7 +10679,8 @@ impl Session {
                 rules.and_then(|rules| rules.solder_mask),
             )
         };
-        if copper(&before.rules) == copper(&after.rules) {
+        let areas = |board: &board::Board| board.rules.as_ref().map(|rules| rules.rule_areas.clone()).unwrap_or_default();
+        if copper(&before.rules) == copper(&after.rules) && areas(before) == areas(after) {
             candidate.rules = before.rules.clone();
         }
         before.as_ref() != &candidate

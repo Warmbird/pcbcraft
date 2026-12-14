@@ -917,7 +917,7 @@ fn check_candidate(
     let clearance = limits.clearance_nm;
     let context = super::class_rules::NetRules::new(after, effective)?.map(|rules| rules.capture(after, &geometry)).transpose()?;
     let reach = context.as_ref().map_or(clearance, |context| context.max_clearance(clearance));
-    let reach = geometry.items.iter().map(|item| item.local_clearance_nm).fold(reach, i64::max);
+    let reach = geometry.local_clearance_floor(reach);
     let index_of = |items: &[super::clearance::Object]| items.iter().enumerate().map(|(i, item)| (item.name.clone(), i)).collect::<BTreeMap<_, _>>();
     let (after_index, before_index) = (index_of(geometry.items.as_slice()), index_of(source.items.as_slice()));
     let origins: BTreeMap<String, Vec<String>> =

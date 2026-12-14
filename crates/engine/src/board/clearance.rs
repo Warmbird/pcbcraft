@@ -687,7 +687,7 @@ pub(super) struct BoardGeometry {
     fill_unknown_nodes: Vec<bool>,
     tie_clearance: Arc<TieClearance>,
     tie_probe_source: bool,
-    areas: Vec<super::rule_area::RuleArea>,
+    pub(super) areas: Vec<super::rule_area::RuleArea>,
     index: OnceLock<Arc<index::Index>>,
 }
 
@@ -1378,8 +1378,8 @@ impl BoardGeometry {
         }
         budget
     }
-    /// Bound every pair search by the largest authored pad request or supplied class rule.
-    fn local_clearance_floor(&self, requested: i64) -> i64 {
+    /// Bound pair searches by pad requests, area minima and the supplied class rule.
+    pub(super) fn local_clearance_floor(&self, requested: i64) -> i64 {
         self.items.iter().map(|item| item.local_clearance_nm).chain(self.areas.iter().map(|area| area.clearance_nm)).fold(requested, i64::max)
     }
 

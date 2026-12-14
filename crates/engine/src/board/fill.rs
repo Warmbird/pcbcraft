@@ -365,7 +365,10 @@ fn zone_fill(
     canceled: Option<&AtomicBool>,
 ) -> Result<ZoneFill, String> {
     let ZoneSources { objects, footprint_keepouts } = *sources;
-    let rules = view.effective_rules().values;
+    let effective = view.effective_rules();
+    let rules = effective.values;
+    let areas = &effective.rule_areas;
+    let scoped = areas.iter().any(|area| area.layers.contains(&layer));
     let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
     let outline = zone_material(zone)?;
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
@@ -416,6 +419,11 @@ fn zone_fill(
         check_cancel(canceled)?;
         let polygon = zone_material(other)?;
         let pair_clearance = clearance.max(other.options.clearance_nm.unwrap_or(rules.clearance_nm) + CLEARANCE_RESERVE_NM);
+        // Equal-priority outlines reserve space symmetrically, before either fill is available.
+        let pair_clearance = match outline.bounds_nm().zip(polygon.bounds_nm()) {
+            Some((a, b)) if scoped => scoped_margin(areas, layer, a, b, pair_clearance),
+            _ => pair_clearance,
+        };
         cuts.push(Keepout::plane(keep_away(&polygon, pair_clearance)?));
     }
     check_cancel(canceled)?;
@@ -453,9 +461,8 @@ fn zone_fill(
         Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
     } else {
         let (cuts, spokes) = templates::thermal_cuts(&base, cuts, &thermals, memo, canceled)?;
-        // Only a removed island or the minimum-width trim can lower a count, and only they
-        // need the prepared pads.
-        let thermals = (zone.options.min_island_area_nm2 > 0 || zone.options.min_width_nm > 0).then_some(thermals);
+        // Scoped cuts, removed islands and width trimming can lower a spoke count.
+        let thermals = (scoped || zone.options.min_island_area_nm2 > 0 || zone.options.min_width_nm > 0).then_some(thermals);
         thermal_diagnostics = Some((thermal_pads, thermals, spokes));
         cuts
     };
@@ -463,7 +470,43 @@ fn zone_fill(
     let mut result = ZoneFill { id: zone.id, net: zone.net, layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
     // The minimum-width trim runs on this layer's material, so a multi-layer zone is trimmed on
     // each of its layers independently.
-    let (islands, narrow) = open_to_width(&material, zone.options.min_width_nm, canceled).map_err(|err| format!("apply minimum width: {err}"))?;
+    // Resolve against separate islands, not the bounding box of the entire zone. Cuts can
+    // split them again; diagnostics check the final retained bounds independently.
+    let mut islands = Vec::new();
+    let mut narrow = Vec::new();
+    for mut part in material.islands() {
+        check_cancel(canceled)?;
+        if scoped {
+            let stock = part.bounds_nm().ok_or("Unbounded zone island")?;
+            let mut extra = Vec::new();
+            for other in objects.iter().filter(|o| !o.object.mechanical && o.object.layers.contains(&layer) && o.net != Some(zone.net)) {
+                check_cancel(canceled)?;
+                let foreign = other.object.contour.bounds();
+                let base = clearance.max(other.clearance_nm + CLEARANCE_RESERVE_NM);
+                let margin = scoped_margin(areas, layer, stock, foreign, base);
+                if margin > base && near(stock, foreign, margin as f64 + cuts::BOUND_RESERVE_NM) {
+                    extra.push(Keepout::physical(&other.object.contour, margin, memo)?.region);
+                }
+            }
+            for other in fill.zones.iter().filter(|other| other.layer == layer && other.net != zone.net) {
+                for island in &other.islands {
+                    check_cancel(canceled)?;
+                    let foreign = island.region.bounds_nm().ok_or("Unbounded foreign island")?;
+                    let base = clearance.max(other.clearance_nm);
+                    let margin = scoped_margin(areas, layer, stock, foreign, base);
+                    if margin > base && near(stock, foreign, margin as f64 + cuts::BOUND_RESERVE_NM) {
+                        extra.push(keep_away(&island.region, margin)?);
+                    }
+                }
+            }
+            if !extra.is_empty() {
+                part = Cuts::new(extra).subtract_zone_clearances(part, canceled)?;
+            }
+        }
+        let (kept, removed) = open_to_width(&part, zone.options.min_width_nm, canceled).map_err(|err| format!("apply minimum width: {err}"))?;
+        islands.extend(kept);
+        narrow.extend(removed);
+    }
     result.dropped += narrow.len();
     result.removed.extend(narrow);
     let mut removed_pad_contacts = BTreeSet::new();
@@ -515,8 +558,8 @@ fn zone_fill(
         }
     }
     if let Some((pads, thermals, mut spokes)) = thermal_diagnostics {
-        // The minimum-width trim can narrow or remove any spoke, so recount every pad.
-        if zone.options.min_width_nm > 0 {
+        // Both operations can narrow or remove any spoke, so recount every pad.
+        if scoped || zone.options.min_width_nm > 0 {
             removed_pad_contacts.extend(pads.iter().copied());
         }
         if let Some(thermals) = thermals.filter(|_| !removed_pad_contacts.is_empty()) {
@@ -525,6 +568,11 @@ fn zone_fill(
         starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(spokes), fill);
     }
     Ok(result)
+}
+
+/// Cut margins include the numerical reserve; authored minima do not.
+fn scoped_margin(areas: &[super::rule_area::RuleArea], layer: Uuid, a: [f64; 4], b: [f64; 4], margin: i64) -> i64 {
+    super::rule_area::resolve(areas, margin - CLEARANCE_RESERVE_NM, (a, &[layer]), (b, &[layer])).clearance_nm + CLEARANCE_RESERVE_NM
 }
 
 /// How much smaller each retry of a degenerate opening in [`open_to_width`] makes the radius.
@@ -914,7 +962,8 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         // and edge inset, including the numerical reserve. Repeat the geometric checks only
         // where a request asks for more than the corresponding cuts guaranteed.
         let authored_rules = view.effective_rules().values;
-        let objects = if rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
+        let areas = &geometry.areas;
+        let objects = if !areas.is_empty() || rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
         let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
             .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
             .transpose()?;
@@ -936,16 +985,19 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                         items: Vec::new(),
                     });
                 }
+                let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
+                let required = |foreign| super::rule_area::resolve(areas, rules.clearance_nm, (bounds, &[zone.layer]), (foreign, &[zone.layer])).clearance_nm;
                 // Check in the same deterministic priority order used to build the cuts.
                 // Expanding the earlier plane also avoids offsetting a more complex low-priority
                 // island that was already carved around that plane.
                 for other in fill.zones.iter().skip(index + 1).filter(|other| other.net != zone.net && other.layer == zone.layer) {
-                    let guaranteed = zone.clearance_nm.max(other.clearance_nm);
-                    if rules.clearance_nm <= guaranteed - CLEARANCE_RESERVE_NM {
+                    let guaranteed = zone.clearance_nm.max(other.clearance_nm) - CLEARANCE_RESERVE_NM;
+                    if areas.is_empty() && rules.clearance_nm <= guaranteed {
                         continue;
                     }
                     for foreign in &other.islands {
-                        if tighter_zone_violation(&island.region, &foreign.region, rules.clearance_nm)? {
+                        let minimum = required(foreign.region.bounds_nm().ok_or("Retained island has no bounds.")?);
+                        if minimum > guaranteed && tighter_zone_violation(&island.region, &foreign.region, minimum)? {
                             problems.push(Problem {
                                 kind: ProblemKind::Clearance,
                                 zone: zone.id,
@@ -976,12 +1028,12 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                         items: Vec::new(),
                     });
                 }
-                let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
                 for other in objects.iter().filter(|o| o.net != Some(zone.net) && o.object.layers.contains(&zone.layer)) {
                     let guaranteed = other.clearance_nm.max(zone.clearance_nm - CLEARANCE_RESERVE_NM);
-                    if rules.clearance_nm > guaranteed
-                        && near(bounds, other.object.contour.bounds(), rules.clearance_nm as f64 + cuts::BOUND_RESERVE_NM)
-                        && intersects_copper(&island.region, &other.object.contour, rules.clearance_nm)
+                    let minimum = if other.object.mechanical { rules.clearance_nm } else { required(other.object.contour.bounds()) };
+                    if minimum > guaranteed
+                        && near(bounds, other.object.contour.bounds(), minimum as f64 + cuts::BOUND_RESERVE_NM)
+                        && intersects_copper(&island.region, &other.object.contour, minimum)
                             .map_err(|e| format!("Could not check clearance to {}: {e}", other.object.name))?
                     {
                         problems.push(Problem {

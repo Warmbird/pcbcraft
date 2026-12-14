@@ -81,7 +81,7 @@ pub(in crate::board) struct Regeneration {
     rules: Option<NetRules>,
     outline: Option<Outline>,
     clearance: i64,
-    /// Search margin: the greatest class rule, raised to every indexed authored pad clearance.
+    /// Search margin: the greatest class or area rule, raised to every indexed pad clearance.
     margin: i64,
     check_next: usize,
     probe: Option<Probe>,
@@ -96,6 +96,7 @@ impl Regeneration {
         let records = project.board.teardrops.len();
         let capacity = records.min(edit::MAX_INTENTS);
         let clearance = rules.as_ref().map_or(source.effective.values.clearance_nm, NetRules::max_clearance);
+        let margin = geometry.areas.iter().map(|area| area.clearance_nm).fold(clearance, i64::max);
         Self {
             project,
             source,
@@ -112,7 +113,7 @@ impl Regeneration {
             rules,
             outline: None,
             clearance,
-            margin: clearance,
+            margin,
             check_next: 0,
             probe: None,
             edge: None,
@@ -354,6 +355,17 @@ impl Regeneration {
                 let spacing = self.geometry.spacing_memberships(obstacle.source);
                 let required_nm =
                     self.rules.as_ref().map_or(probe.clearance, |rules| probe.clearance.max(rules.clearance(spacing))).max(item.local_clearance_nm);
+                let required_nm = if item.mechanical {
+                    required_nm
+                } else {
+                    crate::board::rule_area::resolve(
+                        &self.geometry.areas,
+                        required_nm,
+                        (probe.shape.bounds(), &[layer]),
+                        (obstacle.shape.bounds(), obstacle.layer),
+                    )
+                    .clearance_nm
+                };
                 let block = |rule| RuleBlock {
                     rule,
                     other_object: obstacle.added.map_or_else(|| item.name.clone(), |id| id.to_string()),

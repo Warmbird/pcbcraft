@@ -323,7 +323,8 @@ impl BoardView<'_> {
                 return;
             }
         };
-        // A clearance set on a pad is the designer's wish, not the fabricator's limit.
+        // Area and pad clearances are designer requests, not fabrication limits.
+        geometry.areas.clear();
         for item in &mut geometry.items {
             item.local_clearance_nm = 0;
         }

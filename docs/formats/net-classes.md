@@ -182,7 +182,7 @@ apply class-to-class entries yet; they still use each object's own clearance.
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
 
-The command API stays at version 1: `clearance_to` is optional, `class_pairs`
+The command API version is unchanged: `clearance_to` is optional, `class_pairs`
 is omitted when no entry applies, and the new removal refusal applies only to
 references created by `clearance_to`.
 
