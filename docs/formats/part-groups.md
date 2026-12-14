@@ -148,10 +148,14 @@ same undo step. Relocating retained child sheets keeps their existing identities
 and memberships. Incoming fragments carrying part groups are refused rather
 than silently transferring or dropping project-owned intent.
 
+[Part spacing](../pcb/board-rules.md#part-spacing) uses group IDs as part
+classes. Remove the corresponding matrix rows before removing a referenced
+group, even if no members remain.
+
 ## Not yet covered
 
 Membership is explicit only. Pattern membership by part parameter or sheet,
-removal with rebinding of members to another group, bulk assignment and rule
-scopes that consume part groups are later work on the same catalog and
+removal with rebinding of members to another group and bulk assignment
+are later work on the same catalog and
 commands. The shared parameter checks for UUID and UUID-set parameters still
 word their refusals with "class"; wording them per catalog is a later change.

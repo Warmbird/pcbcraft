@@ -426,7 +426,8 @@ ID through shared headless/live MCP commands, with a project-wide catalog,
 explicit membership, protected removal, undo and save/reopen. Dense membership
 uses compact native storage without reducing the supported set of 4,096 part
 instances in 256 groups. Copy/Cut leave groups project-owned; pasted independent
-parts start ungrouped. Rules that consume groups are later work.
+parts start ungrouped. [Part spacing](../pcb/board-rules.md#part-spacing) sets
+same-side and opposite-side minimum gaps per group pair for DRC and `pcb.check_design`.
 
 The boardless PCB workspace explains setup, footprint updates and routing, with
 explicit Create board and Open schematic actions. Create board opens a disposable

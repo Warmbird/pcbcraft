@@ -87,6 +87,31 @@ the least, and remove a narrower dam, which joins the openings and invites solde
 The rule does not change mask expansion or gang openings; that stays a design decision.
 Copper slivers in zone fill are covered by the zone's minimum width.
 
+## Part spacing
+
+Use [part groups](../formats/part-groups.md) as classes. In `pcb.set_rules`,
+pass `part_spacing` alongside the complete `rules` values. For example, replace
+the two UUIDs below with IDs from `part_groups.inspect`:
+
+```json
+{"part_spacing":[{"class_a":"f6246dcf-29aa-4c39-954e-abca29e04168","class_b":"4954a54a-fc72-4fa8-b76b-b273f6fbe480","same_side_nm":2000000,"opposite_side_nm":500000}]}
+```
+
+Each unordered pair has one row. The two IDs may be equal. Both limits are
+required, in integer nanometres from 0 to 987300000. Zero disables that face
+combination. Omit `part_spacing` to keep it, pass `[]` to clear it, or reset
+all defaults with `rules: null`. A referenced group cannot be removed.
+
+DRC and `pcb.check_design` measure the shortest planar gap between transformed
+courtyards, using conservative bounds for unsupported graphics. With no
+courtyard, they use the bounding box of pad copper, or the placement origin
+if there are no pads. Overlap counts as zero. Two front or two back placements
+use the same-side limit; a front/back pair uses the opposite-side limit.
+Unmatched pairs have no minimum. For multiple matching rows the largest
+applicable limit wins. A gap strictly below it gives one `part_spacing` finding
+naming both parts and showing the gap and limit (for example, `1.5 of 2 mm`).
+The report includes the checked matrix. This is independent of courtyard overlap.
+
 ## Resolution and commands
 
 Each property resolves from an authored board default when present, otherwise
@@ -163,6 +188,10 @@ that only read earlier formats report a newer board file. An empty, null or out-
 `solder_mask` is refused on load. A board that leaves it unset keeps its format and exact
 bytes, and clearing it restores them. A board that also has a
 [matching-group path member](../formats/matching-groups.md) saves as format 89.
+
+A nonempty `part_spacing` array is stored in the rule record under
+[board format 92](../formats/native-project-storage.md#part-spacing). An empty
+matrix is omitted and does not raise the board format.
 
 An unchanged canonical board without authored rules round-trips byte-for-byte
 through the codec. Clearing authored rules rewrites the board document and can

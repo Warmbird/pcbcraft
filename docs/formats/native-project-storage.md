@@ -682,7 +682,7 @@ entries, driving relations, unconnected-island area limits,
 requires at least one grouped via. Format 87 also accepts the member, without
 requiring it, when a dimension stores a slanted edge, and so does
 [format 88](#solder-mask-rules) and [format 89](#matching-group-path-members),
-[format 90](#dimension-follow-setting) and [format 91](#code-drawings). Every other header,
+[format 90](#dimension-follow-setting), [format 91](#code-drawings) and [format 92](#part-spacing). Every other header,
 including formats 80, 82, 83, 84 and 85, refuses the member, so a release whose
 newest board format is 85 or lower reports a grouped board as saved by a newer
 release. Boards without a
@@ -700,7 +700,7 @@ Boards whose rules set a [minimum solder mask sliver](../pcb/board-rules.md) use
 accepts every format 87 record, each optional, slanted relation witnesses, via
 stitch groups and drawing arcs included, and requires the rule.
 [Format 89](#matching-group-path-members), [format 90](#dimension-follow-setting) and
-[format 91](#code-drawings) also accept the rule. The writer selects those formats first when their features are present.
+[format 91](#code-drawings), as well as [format 92](#part-spacing), also accept the rule. The writer selects those formats first when their features are present.
 Builds whose newest board format is 87 or lower
 report such a board as saved by a newer release. Boards without the rule keep their
 format and bytes, and clearing it returns the board to the format its other records
@@ -711,7 +711,7 @@ need.
 Boards with a [matching group](#matching-groups) that lists a `path` member use
 `pcbcraft-board/89`. It accepts every format 88 record, each optional, solder mask
 rules, slanted relation witnesses, via stitch groups and drawing arcs included, and
-requires a path member. [Format 90](#dimension-follow-setting) and [format 91](#code-drawings) also accept path members. Every earlier header
+requires a path member. [Format 90](#dimension-follow-setting), [format 91](#code-drawings) and [format 92](#part-spacing) also accept path members. Every earlier header
 refuses them. Path members take precedence over the earlier formats. Builds
 whose newest board format is 88 or lower report such a board as saved by a newer
 release. Groups of nets alone keep their format and bytes, and removing the last path
@@ -723,12 +723,20 @@ A board set to [Keep layout](../pcb/placement-dimensions.md#keep-layout) stores
 `"dimension_follow": "keep_layout"` and uses `pcbcraft-board/90`. Format 90 accepts every
 format 89 record, each optional (the solder mask rule, slanted relation witnesses, via stitch
 groups and drawing arcs included), and requires the field. The field has no other value: Least
-movement, the default, is never stored, and every other header but [format 91](#code-drawings) refuses the field. The writer
-checks for this setting right after codes, so it takes precedence over the format any other record
-selects.
+movement, the default, is never stored, and only [format 91](#code-drawings) and [format 92](#part-spacing) also accept the field. The writer
+checks for this setting after part spacing and codes.
 Builds whose newest board format is 89 or lower report such a board as saved by a newer
 release. Boards with Least movement keep their format and bytes, and returning to it returns
 the board to the format its other records need.
+
+### Part spacing
+
+A board with a nonempty [part spacing matrix](../pcb/board-rules.md#part-spacing)
+uses `pcbcraft-board/92`. This format requires `rules.part_spacing` with at
+least one row, accepts all earlier format 91 features as optional, and takes
+precedence over code drawings. Both class IDs in each row must resolve to
+project part groups. Earlier headers refuse a nonempty matrix. Clearing it
+restores the format selected by the remaining board data.
 
 ### Code drawings
 
@@ -737,8 +745,8 @@ centre of the code, no stroke, fill, arcs or text, and a `code` record with `sym
 `content`, the `error_correction` level and `module_nm`, the side of one square. `rotation_deg`
 (90, 180 or 270, counterclockwise after mirroring), `mirrored` and `inverted` are saved only when
 set. The printed squares are derived and never saved. Format 91 accepts every format 90 record, each
-optional, Keep layout, path members and solder mask rules included, and requires a code. Every other header refuses one. The
-writer checks for a code first. Builds whose newest board format is 90 or lower report such a board
+optional, Keep layout, path members and solder mask rules included, and requires a code. Every earlier header refuses one. The
+writer checks for a code after part spacing. Builds whose newest board format is 90 or lower report such a board
 as saved by a newer release, and removing the last code returns the board to the format its other
 records need.
 
@@ -1036,7 +1044,7 @@ lineage included), and
 adds segments on slanted edges: both ends differ in x and in y. It is written
 only when a stored witness is slanted, in any row state, and it requires one.
 [Format 88](#solder-mask-rules) and [format 89](#matching-group-path-members),
-[format 90](#dimension-follow-setting) and [format 91](#code-drawings) accept slanted witnesses without requiring one.
+[format 90](#dimension-follow-setting), [format 91](#code-drawings) and [format 92](#part-spacing) accept slanted witnesses without requiring one.
 Every other header refuses a slanted witness. A board whose dimensions use only
 axis edges keeps its earlier header and bytes.
 
