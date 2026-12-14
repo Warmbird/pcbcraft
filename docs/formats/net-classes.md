@@ -212,8 +212,8 @@ parameters, generated numbers, part groups, profiles, pairs, locks and authored
 electrical intent.
 Board-owned bindings use the [current instance format](native-project-storage.md#board-instance-records).
 The nonempty `net_classes` record is stored in `project.json`, with definitions
-sorted by UUID and one definition per line. Its format is `pcbcraft-net-classes/1`,
-or `pcbcraft-net-classes/6` when at least one class has a `clearance_to` entry.
+sorted by UUID and one definition per line. Its default format is `pcbcraft-net-classes/1`.
+Any `clearance_to` entry selects `pcbcraft-net-classes/6`, even with thermal settings.
 Readers that know only format 1 refuse format 6 rather than drop the entries,
 and a catalog whose format does not match its entries is refused.
 The catalog extends the existing folder/occurrence vocabulary
@@ -223,13 +223,10 @@ Older project headers reject class records; formats 20/21 reject missing, null,
 empty or invalid catalogs. The historical single-document encoder refuses to
 discard classes.
 
-Thermal settings are versioned by the project header and the catalog's own. While at
-least one class has them, the project is written as `pcbcraft-project/75` and its
-catalog as `pcbcraft-net-classes/2`; otherwise the project keeps its earlier header and
-`pcbcraft-net-classes/1`, so projects without them keep their bytes. Format 2 requires a class with thermal settings and format 1 refuses them,
-so each catalog has one encoding. Project/75 likewise requires the settings and other
-project formats refuse them. An older build reports that the project was saved by a
-newer version.
+Thermal settings require a compatible project header (`pcbcraft-project/75` or
+one of its successors that supports them). Without pair entries they select
+`pcbcraft-net-classes/2`. Format 2 requires a class with thermal settings and
+format 1 refuses them. Each catalog therefore has one encoding.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit
 adopts current folder/occurrence metadata atomically when needed; Undo restores

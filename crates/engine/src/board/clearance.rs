@@ -497,8 +497,7 @@ impl ClearanceQuery {
         decisions.sort_by_key(|d| (d.first, d.second));
         Results { authority: self.authority.clone(), decisions, probe_rules: None }
     }
-    /// Use independent object requirements for the narrow phase, retaining baseline behavior
-    /// without constructing class metadata when the snapshot has no physical assignments.
+
     /// Explain a captured copper pair by object index, including the winning area's ID and name.
     pub fn explain_clearance(&self, left: usize, right: usize) -> Option<super::rule_area::Explanation<'_>> {
         let a = self.objects().get(left)?;
@@ -510,6 +509,8 @@ impl ClearanceQuery {
         Some(self.geometry.resolve_area(&a.contour, &a.layers, b, base))
     }
 
+    /// Use independent object requirements for the narrow phase, retaining baseline behavior
+    /// without constructing class metadata when the snapshot has no physical assignments.
     fn pair_clearance(&self, left: usize, right: usize) -> i64 {
         self.authority
             .class_rules
