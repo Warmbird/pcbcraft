@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 std::thread_local! {
     static RESERVE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RESERVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Unroute copper leading from the pads of one placed footprint on an explicit board.
@@ -279,12 +280,26 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                         if detached.is_empty() {
                             continue;
                         }
+                        // Every lock touching a blocked pad is independently sufficient. Strip
+                        // these together, then check the remaining anchors as a group: a via
+                        // on the pad must not mask a pair of locks on opposite arms.
+                        let mut blockers = BTreeSet::new();
                         for &node in &detached {
                             yield_unit().await;
                             if let Some(land) = lands.get(node) {
                                 comp_pads.insert(land.key.1.clone());
                             }
+                            for land in contacts.pad_nodes(node) {
+                                yield_unit().await;
+                                for neighbor in contacts.contacts(land, false).await {
+                                    yield_unit().await;
+                                    if arm_locks.contains(&neighbor) {
+                                        blockers.insert(neighbor);
+                                    }
+                                }
+                            }
                         }
+                        let mut remaining = BTreeSet::new();
                         for &member in &comp {
                             yield_unit().await;
                             if let Some(land) = lands.get(member)
@@ -292,52 +307,52 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                             {
                                 connected_pads.insert(PadRef { footprint: land.key.0.clone(), pad: land.key.1.clone() });
                             }
-                            if !arm_locks.contains(&member) {
-                                continue;
+                            if arm_locks.contains(&member) && !blockers.contains(&member) {
+                                remaining.insert(member);
                             }
-                            // A lock can be sufficient alone, necessary in the full set, or
-                            // part of a redundant combination (e.g. any two of three arms).
-                            let mut trial_count = async |alone: bool, ignored: &BTreeSet<usize>| {
-                                let keep = |item| retained(item) || (is_locked(item) && (!alone || item == member) && !ignored.contains(&item));
-                                if !reserve_paths(&contacts, &island, keep, &no_removals, &mut parent, &mut protected).await {
-                                    return None;
-                                }
-                                let mut trial = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
-                                prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut trial).await;
-                                Some(detached_pads(&contacts, &detached, pads, selected, &trial).await.len())
-                            };
-                            let mut ignored = BTreeSet::new();
-                            let mut blocks = lock_count == 1 || trial_count(true, &ignored).await.is_some_and(|n| n < detached.len());
-                            if !blocks {
-                                ignored.insert(member);
-                                blocks = trial_count(false, &ignored).await.is_some_and(|n| n > 0);
-                                ignored.remove(&member);
+                        }
+                        let mut blocks = async |locks: &BTreeSet<usize>| {
+                            let keep = |item| retained(item) || locks.contains(&item);
+                            if !reserve_paths(&contacts, &island, keep, &no_removals, &mut parent, &mut protected).await {
+                                return false;
                             }
-                            if !blocks && lock_count > 2 {
-                                // Thin the other locks while preserving the full obstruction.
-                                // Only blame this member if dropping it from that same set
-                                // actually frees a pad. No exponential subset enumeration.
-                                for &other in &arm_locks {
-                                    yield_unit().await;
-                                    if other == member {
-                                        continue;
-                                    }
-                                    ignored.insert(other);
-                                    if trial_count(false, &ignored).await != Some(0) {
-                                        ignored.remove(&other);
-                                    }
-                                }
-                                if !ignored.is_empty() {
-                                    ignored.insert(member);
-                                    blocks = trial_count(false, &ignored).await.is_some_and(|n| n > 0);
+                            let mut trial = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
+                            prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut trial).await;
+                            detached_pads(&contacts, &detached, pads, selected, &trial).await.len() < detached.len()
+                        };
+                        if !remaining.is_empty() && blocks(&remaining).await {
+                            // Grow a set known to allow full detachment. Each rejected addition
+                            // has a concrete witness: the same set detached without it. Then
+                            // start with the rejected locks to expose the opposite endpoints of
+                            // joint blockers (including redundant stars). At most two linear
+                            // passes; an entire harmless chain costs only the group probe.
+                            let mut free = BTreeSet::new();
+                            let mut rejected = BTreeSet::new();
+                            for &item in &remaining {
+                                yield_unit().await;
+                                free.insert(item);
+                                if blocks(&free).await {
+                                    free.remove(&item);
+                                    rejected.insert(item);
+                                    blockers.insert(item);
                                 }
                             }
-                            if blocks {
-                                if let Some(track) = track(member) {
-                                    locked_tracks.insert(track.id);
-                                } else if let Some(via) = via(member) {
-                                    locked_vias.insert(via.id);
+                            let mut alternate = BTreeSet::new();
+                            for &item in rejected.iter().chain(&free) {
+                                yield_unit().await;
+                                alternate.insert(item);
+                                if blocks(&alternate).await {
+                                    alternate.remove(&item);
+                                    blockers.insert(item);
                                 }
+                            }
+                        }
+                        for member in blockers {
+                            yield_unit().await;
+                            if let Some(track) = track(member) {
+                                locked_tracks.insert(track.id);
+                            } else if let Some(via) = via(member) {
+                                locked_vias.insert(via.id);
                             }
                         }
                         // The real versus unlocked cut proves blockage independently of
@@ -463,6 +478,8 @@ async fn reserve_paths(
     parent: &mut [Option<usize>],
     protected: &mut [bool],
 ) -> bool {
+    #[cfg(test)]
+    RESERVE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let mut anchors = Vec::new();
     for &node in island {
         yield_unit().await;

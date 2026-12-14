@@ -131,6 +131,85 @@ fn unroute_part_reports_redundant_pairs_of_locked_star_arms() {
 }
 
 #[test]
+fn unroute_part_reports_independent_via_and_joint_outer_locks() {
+    let routing = r#"
+        (segment (start 0 0) (end 0 -5) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 -5) (end 0 -10) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 0) (end 0 5) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 5) (end 0 10) (width 0.25) (layer "F.Cu") (net 1))"#;
+    for mask in 0..8 {
+        let (mut session, mut args, _) = standalone_arm("F.Cu", routing, &[0]);
+        let board = view(&session);
+        let outer = |y| board.tracks().iter().find(|t| t.start.y_nm == y).unwrap().id;
+        let mut tracks = Vec::new();
+        if mask & 1 != 0 {
+            tracks.push(outer(-5_000_000));
+        }
+        if mask & 2 != 0 {
+            tracks.push(outer(5_000_000));
+        }
+        tracks.sort_unstable();
+        let vias: Vec<_> = (mask & 4 != 0).then_some(board.vias()[0].id).into_iter().collect();
+        let net = board.project().board.local_nets.copper(outer(5_000_000)).unwrap();
+        if mask != 0 {
+            let lock = json!({"board":args["board"],"tracks":tracks,"vias":vias,"locked":true,"expected_revision":session.revision()});
+            session.apply(SET_COPPER_LOCKED, &lock).unwrap();
+        }
+        args["expected_revision"] = json!(session.revision());
+        if tracks.len() < 2 {
+            tracks.clear();
+        }
+        for dry_run in [true, false] {
+            args["dry_run"] = json!(dry_run);
+            let report = session.execute(UNROUTE_PART, &args).unwrap();
+            if tracks.is_empty() && vias.is_empty() {
+                assert_eq!(report["lock_blocked"], json!([]));
+                assert_eq!(report["removed_by_net"][0]["vias"].as_array().unwrap().len(), 1);
+            } else {
+                assert_eq!(
+                    report["lock_blocked"],
+                    json!([{"net":net,"name":"joined","pads":["1"],"locked_tracks":tracks,"locked_vias":vias,"connected_pads":[]}])
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unroute_part_locked_end_chain_needs_only_one_residual_probe() {
+    use std::fmt::Write;
+    let mut routing = String::new();
+    let mut start = 0;
+    for i in 0..1024 {
+        let end = 1000 + 150 * i;
+        let (a, b) = (f64::from(start) / 1000.0, f64::from(end) / 1000.0);
+        writeln!(routing, r#"(segment (start 0 {a}) (end 0 {b}) (width 0.05) (layer "F.Cu") (net 1))"#).unwrap();
+        start = end;
+    }
+    let (mut session, mut args, _) = standalone_arm("F.Cu", &routing, &[]);
+    let board = view(&session);
+    let first = board.tracks().iter().find(|t| t.start.y_nm == 0).unwrap().id;
+    let tracks: Vec<_> = board.tracks().iter().map(|t| t.id).collect();
+    assert_eq!(tracks.len(), 1024);
+    let lock = json!({"board":args["board"],"tracks":tracks,"locked":true,"expected_revision":session.revision()});
+    session.apply(SET_COPPER_LOCKED, &lock).unwrap();
+    args["expected_revision"] = json!(session.revision());
+    RESERVE_CALLS.with(|count| count.set(0));
+    let mut job = session.prepare_copper_edit(UNROUTE_PART, &args).unwrap();
+    loop {
+        let before = RESERVE_CHECKS.with(Cell::get);
+        let done = job.step(1);
+        assert!(RESERVE_CHECKS.with(Cell::get) - before <= 1);
+        assert!(RESERVE_CALLS.with(Cell::get) <= 3);
+        if done {
+            break;
+        }
+    }
+    let (_, report) = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
+    assert_eq!(report.unwrap()["lock_blocked"][0]["locked_tracks"], json!([first]));
+}
+
+#[test]
 fn unroute_part_excludes_harmless_far_lock_and_unchanged_trunk_pad() {
     for blocked in [false, true] {
         // Pad 1 stays on the trunk. Pad 2 detaches at the end of the locked stub.
