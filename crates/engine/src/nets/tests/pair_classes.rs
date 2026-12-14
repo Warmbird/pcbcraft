@@ -1174,6 +1174,62 @@ fn pair_cross_source_neck_contradiction_exposes_conflict() {
     assert_eq!(outside["effective_gap_nm"]["conflict"], false);
 }
 
+fn resolve_neck_against_widths(widths: &[i64], neck: i64, floor: Option<i64>) -> Value {
+    let (mut session, pair) = fixture(false);
+    for (index, width) in widths.iter().enumerate() {
+        apply(
+            &mut session,
+            SET_PAIR_CLASS,
+            json!({"class":Uuid::from_u128(index as u128 + 1),"name":format!("Width {index}"),"priority":1,"pairs":[pair],"width_nm":width}),
+        );
+    }
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({"class":Uuid::from_u128(10),"name":"Neck","priority":1,"pairs":[pair],"neck_width_nm":neck,"neck_max_length_nm":500_000}),
+    );
+    let catalog = session.project().unwrap().net_classes();
+    let ctx =
+        PairResolutionContext { board_min_width_nm: floor, board_rule: Some(Uuid::from_u128(20)), from_endpoint_nm: Some(0), ..Default::default() };
+    resolve_dimensions(&catalog.pair_classes.iter().collect::<Vec<_>>(), catalog, &ctx)
+}
+
+#[test]
+fn neck_conflict_reports_only_constraining_width_sources() {
+    let tied = resolve_neck_against_widths(&[250_000, 150_000, 175_000], 200_000, None);
+    let neck = &tied["neck_width_nm"];
+    assert_eq!(neck["conflict"], true);
+    assert_eq!(neck["opinions"].as_array().unwrap().len(), 3);
+    assert_eq!(neck["opinions"][1]["rule"], json!(Uuid::from_u128(2)));
+    assert_eq!(neck["opinions"][2]["rule"], json!(Uuid::from_u128(3)));
+    assert_eq!(tied["effective_width_nm"]["opinions"][3]["rule"], json!(Uuid::from_u128(10)));
+
+    let clamped = resolve_neck_against_widths(&[100_000], 200_000, Some(150_000));
+    let neck = &clamped["neck_width_nm"];
+    assert_eq!(neck["conflict"], true);
+    assert_eq!(neck["opinions"][1]["source"], "board_minimum");
+    assert_eq!(neck["opinions"][1]["rule"], json!(Uuid::from_u128(20)));
+    assert_eq!(clamped["effective_width_nm"]["value_nm"], 150_000);
+}
+
+#[test]
+fn preference_ties_respect_board_floor_before_neck_comparison() {
+    let mixed = resolve_neck_against_widths(&[100_000, 250_000], 150_000, Some(150_000));
+    assert_eq!(mixed["width_nm"]["value_nm"], Value::Null);
+    assert_eq!(mixed["width_nm"]["conflict"], true);
+    assert_eq!(mixed["neck_width_nm"]["conflict"], false);
+    assert_eq!(mixed["effective_width_nm"]["value_nm"], 150_000);
+
+    let below = resolve_neck_against_widths(&[100_000, 120_000], 150_000, Some(150_000));
+    let width = &below["width_nm"];
+    assert_eq!(width["value_nm"], 150_000);
+    assert_eq!(width["source"], "board_minimum");
+    assert_eq!(width["rule"], json!(Uuid::from_u128(20)));
+    assert_eq!(width["conflict"], true);
+    assert_eq!(width["opinions"].as_array().unwrap().len(), 3);
+    assert_eq!(below["neck_width_nm"]["conflict"], false);
+}
+
 /// Pair width and neck width resolve as routing preferences: equal-priority ties stay
 /// unresolved (`value_nm: null`, `conflict: true`) instead of picking the larger value.
 #[test]

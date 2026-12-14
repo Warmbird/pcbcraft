@@ -417,7 +417,7 @@ pub(crate) struct PairResolutionContext {
 /// Resolve one field by source, explicit priority, semantics and stable rule identity.
 /// Hard limits tighten (minimums never undercut the board floor); preferences follow precedence
 /// and leave equal-precedence disagreements unresolved instead of treating larger values as stricter.
-/// Also returns the effective lower bound of winning-level opinions for cross-source neck checks.
+/// Also returns the legal winning-level contributions for cross-source neck checks.
 #[allow(clippy::too_many_arguments)]
 fn resolve_dimension(
     classes: &[&PairClass],
@@ -428,7 +428,7 @@ fn resolve_dimension(
     kind: DimensionKind,
     hard_floor: Option<i64>,
     verification: &'static str,
-) -> (Value, Option<i64>) {
+) -> (Value, Vec<Contribution>) {
     let mut rows = Vec::new();
     let mut add = |value: Option<i64>, level, priority, class, rule, revision, source| {
         if let Some(value) = value {
@@ -453,15 +453,20 @@ fn resolve_dimension(
         DimensionKind::Maximum => (row.level, Reverse(row.priority), row.value, row.rule),
         DimensionKind::Preference => (row.level, Reverse(row.priority), 0, row.rule),
     });
-    let Some(winner) = rows.first().cloned() else { return (Value::Null, None) };
-    let level_conflict = rows.iter().skip(1).any(|row| row.level == winner.level && row.priority == winner.priority && row.value != winner.value);
-    if kind == DimensionKind::Preference && level_conflict {
-        let winning_min = rows.iter().filter(|row| row.level == winner.level && row.priority == winner.priority).map(|row| row.value).min();
-        if let Some(floor) = hard_floor
-            && winning_min.is_some_and(|v| v < floor)
-            && !rows.iter().any(|row| row.source == "board_minimum" && row.value == floor)
-        {
-            rows.push(Contribution::board_minimum(floor, ctx.board_rule));
+    let Some(winner) = rows.first().cloned() else { return (Value::Null, Vec::new()) };
+    let winning = &rows[..rows.partition_point(|row| row.level == winner.level && row.priority == winner.priority)];
+    let level_conflict = winning.iter().any(|row| row.value != winner.value);
+    // A disagreement entirely below the floor has only one legal outcome. Fall through
+    // to the ordinary clamp in that case, retaining every authored opinion in the report.
+    if kind == DimensionKind::Preference && level_conflict && winning.iter().any(|row| hard_floor.is_none_or(|floor| row.value >= floor)) {
+        let mut bounds = winning.to_vec();
+        if let Some(floor) = hard_floor {
+            bounds.retain(|row| row.value >= floor);
+            if bounds.len() < winning.len() {
+                let minimum = Contribution::board_minimum(floor, ctx.board_rule);
+                bounds.push(minimum.clone());
+                rows.push(minimum);
+            }
         }
         return (
             json!({
@@ -474,7 +479,7 @@ fn resolve_dimension(
                 "verification": verification,
                 "opinions": rows.iter().map(Contribution::report).collect::<Vec<_>>(),
             }),
-            winning_min,
+            bounds,
         );
     }
     let mut conflict = level_conflict;
@@ -491,7 +496,6 @@ fn resolve_dimension(
         }
         effective = floor_row;
     }
-    let bound = Some(effective.value);
     (
         json!({
             "value_nm": effective.value,
@@ -503,7 +507,7 @@ fn resolve_dimension(
             "verification": verification,
             "opinions": rows.iter().map(Contribution::report).collect::<Vec<_>>(),
         }),
-        bound,
+        vec![effective],
     )
 }
 
@@ -518,12 +522,13 @@ fn push_unique_opinion(dimension: &mut Value, opinion: &Value) {
 
 /// Detect cross-source contradictions where resolved neck exceeds the resolved ordinary dimension
 /// and return the effective dimension for the requested distance from an endpoint.
-fn reconcile_neck(neck: &mut Value, ordinary: &Value, ordinary_bound: Option<i64>, in_neck: bool) -> Value {
-    let contradicts = neck["value_nm"].as_i64().zip(ordinary_bound).is_some_and(|(neck_value, ordinary_value)| neck_value > ordinary_value);
-    if contradicts {
-        neck["conflict"] = json!(true);
-        if let Some(ordinary_opinion) = ordinary["opinions"].as_array().and_then(|ops| ops.first()) {
-            push_unique_opinion(neck, ordinary_opinion);
+fn reconcile_neck(neck: &mut Value, neck_bounds: &[Contribution], ordinary: &Value, ordinary_bounds: &[Contribution], in_neck: bool) -> Value {
+    let mut contradicts = false;
+    if let Some(value) = neck["value_nm"].as_i64() {
+        for bound in ordinary_bounds.iter().filter(|row| row.value < value) {
+            contradicts = true;
+            neck["conflict"] = json!(true);
+            push_unique_opinion(neck, &bound.report());
         }
     }
     if !in_neck || neck.is_null() {
@@ -532,8 +537,8 @@ fn reconcile_neck(neck: &mut Value, ordinary: &Value, ordinary_bound: Option<i64
     if contradicts {
         let mut effective = ordinary.clone();
         effective["conflict"] = json!(true);
-        if let Some(neck_opinion) = neck["opinions"].as_array().and_then(|ops| ops.first()) {
-            push_unique_opinion(&mut effective, neck_opinion);
+        for bound in neck_bounds {
+            push_unique_opinion(&mut effective, &bound.report());
         }
         return effective;
     }
@@ -556,13 +561,14 @@ pub(crate) fn resolve_dimensions(classes: &[&PairClass], catalog: &Catalog, ctx:
         width_floor,
         "unverified",
     );
-    let (mut neck_gap, _) = resolve_dimension(classes, catalog, ctx, |row| row.neck_gap_nm, None, DimensionKind::Minimum, gap_floor, "unsupported");
-    let (mut neck_width, _) =
+    let (mut neck_gap, neck_gap_bounds) =
+        resolve_dimension(classes, catalog, ctx, |row| row.neck_gap_nm, None, DimensionKind::Minimum, gap_floor, "unsupported");
+    let (mut neck_width, neck_width_bounds) =
         resolve_dimension(classes, catalog, ctx, |row| row.neck_width_nm, None, DimensionKind::Preference, width_floor, "unsupported");
     let (neck_length, _) = resolve_dimension(classes, catalog, ctx, |row| row.neck_max_length_nm, None, DimensionKind::Maximum, None, "unsupported");
     let in_neck = ctx.from_endpoint_nm.zip(neck_length["value_nm"].as_i64()).is_some_and(|(distance, limit)| distance <= limit);
-    let effective_gap = reconcile_neck(&mut neck_gap, &gap, gap_bound, in_neck);
-    let effective_width = reconcile_neck(&mut neck_width, &width, width_bound, in_neck);
+    let effective_gap = reconcile_neck(&mut neck_gap, &neck_gap_bounds, &gap, &gap_bound, in_neck);
+    let effective_width = reconcile_neck(&mut neck_width, &neck_width_bounds, &width, &width_bound, in_neck);
     json!({
         "gap_nm": gap,
         "width_nm": width,
