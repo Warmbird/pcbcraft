@@ -194,15 +194,15 @@ discard classes.
 
 Thermal settings and differential pair classes are versioned by the project header
 and the catalog's own. While a nonempty `pair_classes` list is present, the project
-is written as `pcbcraft-project/76` and its catalog as `pcbcraft-net-classes/5`,
+is written as `pcbcraft-project/79` and its catalog as `pcbcraft-net-classes/5`,
 which also accepts optional class thermal settings (unreleased catalog formats 3 and
-4 are not readable). Without pair classes, while at least one net class has thermal
+4 are not readable). Without pair classes, page references or alternate parts, while at least one net class has thermal
 settings, the project is written as `pcbcraft-project/75` and its catalog as
 `pcbcraft-net-classes/2`; otherwise the project keeps its earlier header and
 `pcbcraft-net-classes/1`, so projects without them keep their bytes. Format 5
 requires pair classes, format 2 requires a class with thermal settings (without pair
 classes), and format 1 refuses both, so each catalog has one encoding. Project/75
-requires thermal settings, project/76 accepts them alongside required pair classes,
+requires thermal settings, projects /76 and /78 allow them, project/79 accepts them alongside required pair classes,
 and other project formats refuse them. An older build reports that the project was
 saved by a newer version.
 

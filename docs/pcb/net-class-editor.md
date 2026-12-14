@@ -162,3 +162,4 @@ all its pairs. A class is authored intent, not a routing change; the
 each winning value, its source, contributing rule IDs and revisions, competing
 values, conflicts, the pair's review state, and evaluation status (`unverified`
 or `unsupported`).
+MCP can route a saved pair’s tracks with [`pcb.route_pair`](route-planning.md#differential-pairs).

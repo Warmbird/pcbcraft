@@ -91,7 +91,7 @@ they do not change layer connectivity, pair identity or routing.
 ## Differential pair classes
 
 A nonempty `net_classes.pair_classes` array uses `pcbcraft-net-classes/5` in
-`pcbcraft-project/76`. It may accompany an empty ordinary `definitions` array,
+`pcbcraft-project/79`. It may accompany an empty ordinary `definitions` array,
 as well as optional class thermal settings and optional saved Simulation setups
 (`"simulation_setup": true` with `simulation.json`).
 Each pair class carries a non-nil UUID `id` and a positive `revision` that starts

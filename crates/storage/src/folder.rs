@@ -192,7 +192,7 @@ pub(super) fn load_legacy(root: &Path) -> Result<Documents, String> {
     let file = match fs::symlink_metadata(&lock_path) {
         Ok(metadata) if metadata.is_file() => {
             let file = File::open(&lock_path).map_err(error)?;
-            file.try_lock_shared().map_err(|e| format!("Could not lock conversion source: {e}"))?;
+            crate::try_lock_shared(&file).map_err(|e| format!("Could not lock conversion source: {e}"))?;
             Some(file)
         }
         Ok(_) => return Err("Save lock is not a regular file.".to_owned()),
@@ -219,7 +219,7 @@ fn probe_preview_lock(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
             let file = File::open(path).map_err(error)?;
-            file.try_lock_shared().map_err(|e| format!("Could not lock preview: {e}"))?;
+            crate::try_lock_shared(&file).map_err(|e| format!("Could not lock preview: {e}"))?;
             file.unlock().map_err(error)?;
             Ok(true)
         }
@@ -688,7 +688,7 @@ fn lock(root: &Path, allow_read_only: bool) -> Result<FolderLock, String> {
             require_no_journal(root)?;
             return match File::open(&path) {
                 Ok(file) => {
-                    file.try_lock_shared().map_err(|e| format!("Could not lock project folder: {e}"))?;
+                    crate::try_lock_shared(&file).map_err(|e| format!("Could not lock project folder: {e}"))?;
                     Ok(FolderLock { file: Some(file), can_recover: false })
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(FolderLock { file: None, can_recover: false }),
@@ -697,7 +697,7 @@ fn lock(root: &Path, allow_read_only: bool) -> Result<FolderLock, String> {
         }
         Err(e) => return Err(error(e)),
     };
-    file.try_lock().map_err(|e| format!("Could not lock project folder: {e}"))?;
+    crate::try_lock(&file).map_err(|e| format!("Could not lock project folder: {e}"))?;
     Ok(FolderLock { file: Some(file), can_recover: true })
 }
 
@@ -879,7 +879,7 @@ mod tests {
         assert!(!root.exists());
     }
 
-    /// A pair-class project (project/76) owns `variants/` only while it lists variants. Without
+    /// A pair-class project (project/79) owns `variants/` only while it lists variants. Without
     /// them, a user file there is left alone; the first variant refuses a conflicting file, and
     /// once saved the variants reopen, preview, refuse a stray document and count for Trash.
     #[test]
@@ -894,7 +894,7 @@ mod tests {
             .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
             .unwrap();
         let classes = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/76"));
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/79"));
         save(&root, None, &classes, &mut |_| Ok(())).unwrap();
 
         let id = "00000000-0000-0000-0000-000000000084";
@@ -908,7 +908,7 @@ mod tests {
 
         session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/76"));
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/79"));
         let listed = format!("variants/{id}.json");
         assert!(authored.contains_key(&listed));
         let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
@@ -938,9 +938,9 @@ mod tests {
         assert_eq!(load(&recycled).unwrap(), authored);
     }
 
-    /// A pair-class project (project/76) without Simulation setups leaves an unmanaged
+    /// A pair-class project (project/79) without Simulation setups leaves an unmanaged
     /// `simulation.json` untouched; saving the first setup sets `simulation_setup: true` and
-    /// refuses to overwrite it, and once saved project/76 owns, reloads, previews and recycles
+    /// refuses to overwrite it, and once saved project/79 owns, reloads, previews and recycles
     /// `simulation.json`.
     #[test]
     fn pair_class_project_owns_simulation_setup_only_when_declared() {
@@ -957,7 +957,7 @@ mod tests {
             .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
             .unwrap();
         let classes = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/76"));
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/79"));
         save(&root, None, &classes, &mut |_| Ok(())).unwrap();
 
         let unmanaged = root.join(SIMULATION_SETUP_PATH);
@@ -969,7 +969,7 @@ mod tests {
         let sheet = session.project().unwrap().sheet_target().id();
         session.apply(SET_SETUP, &json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":session.revision()})).unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/76"));
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/79"));
         assert!(authored.contains_key(SIMULATION_SETUP_PATH));
         let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
         assert!(refusal.contains(SIMULATION_SETUP_PATH), "{refusal}");
