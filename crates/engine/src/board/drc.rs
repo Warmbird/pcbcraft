@@ -315,6 +315,9 @@ pub struct Report {
     /// Saved limits on how long nets may run side by side; omitted when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parallel_runs: Vec<super::rules::ParallelRun>,
+    /// Scoped clearance minimums in force for this check.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rule_areas: Vec<super::rule_area::RuleArea>,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -418,6 +421,7 @@ impl Findings {
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
             parallel_runs: effective.parallel_runs,
+            rule_areas: effective.rule_areas,
             sources: effective.sources,
             class_rules,
             violations: listed.into_iter().map(|(_, violation)| violation).collect(),

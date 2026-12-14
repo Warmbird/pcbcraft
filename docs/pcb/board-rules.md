@@ -180,9 +180,38 @@ ordinary edits do not reset that choice. Rule edits invalidate unfinished route
 authority, prepared clearance results and previous DRC reports through the
 existing session revision. They do not claim to implement background checking.
 
+## Board rule areas
+
+Use `pcb.set_rules` with `rule_areas` to replace the board's named copper
+clearance minimums. Omit the parameter to keep them or send `[]` to clear them.
+Removing the board defaults removes the areas too. For example, one entry is:
+
+```json
+{
+  "id": "bc2f8269-ccf1-46ff-a370-2371cbb91974",
+  "name": "Isolation",
+  "outline": {"min": {"x_nm": 0, "y_nm": 0}, "max": {"x_nm": 8000000, "y_nm": 4000000}},
+  "layers": ["d8a631bd-97f9-4f67-aa49-490277112d5d"],
+  "containment": "entire",
+  "clearance_nm": 500000
+}
+```
+
+Choose a distinct non-nil area UUID and use copper layer UUIDs from this board.
+Up to 64 areas can be saved. Both copper objects must share a selected layer.
+`entire` requires both objects' bounds to fit within the rectangle; `center`
+checks their bounding-box centers instead. Points on the boundary count.
+An area can raise, never lower, the pair minimum. For overlapping areas the
+largest minimum wins, then the lowest UUID. A tie with the existing minimum
+keeps that existing source. `ClearanceQuery::explain_clearance` takes two
+indices from the same query's `objects()` and returns the effective nanometres
+and the supplying area (including name and ID), or no area if none raised it.
+These are not footprint keepouts or placement groups.
+
 ## Storage
 
-An authored board-default record has `format: "pcbcraft-rules/1"`, an independent
+An authored board-default record has `format: "pcbcraft-rules/1"` (or
+`pcbcraft-rules/2` when `rule_areas` is nonempty), an independent
 UUID `id`, and the typed `values` object. It lives in `board.json` under board
 format 19 or later. Zone outlines require at least 20, a placement origin 21,
 assembly profile adoptions 22, and copper roles, base copper, copper thickness

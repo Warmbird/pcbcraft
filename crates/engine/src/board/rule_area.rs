@@ -26,12 +26,7 @@ pub struct Explanation<'a> {
 }
 
 /// Resolve the strongest applicable minimum. Equal area values use the lowest stable ID.
-pub(super) fn resolve<'a>(
-    areas: &'a [RuleArea],
-    base: i64,
-    a: ([f64; 4], &[Uuid]),
-    b: ([f64; 4], &[Uuid]),
-) -> Explanation<'a> {
+pub(super) fn resolve<'a>(areas: &'a [RuleArea], base: i64, a: ([f64; 4], &[Uuid]), b: ([f64; 4], &[Uuid])) -> Explanation<'a> {
     let area = areas
         .iter()
         .filter(|area| {
@@ -98,4 +93,36 @@ pub(crate) fn schema() -> Value {
             "containment":{"enum":["center","entire"]},"clearance_nm":{"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}
         }
     }})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schematic::Point;
+
+    /// Closed boundaries, overlap tie-breaking and movement use the same geometry as DRC.
+    #[test]
+    fn board_rule_area_overlap_and_translation() {
+        let min = Point { x_nm: 0, y_nm: 0 };
+        let max = Point { x_nm: 10, y_nm: 10 };
+        let outline = Outline::rectangle(min, max).unwrap();
+        assert!(Outline::rectangle(max, min).is_err());
+        assert!(outline.translated(Point { x_nm: i64::MAX, y_nm: 0 }).is_err());
+        let layer = Uuid::from_u128(1);
+        let area = |id| RuleArea {
+            id: Uuid::from_u128(id),
+            name: format!("Area {id}"),
+            layers: vec![layer],
+            outline,
+            containment: Containment::Entire,
+            clearance_nm: 300_000,
+        };
+        let mut areas = [area(3), area(2)];
+        let object = ([0., 0., 10., 10.], &[layer][..]);
+        assert_eq!(resolve(&areas, 0, object, object).area, Some(&areas[1]));
+        assert!(resolve(&areas, 300_000, object, object).area.is_none());
+        areas[1].outline = outline.translated(max).unwrap();
+        assert_eq!(resolve(&areas, 0, object, object).area, Some(&areas[0]));
+        assert!(validate(&[area(2), area(2)]).is_err());
+    }
 }

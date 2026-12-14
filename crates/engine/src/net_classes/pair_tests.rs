@@ -68,6 +68,19 @@ fn mains_and_selv(session: &mut Session) -> (Uuid, Uuid) {
     (mains, selv)
 }
 
+/// Updating one optional setting must preserve the other, including across format changes.
+#[test]
+fn thermal_and_pair_entries_round_trip_together() {
+    let mut session = schematic();
+    let (mains, _) = mains_and_selv(&mut session);
+    edit(&mut session, UPDATE, json!({"class":mains,"name":"Mains","rules":{},"thermal":{"connection":"solid"}})).unwrap();
+    assert_eq!(session.project().unwrap().net_classes().format, PAIR_FORMAT);
+    round_trip(&session);
+    edit(&mut session, UPDATE, json!({"class":mains,"name":"Mains","rules":{},"clearance_to":{}})).unwrap();
+    assert_eq!(session.project().unwrap().net_classes().format, THERMAL_FORMAT);
+    round_trip(&session);
+}
+
 /// The named pair resolves to 6 mm in either order; each class alone and with itself is unchanged.
 #[test]
 fn class_to_class_clearance_tightens_only_the_named_pair() {

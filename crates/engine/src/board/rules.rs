@@ -407,6 +407,9 @@ pub struct Effective {
     /// Limits on how long nets may run side by side; omitted when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parallel_runs: Vec<ParallelRun>,
+    /// Scoped minima retained for inspection and snapshot comparisons.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rule_areas: Vec<super::rule_area::RuleArea>,
     /// One explicit source for each typed property, keyed by its stable schema field name. An
     /// unset hole-spacing or solder-mask rule has no source.
     pub sources: BTreeMap<String, Source>,
@@ -428,7 +431,8 @@ impl<'a> BoardView<'a> {
         let sources =
             LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).chain(set_mask).map(|name| ((*name).into(), source.clone())).collect();
         let parallel_runs = self.authored_rules().map_or_else(Vec::new, |s| s.parallel_runs.clone());
-        Effective { values, hole_spacing, solder_mask, parallel_runs, sources }
+        let rule_areas = self.authored_rules().map_or_else(Vec::new, |s| s.rule_areas.clone());
+        Effective { values, hole_spacing, solder_mask, parallel_runs, rule_areas, sources }
     }
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only

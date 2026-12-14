@@ -37,9 +37,8 @@ impl Outline {
 
     /// Test an object's bounds, including points exactly on the outline.
     pub fn contains(self, [x0, y0, x1, y1]: [f64; 4], mode: Containment) -> bool {
-        let inside = |x: f64, y: f64| {
-            x >= self.min.x_nm as f64 && x <= self.max.x_nm as f64 && y >= self.min.y_nm as f64 && y <= self.max.y_nm as f64
-        };
+        let inside =
+            |x: f64, y: f64| x >= self.min.x_nm as f64 && x <= self.max.x_nm as f64 && y >= self.min.y_nm as f64 && y <= self.max.y_nm as f64;
         match mode {
             Containment::Center => inside(x0.midpoint(x1), y0.midpoint(y1)),
             Containment::Entire => inside(x0, y0) && inside(x1, y1),
