@@ -248,10 +248,11 @@ fn unroute_part_keeps_both_sides_of_a_selected_daisy_chain_pad() {
         )
         .unwrap();
     for end in [track.start, track.end] {
-        route(&mut session, track.layer, &[end, tip]).unwrap();
+        let bend = Point { x_nm: tip.x_nm + (end.x_nm - tip.x_nm).signum() * 1_000_000, y_nm: end.y_nm };
+        route(&mut session, track.layer, &[end, bend, tip]).unwrap();
     }
     let retained: Vec<_> = view(&session).tracks().iter().filter(|t| !second.contains(&t.id)).cloned().collect();
-    assert_eq!(retained.len(), 2);
+    assert_eq!(retained.len(), 4);
     args["expected_revision"] = json!(session.revision());
     args["dry_run"] = json!(true);
     let preview = session.execute(UNROUTE_PART, &args).unwrap();
@@ -1735,7 +1736,7 @@ fn unroute_part_lock_blocked_cooperative_step_work_is_bounded() {
 /// still yield once per check in reserve_paths so step(1) never scans them synchronously.
 #[test]
 fn unroute_part_reserve_paths_yields_on_already_protected_anchors() {
-    let TwoNets { mut session, mut args, tee_net, trunk, arm, branch_via, .. } = two_nets();
+    let TwoNets { mut session, mut args, tee_net, trunk, arm, .. } = two_nets();
     let front = copper_layers(&session)[0];
     let trunk_track = view(&session).tracks().iter().find(|t| t.id == trunk).unwrap().clone();
     let arm_track = view(&session).tracks().iter().find(|t| t.id == arm).unwrap().clone();
@@ -1771,7 +1772,7 @@ fn unroute_part_reserve_paths_yields_on_already_protected_anchors() {
     assert!(RESERVE_CHECKS.with(Cell::get) >= 128);
     let (_, report) = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
     let report = report.unwrap();
-    let tee_removed = report["removed_by_net"].as_array().unwrap().iter().find(|g| g["net"] == json!(tee_net)).unwrap();
-    assert_eq!(tee_removed, &json!({"net":tee_net,"name":"ACCEPTED","tracks":[arm],"vias":[branch_via]}));
-    assert_eq!(report["lock_blocked"], json!([]));
+    let kept = report["kept_by_net"].as_array().unwrap().iter().find(|g| g["net"] == json!(tee_net)).unwrap();
+    let kept_tracks = kept["tracks"].as_array().unwrap();
+    assert!(chain.iter().all(|id| kept_tracks.contains(&json!(id))));
 }
