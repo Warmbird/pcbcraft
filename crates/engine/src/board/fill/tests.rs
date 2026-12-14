@@ -930,6 +930,38 @@ fn stricter_diagnostics_detect_foreign_zone_island_clearance() {
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), native);
 }
 
+#[test]
+fn board_rule_area_checks_and_repours_foreign_islands_and_tracks() {
+    let mut s = fixture(Connection::Solid, 0);
+    let (front, back) = (copper_layers(&s)[0], copper_layers(&s)[1]);
+    let board = view(&s).target.board;
+    let net = view(&s).zones()[0].net;
+    let geometry = BoardGeometry::new(view(&s));
+    let other = obstacles(view(&s), &geometry).unwrap().into_iter().find(|o| o.pad && o.net.is_some() && o.net != Some(net)).unwrap();
+    let target = view(&s).net_class_target_for_copper(&other.object.name).unwrap().unwrap();
+    let p = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+    let points = [p(8, 5), p(16, 5), p(16, 15), p(8, 15)];
+    let options = Options { priority: 1, connection: Connection::Solid, clearance_nm: Some(250_000), ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"target":target,"layer":front,"points":points,"options":options,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::ADD_TRACKS, &json!({"layer":front,"width_nm":200_000,"points":[p(10,20),p(15,20)],"expected_revision":s.revision()})).unwrap();
+    let original = compute(view(&s)).unwrap();
+    for layer in [back, front] {
+        let area = json!({"id":Uuid::from_u128(42),"name":"Pour","layers":[layer],"containment":"entire",
+            "outline":{"min":p(-6,-6),"max":p(26,36)},"clearance_nm":500_000});
+        let rules = super::super::rules::Values::default();
+        s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"rule_areas":[area],"expected_revision":s.revision()})).unwrap();
+        let v = view(&s);
+        let geometry = BoardGeometry::new(v);
+        let problems = diagnostics_for_fill(v, &geometry, rules, &original);
+        assert_eq!(problems.iter().any(|p| p.message.contains("another zone's clearance")), layer == front, "{problems:?}");
+        assert_eq!(problems.iter().any(|p| p.message.contains("another net's clearance")), layer == front, "{problems:?}");
+        let fresh = compute(v).unwrap();
+        assert!(fresh.zones.iter().all(|zone| !zone.islands.is_empty()));
+        let checked = diagnostics_for_fill(v, &geometry, rules, &fresh);
+        assert!(!checked.iter().any(|p| matches!(p.kind, ProblemKind::Clearance | ProblemKind::Unavailable)), "{checked:?}");
+    }
+}
+
 /// Main's synthetic via membership stays electrically and physically valid through pours,
 /// native material-report format 25 and isolated fill transport.
 #[test]

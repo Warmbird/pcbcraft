@@ -88,9 +88,21 @@ fn board_rule_area_changes_clearance_and_explains_the_winner() {
         let report = s.check_design(&json!({})).unwrap();
         report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "clearance").count()
     };
+    let capability = |s: &Session, spacing: i64| {
+        let profile = super::capability::profile(&json!({
+            "format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":Uuid::from_u128(7),"revision":1,"name":"Standard",
+            "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},"units":{"length":"nm","ratio":"1"},
+            "constraints":{"copper":{"min_copper_spacing_nm":spacing}}
+        }))
+        .unwrap();
+        view(s).check_capability(&profile).findings.len()
+    };
     let before = count(&s);
+    let profile_before = capability(&s, 150_000);
     set(&mut s, &area);
     assert_eq!(count(&s), before + 1);
+    assert_eq!(capability(&s, 150_000), profile_before);
+    assert!(capability(&s, 300_000) > profile_before);
     findings(&s);
     let query = s.clearance_query_with_rules(view(&s).target, &json!({})).unwrap();
     let pairs = query.pairs();

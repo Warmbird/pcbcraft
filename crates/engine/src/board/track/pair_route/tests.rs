@@ -123,6 +123,29 @@ fn route(s: &mut Session, mut params: Value) -> Result<Value, String> {
     s.execute(ROUTE_PAIR, &params).map_err(|error| error.to_string())
 }
 
+#[test]
+fn board_rule_area_checks_the_two_new_tracks_together() {
+    let mut f = fixture();
+    let board = view(&f.s).target.board;
+    let mut req = request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)]);
+    req["gap_nm"] = json!(250_000);
+    for x in [15, 19] {
+        let area = json!({"id":Uuid::from_u128(42),"name":"Pair","layers":[f.layer],"containment":"center",
+            "outline":{"min":p((x-1)*MM,5*MM),"max":p((x+1)*MM,7*MM)},"clearance_nm":300_000});
+        apply(&mut f.s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[area]}));
+        for dry_run in [true, false] {
+            req["dry_run"] = json!(dry_run);
+            let result = route(&mut f.s, req.clone());
+            if x == 15 {
+                let error = result.unwrap_err();
+                assert!(error.contains("300000 nm clearance between them"), "{error}");
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+}
+
 /// A member's track vertices from the report.
 fn points(report: &Value, member: &str) -> Vec<Point> {
     serde_json::from_value(report["route_pair"][member]["points"].clone()).unwrap()

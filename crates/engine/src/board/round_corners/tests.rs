@@ -293,6 +293,21 @@ fn arc_breaking_clearance_is_refused_and_a_smaller_radius_fits() {
     assert_eq!(arcs(&s).len(), 1);
 }
 
+/// The via is beyond the arc's bounds plus ordinary spacing, but inside the area search radius.
+#[test]
+fn board_rule_area_reaches_beyond_arc_bounds() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let ids = add(&mut s, layer, &[p(-60., -20.), p(-50., -30.), p(-40., -20.)]);
+    via(&mut s, p(-50., -26.3), None);
+    let board = view(&s).target.board;
+    let area = json!({"id":Uuid::from_u128(42),"name":"Arc","layers":[layer],"containment":"center",
+        "outline":{"min":p(-55.,-31.),"max":p(-45.,-25.)},"clearance_nm":2*MM});
+    run(&mut s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[area]})).unwrap();
+    let message = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks":ids,"radius_nm":4*MM})), "corner_clearance");
+    assert!(message.contains("2000000 nm"), "{message}");
+}
+
 /// The route-length report counts the new arc exactly: the net total changes by the arc's length
 /// minus the two tangent lengths it replaced.
 #[test]

@@ -986,7 +986,8 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                     });
                 }
                 let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
-                let required = |foreign| super::rule_area::resolve(areas, rules.clearance_nm, (bounds, &[zone.layer]), (foreign, &[zone.layer])).clearance_nm;
+                let required =
+                    |foreign| super::rule_area::resolve(areas, rules.clearance_nm, (bounds, &[zone.layer]), (foreign, &[zone.layer])).clearance_nm;
                 // Check in the same deterministic priority order used to build the cuts.
                 // Expanding the earlier plane also avoids offsetting a more complex low-priority
                 // island that was already carved around that plane.

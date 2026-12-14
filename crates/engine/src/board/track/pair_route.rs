@@ -233,7 +233,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     for a in &positive_copper {
         for b in &negative_copper {
             let gap = a.gap(b);
-            let between = crate::board::rule_area::resolve(&query.geometry().areas, between, (a.bounds(), &[layer]), (b.bounds(), &[layer])).clearance_nm;
+            let between =
+                crate::board::rule_area::resolve(&query.geometry().areas, between, (a.bounds(), &[layer]), (b.bounds(), &[layer])).clearance_nm;
             if gap + 1e-3 < between as f64 {
                 let at = a.gap_midpoint(b);
                 let how = if gap <= 0. { "touch".to_owned() } else { format!("come {gap:.0} nm apart") };

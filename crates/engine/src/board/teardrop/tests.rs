@@ -308,6 +308,39 @@ mod regeneration {
         }
     }
 
+    #[test]
+    fn board_rule_area_blocks_the_same_taper_on_add_and_regeneration() {
+        for retain in [false, true] {
+            let (mut session, intent) = checked_site();
+            let board = intent.board.board;
+            let layer = intent.derive(view(&session)).unwrap().layer;
+            let area = json!({"id":uuid::Uuid::from_u128(42),"name":"Taper","layers":[layer],"containment":"center",
+                "outline":{"min":point(-1_000_000,19_000_000),"max":point(1_000_000,21_000_000)},"clearance_nm":60_000});
+            let rules = view(&session).effective_rules().values;
+            let set =
+                |s: &mut Session| s.apply(SET_RULES, &json!({"board":board,"rules":rules,"rule_areas":[area],"expected_revision":s.revision()}));
+            assert!(set(&mut session).is_err());
+            session.apply("edit.undo", &Value::Null).unwrap();
+            set(&mut session).unwrap();
+            let add = |s: &mut Session| {
+                s.apply(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[Record::from(intent)],"remove":[]}}))
+            };
+            if retain {
+                add(&mut session).unwrap();
+            }
+            let y = if retain { 19_700_000 } else { 19_770_000 };
+            session.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":[point(260_000,y),point(260_000,y-50_000)],"expected_revision":session.revision()})).unwrap();
+            let result = if retain {
+                let obstacle = view(&session).tracks().iter().find(|track| track.start == point(260_000, y)).unwrap().id;
+                session.apply(MOVE_TRACKS, &json!({"tracks":[obstacle],"dx_nm":0,"dy_nm":70_000,"expected_revision":session.revision()}))
+            } else {
+                add(&mut session)
+            };
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("CopperClearance"), "{error}");
+        }
+    }
+
     /// A new obstacle can hit the taper's clearance without hitting the underlying via or
     /// track. The rule block leaves both the authored snapshot and its history untouched.
     #[test]
