@@ -93,6 +93,44 @@ fn unroute_part_reports_lock_even_when_unlocked_via_survives_on_retained_pad() {
 }
 
 #[test]
+fn unroute_part_reports_redundant_pairs_of_locked_star_arms() {
+    // The selected pad is at the origin; the other same-net pad at (10, 0) is isolated.
+    let routing = r#"
+        (segment (start 0 0) (end -5 0) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start -5 0) (end -10 0) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 0) (end 0 -5) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 -5) (end 0 -10) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 0) (end 0 5) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 5) (end 0 10) (width 0.25) (layer "F.Cu") (net 1))"#;
+    for count in 1..=3 {
+        let (mut session, mut args, _) = standalone_arm("F.Cu", routing, &[]);
+        let board = view(&session);
+        let mut locks: Vec<_> = board.tracks().iter().filter(|t| t.start.x_nm != 0 || t.start.y_nm != 0).map(|t| t.id).collect();
+        assert_eq!(locks.len(), 3);
+        locks.truncate(count);
+        locks.sort_unstable();
+        let net = board.project().board.local_nets.copper(locks[0]).unwrap();
+        let lock = json!({"board":args["board"],"tracks":locks,"locked":true,"expected_revision":session.revision()});
+        session.apply(SET_COPPER_LOCKED, &lock).unwrap();
+        args["expected_revision"] = json!(session.revision());
+        for dry_run in [true, false] {
+            args["dry_run"] = json!(dry_run);
+            let report = session.execute(UNROUTE_PART, &args).unwrap();
+            if count == 1 {
+                assert_eq!(report["lock_blocked"], json!([]));
+                assert_eq!(report["kept_by_net"][0]["tracks"], json!(locks));
+                assert_eq!(report["removed_by_net"][0]["tracks"].as_array().unwrap().len(), 5);
+            } else {
+                assert_eq!(
+                    report["lock_blocked"],
+                    json!([{"net":net,"name":"joined","pads":["1"],"locked_tracks":locks,"locked_vias":[],"connected_pads":[]}])
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn unroute_part_excludes_harmless_far_lock_and_unchanged_trunk_pad() {
     for blocked in [false, true] {
         // Pad 1 stays on the trunk. Pad 2 detaches at the end of the locked stub.
@@ -119,7 +157,11 @@ fn unroute_part_excludes_harmless_far_lock_and_unchanged_trunk_pad() {
         let mut session = Session::default();
         session.open_snapshot(project);
         let board = view(&session);
-        let footprint = board.footprints().find(|part| part.reference == "U1").unwrap().id;
+        let id = |reference: &str| board.footprints().find(|part| part.reference == reference).unwrap().id;
+        let footprint = id("U1");
+        let mut connected = [id("U1"), id("R1"), id("R2")];
+        connected.sort_unstable();
+        let connected = connected.map(|id| json!({"footprint":id,"pad":"1"}));
         let track = |x| board.tracks().iter().find(|track| track.start.x_nm == x).unwrap().id;
         let mut locks = vec![track(20_400_000)];
         let blocking = blocked.then(|| track(20_000_000));
@@ -141,6 +183,7 @@ fn unroute_part_excludes_harmless_far_lock_and_unchanged_trunk_pad() {
                 let groups = report["lock_blocked"].as_array().unwrap();
                 assert_eq!(groups.len(), 1);
                 assert_eq!(groups[0]["pads"], json!(["3"]));
+                assert_eq!(groups[0]["connected_pads"], json!(connected));
                 assert_eq!(groups[0]["locked_tracks"], json!([arm]));
                 assert_eq!(groups[0]["locked_vias"], json!([]));
             } else {

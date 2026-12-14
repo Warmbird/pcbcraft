@@ -287,28 +287,50 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                         }
                         for &member in &comp {
                             yield_unit().await;
-                            if let Some(land) = lands.get(member).filter(|_| !selected(member)) {
+                            if let Some(land) = lands.get(member)
+                                && (land.key.0 != footprint || !comp_pads.contains(&land.key.1))
+                            {
                                 connected_pads.insert(PadRef { footprint: land.key.0.clone(), pad: land.key.1.clone() });
                             }
                             if !arm_locks.contains(&member) {
                                 continue;
                             }
-                            // A lock may block by itself, or only together with another anchor.
-                            // Check both directions before blaming a lock on a different arm.
-                            let mut blocks = lock_count == 1;
-                            for alone in [true, false] {
-                                yield_unit().await;
-                                if blocks {
-                                    break;
-                                }
-                                let keep = |item| retained(item) || (is_locked(item) && (item == member) == alone);
+                            // A lock can be sufficient alone, necessary in the full set, or
+                            // part of a redundant combination (e.g. any two of three arms).
+                            let mut trial_count = async |alone: bool, ignored: &BTreeSet<usize>| {
+                                let keep = |item| retained(item) || (is_locked(item) && (!alone || item == member) && !ignored.contains(&item));
                                 if !reserve_paths(&contacts, &island, keep, &no_removals, &mut parent, &mut protected).await {
-                                    continue;
+                                    return None;
                                 }
                                 let mut trial = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
                                 prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut trial).await;
-                                let count = detached_pads(&contacts, &detached, pads, selected, &trial).await.len();
-                                blocks = if alone { count < detached.len() } else { count > 0 };
+                                Some(detached_pads(&contacts, &detached, pads, selected, &trial).await.len())
+                            };
+                            let mut ignored = BTreeSet::new();
+                            let mut blocks = lock_count == 1 || trial_count(true, &ignored).await.is_some_and(|n| n < detached.len());
+                            if !blocks {
+                                ignored.insert(member);
+                                blocks = trial_count(false, &ignored).await.is_some_and(|n| n > 0);
+                                ignored.remove(&member);
+                            }
+                            if !blocks && lock_count > 2 {
+                                // Thin the other locks while preserving the full obstruction.
+                                // Only blame this member if dropping it from that same set
+                                // actually frees a pad. No exponential subset enumeration.
+                                for &other in &arm_locks {
+                                    yield_unit().await;
+                                    if other == member {
+                                        continue;
+                                    }
+                                    ignored.insert(other);
+                                    if trial_count(false, &ignored).await != Some(0) {
+                                        ignored.remove(&other);
+                                    }
+                                }
+                                if !ignored.is_empty() {
+                                    ignored.insert(member);
+                                    blocks = trial_count(false, &ignored).await.is_some_and(|n| n > 0);
+                                }
                             }
                             if blocks {
                                 if let Some(track) = track(member) {
@@ -318,16 +340,16 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                                 }
                             }
                         }
-                        if !locked_tracks.is_empty() || !locked_vias.is_empty() {
-                            lock_blocked.push(LockBlocked {
-                                net,
-                                name: net_name(net),
-                                pads: collect_set(comp_pads).await,
-                                locked_tracks: collect_set(locked_tracks).await,
-                                locked_vias: collect_set(locked_vias).await,
-                                connected_pads: collect_set(connected_pads).await,
-                            });
-                        }
+                        // The real versus unlocked cut proves blockage independently of
+                        // whether a particular lock could be isolated as a witness.
+                        lock_blocked.push(LockBlocked {
+                            net,
+                            name: net_name(net),
+                            pads: collect_set(comp_pads).await,
+                            locked_tracks: collect_set(locked_tracks).await,
+                            locked_vias: collect_set(locked_vias).await,
+                            connected_pads: collect_set(connected_pads).await,
+                        });
                     }
                 }
             }
