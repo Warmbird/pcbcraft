@@ -252,6 +252,8 @@ pub enum Kind {
     OutsideBoard,
     EdgeClearance,
     CourtyardOverlap,
+    /// Projected part gap below the applicable class-pair and board-face minimum.
+    PartSpacing,
     /// Authored legend infringes a solder-mask opening on the same face.
     SilkscreenClearance,
     /// A mask opening could not be resolved or measured.
@@ -808,9 +810,12 @@ impl BoardView<'_> {
         Self::check_outline(&self.outline_edges(), items, rules, class_rules.as_ref(), &mut found);
         self.check_courtyards(keepouts.as_ref().ok(), &mut found);
         let mut silk = silkscreen::Capture::new(self);
+        let mut parts = part_spacing::Check::default();
         for footprint in self.footprints() {
             silk.footprint(self, &footprint);
+            parts.capture(self, &footprint, &effective.part_spacing);
         }
+        while !parts.step(4096, &effective.part_spacing, &mut found) {}
         let mut silk = silk.finish(self, &mut found);
         while !silk.step(4096, &mut found) {}
         let mut slivers = mask::SliverCheck::new(silk.into_openings(), &effective.solder_mask);
@@ -1783,6 +1788,7 @@ mod mask_tests;
 mod courtyard;
 mod holes;
 mod mask;
+mod part_spacing;
 pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.

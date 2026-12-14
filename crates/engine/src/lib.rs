@@ -450,6 +450,7 @@ enum ParamKind {
     BoardRules,
     HoleSpacing,
     SolderMask,
+    PartSpacing,
     PlacementOrigin,
     TestPointTarget,
     PlacedPadProperties,
@@ -833,6 +834,7 @@ impl ParamKind {
             Self::BoardRules => board::rules::schema(),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::SolderMask => board::rules::solder_mask_schema(),
+            Self::PartSpacing => board::rules::part_spacing_schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -1603,6 +1605,8 @@ impl ParamKind {
                 Ok(())
             }
             Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
+            Self::PartSpacing => serde_json::from_value::<Vec<board::rules::PartSpacing>>(value.clone())
+                .ok().filter(|rows| board::rules::validate_matrix(rows).is_ok()).map(|_| ()).ok_or("must be an array of unique part class pairs with both spacing limits"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
@@ -5019,6 +5023,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Optional solder-mask minimum min_mask_sliver_nm; an omitted field is unchecked. Omit the parameter to keep the saved one",
                 kind: ParamKind::SolderMask,
+            },
+            Param {
+                name: "part_spacing",
+                required: false,
+                summary: "Same/opposite-side minimum gaps per pair of part group IDs; omit to retain or supply [] to clear",
+                kind: ParamKind::PartSpacing,
             },
         ],
     },

@@ -26393,6 +26393,39 @@
             },
             "type": "object"
           },
+          "part_spacing": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "class_a": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "class_b": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "opposite_side_nm": {
+                  "maximum": 987300000,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "same_side_nm": {
+                  "maximum": 987300000,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "class_a",
+                "class_b",
+                "same_side_nm",
+                "opposite_side_nm"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "rules": {
             "oneOf": [
               {

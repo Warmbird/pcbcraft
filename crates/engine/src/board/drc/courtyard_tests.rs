@@ -210,6 +210,76 @@ fn pose(session: &mut Session, index: usize, x_nm: i64, y_nm: i64, rotation: u16
         .unwrap();
 }
 
+fn spacing_board(names: [&str; 2], gap: i64, same: i64, opposite: i64) -> Session {
+    let part = |id| definition(id, vec![courtyard_rect(0, 0, 2_000_000, 1_000_000)], Vec::new());
+    let mut s = board(part("chip-0402"), part("package-qfn"));
+    pose(&mut s, 1, 2_000_000 + gap, 0, 0, false);
+    let components: Vec<_> = view(&s).footprints().map(|fp| fp.component).collect();
+    let mut ids = Vec::new();
+    for (name, component) in names.into_iter().zip(components) {
+        s.apply("part_groups.create", &json!({"name":name,"expected_revision":s.revision()})).unwrap();
+        let id = s.project().unwrap().part_groups().groups.iter().find(|g| g.name == name).unwrap().id;
+        ids.push(id);
+        s.apply("part_instances.set_groups", &json!({"part_instance":component,"groups":[id],"expected_revision":s.revision()})).unwrap();
+    }
+    let board = s.project().unwrap().board_target().unwrap().board;
+    s.apply(
+        "pcb.set_rules",
+        &json!({"board":board,"expected_revision":s.revision(),"rules":crate::board::rules::Values::default(),
+        "part_spacing":[{"class_a":ids[1],"class_b":ids[0],"same_side_nm":same,"opposite_side_nm":opposite}]}),
+    )
+    .unwrap();
+    s
+}
+
+fn part_spacing_findings(s: &mut Session) -> Vec<Violation> {
+    let revision = s.revision();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let expected = s.execute(CHECK_DESIGN, &json!({})).unwrap()["design_check"].clone();
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while !job.step(1) {}
+    let report = job.take_report().unwrap();
+    assert_eq!(json!(report), expected);
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(reopened.check_design(&json!({})).unwrap(), expected);
+    report.violations.into_iter().filter(|v| v.kind == Kind::PartSpacing).collect()
+}
+
+#[test]
+fn part_spacing_selects_the_face_limit_and_names_both_parts() {
+    let mut s = spacing_board(["A", "B"], 1_500_000, 2_000_000, 500_000);
+    let found = part_spacing_findings(&mut s);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].message.contains("1.5 of 2 mm"));
+    for fp in view(&s).footprints() {
+        assert!(found[0].message.contains(fp.reference.as_ref()));
+        assert!(found[0].items.contains(&fp.id));
+    }
+    pose(&mut s, 1, 3_500_000, 0, 0, true);
+    assert!(part_spacing_findings(&mut s).is_empty());
+    pose(&mut s, 1, 2_500_000, 0, 0, true);
+    assert!(part_spacing_findings(&mut s).is_empty());
+    pose(&mut s, 1, 2_400_000, 0, 0, true);
+    assert!(part_spacing_findings(&mut s)[0].message.contains("0.4 of 0.5 mm"));
+    pose(&mut s, 0, 0, 0, 0, true);
+    assert!(part_spacing_findings(&mut s)[0].message.contains("0.4 of 2 mm"));
+}
+
+#[test]
+fn part_spacing_0402_to_qfn_but_not_0402_to_0402() {
+    let mut s = spacing_board(["0402", "QFN"], 800_000, 1_000_000, 0);
+    let found = part_spacing_findings(&mut s);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].message.contains("0.8 of 1 mm"));
+    let chip = s.project().unwrap().part_groups().groups.iter().find(|g| g.name == "0402").unwrap().id;
+    let second = view(&s).footprints().nth(1).unwrap().component;
+    s.apply("part_instances.set_groups", &json!({"part_instance":second,"groups":[chip],"expected_revision":s.revision()})).unwrap();
+    assert!(part_spacing_findings(&mut s).is_empty());
+}
+
 fn courtyard_findings(session: &Session) -> Vec<Violation> {
     let report: Report = view(session).check_design(Rules::default());
     report.violations.into_iter().filter(|violation| violation.kind == Kind::CourtyardOverlap).collect()

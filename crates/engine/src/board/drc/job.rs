@@ -62,6 +62,7 @@ pub struct CheckJob {
     projection: crate::board::view::ProjectionIndex,
     found: Findings,
     courtyards: Vec<super::courtyard::Courtyard>,
+    parts: super::part_spacing::Check,
     silk: Option<silkscreen::Capture>,
     silk_check: Option<silkscreen::Check>,
     completed_violations: Option<usize>,
@@ -124,6 +125,7 @@ impl Session {
             projection: Default::default(),
             found: Findings::new(page),
             courtyards: Vec::new(),
+            parts: Default::default(),
             silk: None,
             silk_check: None,
             completed_violations: None,
@@ -236,6 +238,7 @@ impl CheckJob {
                 let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
                 for footprint in &footprints {
                     silk.footprint(view, footprint);
+                    self.parts.capture(view, footprint, &self.source.effective.part_spacing);
                 }
                 if !self.source.effective.hole_spacing.is_empty() {
                     self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
@@ -415,7 +418,7 @@ impl CheckJob {
                         self.found.push(violation);
                     }
                 }
-                if self.cursor.0 < self.courtyards.len() {
+                if self.cursor.0 < self.courtyards.len() || !self.parts.step(budget, &self.source.effective.part_spacing, &mut self.found) {
                     return false;
                 }
             }

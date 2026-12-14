@@ -244,6 +244,37 @@ impl SolderMask {
     }
 }
 
+/// A symmetric spacing rule between two project part groups (possibly the same group).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartSpacing {
+    pub class_a: Uuid,
+    pub class_b: Uuid,
+    pub same_side_nm: i64,
+    pub opposite_side_nm: i64,
+}
+
+pub(crate) fn validate_matrix(rows: &[PartSpacing]) -> Result<(), String> {
+    let mut pairs = std::collections::BTreeSet::new();
+    for row in rows {
+        let (a, b) = (row.class_a, row.class_b);
+        if a.is_nil() || b.is_nil() || !pairs.insert((a.min(b), a.max(b))) {
+            return Err("Part spacing requires non-nil group IDs and one row per unordered pair.".into());
+        }
+        length_in_range("Same-side part spacing", row.same_side_nm, 0, crate::schematic::MAX_CENTER_NM)?;
+        length_in_range("Opposite-side part spacing", row.opposite_side_nm, 0, crate::schematic::MAX_CENTER_NM)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn part_spacing_schema() -> Value {
+    let length = json!({"type":"integer","minimum":0,"maximum":crate::schematic::MAX_CENTER_NM});
+    let group = json!({"type":"string","format":"uuid"});
+    json!({"type":"array","items":{"type":"object","additionalProperties":false,
+        "properties":{"class_a":group,"class_b":group,"same_side_nm":length,"opposite_side_nm":length},
+        "required":["class_a","class_b","same_side_nm","opposite_side_nm"]}})
+}
+
 /// A stable board-default rule identity and explicitly versioned value vocabulary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -260,8 +291,18 @@ pub struct Settings {
     /// Optional solder-mask minimums, absent unless at least one is set.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_mask")]
     pub solder_mask: Option<SolderMask>,
+    /// Empty means no class-based spacing checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_spacing: Vec<PartSpacing>,
 }
 impl Settings {
+    pub(crate) fn validate_groups(&self, groups: &crate::part_groups::Catalog) -> Result<(), String> {
+        if self.part_spacing.iter().any(|row| groups.get(row.class_a).is_none() || groups.get(row.class_b).is_none()) {
+            return Err("Part spacing references an unknown part group.".into());
+        }
+        Ok(())
+    }
+
     /// Whether a solder-mask minimum is set, which needs its own native board format.
     pub(crate) fn has_mask_rule(&self) -> bool {
         self.solder_mask.is_some_and(|mask| !mask.is_empty())
@@ -285,6 +326,7 @@ impl Settings {
             }
             mask.validate()?;
         }
+        validate_matrix(&self.part_spacing)?;
         self.values.validate()
     }
 }
@@ -312,6 +354,8 @@ pub struct Effective {
     /// Optional solder-mask minimums; omitted when none is set.
     #[serde(skip_serializing_if = "SolderMask::is_empty")]
     pub solder_mask: SolderMask,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub part_spacing: Vec<PartSpacing>,
     /// One explicit source for each typed property, keyed by its stable schema field name. An
     /// unset hole-spacing or solder-mask rule has no source.
     pub sources: BTreeMap<String, Source>,
@@ -330,9 +374,13 @@ impl<'a> BoardView<'a> {
         let solder_mask = self.authored_rules().and_then(|s| s.solder_mask).unwrap_or_default();
         let set_holes = HOLE_FIELDS.iter().filter(|name| hole_spacing.get(name).is_some());
         let set_mask = MASK_FIELDS.iter().filter(|name| solder_mask.get(name).is_some());
-        let sources =
+        let part_spacing = self.authored_rules().map(|s| s.part_spacing.clone()).unwrap_or_default();
+        let mut sources: BTreeMap<_, _> =
             LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).chain(set_mask).map(|name| ((*name).into(), source.clone())).collect();
-        Effective { values, hole_spacing, solder_mask, sources }
+        if !part_spacing.is_empty() {
+            sources.insert("part_spacing".into(), source);
+        }
+        Effective { values, hole_spacing, solder_mask, part_spacing, sources }
     }
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only
@@ -461,7 +509,15 @@ impl Session {
                 Some(mask)
             }
         };
+        let rows = params
+            .get("part_spacing")
+            .map(|value| serde_json::from_value::<Vec<PartSpacing>>(value.clone()))
+            .transpose()
+            .map_err(|e| CommandError::InvalidParams(e.to_string()))?;
         let next = if params["rules"].is_null() {
+            if rows.is_some_and(|rows| !rows.is_empty()) {
+                return Err(CommandError::InvalidParams("Part spacing needs board defaults; rules cannot be null.".into()));
+            }
             if spacing.is_some_and(|spacing| !spacing.is_empty()) {
                 return Err(CommandError::InvalidParams("Hole spacing needs board defaults; rules cannot be null.".into()));
             }
@@ -485,8 +541,12 @@ impl Session {
                 values,
                 hole_spacing,
                 solder_mask,
+                part_spacing: rows.unwrap_or_else(|| project.board.rules.as_ref().map(|s| s.part_spacing.clone()).unwrap_or_default()),
             })
         };
+        if let Some(settings) = &next {
+            settings.validate().and_then(|()| settings.validate_groups(project.part_groups())).map_err(CommandError::InvalidParams)?;
+        }
         if project.board.rules == next {
             return Ok(());
         }

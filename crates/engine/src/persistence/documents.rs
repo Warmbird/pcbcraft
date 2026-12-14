@@ -325,6 +325,7 @@ pub(crate) const DIMENSION_FOLLOW_BOARD_FORMAT: &str = "pcbcraft-board/90";
 /// Format 90 vocabulary with every record optional (path members and Keep layout included) plus the
 /// `code` member of a board drawing. Written whenever a drawing is a code, and requires one, so a
 /// release that reads formats up to 90 reports the board as newer instead of refusing an unknown member.
+pub(crate) const PART_SPACING_BOARD_FORMAT: &str = "pcbcraft-board/92";
 pub(crate) const CODE_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/91";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
@@ -1872,9 +1873,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let path_member_format = board.format == PATH_MEMBER_BOARD_FORMAT;
     let follow_format = board.format == DIMENSION_FOLLOW_BOARD_FORMAT;
     let code_format = board.format == CODE_DRAWING_BOARD_FORMAT;
-    let path_member_vocabulary = path_member_format || follow_format || code_format;
+    let spacing_format = board.format == PART_SPACING_BOARD_FORMAT;
+    if spacing_format != board.rules.as_ref().is_some_and(|s| !s.part_spacing.is_empty()) {
+        return Err(format!("board.json: part spacing requires board format {PART_SPACING_BOARD_FORMAT}, and that format requires part spacing."));
+    }
+    let path_member_vocabulary = path_member_format || follow_format || code_format || spacing_format;
     let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format || mask_rule_format || path_member_vocabulary;
-    if code_format != board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| item.code.is_some())) {
+    if !spacing_format && code_format != board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| item.code.is_some())) {
         return Err(format!("board.json: code drawings require board format {CODE_DRAWING_BOARD_FORMAT}, and that format requires one."));
     }
     let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
@@ -1909,7 +1914,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let keeps_layout = board.dimension_follow == Some(crate::board::relations::Follow::KeepLayout);
     if (follow_format && !keeps_layout)
-        || (keeps_layout && !follow_format && !code_format)
+        || (keeps_layout && !follow_format && !code_format && !spacing_format)
         || board.dimension_follow == Some(crate::board::relations::Follow::LeastMovement)
     {
         return Err(format!(
@@ -2376,6 +2381,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             DIMENSION_FOLLOW_BOARD_FORMAT
             | CODE_DRAWING_BOARD_FORMAT
+            | PART_SPACING_BOARD_FORMAT
             | PATH_MEMBER_BOARD_FORMAT
             | MASK_RULE_BOARD_FORMAT
             | SLANTED_RELATION_BOARD_FORMAT
@@ -2411,6 +2417,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             DIMENSION_FOLLOW_BOARD_FORMAT
             | CODE_DRAWING_BOARD_FORMAT
+            | PART_SPACING_BOARD_FORMAT
             | PATH_MEMBER_BOARD_FORMAT
             | MASK_RULE_BOARD_FORMAT
             | SLANTED_RELATION_BOARD_FORMAT
@@ -2881,6 +2888,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if let Some(catalog) = part_groups {
         project_data.part_groups = Arc::new(catalog);
     }
+    if let Some(rules) = &project_data.board.rules {
+        rules.validate_groups(project_data.part_groups())?;
+    }
     project_data.parameters = Arc::new(project_parameters);
     project_data.assembly_profiles = Arc::new(profile_catalog);
     project_data.output_recipes = Arc::new(output_recipes);
@@ -3117,7 +3127,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = CODE_DRAWING_BOARD_FORMAT;
+    const NEWEST: &'static str = PART_SPACING_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -5057,7 +5067,7 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
             || checks.drawing_format.has_curved
             || checks.has_stitch_groups
             || board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted)
-            || board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule)
+            || board.rules.as_ref().is_some_and(|s| s.has_mask_rule() || !s.part_spacing.is_empty())
             || crate::board::matching_groups::has_path_members(&board.matching_groups)
             || board.dimension_follow == crate::board::relations::Follow::KeepLayout
             || checks.drawing_format.has_code)
@@ -5245,7 +5255,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if drawings.has_code {
+    if board.rules.as_ref().is_some_and(|s| !s.part_spacing.is_empty()) {
+        PART_SPACING_BOARD_FORMAT
+    } else if drawings.has_code {
         CODE_DRAWING_BOARD_FORMAT
     } else if board.dimension_follow == crate::board::relations::Follow::KeepLayout {
         DIMENSION_FOLLOW_BOARD_FORMAT

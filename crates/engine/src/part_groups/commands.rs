@@ -67,6 +67,9 @@ impl Session {
                 )));
             }
             catalog.groups.retain(|group| group.id != id);
+            if let Some(rules) = &original.board.rules {
+                rules.validate_groups(&catalog).map_err(|_| CommandError::InvalidParams("Remove this group's part spacing rules first.".into()))?;
+            }
         } else {
             let name = params["name"].as_str().ok_or_else(|| CommandError::InvalidParams("Missing group name.".into()))?.to_owned();
             crate::named_catalog::validate_name("group", &name).map_err(CommandError::InvalidParams)?;

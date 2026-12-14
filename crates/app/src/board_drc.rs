@@ -130,6 +130,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::OutsideBoard => "Outside board",
         Kind::EdgeClearance => "Edge clearance",
         Kind::CourtyardOverlap => "Courtyard overlap",
+        Kind::PartSpacing => "Part spacing",
         Kind::SilkscreenClearance => "Silkscreen clearance",
         Kind::SilkscreenUnavailable => "Silkscreen check unavailable",
         Kind::MaskSliver => "Solder mask sliver",
