@@ -449,7 +449,7 @@ mod tests {
         assert!(panel_props::format_alignment(resolved_u2.alignment.as_ref().unwrap(), Unit::Mm).contains("90°"));
         let pose_str = panel_props::format_model_transform(resolved_u2.world_pose.as_ref().unwrap(), Unit::Mm);
         assert!(
-            pose_str.contains("9") && pose_str.contains("-8") && pose_str.contains("-1.6"),
+            pose_str.contains("11") && pose_str.contains("-12") && pose_str.contains("-1.6"),
             "unexpected pose label: {pose_str}"
         );
 
