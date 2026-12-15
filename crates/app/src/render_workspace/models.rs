@@ -236,7 +236,7 @@ mod tests {
     use pcbcraft_board_solid::display_board;
     use pcbcraft_chrome::{render_workspace::Visibility, units::Unit};
     use pcbcraft_engine::{
-        INITIALIZE_BOARD_SETUP, Session,
+        INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, Session,
         board::{
             drawing::ADD_DRAWING,
             model_pose::{ModelState, composed_model_pose},
@@ -338,8 +338,12 @@ mod tests {
         let board_target = project.board_target().unwrap();
         let board_id = board_target.board.to_string();
         apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"board": board_id, "copper_layers": 2}));
+        let mut setup = session.inspect()["project"]["board"]["setup"].clone();
+        setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+        setup["stackup"]["declared_minimum_thickness_nm"] = json!(1_500_000);
+        apply(&mut session, SET_BOARD_SETUP, json!({"board": board_id, "setup": setup}));
 
-        // Outer closed 40 x 30 mm board outline + interior 8 x 6 mm cutout + unplated mounting hole.
+        // Outer closed 40 x 30 mm board outline + interior 8 x 6 mm cutout + 3 mm mounting hole.
         let outline_layer = session
             .snapshot()
             .unwrap()
@@ -355,7 +359,7 @@ mod tests {
             &mut session,
             ADD_DRAWING,
             json!({
-                "board": board_id, "layer": outline_layer, "kind": "polyline", "closed": true, "stroke_nm": 100_000,
+                "board": board_id, "layer": outline_layer, "closed": true, "stroke_nm": 100_000,
                 "points": [
                     {"x_nm": 0, "y_nm": 0}, {"x_nm": 40_000_000, "y_nm": 0},
                     {"x_nm": 40_000_000, "y_nm": 30_000_000}, {"x_nm": 0, "y_nm": 30_000_000}
@@ -366,7 +370,7 @@ mod tests {
             &mut session,
             ADD_DRAWING,
             json!({
-                "board": board_id, "layer": outline_layer, "kind": "polyline", "closed": true, "stroke_nm": 100_000,
+                "board": board_id, "layer": outline_layer, "closed": true, "stroke_nm": 100_000,
                 "points": [
                     {"x_nm": 24_000_000, "y_nm": 12_000_000}, {"x_nm": 32_000_000, "y_nm": 12_000_000},
                     {"x_nm": 32_000_000, "y_nm": 18_000_000}, {"x_nm": 24_000_000, "y_nm": 18_000_000}
@@ -375,29 +379,27 @@ mod tests {
         );
         apply(
             &mut session,
-            ADD_DRAWING,
-            json!({
-                "board": board_id, "layer": outline_layer, "kind": "circle", "stroke_nm": 100_000,
-                "center": {"x_nm": 4_000_000, "y_nm": 4_000_000}, "radius_nm": 1_600_000
-            }),
+            "pcb.add_via",
+            json!({"board": board_id, "at": {"x_nm": 4_000_000, "y_nm": 4_000_000}, "via_diameter_nm": 4_000_000, "via_drill_nm": 3_000_000}),
         );
 
         // Place U1 and U2 from library part and push to board.
         let resolved = session
-            .execute("library.resolve_part", &json!({"library":"mech-demo","id":"ic-part","revision":1}))
+            .execute("library.resolve_part", &json!({"library":"mech-demo","definition":"ic-part","definition_revision":1}))
             .unwrap();
         let digest = resolved["digest"].as_str().unwrap().to_owned();
-        for (idx, x) in [(0, 10_000_000), (1, 30_000_000)] {
-            let _ = idx;
+        for x in [10_000_000, 30_000_000] {
             apply(
                 &mut session,
                 "schematic.place_part",
                 json!({"library":"mech-demo","definition":"ic-part","definition_revision":1,"definition_digest":digest,"x_nm":x,"y_nm":0}),
             );
         }
-        let preview = session.execute("pcb.preview_update", &json!({"board": board_id})).unwrap();
-        let token = preview["update_preview"]["token"].as_str().unwrap().to_owned();
-        apply(&mut session, "pcb.apply_update", json!({"board": board_id, "token": token}));
+        let preview = session
+            .execute("pcb.preview_update", &json!({"board": board_id, "expected_revision": session.revision()}))
+            .unwrap();
+        let token = preview["board_update_preview"]["plan_token"].as_str().unwrap().to_owned();
+        apply(&mut session, "pcb.apply_update", json!({"board": board_id, "plan_token": token}));
 
         let inspected = session.inspect();
         let fps = inspected["project"]["board"]["footprints"].as_array().unwrap();
