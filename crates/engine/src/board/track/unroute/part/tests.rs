@@ -152,7 +152,13 @@ fn unroute_part_reports_independent_via_and_joint_outer_locks() {
         let vias: Vec<_> = (mask & 4 != 0).then_some(board.vias()[0].id).into_iter().collect();
         let net = board.project().board.local_nets.copper(outer(5_000_000)).unwrap();
         if mask != 0 {
-            let lock = json!({"board":args["board"],"tracks":tracks,"vias":vias,"locked":true,"expected_revision":session.revision()});
+            let mut lock = json!({"board":args["board"],"locked":true,"expected_revision":session.revision()});
+            if !tracks.is_empty() {
+                lock["tracks"] = json!(tracks);
+            }
+            if !vias.is_empty() {
+                lock["vias"] = json!(vias);
+            }
             session.apply(SET_COPPER_LOCKED, &lock).unwrap();
         }
         args["expected_revision"] = json!(session.revision());

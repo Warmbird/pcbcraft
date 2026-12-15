@@ -324,7 +324,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                             // Grow a set known to allow full detachment. Each rejected addition
                             // has a concrete witness: the same set detached without it. Then
                             // start with the rejected locks to expose the opposite endpoints of
-                            // joint blockers (including redundant stars). At most two linear
+                            // joint blockers (including redundant stars). At most three linear
                             // passes; an entire harmless chain costs only the group probe.
                             let mut free = BTreeSet::new();
                             let mut rejected = BTreeSet::new();
@@ -338,12 +338,28 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                                 }
                             }
                             let mut alternate = BTreeSet::new();
+                            let mut residual = BTreeSet::new();
                             for &item in rejected.iter().chain(&free) {
                                 yield_unit().await;
                                 alternate.insert(item);
                                 if blocks(&alternate).await {
                                     alternate.remove(&item);
                                     blockers.insert(item);
+                                } else if free.contains(&item) {
+                                    residual.insert(item);
+                                }
+                            }
+                            // Removing an anchor can change the reserved path. Don't assume
+                            // that a subset of a detachable set must also detach.
+                            if !residual.is_empty() && residual.len() < free.len() && blocks(&residual).await {
+                                let mut verified = BTreeSet::new();
+                                for item in residual {
+                                    yield_unit().await;
+                                    verified.insert(item);
+                                    if blocks(&verified).await {
+                                        verified.remove(&item);
+                                        blockers.insert(item);
+                                    }
                                 }
                             }
                         }
