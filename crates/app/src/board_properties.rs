@@ -112,8 +112,10 @@ impl PcbApp {
     pub(super) fn board_properties_dialog(&mut self, ctx: &Context, mut edit: Box<Edit>) {
         let Some(view) = self.views.view(edit.source.view()) else { return };
         let Some(project) = self.session.snapshot() else { return };
+        let model_resolver = self.session.model_asset_resolver();
         let Some(board) = project.board_view(edit.board) else { return };
         let Some(footprint) = board.footprint(&edit.footprint) else { return };
+        let resolved_model = board.footprint_model(&footprint.id, Some(&model_resolver));
         let current = view.accepts(edit.source, &self.session);
         let can_edit = current && !footprint.locked && !self.files.busy() && self.session.scope() == pcbcraft_engine::SessionScope::Edit;
         let unit = self.preferences.units;
@@ -139,6 +141,17 @@ impl PcbApp {
                         } else {
                             ui.add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
                             footprint_preview(ui, footprint.clone(), edit.source, board.setup(), *pose);
+                        }
+                        if let Some(model) = &resolved_model {
+                            let live_pose = if pose.bottom {
+                                board.declared_thickness_nm().and_then(|t| model.pose_for(pose.position, pose.rotation, true, t))
+                            } else {
+                                model.pose_for(pose.position, pose.rotation, false, 0)
+                            };
+                            ui.separator();
+                            egui::Grid::new(("footprint_modal_model", &handle)).num_columns(2).show(ui, |ui| {
+                                crate::board_panels::properties::footprint_model_rows(ui, model, live_pose.as_ref(), unit, &handle);
+                            });
                         }
                     }
                     Fields::Pad { original, default, pad, overridden } => {

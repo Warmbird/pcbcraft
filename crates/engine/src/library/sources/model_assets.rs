@@ -44,6 +44,19 @@ pub enum ModelAssetLookup {
 pub struct ModelAssetResolver(Vec<(String, ModelReader)>);
 
 impl ModelAssetResolver {
+    /// Identity fingerprint of the currently loaded model asset readers so background render
+    /// caches notice when linked library sources are loaded or removed.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.0.len().hash(&mut hasher);
+        for (library, ModelReader(read)) in &self.0 {
+            library.hash(&mut hasher);
+            (Arc::as_ptr(read) as *const () as usize).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// Look up a model record's exact bytes across the captured library readers.
     pub fn lookup(&self, record: &ModelRecord) -> ModelAssetLookup {
         let mut mismatch = Vec::new();

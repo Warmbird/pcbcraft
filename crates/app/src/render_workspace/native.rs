@@ -1,4 +1,4 @@
-use super::{gpu, raytrace};
+use super::{gpu, models::ModelCoverage, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
 use egui::{Context, Rect, Ui, emath::GuiRounding};
@@ -11,6 +11,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::{
     Project, Session,
     board::{fill::Fill, view::BoardTarget},
+    library::sources::ModelAssetResolver,
 };
 use solidcraft_viewport::{Camera, StandardView, vec::Bounds};
 use solidcraft_viewport_gpu::view::{GpuScene, SceneSlot};
@@ -27,6 +28,7 @@ pub(super) struct Request {
     pub(super) view: ViewId,
     pub(super) target: BoardTarget,
     pub(super) revision: u64,
+    pub(super) models_fingerprint: u64,
     pub(super) fill_generation: Option<u64>,
     pub(super) color_generation: u64,
     pub(super) visible_layers: u128,
@@ -34,9 +36,11 @@ pub(super) struct Request {
 }
 
 impl Request {
-    /// A pour can finish or be removed without changing the authored revision.
+    /// A pour can finish or be removed, or a linked library source loaded/removed, without
+    /// changing the authored revision.
     fn source_is_current(self, session: &Session) -> bool {
         self.revision == session.revision()
+            && self.models_fingerprint == session.model_asset_resolver().fingerprint()
             && self.fill_generation
                 == (self
                     .visibility
@@ -51,6 +55,7 @@ pub(super) struct SceneInput {
     pub(super) project: Arc<Project>,
     pub(super) fill: Option<Arc<Fill>>,
     pub(super) colors: Arc<super::scene::Colors>,
+    pub(super) models: ModelAssetResolver,
 }
 
 /// Report background work to its pane, including when the host is a detached window.
@@ -87,6 +92,7 @@ struct Mesh {
     bounds: Bounds,
     thickness: Thickness,
     scene: GpuScene,
+    model_coverage: ModelCoverage,
 }
 
 #[derive(Default)]
@@ -104,6 +110,7 @@ pub(crate) struct State {
     request: Option<Request>,
     displayed: Option<Request>,
     mesh: Option<(Bounds, Thickness, SceneSlot)>,
+    model_coverage: ModelCoverage,
     empty: bool,
     error: Option<String>,
     pipeline: Option<gpu::Pipeline>,
@@ -318,6 +325,7 @@ impl State {
             "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
+            "models": self.model_coverage.inspect(),
             "ray_tracing": if !self.trace.enabled {"off"} else if self.trace.error.is_some() {"error"} else if self.trace.pending {"rendering"} else if self.trace.texture.is_none() {"settling"} else {"ready"},
             "ray_tracing_error": self.trace.error,
             "ray_tracing_progress": progress,
@@ -425,8 +433,8 @@ fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCa
         *cache = Some(gpu::PreviewCache::new(project, board, request.revision)?);
     }
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
-    let (bounds, scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
-    Ok(Mesh { bounds, thickness: cache.thickness, scene })
+    let (bounds, scene, model_coverage) = cache.scene(board, request, input.fill.as_deref(), &input.colors, Some(&input.models))?;
+    Ok(Mesh { bounds, thickness: cache.thickness, scene, model_coverage })
 }
 
 impl PcbApp {
@@ -543,6 +551,7 @@ impl PcbApp {
                     state.displayed = Some(request);
                     state.empty = mesh.scene.tris.is_empty();
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
+                    state.model_coverage = mesh.model_coverage;
                     state.error = None;
                     if let Some(pipeline) = pipeline {
                         state.pipeline = Some(pipeline);
@@ -551,6 +560,7 @@ impl PcbApp {
                 Err(error) => {
                     state.displayed = None;
                     state.mesh = None;
+                    state.model_coverage = ModelCoverage::default();
                     state.error = Some(error);
                 }
             }
@@ -831,10 +841,13 @@ impl PcbApp {
             state.colors = Arc::new(colors);
             state.color_generation = state.color_generation.wrapping_add(1);
         }
+        let model_resolver = self.session.model_asset_resolver();
+        let models_fingerprint = model_resolver.fingerprint();
         let current = state.target.map(|target| Request {
             view: id,
             target,
             revision: self.session.revision(),
+            models_fingerprint,
             fill_generation: completed_fill.as_ref().map(|(generation, _)| *generation),
             color_generation: state.color_generation,
             visible_layers,
@@ -844,6 +857,7 @@ impl PcbApp {
             project: Arc::clone(project),
             fill: completed_fill.map(|(_, fill)| fill),
             colors: Arc::clone(&state.colors),
+            models: model_resolver.clone(),
         });
         if let (Some(request), Some(input)) = (current, input.as_ref())
             && state.request != current
@@ -979,6 +993,8 @@ impl PcbApp {
                 && let Some(message) = current.and_then(|request| self.render_worker.raytrace.progress(request))
             {
                 chrome::render_notice(ui, notices, message, true);
+            } else if let Some(notice) = state.model_coverage.notice() {
+                chrome::render_notice(ui, notices, &notice, false);
             }
         } else {
             match (&state.error, state.target, &state.mesh) {
@@ -1356,6 +1372,7 @@ mod tests {
             view: render,
             target,
             revision: app.session.revision(),
+            models_fingerprint: app.session.model_asset_resolver().fingerprint(),
             fill_generation: None,
             color_generation: 0,
             visible_layers: 0,

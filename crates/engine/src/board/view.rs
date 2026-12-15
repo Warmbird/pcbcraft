@@ -888,6 +888,11 @@ impl<'a> BoardView<'a> {
         })
     }
 
+    /// Declared finished board thickness from Board Setup in nanometres, when set.
+    pub fn declared_thickness_nm(self) -> Option<i64> {
+        self.project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm)
+    }
+
     /// Resolve one placed footprint's 3D model state, provenance and composed world pose.
     pub fn footprint_model(
         self,
@@ -897,7 +902,7 @@ impl<'a> BoardView<'a> {
         self.footprint_model_with_bytes(footprint_id, resolver).map(|(resolved, _)| resolved)
     }
 
-    /// Resolve one placed footprint's 3D model along with its verified STEP bytes when `Bound`.
+    /// Resolve one placed footprint's 3D model along with its verified STEP bytes when `Rendered`.
     pub fn footprint_model_with_bytes(
         self,
         footprint_id: &str,
@@ -906,6 +911,19 @@ impl<'a> BoardView<'a> {
         let numeric = footprint_id.strip_prefix("footprint-")?.parse::<u64>().ok()?;
         let footprint = self.project.board.footprints().iter().find(|f| f.id == numeric)?;
         Some(super::model_pose::resolve_footprint_model_with_bytes(self.project, footprint, resolver))
+    }
+
+    /// Resolve every placed footprint's 3D model state and verified STEP bytes in document order.
+    pub fn footprint_models_with_bytes(
+        self,
+        resolver: Option<&crate::library::sources::ModelAssetResolver>,
+    ) -> Vec<(super::model_pose::ResolvedFootprintModel, Option<Arc<[u8]>>)> {
+        self.project
+            .board
+            .footprints()
+            .iter()
+            .map(|footprint| super::model_pose::resolve_footprint_model_with_bytes(self.project, footprint, resolver))
+            .collect()
     }
 
     /// Inspect the same names used by physical pads and copper, with aliases and typed

@@ -22,6 +22,7 @@ impl PcbApp {
         let Some(project) = self.session.snapshot() else {
             return ([Rect::NOTHING; 4], Rect::NOTHING);
         };
+        let model_resolver = self.session.model_asset_resolver();
         let view_id = self.views.active.id();
         let input = self.views.active.input(&self.session);
         let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
@@ -353,6 +354,10 @@ impl PcbApp {
                                 if footprint.pads.iter().any(|pad| pad.copper.is_some()) { "Pads" } else { "Pad centers" },
                                 &footprint.pads.len().to_string(),
                             );
+                            if let Some(resolved_model) = target.footprint_model(&footprint.id, Some(&model_resolver)) {
+                                let handle = format!("footprint_transform:{}:{}", view_id.0, footprint.id);
+                                properties::footprint_model_rows(ui, &resolved_model, resolved_model.world_pose.as_ref(), unit, &handle);
+                            }
                         }
                         [] if !state.tracks.selected.is_empty() => {
                             if state.tracks.committing() {

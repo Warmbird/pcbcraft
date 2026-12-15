@@ -21,6 +21,7 @@ pub(super) enum Material {
     Mask,
     MaskOverCopper,
     Silkscreen,
+    ComponentBody,
 }
 
 /// Copper is listed in stack order, followed by the board's authored exterior artwork layers.
@@ -38,7 +39,14 @@ pub(super) fn layer_bit(index: usize) -> u128 {
 }
 
 impl Material {
-    pub(super) const ALL: [Self; 5] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen];
+    pub(super) const ALL: [Self; 6] = [
+        Self::Substrate,
+        Self::Copper,
+        Self::Mask,
+        Self::MaskOverCopper,
+        Self::Silkscreen,
+        Self::ComponentBody,
+    ];
     /// Preview colors in sRGB, shared with the material's base color in the ray tracer.
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {
@@ -47,8 +55,18 @@ impl Material {
             Self::MaskOverCopper => mask_copper_tint(Self::Mask.rgba()),
             Self::Silkscreen => [234, 235, 224, 255],
             Self::Copper => [226, 159, 78, 255],
+            Self::ComponentBody => [58, 62, 70, 255],
         }
     }
+}
+
+/// Uncentered millimeter bounding box of the board substrate mesh.
+pub(super) fn substrate_bounds(mesh: &BoardMesh) -> Bounds {
+    let mut bounds = Bounds::EMPTY;
+    for &[x, y, z] in &mesh.positions_nm {
+        bounds.add(Vec3::new(x as f64, y as f64, z as f64) * 1e-6);
+    }
+    bounds
 }
 
 /// Every renderable layer retains a palette slot across changes to swatches or visibility.

@@ -146,6 +146,9 @@ impl ModelState {
 pub struct ResolvedFootprintModel {
     pub footprint: String,
     pub reference: String,
+    pub position: Point,
+    pub rotation: u16,
+    pub bottom: bool,
     pub state: ModelState,
     pub definition: Option<Reference>,
     pub record: Option<Arc<ModelRecord>>,
@@ -278,6 +281,9 @@ pub(crate) fn resolve_footprint_model_with_bytes(
     let base = |state: ModelState| ResolvedFootprintModel {
         footprint: footprint_id.clone(),
         reference: reference.clone(),
+        position: footprint.position,
+        rotation: footprint.rotation,
+        bottom: footprint.bottom,
         state,
         definition: None,
         record: None,
@@ -374,6 +380,9 @@ pub(crate) fn resolve_footprint_model_with_bytes(
     let resolved = ResolvedFootprintModel {
         footprint: footprint_id,
         reference,
+        position: footprint.position,
+        rotation: footprint.rotation,
+        bottom: footprint.bottom,
         state,
         definition: Some(definition.clone()),
         record: Some(record),

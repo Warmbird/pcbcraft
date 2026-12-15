@@ -6732,6 +6732,11 @@ impl Session {
         self.project.clone()
     }
 
+    /// Cloneable resolver for linked 3D model files in the session's currently loaded libraries.
+    pub fn model_asset_resolver(&self) -> library::sources::ModelAssetResolver {
+        self.libraries.model_asset_resolver()
+    }
+
     /// Report later history roots and committed edits to `observer`, replacing any earlier one,
     /// or stop reporting with `None`. Edits come from [`Self::apply`] and
     /// [`Self::commit_copper_edit`]; roots from opens and from adopted save metadata, so every

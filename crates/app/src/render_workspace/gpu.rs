@@ -4,7 +4,10 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use super::scene::{self, Colors, Material, Selection};
+use super::{
+    models::{self, ModelCoverage},
+    scene::{self, Colors, Material, Selection},
+};
 use pcbcraft_board_solid::{Thickness, display_board};
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::{
@@ -13,6 +16,7 @@ use pcbcraft_engine::{
         setup::{LayerPurpose, Side},
         view::{BoardTarget, BoardView},
     },
+    library::sources::ModelAssetResolver,
 };
 use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
@@ -50,6 +54,7 @@ pub(super) struct PreviewCache {
     pub(super) thickness: Thickness,
     stock: BoardMesh,
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
+    models: Option<(u64, ModelCoverage, Bounds, Vec<u8>)>,
     artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
     pours: Option<PackedPours>,
 }
@@ -78,6 +83,7 @@ impl PreviewCache {
             thickness,
             stock,
             base: None,
+            models: None,
             artwork: Default::default(),
             pours: None,
         })
@@ -96,7 +102,8 @@ impl PreviewCache {
         request: super::native::Request,
         fill: Option<&pcbcraft_engine::board::fill::Fill>,
         colors: &Colors,
-    ) -> Result<(Bounds, GpuScene), String> {
+        models: Option<&ModelAssetResolver>,
+    ) -> Result<(Bounds, GpuScene, ModelCoverage), String> {
         let visible = request.visible_layers;
         let visibility = Visibility { pours: false, ..request.visibility };
         let mut copper = 0;
@@ -127,8 +134,32 @@ impl PreviewCache {
                 scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None, artwork_only: false }, &slots)?;
             self.base = Some((copper, visibility, bounds, gpu));
         }
-        let (_, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
+        let (_, _, base_bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
+        let mut bounds = *base_bounds;
         let mut merged = base.clone();
+        if self.models.as_ref().is_none_or(|(fp, _, _, _)| *fp != request.models_fingerprint) {
+            let mut model_gpu = GpuScene::default();
+            let mut board_bounds = scene::substrate_bounds(&self.stock);
+            let center = board_bounds.center();
+            let color = PaletteIndex(Material::ComponentBody as u32);
+            let coverage = models::visit(board, thickness, models, center, &mut board_bounds, |points, normals| {
+                for (p, normal) in points.into_iter().zip(normals) {
+                    model_gpu.tri(vector(p), vector(normal), color);
+                }
+            });
+            let model_bounds = Bounds { min: board_bounds.min - center, max: board_bounds.max - center };
+            self.models = Some((request.models_fingerprint, coverage, model_bounds, model_gpu.tris));
+        }
+        let coverage = if let Some((_, coverage, model_bounds, tris)) = &self.models {
+            if !tris.is_empty() {
+                bounds.add(model_bounds.min);
+                bounds.add(model_bounds.max);
+                merged.tris.extend_from_slice(tris);
+            }
+            coverage.clone()
+        } else {
+            ModelCoverage::default()
+        };
         let no_copper = Visibility { substrate: false, tracks: false, pours: false, smd: false, through_hole: false, vias: false, plating: false };
         for (index, (slot, bits)) in self.artwork.iter_mut().zip(artwork).enumerate() {
             if bits == 0 {
@@ -186,7 +217,7 @@ impl PreviewCache {
                 .chain(colors.0.values().copied().map(scene::mask_copper_tint))
                 .collect(),
         ));
-        Ok((*bounds, merged))
+        Ok((bounds, merged, coverage))
     }
 }
 

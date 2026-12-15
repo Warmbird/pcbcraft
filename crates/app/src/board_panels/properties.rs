@@ -482,3 +482,105 @@ pub(crate) fn discard_zone_length(ui: &Ui, field: (&str, &str)) {
     let id = ui.scope_id().with(field);
     ui.data_mut(|data| data.remove::<LengthDraft>(id));
 }
+
+/// Format a 3D transform's composed origin (in display units) and X/Z basis axes.
+pub(crate) fn format_model_transform(tf: &pcbcraft_geometry::Transform, unit: units::Unit) -> String {
+    let [tx, ty, tz] = tf.translation_nm;
+    let [ax, _, az] = tf.axes;
+    let axis = |v: [f64; 3]| format!("({:.3}, {:.3}, {:.3})", clean_zero(v[0]), clean_zero(v[1]), clean_zero(v[2]));
+    format!(
+        "({}, {}, {}) · X {} · Z {}",
+        units::label(tx, unit),
+        units::label(ty, unit),
+        units::label(tz, unit),
+        axis(ax),
+        axis(az)
+    )
+}
+
+fn clean_zero(v: f64) -> f64 {
+    if v.abs() < 1e-9 { 0.0 } else { v }
+}
+
+/// Format a model record's `source_frame` metadata in display units.
+pub(crate) fn format_source_frame(sf: &pcbcraft_engine::library::parts::SourceFrame, unit: units::Unit) -> String {
+    let mut parts = Vec::new();
+    if sf.up_axis == Some(pcbcraft_engine::library::parts::UpAxis::Y) {
+        parts.push("Y-up".to_owned());
+    }
+    if let Some(o) = sf.origin_offset {
+        parts.push(format!("origin ({}, {}, {})", units::label(o.x_nm, unit), units::label(o.y_nm, unit), units::label(o.z_nm, unit)));
+    }
+    parts.join(", ")
+}
+
+/// Format a package binding's `alignment` metadata in display units and degrees.
+pub(crate) fn format_alignment(alignment: &pcbcraft_engine::library::parts::Alignment, unit: units::Unit) -> String {
+    let mut parts = Vec::new();
+    if let Some(o) = alignment.offset {
+        parts.push(format!("offset ({}, {}, {})", units::label(o.x_nm, unit), units::label(o.y_nm, unit), units::label(o.z_nm, unit)));
+    }
+    if let Some(r) = alignment.rotation_mdeg {
+        let deg = |mdeg: u32| {
+            let v = f64::from(mdeg) / 1000.0;
+            if mdeg % 1000 == 0 { format!("{v:.0}°") } else { format!("{v:.3}°") }
+        };
+        parts.push(format!("rot ({}, {}, {})", deg(r.x), deg(r.y), deg(r.z)));
+    }
+    parts.join(", ")
+}
+
+/// Display resolved 3D model metadata, source frame, alignment and composed world pose inside
+/// a 2-column Properties grid, publishing automation handles for inspection.
+pub(crate) fn footprint_model_rows(
+    ui: &mut Ui,
+    model: &pcbcraft_engine::board::model_pose::ResolvedFootprintModel,
+    world_pose: Option<&pcbcraft_geometry::Transform>,
+    unit: units::Unit,
+    handle: &str,
+) {
+    if let Some(definition) = &model.definition {
+        let label = match &model.record {
+            Some(record) => format!("{} ({}/{} r{})", record.name, definition.library, definition.id, definition.revision),
+            None => format!("{}/{} r{}", definition.library, definition.id, definition.revision),
+        };
+        property(ui, "3D model", &label);
+    } else {
+        property(ui, "3D model", "None");
+    }
+
+    ui.label("Model state");
+    let state_label = ui.label(model.state.label());
+    automation::publish(ui, &state_label, format!("{handle}:model_state"));
+    ui.end_row();
+
+    if let Some(storage) = model.storage {
+        let storage_text = match storage {
+            pcbcraft_engine::part_instances::model_storage::ModelMode::Embed => "Embedded",
+            pcbcraft_engine::part_instances::model_storage::ModelMode::Link => "Linked",
+        };
+        property(ui, "Model storage", storage_text);
+    }
+    if let Some(sf) = &model.source_frame {
+        property(ui, "Source frame", &format_source_frame(sf, unit));
+    }
+    if let Some(alignment) = &model.alignment {
+        property(ui, "Model alignment", &format_alignment(alignment, unit));
+    }
+
+    if let Some(world_pose) = world_pose {
+        ui.label("3D world pose");
+        let pose_label = ui.label(format_model_transform(world_pose, unit));
+        automation::publish(ui, &pose_label, format!("{handle}:model_world_pose"));
+        ui.end_row();
+    } else if let Some(note) = &model.pose_unavailable_reason {
+        ui.label("3D world pose");
+        let pose_label = ui.label(note.as_str());
+        automation::publish(ui, &pose_label, format!("{handle}:model_world_pose"));
+        ui.end_row();
+    }
+
+    if let Some(reason) = &model.reason {
+        property(ui, "Model note", reason);
+    }
+}
