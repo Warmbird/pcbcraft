@@ -103,7 +103,7 @@ a message that names the corner in nanometres:
 | --- | --- |
 | `radius_does_not_fit` | A segment is too short for the tangent lengths of its corners. The message gives the largest radius that fits there; for a pair that is the inner radius. |
 | `radius_too_small` | The radius is below half the track width. |
-| `corner_clearance` | An arc would come closer to other copper than the clearance rule allows, where the sharp corner did not. The board and net-class clearance rules apply. |
+| `corner_clearance` | An arc would come closer to other copper than the clearance rule allows, where the sharp corner did not. Board and net-class clearance rules apply. A board rule area can cover the arc without covering the original legs, so even a larger gap can introduce a violation. |
 | `corner_edge_clearance` | An arc would come closer to the board edge or a cutout than the edge clearance allows, where the sharp corner did not. Each edge is compared with itself. |
 | `corner_keepout` | An arc would enter a footprint area that forbids tracks. |
 | `arc_too_short` | The corner turns so little that the arc's ends would be less than 2 µm apart, which Gerber export refuses. The message gives a rough radius that would be long enough when one is within the limits; the segments may not have room for it. |

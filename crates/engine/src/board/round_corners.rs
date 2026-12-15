@@ -896,7 +896,7 @@ fn refuse_keepouts(after: BoardView<'_>, arcs: &[(Uuid, Point, [Uuid; 2])]) -> R
 
 /// Check the candidate `after` against the source `before`: every new arc keeps the effective
 /// clearance (board rules and net-class rules) to copper of other nets, unless the sharp corner
-/// it replaces was already at least as close to that object. The same holds for edge clearance to
+/// it replaces already violated its own rule at least as close to that object. The same holds for edge clearance to
 /// each edge of the outline and its cutouts, and no new arc enters a footprint area that forbids tracks, unless the area allows the net of a
 /// pad the arc is on. No
 /// two objects that shared a copper island before are separated afterwards, and neither is
@@ -909,6 +909,8 @@ fn check_candidate(
     removed: &BTreeSet<Uuid>,
 ) -> Result<(), CommandError> {
     use super::clearance::BoardGeometry;
+    // Lost contacts can also appear as new clearance violations on the separated islands.
+    check_connections(before, after, arcs, removed)?;
     let unavailable = CommandError::Unavailable;
     let geometry = BoardGeometry::try_with_arcs(after).map_err(unavailable)?;
     let source = BoardGeometry::try_with_arcs(before).map_err(unavailable)?;
@@ -993,7 +995,17 @@ fn check_candidate(
             });
         }
     }
-    refuse_keepouts(after, arcs)?;
+    refuse_keepouts(after, arcs)
+}
+
+/// Report a broken original joint before judging the spacing of the disconnected copper.
+fn check_connections(
+    before: BoardView<'_>,
+    after: BoardView<'_>,
+    arcs: &[(Uuid, Point, [Uuid; 2])],
+    removed: &BTreeSet<Uuid>,
+) -> Result<(), CommandError> {
+    let unavailable = CommandError::Unavailable;
     let old = before.routed_copper_presentation().map_err(unavailable)?;
     let new = after.routed_copper_presentation().map_err(unavailable)?;
     let mut joined: BTreeMap<usize, (usize, String)> = BTreeMap::new();

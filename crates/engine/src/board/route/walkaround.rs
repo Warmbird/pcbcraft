@@ -540,7 +540,10 @@ impl<'a> Walker<'a> {
             if !object.mechanical
                 && self.own_islands.contains(&object.island)
                 && !decision.touches
-                && original.is_some_and(|original| super::shove::retains_gap(original, &contour, &object.contour))
+                && original.is_some_and(|original| {
+                    let spacing = self.query.original_spacing(nets, original, &self.layers, object);
+                    super::shove::retains_gap(original, &contour, &object.contour, spacing)
+                })
             {
                 continue;
             }

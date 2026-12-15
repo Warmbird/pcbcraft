@@ -287,10 +287,11 @@ impl Propagation<'_> {
                 if !object.mechanical
                     && !hit.touches
                     && islands.contains(&object.island)
-                    && let Some(original) = self.original_anchors
-                    && let old = Contour::capsule(original[piece].point, original[piece + 1].point, contour.radius)
-                    && old.gap(&object.contour) < query.scoped_spacing(base, (&old, layers), (&object.contour, &object.layers)) as f64
-                    && retains_gap(&old, contour, &object.contour)
+                    && self.original_anchors.is_some_and(|original| {
+                        let old = Contour::capsule(original[piece].point, original[piece + 1].point, contour.radius);
+                        let spacing = query.scoped_spacing(base, (&old, layers), (&object.contour, &object.layers));
+                        retains_gap(&old, contour, &object.contour, spacing)
+                    })
                 {
                     continue;
                 }
@@ -321,9 +322,9 @@ impl Propagation<'_> {
 }
 
 /// Keep the previously separated copper at least as far away after translating a leg.
-pub(super) fn retains_gap(original: &Contour, candidate: &Contour, obstacle: &Contour) -> bool {
+pub(super) fn retains_gap(original: &Contour, candidate: &Contour, obstacle: &Contour, original_spacing: i64) -> bool {
     let gap = original.gap(obstacle);
-    gap > f64::MIN_POSITIVE && candidate.gap(obstacle) >= gap
+    gap > f64::MIN_POSITIVE && gap < original_spacing as f64 && candidate.gap(obstacle) >= gap
 }
 
 /// Append one speculative path in bounded work units, preserving original membership.

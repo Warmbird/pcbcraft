@@ -148,6 +148,12 @@ impl<'a> RouteObstacles<'a> {
         self.base.obstacle_clearance(probe, obstacle)
     }
 
+    /// A displaced leg can retain only a gap that was already tight at its original location.
+    pub(in crate::board) fn original_spacing(&self, nets: &[usize], original: &Contour, layers: &[Uuid], obstacle: &Object) -> i64 {
+        let base = self.obstacle_clearance(nets, obstacle);
+        self.base.scoped_spacing(base, (original, layers), (&obstacle.contour, &obstacle.layers))
+    }
+
     /// Append only hits from the packed fragment blocks and their unfinished tail.
     /// Each group returns stable identity order, just as the original index does.
     pub(in crate::board) fn candidates(&self, contour: &Contour, layers: &[Uuid]) -> Result<Vec<usize>, CommandError> {
