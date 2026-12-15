@@ -52,6 +52,7 @@ fn assert_batched_parity(s: &Session, step_size: usize) -> erc::Report {
     let mut job = s.prepare_erc(&json!({})).unwrap();
     while !job.step(step_size) {}
     let batched = job.take_report().unwrap();
+    assert_eq!(batched.total_errors(), expected.total_errors(), "batched ErcJob total_errors must match synchronous erc::run");
     assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&expected).unwrap(), "batched ErcJob must match synchronous erc::run");
     batched
 }

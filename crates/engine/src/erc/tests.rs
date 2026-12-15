@@ -108,7 +108,7 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[4].title, rules()[4].title);
     assert_eq!(report.rules[4].total_findings, 0);
     assert!(!report.rules[4].truncated);
-    assert_eq!(report.total_findings, 2);
+    assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
 }
@@ -870,6 +870,12 @@ fn no_connect_pin_connected_wide_symbol_work_is_linear_and_cancellable() {
     assert_eq!(batched_findings.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap().total_findings, 4);
     assert!(batched_findings.no_connect().unwrap().total_findings > 0);
     let sync_findings = run(findings_session.project().unwrap(), findings_session.revision());
+    assert!(batched_findings.total_errors() >= 4, "connected no-connect pins must count as errors");
+    assert_eq!(
+        batched_findings.total_errors(),
+        sync_findings.total_errors(),
+        "batched ErcJob total_errors must match synchronous run"
+    );
     assert_eq!(
         serde_json::to_vec(&batched_findings).unwrap(),
         serde_json::to_vec(&sync_findings).unwrap(),

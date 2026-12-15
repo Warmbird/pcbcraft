@@ -642,8 +642,11 @@ fn cooperative_erc_job_checks_buses_without_warming_named_graph_and_matches_sync
     assert!(discarded.take_report().is_none());
     assert!(cold_discard.project().unwrap().named_graph.get().is_none());
 
-    // Compare against synchronous `erc::run` for byte-identical parity.
+    // Compare against synchronous `erc::run` for byte-identical parity and error-count parity.
     let sync = erc::run(cold.project().unwrap(), cold.revision());
     assert!(sync.bus().unwrap().total_findings >= 6, "expected multiple bus & entry findings: {:?}", sync.bus().unwrap().findings);
+    assert!(sync.bus().unwrap().total_errors > 0, "expected bus error findings to be counted");
+    assert_eq!(cooperative.bus().unwrap().total_errors, sync.bus().unwrap().total_errors);
+    assert_eq!(cooperative.total_errors(), sync.total_errors());
     assert_eq!(serde_json::to_vec(&cooperative).unwrap(), serde_json::to_vec(&sync).unwrap());
 }

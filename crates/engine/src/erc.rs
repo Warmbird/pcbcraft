@@ -194,6 +194,19 @@ impl RuleResult {
         }
     }
 
+    /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
+    /// beyond the detailed list. Every unmatched hierarchical label and connected no-connect pin
+    /// is an error; net-name conflicts are warnings.
+    pub fn total_errors(&self) -> usize {
+        match self {
+            Self::NoConnectCheck(report) => report.total_errors,
+            Self::BusCheck(report) => report.total_errors,
+            Self::HierarchyPairing(report) => report.total_findings,
+            Self::PinFindings(report) => report.total_findings,
+            Self::NetNames(_) => 0,
+        }
+    }
+
     /// Whether the detailed lists omit findings or markers that the totals count.
     pub fn truncated(&self) -> bool {
         match self {
@@ -281,6 +294,11 @@ impl Report {
     /// so a project edit, or an Undo or Redo of one, after the run always makes it stale.
     pub fn status(&self, project: uuid::Uuid, revision: u64) -> Status {
         if self.project == project && self.revision == revision { Status::Current } else { Status::Stale }
+    }
+
+    /// How many findings of every rule are errors; the rest of `total_findings` are warnings.
+    pub fn total_errors(&self) -> usize {
+        self.rules.iter().map(|run| run.result.total_errors()).sum()
     }
 
     /// The no-connect rule's report, which the schematic findings list navigates.

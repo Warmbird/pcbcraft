@@ -117,6 +117,7 @@ pub(super) struct BusWork {
     entry_names_out: Vec<String>,
     findings: Vec<buses::Finding>,
     total_findings: usize,
+    total_errors: usize,
     truncated: bool,
 }
 
@@ -497,6 +498,7 @@ impl BusWork {
                 buses::BusStatus::LabelConflict => ("bus_label_conflict", "error", true),
             };
             self.total_findings += 1;
+            self.total_errors += usize::from(severity == "error");
             if self.findings.len() < buses::MAX_FINDINGS {
                 let first = self.group_first_bus[g];
                 let bus = &sheet.buses[first];
@@ -767,6 +769,7 @@ impl BusWork {
             };
             if let Some((rule, severity)) = status.finding() {
                 self.total_findings += 1;
+                self.total_errors += usize::from(severity == "error");
                 if self.findings.len() < buses::MAX_FINDINGS {
                     match status {
                         buses::EntryStatus::SeveralNets | buses::EntryStatus::NotMember => {
@@ -815,6 +818,7 @@ impl BusWork {
         meter: &Meter,
     ) -> buses::Report {
         self.total_findings = 0;
+        self.total_errors = 0;
         self.truncated = false;
         for si in 0..project.sheets.len() {
             meter.visit().await;
@@ -823,7 +827,12 @@ impl BusWork {
                 self.evaluate_sheet(project, si, contacts, net_names_work, meter).await;
             }
         }
-        buses::Report { total_findings: self.total_findings, truncated: self.truncated, findings: std::mem::take(&mut self.findings) }
+        buses::Report {
+            total_findings: self.total_findings,
+            total_errors: self.total_errors,
+            truncated: self.truncated,
+            findings: std::mem::take(&mut self.findings),
+        }
     }
 }
 

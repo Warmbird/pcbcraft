@@ -244,6 +244,7 @@ impl Report {
         }
         if let Some(rule) = rule {
             self.total_findings += 1;
+            self.total_errors += usize::from(marked);
             if self.findings.len() + self.wire_findings.len() < MAX_FINDINGS {
                 self.wire_findings.push(WireFinding {
                     key: format!("{rule}/{}", target.junction),
