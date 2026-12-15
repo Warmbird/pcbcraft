@@ -431,9 +431,11 @@ mod tests {
         let align_json = json!({"offset":{"x_nm":1_000_000,"y_nm":2_000_000,"z_nm":500_000},"rotation_mdeg":{"x":0,"y":0,"z":90_000}});
         let (mut session, board_id, fp1, fp2) = build_spec86_session(&step_bytes, Some(sf_json), align_json);
 
-        // 1. Verify MCP / session.inspect() exposes composed world_pose within 1 nm for U2 (Scope 114 fixture).
+        // 1. Verify MCP / session.inspect() exposes composed world_pose within 1 nm for U1 (top) and U2 (bottom Scope 114 fixture).
         let inspected = session.inspect();
         let fps = inspected["project"]["board"]["footprints"].as_array().unwrap();
+        let u1 = fps.iter().find(|f| f["id"] == fp1).unwrap();
+        assert_eq!(u1["model"]["state"], "bound", "{u1}");
         let u2 = fps.iter().find(|f| f["id"] == fp2).unwrap();
         assert_eq!(u2["model"]["state"], "bound", "{u2}");
         assert_eq!(u2["model"]["storage"], "link");
@@ -495,7 +497,7 @@ mod tests {
         let bottom_snap = render_board_with_models(board, Some(&resolver), StandardView::Bottom, [200, 150]).unwrap();
         let has_body_pixel = |img: &crate::render_workspace::snapshot::Image| {
             let [br, bg, bb, _] = Material::ComponentBody.rgba();
-            img.rgba().chunks_exact(4).any(|px| {
+            img.rgba().as_chunks::<4>().0.iter().any(|px| {
                 px[3] == 255
                     && (i16::from(px[0]) - i16::from(br)).abs() <= 35
                     && (i16::from(px[1]) - i16::from(bg)).abs() <= 35
