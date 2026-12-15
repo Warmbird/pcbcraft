@@ -377,7 +377,7 @@ mod tests {
                 json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,"x_nm":x,"y_nm":0}),
             );
         }
-        let component_ids: Vec<String> = session.snapshot().unwrap().components().map(|c| c.id.clone()).collect();
+        let component_ids: Vec<String> = session.snapshot().unwrap().components().map(|c| c.id().to_owned()).collect();
         assert_eq!(component_ids.len(), 2);
         for (idx, component) in component_ids.iter().enumerate() {
             apply(
