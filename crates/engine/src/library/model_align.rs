@@ -569,7 +569,7 @@ fn resolve_model_bytes(
                 id: reference.id.clone(),
                 revision: reference.revision,
             };
-            libraries.item(&key).ok().and_then(|item| item.model().cloned()).map(Arc::new)
+            libraries.item(&key).ok().and_then(|item| item.model())
         })
         .ok_or_else(|| CommandError::NotFound(format!("model record {}/{} r{} is not loaded or pinned", reference.library, reference.id, reference.revision)))?;
 

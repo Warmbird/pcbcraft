@@ -274,7 +274,7 @@ pub(crate) fn resolve_footprint_model_with_bytes(
     resolver: Option<&ModelAssetResolver>,
 ) -> (ResolvedFootprintModel, Option<Arc<[u8]>>) {
     let footprint_id = format!("footprint-{}", footprint.id);
-    let reference = footprint.reference(project).into_owned();
+    let reference = footprint.reference_on(project).unwrap_or("").to_owned();
     let base = |state: ModelState| ResolvedFootprintModel {
         footprint: footprint_id.clone(),
         reference: reference.clone(),
@@ -305,7 +305,7 @@ pub(crate) fn resolve_footprint_model_with_bytes(
     };
     if footprint.library.as_deref() != Some(package.footprint.library.as_str())
         || footprint.definition != package.footprint.id
-        || footprint.definition_revision != Some(package.footprint.revision)
+        || footprint.definition_revision != package.footprint.revision
     {
         return (base(ModelState::Unbound), None);
     }

@@ -7485,7 +7485,8 @@ impl Session {
             id,
             library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO
         ) {
-            check_params(id, params)?;
+            let desc = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
+            check_params(desc, params)?;
             return library::model_align::execute(id, params, self.project.as_deref(), &self.libraries);
         }
         if id == kicad_import::IMPORT {
@@ -8033,7 +8034,8 @@ impl Session {
             id,
             library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO
         ) {
-            check_params(id, params)?;
+            let desc = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
+            check_params(desc, params)?;
             library::model_align::execute(id, params, self.project.as_deref(), &self.libraries)?;
             return Ok(self.revision);
         }

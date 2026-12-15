@@ -273,7 +273,7 @@ fn align_auto_centers_seats_and_orients_from_step_geometry_and_explicit_bounds_w
     // Case B: Real STEP body loaded in a library and resolved via `model` + `footprint_bounds`
     // (skip only if this target lacks a geometry kernel).
     if let Ok(cuboid) = pcbcraft_geometry::Body::cuboid("chip", [0, 500_000, 0], [1_000_000, 1_500_000, 3_000_000]) {
-        let step_bytes = pcbcraft_geometry::write_step("chip", &[&cuboid]).unwrap();
+        let step_bytes = pcbcraft_geometry::write_step("chip", &[cuboid]).unwrap();
         let sha = format!("{:x}", Sha256::digest(&step_bytes));
         let model_json = json!({
             "format": "pcbcraft-model/1",
@@ -291,7 +291,7 @@ fn align_auto_centers_seats_and_orients_from_step_geometry_and_explicit_bounds_w
         let docs = Documents::from([("library.json".into(), manifest.to_string()), ("models/chip-yup.r1.json".into(), model_json.to_string())]);
         let bytes_for_reader = step_bytes.clone();
         let source = NativeSource::load(&docs).unwrap().with_model_reader(move |_| Ok(bytes_for_reader.clone()));
-        session.add_library_source(source).unwrap();
+        session.install_library_source("align-demo", Arc::new(source)).unwrap();
 
         // In file coords (Y-up): X in [0, 1], Y in [0.5, 2.0], Z in [0, 3].
         // After F = Rx(+90°): X in [0, 1], Y in [-3, 0], Z in [0.5, 2.0] (1 mm wide x 3 mm deep, bottom at Z = 0.5 mm).
