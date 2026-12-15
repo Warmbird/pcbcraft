@@ -161,8 +161,10 @@ fn stored_pair_classes_require_keyed_objects_and_preserve_stream_checks() {
     let positional_class = format!(r#"["{class}",1,"Lane",2,null,220000,null,null,null,null,{{}},null,null,["{pair}"]]"#);
     let positional_class_with_layers =
         format!(r#"["{class}",1,"Lane",2,null,220000,null,null,null,null,{{"{l0}":{{"gap_nm":180000}}}},null,null,["{pair}"]]"#);
-    let duplicate_class_gap = format!(r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"gap_nm":220000,"gap_nm":250000,"pairs":["{pair}"]}}"#);
-    let duplicate_class_pairs = format!(r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"gap_nm":220000,"pairs":["{pair}"],"pairs":[]}}"#);
+    let duplicate_class_gap =
+        format!(r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"gap_nm":220000,"gap_nm":250000,"pairs":["{pair}"]}}"#);
+    let duplicate_class_pairs =
+        format!(r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"gap_nm":220000,"pairs":["{pair}"],"pairs":[]}}"#);
     let duplicate_class_layers = format!(
         r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"layers":{{"{l0}":{{"gap_nm":180000}},"{l0}":{{"gap_nm":250000}}}},"pairs":["{pair}"]}}"#
     );
