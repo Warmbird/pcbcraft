@@ -259,7 +259,7 @@ mod tests {
         render_workspace::{
             gpu::PreviewCache,
             native::Request,
-            scene::{self, Colors, Material},
+            scene::{self, Colors},
             snapshot::{StandardView, render_board_with_models},
         },
     };
