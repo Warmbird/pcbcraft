@@ -409,9 +409,8 @@ impl Server {
 
     /// Check each command's raw wire contract without changing normal request validation.
     fn handle_raw(&mut self, msg: Value, raw: &str) -> Option<Value> {
-        let raw_error = raw_duplicate_error(&msg, raw)
-            .map(str::to_owned)
-            .or_else(|| drawing_arc_params(&msg).and_then(|path| raw_drawing_arc_error(raw, path)));
+        let raw_error =
+            raw_duplicate_error(&msg, raw).map(str::to_owned).or_else(|| drawing_arc_params(&msg).and_then(|path| raw_drawing_arc_error(raw, path)));
         self.handle_message(msg, raw_error.as_deref())
     }
 

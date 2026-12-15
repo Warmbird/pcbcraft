@@ -142,13 +142,9 @@ fn stored_pair_classes_require_keyed_objects_and_preserve_stream_checks() {
     let mut row_template_entry = entry.clone();
     row_template_entry["net_classes"]["pair_classes"][0]["layers"][l1.to_string()] = json!("ROW_TOKEN");
     let row_template = row_template_entry.to_string();
-    for bad_row in [
-        "[250000,180000,200000,150000,500000]",
-        "[180000]",
-        "[]",
-        r#"{"gap_nm":180000,"gap_nm":250000}"#,
-        r#"{"gap_nm":180000,"extra":1}"#,
-    ] {
+    for bad_row in
+        ["[250000,180000,200000,150000,500000]", "[180000]", "[]", r#"{"gap_nm":180000,"gap_nm":250000}"#, r#"{"gap_nm":180000,"extra":1}"#]
+    {
         let mut bad_docs = docs.clone();
         bad_docs.insert(ENTRY_POINT.into(), row_template.replace(r#""ROW_TOKEN""#, bad_row).into_bytes());
         assert!(decode_documents(&bad_docs).is_err(), "accepted layer row {bad_row}");
