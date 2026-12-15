@@ -13,11 +13,7 @@ use crate::{
 };
 
 fn parse_alignment(result: &Value) -> Option<Alignment> {
-    if result["alignment"].is_null() {
-        None
-    } else {
-        Some(serde_json::from_value(result["alignment"].clone()).unwrap())
-    }
+    if result["alignment"].is_null() { None } else { Some(serde_json::from_value(result["alignment"].clone()).unwrap()) }
 }
 
 /// Acceptance test 1: `model.align_face` seats cardinal normals (+Z, -Z, +X, -X, +Y, -Y),
@@ -28,9 +24,7 @@ fn align_face_seats_cardinal_tilted_and_source_framed_faces_on_z_zero() {
     let mut session = Session::default();
 
     // Already seated face (normal = -Z, z = 0) -> canonical null alignment.
-    let identity = session
-        .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":1_000_000,"y_nm":-2_000_000,"z_nm":0},"normal":[0.0,0.0,-1.0]}))
-        .unwrap();
+    let identity = session.execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":1_000_000,"y_nm":-2_000_000,"z_nm":0},"normal":[0.0,0.0,-1.0]})).unwrap();
     assert!(identity["alignment"].is_null(), "{identity}");
     assert_eq!(identity["normal_error_mdeg"], 0);
     assert_eq!(identity["seated_z_nm"], 0);
@@ -45,12 +39,7 @@ fn align_face_seats_cardinal_tilted_and_source_framed_faces_on_z_zero() {
         ([2_500_000, 1_000_000, 500_000], [0.0, 1.0, 1.0]),
     ];
     for &(pt, normal) in cases {
-        let result = session
-            .execute(
-                ALIGN_FACE,
-                &json!({"point_nm":{"x_nm":pt[0],"y_nm":pt[1],"z_nm":pt[2]},"normal":normal}),
-            )
-            .unwrap();
+        let result = session.execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":pt[0],"y_nm":pt[1],"z_nm":pt[2]},"normal":normal})).unwrap();
         let alignment = parse_alignment(&result).unwrap();
         alignment.validate().unwrap();
         let tf = alignment.to_transform();
@@ -65,12 +54,8 @@ fn align_face_seats_cardinal_tilted_and_source_framed_faces_on_z_zero() {
     // becomes model point (0, 0, 0.45) with model normal (0, 0, -1) after F = T(0, 0, -0.35) * Rx(+90°).
     // Seating it onto Z = 0 needs offset.z = -450_000 nm and zero rotation.
     let sf = json!({"up_axis":"y","origin_offset":{"x_nm":0,"y_nm":0,"z_nm":-350_000}});
-    let result = session
-        .execute(
-            ALIGN_FACE,
-            &json!({"point_nm":{"x_nm":0,"y_nm":800_000,"z_nm":0},"normal":[0.0,-1.0,0.0],"source_frame":sf}),
-        )
-        .unwrap();
+    let result =
+        session.execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":800_000,"z_nm":0},"normal":[0.0,-1.0,0.0],"source_frame":sf})).unwrap();
     let alignment = parse_alignment(&result).unwrap();
     assert_eq!(alignment.rotation_mdeg, None);
     assert_eq!(alignment.offset, Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -450_000 }));
@@ -86,17 +71,12 @@ fn align_face_rejects_degenerate_normal_and_out_of_range_offset_and_supports_tar
     let mut session = Session::default();
 
     // Zero normal refused.
-    let zero = session
-        .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":0},"normal":[0.0,0.0,0.0]}))
-        .unwrap_err();
+    let zero = session.execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":0},"normal":[0.0,0.0,0.0]})).unwrap_err();
     assert_eq!(zero.code(), crate::error_codes::ErrorCode::InvalidParams);
 
     // Resulting offset exceeding ±100 mm refused.
     let overflow = session
-        .execute(
-            ALIGN_FACE,
-            &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":-80_000_000},"normal":[0.0,0.0,-1.0],"target_z_nm":80_000_000}),
-        )
+        .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":-80_000_000},"normal":[0.0,0.0,-1.0],"target_z_nm":80_000_000}))
         .unwrap_err();
     assert_eq!(overflow.code(), crate::error_codes::ErrorCode::InvalidParams);
 
@@ -327,10 +307,7 @@ fn align_helpers_are_read_only_discoverable_and_compose_with_component_pose() {
     let rev_before = ro.revision();
 
     let face = ro
-        .execute(
-            ALIGN_FACE,
-            &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":500_000},"normal":[0.0,0.0,-1.0],"in_plane_rotation_mdeg":90_000}),
-        )
+        .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":500_000},"normal":[0.0,0.0,-1.0],"in_plane_rotation_mdeg":90_000}))
         .unwrap();
     let two = ro
         .execute(

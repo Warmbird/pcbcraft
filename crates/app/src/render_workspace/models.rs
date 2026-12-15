@@ -60,12 +60,7 @@ impl ModelCoverage {
             ModelState::Unreadable => self.unreadable += 1,
         }
         if state.is_problem() {
-            self.issues.push(ModelIssue {
-                footprint: resolved.footprint.clone(),
-                reference: resolved.reference.clone(),
-                state,
-                reason,
-            });
+            self.issues.push(ModelIssue { footprint: resolved.footprint.clone(), reference: resolved.reference.clone(), state, reason });
         }
     }
 
@@ -82,11 +77,7 @@ impl ModelCoverage {
             .map(|issue| if issue.reference.is_empty() { issue.footprint.as_str() } else { issue.reference.as_str() })
             .collect();
         let suffix = if count > 3 { format!("{}, +{}", sample.join(", "), count - 3) } else { sample.join(", ") };
-        Some(if count == 1 {
-            format!("1 3D model unavailable ({suffix})")
-        } else {
-            format!("{count} 3D models unavailable ({suffix})")
-        })
+        Some(if count == 1 { format!("1 3D model unavailable ({suffix})") } else { format!("{count} 3D models unavailable ({suffix})") })
     }
 
     /// Structured summary for live render-pane inspection.
@@ -269,12 +260,7 @@ mod tests {
         session.apply(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
     }
 
-    fn make_part_library(
-        step_bytes: &[u8],
-        source_frame: Option<Value>,
-        alignment: Option<Value>,
-        reader_bytes: Option<Vec<u8>>,
-    ) -> NativeSource {
+    fn make_part_library(step_bytes: &[u8], source_frame: Option<Value>, alignment: Option<Value>, reader_bytes: Option<Vec<u8>>) -> NativeSource {
         let sha = format!("{:x}", Sha256::digest(step_bytes));
         let mut docs = Documents::from([
             ("library.json".into(), include_str!("../../../../examples/native-parts/library.json").into()),
@@ -366,9 +352,8 @@ mod tests {
         );
 
         // Place R1 and R2 from library part and place their assigned footprints on the board.
-        let resolved = session
-            .execute("library.resolve_part", &json!({"library":"parts-demo","definition":"resistor","definition_revision":1}))
-            .unwrap();
+        let resolved =
+            session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":"resistor","definition_revision":1})).unwrap();
         let digest = resolved["digest"].as_str().unwrap().to_owned();
         for x in [10_000_000, 30_000_000] {
             apply(
@@ -428,11 +413,12 @@ mod tests {
         assert_eq!(u2["model"]["state"], "bound", "{u2}");
         assert_eq!(u2["model"]["storage"], "link");
         let expected_sf = SourceFrame { up_axis: Some(UpAxis::Y), origin_offset: Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -500_000 }) };
-        let expected_align = Alignment::new(PointNm { x_nm: 1_000_000, y_nm: 2_000_000, z_nm: 500_000 }, RotationMdeg { x: 0, y: 0, z: 90_000 })
-            .unwrap()
-            .unwrap();
-        let thickness = session.snapshot().unwrap().board_view(session.snapshot().unwrap().board_target().unwrap()).unwrap().declared_thickness_nm().unwrap();
-        let expected_pose = composed_model_pose(Point { x_nm: 10_000_000, y_nm: 10_000_000 }, 180, true, thickness, Some(&expected_align), Some(&expected_sf));
+        let expected_align =
+            Alignment::new(PointNm { x_nm: 1_000_000, y_nm: 2_000_000, z_nm: 500_000 }, RotationMdeg { x: 0, y: 0, z: 90_000 }).unwrap().unwrap();
+        let thickness =
+            session.snapshot().unwrap().board_view(session.snapshot().unwrap().board_target().unwrap()).unwrap().declared_thickness_nm().unwrap();
+        let expected_pose =
+            composed_model_pose(Point { x_nm: 10_000_000, y_nm: 10_000_000 }, 180, true, thickness, Some(&expected_align), Some(&expected_sf));
         let got_t = u2["model"]["world_pose"]["translation_nm"].as_array().unwrap();
         for i in 0..3 {
             assert!((got_t[i].as_i64().unwrap() - expected_pose.translation_nm[i]).abs() <= 1, "axis {i}: {u2}");
@@ -448,10 +434,7 @@ mod tests {
         assert!(panel_props::format_source_frame(resolved_u2.source_frame.as_ref().unwrap(), Unit::Mm).contains("Y-up"));
         assert!(panel_props::format_alignment(resolved_u2.alignment.as_ref().unwrap(), Unit::Mm).contains("90°"));
         let pose_str = panel_props::format_model_transform(resolved_u2.world_pose.as_ref().unwrap(), Unit::Mm);
-        assert!(
-            pose_str.contains("11") && pose_str.contains("-12") && pose_str.contains("-1.6"),
-            "unexpected pose label: {pose_str}"
-        );
+        assert!(pose_str.contains("11") && pose_str.contains("-12") && pose_str.contains("-1.6"), "unexpected pose label: {pose_str}");
 
         // 3. Verify 3D render_workspace renders both top (+Z > 0) and bottom (-Z < -thickness) models,
         //    cutout + mounting hole substrate succeeds, and snapshot pixels show ComponentBody on both sides.
@@ -489,13 +472,7 @@ mod tests {
         let bottom_snap = render_board_with_models(board, Some(&resolver), StandardView::Bottom, [200, 150]).unwrap();
         let bottom_bare = render_board_with_models(board, None, StandardView::Bottom, [200, 150]).unwrap();
         let changed_pixels = |a: &crate::render_workspace::snapshot::Image, b: &crate::render_workspace::snapshot::Image| {
-            a.rgba()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(b.rgba().as_chunks::<4>().0.iter())
-                .filter(|(pa, pb)| pa != pb)
-                .count()
+            a.rgba().as_chunks::<4>().0.iter().zip(b.rgba().as_chunks::<4>().0.iter()).filter(|(pa, pb)| pa != pb).count()
         };
         assert!(changed_pixels(&top_snap.image, &top_bare.image) > 20, "top snapshot should show component body");
         assert!(changed_pixels(&bottom_snap.image, &bottom_bare.image) > 20, "bottom snapshot should show bottom-side component body");

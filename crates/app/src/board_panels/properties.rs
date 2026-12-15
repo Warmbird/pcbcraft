@@ -488,14 +488,7 @@ pub(crate) fn format_model_transform(tf: &pcbcraft_geometry::Transform, unit: un
     let [tx, ty, tz] = tf.translation_nm;
     let [ax, _, az] = tf.axes;
     let axis = |v: [f64; 3]| format!("({:.3}, {:.3}, {:.3})", clean_zero(v[0]), clean_zero(v[1]), clean_zero(v[2]));
-    format!(
-        "({}, {}, {}) · X {} · Z {}",
-        units::label(tx, unit),
-        units::label(ty, unit),
-        units::label(tz, unit),
-        axis(ax),
-        axis(az)
-    )
+    format!("({}, {}, {}) · X {} · Z {}", units::label(tx, unit), units::label(ty, unit), units::label(tz, unit), axis(ax), axis(az))
 }
 
 fn clean_zero(v: f64) -> f64 {

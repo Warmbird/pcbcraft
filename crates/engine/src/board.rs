@@ -416,11 +416,7 @@ impl Footprint {
 
     /// Report the placement, its pads, terminals, `display_value`, and resolved 3D model state
     /// (including composed `world_pose`), resolving linked 3D model bytes through `resolver` when present.
-    pub(crate) fn inspect_with_models(
-        &self,
-        project: &crate::Project,
-        resolver: Option<&crate::library::sources::ModelAssetResolver>,
-    ) -> Value {
+    pub(crate) fn inspect_with_models(&self, project: &crate::Project, resolver: Option<&crate::library::sources::ModelAssetResolver>) -> Value {
         let definition = project.board.definition_for(self);
         let pins = self.terminals_by_pad();
         let terminals = project.first_component_terminals(self.component);

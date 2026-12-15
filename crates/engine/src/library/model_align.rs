@@ -40,13 +40,48 @@ pub(crate) const COMMANDS: [Command; 3] = [
         title: "Align Model Face",
         summary: "Compute a canonical package model alignment that rotates a chosen model face normal onto the target seating normal (default -Z, pointing down onto the board) and seats the face onto Z = 0 (or target_z_nm / target_point_nm). Composes cleanly with an optional source_frame. Edits nothing.",
         params: &[
-            Param { name: "point_nm", required: true, summary: "A 3D point on the chosen face in nanometres ({x_nm, y_nm, z_nm})", kind: ParamKind::ModelPoint3d },
-            Param { name: "normal", required: true, summary: "Non-zero outward normal vector [nx, ny, nz] of the chosen face", kind: ParamKind::ModelVector3 },
-            Param { name: "source_frame", required: false, summary: "Optional model record source_frame applied before alignment", kind: ParamKind::ModelSourceFrame },
-            Param { name: "target_normal", required: false, summary: "Target outward normal [nx, ny, nz] in the footprint model frame (default [0, 0, -1])", kind: ParamKind::ModelVector3 },
-            Param { name: "target_z_nm", required: false, summary: "Target seating plane Z in nanometres (default 0)", kind: ParamKind::ModelOffsetAxisNm },
-            Param { name: "target_point_nm", required: false, summary: "Optional full 3D target point in nanometres (aligns X, Y and Z instead of Z only)", kind: ParamKind::ModelPoint3d },
-            Param { name: "in_plane_rotation_mdeg", required: false, summary: "Optional Z rotation in whole millidegrees (0..359999) applied after seating", kind: ParamKind::ModelAngleMdeg },
+            Param {
+                name: "point_nm",
+                required: true,
+                summary: "A 3D point on the chosen face in nanometres ({x_nm, y_nm, z_nm})",
+                kind: ParamKind::ModelPoint3d,
+            },
+            Param {
+                name: "normal",
+                required: true,
+                summary: "Non-zero outward normal vector [nx, ny, nz] of the chosen face",
+                kind: ParamKind::ModelVector3,
+            },
+            Param {
+                name: "source_frame",
+                required: false,
+                summary: "Optional model record source_frame applied before alignment",
+                kind: ParamKind::ModelSourceFrame,
+            },
+            Param {
+                name: "target_normal",
+                required: false,
+                summary: "Target outward normal [nx, ny, nz] in the footprint model frame (default [0, 0, -1])",
+                kind: ParamKind::ModelVector3,
+            },
+            Param {
+                name: "target_z_nm",
+                required: false,
+                summary: "Target seating plane Z in nanometres (default 0)",
+                kind: ParamKind::ModelOffsetAxisNm,
+            },
+            Param {
+                name: "target_point_nm",
+                required: false,
+                summary: "Optional full 3D target point in nanometres (aligns X, Y and Z instead of Z only)",
+                kind: ParamKind::ModelPoint3d,
+            },
+            Param {
+                name: "in_plane_rotation_mdeg",
+                required: false,
+                summary: "Optional Z rotation in whole millidegrees (0..359999) applied after seating",
+                kind: ParamKind::ModelAngleMdeg,
+            },
         ],
     },
     Command {
@@ -54,10 +89,30 @@ pub(crate) const COMMANDS: [Command; 3] = [
         title: "Align Model Two Points",
         summary: "Compute a canonical package model alignment registering two model points (such as two pin tips) onto two target points in the footprint model frame (such as two pad centers). Preserves Z-up yaw when both pairs share Z delta, reports pitch mismatch and per-point residuals, and composes with an optional source_frame. Edits nothing.",
         params: &[
-            Param { name: "model_points", required: true, summary: "Two distinct 3D points on the model in nanometres", kind: ParamKind::ModelPoint3dPair },
-            Param { name: "target_points", required: true, summary: "Two distinct corresponding target points in the footprint model frame in nanometres", kind: ParamKind::ModelPoint3dPair },
-            Param { name: "source_frame", required: false, summary: "Optional model record source_frame applied to model_points before alignment", kind: ParamKind::ModelSourceFrame },
-            Param { name: "anchor", required: false, summary: "How pitch mismatch is distributed: midpoint (default, splits symmetrically) or first (pins point 1 to 0 nm)", kind: ParamKind::ModelAlignAnchor },
+            Param {
+                name: "model_points",
+                required: true,
+                summary: "Two distinct 3D points on the model in nanometres",
+                kind: ParamKind::ModelPoint3dPair,
+            },
+            Param {
+                name: "target_points",
+                required: true,
+                summary: "Two distinct corresponding target points in the footprint model frame in nanometres",
+                kind: ParamKind::ModelPoint3dPair,
+            },
+            Param {
+                name: "source_frame",
+                required: false,
+                summary: "Optional model record source_frame applied to model_points before alignment",
+                kind: ParamKind::ModelSourceFrame,
+            },
+            Param {
+                name: "anchor",
+                required: false,
+                summary: "How pitch mismatch is distributed: midpoint (default, splits symmetrically) or first (pins point 1 to 0 nm)",
+                kind: ParamKind::ModelAlignAnchor,
+            },
         ],
     },
     Command {
@@ -65,15 +120,55 @@ pub(crate) const COMMANDS: [Command; 3] = [
         title: "Auto-Align Model",
         summary: "Compute a canonical package model alignment that seats the model bottom onto Z = 0, centers its XY bounds on the footprint, and picks the best 90-degree Z orientation from aspect ratio and optional pin-1 correspondence. Accepts explicit bounds or resolves a placed board footprint and STEP model. Edits nothing.",
         params: &[
-            Param { name: "board", required: false, summary: "Optional board UUID when resolving footprint bounds or a bound model", kind: ParamKind::BoardId },
+            Param {
+                name: "board",
+                required: false,
+                summary: "Optional board UUID when resolving footprint bounds or a bound model",
+                kind: ParamKind::BoardId,
+            },
             Param { name: "footprint", required: false, summary: "Optional placed footprint ID on the open board", kind: ParamKind::FootprintId },
-            Param { name: "model", required: false, summary: "Optional exact model record reference ({library, id, revision}) to read STEP bounds from", kind: ParamKind::ModelReference },
-            Param { name: "model_bounds", required: false, summary: "Optional explicit model 3D bounding box {min_nm, max_nm} in nanometres", kind: ParamKind::ModelBounds3d },
-            Param { name: "footprint_bounds", required: false, summary: "Optional explicit footprint XY bounds {min_x_nm, max_x_nm, min_y_nm, max_y_nm} in the footprint model frame", kind: ParamKind::ModelFootprintBounds },
-            Param { name: "source_frame", required: false, summary: "Optional model record source_frame applied before alignment", kind: ParamKind::ModelSourceFrame },
-            Param { name: "model_pin1_nm", required: false, summary: "Optional pin-1 landmark point on the model in nanometres for polarity selection", kind: ParamKind::ModelPoint3d },
-            Param { name: "footprint_pin1_nm", required: false, summary: "Optional pin-1 target XY point {x_nm, y_nm} in the footprint model frame", kind: ParamKind::ModelPoint2d },
-            Param { name: "target_z_nm", required: false, summary: "Target seating plane Z in nanometres (default 0)", kind: ParamKind::ModelOffsetAxisNm },
+            Param {
+                name: "model",
+                required: false,
+                summary: "Optional exact model record reference ({library, id, revision}) to read STEP bounds from",
+                kind: ParamKind::ModelReference,
+            },
+            Param {
+                name: "model_bounds",
+                required: false,
+                summary: "Optional explicit model 3D bounding box {min_nm, max_nm} in nanometres",
+                kind: ParamKind::ModelBounds3d,
+            },
+            Param {
+                name: "footprint_bounds",
+                required: false,
+                summary: "Optional explicit footprint XY bounds {min_x_nm, max_x_nm, min_y_nm, max_y_nm} in the footprint model frame",
+                kind: ParamKind::ModelFootprintBounds,
+            },
+            Param {
+                name: "source_frame",
+                required: false,
+                summary: "Optional model record source_frame applied before alignment",
+                kind: ParamKind::ModelSourceFrame,
+            },
+            Param {
+                name: "model_pin1_nm",
+                required: false,
+                summary: "Optional pin-1 landmark point on the model in nanometres for polarity selection",
+                kind: ParamKind::ModelPoint3d,
+            },
+            Param {
+                name: "footprint_pin1_nm",
+                required: false,
+                summary: "Optional pin-1 target XY point {x_nm, y_nm} in the footprint model frame",
+                kind: ParamKind::ModelPoint2d,
+            },
+            Param {
+                name: "target_z_nm",
+                required: false,
+                summary: "Target seating plane Z in nanometres (default 0)",
+                kind: ParamKind::ModelOffsetAxisNm,
+            },
         ],
     },
 ];
@@ -275,8 +370,8 @@ fn align_face(params: &Value) -> Result<Value, CommandError> {
     let p_model = sf_tf.apply_point_nm([point.x_nm, point.y_nm, point.z_nm]);
     let n_src = normalize(sf_tf.apply_vector(raw_normal))
         .ok_or_else(|| CommandError::InvalidParams("`normal` must be a finite non-zero 3D vector.".into()))?;
-    let n_dst = normalize(target_normal_raw)
-        .ok_or_else(|| CommandError::InvalidParams("`target_normal` must be a finite non-zero 3D vector.".into()))?;
+    let n_dst =
+        normalize(target_normal_raw).ok_or_else(|| CommandError::InvalidParams("`target_normal` must be a finite non-zero 3D vector.".into()))?;
 
     let mut axes = rotation_between_normals(n_src, n_dst);
     if in_plane_mdeg != 0 {
@@ -404,19 +499,28 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     let model_ref: Option<Reference> = parse_optional(params, "model")?;
 
     let mut resolved_fp_bounds = explicit_fp_bounds;
-    let mut resolved_model_bounds = explicit_model_bounds.map(|b| ([b.min_nm.x_nm, b.min_nm.y_nm, b.min_nm.z_nm], [b.max_nm.x_nm, b.max_nm.y_nm, b.max_nm.z_nm]));
+    let mut resolved_model_bounds =
+        explicit_model_bounds.map(|b| ([b.min_nm.x_nm, b.min_nm.y_nm, b.min_nm.z_nm], [b.max_nm.x_nm, b.max_nm.y_nm, b.max_nm.z_nm]));
 
     // Resolve footprint bounds (and optionally bound STEP model) from an open project board.
     if let Some(fp_id) = footprint_id.as_deref() {
         let project = project.ok_or_else(|| CommandError::Unavailable("open a project to resolve a placed footprint".into()))?;
         let target = project.resolve_board(board_id.as_deref())?;
         let board = project.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board ID".into()))?;
-        let numeric = fp_id.strip_prefix("footprint-").and_then(|s| s.parse::<u64>().ok())
+        let numeric = fp_id
+            .strip_prefix("footprint-")
+            .and_then(|s| s.parse::<u64>().ok())
             .ok_or_else(|| CommandError::InvalidParams("invalid footprint ID".into()))?;
-        let placed = project.board.footprints().iter().find(|f| f.id == numeric)
+        let placed = project
+            .board
+            .footprints()
+            .iter()
+            .find(|f| f.id == numeric)
             .ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
         if resolved_fp_bounds.is_none() {
-            let def = project.board.definition_for(placed)
+            let def = project
+                .board
+                .definition_for(placed)
                 .ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no pinned footprint definition")))?;
             let (bounds, pad1) = footprint_definition_model_bounds(def)?;
             resolved_fp_bounds = Some(bounds);
@@ -426,7 +530,8 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
         }
         if resolved_model_bounds.is_none() && model_ref.is_none() {
             let resolver = libraries.model_asset_resolver();
-            let (resolved, bytes) = board.footprint_model_with_bytes(fp_id, Some(&resolver))
+            let (resolved, bytes) = board
+                .footprint_model_with_bytes(fp_id, Some(&resolver))
                 .ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
             let bytes = bytes.ok_or_else(|| {
                 CommandError::Unavailable(
@@ -451,8 +556,9 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
         resolved_model_bounds = Some(step_bounding_box(&bytes)?);
     }
 
-    let (raw_min, raw_max) = resolved_model_bounds
-        .ok_or_else(|| CommandError::InvalidParams("provide `model_bounds`, `model`, or a placed `footprint` with a readable bound 3D model.".into()))?;
+    let (raw_min, raw_max) = resolved_model_bounds.ok_or_else(|| {
+        CommandError::InvalidParams("provide `model_bounds`, `model`, or a placed `footprint` with a readable bound 3D model.".into())
+    })?;
     let fp = resolved_fp_bounds
         .ok_or_else(|| CommandError::InvalidParams("provide `footprint_bounds` or a placed `footprint` on the open board.".into()))?;
 
@@ -510,20 +616,14 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
         best_choice.ok_or_else(|| CommandError::InvalidParams("could not determine model orientation".into()))?;
     let rcx = (rmin[0] as f64 + rmax[0] as f64) * 0.5;
     let rcy = (rmin[1] as f64 + rmax[1] as f64) * 0.5;
-    let offset = PointNm {
-        x_nm: (fp_cx - rcx).round() as i64,
-        y_nm: (fp_cy - rcy).round() as i64,
-        z_nm: target_z_nm.saturating_sub(rmin[2]),
-    };
+    let offset = PointNm { x_nm: (fp_cx - rcx).round() as i64, y_nm: (fp_cy - rcy).round() as i64, z_nm: target_z_nm.saturating_sub(rmin[2]) };
     let rotation_mdeg = RotationMdeg { x: 0, y: 0, z: best_deg * 1000 };
     let alignment = Alignment::new(offset, rotation_mdeg).map_err(CommandError::InvalidParams)?;
     let align_tf = alignment.as_ref().map_or(Transform::IDENTITY, Alignment::to_transform);
     let composed = model_to_footprint_transform(alignment.as_ref(), source_frame.as_ref());
     let (final_min, final_max) = transform_bounds(&align_tf, model_min, model_max);
-    let size_mismatch_nm = [
-        ((final_max[0] - final_min[0]) - (fp.max_x_nm - fp.min_x_nm)).abs(),
-        ((final_max[1] - final_min[1]) - (fp.max_y_nm - fp.min_y_nm)).abs(),
-    ];
+    let size_mismatch_nm =
+        [((final_max[0] - final_min[0]) - (fp.max_x_nm - fp.min_x_nm)).abs(), ((final_max[1] - final_min[1]) - (fp.max_y_nm - fp.min_y_nm)).abs()];
 
     Ok(json!({
         "alignment": alignment,
@@ -580,7 +680,9 @@ fn resolve_model_bytes(
             };
             libraries.item(&key).ok().and_then(|item| item.model())
         })
-        .ok_or_else(|| CommandError::NotFound(format!("model record {}/{} r{} is not loaded or pinned", reference.library, reference.id, reference.revision)))?;
+        .ok_or_else(|| {
+            CommandError::NotFound(format!("model record {}/{} r{} is not loaded or pinned", reference.library, reference.id, reference.revision))
+        })?;
 
     if let Some(project) = project
         && project.model_storage.mode(reference) == ModelMode::Embed
@@ -604,11 +706,7 @@ fn resolve_model_bytes(
 fn step_bounding_box(bytes: &[u8]) -> Result<([i64; 3], [i64; 3]), CommandError> {
     let read = pcbcraft_geometry::read_step(bytes).map_err(|e| CommandError::Unavailable(e.to_string()))?;
     if !read.refused.is_empty() {
-        return Err(CommandError::Unavailable(format!(
-            "STEP reader refused {} solid item(s): {}",
-            read.refused.len(),
-            read.refused[0].message
-        )));
+        return Err(CommandError::Unavailable(format!("STEP reader refused {} solid item(s): {}", read.refused.len(), read.refused[0].message)));
     }
     let mut min = [i64::MAX; 3];
     let mut max = [i64::MIN; 3];
@@ -658,9 +756,9 @@ fn parse_field<T: for<'de> Deserialize<'de>>(params: &Value, name: &str) -> Resu
 fn parse_optional<T: for<'de> Deserialize<'de>>(params: &Value, name: &str) -> Result<Option<T>, CommandError> {
     match params.get(name) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => serde_json::from_value(value.clone())
-            .map(Some)
-            .map_err(|error| CommandError::InvalidParams(format!("invalid `{name}`: {error}"))),
+        Some(value) => {
+            serde_json::from_value(value.clone()).map(Some).map_err(|error| CommandError::InvalidParams(format!("invalid `{name}`: {error}")))
+        }
     }
 }
 

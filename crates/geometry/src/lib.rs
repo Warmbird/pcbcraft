@@ -196,12 +196,7 @@ impl Transform {
     pub fn matrix_4x4_mm(&self) -> [[f64; 4]; 4] {
         let [x, y, z] = self.axes;
         let t = self.translation_nm.map(|v| v as f64 * 1e-6);
-        [
-            [x[0], y[0], z[0], t[0]],
-            [x[1], y[1], z[1], t[1]],
-            [x[2], y[2], z[2], t[2]],
-            [0.0, 0.0, 0.0, 1.0],
-        ]
+        [[x[0], y[0], z[0], t[0]], [x[1], y[1], z[1], t[1]], [x[2], y[2], z[2], t[2]], [0.0, 0.0, 0.0, 1.0]]
     }
 
     /// The kernel's affine matrix in millimetres: rows 0 to 2 the axes, row 3 the translation,

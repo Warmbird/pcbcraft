@@ -7486,10 +7486,7 @@ impl Session {
         if id == library::sources::lifecycle::INSPECT {
             return self.inspect_lifecycle(params);
         }
-        if matches!(
-            id,
-            library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO
-        ) {
+        if matches!(id, library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO) {
             let desc = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
             check_params(desc, params)?;
             return library::model_align::execute(id, params, self.project.as_deref(), &self.libraries);
@@ -8035,10 +8032,7 @@ impl Session {
             self.complete_packages(params)?;
             return Ok(self.revision);
         }
-        if matches!(
-            id,
-            library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO
-        ) {
+        if matches!(id, library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO) {
             let desc = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
             check_params(desc, params)?;
             library::model_align::execute(id, params, self.project.as_deref(), &self.libraries)?;

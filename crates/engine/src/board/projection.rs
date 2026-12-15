@@ -45,10 +45,7 @@ impl BoardProjection {
 
 /// Inspect the placed footprints of the project's sole physical board in document order,
 /// resolving linked 3D model bytes through `resolver` when present.
-pub(crate) fn placed_footprints_with_models(
-    project: &Project,
-    resolver: Option<&crate::library::sources::ModelAssetResolver>,
-) -> Vec<Value> {
+pub(crate) fn placed_footprints_with_models(project: &Project, resolver: Option<&crate::library::sources::ModelAssetResolver>) -> Vec<Value> {
     project.board.footprints().iter().map(|footprint| footprint.inspect_with_models(project, resolver)).collect()
 }
 

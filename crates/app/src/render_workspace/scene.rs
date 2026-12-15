@@ -39,14 +39,7 @@ pub(super) fn layer_bit(index: usize) -> u128 {
 }
 
 impl Material {
-    pub(super) const ALL: [Self; 6] = [
-        Self::Substrate,
-        Self::Copper,
-        Self::Mask,
-        Self::MaskOverCopper,
-        Self::Silkscreen,
-        Self::ComponentBody,
-    ];
+    pub(super) const ALL: [Self; 6] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen, Self::ComponentBody];
     /// Preview colors in sRGB, shared with the material's base color in the ray tracer.
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {

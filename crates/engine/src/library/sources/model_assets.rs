@@ -75,11 +75,7 @@ impl ModelAssetResolver {
         if !mismatch.is_empty() {
             return ModelAssetLookup::HashMismatch(mismatch.join("; "));
         }
-        ModelAssetLookup::Unavailable(if unavailable.is_empty() {
-            "no installed library folder holds them".into()
-        } else {
-            unavailable.join("; ")
-        })
+        ModelAssetLookup::Unavailable(if unavailable.is_empty() { "no installed library folder holds them".into() } else { unavailable.join("; ") })
     }
 }
 

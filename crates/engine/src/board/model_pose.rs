@@ -331,10 +331,8 @@ pub(crate) fn resolve_footprint_model_with_bytes(
         resolved.definition = Some(definition.clone());
         resolved.storage = Some(storage);
         resolved.alignment = alignment;
-        resolved.reason = Some(format!(
-            "bound model record {}/{} r{} is not pinned in the project",
-            definition.library, definition.id, definition.revision
-        ));
+        resolved.reason =
+            Some(format!("bound model record {}/{} r{} is not pinned in the project", definition.library, definition.id, definition.revision));
         return (resolved, None);
     };
 
@@ -441,10 +439,8 @@ mod tests {
         //   axes = [[0, -1, 0], [-1, 0, 0], [0, 0, -1]]
         //   translation = [11, -12, -2.1] mm
         let pose = composed_model_pose(position, 180, true, thickness_nm, Some(&alignment), None);
-        let expected = Transform {
-            axes: [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
-            translation_nm: [11_000_000, -12_000_000, -2_100_000],
-        };
+        let expected =
+            Transform { axes: [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], translation_nm: [11_000_000, -12_000_000, -2_100_000] };
         assert_transform_within_nm(&pose, &expected, 1);
 
         // Verify a non-origin model point p = (3, 4, 2) mm transforms consistently:
@@ -461,10 +457,7 @@ mod tests {
         //   S -> (-1.2, 2.1, -2.1)
         //   Rz(180°) -> (1.2, -2.1, -2.1)
         //   T(10, -10, 0) -> (11.2, -12.1, -2.1) mm
-        let source_frame = SourceFrame {
-            up_axis: Some(UpAxis::Y),
-            origin_offset: Some(PointNm { x_nm: 100_000, y_nm: -200_000, z_nm: -350_000 }),
-        };
+        let source_frame = SourceFrame { up_axis: Some(UpAxis::Y), origin_offset: Some(PointNm { x_nm: 100_000, y_nm: -200_000, z_nm: -350_000 }) };
         let pose_with_sf = composed_model_pose(position, 180, true, thickness_nm, Some(&alignment), Some(&source_frame));
         let expected_with_sf = Transform {
             // Rz(180°) * Ry(180°) * Rz(90°) * Rx(+90°):
