@@ -460,6 +460,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             sources::lifecycle::LOOKUP => json!({"library":"parts-demo","assertion":"resistor-assessment","assertion_revision":1}),
+            crate::library::model_align::ALIGN_FACE => {
+                json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":500_000},"normal":[0.0,0.0,-1.0]})
+            }
+            crate::library::model_align::ALIGN_TWO_POINTS => json!({
+                "model_points":[{"x_nm":0,"y_nm":0,"z_nm":0},{"x_nm":1_000_000,"y_nm":0,"z_nm":0}],
+                "target_points":[{"x_nm":0,"y_nm":0,"z_nm":0},{"x_nm":0,"y_nm":1_000_000,"z_nm":0}]
+            }),
+            crate::library::model_align::ALIGN_AUTO => json!({
+                "model_bounds":{"min_nm":{"x_nm":-1_000_000,"y_nm":-500_000,"z_nm":200_000},"max_nm":{"x_nm":1_000_000,"y_nm":500_000,"z_nm":1_200_000}},
+                "footprint_bounds":{"min_x_nm":-1_000_000,"max_x_nm":1_000_000,"min_y_nm":-500_000,"max_y_nm":500_000}
+            }),
             _ => {
                 let invalid = json!({"expected_revision":revision + 1,"extra":true});
                 let executed = reader.execute(id, &invalid).unwrap_err();

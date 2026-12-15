@@ -287,7 +287,7 @@ fn align_auto_centers_seats_and_orients_from_step_geometry_and_explicit_bounds_w
             "geometry": {"kind": "step", "sha256": sha, "size_bytes": step_bytes.len()},
             "source_frame": {"up_axis": "y"}
         });
-        let manifest = json!({"format": "pcbcraft-library/1", "id": "align-demo", "name": "Align Demo", "revision": 1});
+        let manifest = json!({"format": "pcbcraft-library/1", "id": "align-demo", "name": "Align Demo", "license": "CC0-1.0"});
         let docs = Documents::from([("library.json".into(), manifest.to_string()), ("models/chip-yup.r1.json".into(), model_json.to_string())]);
         let bytes_for_reader = step_bytes.clone();
         let source = NativeSource::load(&docs).unwrap().with_model_reader(move |_| Ok(bytes_for_reader.clone()));
