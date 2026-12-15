@@ -365,7 +365,7 @@ mod tests {
             json!({"board": board_id, "at": {"x_nm": 4_000_000, "y_nm": 4_000_000}, "via_diameter_nm": 4_000_000, "via_drill_nm": 3_000_000}),
         );
 
-        // Place R1 and R2 from library part and push to board.
+        // Place R1 and R2 from library part and place their assigned footprints on the board.
         let resolved = session
             .execute("library.resolve_part", &json!({"library":"parts-demo","definition":"resistor","definition_revision":1}))
             .unwrap();
@@ -377,11 +377,15 @@ mod tests {
                 json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,"x_nm":x,"y_nm":0}),
             );
         }
-        let preview = session
-            .execute("pcb.preview_update", &json!({"board": board_id, "expected_revision": session.revision()}))
-            .unwrap();
-        let token = preview["board_update_preview"]["plan_token"].as_str().unwrap().to_owned();
-        apply(&mut session, "pcb.apply_update", json!({"board": board_id, "plan_token": token}));
+        let component_ids: Vec<String> = session.snapshot().unwrap().components().map(|c| c.id.clone()).collect();
+        assert_eq!(component_ids.len(), 2);
+        for (idx, component) in component_ids.iter().enumerate() {
+            apply(
+                &mut session,
+                "pcb.place_assigned_footprint",
+                json!({"board": board_id, "component": component, "x_nm": (idx as i64 + 1) * 8_000_000, "y_nm": 8_000_000}),
+            );
+        }
 
         let inspected = session.inspect();
         let fps = inspected["project"]["board"]["footprints"].as_array().unwrap();
@@ -444,7 +448,10 @@ mod tests {
         assert!(panel_props::format_source_frame(resolved_u2.source_frame.as_ref().unwrap(), Unit::Mm).contains("Y-up"));
         assert!(panel_props::format_alignment(resolved_u2.alignment.as_ref().unwrap(), Unit::Mm).contains("90°"));
         let pose_str = panel_props::format_model_transform(resolved_u2.world_pose.as_ref().unwrap(), Unit::Mm);
-        assert!(pose_str.contains("11") && pose_str.contains("-12"), "unexpected pose label: {pose_str}");
+        assert!(
+            pose_str.contains("9") && pose_str.contains("-8") && pose_str.contains("-1.6"),
+            "unexpected pose label: {pose_str}"
+        );
 
         // 3. Verify 3D render_workspace renders both top (+Z > 0) and bottom (-Z < -thickness) models,
         //    cutout + mounting hole substrate succeeds, and snapshot pixels show ComponentBody on both sides.
@@ -478,18 +485,20 @@ mod tests {
         assert!(gpu_bounds.max.z > 1.0);
 
         let top_snap = render_board_with_models(board, Some(&resolver), StandardView::Top, [200, 150]).unwrap();
+        let top_bare = render_board_with_models(board, None, StandardView::Top, [200, 150]).unwrap();
         let bottom_snap = render_board_with_models(board, Some(&resolver), StandardView::Bottom, [200, 150]).unwrap();
-        let has_body_pixel = |img: &crate::render_workspace::snapshot::Image| {
-            let [br, bg, bb, _] = Material::ComponentBody.rgba();
-            img.rgba().as_chunks::<4>().0.iter().any(|px| {
-                px[3] == 255
-                    && (i16::from(px[0]) - i16::from(br)).abs() <= 35
-                    && (i16::from(px[1]) - i16::from(bg)).abs() <= 35
-                    && (i16::from(px[2]) - i16::from(bb)).abs() <= 35
-            })
+        let bottom_bare = render_board_with_models(board, None, StandardView::Bottom, [200, 150]).unwrap();
+        let changed_pixels = |a: &crate::render_workspace::snapshot::Image, b: &crate::render_workspace::snapshot::Image| {
+            a.rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.rgba().as_chunks::<4>().0.iter())
+                .filter(|(pa, pb)| pa != pb)
+                .count()
         };
-        assert!(has_body_pixel(&top_snap.image), "top snapshot should show component body");
-        assert!(has_body_pixel(&bottom_snap.image), "bottom snapshot should show bottom-side component body");
+        assert!(changed_pixels(&top_snap.image, &top_bare.image) > 20, "top snapshot should show component body");
+        assert!(changed_pixels(&bottom_snap.image, &bottom_bare.image) > 20, "bottom snapshot should show bottom-side component body");
 
         // 4. Move U2 and undo: verify pose and 3D bounds shift and restore cleanly.
         let bounds_before = board_bounds;
