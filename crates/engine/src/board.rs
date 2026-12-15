@@ -38,6 +38,7 @@ mod library_migration;
 pub(crate) mod local_nets;
 #[cfg(test)]
 mod lock_storage_tests;
+pub mod model_pose;
 pub(crate) mod net_successors;
 pub mod radius_route;
 pub mod user_artwork;
@@ -411,6 +412,15 @@ impl Footprint {
     /// Report the placement, its pads and terminals, and `display_value`: the value text drawn
     /// on the board (see [`Self::display_value`]), so clients can check it without rendering.
     pub(crate) fn inspect(&self, project: &crate::Project) -> Value {
+        self.inspect_with_models(project, None)
+    }
+
+    /// Like [`Self::inspect`], resolving linked 3D model bytes through `resolver` when present.
+    pub(crate) fn inspect_with_models(
+        &self,
+        project: &crate::Project,
+        resolver: Option<&crate::library::sources::ModelAssetResolver>,
+    ) -> Value {
         let definition = project.board.definition_for(self);
         let pins = self.terminals_by_pad();
         let terminals = project.first_component_terminals(self.component);
@@ -497,6 +507,8 @@ impl Footprint {
             }
             value["pending_removal"] = json!(pending_removal);
         }
+        let (model, _) = model_pose::resolve_footprint_model_with_bytes(project, self, resolver);
+        value["model"] = model.inspect();
         value
     }
 }

@@ -15,6 +15,7 @@ use crate::{Command, CommandError, Param, ParamKind, Session, board::definition:
 pub use compare::compare as compare_parts;
 pub use deletion::ItemRemoval;
 pub use export::Export;
+pub use model_assets::{ModelAssetLookup, ModelAssetResolver};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

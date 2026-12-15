@@ -136,6 +136,18 @@ impl ModelRecord {
 }
 
 impl SourceFrame {
+    /// Convert this source frame into the rigid correction `F = T(origin_offset) · U` from file
+    /// coordinates into the model frame. `UpAxis::Y` applies `Rx(+90°)`, mapping `(x, y, z)` to
+    /// `(x, -z, y)`.
+    pub fn to_transform(&self) -> pcbcraft_geometry::Transform {
+        let axes = match self.up_axis {
+            Some(UpAxis::Y) => [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+            None => pcbcraft_geometry::Transform::IDENTITY.axes,
+        };
+        let translation_nm = self.origin_offset.map_or([0; 3], |o| [o.x_nm, o.y_nm, o.z_nm]);
+        pcbcraft_geometry::Transform { axes, translation_nm }
+    }
+
     /// Refuse identity parts that the canonical writer omits, and offsets beyond ±100 mm.
     fn validate(&self) -> Result<(), String> {
         if self.up_axis.is_none() && self.origin_offset.is_none() {

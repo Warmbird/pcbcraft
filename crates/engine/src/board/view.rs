@@ -888,6 +888,26 @@ impl<'a> BoardView<'a> {
         })
     }
 
+    /// Resolve one placed footprint's 3D model state, provenance and composed world pose.
+    pub fn footprint_model(
+        self,
+        footprint_id: &str,
+        resolver: Option<&crate::library::sources::ModelAssetResolver>,
+    ) -> Option<super::model_pose::ResolvedFootprintModel> {
+        self.footprint_model_with_bytes(footprint_id, resolver).map(|(resolved, _)| resolved)
+    }
+
+    /// Resolve one placed footprint's 3D model along with its verified STEP bytes when `Bound`.
+    pub fn footprint_model_with_bytes(
+        self,
+        footprint_id: &str,
+        resolver: Option<&crate::library::sources::ModelAssetResolver>,
+    ) -> Option<(super::model_pose::ResolvedFootprintModel, Option<Arc<[u8]>>)> {
+        let numeric = footprint_id.strip_prefix("footprint-")?.parse::<u64>().ok()?;
+        let footprint = self.project.board.footprints().iter().find(|f| f.id == numeric)?;
+        Some(super::model_pose::resolve_footprint_model_with_bytes(self.project, footprint, resolver))
+    }
+
     /// Inspect the same names used by physical pads and copper, with aliases and typed
     /// membership kept separate from presentation. Accepted history never follows pending edits.
     pub fn inspect_netlist(self) -> serde_json::Value {

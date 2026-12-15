@@ -466,6 +466,28 @@ enum ParamKind {
     ModelStorageMode,
     /// Per-model storage choices, each an exact model record and link, embed or null.
     ModelStorageChoices,
+    /// A 3D nanometre point `{x_nm, y_nm, z_nm}` within `±MAX_ORIGIN_OFFSET_NM`.
+    ModelPoint3d,
+    /// A 2D nanometre point `{x_nm, y_nm}` within `±MAX_ORIGIN_OFFSET_NM`.
+    ModelPoint2d,
+    /// A 3D finite vector `[nx, ny, nz]`.
+    ModelVector3,
+    /// A pair of 3D nanometre points `[p1, p2]`.
+    ModelPoint3dPair,
+    /// An optional canonical model `SourceFrame`.
+    ModelSourceFrame,
+    /// One bounded nanometre coordinate axis (`±MAX_ORIGIN_OFFSET_NM`).
+    ModelOffsetAxisNm,
+    /// One whole-millidegree rotation angle (`0..360_000`).
+    ModelAngleMdeg,
+    /// Anchor mode for two-point alignment: `midpoint` or `first`.
+    ModelAlignAnchor,
+    /// An exact model record reference `{library, id, revision}`.
+    ModelReference,
+    /// Explicit 3D model bounds `{min_nm, max_nm}`.
+    ModelBounds3d,
+    /// Explicit 2D footprint bounds `{min_x_nm, max_x_nm, min_y_nm, max_y_nm}`.
+    ModelFootprintBounds,
     ClassRules,
     /// Sparse class thermal settings: connection, thermal gap and spoke width.
     ClassThermal,
@@ -822,6 +844,17 @@ impl ParamKind {
                     "model":{"type":"object","additionalProperties":false,"required":["library","id","revision"],
                         "properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}},
                     "mode":{"enum":["link","embed",null]}}}}),
+            Self::ModelPoint3d => library::model_align::point3d_schema(),
+            Self::ModelPoint2d => library::model_align::point2d_schema(),
+            Self::ModelVector3 => library::model_align::vector3_schema(),
+            Self::ModelPoint3dPair => library::model_align::point3d_pair_schema(),
+            Self::ModelSourceFrame => library::model_align::source_frame_schema(),
+            Self::ModelOffsetAxisNm => library::model_align::axis_nm_schema(),
+            Self::ModelAngleMdeg => json!({"type":"integer","minimum":0,"maximum":library::parts::FULL_TURN_MDEG - 1}),
+            Self::ModelAlignAnchor => json!({"type":"string","enum":["midpoint","first"]}),
+            Self::ModelReference => library::model_align::model_reference_schema(),
+            Self::ModelBounds3d => library::model_align::bounds3d_schema(),
+            Self::ModelFootprintBounds => library::model_align::footprint_bounds_schema(),
             Self::VariantPopulation => json!({"type":"object","minProperties":1,
                 "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"type":["boolean","null"]}}),
             Self::OutputRecipeContent => board::output_recipe::schema(),
@@ -1580,6 +1613,32 @@ impl ParamKind {
             Self::ModelStorageMode => Err("must be link or embed"),
             Self::ModelStorageChoices if valid_model_choices(value) => Ok(()),
             Self::ModelStorageChoices => Err("must list one or more exact model records, each with mode link, embed or null"),
+            Self::ModelPoint3d if library::model_align::valid_point3d(value) => Ok(()),
+            Self::ModelPoint3d => Err("must be {x_nm, y_nm, z_nm} integers within ±100 mm"),
+            Self::ModelPoint2d if library::model_align::valid_point2d(value) => Ok(()),
+            Self::ModelPoint2d => Err("must be {x_nm, y_nm} integers within ±100 mm"),
+            Self::ModelVector3 if library::model_align::valid_vector3(value) => Ok(()),
+            Self::ModelVector3 => Err("must be a 3-element array of finite numbers"),
+            Self::ModelPoint3dPair if library::model_align::valid_point3d_pair(value) => Ok(()),
+            Self::ModelPoint3dPair => Err("must be an array of two 3D points within ±100 mm"),
+            Self::ModelSourceFrame if library::model_align::valid_source_frame(value) => Ok(()),
+            Self::ModelSourceFrame => Err("must be a canonical non-identity source_frame ({up_axis: \"y\", origin_offset})"),
+            Self::ModelOffsetAxisNm
+                if value.as_i64().is_some_and(|n| (-library::parts::MAX_ORIGIN_OFFSET_NM..=library::parts::MAX_ORIGIN_OFFSET_NM).contains(&n)) =>
+            {
+                Ok(())
+            }
+            Self::ModelOffsetAxisNm => Err("must be an integer nanometre coordinate within ±100 mm"),
+            Self::ModelAngleMdeg if value.as_u64().is_some_and(|n| n < u64::from(library::parts::FULL_TURN_MDEG)) => Ok(()),
+            Self::ModelAngleMdeg => Err("must be an integer millidegree angle in 0..359999"),
+            Self::ModelAlignAnchor if matches!(value.as_str(), Some("midpoint" | "first")) => Ok(()),
+            Self::ModelAlignAnchor => Err("must be midpoint or first"),
+            Self::ModelReference if library::model_align::valid_model_reference(value) => Ok(()),
+            Self::ModelReference => Err("must be an exact model record reference {library, id, revision}"),
+            Self::ModelBounds3d if library::model_align::valid_bounds3d(value) => Ok(()),
+            Self::ModelBounds3d => Err("must be {min_nm, max_nm} with min <= max within ±100 mm"),
+            Self::ModelFootprintBounds if library::model_align::valid_footprint_bounds(value) => Ok(()),
+            Self::ModelFootprintBounds => Err("must be {min_x_nm, max_x_nm, min_y_nm, max_y_nm} with min <= max within ±100 mm"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
             Self::OutputRecipeContent => Err("must be valid output recipe content or null"),
             Self::AssemblyProfileId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -3891,6 +3950,9 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[19],
     library::sources::COMMANDS[20],
     library::sources::COMMANDS[21],
+    library::model_align::COMMANDS[0],
+    library::model_align::COMMANDS[1],
+    library::model_align::COMMANDS[2],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -6882,6 +6944,9 @@ impl Session {
             | library::sources::PREPARE_PART_PUBLICATION
             | library::sources::PREPARE_PUBLICATION
             | library::sources::PREPARE_MODEL_IMPORT
+            | library::model_align::ALIGN_FACE
+            | library::model_align::ALIGN_TWO_POINTS
+            | library::model_align::ALIGN_AUTO
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
             | library::sources::CHECK_LAND_PATTERN_DEVIATION
@@ -7190,6 +7255,7 @@ impl Session {
         prepared: Option<(board::view::BoardTarget, board::via_nets::RoutedInspection)>,
     ) -> Value {
         let mut prepared = prepared;
+        let model_resolver = self.libraries.model_asset_resolver();
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({
                 "id": p.id(),
@@ -7200,7 +7266,7 @@ impl Session {
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
-                    if projection.in_boards() { value["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
+                    if projection.in_boards() { value["footprints"] = json!(crate::board::projection::placed_footprints_with_models(p, Some(&model_resolver))); }
                     value
                 }).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
@@ -7227,7 +7293,7 @@ impl Session {
             }
             if p.board.baseline.is_some() || !p.board.assignments.is_empty() || p.board.setup.is_some() || p.board.silkscreen.is_some() || p.board.outline.is_some() || p.board.drawings.is_some() || !p.board.footprints().is_empty() {
                 inspected["board"] = json!({"id":p.board_target().map(|target|target.board)});
-                if projection.in_compatibility() { inspected["board"]["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
+                if projection.in_compatibility() { inspected["board"]["footprints"] = json!(crate::board::projection::placed_footprints_with_models(p, Some(&model_resolver))); }
                 inspected["board"]["assignments"] = json!(p.footprint_assignments());
                 if let Some(board) = p.board_target().and_then(|target|p.board_view(target)) {
                     inspected["board"]["netlist"] = board.inspect_netlist();
@@ -7414,6 +7480,13 @@ impl Session {
         }
         if id == library::sources::lifecycle::INSPECT {
             return self.inspect_lifecycle(params);
+        }
+        if matches!(
+            id,
+            library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO
+        ) {
+            check_params(id, params)?;
+            return library::model_align::execute(id, params, self.project.as_deref(), &self.libraries);
         }
         if id == kicad_import::IMPORT {
             let report = self.import_kicad(params)?;
@@ -7954,6 +8027,14 @@ impl Session {
         }
         if id == COMPLETE_PACKAGES {
             self.complete_packages(params)?;
+            return Ok(self.revision);
+        }
+        if matches!(
+            id,
+            library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO
+        ) {
+            check_params(id, params)?;
+            library::model_align::execute(id, params, self.project.as_deref(), &self.libraries)?;
             return Ok(self.revision);
         }
         if id == part_instances::SET_FIELDS {
