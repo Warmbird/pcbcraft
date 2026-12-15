@@ -455,9 +455,9 @@ mod tests {
         let resolver = session.model_asset_resolver();
         let resolved_u2 = board.footprint_model(&fp2, Some(&resolver)).unwrap();
         assert_eq!(resolved_u2.state, ModelState::Bound);
-        assert!(panel_props::format_source_frame(resolved_u2.source_frame.as_ref().unwrap(), Unit::Millimeter).contains("Y-up"));
-        assert!(panel_props::format_alignment(resolved_u2.alignment.as_ref().unwrap(), Unit::Millimeter).contains("90°"));
-        let pose_str = panel_props::format_model_transform(resolved_u2.world_pose.as_ref().unwrap(), Unit::Millimeter);
+        assert!(panel_props::format_source_frame(resolved_u2.source_frame.as_ref().unwrap(), Unit::Mm).contains("Y-up"));
+        assert!(panel_props::format_alignment(resolved_u2.alignment.as_ref().unwrap(), Unit::Mm).contains("90°"));
+        let pose_str = panel_props::format_model_transform(resolved_u2.world_pose.as_ref().unwrap(), Unit::Mm);
         assert!(pose_str.contains("11") && pose_str.contains("-12"), "unexpected pose label: {pose_str}");
 
         // 3. Verify 3D render_workspace renders both top (+Z > 0) and bottom (-Z < -thickness) models,
