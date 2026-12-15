@@ -409,6 +409,11 @@ impl Footprint {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn inspect(&self, project: &crate::Project) -> Value {
+        self.inspect_with_models(project, None)
+    }
+
     /// Report the placement, its pads, terminals, `display_value`, and resolved 3D model state
     /// (including composed `world_pose`), resolving linked 3D model bytes through `resolver` when present.
     pub(crate) fn inspect_with_models(
