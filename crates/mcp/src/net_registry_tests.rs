@@ -1048,6 +1048,183 @@ fn pair_class_commands_share_live_headless_and_read_only_mcp_behavior() {
     assert_eq!(encode_documents(editor.session.snapshot().unwrap()).unwrap(), encode_documents(after_set).unwrap());
 }
 
+/// Raw wire MCP pair-class requests must reject duplicate JSON members before normalization
+/// coalesces them, across untimed and timed servers, single and batch frames, and preview and
+/// apply calls, without advancing revision or mutating the catalog or undo history.
+#[test]
+fn pair_class_wire_refuses_repeated_members_timed_and_untimed() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, net_classes, net_labels};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let layer = setup.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+    for (index, name) in ["SIG_P", "SIG_N"].into_iter().enumerate() {
+        apply(&mut setup, net_labels::ADD, json!({"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":0}));
+        let id = setup.project().unwrap().net_labels().last().unwrap().object_id();
+        apply(&mut setup, nets::PROMOTE, json!({"anchor":{"net_label":id}}));
+    }
+    let ids: Vec<Value> = setup.project().unwrap().inspect_net_registry().unwrap()["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|net| net["id"].is_string())
+        .map(|net| net["id"].clone())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let pair = nets::new_pair_id().unwrap();
+    apply(&mut setup, nets::CREATE_PAIR, json!({"pair":pair,"name":"SIG","positive":ids[0],"negative":ids[1]}));
+    let snapshot = setup.snapshot().unwrap();
+    let class = nets::new_pair_id().unwrap();
+
+    let reply = |server: &mut crate::Server, line: &str| serde_json::from_str::<Value>(&server.handle_line(line).unwrap()).unwrap();
+    let body = |msg: &Value| serde_json::from_str::<Value>(msg["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let envelope = |command: &str, raw_params: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"execute","arguments":{{"command":"{command}","inspect":false,"params":{raw_params}}}}}}}"#
+        )
+    };
+
+    for timed in [false, true] {
+        let (mut server, captured) = if timed {
+            let (sink, captured) = crate::TimingSink::memory();
+            (crate::Server::new(Box::new(Headless::with_project(snapshot.clone()))).with_timing(sink), Some(captured))
+        } else {
+            (crate::Server::new(Box::new(Headless::with_project(snapshot.clone()))), None)
+        };
+
+        let opening_rev = server.backend().call("project.inspect", json!({})).unwrap()["revision"].as_u64().unwrap();
+        let seed_params = json!({
+            "class": class,
+            "name": "Fast",
+            "priority": 2,
+            "gap_nm": 180_000,
+            "layers": {(layer.to_string()): {"gap_nm": 160_000}},
+            "pairs": [pair],
+            "expected_revision": opening_rev
+        })
+        .to_string();
+        let seeded = reply(&mut server, &envelope(net_classes::SET_PAIR_CLASS, &seed_params));
+        assert_ne!(seeded["result"]["isError"], true, "{seeded}");
+
+        let before = server.backend().call("project.inspect", json!({})).unwrap();
+        let rev = before["revision"].as_u64().unwrap();
+        assert_eq!(before["can_undo"], true);
+        assert_eq!(before["can_redo"], false);
+        assert_eq!(before["project"]["net_classes"]["pair_classes"][0]["pairs"], json!([pair]));
+
+        let mut duplicates = Vec::new();
+        for dry_run in [false, true] {
+            let dry = if dry_run { r#","dry_run":true"# } else { "" };
+            // Repeated canonical copper-layer UUID with contradictory gaps.
+            duplicates.push(envelope(
+                net_classes::SET_PAIR_CLASS,
+                &format!(
+                    r#"{{"class":"{class}","name":"Fast","priority":2,"gap_nm":180000,"layers":{{"{layer}":{{"gap_nm":150000}},"{layer}":{{"gap_nm":250000}}}},"pairs":["{pair}"],"expected_revision":{rev}{dry}}}"#
+                ),
+            ));
+            // Duplicate top-level dimension.
+            duplicates.push(envelope(
+                net_classes::SET_PAIR_CLASS,
+                &format!(
+                    r#"{{"class":"{class}","name":"Fast","priority":2,"gap_nm":150000,"gap_nm":250000,"pairs":["{pair}"],"expected_revision":{rev}{dry}}}"#
+                ),
+            ));
+            // Duplicate dimension inside a layer row.
+            duplicates.push(envelope(
+                net_classes::SET_PAIR_CLASS,
+                &format!(
+                    r#"{{"class":"{class}","name":"Fast","priority":2,"layers":{{"{layer}":{{"gap_nm":150000,"gap_nm":250000}}}},"pairs":["{pair}"],"expected_revision":{rev}{dry}}}"#
+                ),
+            ));
+            // Pair membership overwritten by an empty array.
+            duplicates.push(envelope(
+                net_classes::SET_PAIR_CLASS,
+                &format!(
+                    r#"{{"class":"{class}","name":"Fast","priority":2,"gap_nm":180000,"pairs":["{pair}"],"pairs":[],"expected_revision":{rev}{dry}}}"#
+                ),
+            ));
+            // Duplicate class key on remove.
+            duplicates.push(envelope(
+                net_classes::REMOVE_PAIR_CLASS,
+                &format!(r#"{{"class":"{class}","class":"{class}","expected_revision":{rev}{dry}}}"#),
+            ));
+        }
+        // Duplicate dimension inside `pair_override` on resolve.
+        duplicates.push(envelope(
+            net_classes::RESOLVE_PAIR_CLASS,
+            &format!(r#"{{"pair":"{pair}","pair_override":{{"gap_nm":150000,"gap_nm":250000}},"expected_revision":{rev}}}"#),
+        ));
+
+        for duplicate in &duplicates {
+            let refused = reply(&mut server, duplicate);
+            assert_eq!(refused["id"], 1);
+            assert!(refused.get("error").is_none(), "{refused}");
+            assert_eq!(refused["result"]["isError"], true, "{refused}");
+            assert_eq!(refused["result"]["content"][0]["text"], "Duplicate member in the pair-class request.");
+            assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params");
+
+            let batch_first = reply(&mut server, &format!(r#"[{duplicate},{{"jsonrpc":"2.0","id":2,"method":"ping"}}]"#));
+            assert_eq!(batch_first, json!([refused, {"jsonrpc":"2.0","id":2,"result":{}}]));
+            let batch_second = reply(&mut server, &format!(r#"[{{"jsonrpc":"2.0","id":2,"method":"ping"}},{duplicate}]"#));
+            assert_eq!(batch_second, json!([{"jsonrpc":"2.0","id":2,"result":{}}, refused]));
+
+            assert_eq!(server.backend().call("project.inspect", json!({})).unwrap(), before);
+        }
+
+        // Valid preview and apply controls still succeed on the exact expected revision and keep undo intact.
+        let valid_preview = envelope(
+            net_classes::SET_PAIR_CLASS,
+            &format!(
+                r#"{{"class":"{class}","name":"Fast","priority":2,"gap_nm":220000,"layers":{{"{layer}":{{"gap_nm":190000}}}},"pairs":["{pair}"],"expected_revision":{rev},"dry_run":true}}"#
+            ),
+        );
+        let preview_reply = reply(&mut server, &valid_preview);
+        assert_ne!(preview_reply["result"]["isError"], true, "{preview_reply}");
+        assert_eq!(body(&preview_reply)["pair_class_change"]["changed"], true);
+        assert_eq!(server.backend().call("project.inspect", json!({})).unwrap(), before);
+
+        let valid_apply = envelope(
+            net_classes::SET_PAIR_CLASS,
+            &format!(
+                r#"{{"class":"{class}","name":"Fast","priority":2,"gap_nm":220000,"layers":{{"{layer}":{{"gap_nm":190000}}}},"pairs":["{pair}"],"expected_revision":{rev}}}"#
+            ),
+        );
+        let applied = reply(&mut server, &valid_apply);
+        assert_ne!(applied["result"]["isError"], true, "{applied}");
+        assert_eq!(body(&applied)["revision"], json!(rev + 1));
+        let after_apply = server.backend().call("project.inspect", json!({})).unwrap();
+        assert_eq!(after_apply["revision"], json!(rev + 1));
+        assert_eq!(after_apply["project"]["net_classes"]["pair_classes"][0]["gap_nm"], 220_000);
+
+        let undone_once = reply(&mut server, &envelope("edit.undo", "{}"));
+        assert_ne!(undone_once["result"]["isError"], true, "{undone_once}");
+        let after_first_undo = server.backend().call("project.inspect", json!({})).unwrap();
+        assert_eq!(after_first_undo["project"], before["project"]);
+        assert_eq!(after_first_undo["can_undo"], true);
+
+        let undone_twice = reply(&mut server, &envelope("edit.undo", "{}"));
+        assert_ne!(undone_twice["result"]["isError"], true, "{undone_twice}");
+        let after_second_undo = server.backend().call("project.inspect", json!({})).unwrap();
+        assert!(after_second_undo["project"].get("net_classes").is_none());
+        assert_eq!(after_second_undo["can_undo"], false);
+
+        if let Some(captured) = captured {
+            let records = captured.lock().unwrap();
+            let refused_count = records
+                .iter()
+                .filter(|record| {
+                    !record.ok
+                        && matches!(
+                            record.command.as_deref(),
+                            Some(net_classes::SET_PAIR_CLASS | net_classes::REMOVE_PAIR_CLASS | net_classes::RESOLVE_PAIR_CLASS)
+                        )
+                })
+                .count();
+            assert_eq!(refused_count, duplicates.len() * 3, "single + 2 batch refusals per duplicate shape");
+        }
+    }
+}
+
 /// Track capacity reports the same per-segment result through live and headless
 /// dispatch, including a net whose board presence is an explicit via assignment,
 /// and keeps its report when full inspection is suppressed.

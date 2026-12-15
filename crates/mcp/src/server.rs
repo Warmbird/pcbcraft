@@ -11,7 +11,12 @@ use craft_control::read_frame_timed;
 use craft_control::{Frame, read_frame, write_frame};
 
 use crate::backend::Backend;
-use pcbcraft_engine::{ADD_DRAWING, SET_DRAWING, board::drawing::DrawingArc, error_codes::ErrorCode};
+use pcbcraft_engine::{
+    ADD_DRAWING, SET_DRAWING,
+    board::drawing::DrawingArc,
+    error_codes::ErrorCode,
+    net_classes::{REMOVE_PAIR_CLASS, RESOLVE_PAIR_CLASS, SET_PAIR_CLASS},
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::timing::{CallRecord, CallStart, PhaseDetails, SessionKind, duration_ns, elapsed_ns};
@@ -89,9 +94,21 @@ fn has_raw_intent_edit(message: &Value) -> bool {
         && params["arguments"]["params"].is_object()
 }
 
+/// Pair-class requests need their original JSON: normalization keeps only the last of two
+/// repeated members, so a repeated canonical layer UUID, dimension, or `pairs` array could
+/// silently replace or clear the first.
+fn has_raw_pair_class_request(message: &Value) -> bool {
+    let params = &message["params"];
+    message.get("id").is_some()
+        && message["method"] == "tools/call"
+        && params["name"] == "execute"
+        && matches!(params["arguments"]["command"].as_str(), Some(SET_PAIR_CLASS | REMOVE_PAIR_CLASS | RESOLVE_PAIR_CLASS))
+        && params["arguments"].is_object()
+}
+
 /// Whether a message carries members that must be checked before normalization.
 fn needs_raw_check(message: &Value) -> bool {
-    has_raw_remap_item(message) || has_raw_intent_edit(message) || has_raw_drawing_arcs(message)
+    has_raw_remap_item(message) || has_raw_intent_edit(message) || has_raw_pair_class_request(message) || has_raw_drawing_arcs(message)
 }
 
 /// Borrow the selected member's exact bytes, including any repeated keys inside it.
@@ -219,6 +236,12 @@ fn raw_intent_duplicate(mut text: &str) -> Option<&'static str> {
     }
     let repeated = serde_json::Deserializer::from_str(text).deserialize_any(RepeatedKeys).ok()?;
     repeated.then_some("Duplicate member in the electrical intent request.")
+}
+
+/// Refuse a pair-class request whose raw JSON repeats a member at any depth.
+fn raw_pair_class_duplicate(text: &str) -> Option<&'static str> {
+    let repeated = serde_json::Deserializer::from_str(text).deserialize_any(RepeatedKeys).ok()?;
+    repeated.then_some("Duplicate member in the pair-class request.")
 }
 
 /// Detect duplicate item members and drawing/unit keys; keep normalized size accounting.
@@ -386,15 +409,9 @@ impl Server {
 
     /// Check each command's raw wire contract without changing normal request validation.
     fn handle_raw(&mut self, msg: Value, raw: &str) -> Option<Value> {
-        let raw_error = if has_raw_remap_item(&msg) {
-            raw_remap_duplicate(raw).map(str::to_owned)
-        } else if has_raw_intent_edit(&msg) {
-            raw_intent_duplicate(raw).map(str::to_owned)
-        } else if let Some(path) = drawing_arc_params(&msg) {
-            raw_drawing_arc_error(raw, path)
-        } else {
-            None
-        };
+        let raw_error = raw_duplicate_error(&msg, raw)
+            .map(str::to_owned)
+            .or_else(|| drawing_arc_params(&msg).and_then(|path| raw_drawing_arc_error(raw, path)));
         self.handle_message(msg, raw_error.as_deref())
     }
 
@@ -945,13 +962,14 @@ fn workflow_guide_contents() -> Value {
     json!({"contents": [{"uri": WORKFLOW_GUIDE_URI, "mimeType": "text/markdown", "text": workflow_guide()}]})
 }
 
-/// Inspect raw wire JSON for duplicate remap or electrical intent keys.
-#[cfg(not(target_arch = "wasm32"))]
+/// Inspect raw wire JSON for duplicate remap, electrical intent, or pair-class keys.
 fn raw_duplicate_error(msg: &Value, raw: &str) -> Option<&'static str> {
     if has_raw_remap_item(msg) {
         raw_remap_duplicate(raw)
     } else if has_raw_intent_edit(msg) {
         raw_intent_duplicate(raw)
+    } else if has_raw_pair_class_request(msg) {
+        raw_pair_class_duplicate(raw)
     } else {
         None
     }

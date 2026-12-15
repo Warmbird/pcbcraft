@@ -94,11 +94,12 @@ A nonempty `net_classes.pair_classes` array uses `pcbcraft-net-classes/5` in
 `pcbcraft-project/79`. It may accompany an empty ordinary `definitions` array,
 as well as optional class thermal settings and optional saved Simulation setups
 (`"simulation_setup": true` with `simulation.json`).
-Each pair class carries a non-nil UUID `id` and a positive `revision` that starts
-at 1 and increments on each edit, net-class rebind or pair-removal prune.
-Class and member UUID lists are sorted by UUID; both classes and memberships
-have fixed caps. When present, `layers` maps 1–64 distinct lowercase hyphenated,
-non-nil layer UUIDs to sparse rows. New or changed rows must address current copper.
+Each pair class is a keyed JSON object carrying a non-nil UUID `id` and a
+positive `revision` that starts at 1 and increments on each edit, net-class
+rebind or pair-removal prune. Class and member UUID lists are sorted by UUID;
+both classes and memberships have fixed caps. When present, `layers` maps 1–64
+distinct lowercase hyphenated, non-nil layer UUIDs to keyed sparse objects. New
+or changed rows must address current copper.
 A saved row whose layer no longer exists keeps its UUID: it may be retained unchanged
 or removed, but cannot resolve on a different layer. Omit unspecified dimensions rather
 than writing `null`, and omit the map when there are no overrides. Default and

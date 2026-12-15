@@ -10,11 +10,13 @@ use crate::{
     persistence::{Documents, DocumentsEncoder, present},
 };
 use adoption::OccurrencePreparation;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    fmt,
+    marker::PhantomData,
     sync::Arc,
 };
 use uuid::Uuid;
@@ -28,20 +30,64 @@ pub const REMOVE_PAIR_CLASS: &str = "pair_classes.remove";
 /// Resolve the sparse dimensions and their provenance without applying them.
 pub const RESOLVE_PAIR_CLASS: &str = "pair_classes.resolve";
 
+/// Native pair-class records and dimension rows are keyed objects, never positional arrays.
+/// Preserve the original key stream so Serde still checks missing, duplicate, and unknown fields.
+fn stored_object<'de, D: de::Deserializer<'de>, T: Deserialize<'de>>(de: D, expected: &'static str) -> Result<T, D::Error> {
+    struct Object<T>(&'static str, PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(self.0)
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    de.deserialize_map(Object(expected, PhantomData))
+}
+
 /// Sparse dimensions for one copper layer or a higher-precedence rule at the query location.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PairDimensions {
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gap_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub width_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub neck_gap_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub neck_width_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub neck_max_length_nm: Option<i64>,
+}
+
+impl<'de> Deserialize<'de> for PairDimensions {
+    /// Require a keyed object while preserving Serde's duplicate, null, and unknown field checks.
+    fn deserialize<D: de::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawPairDimensions {
+            #[serde(default, deserialize_with = "present")]
+            gap_nm: Option<i64>,
+            #[serde(default, deserialize_with = "present")]
+            width_nm: Option<i64>,
+            #[serde(default, deserialize_with = "present")]
+            neck_gap_nm: Option<i64>,
+            #[serde(default, deserialize_with = "present")]
+            neck_width_nm: Option<i64>,
+            #[serde(default, deserialize_with = "present")]
+            neck_max_length_nm: Option<i64>,
+        }
+        stored_object::<D, RawPairDimensions>(de, "a pair dimensions object").map(|raw| Self {
+            gap_nm: raw.gap_nm,
+            width_nm: raw.width_nm,
+            neck_gap_nm: raw.neck_gap_nm,
+            neck_width_nm: raw.neck_width_nm,
+            neck_max_length_nm: raw.neck_max_length_nm,
+        })
+    }
 }
 
 const MAX_LAYER_ROWS: usize = 64;
@@ -77,57 +123,105 @@ impl PairDimensions {
 }
 
 /// Pair classes have their own identity, positive revision and optional reference to ordinary net rules.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PairClass {
     pub id: Uuid,
     pub revision: u32,
     pub name: String,
     pub priority: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_class: Option<Uuid>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gap_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub width_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub neck_gap_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub neck_width_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub neck_max_length_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "stored_layers")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub layers: BTreeMap<Uuid, PairDimensions>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_uncoupled_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_skew_nm: Option<i64>,
     pub pairs: Vec<Uuid>,
 }
 
+impl<'de> Deserialize<'de> for PairClass {
+    /// Require a keyed object while preserving Serde's missing, duplicate, and unknown field checks.
+    fn deserialize<D: de::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawPairClass {
+            id: Uuid,
+            revision: u32,
+            name: String,
+            priority: u32,
+            #[serde(default, deserialize_with = "present")]
+            net_class: Option<Uuid>,
+            #[serde(default, deserialize_with = "present")]
+            gap_nm: Option<i64>,
+            #[serde(default, deserialize_with = "present")]
+            width_nm: Option<i64>,
+            #[serde(default, deserialize_with = "present")]
+            neck_gap_nm: Option<i64>,
+            #[serde(default, deserialize_with = "present")]
+            neck_width_nm: Option<i64>,
+            #[serde(default, deserialize_with = "present")]
+            neck_max_length_nm: Option<i64>,
+            #[serde(default, deserialize_with = "stored_layers")]
+            layers: BTreeMap<Uuid, PairDimensions>,
+            #[serde(default, deserialize_with = "present")]
+            max_uncoupled_nm: Option<i64>,
+            #[serde(default, deserialize_with = "present")]
+            max_skew_nm: Option<i64>,
+            pairs: Vec<Uuid>,
+        }
+        stored_object::<D, RawPairClass>(de, "a pair class object").map(|raw| Self {
+            id: raw.id,
+            revision: raw.revision,
+            name: raw.name,
+            priority: raw.priority,
+            net_class: raw.net_class,
+            gap_nm: raw.gap_nm,
+            width_nm: raw.width_nm,
+            neck_gap_nm: raw.neck_gap_nm,
+            neck_width_nm: raw.neck_width_nm,
+            neck_max_length_nm: raw.neck_max_length_nm,
+            layers: raw.layers,
+            max_uncoupled_nm: raw.max_uncoupled_nm,
+            max_skew_nm: raw.max_skew_nm,
+            pairs: raw.pairs,
+        })
+    }
+}
+
 /// Read native rows before a map decoder can coalesce repeated authored keys.
-fn stored_layers<'de, D: serde::Deserializer<'de>>(de: D) -> Result<BTreeMap<Uuid, PairDimensions>, D::Error> {
+fn stored_layers<'de, D: de::Deserializer<'de>>(de: D) -> Result<BTreeMap<Uuid, PairDimensions>, D::Error> {
     struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
+    impl<'de> de::Visitor<'de> for Visitor {
         type Value = BTreeMap<Uuid, PairDimensions>;
 
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("a nonempty map of distinct canonical copper layer IDs")
         }
 
-        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut rows = BTreeMap::new();
             while let Some(key) = map.next_key::<String>()? {
                 let Some(id) = parse_canonical_non_nil_uuid(&key) else {
-                    return Err(serde::de::Error::custom("Invalid copper layer ID."));
+                    return Err(de::Error::custom("Invalid copper layer ID."));
                 };
                 if rows.len() == MAX_LAYER_ROWS || rows.contains_key(&id) {
-                    return Err(serde::de::Error::custom("Use at most 64 distinct copper layer IDs."));
+                    return Err(de::Error::custom("Use at most 64 distinct copper layer IDs."));
                 }
                 rows.insert(id, map.next_value()?);
             }
             if rows.is_empty() {
-                return Err(serde::de::Error::custom("Omit empty layer overrides."));
+                return Err(de::Error::custom("Omit empty layer overrides."));
             }
             Ok(rows)
         }
@@ -135,13 +229,32 @@ fn stored_layers<'de, D: serde::Deserializer<'de>>(de: D) -> Result<BTreeMap<Uui
     de.deserialize_map(Visitor)
 }
 
-/// An explicitly present pair-class array is nonempty; net-only catalogs omit it.
-pub(super) fn nonempty_definitions<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<PairClass>, D::Error> {
-    let classes = Vec::<PairClass>::deserialize(de)?;
-    if classes.is_empty() || classes.len() > MAX_CLASSES {
-        return Err(serde::de::Error::custom("Omit the pair-class list or provide 1–256 definitions."));
+/// An explicitly present pair-class array is nonempty and bounded; net-only catalogs omit it.
+pub(super) fn nonempty_definitions<'de, D: de::Deserializer<'de>>(de: D) -> Result<Vec<PairClass>, D::Error> {
+    struct ClassList;
+    impl<'de> de::Visitor<'de> for ClassList {
+        type Value = Vec<PairClass>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a nonempty list of pair class objects")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let invalid_length = || de::Error::custom("Omit the pair-class list or provide 1–256 definitions.");
+            let mut classes = Vec::new();
+            while classes.len() < MAX_CLASSES {
+                let Some(class) = seq.next_element::<PairClass>()? else {
+                    return if classes.is_empty() { Err(invalid_length()) } else { Ok(classes) };
+                };
+                classes.push(class);
+            }
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(invalid_length());
+            }
+            Ok(classes)
+        }
     }
-    Ok(classes)
+    de.deserialize_seq(ClassList)
 }
 
 /// Identify commands that use the shared deferred pair-class preparation path.
