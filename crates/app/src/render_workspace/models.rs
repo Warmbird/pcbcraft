@@ -272,29 +272,19 @@ mod tests {
     fn make_part_library(
         step_bytes: &[u8],
         source_frame: Option<Value>,
-        alignment: Value,
+        alignment: Option<Value>,
         reader_bytes: Option<Vec<u8>>,
     ) -> NativeSource {
         let sha = format!("{:x}", Sha256::digest(step_bytes));
-        let manifest = json!({"format":"pcbcraft-library/1","id":"mech-demo","name":"Mech Demo","license":"CC0-1.0"});
-        let symbol = json!({
-            "format":"pcbcraft-symbol/1","library":"mech-demo","id":"ic","revision":1,
-            "name":"IC","reference_prefix":"U","default_value":"IC",
-            "units":[{"unit":1,"pins":[
-                {"number":"1","name":"P1","electrical_type":"passive","at":{"x_nm":-5_080_000,"y_nm":0},"length_nm":2_540_000,"orientation":"right"},
-                {"number":"2","name":"P2","electrical_type":"passive","at":{"x_nm":5_080_000,"y_nm":0},"length_nm":2_540_000,"orientation":"left"}
-            ],"shapes":[{"kind":"rectangle","start":{"x_nm":-2_540_000,"y_nm":-2_540_000},"end":{"x_nm":2_540_000,"y_nm":2_540_000}}]}]
-        });
-        let footprint = json!({
-            "format":"pcbcraft-footprint/1","library":"mech-demo","id":"pkg-a","revision":1,
-            "name":"PKG_A","reference_prefix":"U",
-            "pads":[
-                {"number":"1","at":{"x_nm":-1_000_000,"y_nm":0},"width_nm":800_000,"height_nm":1_200_000,"kind":"smd","shape":"rectangle","side":"front"},
-                {"number":"2","at":{"x_nm":1_000_000,"y_nm":0},"width_nm":800_000,"height_nm":1_200_000,"kind":"smd","shape":"rectangle","side":"front"}
-            ]
-        });
+        let mut docs = Documents::from([
+            ("library.json".into(), include_str!("../../../../examples/native-parts/library.json").into()),
+            ("symbols/resistor.json".into(), include_str!("../../../../examples/native-parts/symbols/resistor.json").into()),
+            ("footprints/resistor-0603.json".into(), include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").into()),
+            ("categories/resistor.json".into(), include_str!("../../../../examples/native-parts/categories/resistor.json").into()),
+            ("parts/resistor.json".into(), include_str!("../../../../examples/native-parts/parts/resistor.json").into()),
+        ]);
         let mut model_json = json!({
-            "format":"pcbcraft-model/1","library":"mech-demo","id":"body-a","revision":1,
+            "format":"pcbcraft-model/1","library":"parts-demo","id":"body-a","revision":1,
             "name":"Body A","license":"CC0-1.0",
             "source":{"kind":"original","reference":"mech-test","locator":"spec86"},
             "redistribution":"allowed",
@@ -303,24 +293,16 @@ mod tests {
         if let Some(sf) = source_frame {
             model_json["source_frame"] = sf;
         }
-        let part = json!({
-            "format":BOUND_PART_FORMAT,"library":"mech-demo","id":"ic-part","revision":1,
-            "name":"IC Part","description":"Test IC","default_value":"IC","reference_prefix":"U",
-            "symbol":{"library":"mech-demo","id":"ic","revision":1},
-            "default_package":"pkg-a",
-            "packages":{"pkg-a":{
-                "footprint":{"library":"mech-demo","id":"pkg-a","revision":1},
-                "pin_map":{"1":["1"],"2":["2"]},
-                "model":{"kind":"library","definition":{"library":"mech-demo","id":"body-a","revision":1},"alignment":alignment}
-            }}
-        });
-        let docs = Documents::from([
-            ("library.json".into(), manifest.to_string()),
-            ("symbols/ic.r1.json".into(), symbol.to_string()),
-            ("footprints/pkg-a.r1.json".into(), footprint.to_string()),
-            ("models/body-a.r1.json".into(), model_json.to_string()),
-            ("parts/ic-part.r1.json".into(), part.to_string()),
-        ]);
+        let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+        part["format"] = json!(BOUND_PART_FORMAT);
+        let mut binding = json!({"kind":"library","definition":{"library":"parts-demo","id":"body-a","revision":1}});
+        if let Some(align) = alignment {
+            binding["alignment"] = align;
+        }
+        part["packages"]["0603"]["model"] = binding;
+        docs.insert("parts/resistor.json".into(), part.to_string());
+        docs.insert("models/body-a.r1.json".into(), model_json.to_string());
+
         let mut source = NativeSource::load(&docs).unwrap();
         if let Some(bytes) = reader_bytes {
             source = source.with_model_reader(move |_: &ModelRecord| Ok(bytes.clone()));
@@ -328,11 +310,11 @@ mod tests {
         source
     }
 
-    fn build_spec86_session(step_bytes: &[u8], source_frame: Option<Value>, alignment: Value) -> (Session, String, String, String) {
+    fn build_spec86_session(step_bytes: &[u8], source_frame: Option<Value>, alignment: Option<Value>) -> (Session, String, String, String) {
         let mut session = Session::default();
         session.apply("project.new", &json!({"create_board": true})).unwrap();
         let source = make_part_library(step_bytes, source_frame, alignment, Some(step_bytes.to_vec()));
-        session.install_library_source("mech-demo", Arc::new(source)).unwrap();
+        session.install_library_source("parts-demo", Arc::new(source)).unwrap();
 
         let project = session.snapshot().unwrap();
         let board_target = project.board_target().unwrap();
@@ -383,16 +365,16 @@ mod tests {
             json!({"board": board_id, "at": {"x_nm": 4_000_000, "y_nm": 4_000_000}, "via_diameter_nm": 4_000_000, "via_drill_nm": 3_000_000}),
         );
 
-        // Place U1 and U2 from library part and push to board.
+        // Place R1 and R2 from library part and push to board.
         let resolved = session
-            .execute("library.resolve_part", &json!({"library":"mech-demo","definition":"ic-part","definition_revision":1}))
+            .execute("library.resolve_part", &json!({"library":"parts-demo","definition":"resistor","definition_revision":1}))
             .unwrap();
         let digest = resolved["digest"].as_str().unwrap().to_owned();
         for x in [10_000_000, 30_000_000] {
             apply(
                 &mut session,
                 "schematic.place_part",
-                json!({"library":"mech-demo","definition":"ic-part","definition_revision":1,"definition_digest":digest,"x_nm":x,"y_nm":0}),
+                json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,"x_nm":x,"y_nm":0}),
             );
         }
         let preview = session
@@ -431,7 +413,7 @@ mod tests {
         // X[-1,1] Y[0.5,1.5] Z[-1.5,1.5] -> model bounds X[-1,1] Y[-1.5,1.5] Z[0,1] mm!
         let sf_json = json!({"up_axis":"y","origin_offset":{"x_nm":0,"y_nm":0,"z_nm":-500_000}});
         let align_json = json!({"offset":{"x_nm":1_000_000,"y_nm":2_000_000,"z_nm":500_000},"rotation_mdeg":{"x":0,"y":0,"z":90_000}});
-        let (mut session, board_id, fp1, fp2) = build_spec86_session(&step_bytes, Some(sf_json), align_json);
+        let (mut session, board_id, fp1, fp2) = build_spec86_session(&step_bytes, Some(sf_json), Some(align_json));
 
         // 1. Verify MCP / session.inspect() exposes composed world_pose within 1 nm for U1 (top) and U2 (bottom Scope 114 fixture).
         let inspected = session.inspect();
@@ -554,8 +536,8 @@ mod tests {
 
         // Tampered bytes from a library produce HashMismatch cleanly without aborting board render.
         let mut tampered_session = Session::default();
-        let bad_source = make_part_library(&step_bytes, None, json!({}), Some(b"tampered".to_vec()));
-        tampered_session.install_library_source("mech-demo", Arc::new(bad_source)).unwrap();
+        let bad_source = make_part_library(&step_bytes, None, None, Some(b"tampered".to_vec()));
+        tampered_session.install_library_source("parts-demo", Arc::new(bad_source)).unwrap();
         let bad_resolver = tampered_session.model_asset_resolver();
         let mut bad_bounds = scene::substrate_bounds(&stock);
         let bad_cov = visit(missing_board, mesh_thickness.nm(), Some(&bad_resolver), bad_bounds.center(), &mut bad_bounds, |_, _| {});
