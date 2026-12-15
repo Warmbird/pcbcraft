@@ -465,7 +465,15 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     let fp_cx = (fp.min_x_nm as f64 + fp.max_x_nm as f64) * 0.5;
     let fp_cy = (fp.min_y_nm as f64 + fp.max_y_nm as f64) * 0.5;
 
-    let mut best_choice: Option<(u32, f64, f64, [i64; 3], [i64; 3])> = None;
+    struct AutoChoice {
+        deg: u32,
+        aspect_err: f64,
+        pin1_err: f64,
+        rmin: [i64; 3],
+        rmax: [i64; 3],
+    }
+
+    let mut best_choice: Option<AutoChoice> = None;
     for deg in [0_u32, 90, 180, 270] {
         let mdeg = deg * 1000;
         let rot = Transform { axes: RotationMdeg { x: 0, y: 0, z: mdeg }.to_axes(), translation_nm: [0; 3] };
@@ -483,22 +491,23 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
         } else {
             0.0
         };
-        let is_better = match best_choice {
+        let is_better = match &best_choice {
             None => true,
-            Some((_, best_aspect, best_pin1, _, _)) => {
-                if (aspect_err - best_aspect).abs() > 1.0 {
-                    aspect_err < best_aspect
+            Some(best) => {
+                if (aspect_err - best.aspect_err).abs() > 1.0 {
+                    aspect_err < best.aspect_err
                 } else {
-                    pin1_err + 1.0 < best_pin1
+                    pin1_err + 1.0 < best.pin1_err
                 }
             }
         };
         if is_better {
-            best_choice = Some((deg, aspect_err, pin1_err, rmin, rmax));
+            best_choice = Some(AutoChoice { deg, aspect_err, pin1_err, rmin, rmax });
         }
     }
 
-    let (best_deg, _, _, rmin, rmax) = best_choice.ok_or_else(|| CommandError::InvalidParams("could not determine model orientation".into()))?;
+    let AutoChoice { deg: best_deg, rmin, rmax, .. } =
+        best_choice.ok_or_else(|| CommandError::InvalidParams("could not determine model orientation".into()))?;
     let rcx = (rmin[0] as f64 + rmax[0] as f64) * 0.5;
     let rcy = (rmin[1] as f64 + rmax[1] as f64) * 0.5;
     let offset = PointNm {

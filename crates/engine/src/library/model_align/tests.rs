@@ -6,7 +6,7 @@ use crate::{
     Session, SessionScope,
     board::model_pose::composed_model_pose,
     library::{
-        parts::{Alignment, FULL_TURN_MDEG, PointNm, SourceFrame, UpAxis},
+        parts::{Alignment, PointNm, SourceFrame},
         sources::{Documents, NativeSource},
     },
     schematic::Point,
@@ -363,6 +363,4 @@ fn align_helpers_are_read_only_discoverable_and_compose_with_component_pose() {
     let pose = composed_model_pose(Point { x_nm: 10_000_000, y_nm: 10_000_000 }, 180, true, 1_600_000, Some(&alignment), None);
     assert_eq!(pose.translation_nm, [11_000_000, -12_000_000, -2_100_000]);
     assert_eq!(pose.axes, [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]);
-    assert!(FULL_TURN_MDEG == 360_000);
-    let _ = UpAxis::Y;
 }

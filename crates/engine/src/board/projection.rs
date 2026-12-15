@@ -43,13 +43,8 @@ impl BoardProjection {
     }
 }
 
-/// Inspect the placed footprints of the project's sole physical board in document order.
-/// Both board views use these records, so they are identical wherever both appear.
-pub(crate) fn placed_footprints(project: &Project) -> Vec<Value> {
-    placed_footprints_with_models(project, None)
-}
-
-/// Like [`placed_footprints`], resolving linked 3D model bytes through `resolver` when present.
+/// Inspect the placed footprints of the project's sole physical board in document order,
+/// resolving linked 3D model bytes through `resolver` when present.
 pub(crate) fn placed_footprints_with_models(
     project: &Project,
     resolver: Option<&crate::library::sources::ModelAssetResolver>,
