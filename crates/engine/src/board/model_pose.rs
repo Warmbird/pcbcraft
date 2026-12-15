@@ -278,10 +278,11 @@ pub(crate) fn resolve_footprint_model_with_bytes(
 ) -> (ResolvedFootprintModel, Option<Arc<[u8]>>) {
     let footprint_id = format!("footprint-{}", footprint.id);
     let reference = footprint.reference_on(project).unwrap_or("").to_owned();
+    let position = Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm };
     let base = |state: ModelState| ResolvedFootprintModel {
         footprint: footprint_id.clone(),
         reference: reference.clone(),
-        position: footprint.position,
+        position,
         rotation: footprint.rotation,
         bottom: footprint.bottom,
         state,
@@ -340,7 +341,6 @@ pub(crate) fn resolve_footprint_model_with_bytes(
     let source_frame = record.source_frame;
     let local = model_to_footprint_transform(alignment.as_ref(), source_frame.as_ref());
     let declared_thickness_nm = project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
-    let position = Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm };
     let (world_pose, pose_unavailable_reason) = match declared_thickness_nm {
         Some(thickness) => (Some(component_pose(position, footprint.rotation, footprint.bottom, thickness, &local)), None),
         None if !footprint.bottom => (Some(component_pose(position, footprint.rotation, false, 0, &local)), None),
@@ -380,7 +380,7 @@ pub(crate) fn resolve_footprint_model_with_bytes(
     let resolved = ResolvedFootprintModel {
         footprint: footprint_id,
         reference,
-        position: footprint.position,
+        position,
         rotation: footprint.rotation,
         bottom: footprint.bottom,
         state,
