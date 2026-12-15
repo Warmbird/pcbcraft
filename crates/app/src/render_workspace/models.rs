@@ -115,7 +115,9 @@ struct CachedStepMesh {
     triangles: Vec<[u32; 3]>,
 }
 
-static MESH_CACHE: LazyLock<Mutex<BTreeMap<(String, u64), Result<Arc<CachedStepMesh>, String>>>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+type MeshCacheMap = BTreeMap<(String, u64), Result<Arc<CachedStepMesh>, String>>;
+
+static MESH_CACHE: LazyLock<Mutex<MeshCacheMap>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn tessellate_step_cached(sha256: &str, size_bytes: u64, bytes: &[u8]) -> Result<Arc<CachedStepMesh>, String> {
     let key = (sha256.to_owned(), size_bytes);

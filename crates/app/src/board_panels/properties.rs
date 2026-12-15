@@ -523,7 +523,7 @@ pub(crate) fn format_alignment(alignment: &pcbcraft_engine::library::parts::Alig
     if let Some(r) = alignment.rotation_mdeg {
         let deg = |mdeg: u32| {
             let v = f64::from(mdeg) / 1000.0;
-            if mdeg % 1000 == 0 { format!("{v:.0}°") } else { format!("{v:.3}°") }
+            if mdeg.is_multiple_of(1000) { format!("{v:.0}°") } else { format!("{v:.3}°") }
         };
         parts.push(format!("rot ({}, {}, {})", deg(r.x), deg(r.y), deg(r.z)));
     }
