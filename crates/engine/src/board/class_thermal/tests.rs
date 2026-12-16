@@ -113,7 +113,7 @@ fn update_keeps_omitted_thermal_clears_an_empty_object_and_refuses_bad_values() 
     assert!(thermal(&s).is_empty());
 }
 
-/// Thermal settings select project/75 and catalog format 2 only while a class has them. Saves
+/// Thermal settings select catalog format 2 only while a class has them. Saves
 /// without them keep their project header and format 1, reopening and saving again is a zero diff,
 /// and an earlier reader reports a newer file rather than the unknown class field.
 #[test]
@@ -150,10 +150,10 @@ fn thermal_settings_select_catalog_format_two_and_round_trip() {
     refused(&pre_uuid_plain, |v| v["format"] = json!("pcbcraft-project/75"), "requires them");
     // How a reader that knows neither the project format nor the class field reports the file.
     let unknown = |v: &mut Value| {
-        v["format"] = json!("pcbcraft-project/77");
+        v["format"] = json!("pcbcraft-project/80");
         v["net_classes"]["definitions"][0]["thermal_of_the_future"] = json!({});
     };
-    refused(&thermal, unknown, "saved by a newer PCBCraft in format pcbcraft-project/77; this version reads formats up to pcbcraft-project/76");
+    refused(&thermal, unknown, "saved by a newer PCBCraft in format pcbcraft-project/80; this version reads formats up to pcbcraft-project/79");
 
     // Clearing returns to format 1; the definition differs from `plain` only in its revision.
     apply(&mut s, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":{},"thermal":{}})).unwrap();

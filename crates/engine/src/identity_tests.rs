@@ -921,16 +921,16 @@ fn malformed_saved_object_ids_are_refused() {
     let mut repeated = valid.clone();
     repeated.insert(sheet.clone(), text.replacen(field, &format!("{field},{field}"), 1).into_bytes());
     assert!(decode_documents(&repeated).unwrap_err().contains("duplicate field `uuid`"));
-    // Component UUIDs require the current project format (project/76); older formats including
+    // Component UUIDs require the current project format (project/79); older formats including
     // 68 and 75 refuse them, and newer formats (77) are refused as saved by a newer PCBCraft.
     let component_requirement = format!("component uuids require {}", persistence::CURRENT_PROJECT_FORMAT);
     for older in ["pcbcraft-project/23", "pcbcraft-project/25", "pcbcraft-project/68", "pcbcraft-project/75"] {
         let error = edit(ENTRY_POINT, &|value| value["format"] = json!(older));
         assert!(error.contains(&component_requirement), "{older}: {error}");
     }
-    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/77"));
+    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/80"));
     assert!(
-        future.contains("saved by a newer PCBCraft in format pcbcraft-project/77; this version reads formats up to pcbcraft-project/76."),
+        future.contains("saved by a newer PCBCraft in format pcbcraft-project/80; this version reads formats up to pcbcraft-project/79."),
         "{future}"
     );
     let project_id = project.id.to_string();
@@ -939,15 +939,15 @@ fn malformed_saved_object_ids_are_refused() {
     assert!(edit(&sheet, &|value| value["symbols"][0]["uuid"] = component.clone()).contains("not unique"), "ids are unique across documents");
     assert!(edit(ENTRY_POINT, &|value| _ = value["components"][0].as_object_mut().unwrap().remove("uuid")).contains(REQUIRED));
 
-    // Removing every component uuid in project/76 is refused because project/76 requires them.
+    // Removing every component uuid in project/79 is refused because project/79 requires them.
     let error = edit(ENTRY_POINT, &|value| {
         for part in value["components"].as_array_mut().unwrap() {
             part.as_object_mut().unwrap().remove("uuid");
         }
     });
-    assert!(error.contains("pcbcraft-project/76 requires a uuid on every component"), "{error}");
+    assert!(error.contains("pcbcraft-project/79 requires a uuid on every component"), "{error}");
 
-    // Labeling a UUID-less document set as project/76 is also refused.
+    // Labeling a UUID-less document set as project/79 is also refused.
     let mut mislabeled = documents.clone();
     let mut entry: Value = serde_json::from_slice(&mislabeled[ENTRY_POINT]).unwrap();
     entry["format"] = json!(persistence::CURRENT_PROJECT_FORMAT);
