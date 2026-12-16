@@ -192,11 +192,11 @@ discard classes.
 
 Thermal settings are versioned by the project header and the catalog's own. While at
 least one class has them, the catalog is written as `pcbcraft-net-classes/2`
-(inside `pcbcraft-project/76`, or historically `pcbcraft-project/75`); otherwise
+(inside `pcbcraft-project/79`, or historically `/75`, `/76` or `/78`); otherwise
 the catalog stays `pcbcraft-net-classes/1`. Format 2 requires a class with thermal
 settings and format 1 refuses them, so each catalog has one encoding. Project/75
-requires the settings, project/76 accepts them optionally, and earlier project
-formats refuse them. An older build reports that the project was saved by a newer
+requires the settings, /76, /78 and /79 accept them optionally, and formats
+before /75 refuse them. An older build reports that the project was saved by a newer
 version.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit

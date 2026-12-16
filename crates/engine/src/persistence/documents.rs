@@ -49,18 +49,15 @@ pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/79";
 /// The pre-UUID base project entry-point version. Read-only for modern opens (upgraded to
 /// `CURRENT_PROJECT_FORMAT` on save); emitted only by internal pre-UUID helpers.
 pub(crate) const PRE_OBJECT_ID_PROJECT_FORMAT: &str = "pcbcraft-project/68";
-/// The current vocabulary plus registered project assembly variants. Written only when a variant
-/// exists without pinned 3D model records, so projects without variants keep project/68 and their bytes.
+/// Pre-UUID project/68 plus required registered assembly variants.
 pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
-/// The current vocabulary (with assembly variants optional) plus pinned 3D model records under
-/// `library/models/<library>/<model>.r<revision>.json`. Written only when at least one placed
-/// part pins a model record, so projects without pinned models keep project/68 or project/69.
+/// Pre-UUID vocabulary with optional assembly variants and pinned 3D model records under
+/// `library/models/<library>/<model>.r<revision>.json`.
 pub const MODEL_PROJECT_FORMAT: &str = "pcbcraft-project/70";
 /// The project vocabulary with optional variants/models plus instance-owned simulation source settings.
 pub const SIMULATION_PROJECT_FORMAT: &str = "pcbcraft-project/71";
 /// Project/71 plus a required `model_storage` setting: an Embed default or per-model choices,
-/// keyed by exact model identity, and the embedded model assets `assets/<sha256>.step`. Written
-/// only while the setting is not all-Link, so other projects keep project/68 to /71.
+/// keyed by exact model identity, and the embedded model assets `assets/<sha256>.step`.
 pub const STORAGE_PROJECT_FORMAT: &str = "pcbcraft-project/72";
 /// Current optional records plus variable substitution in scalar electrical names. Earlier
 /// readers must refuse this envelope instead of silently treating those names as literals.
@@ -75,15 +72,13 @@ pub fn document_limit(path: &str) -> usize {
 /// Adds the required authored Simulation setup document to the native project.
 pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
 /// Project/74 (each of its optional records still optional) plus net classes with thermal
-/// settings, which it requires. Written only while a class has them, so earlier readers report a
-/// newer file instead of an unknown class field, and other projects keep their header.
+/// settings, which it requires.
 pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/75";
 /// Project/75 (each of its optional records still optional, class thermal settings included) plus
-/// ranked alternate parts on components, which it requires. Written only while a component has
-/// alternates, so earlier readers report a newer file and other projects keep their header.
+/// ranked alternate parts on components, which it requires.
 pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
 /// Project/76 with every one of its records optional, alternate parts included, plus the required
-/// `page_references` setting. Written only while page references are shown, so other projects keep their header.
+/// `page_references` setting.
 pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
@@ -104,7 +99,7 @@ const PART_GROUP_PROJECT_FORMAT: &str = "pcbcraft-project/24";
 const ASSEMBLY_PROFILE_PROJECT_FORMAT: &str = "pcbcraft-project/36";
 const COMPACT_PART_GROUP_PROJECT_FORMAT: &str = "pcbcraft-project/39";
 const PAIR_PROJECT_FORMAT: &str = "pcbcraft-project/45";
-/// Optional project-owned lifecycle assessments; only the current project format carries them.
+/// Optional project-owned lifecycle assessments, supported since project/68.
 const LIFECYCLE_PATH: &str = "library/lifecycle.json";
 // Read-only recipe envelopes from earlier builds.
 const OUTPUT_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/47";
@@ -469,7 +464,7 @@ struct EnvelopeNeeds {
     object_ids: bool,
 }
 
-/// Select the oldest current envelope that represents all authored data.
+/// Identified snapshots use project/79. Raw pre-upgrade snapshots keep their feature-selected envelope.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
     if needs.object_ids {
         CURRENT_PROJECT_FORMAT
@@ -1122,8 +1117,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// the earlier board fields.
 /// Project/17 requires a nonempty validated net registry in the sole instance home;
 /// older project/instance headers refuse that vocabulary instead of discarding it.
-/// Project/68 and its sheets may carry a `uuid` on every schematic object record (all or
-/// none); earlier project headers refuse one.
+/// Project/79 requires a `uuid` on every component and sheet schematic object record;
+/// earlier project headers refuse these fields.
 /// Project/24 and project/39 require a nonempty part-group catalog. Expanded memberships use
 /// board-owned instances/5, and compact memberships use instances/7 with a bounded UUID dictionary.
 /// Project/36 requires pinned assembly profiles and allows either group membership encoding.
@@ -1138,8 +1133,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// The older recipe envelopes stay readable and require recipes: project/47 follows project/36
 /// without requiring profiles, project/57 follows project/51, and project/60 follows project/56
 /// with optional designator locks.
-/// Only the current project header accepts optional lifecycle assessments in
-/// `library/lifecycle.json`; older headers refuse that document.
+/// Project/68 and later accept optional lifecycle assessments in `library/lifecycle.json`;
+/// earlier headers refuse that document.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
@@ -1173,7 +1168,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     let mut saved_uuids = project.take_uuids();
-    // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
+    // Project/70 introduced pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
     // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
     // Project/75 accepts every project/74 record, each of them optional, and requires a class
@@ -1243,9 +1238,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
     };
     if !storage_format && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path)) {
-        return Err(format!(
-            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {CLASS_THERMAL_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT} with model storage."
-        ));
+        return Err(format!("{path}: embedded model assets require {STORAGE_PROJECT_FORMAT} or later with model storage."));
     }
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
@@ -1271,7 +1264,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (false, false, None) => Vec::new(),
         _ => {
             return Err(format!(
-                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT}, {STORAGE_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {CLASS_THERMAL_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT} or later and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
             ));
         }
     };

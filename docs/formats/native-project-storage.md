@@ -31,7 +31,7 @@ memberships and instances/7 added the compact UUID dictionary. Project/45 added
 to the registry alongside either membership representation. The
 [current instance format](#board-instance-records) accepts these records
 together and keeps the same header when optional records are removed. Current
-`pcbcraft-project/76` records require [object UUIDs](#object-uuid-records) on
+`pcbcraft-project/79` records require [object UUIDs](#object-uuid-records) on
 every component and sheet schematic object record.
 
 Project/23 adds persistent generated net numbers to the same instance registry,
@@ -105,18 +105,17 @@ does not confirm a durable write and does not clear the editor's dirty state.
 ### Native write policy
 
 Opening or inspecting a supported older project leaves its files untouched.
-Folder saves and packed exports write `pcbcraft-project/76` for `project.json`
-(a superset of `/68` through `/75` with every earlier optional record—
-[assembly variants](#assembly-variants), pinned 3D model records, simulation
-source settings, [3D model storage](#3d-model-storage), variable `${` scalar
-electrical names, Simulation setups via `"simulation_setup": true`, and net
-class [thermal settings](net-classes.md#class-thermal-settings)—optional, plus
-required [object UUIDs](#object-uuid-records) on every component and sheet
-schematic object record), and `pcbcraft-sheet/10` for each schematic sheet
-(sheet/11, sheet/12 or sheet/14–sheet/20 for the sheets described under
-[current sheet records](#current-sheet-records)). Earlier formats `/68` through
-`/75` remain readable (without object UUIDs) and upgrade to `pcbcraft-project/76`
-on Save. A registered board uses `pcbcraft-board/59` for `board.json` unless its
+Folder saves and packed exports write `pcbcraft-project/79` for `project.json`.
+This format requires [object UUIDs](#object-uuid-records) on every component and
+sheet schematic object record. It accepts the records of `/68` through `/76` and
+`/78`, including optional [alternate parts](#alternate-part-records) and
+[page references](../schematic/page-references.md). When references are shown,
+`page_references` holds `limit` (1 to 20). The older formats remain readable
+without object UUIDs and upgrade on the first Save, even without an edit.
+
+Sheets still use `pcbcraft-sheet/10` or the versions described under
+[current sheet records](#current-sheet-records). A registered board uses
+`pcbcraft-board/59` for `board.json` unless its
 authored records require one of the [other current board write formats](#current-board-records).
 The instance document uses `pcbcraft-instances/12`.
 Project version 68 adds optional authored electrical intent to version 63, and
@@ -238,12 +237,14 @@ requires actual bindings.
 
 [Electrical intent](electrical-intent.md) is optional on a net registry record or
 net-class definition, stored as an optional `authored_intent` field under the
-[current project format](#native-write-policy), `pcbcraft-project/68`. Board-owned
+[current project format](#native-write-policy), `pcbcraft-project/79`. It was
+introduced in `pcbcraft-project/68`. Board-owned
 net intent requires `pcbcraft-instances/12`; schematic-only net intent stays
 under `schematic_instances.net_registry`. The project envelope versions class
 intent too, so the nested `pcbcraft-net-classes/1` header is unchanged. Class
-[thermal settings](net-classes.md#class-thermal-settings) select `pcbcraft-project/75` with a
-nested `pcbcraft-net-classes/2` header, only while a class has them. There is no
+[thermal settings](net-classes.md#class-thermal-settings) select the nested
+`pcbcraft-net-classes/2` header only while a class has them. Project/75 required
+these settings; /76, /78 and /79 allow them without requiring them. There is no
 extra file, and physical board, sheet and archive container versions are unchanged.
 
 The payload contains one field, `voltage`, with `magnitude_volts`, `basis` and
@@ -332,20 +333,12 @@ pinned generic part closure. Historical ratings use `pcbcraft-part/4` or
 `pcbcraft-part/7` when a package binds a 3D model. The bound
 [model record](../design/3d-model-records.md) is pinned at
 `library/models/<library>/<model>.r<revision>.json` when it was loaded at
-placement, as the record only (Link): no geometry bytes are saved. Projects that
-emit at least one pinned model record write `pcbcraft-project/70` (with
-`assembly_variants` optional), and earlier project headers (including
-`pcbcraft-project/68` and `pcbcraft-project/69`) refuse `library/models/`
-documents. A part with a `pcbcraft-part/7` model binding whose record is not
-pinned keeps the prior project format (`pcbcraft-project/68`, or
-`pcbcraft-project/69` with assembly variants). Under `pcbcraft-project/70`, a
-missing, unreadable or mismatched pinned record does not block the open; the
-binding is kept. When no valid pinned model remains, `project.json` returns to
-`pcbcraft-project/68` (or `pcbcraft-project/69` with assembly variants), so the
-next save encodes the documents again and leaves that file out. While another
-valid pinned model remains, `project.json` stays `pcbcraft-project/70`, so a
-save leaves the bad file out only when it encodes the documents again (after an
-edit or a document format or layout upgrade); a save without edits of documents
+placement, as the record only (Link): no geometry bytes are saved. Project/70
+introduced `library/models/` documents; earlier headers refuse them. In
+project/79 pinning or removing a model does not change the project format.
+A missing, unreadable or mismatched pinned record does not block the open; the
+binding is kept. A save leaves the bad file out when it encodes the documents
+again (after an edit or a format or layout upgrade); a save without edits of documents
 already in current formats reuses the stored documents and keeps the file, also
 when it adds a missing `.pc` manifest. A `.pc` manifest still refuses a listed
 entry that is missing or whose digest changed. Folders and packed projects carry
@@ -358,7 +351,7 @@ pinned model records, as one undo step through the same command in the editor
 and over MCP. **Link** (the default) saves only the record. **Embed** also saves
 the exact bytes once per hash as `assets/<sha256>.step`, so the project reopens
 offline with them. The project default and a mode for single models are saved in
-`project.json` under `pcbcraft-project/72`–`/76` or `/78`:
+`project.json` under `pcbcraft-project/79` (formerly `/72`–`/76` or `/78`):
 
 ```json
 "model_storage": {"default":"embed","models":[{"library":"parts-demo","id":"resistor-tall","revision":1,"mode":"link"}]},
@@ -367,13 +360,9 @@ offline with them. The project default and a mode for single models are saved in
 - **Canonical form.** `default` is omitted when it is Link, `models` is omitted
   when empty, and a model's mode is stored only when it differs from the default.
   Entries are sorted by exact identity (library, id, revision), each listed once,
-  at most 4,096. A project whose setting is all Link omits the field. It uses
-  `pcbcraft-project/68`–`/71` unless a scalar electrical name contains the
-  reserved `${` prefix, which selects project/73, a sheet has a saved Simulation setup,
-  which selects project/74, or a net class has thermal settings, which selects project/75.
-  Project/72 requires the field. Projects in formats /73–/75 accept it when present. All of
-  these formats require it for embedded
-  `assets/<sha256>.step` files.
+  at most 4,096. An all-Link project omits the field and still writes project/79.
+  Project/72 requires the field. In /73–/76, /78 and /79 it is optional unless
+  the project includes embedded `assets/<sha256>.step` files, which require it.
 - **What Embed copies.** A pinned record is embedded when its mode is Embed, its
   record says `redistribution: allowed`, and its bytes match the record's size and
   SHA-256. The bytes come from the project itself or an installed library folder's
@@ -847,18 +836,12 @@ refuse active footprint locks rather than silently losing them.
 ### Assembly variants
 
 Assembly variants are stored in `assembly_variants`: a nonempty array of variant
-UUIDs written after `output_recipes`. `pcbcraft-project/69` is project/68 plus a
-required `assembly_variants` array; `pcbcraft-project/70` (written while a
-project pins 3D model records) carries `assembly_variants` optionally when
-variants are present, and earlier project formats refuse it. A project without
-variants or pinned models keeps writing project/68 with unchanged bytes,
-deleting the last variant returns a project without pinned models to project/68
-(or keeps project/70 without `assembly_variants` while pinned models remain),
-and deleting the last pinned model returns a project with variants to
-project/69. Variants belong to the project, not to a board, so a schematic-only
-project can have them. Each listed variant is stored as
-`variants/<variant-uuid>.json` beside `project.json`. For project/69, and for
-project/70 when `assembly_variants` is present, a missing listed variant or an
+UUIDs written after `output_recipes`. Project/69 requires the array; earlier
+headers refuse it. Project/70–/76, /78 and /79 allow it. Removing the last
+variant omits the array without changing the current project format. Variants
+belong to the project, not to a board, so a schematic-only project can have them.
+Each listed variant is stored as `variants/<variant-uuid>.json` beside
+`project.json`. When the project claims variants, a missing listed variant or an
 unlisted variant document is refused. Other headers leave that folder alone
 unless their board layout uses it.
 Saving the first variant requires an available variants folder and preserves
@@ -905,7 +888,7 @@ Projects saved by earlier recipe writers remain readable.
 requiring profiles), `/57` (recipes with an active designator lock, otherwise
 following project/51) and `/60` (recipes with alternate pin functions, otherwise
 following project/56 with optional locks) each require a nonempty
-`output_recipes` array, and the next save writes project/68. Other earlier
+`output_recipes` array, and the next save writes project/79. Other earlier
 project formats do not accept `output_recipes`.
 The diagnostic single-file writer also refuses recipes rather than losing them.
 
@@ -925,7 +908,7 @@ resolved snapshot; changes to those records do not invalidate a native save.
 Unknown members and null values inside the record are refused.
 
 `pcb.set_output_recipe` creates, replaces or removes a recipe in one Undo step.
-With no recipes, a save omits the field and keeps project/68. Output Setup can
+With no recipes, a save omits the field and keeps project/79. Output Setup can
 use this configuration to generate a metric Gerber and drill package, with one
 Gerber X3 [assembly layer](../manufacturing/fabrication-mcp.md#generate-fabrication-files)
 per populated side when `assembly_layers` is true, and `pcb.export_fabrication`
@@ -1165,17 +1148,17 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting; `/73` for scalar electrical names containing the reserved `${` prefix; `/74` with saved Simulation setups; `/75` with [class thermal settings](net-classes.md#class-thermal-settings); `/76` with [alternate part records](#alternate-part-records); `/78` with [page references](../schematic/page-references.md)) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
-| `simulation.json` | `pcbcraft-project-simulation/1`, required with `pcbcraft-project/74` and with `/75`, `/76` or `/78` when its `simulation_setup` is `true` | Authored analysis settings, playback speed and probe placements keyed by sheet UUID. |
+| `project.json` | `pcbcraft-project/79` with required [object UUIDs](#object-uuid-records). Readable pre-UUID formats include `/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting; `/73` for scalar electrical names containing the reserved `${` prefix; `/74` with saved Simulation setups; `/75` with [class thermal settings](net-classes.md#class-thermal-settings); `/76` with [alternate part records](#alternate-part-records); `/78` with [page references](../schematic/page-references.md)) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `simulation.json` | `pcbcraft-project-simulation/1`, required with `pcbcraft-project/74` and with `/75`, `/76`, `/78` or `/79` when its `simulation_setup` is `true` | Authored analysis settings, playback speed and probe placements keyed by sheet UUID. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` or `/2` | One named assembly variant of the project: its fitted choices, and with `/2` its field overrides and substituted parts. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/15` with buses or bus entries, `/12` with a locked wire, `/16` with a locked wire and a multi-line note, `/17` with a locked wire and buses or bus entries, `/18` with drawings, `/19` with drawings and buses or bus entries, `/20` with drawings and a locked wire; `/13` is unassigned) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59`–`/73`, `/75`, `/79`–`/93` (`/73` with an unconnected island area limit; `/81` when it also has multilayer zones but no zone minimum width or driving dimension; `/82` when it also has a zone minimum width or a driving dimension; `/83` with reference intent; `/84` with exact reviewed lineage; `/85` whenever a board drawing has circular-arc edges; `/86` with via stitch groups; `/87` when a dimension stores a slanted edge; `/88` with a solder mask rule; `/89` with a matching-group path member; `/90` when dimensions keep the layout; `/91` with a QR code; `/92` with a parallel run limit; `/93` with a matching-group pair member or pair skew limit; also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds board-local footprint pad overrides; version 61 adds board-only footprints; version 62 adds filled silkscreen polygons; version 63 adds zone holes; version 64 adds copper-pour keepouts; version 65 adds standalone silkscreen text; version 66 adds local nets; version 67 adds windowed paste openings in pad overrides; version 68 adds via protection; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 73 adds a zone's unconnected-island area limit; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries; version 80 adds driving board relations with the version 75 and 79 records optional; version 81 carries that island area limit with multi-layer zones; version 82 carries island area limits together with zone fill minimum widths or driving relations; version 83 adds reference intent (plane defaults, profiles and reviewed net lineage) carrying the whole ladder below; version 84 records exact branch fingerprints in reviewed lineage; version 85 adds circular-arc edges on non-copper board drawings; version 86 adds via stitch groups with every version 85 record optional; version 87 adds relation witnesses on slanted edges with every version 86 record optional |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
-| `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`–`/76` or `/78`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
-| `assets/<sha256>.step` | Exact STEP bytes (accepted with model storage in `project.json` format `pcbcraft-project/72`–`/76` or `/78`) | The geometry of an embedded model record; see [3D model storage](#3d-model-storage) |
-| `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
+| `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`–`/76`, `/78` or `/79`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
+| `assets/<sha256>.step` | Exact STEP bytes (accepted with model storage in `project.json` format `pcbcraft-project/72`–`/76`, `/78` or `/79`) | The geometry of an embedded model record; see [3D model storage](#3d-model-storage) |
+| `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68`–`/76`, `/78` or `/79` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's
 UUID must agree. Version 6 supports 1–64 ordered sheets with non-nil,
@@ -1218,13 +1201,13 @@ named-contact legs and adopted occurrence identities rather than discarding them
 
 Split saves write the optional `library/lifecycle.json` document only when the
 project stores at least one adopted lifecycle assessment. It is an optional
-record under the current `pcbcraft-project/68` header and adds no format number,
+record under the current `pcbcraft-project/79` header and adds no format number,
 so adopting an assessment does not change `project.json` and ordinary edits keep
 desktop byte reuse. Removing the last adopted assessment (for example by undoing
 the first adoption) omits `library/lifecycle.json` and restores the exact prior
 documents.
 
-A lifecycle document is accepted only with `pcbcraft-project/68`; every earlier
+A lifecycle document is accepted with `pcbcraft-project/68`–`/76`, `/78` and `/79`. Every earlier
 project header refuses it, and an empty document (no assessment or policy) is
 refused. Older builds do not know the document and refuse it as an unexpected
 project document rather than discarding it. Alternate pin functions, designator
@@ -1272,7 +1255,7 @@ intent for their respective future output/simulation consumers.
 ### Board instance records
 
 A registered board's `instances.json` is written at `pcbcraft-instances/12` with
-`project.json` at project/68. Its `board` UUID must match the registration.
+`project.json` at project/79. Its `board` UUID must match the registration.
 The instance document requires one `circuit_uses` entry and a
 `sheet_occurrences` entry for each sheet. It may carry `net_registry`,
 including class bindings, generated numbers, differential pairs, wire appearance
@@ -1540,7 +1523,7 @@ Schematic-only projects keep the same embedded registry home.
 Setting the first lock adopts storage, allocation-watermark and sheet-occurrence
 metadata in that same undoable transaction if the older project lacks them.
 Opening, inspection and an unchanged edit never create a lock. Unlocking the
-last part omits the last lock flag while keeping project/68. Undo restores the
+last part omits the last lock flag while keeping project/79. Undo restores the
 prior authored content. If no intervening Save has adopted storage metadata,
 Undo also removes layout and occurrence metadata added by the lock edit, and
 restores the exact prior documents for an already-watermarked project. Undo
@@ -1575,10 +1558,9 @@ the field; an empty list, null, an empty note and unknown fields are refused.
 
 Project/76 accepts every project/75 record, class thermal settings and the
 `simulation_setup` field included, each optional, and requires at least one
-component with alternates. The writer uses it only while a component has them, so
-other projects keep their header and bytes, and clearing the last list returns to
-the earlier header. Earlier headers refuse the field, and earlier releases report
-the file as saved by a newer PCBCraft. The diagnostic single-file encoding refuses
+component with alternates. Earlier headers refuse the field. Project/78 and
+project/79 allow alternates but do not require them. Clearing the last list in
+project/79 leaves the header unchanged. The diagnostic single-file encoding refuses
 alternates. See [alternate parts](../automation/part-commands.md#alternate-parts)
 for the command.
 
@@ -1628,11 +1610,11 @@ single-file encoding refuses parameters.
 
 Components, placed symbols, wires, junctions, net labels, hierarchical labels and
 sheet symbols have persistent UUIDs (see [object identity](object-identity.md#schematic-object-uuids)).
-Opening a project without saved schematic UUIDs (`pcbcraft-project/75` or earlier)
+Opening a project without saved schematic UUIDs (`pcbcraft-project/78` or earlier)
 allocates new random IDs in memory. The first Save (desktop Save, browser Download
-or headless `file.save`) upgrades the file to `pcbcraft-project/76` and persists
+or headless `file.save`) upgrades the file to `pcbcraft-project/79` and persists
 them, even if no edit was made. New objects also get random UUIDs.
-`pcbcraft-project/76` requires a `uuid` field on every component and sheet
+`pcbcraft-project/79` requires a `uuid` field on every component and sheet
 schematic object record; instance and sheet format numbers do not change for them:
 
 ```json
@@ -1642,16 +1624,16 @@ schematic object record; instance and sheet format numbers do not change for the
 The `uuid` comes last in every component, symbol, junction, wire, net label,
 hierarchical label and sheet symbol record; the record's other fields keep their
 meanings. The writer uses the same sheet formats (`sheet/10`, `sheet/11`, `sheet/12`,
-`sheet/14`–`sheet/20`) as before, with `uuid` carried under `pcbcraft-project/76`.
-Board-owned instance documents are unchanged. In `pcbcraft-project/76`, every
+`sheet/14`–`sheet/20`) as before, with `uuid` carried under `pcbcraft-project/79`.
+Board-owned instance documents are unchanged. In `pcbcraft-project/79`, every
 schematic object record of `project.json` and all its sheets must carry a non-nil
 `uuid` in lower-case hyphenated form; missing values, `null`, other text forms and
 other types are refused. Saved schematic UUIDs are unique across these seven kinds
 in all the project's documents and differ from its project and sheet ids. A `uuid`
-under `pcbcraft-project/75` or any earlier project format is refused. Older builds
-that read up to `pcbcraft-project/75` refuse `pcbcraft-project/76` with a
+under `pcbcraft-project/78` or any earlier project format is refused. Older builds
+that read up to `pcbcraft-project/78` refuse `pcbcraft-project/79` with a
 newer-format error instead of failing on an unknown field. Saving an empty project
-or deleting the last schematic object keeps `pcbcraft-project/76`. The diagnostic
+or deleting the last schematic object keeps `pcbcraft-project/79`. The diagnostic
 single-file encoding refuses projects with a schematic UUID table.
 
 ### Part-group records
@@ -1736,7 +1718,7 @@ channels use the theme default. The default width is 96 hundredths of a point
 (0.96 pt), matching a standard 120 µm pin lead at the nominal drawing scale.
 
 Schematic-only projects store the registry in `project.json`. Registered boards
-store it in `instances.json`. The current project/68 and instances/12 envelopes
+store it in `instances.json`. The current project/79 and instances/12 envelopes
 support appearance. So do the previous production envelopes project/63 and
 instances/10 and the preview project/52 and instances/9. Production project/61
 and /62 reject appearance records. Resetting an override omits the
@@ -2724,7 +2706,7 @@ sheet UUIDs to their authored analysis settings, playback speed and probe
 placements. Each setup is limited to 64 KiB and omitted when all settings and
 probes are at their defaults. Solver samples and transient UI state are discarded
 on reopen. Project format 74 retains the source settings and accepts optional
-model storage settings and assets from format 72. Projects with no sheet setup use the earlier applicable
-format. Project formats 75 and 76 accept the same document and set `"simulation_setup": true` in
+model storage settings and assets from format 72. Project formats 75, 76, 78 and 79
+accept the same document and set `"simulation_setup": true` in
 `project.json` when it exists; otherwise the field is omitted and a `simulation.json` in the
 folder does not belong to the project. Standalone `.pcsim` files remain supported for setup import and export.

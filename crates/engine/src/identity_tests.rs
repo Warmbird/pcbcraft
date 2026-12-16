@@ -922,7 +922,7 @@ fn malformed_saved_object_ids_are_refused() {
     repeated.insert(sheet.clone(), text.replacen(field, &format!("{field},{field}"), 1).into_bytes());
     assert!(decode_documents(&repeated).unwrap_err().contains("duplicate field `uuid`"));
     // Component UUIDs require the current project format (project/79); older formats including
-    // 68 and 75 refuse them, and newer formats (77) are refused as saved by a newer PCBCraft.
+    // 68 and 75 refuse them, and format 80 is refused as saved by a newer PCBCraft.
     let component_requirement = format!("component uuids require {}", persistence::CURRENT_PROJECT_FORMAT);
     for older in ["pcbcraft-project/23", "pcbcraft-project/25", "pcbcraft-project/68", "pcbcraft-project/75"] {
         let error = edit(ENTRY_POINT, &|value| value["format"] = json!(older));
