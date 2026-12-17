@@ -1989,7 +1989,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (has_stitch_groups && !stitch_group_format && !slanted_format && !mask_rule_format && !path_member_vocabulary)
     {
         return Err(format!(
-            "board.json: via stitch groups require board format {PAIR_MEMBER_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
+            "board.json: via stitch groups require board format {FABRICATION_PROFILE_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
         ));
     }
     let has_parallel_runs = board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty());
@@ -2028,7 +2028,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         && pair_member_format != board.matching_groups.as_deref().is_some_and(crate::board::matching_groups::has_pair_matching)
     {
         return Err(format!(
-            "board.json: matching-group pair members and pair skew limits require board format {PAIR_MEMBER_BOARD_FORMAT} or {FABRICATION_PROFILE_BOARD_FORMAT}; {PAIR_MEMBER_BOARD_FORMAT} is selected for pair matching and that format requires one."
+            "board.json: matching-group pair members and pair skew limits require board format {PAIR_MEMBER_BOARD_FORMAT} and that format requires one; {FABRICATION_PROFILE_BOARD_FORMAT} also accepts them."
         ));
     }
     if board.setup.is_none() && has_stitch_groups {

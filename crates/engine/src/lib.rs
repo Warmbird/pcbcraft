@@ -626,7 +626,7 @@ enum ParamKind {
     /// Non-nil fabrication profile UUID.
     FabricationProfileId,
     /// Complete portable fabrication profile object, or null to retire an identity.
-    FabricationProfile,
+    FabricationProfileContent,
     /// Board fabrication profile pin (`{profile, revision, digest?}`), or null to clear.
     FabricationProfilePin,
     /// IPC-7351 package dimensions and process tolerances for land pattern comparison.
@@ -948,7 +948,7 @@ impl ParamKind {
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
             Self::FabricationProfileId => non_nil_uuid_schema(),
-            Self::FabricationProfile => board::fabrication_profile::content_schema(),
+            Self::FabricationProfileContent => board::fabrication_profile::content_schema(),
             Self::FabricationProfilePin => board::fabrication_profile::pin_schema(),
             Self::AnnotationOptions => annotation::options::schema(),
             Self::ClassRules => net_classes::rules_schema(),
@@ -1821,8 +1821,8 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::FabricationProfileId if board::fabrication_profile::command_uuid(value).is_some() => Ok(()),
             Self::FabricationProfileId => Err("must identify a fabrication profile by non-nil UUID"),
-            Self::FabricationProfile if board::fabrication_profile::parse_command_content(value).is_ok() => Ok(()),
-            Self::FabricationProfile => Err("must be a valid fabrication profile document or null to retire the profile"),
+            Self::FabricationProfileContent if board::fabrication_profile::parse_command_content(value).is_ok() => Ok(()),
+            Self::FabricationProfileContent => Err("must be a valid fabrication profile document or null to retire the profile"),
             Self::FabricationProfilePin if board::fabrication_profile::parse_pin(value).is_ok() => Ok(()),
             Self::FabricationProfilePin => Err("must be a pin object with profile and positive revision, or null to unpin"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -5671,7 +5671,7 @@ const CATALOG: &[Command] = &[
                 name: "content",
                 required: true,
                 summary: "Complete portable fabrication profile document, or null to retire the profile identity",
-                kind: ParamKind::FabricationProfile,
+                kind: ParamKind::FabricationProfileContent,
             },
         ],
     },
@@ -11382,7 +11382,7 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
                 .ok_or_else(|| "must be a positive 32-bit revision".to_owned())
         } else if matches!(param.kind, ParamKind::PinRemaps) {
             authoring::remap::decode(value).map(|_| ())
-        } else if matches!(param.kind, ParamKind::FabricationProfile) {
+        } else if matches!(param.kind, ParamKind::FabricationProfileContent) {
             board::fabrication_profile::parse_command_content(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::FabricationProfilePin) {
             board::fabrication_profile::parse_pin(value).map(|_| ())
