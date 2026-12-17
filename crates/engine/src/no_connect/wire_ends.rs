@@ -48,7 +48,7 @@ impl Attachment {
 }
 
 /// A navigable wire endpoint on an explicitly addressed sheet.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WireAppearance {
     pub sheet: SheetTarget,
     pub wire: String,
@@ -56,19 +56,22 @@ pub struct WireAppearance {
 }
 
 /// Saved termination intent and any conflict with the current endpoint topology.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WireMarker {
     pub target: WireTarget,
     pub appearance: WireAppearance,
+    #[serde(deserialize_with = "crate::erc::transport::labels")]
     pub issues: Vec<&'static str>,
 }
 
 /// A dangling wire warning or a previously marked end that is no longer a free end.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WireFinding {
     pub key: String,
-    pub rule: &'static str,
-    pub severity: &'static str,
+    #[serde(deserialize_with = "crate::erc::transport::label")]
+    pub rule: crate::erc::transport::Label,
+    #[serde(deserialize_with = "crate::erc::transport::label")]
+    pub severity: crate::erc::transport::Label,
     pub target: WireTarget,
     pub appearance: WireAppearance,
 }

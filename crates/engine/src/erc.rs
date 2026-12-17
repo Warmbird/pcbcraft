@@ -78,7 +78,7 @@ fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
 }
 
 /// The output of one rule, in that rule's existing result shape.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
@@ -256,7 +256,9 @@ impl Session {
 }
 
 mod job;
-pub use job::{Job, Source};
+pub use job::{Completed, Job, Source};
+pub(crate) mod transport;
+pub use transport::execute_worker;
 
 #[cfg(test)]
 mod tests;

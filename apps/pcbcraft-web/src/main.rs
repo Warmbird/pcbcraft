@@ -86,6 +86,15 @@ fn loading_animation_ms(window: &web_sys::Window) -> f64 {
         .unwrap_or(LOADING_MIN_MS)
 }
 
+/// Forward completed-rule counts from a disposable worker, never the UI event loop.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn pcbcraft_erc_worker(request: &str, progress: &js_sys::Function) -> Result<String, String> {
+    pcbcraft_engine::erc::execute_worker(request, &mut |completed| {
+        let _ = progress.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::from(completed as u32));
+    })
+}
+
 /// Forward completed-zone counts while calculation stays in the isolated worker.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]

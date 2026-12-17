@@ -49,6 +49,12 @@ pub(crate) trait Work: Send + 'static {
     fn browser_request(&mut self) -> Option<Result<String, String>> {
         None
     }
+    /// Lazily prepare an isolated request in batches. An inner None means keep preparing,
+    /// never fall through to a foreground step.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn browser_capture(&mut self) -> Option<Result<Option<String>, String>> {
+        None
+    }
     /// Some isolated work prepares a job that must subsequently resume incremental phases.
     #[cfg(target_arch = "wasm32")]
     fn browser_prepares(&self) -> bool {
@@ -60,7 +66,7 @@ pub(crate) trait Work: Send + 'static {
         self.progress()
     }
     /// Decode a completed isolated result into the same engine output as native work.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     fn browser_response(&mut self, _response: &str) -> Result<Option<Self::Output>, String> {
         Err("This job has no isolated browser result adapter".into())
     }
@@ -200,7 +206,7 @@ impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
 }
 
 impl Work for pcbcraft_engine::erc::Job {
-    type Output = pcbcraft_engine::erc::Report;
+    type Output = pcbcraft_engine::erc::Completed;
     type Source = pcbcraft_engine::erc::Source;
     fn source(&self) -> &Self::Source {
         self.source()
@@ -212,7 +218,19 @@ impl Work for pcbcraft_engine::erc::Job {
         self.step(budget)
     }
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
-        Ok(self.take_report())
+        Ok(self.take_completed())
+    }
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn browser_capture(&mut self) -> Option<Result<Option<String>, String>> {
+        Some(self.worker_batch())
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_progress(&self, completed: usize) -> CheckProgress {
+        self.worker_progress(completed)
+    }
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
+        self.worker_completed(response).map(Some)
     }
 }
 
@@ -555,6 +573,21 @@ mod incremental {
         /// Advance one engine batch, publishing only a complete report or cancellation.
         fn poll_batch(&mut self) -> Option<Completion<J::Output, J::Source>> {
             #[cfg(target_arch = "wasm32")]
+            if !self.canceled
+                && self.worker.is_none()
+                && self.failure.is_none()
+                && let Some(batch) = self.request.as_mut()?.job.browser_capture()
+            {
+                match batch {
+                    Ok(None) => return None,
+                    Ok(Some(payload)) => match super::browser_worker::start(&payload) {
+                        Ok(id) => self.worker = Some(id),
+                        Err(error) => self.failure = Some(error),
+                    },
+                    Err(error) => self.failure = Some(error),
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
             if !self.canceled && (self.worker.is_some() || self.failure.is_some()) {
                 let response = if let Some(error) = self.failure.take() {
                     Err(error)
@@ -616,7 +649,7 @@ mod incremental {
                     if let Some(completion) = self.poll_batch() {
                         return Some(completion);
                     }
-                    if checker_now() - began >= 2.0 {
+                    if self.worker.is_some() || checker_now() - began >= 2.0 {
                         return None;
                     }
                 }
@@ -1248,8 +1281,8 @@ mod native {
             assert!(completion.source.is_current(&session));
             assert_eq!(completion.source.board(), None);
             let report = completion.report.unwrap().unwrap();
-            assert_eq!(report.total_findings, 2);
-            assert!(session.accept_erc(&completion.source, report));
+            assert_eq!(report.report().total_findings, 2);
+            assert!(session.accept_erc(report));
             assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
             assert_eq!(session.revision(), revision);
             assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
@@ -1259,7 +1292,7 @@ mod native {
                 gate: Option<(mpsc::SyncSender<()>, Receiver<()>)>,
             }
             impl Work for GatedErc {
-                type Output = pcbcraft_engine::erc::Report;
+                type Output = pcbcraft_engine::erc::Completed;
                 type Source = pcbcraft_engine::erc::Source;
                 fn source(&self) -> &Self::Source {
                     Work::source(&self.job)
@@ -1313,6 +1346,57 @@ mod tests {
         let mut s = Session::default();
         s.apply("project.new", &json!({"create_board":true})).unwrap();
         s
+    }
+
+    /// Drive the browser adapter with a delayed worker: cancellation can retire the host
+    /// before bus grouping, and a late response cannot satisfy a replacement request.
+    #[test]
+    fn browser_erc_cancels_before_bus_traversal_and_round_trips_a_full_run() {
+        use pcbcraft_engine::{buses, erc};
+        fn dispatch(job: &mut erc::Job) -> String {
+            loop {
+                let batch = job.browser_capture().expect("ERC must be isolated").unwrap();
+                assert_eq!(job.progress().completed, 0, "no rule ran on the UI thread");
+                if let Some(payload) = batch {
+                    return payload.strip_prefix("erc:").unwrap().to_owned();
+                }
+            }
+        }
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        for i in 0..128 {
+            let y = i * 1_270_000;
+            let points = json!([{"x_nm":0,"y_nm":y},{"x_nm":25_400_000,"y_nm":y}]);
+            s.apply(buses::DRAW, &json!({"points":points,"expected_revision":s.revision()})).unwrap();
+        }
+        let mut job = s.erc_job().unwrap();
+        let payload = dispatch(&mut job);
+        let mut running = incremental::Running::start(Request { id: 1, job });
+        let mut canceled = false;
+        let late = erc::execute_worker(&payload, &mut |completed| {
+            if completed == 1 {
+                running.cancel();
+                assert!(running.poll().unwrap().report.unwrap().is_none());
+                canceled = true;
+            }
+        })
+        .unwrap();
+        assert!(canceled && s.erc_report().is_none());
+        let mut replacement = s.erc_job().unwrap();
+        dispatch(&mut replacement);
+        assert!(replacement.browser_response(&late).is_err());
+
+        let mut job = s.erc_job().unwrap();
+        let mut progress = Vec::new();
+        let response = erc::execute_worker(&dispatch(&mut job), &mut |count| progress.push(count)).unwrap();
+        assert_eq!(progress, (1..=erc::rules().len()).collect::<Vec<_>>());
+        let done = job.browser_response(&response).unwrap().unwrap();
+        assert!(job.browser_response(&response).is_err());
+        assert_eq!(done.report().total_findings, 128);
+        assert!(s.accept_erc(done));
+        let actual = s.execute(erc::REPORT, &json!({})).unwrap();
+        let expected = s.execute(erc::RUN, &json!({})).unwrap();
+        assert_eq!(actual["erc_report"], expected["erc_report"]);
     }
 
     /// A saturated queue retains only its latest replacement and never publishes partial work.

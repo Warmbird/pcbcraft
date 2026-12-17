@@ -84,7 +84,7 @@ impl ErcCheck {
         {
             self.waiting = None;
             self.notice = match completion.report {
-                Ok(Some(report)) => (!session.accept_erc(&completion.source, report)).then(|| "Schematic changed; check discarded".into()),
+                Ok(Some(report)) => (!session.accept_erc(report)).then(|| "Schematic changed; check discarded".into()),
                 Ok(None) => Some("Check canceled".into()),
                 Err(error) => Some(error),
             };

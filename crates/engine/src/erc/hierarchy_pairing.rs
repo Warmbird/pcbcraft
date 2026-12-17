@@ -18,7 +18,7 @@ pub const UNMATCHED_HIERARCHICAL_LABEL: &str = "unmatched_hierarchical_label";
 const MAX_FINDINGS: usize = 256;
 
 /// One sheet referenced by an unmatched-label finding, with its display path.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct SheetRef {
     pub sheet: SheetTarget,
     pub name: String,
@@ -26,7 +26,7 @@ pub struct SheetRef {
 }
 
 /// The sheet and hierarchical label side of an unmatched-label finding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ChildSide {
     pub sheet: Arc<SheetRef>,
     pub label: String,
@@ -34,18 +34,20 @@ pub struct ChildSide {
 }
 
 /// Navigable schematic position for an unmatched-label finding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Appearance {
     pub sheet: SheetTarget,
     pub at: Point,
 }
 
 /// An error reporting a hierarchical label on a sheet with no parent placement.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Finding {
     pub key: String,
-    pub rule: &'static str,
-    pub severity: &'static str,
+    #[serde(deserialize_with = "crate::erc::transport::label")]
+    pub rule: crate::erc::transport::Label,
+    #[serde(deserialize_with = "crate::erc::transport::label")]
+    pub severity: crate::erc::transport::Label,
     pub name: String,
     pub direction: Direction,
     pub child: ChildSide,
@@ -53,7 +55,7 @@ pub struct Finding {
 }
 
 /// Snapshot-qualified unmatched hierarchical label results, capped at 256 detailed entries with exact totals.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Report {
     pub project: Uuid,
     pub revision: u64,

@@ -286,24 +286,26 @@ pub struct Analysis {
 }
 
 /// One check finding, on the sheet where the bus or entry is drawn.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
     /// `RULE/OBJECT`, stable for one object and rule on its sheet.
     pub key: String,
-    pub rule: &'static str,
-    pub severity: &'static str,
+    #[serde(deserialize_with = "crate::erc::transport::label")]
+    pub rule: crate::erc::transport::Label,
+    #[serde(deserialize_with = "crate::erc::transport::label")]
+    pub severity: crate::erc::transport::Label,
     pub sheet: SheetTarget,
     /// The bus or bus entry identity.
     pub object: String,
     pub at: Point,
     /// The names involved, as in [`EntryState::names`]; bus label identities for a label
     /// conflict. Omitted when empty.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
 }
 
 /// The bus rule's result: every finding counted, the first [`MAX_FINDINGS`] listed.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Report {
     pub total_findings: usize,
     /// How many of `total_findings` are errors, counted past the detailed list. Not serialized.

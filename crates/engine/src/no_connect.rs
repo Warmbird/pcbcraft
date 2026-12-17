@@ -75,7 +75,7 @@ pub(crate) fn write_intents(intents: &BTreeMap<String, ElectricalType>) -> Optio
 }
 
 /// One current drawing of a logical terminal, suitable for navigation and marker painting.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Appearance {
     pub sheet: SheetTarget,
     pub symbol: String,
@@ -83,26 +83,29 @@ pub struct Appearance {
 }
 
 /// A focused intent finding. Keys use rule and logical identity, never report ordering.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
     pub key: String,
-    pub rule: &'static str,
-    pub severity: &'static str,
+    #[serde(deserialize_with = "crate::erc::transport::label")]
+    pub rule: crate::erc::transport::Label,
+    #[serde(deserialize_with = "crate::erc::transport::label")]
+    pub severity: crate::erc::transport::Label,
     pub target: Target,
     pub appearances: Vec<Appearance>,
 }
 
 /// Authored intent remains visible even when it cannot resolve to a compatible placed terminal.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Marker {
     pub target: Target,
     pub electrical_type: ElectricalType,
     pub appearances: Vec<Appearance>,
+    #[serde(deserialize_with = "crate::erc::transport::labels")]
     pub issues: Vec<&'static str>,
 }
 
 /// Snapshot-qualified results; full type-conflict and power-driver ERC remain separate rules.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Report {
     pub project: uuid::Uuid,
     pub revision: u64,

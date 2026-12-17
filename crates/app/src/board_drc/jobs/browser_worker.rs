@@ -12,11 +12,14 @@ export function zone_worker_start(payload) {
     if (!wasm) throw 'Zone fill worker WASM entry is unavailable';
     const moduleUrl = wasm.href.replace(/_bg\.wasm$/, '.js');
     if (!scripts.some(link => link.href === moduleUrl)) throw 'Zone fill worker module does not match the packaged WASM entry';
-    const code = `import init, {pcbcraft_fill_worker} from ${JSON.stringify(moduleUrl)};
+    const code = `import init, {pcbcraft_fill_worker, pcbcraft_erc_worker} from ${JSON.stringify(moduleUrl)};
         self.onmessage = async event => {
             try { await init({module_or_path: ${JSON.stringify(wasm.href)}});
                 const report = completed => self.postMessage({completed});
-                self.postMessage({ok:true, value:pcbcraft_fill_worker(event.data, report)});
+                const value = event.data.startsWith('erc:')
+                    ? pcbcraft_erc_worker(event.data.slice(4), report)
+                    : pcbcraft_fill_worker(event.data, report);
+                self.postMessage({ok:true, value});
             } catch (error) { self.postMessage({ok:false, value:String(error)}); }
         };`;
     const url = URL.createObjectURL(new Blob([code], {type:'text/javascript'}));

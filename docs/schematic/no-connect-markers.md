@@ -109,7 +109,10 @@ missing targets and incompatible electrical types. The **Analyze → ERC** dialo
 the shared rule registry as a background snapshot job, shows the session's ERC
 report (the same one MCP reads), cancels on Escape or **Close**, discards an
 overtaken run on edit, and hides its rows once the schematic changes until it is
-rerun. It does not claim the complete type-conflict or
+rerun. In the browser the editor prepares the snapshot in batches and runs the rules
+in a dedicated worker. Closing the dialog terminates that worker even mid-rule.
+If the worker cannot start, the dialog reports the failure instead of checking on the UI thread.
+It does not claim the complete type-conflict or
 power-driver checks tracked by #47, or incremental per-edit scheduling under #245/#243.
 Marking a wire end suppresses only that endpoint's `dangling_wire` warning;
 `no_connect_not_dangling` reports retained connected ends from older projects. Normal netlist inspection
