@@ -213,7 +213,7 @@ netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry
-covering intentional no-connect and unconnected pins (`no_connect`),
+covering unconnected pins, dangling wire ends and no-connect markers on both (`no_connect`),
 [bus names and entries](../schematic/net-labels.md#bus-wires-and-entries) (`bus`),
 [unmatched hierarchical labels](../schematic/hierarchical-sheets.md) on sheets without a
 parent placement (`hierarchy_pairing`), connected pins whose effective electrical type is

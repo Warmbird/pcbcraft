@@ -468,6 +468,51 @@ fn wired_no_connect_pin_reports_one_error_and_unwiring_clears_it() {
     assert!(cleared_nc.findings.is_empty());
 }
 
+/// Rerun both rules after each history transition and compare finding bytes, not session revisions.
+#[test]
+fn wired_nc_and_conflicting_names_follow_undo_redo_and_document_reopen() {
+    fn rerun(s: &mut Session, expected_pins: usize, expected_names: usize) -> Vec<u8> {
+        s.execute(RUN, &json!({})).unwrap();
+        let (report, status) = s.erc_report().unwrap();
+        assert_eq!(status, Status::Current);
+        let pins = report.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap();
+        let names = report.net_names().unwrap();
+        assert_eq!(pins.findings.len(), expected_pins);
+        assert_eq!(names.findings.len(), expected_names);
+        serde_json::to_vec(&(&pins.findings, names)).unwrap()
+    }
+
+    let mut s = nc_device_fixture();
+    let p = s.project().unwrap();
+    let nc = p.symbols()[0].terminals()[1];
+    let passive = p.symbols()[1].terminals()[0];
+    s.apply(CONNECT_PINS, &json!({"from":nc.inspect(),"to":passive.inspect(),"expected_revision":s.revision()})).unwrap();
+    let wired = rerun(&mut s, 1, 0);
+    s.apply("edit.undo", &json!({})).unwrap();
+    rerun(&mut s, 0, 0);
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(rerun(&mut s, 1, 0), wired);
+
+    for (pin, name) in [(nc, "A"), (passive, "B")] {
+        let at = s.project().unwrap().terminal_position(pin).unwrap();
+        let params = json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()});
+        s.apply(crate::net_labels::ADD, &params).unwrap();
+    }
+    let conflict = rerun(&mut s, 1, 1);
+    s.apply("edit.undo", &json!({})).unwrap();
+    rerun(&mut s, 1, 0);
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(rerun(&mut s, 1, 1), conflict);
+
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(crate::persistence::decode_documents(&docs).unwrap());
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "not_run");
+    assert_eq!(rerun(&mut s, 1, 1), conflict);
+    let id = s.project().unwrap().net_labels()[1].object_id();
+    s.apply(crate::net_labels::DELETE, &json!({"id":id,"expected_revision":s.revision()})).unwrap();
+    rerun(&mut s, 1, 0);
+}
+
 /// `no_connect_pin_connected` uses each pin's selected alternate electrical type over its primary type.
 #[test]
 fn no_connect_pin_connected_uses_selected_alternate_type() {

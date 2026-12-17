@@ -240,9 +240,10 @@ registered rules are:
   `total_findings` and a `truncated` flag.
 - `no_connect_pin_connected`: result `{"pin_findings": {"project", "revision",
   "findings", "total_findings", "truncated"}}`. It reports an `error` for each
-  placed pin whose effective electrical type is `no_connect` and that is
-  connected to a net, including by a wire stub, a label, or a declared shared
-  symbol contact. A selected alternate pin function supplies the type; otherwise
+  part terminal whose effective electrical type is `no_connect` and that connects
+  to a net through any placed appearance, including by a wire stub, a label, or a
+  declared shared symbol contact. The finding lists its placements in `appearances`.
+  A selected alternate pin function supplies the type; otherwise
   the primary type applies.
   The finding key is
   `no_connect_pin_connected/<part>/<terminal>`. An intent marker does not suppress it.

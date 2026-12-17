@@ -166,7 +166,7 @@ fn the_erc_run_reports_the_rule_and_leaves_the_resolved_name_alone() {
 /// One name, repeated names, bus labels, hierarchical ports with one authored label, and
 /// unconnected labels with different names are not conflicts.
 #[test]
-fn one_name_per_net_bus_labels_and_hierarchical_ports_are_not_reported() {
+fn hierarchical_ports_join_authored_names_without_adding_a_name() {
     let mut s = session();
     let sheet = s.project().unwrap().sheet_target();
     let (a, _) = label(&mut s, sheet, "SDA", "local", point(0, 0));
@@ -189,6 +189,17 @@ fn one_name_per_net_bus_labels_and_hierarchical_ports_are_not_reported() {
     assert!(report.findings.is_empty());
     assert!(!report.truncated);
     assert_batched_parity(&s, 4);
+
+    // A second authored name across the sheet pin does conflict; PORT_A itself is not a name.
+    let (child_local, _) = label(&mut s, child, "CHILD_SIG", "local", point(10 * G, 0));
+    wire(&mut s, child, &json!({"label":format!("label-{interface}")}), &child_local);
+    let report = assert_batched_parity(&s, 1);
+    let names = report.net_names().unwrap();
+    assert_eq!(names.total_findings, 1);
+    let finding = &names.findings[0];
+    assert_eq!(finding.rule, MULTIPLE_NAMES);
+    let placements = finding.names.iter().map(|name| (name.name.as_str(), name.placements[0].sheet)).collect::<Vec<_>>();
+    assert_eq!(placements, [("CHILD_SIG", child), ("PARENT_SIG", sheet)]);
 }
 
 /// A power symbol's Value is an authored name: GND joined to a label AGND is reported, and

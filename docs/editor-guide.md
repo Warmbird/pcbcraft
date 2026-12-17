@@ -485,12 +485,14 @@ the current stage and a progress bar, with **Cancel check** in place of **Run ag
 **Cancel check** stops the run and shows **Check canceled**; closing the dialog also
 cancels it. If the schematic or the open project changes before the run finishes,
 its result is discarded and the dialog shows **Schematic changed; check canceled.**
-A canceled or discarded run never replaces the kept report. Desktop builds
-run the check on a background worker thread. In the browser, each poll visits up
-to 256 schematic records, counting individual pins, wire endpoints and junctions.
-Child sheet lookups use a sheet index. Cancel or restart detaches the old run immediately;
-subsequent polls release its partial indexes in batches before evaluating a replacement.
-This limits records per poll, not elapsed time.
+A canceled or discarded run never replaces the kept report. Cancel or restart
+detaches the old run immediately. On desktop, the background worker stops and
+frees its own data. In the browser, each poll takes at most 256 metered steps.
+These count pins, wire endpoints and junctions as well as the check's own index
+entries and cleanup. This limits work by step count, not elapsed time.
+While a canceled run is draining, browser polls release its partial indexes in
+batches before starting a replacement. Canceling that replacement during cleanup
+frees it immediately.
 MCP reads the same report. ERC runs five rules in registry order: no-connect markers and
 unconnected pins or wire ends, [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
