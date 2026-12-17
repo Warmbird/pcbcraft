@@ -611,6 +611,9 @@ impl Encoder {
         if !project.lifecycle.is_empty() {
             return Err("Lifecycle assessments require split documents or a packed archive.".into());
         }
+        if !project.board.drill_map_symbols.is_empty() {
+            return Err("legacy single-file encoding cannot represent drill-map symbols; use split documents or a packed archive".into());
+        }
         if !project.output_recipes().is_empty() {
             return Err("legacy single-file encoding cannot represent output recipes; use split documents or a packed archive".into());
         }
@@ -629,7 +632,6 @@ impl Encoder {
             || !project.board.vias.is_empty()
             || project.board.rules.is_some()
             || project.board.placement_origin.is_some()
-            || !project.board.drill_map_symbols.is_empty()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
             || project.board.setup.is_some()
@@ -1842,9 +1844,11 @@ mod tests {
 
     /// Legacy single-file save cannot represent board-local drill-map symbol overrides.
     #[test]
-    fn legacy_single_file_refuses_drill_map_symbols() {
-        let mut session = fixture();
-        session.apply(crate::SET_DRILL_MAP_SYMBOLS, &json!({"symbols":{"pth:1000000":"A1"},"expected_revision":session.revision()})).unwrap();
-        assert!(encode(session.snapshot().unwrap()).is_err());
+    fn legacy_single_file_refuses_drill_map_symbols() -> Result<(), String> {
+        let mut project = diagnostic_snapshot(decode(CURRENT_FIXTURE)?);
+        super::encode(project.clone())?;
+        Arc::make_mut(&mut Arc::make_mut(&mut project).board).drill_map_symbols.insert("pth:300000".into(), "H2".into());
+        assert!(matches!(super::encode(project), Err(message) if message.contains("cannot represent drill-map symbols")));
+        Ok(())
     }
 }

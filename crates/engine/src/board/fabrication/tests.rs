@@ -1127,14 +1127,15 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
         ["Copper", layer, "Top" | "Bot" | "Inr"] => {
             layer.strip_prefix('L').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| (1..=64).contains(&n))
         }
-        ["Soldermask" | "Paste" | "Legend", "Top" | "Bot"] | ["Profile", "NP"] => true,
+        ["Plated", "1", end, "PTH"] | ["NonPlated", "1", end, "NPTH"] => end.parse::<usize>().ok().is_some_and(|n| (1..=64).contains(&n)),
+        ["Soldermask" | "Paste" | "Legend", "Top" | "Bot"] | ["Profile", "NP"] | ["Drillmap"] => true,
         _ => false,
     };
     if !valid_function {
         return Err("invalid file function");
     }
     if function != expected_function {
-        let (kind, detail) = expected_function.split_once(',').unwrap();
+        let (kind, detail) = expected_function.split_once(',').unwrap_or((expected_function, ""));
         if parts[0] != kind {
             return Err("wrong file function");
         }
@@ -1177,6 +1178,9 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
                 "SMDPad,CuDef" => "SMDPad,CuDef",
                 "ComponentPad" => "ComponentPad",
                 "ViaPad" => "ViaPad",
+                "ViaDrill" => "ViaDrill",
+                "ComponentDrill" => "ComponentDrill",
+                "MechanicalDrill" => "MechanicalDrill",
                 "Conductor" => "Conductor",
                 "Material" => "Material",
                 "Profile" => "Profile",
@@ -5086,7 +5090,9 @@ fn saved_recipe_supports_optional_drill_maps() {
     let mut session = drill_fixture(&holes);
     let target = view(&session).target.board;
     let set = |session: &mut Session, drill: bool| {
-        let content = json!({"board":target,"name":"DrillMap","units":"mm","file_stem":"maprun","gerber_layers":[],"drill":drill});
+        let outline = view(session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let layers = if drill { vec![] } else { vec![outline] };
+        let content = json!({"board":target,"name":"DrillMap","units":"mm","file_stem":"maprun","gerber_layers":layers,"drill":drill});
         session
             .apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":RECIPE,"expected_revision":session.revision(),"content":content}))
             .unwrap();

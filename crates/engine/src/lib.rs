@@ -5595,6 +5595,7 @@ const CATALOG: &[Command] = &[
         summary: "Replace one board's drill-map symbol overrides. One undo step; an empty object clears overrides.",
         params: &[
             Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
             Param {
                 name: "symbols",
                 required: true,
