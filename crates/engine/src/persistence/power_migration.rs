@@ -8,8 +8,7 @@ use serde_json::{Value, json};
 /// preserve authored wires and redirect only endpoints attached to a replaced marker.
 /// Repeated reads allocate the same identities and never touch the filesystem.
 /// Compatibility conversion defers net promotion; retired annotations cannot coexist with a
-/// modern persistent registry or saved schematic object IDs, and opening an old file never
-/// authors new net identities.
+/// modern persistent registry, and opening an old file never authors new net identities.
 pub fn migrate_power_markers(mut documents: Documents) -> Result<Documents, String> {
     documents::check_documents(&documents)?;
     let mut sanitized = documents.clone();
@@ -44,10 +43,8 @@ pub fn migrate_power_markers(mut documents: Documents) -> Result<Documents, Stri
     if !original.net_registry.records.is_empty() {
         return Err("Retired power annotations cannot coexist with persistent net registry records.".into());
     }
-    if original.saves_object_ids() {
-        return Err("Retired power annotations cannot coexist with persistent schematic object IDs.".into());
-    }
-    let mut session = crate::Session { defer_net_reconciliation: true, ..Default::default() };
+    let mut session =
+        crate::Session { defer_net_reconciliation: true, relation_stage: crate::board::relations::RelationStage::Raw, ..Default::default() };
     session.open_snapshot(original);
     let mut replacements = BTreeMap::new();
     for (path, mut marker, definition) in markers {
@@ -231,6 +228,49 @@ mod tests {
         }
     }
 
+    /// A legacy marker on an F1 board uses only private native placements at open, not settle.
+    #[test]
+    fn a_nest_open_power_migration_reports_references_without_settling() {
+        use crate::{
+            board::relations::{
+                commands::LIST,
+                probes::trace,
+                tests::{Observe, add, assert_stage, fixture, origin, pick, run},
+            },
+            persistence::test_board_path,
+        };
+        use std::sync::Arc;
+        let mut s = fixture(false);
+        let reference = pick(&mut s, 0, "fp.origin", None);
+        add(&mut s, "horizontal", origin(), reference);
+        let at = s.project().unwrap().symbols()[0].pins()[0];
+        run(&mut s, crate::net_labels::ADD, json!({"name":"SUPPLY","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm})).unwrap();
+        let findings = run(&mut s, LIST, json!({})).unwrap()["relations"].clone();
+        let poses = s.project().unwrap().board.footprints().to_vec();
+        let mut old = encode_documents(crate::persistence::diagnostic_snapshot(s.snapshot().unwrap())).unwrap();
+        let board = test_board_path(&old);
+        let board_bytes = old[&board].clone();
+        let path = format!("sheets/{}.json", s.project().unwrap().sheet_target().sheet);
+        let mut sheet: Value = serde_json::from_slice(&old[&path]).unwrap();
+        sheet["net_labels"][0]["style"] = json!("power");
+        old.insert(path, serde_json::to_vec(&sheet).unwrap());
+        let package = encode_packed_documents(old).unwrap();
+        let (opened, ops) = trace(|| decode_packed(&package).unwrap());
+        // The compatibility session and its own sheet projection are both private native stages.
+        assert_stage(&ops, 2, 0, 0);
+        assert!(opened.needs_manifest);
+        assert_eq!(opened.documents[&board], board_bytes);
+        let mut live = crate::Session::default();
+        let observer: Arc<Observe> = Arc::default();
+        live.observe_edits(Some(observer.clone()));
+        let (_, ops) = trace(|| live.open_snapshot(opened.project));
+        assert!(ops.is_empty());
+        assert!(observer.0.lock().unwrap().is_empty());
+        assert!(live.undo.is_empty() && live.redo.is_empty());
+        assert_eq!(run(&mut live, LIST, json!({})).unwrap()["relations"], findings);
+        assert_eq!(live.project().unwrap().board.footprints(), poses);
+    }
+
     /// Every retired drawing becomes a pinned native symbol with the same named contact,
     /// rotation and wire route; unrelated payloads survive and conversion is deterministic.
     #[test]
@@ -285,42 +325,6 @@ mod tests {
             sheet["net_labels"][0]["unknown"] = json!(true);
             old.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
             assert!(migrate_power_markers(old).is_err());
-        }
-    }
-
-    /// Retired power annotations predate schematic object UUIDs and must be rejected explicitly
-    /// rather than failing later during encoding.
-    #[test]
-    fn retired_markers_cannot_coexist_with_saved_object_ids() {
-        for style in ["power", "power_bar", "ground"] {
-            let mut session = crate::Session::default();
-            session.open_snapshot(decode(include_bytes!("../../../app/tests/fixtures/two-resistors.pc")).unwrap());
-            let at = session.project().unwrap().symbols()[0].pins()[0];
-            session
-                .apply(
-                    crate::net_labels::ADD,
-                    &json!({"name":"SUPPLY","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}),
-                )
-                .unwrap();
-            let marker = session.project().unwrap().net_labels()[0].id;
-            let mut snapshot = Project::clone(&crate::persistence::diagnostic_snapshot(session.snapshot().unwrap()));
-            snapshot.initialize_object_ids().unwrap();
-            assert!(snapshot.net_registry.records.is_empty());
-            assert!(snapshot.saves_object_ids());
-            let mut documents = encode_documents(Arc::new(snapshot)).unwrap();
-            let path = format!("sheets/{}.json", session.project().unwrap().sheet_target().sheet);
-            let mut sheet: Value = serde_json::from_slice(&documents[&path]).unwrap();
-            sheet["net_labels"][0]["style"] = json!(style);
-            sheet["wires"][0]["from"] = json!({"net_label":marker});
-            documents.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
-
-            let error = migrate_power_markers(documents.clone()).unwrap_err();
-            assert!(error.contains("persistent schematic object IDs"), "{error}");
-            assert!(!error.contains("has no uuid"), "{error}");
-
-            let packed = encode_packed_documents(documents).unwrap();
-            let packed_error = decode_packed(&packed).err().unwrap();
-            assert!(packed_error.contains("persistent schematic object IDs"), "{packed_error}");
         }
     }
 }

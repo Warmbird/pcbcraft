@@ -256,8 +256,7 @@ fn recipe_and_designator_lock_share_the_current_format() {
     };
     let format = |documents: &Documents| serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap()["format"].clone();
     set(&mut session, ID, &content).unwrap();
-    let recipes_snapshot = session.snapshot().unwrap();
-    let recipes_only = encode_documents(recipes_snapshot.clone()).unwrap();
+    let recipes_only = encode_documents(session.snapshot().unwrap()).unwrap();
     assert_eq!(format(&recipes_only), crate::persistence::CURRENT_PROJECT_FORMAT);
 
     lock(&mut session, true);
@@ -273,31 +272,28 @@ fn recipe_and_designator_lock_share_the_current_format() {
     assert_eq!(packed.project.output_recipes().len(), 1);
     assert_eq!(packed.documents, both);
 
-    // Historical envelopes never stored schematic UUIDs. Keep the current round-trip and undo
-    // assertions on the original bytes, and exercise the legacy recipe rules separately.
-    let recipes_without_ids = encode_documents(recipes_snapshot.without_held_ids()).unwrap();
-    let both_without_ids = encode_documents(project.without_held_ids()).unwrap();
+    // The older lock headers refuse recipes.
     for header in ["pcbcraft-project/51", "pcbcraft-project/56"] {
-        let downgraded = legacy_recipe_documents(&both_without_ids, header);
+        let downgraded = replace_entry(&both, |entry| entry["format"] = json!(header));
         assert!(decode_documents(&downgraded).err().unwrap().contains("output_recipes requires project format"), "{header}");
     }
-    // Files saved earlier as project/47 (recipes) or /57 (recipes and a lock) still open, and
-    // re-encoding the raw snapshot writes the current format with the same records.
-    for (header, current) in [("pcbcraft-project/47", &recipes_without_ids), ("pcbcraft-project/57", &both_without_ids)] {
+    // Files saved earlier as project/47 (recipes) or /57 (recipes and a lock) still open, and the
+    // next save writes the current format with the same records.
+    for (header, current) in [("pcbcraft-project/47", &recipes_only), ("pcbcraft-project/57", &both)] {
         let old = legacy_recipe_documents(current, header);
         let reopened = decode_documents(&old).unwrap();
         assert_eq!(reopened.output_recipes(), project.output_recipes(), "{header}");
         assert_eq!(&encode_documents(reopened).unwrap(), current, "{header}");
     }
     // Those envelopes keep their own rules: recipes are required, /47 refuses locks and /57 requires one.
-    let locked_legacy = legacy_recipe_documents(&both_without_ids, "pcbcraft-project/57");
-    let missing = replace_entry(&locked_legacy, |entry| {
+    let missing = replace_entry(&both, |entry| {
+        entry["format"] = json!("pcbcraft-project/57");
         entry.as_object_mut().unwrap().remove("output_recipes");
     });
     assert!(decode_documents(&missing).err().unwrap().contains("formats 47, 57 and 60 require it"));
-    let locked = legacy_recipe_documents(&both_without_ids, "pcbcraft-project/47");
+    let locked = replace_entry(&both, |entry| entry["format"] = json!("pcbcraft-project/47"));
     assert_eq!(decode_documents(&locked).unwrap_err(), "project.json: designator_locked not allowed in pcbcraft-project/47.");
-    let unlocked = legacy_recipe_documents(&recipes_without_ids, "pcbcraft-project/57");
+    let unlocked = replace_entry(&recipes_only, |entry| entry["format"] = json!("pcbcraft-project/57"));
     assert!(decode_documents(&unlocked).err().unwrap().contains("at least one true"));
 
     set(&mut session, ID, &Value::Null).unwrap();
@@ -620,8 +616,9 @@ fn recipe_integer_fields_accept_integer_valued_numbers_like_schema() {
 }
 
 /// Verify set, replace and remove each succeed and round-trip through native persistence while a
-/// board geometry command remains refused with the expected unsupported-feature error.
-fn assert_recipe_edits_and_geometry_refusal(session: &mut Session, content: &Value, board: Uuid, layer: Uuid, expected_error: &str) {
+/// board geometry command remains refused with the expected unsupported-feature error and leaves
+/// the revision unchanged. `refused` names the command and its parameters without a revision.
+fn assert_recipe_edits_and_geometry_refusal(session: &mut Session, content: &Value, refused: (&str, Value), expected_error: &str) {
     set(session, ID, content).unwrap();
     let created = session.snapshot().unwrap();
     let reopened = decode_documents(&encode_documents(created.clone()).unwrap()).unwrap();
@@ -643,19 +640,12 @@ fn assert_recipe_edits_and_geometry_refusal(session: &mut Session, content: &Val
     let reopened = decode_documents(&encode_documents(removed).unwrap()).unwrap();
     assert!(reopened.output_recipes().is_empty());
 
-    let err = session
-        .apply(
-            crate::ADD_TRACKS,
-            &json!({
-                "board": board,
-                "layer": layer,
-                "width_nm": 250_000,
-                "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0}],
-                "expected_revision": session.revision(),
-            }),
-        )
-        .unwrap_err();
+    let (command, mut params) = refused;
+    let revision = session.revision();
+    params["expected_revision"] = json!(revision);
+    let err = session.apply(command, &params).unwrap_err();
     assert_eq!(err, CommandError::Unavailable(expected_error.into()));
+    assert_eq!(session.revision(), revision);
 }
 
 /// Output recipes store project-owned selections and remain editable on boards containing arcs,
@@ -689,15 +679,18 @@ fn recipe_edits_succeed_on_board_with_arcs() {
         "origin": {"kind": "point", "x_nm": 100, "y_nm": -200},
         "assembly_profile": {"profile": Uuid::from_u128(12), "revision": 2},
     });
-    assert_recipe_edits_and_geometry_refusal(&mut session, &content, board, layer, crate::board::arc::UNSUPPORTED);
+    // Merging a straight run is still unsupported on a board with circular copper.
+    let merge = json!({"board": board, "tracks": [Uuid::from_u128(1), Uuid::from_u128(2)]});
+    assert_recipe_edits_and_geometry_refusal(&mut session, &content, (crate::board::track::MERGE_TRACKS, merge), crate::board::arc::UNSUPPORTED);
 }
 
 /// Output recipes remain editable on boards containing teardrops, while copper geometry commands
-/// stay refused.
+/// that cannot keep teardrops stay refused. Track edits regenerate teardrops, but a merge of two
+/// collinear segments, one named by the teardrop, is refused at admission.
 #[test]
 fn recipe_edits_succeed_on_board_with_teardrops() {
     use crate::{
-        ADD_DRAWING, ADD_TRACKS, ADD_VIA,
+        ADD_DRAWING, ADD_TRACKS, ADD_VIA, MERGE_TRACKS,
         board::{
             setup::LayerPurpose,
             teardrop::{EDIT_TEARDROPS, Length, Parameters, Record},
@@ -710,11 +703,12 @@ fn recipe_edits_succeed_on_board_with_teardrops() {
     let layer = copper_layers(&session)[0];
     let center = Point { x_nm: 0, y_nm: 20_000_000 };
     let end = Point { x_nm: 600_000, y_nm: 20_000_000 };
+    let far = Point { x_nm: 1_200_000, y_nm: 20_000_000 };
     session
         .apply(ADD_VIA, &json!({"at": center, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": session.revision()}))
         .unwrap();
     session
-        .apply(ADD_TRACKS, &json!({"layer": layer, "width_nm": 100_000, "points": [center, end], "expected_revision": session.revision()}))
+        .apply(ADD_TRACKS, &json!({"layer": layer, "width_nm": 100_000, "points": [center, end, far], "expected_revision": session.revision()}))
         .unwrap();
     let target = view(&session).target;
     let outline = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
@@ -729,6 +723,7 @@ fn recipe_edits_succeed_on_board_with_teardrops() {
     let board_view = view(&session);
     let via = board_view.vias().iter().find(|via| via.at == center).unwrap().id;
     let track = board_view.tracks().iter().find(|track| track.start == center).unwrap().id;
+    let next = board_view.tracks().iter().find(|track| track.start == end).unwrap().id;
     let record = Record {
         id: Uuid::from_u128(0x7ea1),
         via,
@@ -753,5 +748,6 @@ fn recipe_edits_succeed_on_board_with_teardrops() {
         "origin": {"kind": "point", "x_nm": 100, "y_nm": -200},
         "assembly_profile": {"profile": Uuid::from_u128(12), "revision": 2},
     });
-    assert_recipe_edits_and_geometry_refusal(&mut session, &content, target.board, layer, crate::board::teardrop::UNSUPPORTED);
+    let merge = json!({"board": target.board, "tracks": [track, next]});
+    assert_recipe_edits_and_geometry_refusal(&mut session, &content, (MERGE_TRACKS, merge), crate::board::teardrop::UNSUPPORTED);
 }
