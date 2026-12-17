@@ -793,17 +793,7 @@ impl Regions {
             if !preserve_line_arc || error.code() != ErrorCode::OperationFailed || segments > 1_024 {
                 return Err(error);
             }
-            // On whole-nm insets also try the standard cleanup kernel path: its
-            // trimming can preserve circles where the fine inset creates splines.
-            if distance_nm < 0.
-                && distance_nm.fract() == 0.
-                && let Ok(result) = self.offset(distance_nm as i64)
-                && is_line_arc_only(&result.regions)
-            {
-                return Ok(result);
-            }
-            guard("planar line-arc offset", || material_offset::offset(self, distance_nm))
-                .map_err(|alternate| GeometryError::new(ErrorCode::OperationFailed, format!("{error}; analytic boundary offset: {alternate}")))
+            guard("planar line-arc offset", || material_offset::offset(self, distance_nm)).map_err(|_| error)
         })
     }
 

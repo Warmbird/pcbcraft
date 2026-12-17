@@ -179,6 +179,7 @@ mod tests {
     #[test]
     fn sliver_check_distinguishes_the_first_rejected_integer_width() -> Result<(), String> {
         let strip = |width| Regions::polygon(&[[0, 0], [1_000_000, 0], [1_000_000, width], [0, width]]).map_err(|e| e.to_string());
+        assert_eq!(slivers(&strip(80_000)?, 150_000)?, vec![Point { x_nm: 500_000, y_nm: 40_000 }]);
         assert_eq!(slivers(&strip(149_998)?, 150_000)?, vec![Point { x_nm: 500_000, y_nm: 74_999 }]);
         assert!(slivers(&strip(150_000)?, 150_000)?.is_empty());
         Ok(())

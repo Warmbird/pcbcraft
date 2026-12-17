@@ -45,6 +45,7 @@ struct WireZone {
     dropped: usize,
     removed: Vec<RemovedIsland>,
     clearance_nm: i64,
+    opened_to_width: bool,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,6 +214,7 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
                 dropped: zone.dropped,
                 removed: zone.removed.clone(),
                 clearance_nm: zone.clearance_nm,
+                opened_to_width: zone.opened_to_width,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -277,6 +279,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
             dropped: zone.dropped,
             removed: zone.removed,
             clearance_nm: zone.clearance_nm,
+            opened_to_width: zone.opened_to_width,
         });
     }
     // Every layer of every active zone has exactly one entry.

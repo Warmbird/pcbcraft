@@ -59,6 +59,13 @@ not part of this slice (#906).
 
 ## Solder mask sliver
 
+**Minimum copper fill angle** is in whole degrees (0–180). Blank uses 30°.
+The optional `rules.min_zone_angle_deg` in `pcb.set_rules` sets this limit;
+`pcb.check_design` can supply `min_zone_angle_deg` without weakening a saved
+minimum. DRC reports a `zone_acute_angle` at each sharper convex fill corner,
+not a second width finding for the same cap. A saved angle selects
+`pcbcraft-board/94`; omitting the field restores the previous format selection.
+
 The optional minimum solder mask sliver (`min_mask_sliver_nm`, finding `mask_sliver`) is
 unset by default, and an unset rule is not checked. On **Board defaults** it is under
 **Solder mask**; clear the field to stop checking it. When it is set, DRC and

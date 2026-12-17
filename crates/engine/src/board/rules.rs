@@ -35,7 +35,7 @@ pub struct Values {
     /// Hard minimum track width; zero disables this diagnostic.
     pub min_track_width_nm: i64,
     /// Optional minimum convex angle on retained copper, in whole degrees.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_angle")]
     pub min_zone_angle_deg: Option<u8>,
     /// Minimum copper-to-board-outline spacing.
     pub edge_clearance_nm: i64,
@@ -55,6 +55,10 @@ pub struct Values {
     pub preferred_via_diameter_nm: i64,
     /// Initial upcoming via drill diameter, paired with the preferred outer diameter.
     pub preferred_via_drill_nm: i64,
+}
+
+fn present_angle<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+    u8::deserialize(deserializer).map(Some)
 }
 
 impl Default for Values {

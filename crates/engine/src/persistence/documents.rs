@@ -341,6 +341,8 @@ pub(crate) const PARALLEL_RUN_BOARD_FORMAT: &str = "pcbcraft-board/92";
 /// newer instead of refusing an unknown member kind or field. Removing the last one returns the
 /// board to the format its other records need.
 pub(crate) const PAIR_MEMBER_BOARD_FORMAT: &str = "pcbcraft-board/93";
+/// Format 93 vocabulary with an explicit minimum zone fill angle in board rules.
+pub(crate) const ZONE_ANGLE_BOARD_FORMAT: &str = "pcbcraft-board/94";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1920,7 +1922,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let follow_format = board.format == DIMENSION_FOLLOW_BOARD_FORMAT;
     let code_format = board.format == CODE_DRAWING_BOARD_FORMAT;
     let parallel_run_format = board.format == PARALLEL_RUN_BOARD_FORMAT;
-    let pair_member_format = board.format == PAIR_MEMBER_BOARD_FORMAT;
+    let angle_format = board.format == ZONE_ANGLE_BOARD_FORMAT;
+    let has_angle = board.rules.as_ref().is_some_and(|rules| rules.values.min_zone_angle_deg.is_some());
+    if angle_format != has_angle {
+        return Err(format!("board.json: min_zone_angle_deg requires {ZONE_ANGLE_BOARD_FORMAT}, and that format requires the angle."));
+    }
+    // Format 94 accepts the complete format 93 vocabulary, with pair members optional.
+    let pair_member_format = board.format == PAIR_MEMBER_BOARD_FORMAT || angle_format;
     let path_member_vocabulary = path_member_format || follow_format || code_format || parallel_run_format || pair_member_format;
     let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format || mask_rule_format || path_member_vocabulary;
     let has_code = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| item.code.is_some()));
@@ -1974,7 +1982,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             "board.json: dimension_follow is saved only as keep_layout and requires board format {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT} or {PAIR_MEMBER_BOARD_FORMAT}, and {DIMENSION_FOLLOW_BOARD_FORMAT} requires it."
         ));
     }
-    if pair_member_format != board.matching_groups.as_deref().is_some_and(crate::board::matching_groups::has_pair_matching) {
+    if !angle_format && pair_member_format != board.matching_groups.as_deref().is_some_and(crate::board::matching_groups::has_pair_matching) {
         return Err(format!(
             "board.json: matching-group pair members and pair skew limits require board format {PAIR_MEMBER_BOARD_FORMAT}, and that format requires one."
         ));
@@ -2437,7 +2445,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            DIMENSION_FOLLOW_BOARD_FORMAT
+            ZONE_ANGLE_BOARD_FORMAT
+            | DIMENSION_FOLLOW_BOARD_FORMAT
             | PARALLEL_RUN_BOARD_FORMAT
             | PAIR_MEMBER_BOARD_FORMAT
             | CODE_DRAWING_BOARD_FORMAT
@@ -2474,7 +2483,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            DIMENSION_FOLLOW_BOARD_FORMAT
+            ZONE_ANGLE_BOARD_FORMAT
+            | DIMENSION_FOLLOW_BOARD_FORMAT
             | PARALLEL_RUN_BOARD_FORMAT
             | PAIR_MEMBER_BOARD_FORMAT
             | CODE_DRAWING_BOARD_FORMAT
@@ -3193,7 +3203,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = PAIR_MEMBER_BOARD_FORMAT;
+    const NEWEST: &'static str = ZONE_ANGLE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -5329,7 +5339,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if crate::board::matching_groups::has_pair_matching(&board.matching_groups) {
+    if board.rules.as_ref().is_some_and(|rules| rules.values.min_zone_angle_deg.is_some()) {
+        ZONE_ANGLE_BOARD_FORMAT
+    } else if crate::board::matching_groups::has_pair_matching(&board.matching_groups) {
         PAIR_MEMBER_BOARD_FORMAT
     } else if board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty()) {
         PARALLEL_RUN_BOARD_FORMAT

@@ -134,6 +134,8 @@ pub struct ZoneFill {
     pub dropped: usize,
     pub removed: Vec<RemovedIsland>,
     pub clearance_nm: i64,
+    /// True only when all material was opened at the full zone width without a reduced-radius retry.
+    pub(crate) opened_to_width: bool,
 }
 
 /// A modeled group in the completed fill graph. IDs are local to this result and give neither
@@ -485,10 +487,20 @@ fn zone_fill(
         cuts
     };
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
-    let mut result = ZoneFill { id: zone.id, net: zone.net, layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
+    let mut result = ZoneFill {
+        id: zone.id,
+        net: zone.net,
+        layer,
+        islands: Vec::new(),
+        dropped: 0,
+        removed: Vec::new(),
+        clearance_nm: clearance,
+        opened_to_width: false,
+    };
     // The minimum-width trim runs on this layer's material, so a multi-layer zone is trimmed on
     // each of its layers independently.
-    let (islands, narrow) = open_to_width(&material, zone.options.min_width_nm, canceled).map_err(|err| format!("apply minimum width: {err}"))?;
+    let (islands, narrow) = open_to_width_checked(&material, zone.options.min_width_nm, canceled, &mut result.opened_to_width)
+        .map_err(|err| format!("apply minimum width: {err}"))?;
     result.dropped += narrow.len();
     result.removed.extend(narrow);
     let mut removed_pad_contacts = BTreeSet::new();
@@ -575,6 +587,11 @@ const OPENING_RETRIES: i64 = 3;
 /// # Errors
 /// Returns cancellation, or the kernel's refusal when every retry of an island also fails; no
 /// partially opened material is returned.
+#[cfg(test)]
+fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool>) -> Result<(Vec<Regions>, Vec<RemovedIsland>), String> {
+    open_to_width_checked(material, width_nm, canceled, &mut false)
+}
+
 /// The largest whole-nanometre opening radius that leaves a feature exactly `width_nm` wide
 /// a core at least 2 nm wide: the kernel drops a 1 nm core without an error, which would
 /// remove an exact-width island at an odd width. At an odd width, copper 1 nm narrower is
@@ -588,7 +605,13 @@ fn rect([x0, y0, x1, y1]: [i64; 4]) -> Result<Regions, String> {
     Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).map_err(|e| e.to_string())
 }
 
-fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool>) -> Result<(Vec<Regions>, Vec<RemovedIsland>), String> {
+fn open_to_width_checked(
+    material: &Regions,
+    width_nm: i64,
+    canceled: Option<&AtomicBool>,
+    exact: &mut bool,
+) -> Result<(Vec<Regions>, Vec<RemovedIsland>), String> {
+    *exact = width_nm > 0;
     if width_nm == 0 {
         return Ok((material.islands().collect(), Vec::new()));
     }
@@ -604,9 +627,13 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
             kept.extend(opened.islands());
             continue;
         }
-        let opened = match open_in_parts(&island, radius, canceled)? {
-            Some(opened) => opened,
-            None => with_smaller_radii(radius, |radius| open_island(&island, radius, canceled))?,
+        let mut parts_exact = true;
+        let opened = match open_in_parts(&island, radius, canceled, &mut parts_exact)? {
+            Some(opened) => {
+                *exact &= parts_exact;
+                opened
+            }
+            None => with_smaller_radii(radius, exact, |radius| open_island(&island, radius, canceled))?,
         };
         if opened.is_empty() {
             let area_nm2 = island.area().map_err(|e| e.to_string())?.value_nm2;
@@ -630,19 +657,19 @@ const PART_RESERVE_NM: i64 = 1_000;
 ///
 /// # Errors
 /// Returns cancellation only.
-fn open_in_parts(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> Result<Option<Regions>, String> {
+fn open_in_parts(island: &Regions, radius: i64, canceled: Option<&AtomicBool>, exact: &mut bool) -> Result<Option<Regions>, String> {
     let Ok((stock, groups)) = island.separate_holes(2 * radius + PART_RESERVE_NM) else { return Ok(None) };
     if groups.is_empty() {
         return Ok(None);
     }
     let mut closed = Vec::with_capacity(groups.len());
     for group in groups {
-        match with_smaller_radii(radius, |radius| close_holes(&group, radius, canceled)) {
+        match with_smaller_radii(radius, exact, |radius| close_holes(&group, radius, canceled)) {
             Ok(holes) => closed.push(holes),
             Err(_) => return check_cancel(canceled).map(|()| None),
         }
     }
-    match with_smaller_radii(radius, |radius| open_island(&stock, radius, canceled)) {
+    match with_smaller_radii(radius, exact, |radius| open_island(&stock, radius, canceled)) {
         Ok(opened) if !opened.is_empty() => Ok(opened.subtract_independent_enclosed(&closed).ok().flatten()),
         _ => check_cancel(canceled).map(|()| None),
     }
@@ -650,11 +677,14 @@ fn open_in_parts(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -
 
 /// Try an opening at `radius`, then at [`OPENING_RETRIES`] radii each
 /// [`OPENING_RETRY_STEP_NM`] smaller while the kernel refuses it.
-fn with_smaller_radii(radius: i64, open: impl Fn(i64) -> Result<Regions, OpeningError>) -> Result<Regions, String> {
+fn with_smaller_radii(radius: i64, exact: &mut bool, open: impl Fn(i64) -> Result<Regions, OpeningError>) -> Result<Regions, String> {
     let mut attempt = 0;
     loop {
         match open(radius - attempt * OPENING_RETRY_STEP_NM) {
-            Ok(opened) => return Ok(opened),
+            Ok(opened) => {
+                *exact &= attempt == 0;
+                return Ok(opened);
+            }
             Err(error) if error.retry && attempt < OPENING_RETRIES => attempt += 1,
             Err(error) => return Err(error.message),
         }

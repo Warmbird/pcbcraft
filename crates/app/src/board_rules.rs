@@ -479,6 +479,21 @@ mod tests {
         assert!(h.state().session.project().unwrap().boards().next().unwrap().authored_rules().is_none());
     }
 
+    #[test]
+    fn fill_angle_is_in_degrees_even_in_mil_mode() {
+        let mut h = harness(1000.);
+        h.state_mut().preferences.units = units::Unit::Mil;
+        h.state_mut().begin_board_rules();
+        let Dialog::BoardRules(edit) = &mut h.state_mut().dialog else { panic!("rule draft") };
+        edit.builtin = false;
+        edit.angle = "45".into();
+        assert_eq!(edit.rules().unwrap()["rules"]["min_zone_angle_deg"], 45);
+        edit.angle = "181".into();
+        assert!(!edit.can_apply());
+        edit.reset_values();
+        assert_eq!(edit.values().unwrap().min_zone_angle_deg, None);
+    }
+
     /// Incidental whitespace edits must retain nanometres even at via/drill bounds, both when
     /// opening saved values and after resetting/re-enabling the exact built-in draft.
     #[test]

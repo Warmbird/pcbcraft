@@ -18,6 +18,12 @@ fn zone_angle_round_trips_and_only_tightens() {
     set(&mut session, json!(values)).unwrap();
     let documents = encode_documents(session.snapshot().unwrap()).unwrap();
     assert_eq!(decode_documents(&documents).unwrap().board.rules.as_ref().unwrap().values, values);
+    let path = crate::persistence::test_board_path(&documents);
+    let text = String::from_utf8(documents[&path].clone()).unwrap();
+    assert!(text.contains("pcbcraft-board/94"));
+    let mut older = documents.clone();
+    older.insert(path, text.replace("pcbcraft-board/94", crate::persistence::CURRENT_BOARD_FORMAT).into_bytes());
+    assert!(decode_documents(&older).unwrap_err().contains("min_zone_angle_deg"));
     for angle in [34, 181, -1] {
         assert!(session.check_design(&json!({"board":board,"min_zone_angle_deg":angle})).is_err());
     }
