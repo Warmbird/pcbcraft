@@ -26,7 +26,7 @@ pub const MASK_FIELDS: &[&str] = &["min_mask_sliver_nm"];
 /// Preferred upcoming dimensions are independent of hard bounds and existing authored copper.
 pub const PREFERENCE_FIELDS: &[&str] = &["preferred_track_width_nm", "preferred_via_diameter_nm", "preferred_via_drill_nm"];
 
-/// Integer nanometres with explicit minimum/maximum and preferred semantics.
+/// Board dimensions in integer nanometres and the fill corner limit in degrees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Values {
@@ -34,6 +34,9 @@ pub struct Values {
     pub clearance_nm: i64,
     /// Hard minimum track width; zero disables this diagnostic.
     pub min_track_width_nm: i64,
+    /// Optional minimum convex angle on retained copper, in whole degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_zone_angle_deg: Option<u8>,
     /// Minimum copper-to-board-outline spacing.
     pub edge_clearance_nm: i64,
     /// Minimum radial copper around each routed via drill.
@@ -60,6 +63,7 @@ impl Default for Values {
         Self {
             clearance_nm: super::drc::DEFAULT_CLEARANCE_NM,
             min_track_width_nm: super::drc::DEFAULT_MIN_TRACK_WIDTH_NM,
+            min_zone_angle_deg: None,
             edge_clearance_nm: super::drc::DEFAULT_EDGE_CLEARANCE_NM,
             min_annular_ring_nm: super::drc::DEFAULT_MIN_ANNULAR_RING_NM,
             min_via_diameter_nm: track::MIN_VIA_DRILL_NM + 1,
@@ -82,8 +86,16 @@ fn length_in_range(field: &str, value: i64, min: i64, max: i64) -> Result<(), St
 }
 
 impl Values {
+    /// Minimum retained fill corner angle, including the built-in policy on legacy boards.
+    pub fn zone_angle_deg(&self) -> u8 {
+        self.min_zone_angle_deg.unwrap_or(45)
+    }
+
     /// Reject unsupported, reversed or impossible hard bounds before publishing a rule change.
     fn validate_limits(&self) -> Result<(), String> {
+        if self.zone_angle_deg() > 180 {
+            return Err("Minimum zone angle must be from 0 to 180 degrees.".into());
+        }
         for (name, value) in [
             ("Copper clearance", self.clearance_nm),
             ("Board edge clearance", self.edge_clearance_nm),
@@ -420,8 +432,9 @@ impl<'a> BoardView<'a> {
         let solder_mask = self.authored_rules().and_then(|s| s.solder_mask).unwrap_or_default();
         let set_holes = HOLE_FIELDS.iter().filter(|name| hole_spacing.get(name).is_some());
         let set_mask = MASK_FIELDS.iter().filter(|name| solder_mask.get(name).is_some());
-        let sources =
+        let mut sources: BTreeMap<_, _> =
             LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).chain(set_mask).map(|name| ((*name).into(), source.clone())).collect();
+        sources.insert("min_zone_angle_deg".into(), if values.min_zone_angle_deg.is_some() { source } else { Source::Builtin });
         let parallel_runs = self.authored_rules().map_or_else(Vec::new, |s| s.parallel_runs.clone());
         Effective { values, hole_spacing, solder_mask, parallel_runs, sources }
     }
@@ -435,12 +448,24 @@ impl<'a> BoardView<'a> {
     pub fn resolve_rules(self, params: &Value) -> Result<Effective, CommandError> {
         let overrides =
             params.as_object().ok_or_else(|| CommandError::InvalidParams("Rule overrides must be an object of hard-limit fields.".into()))?;
-        if let Some(name) =
-            overrides.keys().find(|name| ![LIMIT_FIELDS, HOLE_FIELDS, MASK_FIELDS].iter().any(|fields| fields.contains(&name.as_str())))
+        if let Some(name) = overrides
+            .keys()
+            .find(|name| ![LIMIT_FIELDS, HOLE_FIELDS, MASK_FIELDS, &["min_zone_angle_deg"]].iter().any(|fields| fields.contains(&name.as_str())))
         {
             return Err(CommandError::InvalidParams(format!("Unknown rule override field: {name}")));
         }
         let mut effective = self.effective_rules();
+        if let Some(given) = params.get("min_zone_angle_deg") {
+            let angle = given
+                .as_u64()
+                .filter(|&n| n <= 180)
+                .ok_or_else(|| CommandError::InvalidParams("min_zone_angle_deg must be an integer from 0 to 180 degrees".into()))?;
+            if effective.values.min_zone_angle_deg.is_some_and(|saved| angle < u64::from(saved)) {
+                return Err(CommandError::InvalidParams("min_zone_angle_deg cannot weaken an authored board limit".into()));
+            }
+            effective.values.min_zone_angle_deg = Some(angle as u8);
+            effective.sources.insert("min_zone_angle_deg".into(), Source::Request);
+        }
         let mut value = json!(effective.values);
         for name in LIMIT_FIELDS {
             if let Some(given) = params.get(*name) {
@@ -492,7 +517,7 @@ impl<'a> BoardView<'a> {
 
 /// The shared catalog accepts complete values or explicit null to restore built-in behavior.
 pub(crate) fn schema() -> Value {
-    let properties: BTreeMap<_, _> = LIMIT_FIELDS
+    let mut properties: BTreeMap<_, _> = LIMIT_FIELDS
         .iter()
         .chain(PREFERENCE_FIELDS)
         .map(|name| {
@@ -508,6 +533,7 @@ pub(crate) fn schema() -> Value {
             (*name, json!({"type":"integer","minimum":min,"maximum":max}))
         })
         .collect();
+    properties.insert("min_zone_angle_deg", json!({"type":"integer","minimum":0,"maximum":180}));
     json!({"oneOf":[{"type":"null"},{"type":"object","properties":properties,"required":LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).collect::<Vec<_>>(),"additionalProperties":false}]})
 }
 

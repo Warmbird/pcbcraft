@@ -1937,13 +1937,16 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(definitions.pop(), Some(json!("capacitor-0805")));
             }
             // Optional report paging (#276), drill-spacing (#906) and solder mask sliver (#1217)
-            // inputs; every other check field is unchanged.
+            // and copper fill angle (#1280) inputs; every other check field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
-                for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {
+                for field in
+                    ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm", "min_zone_angle_deg"]
+                {
                     assert!(props.remove(field).is_some(), "{field}");
                 }
             }
             crate::board::rules::SET_RULES => {
+                assert!(props["rules"]["oneOf"][1]["properties"].as_object_mut().unwrap().remove("min_zone_angle_deg").is_some());
                 assert!(props.remove("hole_spacing").is_some());
                 assert!(props.remove("solder_mask").is_some());
                 assert!(props.remove("parallel_runs").is_some());

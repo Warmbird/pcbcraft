@@ -10463,6 +10463,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "min_zone_angle_deg": {
+            "maximum": 180,
+            "minimum": 0,
+            "type": "integer"
+          },
           "offset": {
             "maximum": 9000,
             "minimum": 0,
@@ -27212,6 +27217,11 @@
                   "min_via_drill_nm": {
                     "maximum": 9999999,
                     "minimum": 50000,
+                    "type": "integer"
+                  },
+                  "min_zone_angle_deg": {
+                    "maximum": 180,
+                    "minimum": 0,
                     "type": "integer"
                   },
                   "preferred_track_width_nm": {

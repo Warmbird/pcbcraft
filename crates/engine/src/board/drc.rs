@@ -755,7 +755,7 @@ impl BoardView<'_> {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
         let base = json!(effective.values);
-        for name in super::rules::LIMIT_FIELDS.iter().chain(super::rules::PREFERENCE_FIELDS) {
+        for name in super::rules::LIMIT_FIELDS.iter().chain(super::rules::PREFERENCE_FIELDS).chain([&"min_zone_angle_deg"]) {
             if supplied[*name] != base[*name] {
                 effective.sources.insert((*name).into(), super::rules::Source::Request);
             }

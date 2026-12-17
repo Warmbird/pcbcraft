@@ -455,11 +455,12 @@ impl Drc {
                 ui.label(format!("{} issue{}: {}", report.total, if report.total == 1 { "" } else { "s" }, summary.join(", ")));
             }
             let mut rules = format!(
-                "Clearance {} · track ≥ {} · edge {} · ring ≥ {}",
+                "Clearance {} · track ≥ {} · edge {} · ring ≥ {} · fill angle ≥ {}°",
                 units::label(report.rules.clearance_nm, unit),
                 units::label(report.rules.min_track_width_nm, unit),
                 units::label(report.rules.edge_clearance_nm, unit),
                 units::label(report.rules.min_annular_ring_nm, unit),
+                report.rules.zone_angle_deg(),
             );
             for (name, value) in [
                 ("hole to hole", report.hole_spacing.hole_to_hole_nm),

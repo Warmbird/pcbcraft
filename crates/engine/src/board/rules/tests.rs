@@ -10,6 +10,24 @@ fn set(session: &mut Session, values: Value) -> Result<u64, CommandError> {
     session.apply(SET_RULES, &json!({"board":board,"expected_revision":session.revision(),"rules":values}))
 }
 
+#[test]
+fn zone_angle_round_trips_and_only_tightens() {
+    let mut session = routed_fixture();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let values = Values { min_zone_angle_deg: Some(35), ..Values::default() };
+    set(&mut session, json!(values)).unwrap();
+    let documents = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(decode_documents(&documents).unwrap().board.rules.as_ref().unwrap().values, values);
+    for angle in [34, 181, -1] {
+        assert!(session.check_design(&json!({"board":board,"min_zone_angle_deg":angle})).is_err());
+    }
+    let report = session.check_design(&json!({"board":board,"min_zone_angle_deg":45})).unwrap();
+    assert_eq!(report["rules"]["min_zone_angle_deg"], 45);
+    assert_eq!(report["sources"]["min_zone_angle_deg"]["kind"], "request");
+    assert!(set(&mut session, json!(Values { min_zone_angle_deg: Some(181), ..values })).is_err());
+    assert_eq!(documents, encode_documents(session.snapshot().unwrap()).unwrap());
+}
+
 /// Shared rule changes preserve geometry, record identity and atomic history.
 #[test]
 fn board_rules_are_addressed_atomic_and_undoable() {

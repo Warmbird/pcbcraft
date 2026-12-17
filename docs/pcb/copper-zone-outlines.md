@@ -214,11 +214,15 @@ setting a class supplies or contests and the class names, and shows the minimum-
 warning when a class spoke width causes it. Required and prohibited pour policy is
 tracked in [#304](https://github.com/tangency-labs/pcbcraft/issues/304).
 
-DRC also checks each retained fill island for convex copper corners below 30°
-(`zone_acute_angle`) and for narrow islands, necks, webs or slivers narrower than
-the zone's minimum width when set, or otherwise the board's minimum track width
-(`zone_sliver`). Ordinary rounded corner caps at non-acute corners (including
-chamfered corners and round-clearance intersections) are ignored, while acute tips,
+DRC checks each retained fill island for convex copper corners below the minimum
+angle (`zone_acute_angle`). Set `min_zone_angle_deg` in `pcb.set_rules`'s `rules`
+object or for one `pcb.check_design` request (whole degrees from 0 to 180;
+default 45°). A request cannot lower a saved minimum. A simple corner cap belongs
+to the angle check alone, including at round-clearance intersections.
+For narrow islands, necks, webs or slivers (`zone_sliver`), DRC uses the zone's
+minimum width. When that is zero it uses the check's effective minimum track
+width: the board rule unless the request overrides it. Ordinary chamfered
+corner caps are ignored, while acute tips,
 narrow bridges, short stubs, tapered fingers and thin webs are reported at their
 analytic locations. If an angle or width check cannot complete on a retained island,
 DRC reports `zone_shape_check_unavailable` rather than silently passing. Dense

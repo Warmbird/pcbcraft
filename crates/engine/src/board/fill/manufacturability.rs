@@ -9,14 +9,16 @@ use pcbcraft_geometry::planar::{Regions, TOLERANCE_NM};
 use std::sync::atomic::AtomicBool;
 use uuid::Uuid;
 
-/// Default PCBcraft fill-angle policy, not a claim about any fabricator's capability.
-const MIN_ANGLE_DEG: f64 = 30.;
+/// Distinguish a narrow, flat-ended finger from an ordinary bevel. Single tips
+/// belong to the separate angle rule, independent of this width heuristic.
+const MIN_BEVEL_DEG: f64 = 30.;
 
 /// Inspect one retained island. Keep width findings private until all of its scraps
 /// have been classified; an actual geometry refusal remains a shape-check finding.
 pub(super) struct IslandCheck {
     zone: Uuid,
     width_nm: i64,
+    angle_deg: u8,
     anchor: Point,
     layer_prefix: Option<String>,
     phase: ShapePhase,
@@ -29,8 +31,8 @@ enum ShapePhase {
 }
 
 impl IslandCheck {
-    pub(super) fn new(zone: Uuid, width_nm: i64, anchor: Point, layer_prefix: Option<String>) -> Self {
-        Self { zone, width_nm, anchor, layer_prefix, phase: ShapePhase::Angles }
+    pub(super) fn new(zone: Uuid, width_nm: i64, angle_deg: u8, anchor: Point, layer_prefix: Option<String>) -> Self {
+        Self { zone, width_nm, angle_deg, anchor, layer_prefix, phase: ShapePhase::Angles }
     }
 
     pub(super) fn is_done(&self) -> bool {
@@ -58,13 +60,14 @@ impl IslandCheck {
         };
         match &mut self.phase {
             ShapePhase::Angles => {
-                let angles = region.corners_below(MIN_ANGLE_DEG);
+                let angle_deg = self.angle_deg;
+                let angles = region.corners_below(f64::from(angle_deg));
                 check_cancel(canceled)?;
                 match angles {
                     Ok(points) => {
                         for [x, y] in points {
                             check_cancel(canceled)?;
-                            report(ProblemKind::AcuteAngle, point(x, y), format!("Filled copper has a corner below {MIN_ANGLE_DEG}°."));
+                            report(ProblemKind::AcuteAngle, point(x, y), format!("Filled copper has a corner below {angle_deg}°."));
                         }
                     }
                     Err(err) => report(ProblemKind::ShapeCheckUnavailable, self.anchor, format!("Could not check filled copper angles: {err}")),
@@ -145,7 +148,7 @@ fn classify_scrap(removed: &Regions, radius: f64, disappeared: bool) -> Result<O
     if disappeared {
         return Ok(Some(at));
     }
-    let Some(perimeter) = removed.opening_scrap_perimeter_nm(radius, MIN_ANGLE_DEG).map_err(|e| e.to_string())? else { return Ok(None) };
+    let Some(perimeter) = removed.opening_scrap_perimeter_nm(radius, MIN_BEVEL_DEG).map_err(|e| e.to_string())? else { return Ok(None) };
     let area = removed.area().map_err(|e| e.to_string())?;
     // Opening already tests width. Use perimeter only to reject tolerance-scale fringes;
     // a real non-cap loss can be short and leave connectivity unchanged (e.g. a stub).
@@ -202,7 +205,7 @@ mod tests {
             let (opened, _) = open_island(&region, opening_radius_nm(150_000) as f64, None)?;
             assert_eq!((opened.region_count(), opened.hole_count()), (1, holes - 1));
             let mut problems = Vec::new();
-            let mut check = IslandCheck::new(Uuid::nil(), 150_000, Point { x_nm: 0, y_nm: 0 }, None);
+            let mut check = IslandCheck::new(Uuid::nil(), 150_000, 45, Point { x_nm: 0, y_nm: 0 }, None);
             while !check.is_done() {
                 check.step(&region, &mut problems, None)?;
             }

@@ -63,7 +63,7 @@ impl Diagnostics {
             let width_nm = if authored.options.min_width_nm > 0 { authored.options.min_width_nm } else { self.clearance.rules.min_track_width_nm };
             let layer_prefix = (authored.layers.len() >= 2)
                 .then(|| view.layers().into_iter().find(|l| l.id == zone.layer).map_or_else(|| zone.layer.to_string(), |l| l.name));
-            IslandCheck::new(zone.id, width_nm, authored.points[0], layer_prefix)
+            IslandCheck::new(zone.id, width_nm, self.clearance.rules.zone_angle_deg(), authored.points[0], layer_prefix)
         });
         if !shape.is_done() {
             shape.step(&island.region, &mut self.problems, canceled)?;

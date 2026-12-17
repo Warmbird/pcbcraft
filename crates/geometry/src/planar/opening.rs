@@ -8,8 +8,8 @@ impl Regions {
     /// Measure a discarded component's boundary in nm. Return `None` for a simple
     /// corner cap: one tangent regrowth arc against straight or void-side circular
     /// supports. Tangent joins between supports do not count as convex turns.
-    /// The sum of the convex vertex turns must leave an angle of at least
-    /// `min_corner_deg`, so a bevel or curved clearance cannot disguise an acute wedge.
+    /// Single corners belong to the angle check. For multiple convex turns,
+    /// require a combined angle of at least `min_corner_deg` to exempt a bevel.
     pub fn opening_scrap_perimeter_nm(&self, radius_nm: f64, min_corner_deg: f64) -> Result<Option<f64>> {
         if !(0. ..=180.).contains(&min_corner_deg) {
             return Err(invalid("the corner angle limit must be 0–180 degrees"));
@@ -106,7 +106,7 @@ struct Support {
     clearance: f64,
 }
 
-/// Verify tangency at the ends, disk clearance along the chain and a non-acute convex turn.
+/// Verify tangency at the ends, disk clearance and the convex turns along the chain.
 fn cap_supports<'a>(chain: impl Iterator<Item = &'a Seg2>, center: Vec2, radius: f64, sweep: f64, min_corner_rad: f64) -> bool {
     use std::f64::consts::PI;
 
@@ -119,6 +119,7 @@ fn cap_supports<'a>(chain: impl Iterator<Item = &'a Seg2>, center: Vec2, radius:
     let mut supports = chain.map(|seg| support(seg, center, inward).map(|side| (seg, side)));
     let Some(Some((mut previous_seg, mut previous))) = supports.next() else { return false };
     let mut turning = 0.;
+    let mut corners = 0;
     for side in supports {
         let Some((seg, side)) = side else { return false };
         if side.clearance + RESERVE < radius {
@@ -126,11 +127,14 @@ fn cap_supports<'a>(chain: impl Iterator<Item = &'a Seg2>, center: Vec2, radius:
         }
         let Some(turn) = support_turn(previous_seg, previous.end, seg, side.start, inward) else { return false };
         turning += turn;
+        if turn > TURN_EPS {
+            corners += 1;
+        }
         (previous_seg, previous) = (seg, side);
     }
     // Count convex vertex turns, not the intervening arcs' curvature away
     // from copper. The regrowth sweep alone would understate a curved tip.
-    (TURN_EPS..PI).contains(&turning) && PI - turning + TURN_EPS >= min_corner_rad
+    (TURN_EPS..PI).contains(&turning) && (corners == 1 || PI - turning + TURN_EPS >= min_corner_rad)
 }
 
 const TURN_EPS: f64 = 1e-12;
@@ -260,7 +264,8 @@ mod tests {
         let min = 30_f64.to_radians();
         for _ in 0..segs.len() {
             assert!(corner_cap(&segs, radius, min));
-            assert!(!corner_cap(&segs, radius, 80_f64.to_radians()));
+            // A single sharp vertex is still a cap, not a second width finding.
+            assert!(corner_cap(&segs, radius, 80_f64.to_radians()));
             segs.rotate_left(1);
         }
     }

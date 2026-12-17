@@ -2631,6 +2631,28 @@ fn necked(min_width_nm: i64) -> Session {
     s
 }
 
+/// An approximately 30° tip is a single angle violation under a 45° rule, not a sliver.
+#[test]
+fn zone_check_applies_the_requested_angle_to_a_thirty_degree_tip() -> Result<(), String> {
+    let mut s = necked(0);
+    let zone = view(&s).zones()[0].clone();
+    let tip = Point { x_nm: 60_000_000, y_nm: 5_000_000 };
+    // Each flank rises 10 mm * tan(15°), rounded to the nearest nm.
+    let points = [Point { x_nm: 50_000_000, y_nm: 2_320_508 }, tip, Point { x_nm: 50_000_000, y_nm: 7_679_492 }];
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"points":points,"expected_revision":s.revision()})).map_err(|e| e.to_string())?;
+    let relaxed = s.check_design(&json!({"min_zone_angle_deg":25})).map_err(|e| e.to_string())?;
+    assert!(relaxed["counts"]["zone_acute_angle"].is_null() && relaxed["counts"]["zone_sliver"].is_null(), "{relaxed}");
+    let params = json!({"min_zone_angle_deg":45});
+    let report = s.execute(crate::CHECK_DESIGN, &params).map_err(|e| e.to_string())?["design_check"].clone();
+    assert_eq!(report["counts"]["zone_acute_angle"], 1, "{report}");
+    assert!(report["counts"]["zone_sliver"].is_null() && report["counts"]["zone_shape_check_unavailable"].is_null(), "{report}");
+    assert!(report["violations"].as_array().unwrap().iter().any(|v| v["kind"] == "zone_acute_angle" && v["at"] == json!(tip)));
+    let mut job = s.design_check_job(&params).map_err(|e| e.to_string())?;
+    while !job.step(1) {}
+    assert_eq!(json!(job.take_report().unwrap()), report);
+    Ok(())
+}
+
 /// The 15° tip is visible in the read-only shared check on current copper. The same
 /// check stops reporting it when minimum-width cleanup rounds it away, although the saved
 /// tip remains in the authored outline. Isolated browser preparation reports the same tip.
@@ -2648,6 +2670,7 @@ fn zone_check_reports_a_fifteen_degree_tip_only_before_cleanup() -> Result<(), S
     let before = crate::persistence::encode_documents(s.snapshot().ok_or("missing board snapshot")?)?;
     let expected = s.execute(crate::CHECK_DESIGN, &params).map_err(|e| e.to_string())?["design_check"].clone();
     assert_eq!(expected["counts"]["zone_acute_angle"], 1, "{expected}");
+    assert!(expected["counts"]["zone_sliver"].is_null(), "{expected}");
     assert_eq!(expected["counts"]["zone_shape_check_unavailable"], serde_json::Value::Null, "{expected}");
     let violations = expected["violations"].as_array().ok_or("missing findings")?;
     assert!(violations.iter().any(|v| v["kind"] == "zone_acute_angle" && v["items"] == json!([zone.id]) && v["at"] == json!(tip)));
@@ -2980,10 +3003,8 @@ fn zone_check_reports_acute_round_clearance_tips_only_before_cleanup() -> Result
     let zone = view(&s).zones()[0].clone();
     let params = json!({"min_track_width_nm":150_000});
     let before = s.check_design(&params).map_err(|e| e.to_string())?;
-    for kind in ["zone_acute_angle", "zone_sliver"] {
-        assert_eq!(before["counts"][kind], 2, "{kind}: {before}");
-    }
-    for kind in ["zone_shape_check_unavailable", "zone_fill_unavailable"] {
+    assert_eq!(before["counts"]["zone_acute_angle"], 2, "{before}");
+    for kind in ["zone_sliver", "zone_shape_check_unavailable", "zone_fill_unavailable"] {
         assert!(before["counts"][kind].is_null(), "{kind}: {before}");
     }
     let options = Options { min_width_nm: 150_000, ..zone.options };
