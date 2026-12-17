@@ -5300,7 +5300,11 @@ fn gerber_drill_maps_cover_routed_slots() {
     }
 
     let rows = report["fabrication"]["drill_map_chart"]["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 5);
+    // The via and plated slot have distinct Gerber functions but share one written XNC tool.
+    assert_eq!(rows.len(), 4);
+    let shared = rows.iter().find(|row| row["tool_key"] == "pth:600000").unwrap();
+    assert_eq!(shared["finished_diameter"], "0.600");
+    assert_eq!(shared["count"], 2);
     assert_eq!(rows.iter().filter(|row| row["plating"] == "plated").map(|row| row["count"].as_u64().unwrap()).sum::<u64>(), 3);
     assert_eq!(rows.iter().filter(|row| row["plating"] == "non_plated").map(|row| row["count"].as_u64().unwrap()).sum::<u64>(), 2);
 }
