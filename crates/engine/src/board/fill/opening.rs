@@ -5,6 +5,17 @@ use std::sync::atomic::AtomicBool;
 
 /// Open one island within the whole-profile kernel budget.
 pub(super) fn open_island(island: &Regions, r: f64, canceled: Option<&AtomicBool>) -> Result<(Regions, Regions), String> {
+    // Dense, already rounded pours can be singular under a second kernel
+    // inset. Use the same checked rolling-disk opening as fill construction.
+    check_cancel(canceled)?;
+    if r.fract() == 0.
+        && let Some(kept) = island.try_open_island(r as i64, || super::is_canceled(canceled))
+    {
+        check_cancel(canceled)?;
+        if let Ok(removed) = clip(island, &kept, Operation::Difference) {
+            return Ok((kept, removed));
+        }
+    }
     let grown = regrown(island, r, canceled)?;
     check_cancel(canceled)?;
     let kept = clip(&grown, island, Operation::Intersection)?;
