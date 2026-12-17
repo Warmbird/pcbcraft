@@ -5,7 +5,7 @@ use super::{
     opening_radius_nm,
 };
 use crate::schematic::Point;
-use pcbcraft_geometry::planar::{Regions, TOLERANCE_NM};
+use pcbcraft_geometry::planar::{Edge, Regions, TOLERANCE_NM};
 use std::sync::atomic::AtomicBool;
 use uuid::Uuid;
 
@@ -143,16 +143,62 @@ impl WidthCheck {
 }
 
 fn classify_scrap(removed: &Regions, radius: f64, disappeared: bool) -> Result<Option<Point>, String> {
-    let [x0, y0, x1, y1] = removed.bounds_nm().ok_or("Removed copper has no bounds.")?;
-    let at = point((x0 + x1) / 2., (y0 + y1) / 2.);
     if disappeared {
-        return Ok(Some(at));
+        return scrap_marker(removed).map(Some);
     }
     let Some(perimeter) = removed.opening_scrap_perimeter_nm(radius, MIN_BEVEL_DEG).map_err(|e| e.to_string())? else { return Ok(None) };
     let area = removed.area().map_err(|e| e.to_string())?;
     // Opening already tests width. Use perimeter only to reject tolerance-scale fringes;
     // a real non-cap loss can be short and leave connectivity unchanged (e.g. a stub).
-    Ok((area.value_nm2 - area.error_bound_nm2 > TOLERANCE_NM * perimeter / 2.).then_some(at))
+    if area.value_nm2 - area.error_bound_nm2 <= TOLERANCE_NM * perimeter / 2. {
+        return Ok(None);
+    }
+    scrap_marker(removed).map(Some)
+}
+
+/// A bent or hollow scrap can have its center in air. Probe the integer grid near
+/// long edge midpoints first, checking the rounded result against the actual holes
+/// and curves. Limit full containment scans even on dense assembled boundaries.
+fn scrap_marker(removed: &Regions) -> Result<Point, String> {
+    let inside = |p: Point| removed.contains([p.x_nm, p.y_nm]).map(|v| v == Some(true)).map_err(|e| e.to_string());
+    let [x0, y0, x1, y1] = removed.bounds_nm().ok_or("Removed copper has no bounds.")?;
+    let center = point((x0 + x1) / 2., (y0 + y1) / 2.);
+    if inside(center)? {
+        return Ok(center);
+    }
+    let start = |edge: Edge| match edge {
+        Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+    };
+    let mut probes = Vec::new();
+    for boundary in removed.boundaries().map_err(|e| e.to_string())? {
+        let edges = boundary.outer;
+        for (&edge, &next) in edges.iter().zip(edges.iter().cycle().skip(1)) {
+            let [x, y] = start(edge);
+            probes.push(match edge {
+                Edge::Line { .. } => {
+                    let [u, v] = start(next);
+                    ((u - x).hypot(v - y), point((x + u) / 2., (y + v) / 2.))
+                }
+                Edge::Arc { center_nm: [cx, cy], radius_nm, sweep_rad, .. } => {
+                    let (sin, cos) = (sweep_rad / 2.).sin_cos();
+                    let mid = point(cx + cos * (x - cx) - sin * (y - cy), cy + sin * (x - cx) + cos * (y - cy));
+                    (radius_nm * sweep_rad.abs(), mid)
+                }
+            });
+        }
+    }
+    probes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, mid) in probes.into_iter().take(8) {
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let candidate = Point { x_nm: mid.x_nm + dx, y_nm: mid.y_nm + dy };
+                if inside(candidate)? {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err("Could not locate an integer point inside removed copper.".into())
 }
 
 /// Round a bounded analytic location only at the report boundary, not during measurement.
@@ -182,6 +228,24 @@ mod tests {
         assert_eq!(slivers(&strip(80_000)?, 150_000)?, vec![Point { x_nm: 500_000, y_nm: 40_000 }]);
         assert_eq!(slivers(&strip(149_998)?, 150_000)?, vec![Point { x_nm: 500_000, y_nm: 74_999 }]);
         assert!(slivers(&strip(150_000)?, 150_000)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sliver_markers_stay_on_bent_and_hollow_scraps() -> Result<(), String> {
+        use super::super::{clip, rect};
+        use pcbcraft_geometry::planar::Operation;
+
+        let stock = rect([0, 0, 1_000_000, 1_000_000])?;
+        for end in [1_100_000, 920_000] {
+            let cut = rect([80_000, 80_000, end, end])?;
+            let strip = clip(&stock, &cut, Operation::Difference)?;
+            let points = slivers(&strip, 150_000)?;
+            assert_eq!(points.len(), 1);
+            let at = points[0];
+            assert_eq!(strip.contains([at.x_nm, at.y_nm]).map_err(|e| e.to_string())?, Some(true));
+            assert_eq!(classify_scrap(&strip, 74_999., false)?, Some(at));
+        }
         Ok(())
     }
 
