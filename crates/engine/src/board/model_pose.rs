@@ -1,4 +1,4 @@
-//! Composed 3D model transforms and placed-footprint model state resolution.
+//! Composed 3D model transforms and metadata-only placed-footprint model pose resolution.
 //!
 //! Implements the exact frame contract from `docs/design/3d-model-records.md`:
 //!
@@ -10,33 +10,24 @@
 //! S = T(0, 0, -t) · Ry(180°)    on the bottom side
 //! ```
 //!
-//! This module is the single source of truth for [`component_pose`], reused by
-//! `pcbcraft-board-solid`, MCP project inspection, Properties display, and the 3D render workspace.
+//! This module is the single source of truth for [`component_pose`] and [`alignment_transform`],
+//! reused by `pcbcraft-board-solid`, the desktop 3D render workspace, package previews,
+//! Properties display, and MCP project inspection. Ordinary inspection resolves only pinned
+//! metadata and never reads STEP bytes or touches disk.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::sync::Arc;
 
-use pcbcraft_geometry::{ErrorCode, Transform};
+use pcbcraft_geometry::Transform;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::{
     Project,
-    board::Footprint,
-    library::{
-        parts::{Alignment, ModelBinding, ModelRecord, Reference, SourceFrame},
-        sources::{ModelAssetLookup, ModelAssetResolver},
-    },
+    board::{Footprint, footprint_assets::default_step},
+    library::parts::{Alignment, ModelBinding, ModelRecord, Reference, SourceFrame, UpAxis},
     part_instances::model_storage::ModelMode,
-    persistence::assets,
     schematic::Point,
 };
-
-/// Maximum entries retained in the content-addressed STEP readability cache.
-const MAX_STEP_STATUS_CACHE: usize = 256;
 
 /// The pose of a model in the board/1 frame for a footprint at board `position`, turned
 /// `rotation` whole degrees counterclockwise as seen from the top, on the bottom side when
@@ -69,11 +60,31 @@ pub fn component_pose(position: Point, rotation: u16, bottom: bool, thickness_nm
     turn.compose(&side).compose(alignment)
 }
 
+/// Convert an optional [`Alignment`] into `A = T(offset) · R(rotation_mdeg)` in the footprint's
+/// model frame. Shared by the desktop 3D view, package preview, and composed world-pose inspection.
+pub fn alignment_transform(alignment: Option<Alignment>) -> Transform {
+    alignment.map_or(Transform::IDENTITY, |a| a.to_transform())
+}
+
+/// Convert an optional [`SourceFrame`] into `F = T(origin_offset) · U`, mapping file coordinates
+/// into the model frame. `UpAxis::Y` applies `Rx(+90°)`, mapping `(x, y, z)` to `(x, -z, y)`.
+pub fn source_frame_transform(source_frame: Option<SourceFrame>) -> Transform {
+    let Some(sf) = source_frame else {
+        return Transform::IDENTITY;
+    };
+    let axes = match sf.up_axis {
+        Some(UpAxis::Y) => [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+        None => Transform::IDENTITY.axes,
+    };
+    let translation_nm = sf.origin_offset.map_or([0; 3], |o| [o.x_nm, o.y_nm, o.z_nm]);
+    Transform { axes, translation_nm }
+}
+
 /// Compose the package binding alignment `A` with the model record's source-frame correction `F`:
 /// `M = A · F`, mapping file coordinates into the footprint's model frame.
 pub fn model_to_footprint_transform(alignment: Option<&Alignment>, source_frame: Option<&SourceFrame>) -> Transform {
-    let a = alignment.map_or(Transform::IDENTITY, Alignment::to_transform);
-    let f = source_frame.map_or(Transform::IDENTITY, SourceFrame::to_transform);
+    let a = alignment_transform(alignment.copied());
+    let f = source_frame_transform(source_frame.copied());
     a.compose(&f)
 }
 
@@ -91,57 +102,39 @@ pub fn composed_model_pose(
     component_pose(position, rotation, bottom, thickness_nm, &local)
 }
 
-/// Mutually exclusive 3D model state for one placed footprint, checked in the documented priority
-/// order of `docs/design/3d-model-records.md#model-states`.
+/// Metadata-only binding classification reported during ordinary inspection (no STEP I/O).
+/// For full STEP readability and library byte verification, use `pcb.inspect_model_states`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ModelState {
+pub enum ModelBindingStatus {
     NoBody,
     Unbound,
     RecordMissing,
-    GeometryUnavailable,
-    HashMismatch,
-    KernelUnavailable,
-    Unreadable,
     Bound,
 }
 
-impl ModelState {
-    /// Stable lowercase identifier reported in MCP inspection and diagnostics.
+impl ModelBindingStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NoBody => "no_body",
             Self::Unbound => "unbound",
             Self::RecordMissing => "record_missing",
-            Self::GeometryUnavailable => "geometry_unavailable",
-            Self::HashMismatch => "hash_mismatch",
-            Self::KernelUnavailable => "kernel_unavailable",
-            Self::Unreadable => "unreadable",
             Self::Bound => "bound",
         }
     }
 
-    /// Human-readable label shown in Properties and 3D view status summaries.
     pub const fn label(self) -> &'static str {
         match self {
             Self::NoBody => "No body",
             Self::Unbound => "Unbound",
             Self::RecordMissing => "Record missing",
-            Self::GeometryUnavailable => "Geometry unavailable",
-            Self::HashMismatch => "Hash mismatch",
-            Self::KernelUnavailable => "Kernel unavailable",
-            Self::Unreadable => "Unreadable STEP",
             Self::Bound => "Bound",
         }
     }
-
-    /// Whether this state represents a missing, mismatched or unreadable bound model.
-    pub const fn is_problem(self) -> bool {
-        matches!(self, Self::RecordMissing | Self::GeometryUnavailable | Self::HashMismatch | Self::KernelUnavailable | Self::Unreadable)
-    }
 }
 
-/// Resolved 3D model binding, state, provenance and composed transform for one placed footprint.
+/// Resolved 3D model metadata and composed world pose for one placed footprint, computed purely
+/// from the immutable project snapshot without reading STEP bytes.
 #[derive(Clone, Debug)]
 pub struct ResolvedFootprintModel {
     pub footprint: String,
@@ -149,30 +142,29 @@ pub struct ResolvedFootprintModel {
     pub position: Point,
     pub rotation: u16,
     pub bottom: bool,
-    pub state: ModelState,
+    pub status: ModelBindingStatus,
     pub definition: Option<Reference>,
     pub record: Option<Arc<ModelRecord>>,
     pub storage: Option<ModelMode>,
     pub alignment: Option<Alignment>,
     pub source_frame: Option<SourceFrame>,
-    /// `A · F`: model file coordinates into the footprint's model frame. Present whenever the
-    /// bound model record is pinned.
+    /// `A · F`: model file coordinates into the footprint's model frame.
     pub model_to_footprint: Option<Transform>,
     /// `P = T(x, -y, 0) · Rz(r) · S · A · F` in the `board/1` frame. Omitted on the bottom side
     /// when Board Setup declares no finished thickness (mechanical results never fabricate `t`).
     pub world_pose: Option<Transform>,
     /// Declared finished thickness used for `world_pose`, when Board Setup declares one.
     pub thickness_nm: Option<i64>,
-    /// Why `state` is not `Bound` (for missing, mismatched, kernel-less or unreadable states).
+    /// Diagnostic note when the bound record is missing from the project.
     pub reason: Option<String>,
-    /// Why `world_pose` is absent even though the record is pinned (e.g. bottom side without
+    /// Why `world_pose` is absent even though the binding is present (e.g. bottom side without
     /// declared finished board thickness).
     pub pose_unavailable_reason: Option<String>,
 }
 
 impl ResolvedFootprintModel {
     /// Compute the world pose for an explicit `position`, `rotation`, `bottom` and `thickness_nm`,
-    /// reusing the resolved alignment and source frame. Returns `None` when no record is pinned.
+    /// reusing the resolved alignment and source frame.
     pub fn pose_for(&self, position: Point, rotation: u16, bottom: bool, thickness_nm: i64) -> Option<Transform> {
         let local = self.model_to_footprint.as_ref()?;
         Some(component_pose(position, rotation, bottom, thickness_nm, local))
@@ -181,7 +173,7 @@ impl ResolvedFootprintModel {
     /// JSON representation published on placed footprints in `project.inspect` / MCP inspection.
     pub fn inspect(&self) -> Value {
         let mut out = json!({
-            "state": self.state.as_str(),
+            "state": self.status.as_str(),
         });
         if let Some(definition) = &self.definition {
             out["definition"] = json!(definition);
@@ -231,61 +223,20 @@ pub fn transform_to_json(transform: &Transform) -> Value {
     })
 }
 
-#[derive(Clone, Debug)]
-enum StepReadStatus {
-    Ok,
-    KernelUnavailable(String),
-    Unreadable(String),
-}
-
-fn step_read_status(record: &ModelRecord, bytes: &[u8]) -> StepReadStatus {
-    static CACHE: OnceLock<Mutex<BTreeMap<(String, u64), StepReadStatus>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let key = (record.geometry.sha256.clone(), record.geometry.size_bytes);
-    if let Ok(guard) = cache.lock()
-        && let Some(status) = guard.get(&key)
-    {
-        return status.clone();
-    }
-    let status = match pcbcraft_geometry::read_step(bytes) {
-        Ok(read) => {
-            if !read.refused.is_empty() {
-                StepReadStatus::Unreadable(format!("STEP reader refused {} solid item(s): {}", read.refused.len(), read.refused[0].message))
-            } else if read.bodies.is_empty() || read.placements.is_empty() {
-                StepReadStatus::Unreadable("STEP file contains no solid geometry.".into())
-            } else {
-                StepReadStatus::Ok
-            }
-        }
-        Err(error) if error.code() == ErrorCode::KernelUnavailable => StepReadStatus::KernelUnavailable(error.message().to_owned()),
-        Err(error) => StepReadStatus::Unreadable(error.message().to_owned()),
-    };
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= MAX_STEP_STATUS_CACHE {
-            guard.clear();
-        }
-        guard.insert(key, status.clone());
-    }
-    status
-}
-
-/// Resolve one placed footprint's 3D model state, provenance, composed transforms and verified
-/// geometry bytes (when available and `ModelState::Bound`).
-pub(crate) fn resolve_footprint_model_with_bytes(
-    project: &Project,
-    footprint: &Footprint,
-    resolver: Option<&ModelAssetResolver>,
-) -> (ResolvedFootprintModel, Option<Arc<[u8]>>) {
+/// Resolve one placed footprint's 3D model metadata and composed world pose from the immutable
+/// project snapshot alone. Never reads STEP bytes or touches disk.
+pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint) -> ResolvedFootprintModel {
     let footprint_id = format!("footprint-{}", footprint.id);
     let reference = footprint.reference_on(project).unwrap_or("").to_owned();
     let position = Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm };
-    let base = |state: ModelState| ResolvedFootprintModel {
+    let declared_thickness_nm = project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
+    let base = |status: ModelBindingStatus| ResolvedFootprintModel {
         footprint: footprint_id.clone(),
         reference: reference.clone(),
         position,
         rotation: footprint.rotation,
         bottom: footprint.bottom,
-        state,
+        status,
         definition: None,
         record: None,
         storage: None,
@@ -293,107 +244,87 @@ pub(crate) fn resolve_footprint_model_with_bytes(
         source_frame: None,
         model_to_footprint: None,
         world_pose: None,
-        thickness_nm: None,
+        thickness_nm: declared_thickness_nm,
         reason: None,
         pose_unavailable_reason: None,
     };
 
-    let Some(component_id) = footprint.schematic_owner() else {
-        return (base(ModelState::Unbound), None);
-    };
-    let Some(selection) = project.components.get(&component_id).and_then(|part| part.part.as_ref()) else {
-        return (base(ModelState::Unbound), None);
-    };
-    let Some(package_id) = selection.package.as_deref() else {
-        return (base(ModelState::Unbound), None);
-    };
-    let Some(package) = selection.resolved.definition.packages.get(package_id) else {
-        return (base(ModelState::Unbound), None);
-    };
-    if footprint.library.as_deref() != Some(package.footprint.library.as_str())
-        || footprint.definition != package.footprint.id
-        || footprint.definition_revision != package.footprint.revision
-    {
-        return (base(ModelState::Unbound), None);
-    }
-
-    let Some(binding) = &package.model else {
-        return (base(ModelState::Unbound), None);
-    };
-    let (definition, alignment) = match binding {
-        ModelBinding::NoBody {} => return (base(ModelState::NoBody), None),
-        ModelBinding::Library { definition, alignment } => (definition, *alignment),
-    };
-
-    let storage = project.model_storage.mode(definition);
-    let Some(record) = selection.resolved.models.get(definition).cloned() else {
-        let mut resolved = base(ModelState::RecordMissing);
-        resolved.definition = Some(definition.clone());
-        resolved.storage = Some(storage);
-        resolved.alignment = alignment;
-        resolved.reason =
-            Some(format!("bound model record {}/{} r{} is not pinned in the project", definition.library, definition.id, definition.revision));
-        return (resolved, None);
-    };
-
-    let source_frame = record.source_frame;
-    let local = model_to_footprint_transform(alignment.as_ref(), source_frame.as_ref());
-    let declared_thickness_nm = project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
-    let (world_pose, pose_unavailable_reason) = match declared_thickness_nm {
-        Some(thickness) => (Some(component_pose(position, footprint.rotation, footprint.bottom, thickness, &local)), None),
-        None if !footprint.bottom => (Some(component_pose(position, footprint.rotation, false, 0, &local)), None),
+    let compute_world_pose = |local: &Transform| match declared_thickness_nm {
+        Some(thickness) => (Some(component_pose(position, footprint.rotation, footprint.bottom, thickness, local)), None),
+        None if !footprint.bottom => (Some(component_pose(position, footprint.rotation, false, 0, local)), None),
         None => (None, Some("declare the finished board thickness in Board Setup to compute the bottom-side world pose".into())),
     };
 
-    let asset_lookup = match storage {
-        ModelMode::Embed => {
-            let path = assets::model_asset_path(&record.geometry.sha256);
-            match project.asset_payloads.get(&path) {
-                None => ModelAssetLookup::Unavailable(format!("embedded model asset `{path}` is missing from the project")),
-                Some(bytes) => {
-                    if bytes.len() as u64 == record.geometry.size_bytes && format!("{:x}", Sha256::digest(bytes)) == record.geometry.sha256 {
-                        ModelAssetLookup::Found(Arc::clone(bytes))
-                    } else {
-                        ModelAssetLookup::HashMismatch(format!("embedded model asset `{path}` size or SHA-256 differs from the model record"))
-                    }
-                }
-            }
+    let part = footprint.schematic_owner().and_then(|id| project.components.get(&id)).and_then(|c| c.part.as_ref());
+    let package = part.and_then(|p| p.resolved.definition.packages.get(p.package.as_deref()?));
+
+    match package.and_then(|pkg| pkg.model.as_ref()) {
+        Some(ModelBinding::NoBody {}) => return base(ModelBindingStatus::NoBody),
+        Some(ModelBinding::Library { definition, alignment }) => {
+            let storage = project.model_storage.mode(definition);
+            let Some(record) = part.and_then(|p| p.resolved.models.get(definition)).cloned() else {
+                let mut resolved = base(ModelBindingStatus::RecordMissing);
+                resolved.definition = Some(definition.clone());
+                resolved.storage = Some(storage);
+                resolved.alignment = *alignment;
+                resolved.reason = Some(format!(
+                    "bound model record {}/{} r{} is not pinned in the project",
+                    definition.library, definition.id, definition.revision
+                ));
+                return resolved;
+            };
+            let source_frame = record.source_frame;
+            let local = model_to_footprint_transform(alignment.as_ref(), source_frame.as_ref());
+            let (world_pose, pose_unavailable_reason) = compute_world_pose(&local);
+            return ResolvedFootprintModel {
+                footprint: footprint_id,
+                reference,
+                position,
+                rotation: footprint.rotation,
+                bottom: footprint.bottom,
+                status: ModelBindingStatus::Bound,
+                definition: Some(definition.clone()),
+                record: Some(record),
+                storage: Some(storage),
+                alignment: *alignment,
+                source_frame,
+                model_to_footprint: Some(local),
+                world_pose,
+                thickness_nm: declared_thickness_nm,
+                reason: None,
+                pose_unavailable_reason,
+            };
         }
-        ModelMode::Link => match resolver {
-            Some(resolver) => resolver.lookup(&record),
-            None => ModelAssetLookup::Unavailable("no installed library folder holds the linked model bytes".into()),
-        },
-    };
+        None => {}
+    }
 
-    let (state, reason, bytes) = match asset_lookup {
-        ModelAssetLookup::Unavailable(reason) => (ModelState::GeometryUnavailable, Some(reason), None),
-        ModelAssetLookup::HashMismatch(reason) => (ModelState::HashMismatch, Some(reason), None),
-        ModelAssetLookup::Found(bytes) => match step_read_status(&record, &bytes) {
-            StepReadStatus::Ok => (ModelState::Bound, None, Some(bytes)),
-            StepReadStatus::KernelUnavailable(reason) => (ModelState::KernelUnavailable, Some(reason), None),
-            StepReadStatus::Unreadable(reason) => (ModelState::Unreadable, Some(reason), None),
-        },
-    };
+    // Fallback: footprint-level linked default STEP (edited in the Footprint Editor).
+    if let Some(fp_def) = project.board.definition_for(footprint)
+        && let Some(link) = default_step::read(&fp_def.assets, &fp_def.imported_body_models)
+    {
+        let local = model_to_footprint_transform(link.alignment.as_ref(), None);
+        let (world_pose, pose_unavailable_reason) = compute_world_pose(&local);
+        return ResolvedFootprintModel {
+            footprint: footprint_id,
+            reference,
+            position,
+            rotation: footprint.rotation,
+            bottom: footprint.bottom,
+            status: ModelBindingStatus::Bound,
+            definition: Some(link.model),
+            record: None,
+            storage: Some(ModelMode::Link),
+            alignment: link.alignment,
+            source_frame: None,
+            model_to_footprint: Some(local),
+            world_pose,
+            thickness_nm: declared_thickness_nm,
+            reason: None,
+            pose_unavailable_reason,
+        };
+    }
 
-    let resolved = ResolvedFootprintModel {
-        footprint: footprint_id,
-        reference,
-        position,
-        rotation: footprint.rotation,
-        bottom: footprint.bottom,
-        state,
-        definition: Some(definition.clone()),
-        record: Some(record),
-        storage: Some(storage),
-        alignment,
-        source_frame,
-        model_to_footprint: Some(local),
-        world_pose,
-        thickness_nm: declared_thickness_nm,
-        reason,
-        pose_unavailable_reason,
-    };
-    (resolved, bytes)
+    base(ModelBindingStatus::Unbound)
 }
 
 #[cfg(test)]
@@ -433,37 +364,18 @@ mod tests {
         };
 
         // Case 1: Identity SourceFrame (Z-up, zero origin offset).
-        // A = T(1, 2, 0.5) * Rz(90°)
-        // S = T(0, 0, -1.6) * Ry(180°)
-        // T(10, -10, 0) * Rz(180°) * S * A:
-        //   axes = [[0, -1, 0], [-1, 0, 0], [0, 0, -1]]
-        //   translation = [11, -12, -2.1] mm
         let pose = composed_model_pose(position, 180, true, thickness_nm, Some(&alignment), None);
         let expected =
             Transform { axes: [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], translation_nm: [11_000_000, -12_000_000, -2_100_000] };
         assert_transform_within_nm(&pose, &expected, 1);
 
-        // Verify a non-origin model point p = (3, 4, 2) mm transforms consistently:
-        // A(p) = (-4 + 1, 3 + 2, 2 + 0.5) = (-3, 5, 2.5) mm
-        // S(A(p)) = (3, 5, -2.5 - 1.6) = (3, 5, -4.1) mm
-        // Rz(180°)(S(A(p))) = (-3, -5, -4.1) mm
-        // T(10, -10, 0)(...) = (7, -15, -4.1) mm
+        // Non-origin model point p = (3, 4, 2) mm transforms consistently.
         assert_eq!(pose.apply_point_nm([3_000_000, 4_000_000, 2_000_000]), [7_000_000, -15_000_000, -4_100_000]);
 
         // Case 2: Y-up + origin_offset SourceFrame composed with the same binding alignment & placement.
-        // F = T(0.1, -0.2, -0.35) * Rx(+90°): (x, y, z) -> (x + 0.1, -z - 0.2, y - 0.35)
-        // For file point (0, 0.35, 0) -> model (0.1, -0.2, 0):
-        //   A -> (0.2 + 1, 0.1 + 2, 0 + 0.5) = (1.2, 2.1, 0.5)
-        //   S -> (-1.2, 2.1, -2.1)
-        //   Rz(180°) -> (1.2, -2.1, -2.1)
-        //   T(10, -10, 0) -> (11.2, -12.1, -2.1) mm
         let source_frame = SourceFrame { up_axis: Some(UpAxis::Y), origin_offset: Some(PointNm { x_nm: 100_000, y_nm: -200_000, z_nm: -350_000 }) };
         let pose_with_sf = composed_model_pose(position, 180, true, thickness_nm, Some(&alignment), Some(&source_frame));
         let expected_with_sf = Transform {
-            // Rz(180°) * Ry(180°) * Rz(90°) * Rx(+90°):
-            //   ex=(1,0,0) -> (0,-1,0)
-            //   ey=(0,1,0) -> (0,0,1) -> (0,0,-1)
-            //   ez=(0,0,1) -> (0,-1,0) -> (1,0,0)
             axes: [[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]],
             translation_nm: [11_200_000, -12_100_000, -1_750_000],
         };
@@ -476,10 +388,8 @@ mod tests {
     fn alignment_rotation_is_intrinsic_xyz() {
         let alignment = Alignment { offset: None, rotation_mdeg: Some(RotationMdeg { x: 90_000, y: 0, z: 90_000 }) };
         let tf = alignment.to_transform();
-        // Rx(90°) * Rz(90°) * (1, 0, 0) = Rx(90°) * (0, 1, 0) = (0, 0, 1).
         assert_eq!(tf.apply_point_nm([1_000_000, 0, 0]), [0, 0, 1_000_000]);
-        // Y-up source frame seats (0, 0.35, 0) on Z = 0 at the footprint origin.
         let sf = SourceFrame { up_axis: Some(UpAxis::Y), origin_offset: Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -350_000 }) };
-        assert_eq!(sf.to_transform().apply_point_nm([0, 350_000, 0]), [0, 0, 0]);
+        assert_eq!(source_frame_transform(Some(sf)).apply_point_nm([0, 350_000, 0]), [0, 0, 0]);
     }
 }

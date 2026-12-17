@@ -4,10 +4,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use super::{
-    models::{self, ModelCoverage},
-    scene::{self, Colors, Material, Selection},
-};
+use super::scene::{self, Colors, Material, Selection};
 use pcbcraft_board_solid::{Thickness, display_board};
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::{
@@ -16,7 +13,6 @@ use pcbcraft_engine::{
         setup::{LayerPurpose, Side},
         view::{BoardTarget, BoardView},
     },
-    library::sources::ModelAssetResolver,
 };
 use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
@@ -53,8 +49,9 @@ pub(super) struct PreviewCache {
     revision: u64,
     pub(super) thickness: Thickness,
     stock: BoardMesh,
+    pub(super) meshes: Option<super::components::MeshCache>,
+    bodies: Option<(u64, Arc<super::components::Bodies>)>,
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
-    models: Option<(u64, ModelCoverage, Bounds, Vec<u8>)>,
     artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
     pours: Option<PackedPours>,
 }
@@ -82,8 +79,9 @@ impl PreviewCache {
             revision,
             thickness,
             stock,
+            meshes: super::components::MeshCache::open(),
+            bodies: None,
             base: None,
-            models: None,
             artwork: Default::default(),
             pours: None,
         })
@@ -94,6 +92,35 @@ impl PreviewCache {
         self.project.as_ptr() == Arc::as_ptr(project) && self.target == request.target && self.revision == request.revision
     }
 
+    /// Reuse STEP geometry when only board colors, fills or visibility change.
+    pub(super) fn components(
+        &mut self,
+        project: &Project,
+        catalog: &pcbcraft_engine::library::sources::Catalog,
+        previous: Option<&super::components::Bodies>,
+        progress: impl FnMut(&super::components::Bodies),
+    ) -> Arc<super::components::Bodies> {
+        if let Some((generation, bodies)) = &self.bodies
+            && *generation == catalog.generation()
+        {
+            return Arc::clone(bodies);
+        }
+        let bodies = Arc::new(super::components::Bodies::build(
+            project,
+            Some(catalog),
+            &self.stock,
+            self.thickness.nm(),
+            previous,
+            self.meshes.as_ref(),
+            progress,
+        ));
+        if bodies.skipped > 0 {
+            crate::diagnostics::skipped_models(self.revision, bodies.skipped);
+        }
+        self.bodies = Some((catalog.generation(), Arc::clone(&bodies)));
+        bodies
+    }
+
     /// Reuse packed triangles for unchanged passes. Every pass writes the same palette in the
     /// same order, which lets the renderer upload a single scene with shared depth.
     pub(super) fn scene(
@@ -102,10 +129,9 @@ impl PreviewCache {
         request: super::native::Request,
         fill: Option<&pcbcraft_engine::board::fill::Fill>,
         colors: &Colors,
-        models: Option<&ModelAssetResolver>,
-    ) -> Result<(Bounds, GpuScene, ModelCoverage), String> {
+    ) -> Result<(Bounds, GpuScene), String> {
         let visible = request.visible_layers;
-        let visibility = Visibility { pours: false, ..request.visibility };
+        let visibility = Visibility { pours: false, components: false, ..request.visibility };
         let mut copper = 0;
         let mut artwork = [0; 4];
         let mut exterior = [(0, None); 2];
@@ -134,33 +160,18 @@ impl PreviewCache {
                 scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None, artwork_only: false }, &slots)?;
             self.base = Some((copper, visibility, bounds, gpu));
         }
-        let (_, _, base_bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
-        let mut bounds = *base_bounds;
+        let (_, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
         let mut merged = base.clone();
-        if self.models.as_ref().is_none_or(|(fp, _, _, _)| *fp != request.models_fingerprint) {
-            let mut model_gpu = GpuScene::default();
-            let mut board_bounds = scene::substrate_bounds(&self.stock);
-            let center = board_bounds.center();
-            let color = PaletteIndex(Material::ComponentBody as u32);
-            let coverage = models::visit(board, thickness, models, center, &mut board_bounds, |points, normals| {
-                for (p, normal) in points.into_iter().zip(normals) {
-                    model_gpu.tri(vector(p), vector(normal), color);
-                }
-            });
-            let model_bounds = Bounds { min: board_bounds.min - center, max: board_bounds.max - center };
-            self.models = Some((request.models_fingerprint, coverage, model_bounds, model_gpu.tris));
-        }
-        let coverage = if let Some((_, coverage, model_bounds, tris)) = &self.models {
-            if !tris.is_empty() {
-                bounds.add(model_bounds.min);
-                bounds.add(model_bounds.max);
-                merged.tris.extend_from_slice(tris);
-            }
-            coverage.clone()
-        } else {
-            ModelCoverage::default()
+        let no_copper = Visibility {
+            substrate: false,
+            tracks: false,
+            pours: false,
+            smd: false,
+            through_hole: false,
+            vias: false,
+            plating: false,
+            components: false,
         };
-        let no_copper = Visibility { substrate: false, tracks: false, pours: false, smd: false, through_hole: false, vias: false, plating: false };
         for (index, (slot, bits)) in self.artwork.iter_mut().zip(artwork).enumerate() {
             if bits == 0 {
                 continue;
@@ -217,11 +228,11 @@ impl PreviewCache {
                 .chain(colors.0.values().copied().map(scene::mask_copper_tint))
                 .collect(),
         ));
-        Ok((bounds, merged, coverage))
+        Ok((*bounds, merged))
     }
 }
 
 /// Convert the shared camera/geometry vector to the GPU's vertex layout.
-fn vector(v: Vec3) -> [f32; 3] {
+pub(super) fn vector(v: Vec3) -> [f32; 3] {
     [v.x as f32, v.y as f32, v.z as f32]
 }

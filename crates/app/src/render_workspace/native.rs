@@ -1,4 +1,4 @@
-use super::{gpu, models::ModelCoverage, raytrace};
+use super::{components::Bodies, gpu, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
 use egui::{Context, Rect, Ui, emath::GuiRounding};
@@ -11,7 +11,6 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::{
     Project, Session,
     board::{fill::Fill, view::BoardTarget},
-    library::sources::ModelAssetResolver,
 };
 use solidcraft_viewport::{Camera, StandardView, vec::Bounds};
 use solidcraft_viewport_gpu::view::{GpuScene, SceneSlot};
@@ -28,19 +27,18 @@ pub(super) struct Request {
     pub(super) view: ViewId,
     pub(super) target: BoardTarget,
     pub(super) revision: u64,
-    pub(super) models_fingerprint: u64,
     pub(super) fill_generation: Option<u64>,
+    pub(super) library_generation: u64,
     pub(super) color_generation: u64,
     pub(super) visible_layers: u128,
     pub(super) visibility: Visibility,
 }
 
 impl Request {
-    /// A pour can finish or be removed, or a linked library source loaded/removed, without
-    /// changing the authored revision.
+    /// A pour can finish or be removed without changing the authored revision.
     fn source_is_current(self, session: &Session) -> bool {
         self.revision == session.revision()
-            && self.models_fingerprint == session.model_asset_resolver().fingerprint()
+            && self.library_generation == session.libraries().generation()
             && self.fill_generation
                 == (self
                     .visibility
@@ -53,9 +51,10 @@ impl Request {
 #[derive(Clone)]
 pub(super) struct SceneInput {
     pub(super) project: Arc<Project>,
+    catalog: Arc<pcbcraft_engine::library::sources::Catalog>,
+    pub(super) bodies: Option<Arc<Bodies>>,
     pub(super) fill: Option<Arc<Fill>>,
     pub(super) colors: Arc<super::scene::Colors>,
-    pub(super) models: ModelAssetResolver,
 }
 
 /// Report background work to its pane, including when the host is a detached window.
@@ -89,14 +88,15 @@ impl Progress {
 }
 
 struct Mesh {
+    bodies: Option<Arc<Bodies>>,
     bounds: Bounds,
     thickness: Thickness,
     scene: GpuScene,
-    model_coverage: ModelCoverage,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
+    bodies: Option<Arc<Bodies>>,
     target: Option<BoardTarget>,
     layers: Option<BTreeSet<Uuid>>,
     surface_layers: BTreeSet<Uuid>,
@@ -110,13 +110,13 @@ pub(crate) struct State {
     request: Option<Request>,
     displayed: Option<Request>,
     mesh: Option<(Bounds, Thickness, SceneSlot)>,
-    model_coverage: ModelCoverage,
     empty: bool,
     error: Option<String>,
     pipeline: Option<gpu::Pipeline>,
     key: u64,
     camera: Camera,
     fit: bool,
+    partial_fit: Option<Camera>,
     compass_drag: Drag,
     trace: LiveTrace,
 }
@@ -204,6 +204,7 @@ impl State {
             self.request = None;
             self.displayed = None;
             self.mesh = None;
+            self.partial_fit = None;
             self.error = None;
             if previous.is_some() {
                 self.visibility = Visibility::default();
@@ -278,6 +279,7 @@ impl State {
             "smd" => &mut self.visibility.smd,
             "through_hole" => &mut self.visibility.through_hole,
             "vias" => &mut self.visibility.vias,
+            "components" => &mut self.visibility.components,
             "plating" => &mut self.visibility.plating,
             "layout_copper_colors" => &mut self.use_layout_copper,
             _ => return Err("Unknown 3D visibility filter.".into()),
@@ -322,10 +324,9 @@ impl State {
             "layout_copper_colors": self.use_layout_copper,
             "orientation": self.orientation(),
             "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed},
-            "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
+            "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.request.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
-            "models": self.model_coverage.inspect(),
             "ray_tracing": if !self.trace.enabled {"off"} else if self.trace.error.is_some() {"error"} else if self.trace.pending {"rendering"} else if self.trace.texture.is_none() {"settling"} else {"ready"},
             "ray_tracing_error": self.trace.error,
             "ray_tracing_progress": progress,
@@ -346,6 +347,7 @@ type Built = Result<(Mesh, Option<gpu::Pipeline>), String>;
 struct PreviewJob {
     request: Request,
     receiver: mpsc::Receiver<(Built, Option<gpu::PreviewCache>)>,
+    partial: mpsc::Receiver<(Mesh, Option<gpu::Pipeline>)>,
     progress: Progress,
 }
 
@@ -373,12 +375,21 @@ impl Worker {
     }
 
     /// Start one job if the worker is idle. A busy pane retries against the latest snapshot.
-    fn start(&mut self, ctx: &Context, host: HostId, request: Request, input: SceneInput, needs_pipeline: bool) -> Result<bool, String> {
+    fn start(
+        &mut self,
+        ctx: &Context,
+        host: HostId,
+        request: Request,
+        input: SceneInput,
+        needs_pipeline: bool,
+        first_frame: bool,
+    ) -> Result<bool, String> {
         if self.pending.is_some() {
             ctx.request_repaint_after(Duration::from_millis(80));
             return Ok(false);
         }
         let (tx, rx) = mpsc::channel();
+        let (frames, partial) = mpsc::sync_channel(1);
         let render = self.render.clone().filter(|_| needs_pipeline);
         let progress = Progress::new(ctx, host, "Building board preview…");
         let background = progress.clone();
@@ -387,11 +398,17 @@ impl Worker {
             .name("pcbcraft-board-preview".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mesh = build(&input, request, &mut cache)?;
                     let pipeline = render.as_ref().map(|render| {
                         background.report("Preparing 3D preview shaders…");
                         gpu::pipeline(render)
                     });
+                    background.report("Building board preview…");
+                    let mut publish = |mesh| {
+                        if frames.try_send((mesh, pipeline.clone())).is_ok() {
+                            background.report("Loading 3D components…");
+                        }
+                    };
+                    let mesh = build_progressive(&input, request, &mut cache, first_frame.then_some(&mut publish))?;
                     Ok((mesh, pipeline))
                 }))
                 .unwrap_or_else(|_| Err("The board render stopped before it completed.".into()));
@@ -399,7 +416,7 @@ impl Worker {
                 background.repaint();
             })
             .map_err(|error| format!("Could not start 3D rendering. {error}"))?;
-        self.pending = Some(PreviewJob { request, receiver: rx, progress });
+        self.pending = Some(PreviewJob { request, receiver: rx, partial, progress });
         Ok(true)
     }
 
@@ -409,32 +426,73 @@ impl Worker {
     }
 
     /// Release the worker after success, failure, or a job that exited before returning a result.
-    fn poll(&mut self) -> Option<(Request, Built)> {
+    fn poll(&mut self) -> Option<(Request, Built, bool)> {
         let pending = self.pending.as_ref()?;
         let result = match pending.receiver.try_recv() {
             Ok((result, cache)) => {
                 self.cache = cache;
                 result
             }
-            Err(mpsc::TryRecvError::Empty) => return None,
+            // A finished scene always wins over a queued intermediate frame.
+            Err(mpsc::TryRecvError::Empty) => return pending.partial.try_recv().ok().map(|frame| (pending.request, Ok(frame), false)),
             Err(mpsc::TryRecvError::Disconnected) => Err("The board render stopped before it completed.".into()),
         };
         let request = pending.request;
         self.pending = None;
-        Some((request, result))
+        Some((request, result, true))
     }
 }
 
-/// Resolve the captured board and keep SolidCore errors local to this preview.
+#[cfg(test)]
 fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCache>) -> Result<Mesh, String> {
+    build_progressive(input, request, cache, None)
+}
+
+/// Keep the complete scene in the worker. Partial frames own their upload buffers and
+/// never enter the geometry cache or become eligible for ray tracing.
+fn build_progressive(
+    input: &SceneInput,
+    request: Request,
+    cache: &mut Option<gpu::PreviewCache>,
+    mut publish: Option<&mut dyn FnMut(Mesh)>,
+) -> Result<Mesh, String> {
     let project = &input.project;
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
     if cache.as_ref().is_none_or(|cache| !cache.matches(project, request)) {
         *cache = Some(gpu::PreviewCache::new(project, board, request.revision)?);
     }
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
-    let (bounds, scene, model_coverage) = cache.scene(board, request, input.fill.as_deref(), &input.colors, Some(&input.models))?;
-    Ok(Mesh { bounds, thickness: cache.thickness, scene, model_coverage })
+    let (bounds, scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
+    let thickness = cache.thickness;
+    let mut last: Option<Instant> = None;
+    let bodies = request.visibility.components.then(|| {
+        cache.components(project, &input.catalog, input.bodies.as_deref(), |partial| {
+            let Some(send) = publish.as_mut() else { return };
+            if last.is_some_and(|time| time.elapsed() < Duration::from_millis(150)) {
+                return;
+            }
+            send(pack_scene(bounds, thickness, scene.clone(), Some(partial)));
+            last = Some(Instant::now());
+        })
+    });
+    let mut mesh = pack_scene(bounds, thickness, scene, bodies.as_deref());
+    mesh.bodies = bodies;
+    Ok(mesh)
+}
+
+/// Append component geometry in the same order for intermediate and complete frames.
+fn pack_scene(mut bounds: Bounds, thickness: Thickness, mut scene: GpuScene, bodies: Option<&Bodies>) -> Mesh {
+    if let Some(bodies) = &bodies {
+        let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
+        bodies.visit(|points, normal, color| {
+            let slot = color.map_or(slot, |rgba| scene.color(rgba));
+            for p in points {
+                bounds.add(p);
+                scene.tri(gpu::vector(p), gpu::vector(normal), slot);
+            }
+        });
+    }
+    Mesh { bodies: None, bounds, thickness, scene }
 }
 
 impl PcbApp {
@@ -539,7 +597,7 @@ impl PcbApp {
     /// Adopt only geometry that still matches the viewer and session. Retain camera on edits and undo.
     pub(crate) fn poll_render(&mut self, ctx: &Context) {
         self.poll_board_image(ctx);
-        let Some((request, result)) = self.render_worker.poll() else { return };
+        let Some((request, result, complete)) = self.render_worker.poll() else { return };
         if let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
             && state.request == Some(request)
         {
@@ -548,10 +606,14 @@ impl PcbApp {
                 _ if !request.source_is_current(&self.session) => state.request = None,
                 Ok((mesh, pipeline)) => {
                     state.key = state.key.wrapping_add(1);
-                    state.displayed = Some(request);
+                    state.displayed = complete.then_some(request);
+                    if complete {
+                        // Refit the final bounds only if the user kept the automatic framing.
+                        state.fit |= state.partial_fit.take() == Some(state.camera);
+                        state.bodies = mesh.bodies;
+                    }
                     state.empty = mesh.scene.tris.is_empty();
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
-                    state.model_coverage = mesh.model_coverage;
                     state.error = None;
                     if let Some(pipeline) = pipeline {
                         state.pipeline = Some(pipeline);
@@ -560,7 +622,6 @@ impl PcbApp {
                 Err(error) => {
                     state.displayed = None;
                     state.mesh = None;
-                    state.model_coverage = ModelCoverage::default();
                     state.error = Some(error);
                 }
             }
@@ -666,7 +727,7 @@ impl PcbApp {
                 let area = ui.available_rect_before_wrap();
                 self.editor_workspace(ui, area);
                 if main {
-                    self.host_assistant(&ctx, Some(area), false, self.session.project().is_some());
+                    self.host_assistant(&ctx, Some(area), enabled, self.session.project().is_some());
                 }
                 area
             })
@@ -841,23 +902,22 @@ impl PcbApp {
             state.colors = Arc::new(colors);
             state.color_generation = state.color_generation.wrapping_add(1);
         }
-        let model_resolver = self.session.model_asset_resolver();
-        let models_fingerprint = model_resolver.fingerprint();
         let current = state.target.map(|target| Request {
             view: id,
             target,
             revision: self.session.revision(),
-            models_fingerprint,
             fill_generation: completed_fill.as_ref().map(|(generation, _)| *generation),
+            library_generation: self.session.libraries().generation(),
             color_generation: state.color_generation,
             visible_layers,
             visibility: state.visibility,
         });
         let input = snapshot.as_ref().map(|project| SceneInput {
+            catalog: self.session.model_catalog(),
+            bodies: state.bodies.clone(),
             project: Arc::clone(project),
             fill: completed_fill.map(|(_, fill)| fill),
             colors: Arc::clone(&state.colors),
-            models: model_resolver.clone(),
         });
         if let (Some(request), Some(input)) = (current, input.as_ref())
             && state.request != current
@@ -867,7 +927,7 @@ impl PcbApp {
             if state.displayed == current {
                 state.request = current;
             } else {
-                match self.render_worker.start(ui.ctx(), host, request, input.clone(), state.pipeline.is_none()) {
+                match self.render_worker.start(ui.ctx(), host, request, input.clone(), state.pipeline.is_none(), state.mesh.is_none()) {
                     Ok(true) => state.request = current,
                     Ok(false) => {}
                     Err(error) => {
@@ -906,6 +966,7 @@ impl PcbApp {
             let pixels = image_rect.size() * pixels_per_point;
             if std::mem::take(&mut state.fit) {
                 fit_clear(&mut state.camera, bounds, canvas, clear);
+                state.partial_fit = (state.displayed.is_none() && updating).then_some(state.camera);
             }
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
             if !navigating
@@ -920,7 +981,7 @@ impl PcbApp {
             let (right, up, back) = state.camera.basis();
             let (view, orbit) = chrome::compass(ui, navigator, [array(right), array(up), array(back)], &mut state.compass_drag);
             if let Some(step) = orbit {
-                state.camera.orbit(step.dx, step.dy);
+                state.camera.orbit_unlimited(step.dx, step.dy);
                 ui.ctx().request_repaint();
             }
             if let Some(view) = view {
@@ -930,8 +991,10 @@ impl PcbApp {
                         state.fit();
                     }
                     ViewAction::Snap { axis, .. } => snap_view(state, axis),
-                    // The compass offers Turn Around only with a hover label, and chrome passes none.
-                    ViewAction::TurnAround => {}
+                    ViewAction::TurnAround => {
+                        flip_board_view(&mut state.camera);
+                        state.trace.clear_frames();
+                    }
                 }
                 ui.ctx().request_repaint();
             }
@@ -993,8 +1056,8 @@ impl PcbApp {
                 && let Some(message) = current.and_then(|request| self.render_worker.raytrace.progress(request))
             {
                 chrome::render_notice(ui, notices, message, true);
-            } else if let Some(notice) = state.model_coverage.notice() {
-                chrome::render_notice(ui, notices, &notice, false);
+            } else if state.bodies.as_ref().is_some_and(|bodies| bodies.skipped > 0) {
+                chrome::render_notice(ui, notices, "Some component models could not be displayed.", false);
             }
         } else {
             match (&state.error, state.target, &state.mesh) {
@@ -1173,7 +1236,7 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
     if canvas_gesture {
         let d = response.drag_delta();
         if response.dragged_by(egui::PointerButton::Primary) {
-            camera.orbit(f64::from(d.x), f64::from(d.y));
+            camera.orbit_unlimited(f64::from(d.x), f64::from(d.y));
         } else if response.dragged_by(egui::PointerButton::Middle) {
             camera.pan(f64::from(d.x), f64::from(d.y), f64::from(canvas.height()));
         }
@@ -1182,6 +1245,11 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
         camera.zoom_at((-f64::from(scroll) * 0.003).exp(), None);
     }
     button_held && response.is_pointer_button_down_on() && canvas_gesture
+}
+
+/// Look from the opposite side without changing the pivot, magnification or screen up.
+fn flip_board_view(camera: &mut Camera) {
+    camera.rotate_in_view(solidcore_record::Vec3::new(0., std::f64::consts::PI, 0.));
 }
 
 /// Match the shared compass gesture by reversing when the selected axis already faces the camera.
@@ -1236,6 +1304,7 @@ fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches:
 
 #[cfg(test)]
 mod tests {
+    mod populated;
     use super::super::copper;
     use super::*;
     use crate::tests::{click, click_canvas_at, harness, queue_click, resistor_at_origin, resistor_with_board_at_origin};
@@ -1250,6 +1319,21 @@ mod tests {
     };
     use serde_json::json;
     use solidcore_record::Vec3;
+
+    #[test]
+    fn flip_view_reverses_the_camera_and_preserves_screen_up() {
+        use solidcraft_viewport::vec::Vec3Ops;
+        for view in [StandardView::Top, StandardView::Iso, StandardView::Bottom] {
+            let mut camera = Camera::default();
+            camera.set_view(view);
+            let (_, up, back) = camera.basis();
+            flip_board_view(&mut camera);
+            let (_, flipped_up, flipped_back) = camera.basis();
+            assert!(up.dot(flipped_up) > 0.99999 && back.dot(flipped_back) < -0.99999);
+            flip_board_view(&mut camera);
+            assert!(back.dot(camera.basis().2) > 0.99999);
+        }
+    }
 
     /// The bar's zoom steps move the orbit camera by the editors' step and back; Fit is left to
     /// the pane, which knows the displayed bounds.
@@ -1343,7 +1427,7 @@ mod tests {
             run(app, "view.set_render_card", json!({"view":view,"card":card,"collapsed":true})).unwrap();
         }
         run(app, "view.set_render_card", json!({"view":view,"card":"layers","collapsed":false})).unwrap();
-        for filter in ["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating"] {
+        for filter in ["substrate", "tracks", "pours", "smd", "through_hole", "vias", "components", "plating"] {
             run(app, "view.set_render_visibility", json!({"view":view,"filter":filter,"visible":false})).unwrap();
         }
         run(app, "view.set_render_visibility", json!({"view":view,"filter":"layout_copper_colors","visible":true})).unwrap();
@@ -1363,7 +1447,7 @@ mod tests {
         assert_eq!(inspected["cards_collapsed"], json!({"browser":true,"layers":false,"visibility_filters":true}));
         assert_eq!(
             inspected["visibility"],
-            json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false})
+            json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false,"components":false})
         );
         assert_eq!(inspected["layout_copper_colors"], true);
         assert_eq!(inspected["orientation"], "right");
@@ -1372,8 +1456,8 @@ mod tests {
             view: render,
             target,
             revision: app.session.revision(),
-            models_fingerprint: app.session.model_asset_resolver().fingerprint(),
             fill_generation: None,
+            library_generation: 0,
             color_generation: 0,
             visible_layers: 0,
             visibility: Visibility::default(),
@@ -1534,6 +1618,40 @@ mod tests {
         assert_eq!(state.empty, expected_empty);
     }
 
+    /// Intermediate uploads keep the worker busy and never signal readiness to live clients.
+    #[test]
+    fn progressive_preview_prefers_the_complete_frame() {
+        let mut h = crate::tests::fill_harness();
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+        wait_for_preview_matching(&mut h, |request| request.fill_generation.is_some());
+        let app = h.state_mut();
+        let request = app.views.active.render.as_ref().unwrap().request.unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (frames, partial) = mpsc::sync_channel(1);
+        app.render_worker.pending =
+            Some(PreviewJob { request, receiver, partial, progress: Progress::new(&ctx, app.views.host, "Loading 3D components…") });
+        let frame = || (Mesh { bodies: None, bounds: Bounds::EMPTY, thickness: Thickness::NominalFallback, scene: GpuScene::default() }, None);
+        frames.send(frame()).unwrap();
+        app.poll_render(&ctx);
+        let state = app.views.active.render.as_ref().unwrap();
+        assert_eq!(state.inspect(None)["status"], "building");
+        assert!(app.render_worker.pending.is_some());
+        let key = state.key;
+        let state = app.views.active.render.as_mut().unwrap();
+        state.fit = false;
+        state.partial_fit = Some(state.camera);
+        frames.send(frame()).unwrap();
+        sender.send((Ok(frame()), None)).unwrap();
+        app.poll_render(&ctx);
+        let state = app.views.active.render.as_ref().unwrap();
+        assert_eq!(state.inspect(None)["status"], "ready");
+        assert_eq!(state.key, key + 1);
+        assert!(state.fit);
+        assert!(state.partial_fit.is_none());
+        assert!(app.render_worker.pending.is_none());
+    }
+
     /// A stale result must release its request even when fill state returns to that request before the pane draws.
     #[test]
     fn rejected_fill_preview_can_be_requested_again() {
@@ -1548,8 +1666,12 @@ mod tests {
         state.request = Some(request);
         let (sender, receiver) = mpsc::channel();
         sender.send((Err("superseded preview".into()), None)).unwrap();
-        app.render_worker.pending =
-            Some(PreviewJob { request, receiver, progress: Progress::new(&ctx, app.views.host, "Building board preview…") });
+        app.render_worker.pending = Some(PreviewJob {
+            request,
+            receiver,
+            partial: mpsc::channel().1,
+            progress: Progress::new(&ctx, app.views.host, "Building board preview…"),
+        });
         app.poll_render(&ctx);
         app.queue_zone_unfill(&ctx, &json!({"board":request.target.board})).unwrap();
         assert!(request.source_is_current(&app.session));
@@ -1583,7 +1705,16 @@ mod tests {
         app.place_render(&ctx, Placement::Here).unwrap();
         let state = app.views.active.render.as_mut().unwrap();
         state.layers = Some(BTreeSet::from([layer]));
-        state.visibility = Visibility { substrate: false, tracks: false, pours: true, smd: false, through_hole: false, vias: false, plating: false };
+        state.visibility = Visibility {
+            substrate: false,
+            tracks: false,
+            pours: true,
+            smd: false,
+            through_hole: false,
+            vias: false,
+            plating: false,
+            components: false,
+        };
         wait_for_preview_matching(&mut h, |request| request.fill_generation == Some(generation));
         assert_preview_empty(&h, false);
 

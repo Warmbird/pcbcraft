@@ -1,7 +1,6 @@
 //! GPU path tracing for the live board camera.
 
 use super::{
-    models,
     native::{Progress, Request, SceneInput},
     scene::{self, Colors, Material},
 };
@@ -151,7 +150,8 @@ impl Worker {
                         let mut cached = backend.scene.lock().map_err(|_| "The ray-traced scene cache is unavailable.")?;
                         if cached.as_ref().is_none_or(|entry| !entry.matches(request, project)) {
                             background.report("Building ray-tracing geometry…");
-                            let scene = build_scene(project, request, input.fill.as_deref(), &input.colors, Some(&input.models), &background_cancel)?;
+                            let scene =
+                                build_scene(project, request, input.fill.as_deref(), &input.colors, input.bodies.as_deref(), &background_cancel)?;
                             *cached = Some(CachedScene { request, project: Arc::downgrade(project), scene });
                         }
                         cached.as_ref().ok_or("The ray-traced scene is unavailable.")?.scene.clone()
@@ -236,12 +236,12 @@ fn fit_image(pixels: egui::Vec2, max_edge: f64, max_pixels: u32) -> [u32; 2] {
 }
 
 /// Convert the board once per snapshot. Camera-only changes can share its immutable meshes.
-fn build_scene(
+pub(super) fn build_scene(
     project: &Project,
     request: Request,
     fill: Option<&pcbcraft_engine::board::fill::Fill>,
     colors: &Colors,
-    model_resolver: Option<&pcbcraft_engine::library::sources::ModelAssetResolver>,
+    bodies: Option<&super::components::Bodies>,
     cancel: &CancelToken,
 ) -> Result<ProductScene, String> {
     cancel.check().map_err(|err| err.to_string())?;
@@ -249,28 +249,8 @@ fn build_scene(
     let (mesh, thickness) = pcbcraft_board_solid::display_board(board, super::copper::CHORD_NM).map_err(|err| err.to_string())?;
     let mut surfaces = BTreeMap::<_, Mesh>::new();
     let mut bounds = Aabb3::EMPTY;
-    scene::visit(
-        &mesh,
-        board,
-        thickness.nm(),
-        super::copper::RAYTRACE_OFFSET_MM,
-        scene::Selection { layers: request.visible_layers, visibility: request.visibility, fill, artwork_only: false },
-        |material, layer, points, normals| {
-            let output = surfaces.entry((material, colors.rgba(material, layer))).or_default();
-            let vertex = output.positions.len() as u32;
-            output.positions.extend(points);
-            output.normals.extend(normals);
-            output.triangles.push([vertex, vertex + 1, vertex + 2]);
-            output.tri_face.push(0);
-            for point in points {
-                bounds.add(point);
-            }
-        },
-    )?;
-    let mut board_bounds = scene::substrate_bounds(&mesh);
-    let center = board_bounds.center();
-    models::visit(board, thickness.nm(), model_resolver, center, &mut board_bounds, |points, normals| {
-        let output = surfaces.entry((Material::ComponentBody, Material::ComponentBody.rgba())).or_default();
+    let mut append = |material, rgba, points: [Vec3; 3], normals: [Vec3; 3]| {
+        let output = surfaces.entry((material, rgba)).or_default();
         let vertex = output.positions.len() as u32;
         output.positions.extend(points);
         output.normals.extend(normals);
@@ -279,7 +259,20 @@ fn build_scene(
         for point in points {
             bounds.add(point);
         }
-    });
+    };
+    scene::visit(
+        &mesh,
+        board,
+        thickness.nm(),
+        super::copper::RAYTRACE_OFFSET_MM,
+        scene::Selection { layers: request.visible_layers, visibility: request.visibility, fill, artwork_only: false },
+        |material, layer, points, normals| append(material, colors.rgba(material, layer), points, normals),
+    )?;
+    if request.visibility.components
+        && let Some(bodies) = bodies
+    {
+        bodies.visit(|points, n, color| append(Material::Component, color.unwrap_or_else(|| colors.rgba(Material::Component, None)), points, [n; 3]));
+    }
     cancel.check().map_err(|err| err.to_string())?;
     let meshes = surfaces.into_iter().map(|((material, color), mesh)| material_mesh(material, color, mesh)).collect::<Result<_, _>>()?;
     Ok(ProductScene { bounds, meshes })
@@ -411,8 +404,8 @@ fn material_mesh(material: Material, rgba: [u8; 4], mesh: Mesh) -> Result<Produc
         Material::Copper => ("Copper", 1.0, 0.28),
         Material::Mask => ("Solder mask", 0.0, 0.57),
         Material::MaskOverCopper => ("Solder mask over copper", 0.0, 0.57),
+        Material::Component => ("Components", 0.0, 0.48),
         Material::Silkscreen => ("Silkscreen", 0.0, 0.85),
-        Material::ComponentBody => ("Component body", 0.0, 0.62),
     };
     let [r, g, b, _] = rgba;
     let [x, y, z] = [r, g, b].map(srgb8_to_linear);
@@ -462,8 +455,8 @@ mod tests {
             view: ViewId(0),
             target: project.board_target().unwrap(),
             revision: session.revision(),
-            models_fingerprint: 0,
             fill_generation: None,
+            library_generation: 0,
             color_generation: 0,
             visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
@@ -500,8 +493,8 @@ mod tests {
             view: ViewId(0),
             target: board.target,
             revision: 0,
-            models_fingerprint: 0,
             fill_generation: None,
+            library_generation: 0,
             color_generation: 0,
             visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
@@ -509,8 +502,8 @@ mod tests {
         let copper = Colors::from_layout(&catalog, &swatches, false);
         let layout = Colors::from_layout(&catalog, &swatches, true);
         let mut preview = super::super::gpu::PreviewCache::new(&project, board, 0).unwrap();
-        let (_, metallic, _) = preview.scene(board, request, None, &copper, None).unwrap();
-        let (_, by_layer, _) = preview.scene(board, request, None, &layout, None).unwrap();
+        let (_, metallic) = preview.scene(board, request, None, &copper).unwrap();
+        let (_, by_layer) = preview.scene(board, request, None, &layout).unwrap();
         assert_eq!(metallic.tris, by_layer.tris);
         for (index, (&id, &rgba)) in layout.0.iter().enumerate() {
             let slot = PaletteIndex((Material::ALL.len() + index) as u32);
@@ -545,8 +538,8 @@ mod tests {
             view: ViewId(0),
             target: board.target,
             revision: 0,
-            models_fingerprint: 0,
             fill_generation: Some(generation),
+            library_generation: 0,
             color_generation: 0,
             visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility {
@@ -568,17 +561,17 @@ mod tests {
             }
         };
         check(request, Some(&fill), true);
-        let (_, with_fill, _) = preview.scene(board, request, Some(&fill), &colors, None).unwrap();
+        let (_, with_fill) = preview.scene(board, request, Some(&fill), &colors).unwrap();
 
         request.visible_layers &= !scene::layer_bit(outer);
         check(request, Some(&fill), false);
         request.visible_layers |= scene::layer_bit(outer);
         request.fill_generation = None;
         check(request, None, false);
-        let (_, without_fill, _) = preview.scene(board, request, None, &colors, None).unwrap();
+        let (_, without_fill) = preview.scene(board, request, None, &colors).unwrap();
         assert!(with_fill.tris.len() > without_fill.tris.len());
         request.fill_generation = Some(generation + 1);
-        let (_, repoured, _) = preview.scene(board, request, Some(&fill), &colors, None).unwrap();
+        let (_, repoured) = preview.scene(board, request, Some(&fill), &colors).unwrap();
         assert_eq!(with_fill.tris, repoured.tris);
     }
 
@@ -595,8 +588,8 @@ mod tests {
             view: ViewId(0),
             target: board.target,
             revision: 0,
-            models_fingerprint: 0,
             fill_generation: Some(1),
+            library_generation: 0,
             color_generation: 0,
             visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
@@ -604,7 +597,7 @@ mod tests {
         let start = std::time::Instant::now();
         let colors = Colors::default();
         let mut preview = super::super::gpu::PreviewCache::new(&project, board, request.revision).unwrap();
-        let (_, scene, _) = preview.scene(board, request, Some(&fill), &colors, None).unwrap();
+        let (_, scene) = preview.scene(board, request, Some(&fill), &colors).unwrap();
         println!(
             "Finished raster geometry with {} zones: {:.3}s ({} vertex bytes)",
             fill.zones.len(),
@@ -631,8 +624,8 @@ mod tests {
             view: ViewId(0),
             target: board.target,
             revision: 0,
-            models_fingerprint: 0,
             fill_generation: None,
+            library_generation: 0,
             color_generation: 0,
             visible_layers: copper_layers,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,

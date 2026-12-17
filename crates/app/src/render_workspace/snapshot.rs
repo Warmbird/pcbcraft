@@ -8,18 +8,14 @@ use egui::Color32;
 pub use pcbcraft_board_solid::Thickness;
 use pcbcraft_board_solid::display_board;
 use pcbcraft_chrome::render_workspace::Visibility;
-use pcbcraft_engine::{
-    board::{fill::Fill, view::BoardView},
-    library::sources::ModelAssetResolver,
-};
+use pcbcraft_engine::board::{fill::Fill, view::BoardView};
 use solidcore_record::Vec3;
 pub use solidcraft_viewport::StandardView;
 use solidcraft_viewport::{Camera, vec::Vec3Ops};
 
 use super::{
     copper::{MM_PER_NM, RASTER_OFFSET_MM},
-    models,
-    scene::{self, Detail, Material, Selection},
+    scene::{self, Detail, Selection},
     thumbnail::{CHORD_NM, MAX_RASTER_WORK, Raster, bounds},
 };
 
@@ -118,6 +114,15 @@ impl Image {
         Ok(Self { width: size[0], height: size[1], rgba: rgba.repeat(pixels) })
     }
 
+    /// Take row-major RGBA pixels that fill `size` exactly.
+    pub(crate) fn from_rgba(size: [u32; 2], rgba: Vec<u8>) -> Result<Self, String> {
+        check_size(size)?;
+        if rgba.len() != size[0] as usize * size[1] as usize * 4 {
+            return Err("the pixels do not match the image size".to_owned());
+        }
+        Ok(Self { width: size[0], height: size[1], rgba })
+    }
+
     /// Image width in pixels.
     pub fn width(&self) -> u32 {
         self.width
@@ -201,6 +206,8 @@ pub enum Pours {
     None,
     /// The zones' current fill is drawn on its copper layers.
     Filled,
+    /// The zones are filled, but no layer with a filled zone is shown.
+    Hidden,
     /// Pours were removed with Remove pours; zone outlines stay unfilled until Pour copper.
     Removed,
     /// The fill could not be calculated, so the image has no pours; the message says why.
@@ -213,6 +220,7 @@ impl Pours {
         match self {
             Self::None => "none",
             Self::Filled => "filled",
+            Self::Hidden => "hidden",
             Self::Removed => "removed",
             Self::Unavailable(_) => "unavailable",
         }
@@ -253,31 +261,14 @@ fn current_fill(board: BoardView<'_>) -> (Option<Arc<Fill>>, Pours) {
 /// or mutating any saved project state. Copper pours are filled as in the desktop 3D view (see
 /// [`Pours`]).
 pub fn render_board(board: BoardView<'_>, view: StandardView, size: [u32; 2]) -> Result<Snapshot, String> {
-    render_board_with_models(board, None, view, size)
-}
-
-/// Render `board` with optional linked 3D library model bytes resolved through `models`
-/// (embedded pinned models are always rendered when present).
-pub fn render_board_with_models(
-    board: BoardView<'_>,
-    models: Option<&ModelAssetResolver>,
-    view: StandardView,
-    size: [u32; 2],
-) -> Result<Snapshot, String> {
     check_size(size)?;
     let (fill, pours) = current_fill(board);
-    let (image, thickness) = render_with_fill(board, models, view, size, fill.as_deref())?;
+    let (image, thickness) = render_with_fill(board, view, size, fill.as_deref())?;
     Ok(Snapshot { image, thickness, pours })
 }
 
 /// Render `board` with exactly the given copper `fill` (none draws no pours).
-fn render_with_fill(
-    board: BoardView<'_>,
-    model_resolver: Option<&ModelAssetResolver>,
-    view: StandardView,
-    size: [u32; 2],
-    fill: Option<&Fill>,
-) -> Result<(Image, Thickness), String> {
+fn render_with_fill(board: BoardView<'_>, view: StandardView, size: [u32; 2], fill: Option<&Fill>) -> Result<(Image, Thickness), String> {
     check_size(size)?;
     let layers = scene::layers(board);
     let detail = Detail { chord_nm: CHORD_NM, footprint_references: true, board_silkscreen: true };
@@ -287,28 +278,17 @@ fn render_with_fill(
     let (right, up, back) = camera.basis();
     let project = |point: Vec3| Vec3::new(point.dot(right), -point.dot(up), point.dot(back));
     let stock_points = || stock.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * MM_PER_NM);
-    let mut board_bounds = scene::substrate_bounds(&stock);
-    let origin = board_bounds.center();
-    let mut model_tris: Vec<([Vec3; 3], [Vec3; 3])> = Vec::new();
-    models::visit(board, thickness.nm(), model_resolver, origin, &mut board_bounds, |points, normals| {
-        model_tris.push((points, normals));
-    });
-    let mut view_bounds = bounds(stock_points().map(|point| project(point - origin)));
-    for &(points, _) in &model_tris {
-        for p in points {
-            view_bounds.add(project(p));
-        }
-    }
+    let origin = bounds(stock_points()).center();
     let pixel_size = [size[0] as usize, size[1] as usize];
     let pixel_count = pixel_size[0].checked_mul(pixel_size[1]).ok_or("snapshot pixel count overflow")?;
     let budget = pixel_count.saturating_mul(64).max(MAX_RASTER_WORK);
     let mut best_subpixel: Option<(f64, [usize; 2], Color32)> = None;
-    let mut raster = Raster::new_sized(view_bounds, pixel_size, budget)?;
+    let mut raster = Raster::new_sized(bounds(stock_points().map(|point| project(point - origin))), pixel_size, budget)?;
     let light = (right * -0.35 + up * 0.55 + back).normalized().unwrap_or(back);
     let visible_layers =
         layers.iter().enumerate().filter(|(_, layer)| layer.side.is_some()).fold(0, |mask, (index, _)| mask | scene::layer_bit(index));
     let selection = Selection { layers: visible_layers, visibility: Visibility::ALL, fill, artwork_only: false };
-    let mut draw_tri = |material: Material, points: [Vec3; 3], normals: [Vec3; 3]| {
+    scene::visit_with_detail(&stock, board, thickness.nm(), RASTER_OFFSET_MM, detail, selection, |material, _, points, normals| {
         let normal = (normals[0] + normals[1] + normals[2]) * (1.0 / 3.0);
         if normal.dot(back) <= 0.0 {
             return;
@@ -326,13 +306,7 @@ fn render_with_fill(
         {
             best_subpixel = Some((centroid.z, pixel, color));
         }
-    };
-    scene::visit_with_detail(&stock, board, thickness.nm(), RASTER_OFFSET_MM, detail, selection, |material, _, points, normals| {
-        draw_tri(material, points, normals);
     })?;
-    for (points, normals) in model_tris {
-        draw_tri(Material::ComponentBody, points, normals);
-    }
     let mut image = raster.finish_unchecked().map_err(str::to_owned)?;
     if !image.pixels.iter().any(|&color| color != Color32::TRANSPARENT) {
         let Some((_, [sx, sy], color)) = best_subpixel else {
@@ -521,7 +495,7 @@ mod tests {
             assert!(!board.zones().is_empty());
             assert!(board.completed_zone_fill().is_some(), "the desktop fill completed");
             let filled = render_board(board, StandardView::Top, GOLDEN_SIZE).unwrap();
-            let bare = render_with_fill(board, None, StandardView::Top, GOLDEN_SIZE, None).unwrap().0;
+            let bare = render_with_fill(board, StandardView::Top, GOLDEN_SIZE, None).unwrap().0;
             let documents = pcbcraft_engine::persistence::encode_documents(Arc::clone(&project)).unwrap();
             let saved = pcbcraft_engine::persistence::prepare_opened(pcbcraft_engine::persistence::decode_documents(&documents).unwrap()).unwrap();
             let saved_board = saved.board_view(target).unwrap();

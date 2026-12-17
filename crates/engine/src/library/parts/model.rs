@@ -42,7 +42,7 @@ pub struct Geometry {
 }
 
 /// The only stored up axis. A Z-up file needs no correction, so `z` is never written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpAxis {
     /// The file's +Y becomes +Z: a point `(x, y, z)` becomes `(x, −z, y)`.
@@ -50,7 +50,7 @@ pub enum UpAxis {
 }
 
 /// A point in whole nanometres, used for the source-frame origin offset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointNm {
     pub x_nm: i64,
@@ -60,7 +60,7 @@ pub struct PointNm {
 
 /// Correction from the file's own frame to the model frame, `F = T(origin_offset) · U`.
 /// Only its canonical form is stored: at least one field, a Y up axis and a nonzero offset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceFrame {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
@@ -136,18 +136,6 @@ impl ModelRecord {
 }
 
 impl SourceFrame {
-    /// Convert this source frame into the rigid correction `F = T(origin_offset) · U` from file
-    /// coordinates into the model frame. `UpAxis::Y` applies `Rx(+90°)`, mapping `(x, y, z)` to
-    /// `(x, -z, y)`.
-    pub fn to_transform(&self) -> pcbcraft_geometry::Transform {
-        let axes = match self.up_axis {
-            Some(UpAxis::Y) => [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
-            None => pcbcraft_geometry::Transform::IDENTITY.axes,
-        };
-        let translation_nm = self.origin_offset.map_or([0; 3], |o| [o.x_nm, o.y_nm, o.z_nm]);
-        pcbcraft_geometry::Transform { axes, translation_nm }
-    }
-
     /// Refuse identity parts that the canonical writer omits, and offsets beyond ±100 mm.
     fn validate(&self) -> Result<(), String> {
         if self.up_axis.is_none() && self.origin_offset.is_none() {

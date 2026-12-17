@@ -17,17 +17,22 @@ fn parse_alignment(result: &Value) -> Option<Alignment> {
 }
 
 /// Acceptance test 1: `model.align_face` seats cardinal normals (+Z, -Z, +X, -X, +Y, -Y),
-/// an arbitrary tilted normal, and a Y-up + origin_offset SourceFrame face onto Z = 0 within 1 nm,
-/// omitting the alignment canonically when the face is already seated.
+/// an arbitrary tilted normal, `face: "model_min_z"` / `"model_max_z"` / `{"pick": ...}`,
+/// and a Y-up + origin_offset SourceFrame face onto Z = 0 within 1 nm, omitting the alignment
+/// canonically when the face is already seated.
 #[test]
 fn align_face_seats_cardinal_tilted_and_source_framed_faces_on_z_zero() {
     let mut session = Session::default();
 
     // Already seated face (normal = -Z, z = 0) -> canonical null alignment.
-    let identity = session.execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":1_000_000,"y_nm":-2_000_000,"z_nm":0},"normal":[0.0,0.0,-1.0]})).unwrap();
+    let identity = session
+        .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":1_000_000,"y_nm":-2_000_000,"z_nm":0},"normal":[0.0,0.0,-1.0],"dry_run":true}))
+        .unwrap();
     assert!(identity["alignment"].is_null(), "{identity}");
     assert_eq!(identity["normal_error_mdeg"], 0);
     assert_eq!(identity["seated_z_nm"], 0);
+    assert_eq!(identity["dry_run"], true);
+    assert_eq!(identity["applied"], false);
 
     // Every cardinal normal + a tilted 45-degree face seats onto Z = 0 with outward normal -> (0, 0, -1).
     let cases: &[([i64; 3], [f64; 3])] = &[
@@ -39,7 +44,9 @@ fn align_face_seats_cardinal_tilted_and_source_framed_faces_on_z_zero() {
         ([2_500_000, 1_000_000, 500_000], [0.0, 1.0, 1.0]),
     ];
     for &(pt, normal) in cases {
-        let result = session.execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":pt[0],"y_nm":pt[1],"z_nm":pt[2]},"normal":normal})).unwrap();
+        let result = session
+            .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":pt[0],"y_nm":pt[1],"z_nm":pt[2]},"normal":normal,"dry_run":true}))
+            .unwrap();
         let alignment = parse_alignment(&result).unwrap();
         alignment.validate().unwrap();
         let tf = alignment.to_transform();
@@ -50,12 +57,25 @@ fn align_face_seats_cardinal_tilted_and_source_framed_faces_on_z_zero() {
         assert!(result["normal_error_mdeg"].as_u64().unwrap() <= 2);
     }
 
+    // `face: "model_min_z"` and `face: {"pick": [0, 0, 1]}` with explicit `model_bounds`.
+    let bounds = json!({"min_nm":{"x_nm":-1_000_000,"y_nm":-1_000_000,"z_nm":300_000},"max_nm":{"x_nm":1_000_000,"y_nm":1_000_000,"z_nm":1_800_000}});
+    let min_z = session.execute(ALIGN_FACE, &json!({"face":"model_min_z","model_bounds":bounds,"dry_run":true})).unwrap();
+    assert_eq!(min_z["seated_z_nm"], 0);
+    assert_eq!(parse_alignment(&min_z).unwrap().offset, Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -300_000 }));
+    let pick_top = session.execute(ALIGN_FACE, &json!({"face":{"pick":[0.0,0.0,1.0]},"model_bounds":bounds,"dry_run":true})).unwrap();
+    assert_eq!(pick_top["seated_z_nm"], 0);
+    assert_eq!(pick_top["normal_error_mdeg"], 0);
+
     // Y-up + origin_offset source frame: a file face at (0, 0.8, 0) with file normal (0, -1, 0)
     // becomes model point (0, 0, 0.45) with model normal (0, 0, -1) after F = T(0, 0, -0.35) * Rx(+90°).
     // Seating it onto Z = 0 needs offset.z = -450_000 nm and zero rotation.
     let sf = json!({"up_axis":"y","origin_offset":{"x_nm":0,"y_nm":0,"z_nm":-350_000}});
-    let result =
-        session.execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":800_000,"z_nm":0},"normal":[0.0,-1.0,0.0],"source_frame":sf})).unwrap();
+    let result = session
+        .execute(
+            ALIGN_FACE,
+            &json!({"point_nm":{"x_nm":0,"y_nm":800_000,"z_nm":0},"normal":[0.0,-1.0,0.0],"source_frame":sf,"dry_run":true}),
+        )
+        .unwrap();
     let alignment = parse_alignment(&result).unwrap();
     assert_eq!(alignment.rotation_mdeg, None);
     assert_eq!(alignment.offset, Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -450_000 }));
@@ -71,12 +91,17 @@ fn align_face_rejects_degenerate_normal_and_out_of_range_offset_and_supports_tar
     let mut session = Session::default();
 
     // Zero normal refused.
-    let zero = session.execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":0},"normal":[0.0,0.0,0.0]})).unwrap_err();
+    let zero = session
+        .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":0},"normal":[0.0,0.0,0.0],"dry_run":true}))
+        .unwrap_err();
     assert_eq!(zero.code(), crate::error_codes::ErrorCode::InvalidParams);
 
     // Resulting offset exceeding ±100 mm refused.
     let overflow = session
-        .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":-80_000_000},"normal":[0.0,0.0,-1.0],"target_z_nm":80_000_000}))
+        .execute(
+            ALIGN_FACE,
+            &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":-80_000_000},"normal":[0.0,0.0,-1.0],"target_z_nm":80_000_000,"dry_run":true}),
+        )
         .unwrap_err();
     assert_eq!(overflow.code(), crate::error_codes::ErrorCode::InvalidParams);
 
@@ -88,7 +113,8 @@ fn align_face_rejects_degenerate_normal_and_out_of_range_offset_and_supports_tar
                 "point_nm": {"x_nm": 2_000_000, "y_nm": 1_000_000, "z_nm": 500_000},
                 "normal": [0.0, 0.0, -1.0],
                 "target_point_nm": {"x_nm": 5_000_000, "y_nm": -3_000_000, "z_nm": 250_000},
-                "in_plane_rotation_mdeg": 90_000
+                "in_plane_rotation_mdeg": 90_000,
+                "dry_run": true
             }),
         )
         .unwrap();
@@ -110,7 +136,8 @@ fn align_two_points_registers_pins_to_pads_for_quarter_arbitrary_and_source_fram
             ALIGN_TWO_POINTS,
             &json!({
                 "model_points": [{"x_nm": -1_000_000, "y_nm": 0, "z_nm": 200_000}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 200_000}],
-                "target_points": [{"x_nm": 500_000, "y_nm": -1_000_000, "z_nm": 0}, {"x_nm": 500_000, "y_nm": 1_000_000, "z_nm": 0}]
+                "target_points": [{"x_nm": 500_000, "y_nm": -1_000_000, "z_nm": 0}, {"x_nm": 500_000, "y_nm": 1_000_000, "z_nm": 0}],
+                "dry_run": true
             }),
         )
         .unwrap();
@@ -130,7 +157,8 @@ fn align_two_points_registers_pins_to_pads_for_quarter_arbitrary_and_source_fram
             ALIGN_TWO_POINTS,
             &json!({
                 "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 2_540_000, "y_nm": 0, "z_nm": 0}],
-                "target_points": [{"x_nm": 1_000_000, "y_nm": -500_000, "z_nm": 0}, {"x_nm": 1_000_000 + dx, "y_nm": -500_000 + dy, "z_nm": 0}]
+                "target_points": [{"x_nm": 1_000_000, "y_nm": -500_000, "z_nm": 0}, {"x_nm": 1_000_000 + dx, "y_nm": -500_000 + dy, "z_nm": 0}],
+                "dry_run": true
             }),
         )
         .unwrap();
@@ -147,7 +175,8 @@ fn align_two_points_registers_pins_to_pads_for_quarter_arbitrary_and_source_fram
             &json!({
                 "model_points": [{"x_nm": 0, "y_nm": 500_000, "z_nm": 0}, {"x_nm": 0, "y_nm": 500_000, "z_nm": -2_000_000}],
                 "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 2_000_000, "y_nm": 0, "z_nm": 0}],
-                "source_frame": sf
+                "source_frame": sf,
+                "dry_run": true
             }),
         )
         .unwrap();
@@ -159,18 +188,34 @@ fn align_two_points_registers_pins_to_pads_for_quarter_arbitrary_and_source_fram
     assert_eq!(with_sf["max_residual_nm"], 0);
 }
 
-/// Acceptance test 4: `model.align_two_points` splits pitch mismatch symmetrically under `midpoint`,
+/// Acceptance test 4: `model.align_two_points` refuses span mismatch beyond `tolerance_nm`
+/// (default 0.05 mm), splits pitch mismatch symmetrically under `midpoint` when within tolerance,
 /// pins point 1 to 0 nm under `first`, and refuses coincident model or target points.
 #[test]
-fn align_two_points_handles_pitch_mismatch_anchors_and_rejects_coincident_points() {
+fn align_two_points_handles_pitch_mismatch_tolerance_anchors_and_rejects_coincident_points() {
     let mut session = Session::default();
 
-    // Model pitch = 2.00 mm, target pitch = 2.10 mm (100_000 nm mismatch).
+    // Model pitch = 2.00 mm, target pitch = 2.10 mm (100_000 nm mismatch > default 50_000 nm tolerance).
+    let refused = session
+        .execute(
+            ALIGN_TWO_POINTS,
+            &json!({
+                "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 2_000_000, "y_nm": 0, "z_nm": 0}],
+                "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 2_100_000, "y_nm": 0, "z_nm": 0}],
+                "dry_run": true
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(refused.code(), crate::error_codes::ErrorCode::InvalidParams);
+
+    // Explicit tolerance_nm = 100_000 allows the mismatch and splits residuals per `anchor`.
     let base_params = |anchor: &str| {
         json!({
             "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 2_000_000, "y_nm": 0, "z_nm": 0}],
             "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 2_100_000, "y_nm": 0, "z_nm": 0}],
-            "anchor": anchor
+            "tolerance_nm": 100_000,
+            "anchor": anchor,
+            "dry_run": true
         })
     };
 
@@ -190,7 +235,8 @@ fn align_two_points_handles_pitch_mismatch_anchors_and_rejects_coincident_points
             ALIGN_TWO_POINTS,
             &json!({
                 "model_points": [{"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
-                "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 2_000_000, "y_nm": 0, "z_nm": 0}]
+                "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 2_000_000, "y_nm": 0, "z_nm": 0}],
+                "dry_run": true
             }),
         )
         .unwrap_err();
@@ -202,7 +248,8 @@ fn align_two_points_handles_pitch_mismatch_anchors_and_rejects_coincident_points
             ALIGN_TWO_POINTS,
             &json!({
                 "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 2_000_000, "y_nm": 0, "z_nm": 0}],
-                "target_points": [{"x_nm": 5_000_000, "y_nm": 5_000_000, "z_nm": 0}, {"x_nm": 5_000_000, "y_nm": 5_000_000, "z_nm": 0}]
+                "target_points": [{"x_nm": 5_000_000, "y_nm": 5_000_000, "z_nm": 0}, {"x_nm": 5_000_000, "y_nm": 5_000_000, "z_nm": 0}],
+                "dry_run": true
             }),
         )
         .unwrap_err();
@@ -210,14 +257,14 @@ fn align_two_points_handles_pitch_mismatch_anchors_and_rejects_coincident_points
 }
 
 /// Acceptance test 5: `model.align_auto` centers, seats onto Z = 0, selects the best 90° aspect
-/// and pin-1 orientation from both explicit bounds and real STEP geometry on a placed footprint,
-/// and is idempotent on already-aligned bounds.
+/// and pin-1 orientation from both explicit bounds and real STEP geometry, and is idempotent on
+/// already-aligned bounds.
 #[test]
 fn align_auto_centers_seats_and_orients_from_step_geometry_and_explicit_bounds_with_pin1() {
     let mut session = Session::default();
 
     // Case A: Explicit bounds — 2x6 mm body (long along Y) on a 6x2 mm footprint (long along X),
-    // lifted 0.4 mm off Z = 0, with pin 1 at (0, +2.5, 0) targeting (-2.5, 0) -> requires +90° Z.
+    // lifted 0.4 mm off Z = 0, with pin 1 at (1, +2.5, 0.4) targeting (-2.5, 0) -> requires +90° Z.
     let auto = session
         .execute(
             ALIGN_AUTO,
@@ -225,7 +272,8 @@ fn align_auto_centers_seats_and_orients_from_step_geometry_and_explicit_bounds_w
                 "model_bounds": {"min_nm": {"x_nm": 0, "y_nm": -3_000_000, "z_nm": 400_000}, "max_nm": {"x_nm": 2_000_000, "y_nm": 3_000_000, "z_nm": 1_900_000}},
                 "footprint_bounds": {"min_x_nm": -3_000_000, "max_x_nm": 3_000_000, "min_y_nm": -1_000_000, "max_y_nm": 1_000_000},
                 "model_pin1_nm": {"x_nm": 1_000_000, "y_nm": 2_500_000, "z_nm": 400_000},
-                "footprint_pin1_nm": {"x_nm": -2_500_000, "y_nm": 0}
+                "footprint_pin1_nm": {"x_nm": -2_500_000, "y_nm": 0},
+                "dry_run": true
             }),
         )
         .unwrap();
@@ -242,7 +290,8 @@ fn align_auto_centers_seats_and_orients_from_step_geometry_and_explicit_bounds_w
             ALIGN_AUTO,
             &json!({
                 "model_bounds": auto["model_bounds_nm"],
-                "footprint_bounds": {"min_x_nm": -3_000_000, "max_x_nm": 3_000_000, "min_y_nm": -1_000_000, "max_y_nm": 1_000_000}
+                "footprint_bounds": {"min_x_nm": -3_000_000, "max_x_nm": 3_000_000, "min_y_nm": -1_000_000, "max_y_nm": 1_000_000},
+                "dry_run": true
             }),
         )
         .unwrap();
@@ -281,7 +330,8 @@ fn align_auto_centers_seats_and_orients_from_step_geometry_and_explicit_bounds_w
                 ALIGN_AUTO,
                 &json!({
                     "model": {"library": "align-demo", "id": "chip-yup", "revision": 1},
-                    "footprint_bounds": {"min_x_nm": -1_500_000, "max_x_nm": 1_500_000, "min_y_nm": -500_000, "max_y_nm": 500_000}
+                    "footprint_bounds": {"min_x_nm": -1_500_000, "max_x_nm": 1_500_000, "min_y_nm": -500_000, "max_y_nm": 500_000},
+                    "dry_run": true
                 }),
             )
             .unwrap();
@@ -293,44 +343,54 @@ fn align_auto_centers_seats_and_orients_from_step_geometry_and_explicit_bounds_w
 }
 
 /// Acceptance test 6: all three `model.align_*` commands are discoverable in the shared catalog,
-/// admitted in ReadOnly sessions without mutating project state or revision, and their returned
+/// refused in ReadOnly sessions with `OutOfScope` (even on `dry_run: true`), and their returned
 /// alignments compose cleanly with `composed_model_pose()` / `component_pose()`.
 #[test]
-fn align_helpers_are_read_only_discoverable_and_compose_with_component_pose() {
+fn align_helpers_are_authoring_scoped_discoverable_and_compose_with_component_pose() {
     for id in [ALIGN_FACE, ALIGN_TWO_POINTS, ALIGN_AUTO] {
         assert!(crate::command(id).is_some(), "{id} missing from CATALOG");
-        assert!(crate::is_read_command(id), "{id} must be admitted in ReadOnly scope");
+        assert!(!crate::is_read_command(id), "{id} must be an authoring command (refused in ReadOnly)");
         assert!(!crate::headless_only(id), "{id} should work in both live and headless hosts");
     }
 
     let mut ro = Session::with_scope(SessionScope::ReadOnly);
     let rev_before = ro.revision();
+    for (id, params) in [
+        (ALIGN_FACE, json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":500_000},"normal":[0.0,0.0,-1.0],"dry_run":true})),
+        (
+            ALIGN_TWO_POINTS,
+            json!({
+                "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
+                "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 0, "y_nm": 1_000_000, "z_nm": 0}],
+                "dry_run": true
+            }),
+        ),
+        (
+            ALIGN_AUTO,
+            json!({
+                "model_bounds": {"min_nm": {"x_nm": -500_000, "y_nm": -500_000, "z_nm": 0}, "max_nm": {"x_nm": 500_000, "y_nm": 500_000, "z_nm": 1_000_000}},
+                "footprint_bounds": {"min_x_nm": -500_000, "max_x_nm": 500_000, "min_y_nm": -500_000, "max_y_nm": 500_000},
+                "dry_run": true
+            }),
+        ),
+    ] {
+        assert_eq!(ro.execute(id, &params).unwrap_err().code(), crate::error_codes::ErrorCode::OutOfScope, "{id}");
+    }
+    assert_eq!(ro.revision(), rev_before);
 
-    let face = ro
-        .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":500_000},"normal":[0.0,0.0,-1.0],"in_plane_rotation_mdeg":90_000}))
-        .unwrap();
-    let two = ro
+    let mut writable = Session::default();
+    let w_rev = writable.revision();
+    let two = writable
         .execute(
             ALIGN_TWO_POINTS,
             &json!({
                 "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
-                "target_points": [{"x_nm": 1_000_000, "y_nm": 2_000_000, "z_nm": 500_000}, {"x_nm": 1_000_000, "y_nm": 3_000_000, "z_nm": 500_000}]
+                "target_points": [{"x_nm": 1_000_000, "y_nm": 2_000_000, "z_nm": 500_000}, {"x_nm": 1_000_000, "y_nm": 3_000_000, "z_nm": 500_000}],
+                "dry_run": true
             }),
         )
         .unwrap();
-    let auto = ro
-        .execute(
-            ALIGN_AUTO,
-            &json!({
-                "model_bounds": {"min_nm": {"x_nm": -500_000, "y_nm": -500_000, "z_nm": 0}, "max_nm": {"x_nm": 500_000, "y_nm": 500_000, "z_nm": 1_000_000}},
-                "footprint_bounds": {"min_x_nm": -500_000, "max_x_nm": 500_000, "min_y_nm": -500_000, "max_y_nm": 500_000}
-            }),
-        )
-        .unwrap();
-
-    assert_eq!(ro.revision(), rev_before, "alignment helpers must never mutate revision");
-    assert!(face["alignment"].is_object());
-    assert!(auto["alignment"].is_null());
+    assert_eq!(writable.revision(), w_rev, "dry_run must never mutate revision");
 
     // The two-point result produces offset (1, 2, 0.5) mm + 90° Z, matching the Scope 114 fixture
     // when composed into a bottom-side placement at (10, 10) mm rotated 180°!
