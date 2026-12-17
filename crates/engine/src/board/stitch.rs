@@ -66,7 +66,7 @@ impl Session {
         }
         let mut next = project.clone();
         std::sync::Arc::make_mut(&mut next.board).vias.retain(|via| via.stitch_group != Some(group));
-        if project.board.arcs.is_empty() { self.change(next) } else { self.change_preserving_arcs(next) }
+        self.change(next)
     }
 }
 

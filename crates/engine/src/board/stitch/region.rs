@@ -14,7 +14,7 @@ use crate::{
     CommandError, Project, Session,
     board::{
         fill::{ZoneFill, diagnostics_for_fill_incremental},
-        track::Via,
+        track::{Via, preparation::CopperEditJob},
         view::BoardTarget,
         work::yield_unit,
     },
@@ -85,9 +85,9 @@ fn boundary_edge_distance(x: f64, y: f64, edge: Edge, end_nm: [f64; 2]) -> f64 {
     }
 }
 
-/// True when the closed disk `(at, radius_nm)` lies wholly inside one retained island.
-fn island_covers_disk(island: &PreparedIsland<'_>, at: Point, radius_nm: i64) -> Result<bool, CommandError> {
-    let (x, y, r) = (at.x_nm as f64, at.y_nm as f64, radius_nm as f64);
+/// True when the closed disk centered at `at` with `diameter_nm` lies wholly inside one retained island.
+fn island_covers_disk(island: &PreparedIsland<'_>, at: Point, diameter_nm: i64) -> Result<bool, CommandError> {
+    let (x, y, r) = (at.x_nm as f64, at.y_nm as f64, diameter_nm as f64 / 2.0);
     let [min_x, min_y, max_x, max_y] = island.bounds;
     if x - r < min_x - 1.0 || x + r > max_x + 1.0 || y - r < min_y - 1.0 || y + r > max_y + 1.0 {
         return Ok(false);
@@ -109,24 +109,24 @@ fn island_covers_disk(island: &PreparedIsland<'_>, at: Point, radius_nm: i64) ->
         return Ok(true);
     }
     // Free-form curve fallback: test the exact planar difference.
-    let disk = Regions::circle([at.x_nm, at.y_nm], radius_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+    let disk = Regions::circle([at.x_nm, at.y_nm], diameter_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
     let outside = disk.boolean(island.region, Operation::Difference).map_err(|e| CommandError::Unavailable(e.to_string()))?;
     Ok(outside.is_empty())
 }
 
 /// True when the whole via disk lies inside some retained filled island of `zone`.
-fn zone_covers_disk(zone: &PreparedZone<'_>, at: Point, radius_nm: i64) -> Result<bool, CommandError> {
+fn zone_covers_disk(zone: &PreparedZone<'_>, at: Point, diameter_nm: i64) -> Result<bool, CommandError> {
     for island in &zone.islands {
-        if island_covers_disk(island, at, radius_nm)? {
+        if island_covers_disk(island, at, diameter_nm)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Grid sites whose disk of `radius_nm` lies inside every zone's retained filled copper,
+/// Grid sites whose disk of `diameter_nm` lies inside every zone's retained filled copper,
 /// row by row from the lower-left corner of the zones' common filled bounding box.
-async fn overlap_sites(zones: &[&ZoneFill], pitch_nm: i64, radius_nm: i64, canceled: &AtomicBool) -> Result<Vec<Point>, CommandError> {
+async fn overlap_sites(zones: &[&ZoneFill], pitch_nm: i64, diameter_nm: i64, canceled: &AtomicBool) -> Result<Vec<Point>, CommandError> {
     let mut prepared = Vec::with_capacity(zones.len());
     for zone in zones {
         if zone.islands.is_empty() {
@@ -158,6 +158,7 @@ async fn overlap_sites(zones: &[&ZoneFill], pitch_nm: i64, radius_nm: i64, cance
     if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
         return Ok(Vec::new());
     }
+    let radius_nm = diameter_nm / 2 + diameter_nm % 2;
     let (x0, y0) = ((min_x.ceil() as i64).saturating_add(radius_nm), (min_y.ceil() as i64).saturating_add(radius_nm));
     let (x1, y1) = ((max_x.floor() as i64).saturating_sub(radius_nm), (max_y.floor() as i64).saturating_sub(radius_nm));
     if x1 < x0 || y1 < y0 {
@@ -175,7 +176,7 @@ async fn overlap_sites(zones: &[&ZoneFill], pitch_nm: i64, radius_nm: i64, cance
             let at = Point { x_nm: x0 + column * pitch_nm, y_nm: y0 + row * pitch_nm };
             let mut inside_all = true;
             for zone in &prepared {
-                if !zone_covers_disk(zone, at, radius_nm)? {
+                if !zone_covers_disk(zone, at, diameter_nm)? {
                     inside_all = false;
                     break;
                 }
@@ -192,12 +193,17 @@ async fn overlap_sites(zones: &[&ZoneFill], pitch_nm: i64, radius_nm: i64, cance
 }
 
 impl Session {
+    fn synchronous_stitch_job(&self, params: &Value) -> Result<CopperEditJob, CommandError> {
+        // Synchronous dispatch cannot service a browser worker, even when compiled for the web.
+        Ok(self.prepare_copper_edit(STITCH_ZONES, params)?.with_browser_fill(false))
+    }
+
     /// Place stitching vias in the overlap of the addressed same-net zones in one undo step,
     /// or report them without editing when `dry_run` is true. Sites whose via would take part
     /// in any design-check finding are skipped with the finding's rule. A request that places
     /// nothing leaves the revision and history alone.
     pub(crate) fn stitch_zones(&mut self, params: &Value) -> Result<Value, CommandError> {
-        let mut job = self.prepare_copper_edit(STITCH_ZONES, params)?;
+        let mut job = self.synchronous_stitch_job(params)?;
         while !job.step(128) {}
         let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Stitch planning returned no candidate".into()))?;
         self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Stitch planning returned no report".into()))
@@ -228,7 +234,7 @@ pub(super) async fn prepare(
     if zones.iter().any(|zone| zone.net != net) {
         return Err(CommandError::InvalidParams("stitched zones must share one net".into()));
     }
-    if zones.iter().map(|zone| zone.layer).collect::<BTreeSet<_>>().len() < 2 {
+    if zones.iter().flat_map(|zone| zone.layers.iter().copied()).collect::<BTreeSet<_>>().len() < 2 {
         return Err(CommandError::InvalidParams("stitched zones must lie on at least two copper layers".into()));
     }
     let address = NetAddress { project: project.id, scope: project.net_scope(), net };
@@ -277,18 +283,18 @@ pub(super) async fn prepare(
         }
     };
 
-    let zone_fills = unique
-        .iter()
-        .map(|id| {
-            baseline_fill
-                .zones
-                .iter()
-                .find(|zone| zone.id == *id)
-                .ok_or_else(|| CommandError::Unavailable(format!("cannot verify stitching vias: zone fill is unavailable for zone {id}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut zone_fills = Vec::new();
+    for zone in &zones {
+        for &layer in &zone.layers {
+            let filled =
+                baseline_fill.zones.iter().find(|entry| entry.id == zone.id && entry.layer == layer).ok_or_else(|| {
+                    CommandError::Unavailable(format!("cannot verify stitching vias: zone fill is unavailable for zone {}", zone.id))
+                })?;
+            zone_fills.push(filled);
+        }
+    }
 
-    let sites = overlap_sites(&zone_fills, pitch_nm, diameter_nm / 2 + diameter_nm % 2, &canceled).await?;
+    let sites = overlap_sites(&zone_fills, pitch_nm, diameter_nm, &canceled).await?;
     let occupied: BTreeSet<_> = project.board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
     let free: Vec<_> = sites.iter().copied().filter(|at| !occupied.contains(&(at.x_nm, at.y_nm))).collect();
     if project.board.vias.len() + free.len() > super::super::track::MAX_VIAS {

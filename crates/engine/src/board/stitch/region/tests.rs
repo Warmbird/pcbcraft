@@ -3,7 +3,6 @@ use crate::board::{
     drc::Kind,
     fill::{Island, worker},
     setup::LayerPurpose,
-    stitch::verify::Planner,
     track::tests::{copper_layers, routed_fixture, view},
     zones::{ADD_ZONE, Options},
 };
@@ -72,7 +71,7 @@ fn four_layer_fixture() -> (Session, [Uuid; 2], Vec<Uuid>, Value) {
     s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
     let layers = view(&s).layers();
     let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    let copper: Vec<_> = view(&s).setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    let copper: Vec<_> = view(&s).setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
     assert_eq!(copper.len(), 4);
     s.apply(crate::ADD_DRAWING, &json!({"layer":outline,"points":rectangle(-5, -5, 25, 35),"closed":true,"expected_revision":s.revision()})).unwrap();
     let fps: Vec<_> = view(&s).footprints().map(|fp| fp.id.clone()).collect();
@@ -381,7 +380,7 @@ fn unsuitable_requests_are_refused() {
     assert_eq!(s.project().unwrap().via_net_state(address), "retired");
     refused(&mut s, [front_other, back_other], json!({}), "invalid_params", "is not active");
 
-    let layer = view(&s).zones().iter().find(|zone| zone.id == zones[1]).unwrap().layer;
+    let layer = view(&s).zones().iter().find(|zone| zone.id == zones[1]).unwrap().layers[0];
     s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zones[0],"layer":layer,"expected_revision":s.revision()})).unwrap();
     refused(&mut s, zones, json!({}), "invalid_params", "at least two copper layers");
 }
@@ -474,7 +473,7 @@ fn prepared_stitch_is_private_and_bound_to_its_opening() {
     assert!(matches!(read_only.execute(STITCH_ZONES, &ro_params), Err(CommandError::OutOfScope { .. })));
     assert!(matches!(read_only.prepare_copper_edit(STITCH_ZONES, &ro_params), Err(CommandError::OutOfScope { .. })));
 
-    let mut job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap();
+    let mut job = s.synchronous_stitch_job(&params).unwrap();
     assert!(!job.step(1));
     assert!(Arc::ptr_eq(&source, &s.snapshot().unwrap()));
     while !job.step(16) {}
@@ -499,7 +498,11 @@ fn full_stitch_path_steps_incrementally_reports_progress_and_cancels() {
     let params =
         json!({"zones":zones,"board":view(&s).target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(9)});
 
-    let mut job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap();
+    let job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap();
+    assert_eq!(job.uses_browser_fill(), cfg!(all(target_arch = "wasm32", target_os = "unknown")));
+    // The synchronous driver must finish without servicing any worker, including on the web.
+    let mut job = s.synchronous_stitch_job(&params).unwrap();
+    assert!(!job.uses_browser_fill());
     assert_eq!(job.progress().stage, "Planning zone stitching");
     let mut steps = 0usize;
     let mut max_completed = 0usize;
@@ -530,27 +533,27 @@ fn full_stitch_path_steps_incrementally_reports_progress_and_cancels() {
 #[test]
 fn browser_worker_isolation_matches_native_stitching() {
     let (mut s, zones, _) = two_zone_fixture();
-    let snapshot = s.snapshot().unwrap();
-    let target = view(&s).target;
     let params =
-        Arc::new(json!({"zones":zones,"board":target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(11)}));
-    let mut planner = Planner::with_browser_isolation(snapshot, target, params, Arc::new(AtomicBool::new(false)), true);
+        json!({"zones":zones,"board":view(&s).target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(11)});
+    let mut job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap().with_browser_fill(true);
+    assert!(job.uses_browser_fill());
     let mut worker_round_trips = 0usize;
-    let prepared = loop {
-        if let Some(done) = planner.step(16) {
-            break done.unwrap();
-        }
-        if let Some(request) = planner.browser_fill_request() {
-            let payload = request.unwrap();
-            let response = worker::execute(&payload);
-            planner.accept_browser_fill(&response).unwrap();
+    let mut steps = 0;
+    while !job.step(16) {
+        steps += 1;
+        assert!(steps < 100_000);
+        if let Some(request) = job.browser_fill_request() {
+            let response = worker::execute(&request.unwrap());
+            job.accept_browser_fill(&response).unwrap();
             worker_round_trips += 1;
         }
-    };
+    }
+    let prepared = job.take_result().unwrap().unwrap();
     assert!(worker_round_trips >= 2, "expected baseline + candidate isolated fill workers, got {worker_round_trips}");
-    let native = stitch(&mut s, zones, json!({"group":Uuid::from_u128(11)})).unwrap();
-    assert_eq!(prepared.1["stitching"]["placed"], native["stitching"]["placed"]);
-    assert_eq!(prepared.1["stitching"]["skipped"], native["stitching"]["skipped"]);
+    let native = stitch(&mut s, zones, json!({"group":Uuid::from_u128(11),"dry_run":true})).unwrap();
+    let report = s.commit_copper_edit_with_report(prepared).unwrap().1.unwrap();
+    assert_eq!(report["stitching"]["placed"], native["stitching"]["placed"]);
+    assert_eq!(report["stitching"]["skipped"], native["stitching"]["skipped"]);
 }
 
 /// The overlap grid keeps the whole via disk inside every filled zone island, including around holes.
@@ -573,7 +576,7 @@ fn overlap_sites_keep_the_disk_inside_every_filled_zone() {
     };
     let collect = |zones: &[&ZoneFill]| {
         let canceled = AtomicBool::new(false);
-        let mut work = std::pin::pin!(overlap_sites(zones, 1_000_000, 300_000, &canceled));
+        let mut work = std::pin::pin!(overlap_sites(zones, 1_000_000, 600_000, &canceled));
         let mut cx = Context::from_waker(Waker::noop());
         loop {
             if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
@@ -588,12 +591,35 @@ fn overlap_sites_keep_the_disk_inside_every_filled_zone() {
     assert!(sites.iter().all(|p| (5_300_000..=9_700_000).contains(&p.x_nm) && (300_000..=9_700_000).contains(&p.y_nm)));
     assert!(collect(&[&a, &filled(rectangle(11, 0, 15, 10), None)]).is_empty());
 
-    // A circular cutout around (7_300_000, 5_300_000) of radius 500_000 excludes that site.
-    let cutout = Regions::circle([7_300_000, 5_300_000], 500_000).unwrap();
+    // A circular cutout around (7_300_000, 5_300_000) of diameter 1_600_000 (radius 800_000)
+    // excludes both the center site inside the hole and its four cardinal neighbors 1_000_000 nm
+    // away, whose centers lie in copper (200_000 nm from the cutout edge) while their 600_000 nm
+    // via disks (radius 300_000 nm) clip the cutout.
+    let cutout = Regions::circle([7_300_000, 5_300_000], 1_600_000).unwrap();
     let b_with_hole = filled(rectangle(5, 0, 15, 10), Some(cutout));
+    let hole_region = &b_with_hole.islands[0].region;
+    let clipping_neighbors = [
+        Point { x_nm: 6_300_000, y_nm: 5_300_000 },
+        Point { x_nm: 8_300_000, y_nm: 5_300_000 },
+        Point { x_nm: 7_300_000, y_nm: 4_300_000 },
+        Point { x_nm: 7_300_000, y_nm: 6_300_000 },
+    ];
     let filtered = collect(&[&a, &b_with_hole]);
-    assert!(filtered.len() < sites.len());
+    assert_eq!(filtered.len(), sites.len() - 5);
     assert!(!filtered.contains(&Point { x_nm: 7_300_000, y_nm: 5_300_000 }));
+    for site in clipping_neighbors {
+        assert_eq!(hole_region.contains([site.x_nm, site.y_nm]).unwrap(), Some(true));
+        assert!(!filtered.contains(&site));
+    }
+    let clear_diagonal = Point { x_nm: 6_300_000, y_nm: 4_300_000 };
+    assert!(filtered.contains(&clear_diagonal));
+
+    // Exercise the free-form curve fallback (`boundaries: None`) directly: a site 200_000 nm from
+    // the cutout edge would pass a half-radius (150_000 nm) disk check, so rejecting it verifies
+    // the full 600_000 nm diameter (300_000 nm radius) via disk is tested.
+    let fallback_island = PreparedIsland { region: hole_region, bounds: hole_region.bounds_nm().unwrap(), boundaries: None };
+    assert!(!island_covers_disk(&fallback_island, clipping_neighbors[0], 600_000).unwrap());
+    assert!(island_covers_disk(&fallback_island, clear_diagonal, 600_000).unwrap());
 }
 
 /// `pcb.stitch_zones` publishes non-nil UUID schemas for both `group` and `zones[]`, matching

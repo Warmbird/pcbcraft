@@ -393,11 +393,6 @@ pub(crate) struct Planner {
 }
 
 impl Planner {
-    /// Construct a zone-stitching planner with platform-default browser isolation.
-    pub(crate) fn new_zone_stitch(project: Arc<Project>, target: BoardTarget, params: Arc<Value>, canceled: Arc<AtomicBool>) -> Self {
-        Self::with_browser_isolation(project, target, params, canceled, cfg!(target_arch = "wasm32"))
-    }
-
     /// Construct a zone-stitching planner with explicit browser-worker isolation.
     pub(crate) fn with_browser_isolation(
         project: Arc<Project>,
@@ -415,11 +410,6 @@ impl Planner {
             canceled,
             browser,
         }
-    }
-
-    /// Construct a via-fencing planner with platform-default browser isolation.
-    pub(crate) fn new_fence_route(project: Arc<Project>, target: BoardTarget, params: Arc<Value>, canceled: Arc<AtomicBool>) -> Self {
-        Self::fence_route_with_browser_isolation(project, target, params, canceled, cfg!(target_arch = "wasm32"))
     }
 
     /// Construct a via-fencing planner with explicit browser-worker isolation.

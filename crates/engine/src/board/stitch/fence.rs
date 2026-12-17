@@ -120,7 +120,7 @@ impl Session {
     /// Place a via fence along a routed track chain or differential pair in one undo step,
     /// or report the planned sites without editing when `dry_run` is true.
     pub(crate) fn fence_route(&mut self, params: &Value) -> Result<Value, CommandError> {
-        let mut job = self.prepare_copper_edit(FENCE_ROUTE, params)?;
+        let mut job = self.prepare_copper_edit(FENCE_ROUTE, params)?.with_browser_fill(false);
         while !job.step(128) {}
         let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Fence planning returned no candidate".into()))?;
         self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Fence planning returned no report".into()))
@@ -173,7 +173,7 @@ pub(super) async fn prepare(
 
     // Resolve routed copper net identities once (handles both straight tracks and circular arcs).
     let presentation = view.copper_presentation(false).map_err(CommandError::Unavailable)?;
-    let net_ids = persistent_net_ids(&working_arc, &presentation);
+    let net_ids = persistent_net_ids(&working_arc, presentation.accepted_intent.as_ref());
     let shield_member = match &presentation.accepted_intent {
         Some(intent) => intent.ids.get(&shield_address.net).copied(),
         None => working_arc.accepted_net_memberships().ids.get(&shield_address.net).copied(),
