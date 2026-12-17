@@ -39,7 +39,7 @@ UUID. Copy and Cut relocation preserve locks
 under the same scope and authority checks. Earlier envelopes refuse locks instead
 of dropping them. See [clipboard](../schematic/clipboard.md).
 Hierarchical fragments whose copied child sheets have saved annotation ranges
-use `pcbcraft-clipboard/16`, with `pcbcraft-sheet/18` for ranged child sheets.
+use `pcbcraft-clipboard/16`, with `pcbcraft-sheet/21` for ranged child sheets.
 The root never carries ranges. A duplicated descendant keeps its local ranges;
 relocation keeps the actual sheet’s current ranges. Format 16 also supports the
 features of earlier schematic envelopes; those envelopes refuse saved ranges.

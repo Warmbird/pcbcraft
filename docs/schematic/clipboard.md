@@ -153,7 +153,7 @@ omitted or null root selects flat scope like version 1. The same size,
 identity, ownership and revision checks apply.
 
 A hierarchical fragment uses `pcbcraft-clipboard/16` only when a copied child
-sheet carries saved annotation ranges (`pcbcraft-sheet/18`). The root uses the
+sheet carries saved annotation ranges (`pcbcraft-sheet/21`). The root uses the
 destination’s rules; ranged child sheets keep their own rules. Format 16
 can also carry locks, pinned holes and supply ranges. Earlier envelopes refuse
 saved ranges rather than dropping them.

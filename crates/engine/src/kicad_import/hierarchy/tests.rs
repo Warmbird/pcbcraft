@@ -132,7 +132,7 @@ fn native_sheet_interface_keeps_pins_at_source_coordinates_after_reopen() {
     // The ranges envelope must retain explicit child-interface positions when both are used.
     let mut ranged_docs = docs.clone();
     let mut ranged = document.clone();
-    ranged["format"] = serde_json::json!("pcbcraft-sheet/18");
+    ranged["format"] = serde_json::json!("pcbcraft-sheet/21");
     ranged["annotation_ranges"] = serde_json::json!([{"prefix":"R","start":100,"end":199}]);
     ranged_docs.insert(path.clone(), serde_json::to_vec(&ranged).unwrap());
     let ranged_project = crate::persistence::decode_documents(&ranged_docs).unwrap();
