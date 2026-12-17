@@ -719,7 +719,7 @@ fn scaled_labeled_project(sheets: usize, tiles_per_sheet: usize, with_wires_and_
                 .map(|(k, at)| {
                     high += 1;
                     let name = if distinct_nets { format!("S{sheet_idx}N{k}") } else { "NETSIG".to_owned() };
-                    Label { id: high, name, style: Style::Local, at, rotation: 0, text: None }
+                    Label { id: high, name, style: Style::Local, shape: None, at, rotation: 0, text: None }
                 })
                 .collect();
             labels_per_sheet.push(labels);

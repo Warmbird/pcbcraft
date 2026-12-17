@@ -1,7 +1,7 @@
 //! Named electrical anchors and shared revision-checked editing commands.
 use crate::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Place a local, global or bus text label.
 pub const ADD: &str = "schematic.place_net_label";
@@ -284,7 +284,6 @@ impl Project {
             .flat_map(|symbol| symbol.terminals().into_iter().map(WireEndpoint::Terminal).zip(symbol.pins()))
             .chain(self.hierarchy_endpoints())
     }
-
 }
 
 /// One coordinate-aligned set of closed wire intervals, sorted by start with prefix max ends
