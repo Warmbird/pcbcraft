@@ -10,12 +10,12 @@ and inspects them from schematic and PCB views.
 
 ## Authored definitions
 
-The dimensional catalog has `format: "pcbcraft-net-classes/1"` and a `definitions` array.
-A definition may also carry optional [authored electrical intent](electrical-intent.md),
-which remains separate from `rules` and does not change the catalog format, and
-optional [thermal settings](#class-thermal-settings), which select
-`pcbcraft-net-classes/2`. Class-to-class clearance entries select `pcbcraft-net-classes/6`
-with or without thermal settings.
+The catalog has a `format` and a `definitions` array. It uses
+`pcbcraft-net-classes/6` when a class-to-class clearance entry exists.
+Otherwise it uses `pcbcraft-net-classes/2` with [thermal settings](#class-thermal-settings)
+and `pcbcraft-net-classes/1` without them. A definition may also carry
+optional [authored electrical intent](electrical-intent.md), which remains
+separate from `rules` and does not change the catalog format.
 Each definition has a non-nil UUID `id`, positive `revision`, editable `name` and
 sparse `rules` object. A class ID also identifies its dimensional rule set;
 individual contributions are qualified by that ID, definition revision and
@@ -176,13 +176,13 @@ apply class-to-class entries yet; they still use each object's own clearance.
 
 | Command | Parameters and result |
 | --- | --- |
-| `net_classes.create` | `expected_revision`, `name`, sparse `rules`, optional `thermal` and `clearance_to`; allocates one stable ID at definition revision 1 |
-| `net_classes.update` | `expected_revision`, `class`, `name`, complete replacement sparse `rules`, optional replacement `thermal` and `clearance_to` (omitted keeps it); retains ID, increments definition revision on actual changes |
-| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses assigned classes unless those assignments are atomically rebound to a different existing class. Refuses a class named by another class's `clearance_to`, even with `rebind`. |
+| `net_classes.create` | `expected_revision`, `name`, sparse `rules`, optional `clearance_to` and `thermal`; allocates one stable ID at definition revision 1 |
+| `net_classes.update` | `expected_revision`, `class`, `name`, complete replacement sparse `rules`, optional complete replacements `clearance_to` and `thermal`; omitting either keeps its settings and `{}` clears them; retains ID, increments definition revision on actual changes |
+| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses a class referenced by net assignments or parallel run limits unless those references are atomically rebound to a different existing class. Refuses a class named by another class's `clearance_to`, even with `rebind`. |
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
 
-The command API version is unchanged: `clearance_to` is optional, `class_pairs`
+The command API version does not change: `clearance_to` is optional, `class_pairs`
 is omitted when no entry applies, and the new removal refusal applies only to
 references created by `clearance_to`.
 
@@ -212,9 +212,9 @@ parameters, generated numbers, part groups, profiles, pairs, locks and authored
 electrical intent.
 Board-owned bindings use the [current instance format](native-project-storage.md#board-instance-records).
 The nonempty `net_classes` record is stored in `project.json`, with definitions
-sorted by UUID and one definition per line. Its default format is `pcbcraft-net-classes/1`.
-Any `clearance_to` entry selects `pcbcraft-net-classes/6`, even with thermal settings.
-Readers that know only format 1 refuse format 6 rather than drop the entries,
+sorted by UUID and one definition per line. Its format is `pcbcraft-net-classes/6`
+when at least one class has a `clearance_to` entry, with or without thermal settings.
+Readers that know only formats 1 or 2 refuse format 6 rather than drop the entries,
 and a catalog whose format does not match its entries is refused.
 The catalog extends the existing folder/occurrence vocabulary
 and permits the supported optional no-connect and persistent-net records
@@ -223,10 +223,14 @@ Older project headers reject class records; formats 20/21 reject missing, null,
 empty or invalid catalogs. The historical single-document encoder refuses to
 discard classes.
 
-Thermal settings require a compatible project header (`pcbcraft-project/75` or
-one of its successors that supports them). Without pair entries they select
-`pcbcraft-net-classes/2`. Format 2 requires a class with thermal settings and
-format 1 refuses them. Each catalog therefore has one encoding.
+Thermal settings are versioned by the project header and the catalog's own. While at
+least one class has them, the project is written as `pcbcraft-project/75`;
+otherwise the project keeps its earlier header. Without class-to-class entries,
+the catalog uses `pcbcraft-net-classes/2` with thermal settings and
+`pcbcraft-net-classes/1` without them. Format 2 requires a class with thermal settings and format 1 refuses them,
+so each catalog has one encoding. Project/75 likewise requires the settings and other
+project formats refuse them. An older build reports that the project was saved by a
+newer version.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit
 adopts current folder/occurrence metadata atomically when needed; Undo restores

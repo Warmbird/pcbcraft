@@ -967,6 +967,7 @@ impl Session {
             }
             crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut project.board.vias.clone())
                 .map_err(CommandError::InvalidParams)?;
+            crate::board::arc::validate(&project, &project.board.arcs).map_err(CommandError::InvalidParams)?;
             return Ok(Some((project, reference_only)));
         }
         Ok(None)

@@ -181,6 +181,7 @@ impl Session {
             catalog.definitions.push(Definition { id, revision, name, rules, authored_intent, clearance_to, thermal });
         }
         catalog.definitions.sort_by_key(|class| class.id);
+        // Both class-to-class clearances and thermal settings select the catalog format.
         catalog.format = catalog.content_format().into();
         catalog.validate().map_err(CommandError::InvalidParams)?;
         let mut candidate =

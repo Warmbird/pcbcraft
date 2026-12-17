@@ -20,8 +20,6 @@ use uuid::Uuid;
 
 /// Bound authored catalog and request work independently of schematic or board size.
 pub const MAX_CLASSES: usize = 256;
-/// Catalog record without class-to-class clearances; existing projects keep these bytes.
-pub const FORMAT: &str = "pcbcraft-net-classes/1";
 /// Catalog record carrying at least one class-to-class clearance. Written only when some class
 /// has a `clearance_to` entry, so other catalogs keep their existing bytes.
 pub const PAIR_FORMAT: &str = "pcbcraft-net-classes/6";
@@ -150,7 +148,9 @@ impl Property {
 /// Sparse authored intent. Omission means no opinion; zero is an explicit supported value.
 pub type Rules = BTreeMap<Property, i64>;
 
-/// Catalog format for thermal settings without pair entries. It is
+/// Catalog format written when no class carries thermal settings or class-to-class clearances.
+pub const FORMAT: &str = "pcbcraft-net-classes/1";
+/// Catalog format for thermal settings without class-to-class clearances. It is
 /// [`FORMAT`] plus the optional `thermal` object on a definition, so builds that know only
 /// format 1 refuse the settings by version instead of dropping them.
 pub const THERMAL_FORMAT: &str = "pcbcraft-net-classes/2";
@@ -205,7 +205,7 @@ pub struct Definition {
     /// of objects keeps at least the larger of their own clearances.
     #[serde(default, skip_serializing_if = "Clearances::is_empty", deserialize_with = "unique_clearances")]
     pub clearance_to: Clearances,
-    /// Zone connection intent for pads of this class's nets; stored only in [`THERMAL_FORMAT`].
+    /// Zone connection intent for pads of this class's nets; stored in [`THERMAL_FORMAT`] or [`PAIR_FORMAT`].
     #[serde(default, skip_serializing_if = "Thermal::is_empty")]
     pub thermal: Thermal,
 }
@@ -313,12 +313,13 @@ impl Catalog {
         self.definitions.iter().any(|class| !class.authored_intent.is_empty())
     }
 
-    /// Whether any class carries thermal settings, which select [`THERMAL_FORMAT`].
+    /// Whether any class carries thermal settings.
     pub fn has_thermal(&self) -> bool {
         self.definitions.iter().any(|class| !class.thermal.is_empty())
     }
 
-    /// Pair entries select format 6, which can also carry thermal settings.
+    /// The oldest catalog format that expresses the content. Class-to-class entries select
+    /// [`PAIR_FORMAT`] even if the catalog also has thermal settings.
     pub fn content_format(&self) -> &'static str {
         if self.definitions.iter().any(|class| !class.clearance_to.is_empty()) {
             PAIR_FORMAT
@@ -329,15 +330,21 @@ impl Catalog {
         }
     }
 
-    /// Validate dimensions, references and the unique format selected by the content.
+    /// The stored catalog format must match its content.
+    pub fn required_format(&self) -> &'static str {
+        self.content_format()
+    }
+
+    /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite records.
+    /// Class-to-class entries must name another existing class with a supported clearance.
     pub fn validate(&self) -> Result<(), String> {
         if self.format == FORMAT && self.has_thermal() {
-            return Err(format!("Class thermal settings require {THERMAL_FORMAT}."));
+            return Err(format!("Class thermal settings require {}.", self.content_format()));
         }
         if self.format == THERMAL_FORMAT && !self.has_thermal() {
             return Err(format!("Unsupported net-class format: {THERMAL_FORMAT} requires class thermal settings."));
         }
-        crate::named_catalog::validate(&self.format, self.content_format(), "net-class", "class", &self.definitions)?;
+        crate::named_catalog::validate(&self.format, self.required_format(), "net-class", "class", &self.definitions)?;
         let ids: BTreeSet<Uuid> = self.definitions.iter().map(|class| class.id).collect();
         let (min, max) = Property::ClearanceNm.range();
         for class in &self.definitions {
