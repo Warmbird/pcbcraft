@@ -203,10 +203,17 @@ Up to 64 areas can be saved. Both copper objects must share a selected layer.
 checks their bounding-box centers instead. Points on the boundary count.
 An area can raise, never lower, the pair minimum. For overlapping areas the
 largest minimum wins, then the lowest UUID. A tie with the existing minimum
-keeps that existing source. `ClearanceQuery::explain_clearance` takes two
-indices from the same query's `objects()` and returns the effective nanometres
-and the supplying area (including name and ID), or no area if none raised it.
-These are not footprint keepouts or placement groups.
+keeps that existing source. These areas are not footprint keepouts or placement groups.
+
+When an area sets the minimum for a clearance violation, `pcb.check_design`
+and the resumable DRC report name that area and give its exact minimum in the
+message, for example `rule area "Isolation" requires 300000 nm`.
+
+`ClearanceQuery::explain_clearance` takes two indices from the same query's
+`objects()`. It returns `None` for an out-of-range index, the same index twice,
+a mechanical object or two objects without a shared copper layer. Otherwise it
+returns the effective clearance in nanometres and the supplying area's name
+and ID. The area is absent if no area raised the minimum.
 
 Paired routes check each segment, including the approaches to the pads.
 Rounding corners and regenerating teardrops also use area spacing. Pours

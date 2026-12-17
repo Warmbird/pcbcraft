@@ -584,7 +584,10 @@ fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Op
         return None;
     }
     let (a, b) = (&items[decision.first?], &items[decision.second]);
-    let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
+    let mut message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
+    if let Some(area) = decision.violation_area {
+        message = format!("{message} (rule area {area:?} requires {} nm)", decision.clearance_nm);
+    }
     let mut names = vec![a.name.clone(), b.name.clone()];
     names.sort();
     Some(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, nets: Vec::new() })

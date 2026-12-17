@@ -103,6 +103,21 @@ fn board_rule_area_changes_clearance_and_explains_the_winner() {
     assert_eq!(count(&s), before + 1);
     assert_eq!(capability(&s, 150_000), profile_before);
     assert!(capability(&s, 300_000) > profile_before);
+    let mut weaker = area.clone();
+    weaker["id"] = json!(Uuid::from_u128(41));
+    weaker["name"] = json!("Weaker");
+    weaker["clearance_nm"] = json!(250_000);
+    apply(&mut s, SET_RULES, json!({"board":board,"rules":Values::default(),"rule_areas":[weaker,area]}));
+    let report = s.check_design(&json!({})).unwrap();
+    let messages: Vec<_> = report["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["message"].as_str())
+        .filter(|message| message.contains("rule area"))
+        .collect();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].ends_with("(rule area \"Isolation\" requires 300000 nm)"));
     findings(&s);
     let query = s.clearance_query_with_rules(view(&s).target, &json!({})).unwrap();
     let pairs = query.pairs();

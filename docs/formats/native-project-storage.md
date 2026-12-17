@@ -260,7 +260,7 @@ net-class definition, stored as an optional `authored_intent` field under the
 [current project format](#native-write-policy), `pcbcraft-project/68`. Board-owned
 net intent requires `pcbcraft-instances/12`; schematic-only net intent stays
 under `schematic_instances.net_registry`. The project envelope versions class
-intent too: it does not alter the [net-class catalog format](net-classes.md#class-to-class-clearance).
+intent too: it does not alter the [net-class catalog format](net-classes.md#authored-definitions).
 Class [thermal settings](net-classes.md#class-thermal-settings) select `pcbcraft-project/75`
 only while a class has them, with a nested `pcbcraft-net-classes/2` header unless
 class-to-class clearance entries select `pcbcraft-net-classes/6`. There is no

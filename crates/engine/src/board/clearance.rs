@@ -221,6 +221,8 @@ pub struct Decision {
     pub conflicting_nets: bool,
     /// Actual pair threshold, which may differ from the query's conservative broad-phase radius.
     pub clearance_nm: i64,
+    /// Supplying area name for a reportable board pair, not a disposable probe.
+    pub(crate) violation_area: Option<Box<str>>,
 }
 
 /// Derived decisions retain their authority even when the caller drops the prepared query.
@@ -1464,14 +1466,18 @@ impl BoardGeometry {
     pub(super) fn evaluate(&self, i: usize, j: usize, clearance_nm: i64) -> Option<Decision> {
         let (a, b) = (&self.items[i], &self.items[j]);
         (share_layers(&a.layers, &b.layers) && !(a.mechanical && b.mechanical)).then(|| {
-            let clearance_nm = if a.mechanical || b.mechanical {
-                clearance_nm
+            let rule = if a.mechanical || b.mechanical {
+                super::rule_area::Explanation { clearance_nm, area: None }
             } else {
-                self.resolve_area(&a.contour, &a.layers, b, clearance_nm.max(a.local_clearance_nm)).clearance_nm
+                self.resolve_area(&a.contour, &a.layers, b, clearance_nm.max(a.local_clearance_nm))
             };
+            let clearance_nm = rule.clearance_nm;
             let gap = a.contour.clearance_gap(&b.contour, a.contour.gap(&b.contour), clearance_nm as f64);
             let mut decision = decision(Some(i), j, gap, &a.intended_nets, &b.intended_nets, a.island == b.island, clearance_nm);
             self.tie_clearance.apply(&mut decision, a, b);
+            if decision.clearance_violation {
+                decision.violation_area = rule.area.map(|area| area.name.as_str().into());
+            }
             if a.mechanical || b.mechanical { decision.mechanical_clearance() } else { decision }
         })
     }
@@ -1529,6 +1535,7 @@ fn decision(first: Option<usize>, second: usize, gap_nm: f64, a: &[usize], b: &[
         clearance_violation: !same_island && !same_net && gap_nm < clearance_nm as f64,
         conflicting_nets,
         clearance_nm,
+        violation_area: None,
     }
 }
 
