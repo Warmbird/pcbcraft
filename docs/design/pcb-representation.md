@@ -414,9 +414,9 @@ output recipes. Changing a project default does not mutate previously adopted
 board setups. Electrical rule defaults use explicit precedence and per-board
 resolution. The engine imports and exports standalone
 [`pcbcraft-fabrication-profile/1` JSON](../formats/fabrication-profiles.md),
-pins immutable revisions in the project catalog (`pcbcraft-project/76`) via
+pins immutable revisions in the project catalog (`pcbcraft-project/79`) via
 `pcb.set_fabrication_profile`, and pins one exact `(profile, revision, digest)` on
-a board (`pcbcraft-board/89`) via `pcb.pin_fabrication_profile` in one command and
+a board (`pcbcraft-board/94`) via `pcb.pin_fabrication_profile` in one command and
 one undo step. Rule-floor resolution, re-pin rule diff previews and profile-backed
 DRC checks remain planned.
 
@@ -475,7 +475,8 @@ these types and functions for existing callers, while keeping display-only
 labels, readouts and the unit button. New human-readable callers can depend on
 `pcbcraft-units` directly without chrome or a view's display preference. A typed
 suffix overrides the explicitly supplied default unit; bare human-entered values
-require that default. The extraction preserves syntax, rounding, representable
+require that default. Arithmetic in a typed length (#1417) is evaluated in the same parser and
+rounded once, at the end. The extraction preserves syntax, rounding, representable
 precision and overflow errors. Board Properties footprint X/Y, track width and
 via pad/drill fields use the same parser (#281): they show exact editable text,
 never re-enter untouched text, and refuse unknown units or values outside the

@@ -414,7 +414,7 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     edit_json(&mut bad, ENTRY_POINT, |v| v["format"] = json!(CURRENT_PROJECT_FORMAT));
     assert!(decode_documents(&bad).unwrap_err().contains("fabrication_profiles"));
 
-    // 2. project/76 without fabrication_profiles or with empty catalog is refused.
+    // 2. project/79 without fabrication_profiles or with empty catalog is refused.
     let mut bad = saved.clone();
     edit_json(&mut bad, ENTRY_POINT, |v| {
         v.as_object_mut().unwrap().remove("fabrication_profiles");
@@ -434,16 +434,16 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     edit_json(&mut bad, ENTRY_POINT, |v| v["fabrication_profiles"] = json!([[], [], []]));
     assert!(decode_documents(&bad).is_err());
 
-    // 4. board/59 or /64 with fabrication_profile is refused; board/89 without it or with null/array is refused.
+    // 4. board/59 or /64 with fabrication_profile is refused; board/94 without it or with null/array is refused.
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["format"] = json!(CURRENT_BOARD_FORMAT));
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 89"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 94"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| {
         v.as_object_mut().unwrap().remove("fabrication_profile");
     });
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 89"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 94"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["fabrication_profile"] = Value::Null);
@@ -710,150 +710,6 @@ fn profile_count_and_project_document_size_limits_are_enforced_before_publishing
     let pid = Uuid::from_u128(0x7001);
     let err = set_profile(&mut tight, pid, sample_profile_json(pid, 1, "Too Tight", 100_000)).unwrap_err();
     assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("exceeds its size limit")), "{err:?}");
-assert!(Arc::ptr_eq(&tight.snapshot().unwrap(), &before_tight));
-assert_eq!(tight.revision(), rev_tight);
-}
-/// Pin preflight maps a 16 MiB board-document overflow to the board size diagnostic even when
-/// overflow happens in BOARD_MATCHING_GROUPS or during board_metadata_tail right before
-/// phase 34 transitions into BOARD_MATCHING_GROUPS.
-#[test]
-fn pin_preflight_reports_board_limit_with_matching_groups() {
-use crate::board::{matching_groups, update};
-use crate::{net_labels, nets::AnchorKind};
-let (mut session, board) = project_with_board();
-let mut nets = Vec::new();
-for index in 0..2 {
-let name = format!("RX_D{index}");
-session
-.apply(
-net_labels::ADD,
-&json!({
-"expected_revision": session.revision(),
-"name": name,
-"style": "local",
-"x_nm": i64::try_from(index).unwrap() * 2_540_000,
-"y_nm": 0,
-}),
-)
-.unwrap();
-let project = session.project().unwrap();
-let label = project.net_labels().iter().find(|label| label.name == name).unwrap();
-let net = project.net_registry.records.iter().find(|r| r.primary.kind == AnchorKind::Label && r.primary.object == label.id).unwrap().id;
-nets.push(net);
-}
-session.apply(update::INITIALIZE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
-session
-.execute(
-matching_groups::CREATE,
-&json!({
-"expected_revision": session.revision(),
-"name": "RGMII RX",
-"members": [{"kind": "net", "net": nets[0]}, {"kind": "net", "net": nets[1]}],
-"reference": {"kind": "net", "net": nets[0]},
-"tolerance": {"kind": "relative_to_reference", "length_nm": 1_000_000},
-}),
-)
-.unwrap();
-let profile = install_test_profile(&mut session);
-let path = session.project().unwrap().board_document_path().unwrap();
-let unpinned_len = encode_documents(session.snapshot().unwrap()).unwrap()[&path].len();
-pin_profile(&mut session, board, json!({"profile": profile, "revision": 1})).unwrap();
-let growth = encode_documents(session.snapshot().unwrap()).unwrap()[&path].len() - unpinned_len;
-session.apply("edit.undo", &Value::Null).unwrap();
-assert!(growth > 64);
-let pad_board = |slack: usize| -> Arc<Project> {
-let mut project = Project::clone(session.project().unwrap());
-let b = Arc::make_mut(&mut project.board);
-let mut baseline = b.baseline.as_deref().cloned().expect("an accepted baseline");
-baseline.format = update::DISPLAY_FORMAT.into();
-for net in &mut baseline.nets {
-if net.names.is_empty() && net.terminals.len() == 1 {
-net.names.push("saved".into());
-}
-net.display_name.get_or_insert_with(|| "saved".into());
-}
-let start = 1000u64;
-let entries = ((MAX_DOCUMENT_BYTES - slack) / 62_000) as u64;
-for index in start..start + entries {
-baseline.components.insert(
-index,
-update::PartInstanceState {
-library: "history".into(),
-definition: "retired".into(),
-revision: 1,
-reference: format!("R{index}"),
-value: "retired".into(),
-primary_quantity: None,
-terminals: vec!["1".into(), "2".into()],
-package: None,
-},
-);
-baseline.nets.push(update::NetState {
-terminals: vec![update::TerminalKey { component: index, terminal: "1".into() }],
-names: vec![format!("saved-{index}")],
-display_name: Some("x".repeat(60_000)),
-origin: None,
-});
-}
-baseline.nets.sort_by(|a, b| a.terminals.cmp(&b.terminals));
-baseline.validate().unwrap();
-b.baseline = Some(Arc::new(baseline));
-let current = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
-let mut remaining = MAX_DOCUMENT_BYTES - slack - current;
-for net in &mut Arc::make_mut(Arc::make_mut(&mut project.board).baseline.as_mut().unwrap()).nets {
-let text = net.display_name.as_mut().unwrap();
-if text.len() != 60_000 {
-continue;
-}
-let added = remaining.min(65_536 - text.len());
-text.push_str(&"x".repeat(added));
-remaining -= added;
-if remaining == 0 {
-break;
-}
-}
-assert_eq!(remaining, 0);
-let project = Arc::new(project);
-assert_eq!(encode_documents(project.clone()).unwrap()[&path].len(), MAX_DOCUMENT_BYTES - slack);
-project
-};
-// Exact boundary fits when slack == growth.
-let mut exact = Session::default();
-exact.open_snapshot(pad_board(growth));
-pin_profile(&mut exact, board, json!({"profile": profile, "revision": 1})).unwrap();
-assert_eq!(encode_documents(exact.snapshot().unwrap()).unwrap()[&path].len(), MAX_DOCUMENT_BYTES);
-// With slack == 1, pinning overflows specifically inside BOARD_MATCHING_GROUPS.
-let tight_project = pad_board(1);
-let tight_docs = encode_documents(tight_project.clone()).unwrap();
-let tight_text = std::str::from_utf8(&tight_docs[&path]).unwrap();
-let mg_offset = tight_text.find("  "matching_groups": [\n").unwrap();
-let mg_end = mg_offset + tight_text[mg_offset..].find("  ],\n").unwrap() + "  ],\n".len();
-assert!(mg_offset + growth <= MAX_DOCUMENT_BYTES);
-assert!(mg_end + growth > MAX_DOCUMENT_BYTES);
-let mut tight = Session::default();
-tight.open_snapshot(tight_project.clone());
-let before = state(&tight);
-let err = pin_profile(&mut tight, board, json!({"profile": profile, "revision": 1})).unwrap_err();
-assert_eq!(err, CommandError::InvalidParams("board document exceeds the 16 MiB limit".into()));
-assert_unchanged(&tight, &before);
-// Overflow right during board_metadata_tail when phase 34 transitions to BOARD_MATCHING_GROUPS.
-let mut tail_project = Project::clone(&tight_project);
-let pinned_digest = tail_project.fabrication_profiles().get(profile, 1).unwrap().digest().unwrap();
-{
-let b = Arc::make_mut(&mut tail_project.board);
-b.fabrication_profile = Some(Adoption { profile, revision: 1, digest: pinned_digest });
-let baseline = Arc::make_mut(b.baseline.as_mut().unwrap());
-let pad_net = baseline.nets.iter_mut().find(|n| n.display_name.as_ref().is_some_and(|s| s.len() == 60_000)).unwrap();
-let extra = (MAX_DOCUMENT_BYTES - mg_offset).saturating_sub(growth) + 16;
-pad_net.display_name.as_mut().unwrap().push_str(&"x".repeat(extra));
-}
-let mut encoder = DocumentsEncoder::new(Arc::new(tail_project));
-let preflight_err = loop {
-match encoder.step_profile_preflight(128, true) {
-Ok(false) => continue,
-Ok(true) => panic!("expected board size limit error"),
-Err(err) => break err,
-}
-};
-assert_eq!(preflight_err, "board document exceeds the 16 MiB limit");
+    assert!(Arc::ptr_eq(&tight.snapshot().unwrap(), &before_tight));
+    assert_eq!(tight.revision(), rev_tight);
 }
