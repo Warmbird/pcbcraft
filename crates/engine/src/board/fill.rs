@@ -564,10 +564,28 @@ fn zone_fill(
     Ok((result, problems))
 }
 
-/// How much smaller each retry of a degenerate opening in [`open_to_width`] makes the radius.
+/// How much smaller each retry of a degenerate opening in [`open_to_width_checked`] makes the radius.
 const OPENING_RETRY_STEP_NM: i64 = 1_000;
-/// How many smaller radii [`open_to_width`] tries before reporting the kernel's refusal.
+/// How many smaller radii [`open_to_width_checked`] tries before reporting the kernel's refusal.
 const OPENING_RETRIES: i64 = 3;
+
+#[cfg(test)]
+fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool>) -> Result<(Vec<Regions>, Vec<RemovedIsland>), String> {
+    open_to_width_checked(material, width_nm, canceled, &mut false)
+}
+
+/// The largest whole-nanometre opening radius that leaves a feature exactly `width_nm` wide
+/// a core at least 2 nm wide: the kernel drops a 1 nm core without an error, which would
+/// remove an exact-width island at an odd width. At an odd width, copper 1 nm narrower is
+/// kept too. Shared by minimum-width cleanup and copper width diagnostics so cleaned corners
+/// do not trigger false-positive slivers.
+pub(super) fn opening_radius_nm(width_nm: i64) -> i64 {
+    ((width_nm - 2) / 2).max(0)
+}
+
+fn rect([x0, y0, x1, y1]: [i64; 4]) -> Result<Regions, String> {
+    Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).map_err(|e| e.to_string())
+}
 
 /// Remove every part of the fill narrower than `width_nm` by a morphological opening of each
 /// island: erode by half the width, dilate the remainder back by the same distance, and clip
@@ -587,24 +605,6 @@ const OPENING_RETRIES: i64 = 3;
 /// # Errors
 /// Returns cancellation, or the kernel's refusal when every retry of an island also fails; no
 /// partially opened material is returned.
-#[cfg(test)]
-fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool>) -> Result<(Vec<Regions>, Vec<RemovedIsland>), String> {
-    open_to_width_checked(material, width_nm, canceled, &mut false)
-}
-
-/// The largest whole-nanometre opening radius that leaves a feature exactly `width_nm` wide
-/// a core at least 2 nm wide: the kernel drops a 1 nm core without an error, which would
-/// remove an exact-width island at an odd width. At an odd width, copper 1 nm narrower is
-/// kept too. Shared by minimum-width cleanup and copper width diagnostics so cleaned corners
-/// do not trigger false-positive slivers.
-pub(super) fn opening_radius_nm(width_nm: i64) -> i64 {
-    ((width_nm - 2) / 2).max(0)
-}
-
-fn rect([x0, y0, x1, y1]: [i64; 4]) -> Result<Regions, String> {
-    Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).map_err(|e| e.to_string())
-}
-
 fn open_to_width_checked(
     material: &Regions,
     width_nm: i64,

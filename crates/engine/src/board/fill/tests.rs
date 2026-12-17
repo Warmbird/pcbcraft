@@ -2693,6 +2693,20 @@ fn zone_check_reports_a_fifteen_degree_tip_only_before_cleanup() -> Result<(), S
     Ok(())
 }
 
+#[test]
+fn reduced_opening_radius_does_not_certify_the_requested_width() {
+    let mut exact = true;
+    let radius = 75_000;
+    let material = rectangle(0, 0, 1_000_000, 150_000);
+    with_smaller_radii(radius, &mut exact, |r| {
+        if r == radius { Err(OpeningError { message: "retry".into(), retry: true }) } else { Ok(material.clone()) }
+    })
+    .unwrap();
+    assert!(!exact);
+    with_smaller_radii(radius, &mut exact, |_| Ok(material.clone())).unwrap();
+    assert!(!exact, "a later successful island cannot certify an earlier retry");
+}
+
 /// Width diagnostics use current material, not how many cuts the last fill reported.
 /// A narrow bridge has no acute corner; it is found at the bridge and gone after cleanup.
 #[test]
