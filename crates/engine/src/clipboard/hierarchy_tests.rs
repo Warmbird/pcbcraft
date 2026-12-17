@@ -77,22 +77,22 @@ fn hierarchy_copy_carries_ranges_and_flat_copy_uses_the_destination() {
     assert_eq!(unranged_envelope["format"], "pcbcraft-clipboard/2");
     assert!(unranged_envelope["root_sheet"].is_string());
     assert!(Fragment::from_text(unranged_text).unwrap().has_hierarchy());
-    unranged_envelope["format"] = json!("pcbcraft-clipboard/16");
+    unranged_envelope["format"] = json!("pcbcraft-clipboard/17");
     assert!(matches!(
         Fragment::from_text(&unranged_envelope.to_string()),
-        Err(CommandError::InvalidParams(message)) if message.contains("Clipboard format 16 requires saved annotation ranges")
+        Err(CommandError::InvalidParams(message)) if message.contains("Clipboard format 17 requires saved annotation ranges")
     ));
     apply(&mut s, rules, json!({"sheet":child.id(),"ranges":range(130,139)}));
     let clipboard = s.execute(COPY, &selection(&s, false)).unwrap();
     let text = clipboard["clipboard"].as_str().unwrap();
     let mut envelope: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(envelope["format"], "pcbcraft-clipboard/16");
+    assert_eq!(envelope["format"], "pcbcraft-clipboard/17");
     assert!(envelope["root_sheet"].is_string());
     let mut downgraded = envelope.clone();
     downgraded["format"] = json!("pcbcraft-clipboard/2");
     assert!(matches!(
         Fragment::from_text(&downgraded.to_string()),
-        Err(CommandError::InvalidParams(message)) if message.contains("Saved annotation ranges require clipboard format 16")
+        Err(CommandError::InvalidParams(message)) if message.contains("Saved annotation ranges require clipboard format 17")
     ));
     envelope.as_object_mut().unwrap().remove("root_sheet");
     assert!(matches!(
