@@ -563,16 +563,27 @@ impl<'a> Search<'a> {
         // Free ends and protected contacts are fixed graph anchors. Ordinary degree-two
         // bends remain soft hints, so an earlier displacement may move them later.
         let mut items = query.objects().to_vec();
+        let mut anchor_bounds = std::collections::BTreeMap::new();
         for root in &units {
             super::search::yield_unit().await;
             let chain = &chains.units[root];
             let protected: Vec<_> = chain.anchors.iter().filter(|a| a.protected).collect();
             let Some(first) = protected.first() else { continue };
+            let cap = |index: usize, at: Point| Contour::capsule(at, at, query.objects()[index].contour.radius);
+            let first_source = chain.members[0].0;
             for (source, _) in &chain.members {
-                items[*source].contour = Contour::capsule(first.point, first.point, query.objects()[*source].contour.radius);
+                items[*source] = query.objects()[first_source].clone();
+                items[*source].contour = cap(first_source, first.point);
+            }
+            if !query.geometry().areas.is_empty() {
+                for &(source, _) in &chain.members {
+                    let track = &query.objects()[source];
+                    anchor_bounds.insert(track.name.clone(), track.contour.bounds());
+                }
             }
             for point in protected.iter().skip(1) {
-                let mut anchor = query.objects()[*root].clone();
+                let source = chain.members[(point.order as usize).min(chain.members.len() - 1)].0;
+                let mut anchor = query.objects()[source].clone();
                 anchor.contour = Contour::capsule(point.point, point.point, anchor.contour.radius);
                 items.push(anchor);
             }
@@ -580,7 +591,7 @@ impl<'a> Search<'a> {
             stats.fixed_anchor_objects += caps;
             stats.overlay_geometry_bytes += caps * (std::mem::size_of::<Contour>() + std::mem::size_of::<Uuid>());
         }
-        let geometry = query.with_objects(items)?;
+        let geometry = query.with_anchor_bounds(items, anchor_bounds)?;
         let mut incoming = RouteFragments::default();
         add_path(&mut incoming, &geometry, &fixed, pickup.source, &mut ShoveStats::default()).await?;
         incoming.finish_gesture();
@@ -601,7 +612,8 @@ impl<'a> Search<'a> {
     async fn solve_guides(&self, request: &Request, guides: impl Iterator<Item = Approach>) -> Result<Plan, CommandError> {
         let nets = &self.pickup.nets;
         let clearance_nm = self.query.membership_clearance(nets, nets);
-        let reuse_previous = request.previous.last() != Some(&request.target) || legal_incoming(request, &request.previous, clearance_nm).await;
+        let reuse_previous =
+            request.previous.last() != Some(&request.target) || legal_incoming(self.query, request, &request.previous, clearance_nm).await;
         let incoming = RouteObstacles::new(&self.geometry, &self.incoming);
         let fixed_segments = request.fixed.iter().filter(|piece| matches!(piece, FixedCopper::Segment { .. })).count();
         let mut tested = Vec::new();
@@ -698,7 +710,7 @@ impl<'a> Search<'a> {
                     incomplete = true;
                     continue;
                 }
-                if !legal_incoming(&route, &proposed.points, clearance_nm).await {
+                if !legal_incoming(self.query, &route, &proposed.points, clearance_nm).await {
                     continue;
                 }
             }

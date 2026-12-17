@@ -241,7 +241,7 @@ impl<'a> Walker<'a> {
             blockers.extend(leg.blockers);
         }
         let clearance_nm = self.query.membership_clearance(&self.route_nets, &self.route_nets);
-        let outcome = if legal && super::legal_incoming(request, &points, clearance_nm).await {
+        let outcome = if legal && super::legal_incoming(self.query.query(), request, &points, clearance_nm).await {
             Outcome::Reached
         } else {
             Outcome::Blocked { last_legal: self.head }

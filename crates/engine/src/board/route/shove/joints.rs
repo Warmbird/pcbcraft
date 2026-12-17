@@ -483,12 +483,14 @@ async fn detour_drag(
     let mut points = original[..active].to_vec();
     points.extend(guide.points.iter().copied());
     points.extend(&original[active + 2..]);
-    let clearance = query.membership_clearance(&search.pickup.nets, &search.pickup.nets) as f64;
-    if points.len() > crate::board::track::MAX_PATH_POINTS || !chains::legal_stroke(&points, request.width_nm as f64 + clearance).await {
+    let clearance = query.membership_clearance(&search.pickup.nets, &search.pickup.nets);
+    if points.len() > crate::board::track::MAX_PATH_POINTS
+        || !chains::legal_stroke(query, &points, request.layer, request.width_nm, clearance, false).await
+    {
         return Ok(None);
     }
     if let Some(stitched) = stitch_detour(original, &guide.points, active)
-        && chains::legal_stroke(&stitched, request.width_nm as f64 + clearance).await
+        && chains::legal_stroke(query, &stitched, request.layer, request.width_nm, clearance, false).await
         && let Some(candidate) = solve_stitched_drag(search, request, original.len() - 2, &stitched).await?
     {
         return Ok(Some((candidate, Replacement { track: source.track, points: stitched })));
@@ -656,10 +658,13 @@ async fn walk_drag(
             }
         }
         if points != [row.start, row.end] {
-            let clearance = query.membership_clearance(&old.intended_nets, &old.intended_nets) as f64;
-            let spacing = old.contour.radius * 2. + clearance;
-            let spacing = if row.bends.is_empty() { spacing } else { drag_return_spacing(&points, spacing) };
-            if !chains::legal_stroke(&points, spacing).await {
+            let base = query.membership_clearance(&old.intended_nets, &old.intended_nets);
+            let width = (old.contour.radius * 2.) as i64;
+            let spacing = |a, b| {
+                let spacing = chains::stroke_spacing(query, &points, &old.layers, base, (a, width), (b, width));
+                if row.bends.is_empty() { spacing } else { drag_return_spacing(&points, spacing) }
+            };
+            if !chains::legal_stroke_with_spacing(&points, spacing).await {
                 return Err(CommandError::InvalidParams("Segment drag detour overlaps or returns too close to itself.".into()));
             }
             paths.push(Replacement { track: row.track, points });

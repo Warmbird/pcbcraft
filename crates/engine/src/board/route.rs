@@ -138,12 +138,18 @@ pub struct Plan {
 }
 
 /// Check a continuation against the contiguous fixed stroke on its layer, using each leg's width.
-async fn legal_incoming(request: &Request, points: &[Point], clearance_nm: i64) -> bool {
-    legal_incoming_with_width(request, points, clearance_nm, None).await
+async fn legal_incoming(query: &ClearanceQuery, request: &Request, points: &[Point], clearance_nm: i64) -> bool {
+    legal_incoming_with_width(query, request, points, clearance_nm, None).await
 }
 
 /// Check both fixed and incoming copper with actual widths at the involved legs.
-async fn legal_incoming_with_width(request: &Request, points: &[Point], clearance_nm: i64, narrowed: Option<NarrowedLeg>) -> bool {
+async fn legal_incoming_with_width(
+    query: &ClearanceQuery,
+    request: &Request,
+    points: &[Point],
+    clearance_nm: i64,
+    narrowed: Option<NarrowedLeg>,
+) -> bool {
     if points.len() < 2 {
         return true;
     }
@@ -167,7 +173,10 @@ async fn legal_incoming_with_width(request: &Request, points: &[Point], clearanc
     if let Some(leg) = narrowed {
         widths[fixed + leg.index] = leg.width_nm;
     }
-    super::track::chains::legal_stroke_with_spacing(&prefix, |a, b| (widths[a] + widths[b]) as f64 / 2. + clearance_nm as f64).await
+    super::track::chains::legal_stroke_with_spacing(&prefix, |a, b| {
+        super::track::chains::stroke_spacing(query, &prefix, &[request.layer], clearance_nm, (a, widths[a]), (b, widths[b]))
+    })
+    .await
 }
 
 /// Plan a route over a captured board. Validates the request first: bounded endpoints and previous hints, a supported

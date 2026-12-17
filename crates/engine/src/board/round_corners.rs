@@ -1138,7 +1138,16 @@ fn check_candidate(
         arcs.iter().map(|(id, _, tracks)| (id.to_string(), tracks.iter().map(Uuid::to_string).collect())).collect();
     let origin = |name: &str| origins.get(name).cloned().unwrap_or_else(|| vec![name.to_owned()]);
     let outline = after.outline_edges();
-    for (id, corner, _) in arcs {
+    // A cut can move the surviving leg's midpoint or bring its entire bounds inside an area.
+    // Its own ID (not the two origins of the arc) identifies the old clearance decision.
+    let mut checked = BTreeSet::new();
+    let changed = arcs
+        .iter()
+        .flat_map(|(id, corner, tracks)| std::iter::once((id, corner, "arc")).chain(tracks.iter().map(move |track| (track, corner, "track"))));
+    for (id, corner, kind) in changed {
+        if !checked.insert(*id) {
+            continue;
+        }
         let Some(&i) = after_index.get(&id.to_string()) else { continue };
         let item = &geometry.items[i];
         let required = context.as_ref().map_or(limits, |context| context.limits_for(&item.name, limits)).edge_clearance_nm;
@@ -1170,7 +1179,7 @@ fn check_candidate(
                 };
                 return Err(CommandError::InvalidValue {
                     reason: "corner_edge_clearance",
-                    message: format!("the arc rounding the corner at {} {what}; use a smaller radius", at(*corner)),
+                    message: format!("the {kind} rounding the corner at {} {what}; use a smaller radius", at(*corner)),
                 });
             }
         }
@@ -1201,7 +1210,7 @@ fn check_candidate(
             };
             return Err(CommandError::InvalidValue {
                 reason: "corner_clearance",
-                message: format!("the arc rounding the corner at {} {what}; use a smaller radius or move the obstacle", at(*corner)),
+                message: format!("the {kind} rounding the corner at {} {what}; use a smaller radius or move the obstacle", at(*corner)),
             });
         }
     }

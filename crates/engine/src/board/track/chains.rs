@@ -602,16 +602,23 @@ impl Chains {
             return false;
         };
         let track = &self.tracks[i];
-        let clearance = query.membership_clearance(&query.objects()[*i].intended_nets, &query.objects()[*i].intended_nets) as f64;
-        let spacing = if merge { 0. } else { track.width_nm as f64 + clearance };
-        legal_stroke(points, spacing).await
+        let nets = &query.objects()[*i].intended_nets;
+        let clearance = query.membership_clearance(nets, nets);
+        legal_stroke(query, points, track.layer, track.width_nm, clearance, merge).await
     }
 }
 
 /// Reject overlapping legs and close returns on an open copper run. Ordinary
 /// bends share their local copper, while distant legs must keep centerline spacing.
-pub(crate) async fn legal_stroke(points: &[Point], return_spacing: f64) -> bool {
-    legal_stroke_with_spacing(points, |_, _| return_spacing).await
+pub(crate) async fn legal_stroke(query: &ClearanceQuery, points: &[Point], layer: Uuid, width: i64, base: i64, merge: bool) -> bool {
+    legal_stroke_with_spacing(points, |a, b| if merge { 0. } else { stroke_spacing(query, points, &[layer], base, (a, width), (b, width)) }).await
+}
+
+/// Centerline spacing for two actual copper legs, including any local area minimum.
+pub(crate) fn stroke_spacing(query: &ClearanceQuery, points: &[Point], layers: &[Uuid], base: i64, a: (usize, i64), b: (usize, i64)) -> f64 {
+    let leg = |(i, width): (usize, i64)| Contour::capsule(points[i], points[i + 1], width as f64 / 2.);
+    let clearance = if query.geometry().areas.is_empty() { base } else { query.scoped_spacing(base, (&leg(a), layers), (&leg(b), layers)) };
+    (a.1 + b.1) as f64 / 2. + clearance as f64
 }
 
 /// Validate a stroke whose minimum centerline spacing depends on the two leg indices.

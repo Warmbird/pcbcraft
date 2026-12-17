@@ -87,6 +87,41 @@ fn spacing_area(s: &mut Session, layer: usize, min: Point, max: Point) {
     .unwrap();
 }
 
+/// A protected cap is not an independent copper object for area membership.
+#[test]
+fn board_rule_area_anchor_keeps_track_bounds() {
+    for mode in [Mode::Shove, Mode::ShoveVias] {
+        for (right, blocked) in [(10, false), (110, true)] {
+            let mut s = board();
+            add(&mut s, vec![p(0, 0), p(200, 0)], 200_000);
+            spacing_area(&mut s, 0, p(-10, -10), p(right, 10));
+            let request = Request { head: p(0, 5), target: p(0, 50), width_nm: 200_000, mode, ..request(&s) };
+            let plan = s.plan_route(&query(&s), &request, DEFAULT_BUDGET, &|| false).unwrap();
+            assert_eq!(plan.start_blocked, blocked, "{plan:?}");
+            if !blocked {
+                assert_eq!(plan.outcome, Outcome::Reached);
+                assert!(plan.replacements.is_empty());
+            }
+        }
+    }
+}
+
+/// Reuse the cached guide only if its separated return still satisfies the local minimum.
+#[test]
+fn board_rule_area_rechecks_previous_guide() {
+    for (layer, left, reuse) in [(0, -10, false), (1, -10, true), (0, 40, true)] {
+        let mut s = board();
+        spacing_area(&mut s, layer, p(left, -10), p(60, 10));
+        let head = p(0, 0);
+        let target = p(10, 6);
+        let previous = vec![head, p(50, 0), p(50, 6), target];
+        let request = Request { head, target, previous, width_nm: 200_000, ..request(&s) };
+        let plan = s.plan_route(&query(&s), &request, DEFAULT_BUDGET, &|| false).unwrap();
+        assert_eq!(plan.outcome, Outcome::Reached, "{plan:?}");
+        assert_eq!(plan.points == request.previous, reuse, "{plan:?}");
+    }
+}
+
 /// Only the board area makes this parallel neighbor too close.
 #[test]
 fn board_rule_area_propagates_shove() {

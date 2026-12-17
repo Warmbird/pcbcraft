@@ -504,7 +504,7 @@ fn zone_fill(
                     extra.push(Keepout::physical(&other.object.contour, margin, memo)?.region);
                 }
             }
-            for other in fill.zones.iter().filter(|other| other.layer == layer && other.net != zone.net) {
+            for other in prior.iter().filter(|other| other.layer == layer && other.net != zone.net) {
                 for island in &other.islands {
                     check_cancel(canceled)?;
                     let foreign = island.region.bounds_nm().ok_or("Unbounded foreign island")?;

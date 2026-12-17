@@ -101,6 +101,11 @@ impl<'a> RouteObstacles<'a> {
         Self { base, fragments: Some(fragments) }
     }
 
+    /// The captured board supplies area rules for proposed stroke legs.
+    pub(in crate::board) fn query(&self) -> &ClearanceQuery {
+        self.base
+    }
+
     /// Resolve base or appended geometry without copying the source board.
     pub(in crate::board) fn get(&self, index: usize) -> Option<&'a Object> {
         let base_len = self.base.objects().len();

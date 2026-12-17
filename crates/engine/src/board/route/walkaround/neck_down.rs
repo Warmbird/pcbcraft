@@ -154,7 +154,8 @@ impl Walker<'_> {
             }
         }
         let narrowed = NarrowedLeg { index: 1, width_nm: widths[1] };
-        if !super::super::legal_incoming_with_width(request, &points, self.query.membership_clearance(&nets, &nets), Some(narrowed)).await {
+        let clearance = self.query.membership_clearance(&nets, &nets);
+        if !super::super::legal_incoming_with_width(self.query.query(), request, &points, clearance, Some(narrowed)).await {
             return Ok(None);
         }
         let mut plan = self.plan(points, Outcome::Reached, None);

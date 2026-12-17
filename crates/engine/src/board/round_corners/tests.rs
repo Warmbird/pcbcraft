@@ -293,6 +293,29 @@ fn arc_breaking_clearance_is_refused_and_a_smaller_radius_fits() {
     assert_eq!(arcs(&s).len(), 1);
 }
 
+/// Shortening moves the surviving leg's midpoint without moving the copper nearest the via.
+#[test]
+fn board_rule_area_checks_shortened_leg() {
+    for (right, blocked) in [(-55.5, true), (-54.5, false)] {
+        let mut s = routed_fixture();
+        let layer = copper_layers(&s)[0];
+        let ids = add(&mut s, layer, &[p(-60., -30.), p(-50., -30.), p(-50., -20.)]);
+        via(&mut s, p(-56., -31.), None);
+        let board = view(&s).target.board;
+        let area = json!({"id":Uuid::from_u128(42),"name":"Leg","layers":[layer],"containment":"center",
+            "outline":{"min":p(-56.5,-31.5),"max":p(right,-29.5)},"clearance_nm":MM});
+        run(&mut s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[area]})).unwrap();
+        for dry_run in [true, false] {
+            let result = run(&mut s, ROUND_CORNERS, json!({"tracks":ids,"radius_nm":2*MM,"dry_run":dry_run}));
+            if blocked {
+                refusal(result, "corner_clearance");
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+}
+
 /// The arc opens the gap, but enters a stricter area that neither old leg qualified for.
 #[test]
 fn board_rule_area_rounding_checks_the_original_rule() {

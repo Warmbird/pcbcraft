@@ -364,6 +364,11 @@ impl ClearanceQuery {
     /// The source authority stays unchanged; this grants no transaction or connectivity proof.
     /// Routing overlays and final compound validation share ordinary exact query predicates.
     pub(super) fn with_objects(&self, items: Vec<Object>) -> Result<Self, CommandError> {
+        self.with_anchor_bounds(items, BTreeMap::new())
+    }
+
+    /// Protected anchor caps constrain contact at a point but keep their track's area membership.
+    pub(super) fn with_anchor_bounds(&self, items: Vec<Object>, anchor_bounds: BTreeMap<String, [f64; 4]>) -> Result<Self, CommandError> {
         let source = super::work::Source {
             snapshot: self.authority.snapshot.clone(),
             fill_authority: self.authority.fill_authority.clone(),
@@ -384,6 +389,7 @@ impl ClearanceQuery {
                 tie_clearance: self.geometry.tie_clearance.clone(),
                 tie_probe_source: false,
                 areas: self.geometry.areas.clone(),
+                anchor_bounds,
                 index: OnceLock::new(),
             }),
             Coverage::Projection,
@@ -696,6 +702,7 @@ pub(super) struct BoardGeometry {
     tie_clearance: Arc<TieClearance>,
     tie_probe_source: bool,
     pub(super) areas: Vec<super::rule_area::RuleArea>,
+    anchor_bounds: BTreeMap<String, [f64; 4]>,
     index: OnceLock<Arc<index::Index>>,
 }
 
@@ -856,6 +863,7 @@ mod tie_clearance_tests {
             }),
             tie_probe_source: true,
             areas: Vec::new(),
+            anchor_bounds: BTreeMap::new(),
             index: OnceLock::new(),
         });
 
@@ -969,7 +977,8 @@ impl BoardGeometry {
         if self.areas.is_empty() || item.mechanical {
             return super::rule_area::Explanation { clearance_nm: base, area: None };
         }
-        super::rule_area::resolve(&self.areas, base, (contour.bounds(), layers), (item.contour.bounds(), &item.layers))
+        let bounds = self.anchor_bounds.get(&item.name).copied().unwrap_or_else(|| item.contour.bounds());
+        super::rule_area::resolve(&self.areas, base, (contour.bounds(), layers), (bounds, &item.layers))
     }
 
     /// Publish a lazily built immutable index without making another query wait for a builder.
@@ -1334,6 +1343,7 @@ impl BoardGeometry {
             tie_clearance: Arc::new(tie_clearance),
             tie_probe_source: true,
             areas: view.authored_rules().map_or_else(Vec::new, |rules| rules.rule_areas.clone()),
+            anchor_bounds: BTreeMap::new(),
             index: OnceLock::new(),
         }
     }

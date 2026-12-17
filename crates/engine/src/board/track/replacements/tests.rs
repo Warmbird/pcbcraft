@@ -624,6 +624,19 @@ fn compound_edit_enforces_spacing_on_nearly_parallel_return() {
     assert!(s.apply(ADD_TRACKS, &command(&s, 300_000)).is_err());
     assert_eq!(s.revision(), revision);
     s.apply(ADD_TRACKS, &command(&s, 600_000)).expect("a separated return is legal");
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let area = json!({"id":Uuid::from_u128(42),"name":"Return","layers":[copper_layers(&s)[0]],"containment":"center",
+        "outline":{"min":p(4,-1),"max":p(6,1)},"clearance_nm":500_000});
+    s.apply(
+        crate::SET_RULES,
+        &json!({"board":view(&s).target.board,"rules":crate::board::rules::Values::default(),
+        "rule_areas":[area],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let revision = s.revision();
+    let error = s.apply(ADD_TRACKS, &command(&s, 600_000)).unwrap_err();
+    assert!(error.to_string().contains("returning run"), "{error}");
+    assert_eq!(s.revision(), revision);
 }
 
 /// A branch may pivot at its original joint, but its new leg must clear the support
