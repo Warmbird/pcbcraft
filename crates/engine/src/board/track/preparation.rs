@@ -1402,7 +1402,8 @@ impl CopperEditJob {
             let canceled = self.canceled.clone();
             let planner = self.stitch.get_or_insert_with(|| {
                 use crate::board::stitch::verify::Planner;
-                let plan = if self.command == crate::FENCE_ROUTE { Planner::fence_route_with_browser_isolation } else { Planner::with_browser_isolation };
+                let plan =
+                    if self.command == crate::FENCE_ROUTE { Planner::fence_route_with_browser_isolation } else { Planner::with_browser_isolation };
                 plan(source.snapshot.clone(), source.target(), self.params.clone(), canceled, self.browser_fill)
             });
             let result = planner.step(budget);

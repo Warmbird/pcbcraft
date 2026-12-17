@@ -1263,6 +1263,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.check_design",
             "pcb.check_reference_copper",
             "pcb.delete_tracks",
+            "pcb.fence_route",
             "pcb.move_tracks",
             "pcb.reshape_tracks",
             "pcb.set_arc_tracks",
