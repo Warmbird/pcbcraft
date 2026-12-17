@@ -67,7 +67,11 @@ fn steps_are_bounded_and_progress_counts_rules() {
     }
     assert_eq!(job.progress().completed, 0, "a zero budget evaluates nothing");
     assert!(job.take_report().is_none(), "an unfinished job has no partial report");
-    assert!(!job.step(usize::MAX), "even a huge budget does one rule");
+    for (index, rule) in RULES.iter().enumerate() {
+        assert_eq!((job.progress().stage, job.progress().completed), (rule.title, index));
+        assert!(!job.step(usize::MAX), "even a huge budget does one rule");
+        assert!(job.take_report().is_none());
+    }
     assert_eq!((job.progress().stage, job.progress().completed), ("Finishing report", RULES.len()));
     assert!(job.step(1));
     assert_eq!((job.progress().stage, job.progress().completed, job.progress().total), ("Complete", total, total));
