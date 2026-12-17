@@ -217,7 +217,7 @@ tracked in [#304](https://github.com/tangency-labs/pcbcraft/issues/304).
 DRC checks each retained fill island for convex copper corners below the minimum
 angle (`zone_acute_angle`). Set `min_zone_angle_deg` in `pcb.set_rules`'s `rules`
 object or for one `pcb.check_design` request (whole degrees from 0 to 180;
-default 45°). A request cannot lower a saved minimum. A simple corner cap belongs
+default 30°). A request cannot lower a saved minimum. A simple corner cap belongs
 to the angle check alone, including at round-clearance intersections.
 For narrow islands, necks, webs or slivers (`zone_sliver`), DRC uses the zone's
 minimum width. When that is zero it uses the check's effective minimum track

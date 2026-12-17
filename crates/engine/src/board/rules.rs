@@ -88,7 +88,7 @@ fn length_in_range(field: &str, value: i64, min: i64, max: i64) -> Result<(), St
 impl Values {
     /// Minimum retained fill corner angle, including the built-in policy on legacy boards.
     pub fn zone_angle_deg(&self) -> u8 {
-        self.min_zone_angle_deg.unwrap_or(45)
+        self.min_zone_angle_deg.unwrap_or(30)
     }
 
     /// Reject unsupported, reversed or impossible hard bounds before publishing a rule change.

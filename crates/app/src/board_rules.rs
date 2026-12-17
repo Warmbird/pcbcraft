@@ -18,6 +18,8 @@ pub(super) struct Edit {
     builtin: bool,
     original_builtin: bool,
     fields: Vec<Field>,
+    captured_angle: Option<u8>,
+    angle: String,
     holes: Vec<HoleField>,
     /// Optional solder-mask minimums, edited like the drill-spacing ones.
     mask: Vec<HoleField>,
@@ -70,7 +72,9 @@ impl HoleField {
 impl Edit {
     /// Capture immutable board values for either a standalone modal or an embedded setup page.
     pub(super) fn capture(source: ViewInput, board: pcbcraft_engine::board::view::BoardView<'_>, unit: units::Unit) -> Self {
-        let values = json!(board.effective_rules().values);
+        let rules = board.effective_rules();
+        let captured_angle = rules.values.min_zone_angle_deg;
+        let values = json!(rules.values);
         let fields = Property::ALL
             .into_iter()
             .map(|property| {
@@ -79,9 +83,9 @@ impl Edit {
                 Field { property, label: crate::rule_diagram::label(property), original, captured: original, initial: text.clone(), text }
             })
             .collect();
-        let spacing = board.effective_rules().hole_spacing;
+        let spacing = rules.hole_spacing;
         let holes = pcbcraft_engine::board::rules::HOLE_FIELDS.iter().map(|key| HoleField::new(key, spacing.get(key), unit)).collect();
-        let solder_mask = board.effective_rules().solder_mask;
+        let solder_mask = rules.solder_mask;
         let mask = pcbcraft_engine::board::rules::MASK_FIELDS.iter().map(|key| HoleField::new(key, solder_mask.get(key), unit)).collect();
         Self {
             source,
@@ -90,6 +94,8 @@ impl Edit {
             builtin: board.authored_rules().is_none(),
             original_builtin: board.authored_rules().is_none(),
             fields,
+            captured_angle,
+            angle: captured_angle.map_or_else(String::new, |n| n.to_string()),
             holes,
             mask,
             parallel_runs: parallel_runs::ParallelRuns::capture(board, unit),
@@ -131,7 +137,9 @@ impl Edit {
     /// Detect edits in this page without losing exact original text at display-unit boundaries.
     pub(super) fn changed(&self) -> bool {
         self.builtin != self.original_builtin
-            || self.values().map_or(true, |values| self.fields.iter().any(|field| field.property.value(&values) != field.captured))
+            || self.values().map_or(true, |values| {
+                values.min_zone_angle_deg != self.captured_angle || self.fields.iter().any(|field| field.property.value(&values) != field.captured)
+            })
             || self.hole_spacing().map_or(true, |spacing| self.holes.iter().any(|field| spacing.get(field.key) != field.captured))
             || self.solder_mask().map_or(true, |mask| self.mask.iter().any(|field| mask.get(field.key) != field.captured))
             || self.parallel_runs.changed(self.unit)
@@ -161,6 +169,7 @@ impl Edit {
                     for field in edit.holes.iter_mut().chain(&mut edit.mask) {
                         *field = HoleField::new(field.key, field.captured, edit.unit);
                     }
+                    edit.angle = edit.captured_angle.map_or_else(String::new, |n| n.to_string());
                     edit.parallel_runs.revert(edit.unit);
                     edit.error = None;
                 }
@@ -211,6 +220,13 @@ impl Edit {
                 }
             });
         }
+        ui.horizontal(|ui| {
+            let label = "Minimum copper fill angle (°)";
+            ui.label(label);
+            ui.label(shell::dim("Blank uses 30°"));
+            let value = form::length_field(ui, &mut edit.angle, !builtin, label);
+            automation::publish(ui, &value, format!("{handle}:min_zone_angle_deg"));
+        });
         edit.parallel_runs.show(ui, edit.unit, !builtin, &handle);
         if !current {
             ui.label(shell::error("The project changed. Close and reopen Rules to continue."));
@@ -231,6 +247,7 @@ impl Edit {
         for field in self.holes.iter_mut().chain(&mut self.mask) {
             *field = HoleField { captured: field.captured, ..HoleField::new(field.key, None, self.unit) };
         }
+        self.angle.clear();
         self.parallel_runs.clear();
         self.error = None;
     }
@@ -262,7 +279,10 @@ impl Edit {
             value[property.as_str()] =
                 json!(if initial == text { *original } else { units::parse_length(text, self.unit).map_err(|e| e.to_string())? });
         }
-        let values: Values = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let mut values: Values = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        if !self.angle.trim().is_empty() {
+            values.min_zone_angle_deg = Some(self.angle.trim().parse().map_err(|_| "Enter a whole fill angle from 0 to 180 degrees.")?);
+        }
         values.validate()?;
         Ok(values)
     }

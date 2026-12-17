@@ -6127,7 +6127,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "min_zone_angle_deg",
                 required: false,
-                summary: "Request-local minimum convex copper fill angle in degrees; defaults to the saved rule or 45 degrees",
+                summary: "Request-local minimum convex copper fill angle in degrees; defaults to the saved rule or 30 degrees",
                 kind: ParamKind::ZoneAngle,
             },
             Param {
