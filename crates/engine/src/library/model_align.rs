@@ -669,13 +669,15 @@ fn align_face(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     ))
 }
 
+type ResolvedBounds = ([i64; 3], [i64; 3], Option<SourceFrame>);
+
 fn resolve_bounds_for_face(
     explicit_bounds: Option<Bounds3d>,
     footprint_id: Option<&str>,
     board_id: Option<&str>,
     project: Option<&Project>,
     libraries: &Catalog,
-) -> Result<([i64; 3], [i64; 3], Option<SourceFrame>), CommandError> {
+) -> Result<ResolvedBounds, CommandError> {
     if let Some(b) = explicit_bounds {
         return Ok(([b.min_nm.x_nm, b.min_nm.y_nm, b.min_nm.z_nm], [b.max_nm.x_nm, b.max_nm.y_nm, b.max_nm.z_nm], None));
     }
