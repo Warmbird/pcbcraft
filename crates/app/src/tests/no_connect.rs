@@ -1237,7 +1237,7 @@ fn erc_dialog_navigates_part_footprint_findings() {
         PLACE_SYMBOL,
         &json!({"sheet":second.id(),"definition":"resistor","x_nm":50_800_000,"y_nm":25_400_000,"expected_revision":app.session.revision()}),
     );
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     let before = h.state().session.snapshot().unwrap();
     let sheet = before.for_sheet(second).unwrap();
@@ -1284,7 +1284,10 @@ fn erc_dialog_cancellation_and_stale_changes_do_not_publish() {
     h.run_steps(2);
     assert!(h.state().erc.pending());
     h.get_by_label("Running electrical rules check…");
-    h.get_by_label("Cancel check").click();
+    // Deliver the press and release together before the small fixture completes its last batch.
+    let pos = h.get_by_label("Cancel check").rect().center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([egui::Event::PointerMoved(pos), button(true), button(false)]);
     h.run();
     assert!(!h.state().erc.pending());
     assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
@@ -1599,7 +1602,7 @@ fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
     app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
     let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
     app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     h.get_by_label("No-connect markers: 0 · Findings: 1");

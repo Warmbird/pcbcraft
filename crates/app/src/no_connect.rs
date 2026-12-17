@@ -439,6 +439,7 @@ impl PcbApp {
         }
         if cancel_run {
             self.erc.cancel(Some("Electrical rules check canceled."));
+            ctx.request_repaint();
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }
