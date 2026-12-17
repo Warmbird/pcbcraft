@@ -3,8 +3,7 @@
 use std::f64::consts::PI;
 
 use super::{
-    AccuracyClaim, CalculationMode, CalculationStatus, ImpedanceResult, ImpedanceSolver, ResolvedStackInputs, ResultTrust, Topology,
-    UNVERIFIED_LABEL, ValidityRange,
+    AccuracyClaim, CalculationMode, CalculationStatus, CrossSection, ImpedanceSolver, MethodBlock, SolverOutput, Topology, Trial, ValidityRange,
 };
 use crate::schematic::MAX_CENTER_NM;
 
@@ -14,78 +13,59 @@ const OFFSET: &str = "AAVICO, Stripline impedance calculator, Off-centre strip (
 const VACUUM_IMPEDANCE_OHM: f64 = 376.730_313_412;
 const TARGET_TOLERANCE: f64 = 0.001;
 
-pub(super) enum Stripline {
-    Symmetric,
-    Asymmetric,
-}
+/// Single-ended symmetric and offset stripline in a homogeneous dielectric.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stripline;
 
 impl ImpedanceSolver for Stripline {
-    /// Identify the selected model even when stack resolution prevents evaluation.
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Symmetric => "cohn-stripline",
-            Self::Asymmetric => "cohn-stripline-half-capacitance",
+    fn method(&self) -> MethodBlock {
+        MethodBlock {
+            name: "cohn-stripline".into(),
+            topology: None,
+            formula: Some("Cohn wide strip; for offset traces take the harmonic mean of the two reflected centred impedances".into()),
+            sources: vec![COHN.into(), OFFSET.into()],
+            scope: None,
+            sampled_deviation: None,
+            assumptions: vec!["Uniform isotropic dielectric, lossless TEM propagation and ideal parallel reference planes".into()],
+            error_limits: None,
+            supported_structures: vec![Topology::SymmetricStripline, Topology::AsymmetricStripline],
+            validity: ValidityRange {
+                description: "1 ≤ Dk ≤ 128; positive adjacent dielectric heights; far/near height ≤ 2 (equal for symmetric). For each reflected spacing B = 2h + t: 0.35 ≤ W/B ≤ 2 and 0 < t/B ≤ 0.25. Inverse width requires ≤ 0.1% target residual at whole nanometers.".into(),
+                checked: false,
+                in_range: None,
+            },
+            accuracy: Some(AccuracyClaim {
+                source: COHN.into(),
+                page: Some("52–57".into()),
+                statement: "Cohn reports 1.2% agreement with the exact centred thin solution and expects comparable accuracy up to t/B = 0.25. This does not bound offset error or provide a guaranteed error limit for either geometry.".into(),
+            }),
+            cover_rule: "not applicable: buried".into(),
+            not_checked: vec!["Loss, roughness, etch, plane edges and reference continuity".into()],
         }
     }
 
-    /// Report the implementation envelope, not a qualification of the physical stack.
-    fn validity_range(&self) -> ValidityRange {
-        ValidityRange {
-            description: "Uniform isotropic dielectric and ideal parallel reference planes; 1 ≤ Dk ≤ 128; positive adjacent dielectric heights; far/near height ≤ 2 (equal for symmetric). For each reflected spacing B = 2h + t: 0.05 ≤ W/B ≤ 2 at t = 0; 0.35 ≤ W/B ≤ 2 and t/B ≤ 0.25 at t > 0, within the command's trace-width limit. No loss, roughness, etch or plane-edge correction.".into(),
-            checked: false,
-            in_range: None,
-        }
-    }
-
-    /// Do not transfer Cohn's centred accuracy statement to the offset approximation.
-    fn accuracy_claim(&self) -> Option<AccuracyClaim> {
-        let (source, page, statement) = match self {
-            Self::Symmetric => (
-                COHN,
-                "52–57",
-                "Exact for the ideal centred zero-thickness TEM geometry. Cohn reports 1.2% agreement of his approximation with the exact thin solution and expects comparable accuracy up to t/B = 0.25; this is not a fabrication tolerance.",
-            ),
-            Self::Asymmetric => (
-                OFFSET,
-                "Off-centre strip",
-                "The reference describes the half-capacitance approximation as good to a few percent for moderate offsets. That is not a verified accuracy figure for this implementation; the centred accuracy statement does not bound offset error.",
-            ),
-        };
-        Some(AccuracyClaim { source: source.into(), page: Some(page.into()), statement: statement.into() })
-    }
-
-    /// Return a numeric estimate only for a valid geometry and a representable width.
-    fn solve(&self, inputs: &ResolvedStackInputs) -> ImpedanceResult {
-        let outcome = Geometry::from_stack(self, inputs).and_then(|geometry| geometry.evaluate(inputs));
-        let (status, trust, width_nm, z0_ohm, in_range, unsupported_reason) = match outcome {
-            Ok((width, impedance)) => (CalculationStatus::Ok, ResultTrust::Estimated, Some(width), Some(impedance), Some(true), None),
+    fn solve(&self, section: &CrossSection, trial: &Trial) -> SolverOutput {
+        match Geometry::from_section(section).and_then(|geometry| geometry.evaluate(trial)) {
+            Ok((width, impedance)) => SolverOutput {
+                status: Some(CalculationStatus::Estimated),
+                in_range: Some(true),
+                z0_ohms: Some(impedance),
+                width_nm: Some(width),
+                ..SolverOutput::default()
+            },
             Err(refusal) => {
                 let (in_range, reason) = match refusal {
                     Refusal::OutOfRange(reason) => (Some(false), reason),
                     Refusal::Quantization => (Some(true), "no integer-nanometer width meets the 0.1% target tolerance"),
                     Refusal::NotApplicable(reason) => (None, reason),
                 };
-                (CalculationStatus::Unsupported, ResultTrust::TargetOnly, None, None, in_range, Some(reason.into()))
+                SolverOutput {
+                    status: Some(CalculationStatus::Unsupported),
+                    in_range,
+                    unsupported_reason: Some(reason.into()),
+                    ..SolverOutput::default()
+                }
             }
-        };
-        ImpedanceResult {
-            status,
-            trust,
-            unverified: true,
-            label: UNVERIFIED_LABEL.into(),
-            topology: inputs.topology,
-            mode: inputs.mode,
-            model: self.name().into(),
-            requested_model: None,
-            range: ValidityRange { checked: in_range.is_some(), in_range, ..self.validity_range() },
-            accuracy_stated: self.accuracy_claim(),
-            z0_ohm,
-            zdiff_ohm: None,
-            width_nm,
-            gap_nm: None,
-            inputs: inputs.provenance.clone(),
-            unresolved: Vec::new(),
-            unsupported_reason,
         }
     }
 }
@@ -106,22 +86,22 @@ struct Geometry {
 
 impl Geometry {
     /// Require both sides to fit the model, checking ratios exactly before converting to floats.
-    fn from_stack(model: &Stripline, inputs: &ResolvedStackInputs) -> Result<Self, Refusal> {
+    fn from_section(inputs: &CrossSection) -> Result<Self, Refusal> {
         let [front, back] = inputs.reference_spans.as_slice() else {
             return Err(Refusal::NotApplicable("stripline requires two reference spans"));
         };
-        match (model, inputs.topology) {
-            (Stripline::Symmetric, Topology::SymmetricStripline) | (Stripline::Asymmetric, Topology::AsymmetricStripline) => (),
+        match inputs.topology {
+            Topology::SymmetricStripline | Topology::AsymmetricStripline => (),
             _ => return Err(Refusal::NotApplicable("stack geometry does not match the selected stripline model")),
         }
         let (front, back) = (i128::from(front.dielectric_thickness_nm), i128::from(back.dielectric_thickness_nm));
         let (near, far) = (front.min(back), front.max(back));
         let t = i128::from(inputs.signal_copper_thickness_nm);
-        if matches!(model, Stripline::Symmetric) && near != far {
+        if inputs.topology == Topology::SymmetricStripline && near != far {
             return Err(Refusal::OutOfRange("symmetric stripline requires equal dielectric heights"));
         }
-        if near <= 0 || far > 2 * near || t < 0 {
-            return Err(Refusal::OutOfRange("stripline requires positive gaps, far/near height ≤ 2, and non-negative copper thickness"));
+        if near <= 0 || far > 2 * near || t <= 0 {
+            return Err(Refusal::OutOfRange("stripline requires positive gaps, far/near height ≤ 2, and positive copper thickness"));
         }
         let near_spacing = 2 * near + t;
         let far_spacing = 2 * far + t;
@@ -138,7 +118,7 @@ impl Geometry {
     /// Intersect both model width ranges in whole nanometers with the command's width ceiling.
     /// Finite thickness uses only the widely spaced edges (wide strip) branch: Hammood (2012), Eqs. (9)–(11).
     fn width_bounds(&self) -> Result<(i64, i64), Refusal> {
-        let percent = if self.thickness == 0 { 5 } else { 35 };
+        let percent = 35;
         let low = (percent * self.far_spacing + 99) / 100;
         let high = (2 * self.near_spacing).min(i128::from(MAX_CENTER_NM));
         if low > high {
@@ -160,7 +140,7 @@ impl Geometry {
     }
 
     /// Outside the chosen geometric envelope or inversion bracket, return no estimate.
-    fn evaluate(&self, inputs: &ResolvedStackInputs) -> Result<(i64, f64), Refusal> {
+    fn evaluate(&self, inputs: &Trial) -> Result<(i64, f64), Refusal> {
         let (low, high) = self.width_bounds()?;
         match inputs.mode {
             CalculationMode::Forward => {

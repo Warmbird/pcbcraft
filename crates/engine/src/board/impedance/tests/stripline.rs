@@ -82,10 +82,9 @@ fn query(session: &mut Session, request: &ImpedanceRequest) -> TestResult<Impeda
 /// Refuse an estimate with no numeric output and distinguish range from quantization.
 fn assert_no_estimate(result: &ImpedanceResult, in_range: bool) {
     assert_eq!(result.status, CalculationStatus::Unsupported, "{result:?}");
-    assert!(result.range.checked && result.unverified && result.unsupported_reason.is_some());
-    assert_eq!(result.range.in_range, Some(in_range));
-    assert_eq!(result.trust, ResultTrust::TargetOnly);
-    assert_eq!((result.z0_ohm, result.zdiff_ohm, result.width_nm, result.gap_nm), (None, None, None, None));
+    assert!(result.method.validity.checked && result.unverified && !result.reasons.is_empty());
+    assert_eq!(result.method.validity.in_range, Some(in_range));
+    assert!(result.estimate.is_none());
 }
 
 /// Compare Cohn's exact thin limit against quadrature (not the production AGM), and the
@@ -112,12 +111,12 @@ fn stripline_matches_independent_reference_vectors() -> TestResult {
             let before = capture_with_redo(&mut session)?;
             request.width_nm = Some(width);
             let result = query(&mut session, &request)?;
-            assert_eq!(result.status, CalculationStatus::Ok, "{row}: {result:?}");
-            assert_eq!(result.range.in_range, Some(true));
-            assert_eq!(result.width_nm, Some(width));
-            assert_eq!(result.inputs.target_z0_milliohm, None);
+            assert_eq!(result.status, CalculationStatus::Estimated, "{row}: {result:?}");
+            assert_eq!(result.method.validity.in_range, Some(true));
+            assert_eq!(result.estimate.as_ref().ok_or("missing estimate")?.width_nm, Some(width));
+            assert_eq!(result.trial.target_z0_milliohm, None);
             assert_state_unchanged(&session, &before)?;
-            result.z0_ohm.ok_or("missing numeric impedance")?
+            result.estimate.ok_or("missing estimate")?.z0_ohms.ok_or("missing numeric impedance")?
         };
         // This tighter check also covers the 1e-6 thin-limit requirement.
         assert!((actual - expected).abs() <= expected * 1e-9, "{row}: {actual}");
@@ -141,23 +140,21 @@ fn stripline_offset_is_reciprocal_with_side_specific_provenance() -> TestResult 
         request.model = Some("caller preference".into());
         let result = query(&mut session, &request)?;
         assert_state_unchanged(&session, &before)?;
-        let accuracy = result.accuracy_stated.as_ref().ok_or("missing accuracy provenance")?;
-        assert_eq!(result.status, CalculationStatus::Ok);
-        assert_eq!(result.trust, ResultTrust::Estimated);
+        let accuracy = result.method.accuracy.as_ref().ok_or("missing accuracy provenance")?;
+        assert_eq!(result.status, CalculationStatus::Estimated);
+        assert_eq!(result.method.cover_rule, "not applicable: buried");
+        assert!(result.inputs.cover.is_none() && result.method.error_limits.is_none());
         assert!(result.unverified);
         assert_eq!(result.label, UNVERIFIED_LABEL);
         assert_eq!(result.requested_model.as_deref(), Some("caller preference"));
         let [a, b] = result.inputs.dielectric_gaps.as_slice() else { return Err("missing reference gaps".into()) };
         assert_eq!((a.side, a.thickness_nm, a.reference_layer), (ReferenceSide::Front, Some(front), request.reference_layers[1]));
         assert_eq!((b.side, b.thickness_nm, b.reference_layer), (ReferenceSide::Back, Some(back), request.reference_layers[0]));
-        if topology == Topology::AsymmetricStripline {
-            assert_eq!(result.model, "cohn-stripline-half-capacitance");
-            assert!(accuracy.statement.contains("does not bound offset error"));
-        } else {
-            assert_eq!(result.model, "cohn-stripline");
-            assert!(accuracy.source.contains("1954"));
-        }
-        results.push(result.z0_ohm.ok_or("missing stripline estimate")?);
+        assert_eq!(result.method.name, "cohn-stripline");
+        assert!(accuracy.statement.contains("does not bound offset error"));
+        assert!(accuracy.source.contains("1954"));
+        assert_eq!(result.method.supported_structures, [Topology::SymmetricStripline, Topology::AsymmetricStripline]);
+        results.push(result.estimate.ok_or("missing estimate")?.z0_ohms.ok_or("missing stripline estimate")?);
     }
     let [offset, mirror, centered_asymmetric, centered_symmetric] = results.as_slice() else { return Err("missing geometry results".into()) };
     assert_eq!(offset, mirror);
@@ -175,15 +172,15 @@ fn stripline_width_inverse_reaches_target_without_an_edit() -> TestResult {
         let target = 40_000;
         let inverse = ImpedanceRequest { mode: CalculationMode::InverseWidth, width_nm: None, target_z0_milliohm: Some(target), ..request.clone() };
         let answer = query(&mut session, &inverse)?;
-        assert_eq!(answer.status, CalculationStatus::Ok);
-        assert_eq!(answer.range.in_range, Some(true));
-        assert_eq!(answer.inputs.target_z0_milliohm, Some(target));
-        let z0 = answer.z0_ohm.ok_or("target did not produce a numeric solution")?;
+        assert_eq!(answer.status, CalculationStatus::Estimated);
+        assert_eq!(answer.method.validity.in_range, Some(true));
+        assert_eq!(answer.trial.target_z0_milliohm, Some(target));
+        let z0 = answer.estimate.as_ref().ok_or("missing estimate")?.z0_ohms.ok_or("target did not produce a numeric solution")?;
         assert!((z0 - 40.0).abs() <= 0.04);
-        request.width_nm = answer.width_nm;
+        request.width_nm = answer.estimate.ok_or("missing estimate")?.width_nm;
         let forward = query(&mut session, &request)?;
-        assert_eq!(forward.z0_ohm, Some(z0));
-        assert_eq!(forward.inputs.target_z0_milliohm, None);
+        assert_eq!(forward.estimate.ok_or("missing estimate")?.z0_ohms, Some(z0));
+        assert_eq!(forward.trial.target_z0_milliohm, None);
         assert_state_unchanged(&session, &before)?;
     }
     Ok(())
@@ -198,8 +195,8 @@ fn stripline_refuses_model_range_boundaries_without_extrapolating() -> TestResul
         request.width_nm = Some(width);
         let reply = query(&mut session, &request)?;
         if supported {
-            assert_eq!(reply.range.in_range, Some(true));
-            assert_eq!(reply.status, CalculationStatus::Ok);
+            assert_eq!(reply.method.validity.in_range, Some(true));
+            assert_eq!(reply.status, CalculationStatus::Estimated);
         } else {
             assert_no_estimate(&reply, false);
         }
@@ -221,10 +218,10 @@ fn stripline_refuses_model_range_boundaries_without_extrapolating() -> TestResul
     let (mut sym_session, sym_request) = stack(150_000, 250_000, 35_000, 4_200_000, Topology::SymmetricStripline)?;
     let sym_before = capture_with_redo(&mut sym_session)?;
     let unresolved = query(&mut sym_session, &sym_request)?;
-    assert_eq!(unresolved.status, CalculationStatus::Unresolved);
-    assert_eq!(unresolved.model, "cohn-stripline");
-    assert!(!unresolved.range.checked && unresolved.range.in_range.is_none());
-    assert_eq!((unresolved.z0_ohm, unresolved.width_nm), (None, None));
+    assert_eq!(unresolved.status, CalculationStatus::Unsupported);
+    assert_eq!(unresolved.method.name, "cohn-stripline");
+    assert!(!unresolved.method.validity.checked && unresolved.method.validity.in_range.is_none());
+    assert!(unresolved.estimate.is_none());
     assert_state_unchanged(&sym_session, &sym_before)?;
     Ok(())
 }
@@ -235,9 +232,9 @@ fn stripline_inverse_refuses_unreachable_targets() -> TestResult {
     let (mut session, mut request) = stack(4, 4, 1, 4_200_000, Topology::SymmetricStripline)?;
     let before = capture_with_redo(&mut session)?;
     request.width_nm = Some(5);
-    let a = query(&mut session, &request)?.z0_ohm.ok_or("missing first impedance")?;
+    let a = query(&mut session, &request)?.estimate.ok_or("missing estimate")?.z0_ohms.ok_or("missing first impedance")?;
     request.width_nm = Some(6);
-    let b = query(&mut session, &request)?.z0_ohm.ok_or("missing next impedance")?;
+    let b = query(&mut session, &request)?.estimate.ok_or("missing estimate")?.z0_ohms.ok_or("missing next impedance")?;
     request.mode = CalculationMode::InverseWidth;
     request.width_nm = None;
     for (target, in_range, reason) in [
@@ -249,8 +246,8 @@ fn stripline_inverse_refuses_unreachable_targets() -> TestResult {
         request.target_z0_milliohm = Some(target);
         let result = query(&mut session, &request)?;
         assert_no_estimate(&result, in_range);
-        assert_eq!(result.inputs.target_z0_milliohm, Some(target));
-        assert!(result.unsupported_reason.is_some_and(|message| message.contains(reason)));
+        assert_eq!(result.trial.target_z0_milliohm, Some(target));
+        assert!(result.reasons.iter().any(|message| message.contains(reason)));
         assert_state_unchanged(&session, &before)?;
     }
     Ok(())
