@@ -18,9 +18,11 @@ fn stub() -> Session {
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "footprint"]);
+    assert_eq!(ids, ["no_connect", "bus", "hierarchy_pairing", "footprint"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
-    assert_eq!(rules()[1].title, "Part footprints");
+    assert_eq!(rules()[1].title, "Bus names and entries");
+    assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
+    assert_eq!(rules()[3].title, "Part footprints");
     let s = stub();
     let report = run(s.project().unwrap(), s.libraries(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -28,9 +30,15 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[0].total_findings, 2);
     assert!(!report.rules[0].truncated);
     assert_eq!(report.rules[1].title, rules()[1].title);
-    assert_eq!(report.rules[1].total_findings, 1);
+    assert_eq!(report.rules[1].total_findings, 0);
     assert!(!report.rules[1].truncated);
-    assert_eq!(report.total_findings, 3);
+    assert_eq!(report.rules[2].title, rules()[2].title);
+    assert_eq!(report.rules[2].total_findings, 0);
+    assert!(!report.rules[2].truncated);
+    assert_eq!(report.rules[3].title, rules()[3].title);
+    assert_eq!(report.rules[3].total_findings, 1);
+    assert!(!report.rules[3].truncated);
+    assert_eq!((report.total_findings, report.total_errors()), (3, 1));
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
 }
@@ -839,4 +847,46 @@ fn run_job_wire_ends_phase_yields_per_element_on_single_dense_sheet() {
     assert!(no_connect_steps >= 4, "single dense sheet must yield across element-budgeted wire-end steps (got {no_connect_steps})");
     let stepped = job.take_report().unwrap();
     assert_eq!(serde_json::to_vec(&stepped).unwrap(), serde_json::to_vec(&expected).unwrap());
+}
+
+/// `schematic.run_erc` reaches `unmatched_hierarchical_label` through the shared ERC entry point
+/// for a label on an unparented sheet and clears it once the sheet is placed on a parent.
+#[test]
+fn run_erc_reports_unmatched_hierarchical_label_and_clears_when_placed() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name": "Sub", "expected_revision": s.revision()})).unwrap();
+    let sub = s.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    let revision = s.revision();
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap(), ran);
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["total_findings"], 1);
+    let rule = &ran["erc_report"]["rules"][2];
+    assert_eq!(rule["rule"], "hierarchy_pairing");
+    assert_eq!(rule["title"], "Unmatched hierarchical labels");
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["hierarchy_pairing"]["findings"][0];
+    assert_eq!(finding["rule"], hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["name"], "CLK");
+    assert_eq!(finding["child"]["sheet"]["path"], "Sub");
+    assert!(finding.get("parent").is_none());
+
+    s.apply(
+        crate::hierarchy::PLACE_SHEET,
+        &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let after = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(after["erc_report"]["total_findings"], 0);
+    assert_eq!(after["erc_report"]["rules"][2]["total_findings"], 0);
 }

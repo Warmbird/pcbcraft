@@ -399,6 +399,18 @@ fn build_rows(session: &Session, report: &erc::Report) -> Vec<Row> {
     if let Some(no_connect) = report.no_connect() {
         extend_no_connect_rows(session, no_connect, &mut rows);
     }
+    if let Some(pairing) = report.hierarchy_pairing() {
+        rows.extend(pairing.findings.iter().map(|finding| {
+            let label = format!("{} ({})", finding.name, finding.child.sheet.path);
+            Row {
+                target: None,
+                summary: format!("{label} · {}", rule_label(finding.rule)),
+                show_label: format!("Show {label}"),
+                position: Some(Navigation::from(&finding.appearance)),
+                removable: false,
+            }
+        }));
+    }
     if let Some(footprint) = report.footprint() {
         extend_footprint_rows(footprint, &mut rows);
     }

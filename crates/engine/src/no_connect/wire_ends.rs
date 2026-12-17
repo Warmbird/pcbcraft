@@ -95,6 +95,11 @@ impl Project {
             + self.sheets.iter().map(|sheet| sheet.no_connect_ends.len()).sum::<usize>()
     }
 
+    /// Whether a bus entry's wire end sits on this sheet point, which connects a wire ending there.
+    pub(crate) fn on_bus_entry(&self, at: Point) -> bool {
+        self.bus_entry_wire_ends().any(|end| end == at)
+    }
+
     /// Count explicit incident edges; geometric crossings alone never create an endpoint.
     pub fn wire_end_degree(&self, id: u64) -> usize {
         self.wires().iter().filter(|wire| wire.endpoints().contains(&WireEndpoint::Junction(id))).count()
@@ -125,7 +130,7 @@ impl Project {
         let degree = if self.no_connect_ends.is_empty() { BTreeMap::new() } else { self.wire_end_degrees() };
         self.no_connect_ends.iter().filter_map(move |&id| {
             let at = *self.junctions.get(&id)?;
-            Some((WireTarget { junction: format!("junction-{id}") }, at, degree.get(&id) != Some(&1)))
+            Some((WireTarget { junction: format!("junction-{id}") }, at, degree.get(&id) != Some(&1) || self.on_bus_entry(at)))
         })
     }
 
@@ -214,8 +219,9 @@ impl Project {
             .chain(sheet.subsheets.iter().flat_map(|block| self.sheet_pins(block).map(|pin| pin.at)))
             .map(|at| (at.x_nm, at.y_nm))
             .collect();
+        let entries = sheet.bus_entries.iter().map(|entry| entry.wire_end()).map(|at| (at.x_nm, at.y_nm)).collect();
         for (&id, &at) in sheet.junctions.iter() {
-            check_wire_junction(sheet, sheet_target, &degree, &owners, &named, id, at, report);
+            check_wire_junction(sheet, sheet_target, &degree, &owners, &named, &entries, id, at, report);
         }
     }
 
@@ -238,12 +244,13 @@ fn check_wire_junction(
     degree: &BTreeMap<u64, usize>,
     owners: &BTreeMap<u64, String>,
     named: &BTreeSet<(i64, i64)>,
+    entries: &BTreeSet<(i64, i64)>,
     id: u64,
     at: Point,
     report: &mut Report,
 ) {
     let marked = sheet.no_connect_ends.contains(&id);
-    let free = degree.get(&id) == Some(&1);
+    let free = degree.get(&id) == Some(&1) && !entries.contains(&(at.x_nm, at.y_nm));
     let dangling = free && !named.contains(&(at.x_nm, at.y_nm));
     if !marked && !dangling {
         return;
@@ -260,6 +267,7 @@ fn check_wire_junction(
     }
     if let Some(rule) = rule {
         report.total_findings += 1;
+        report.total_errors += usize::from(marked);
         if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
             report.wire_findings.push(WireFinding {
                 key: format!("{rule}/{}", target.junction),
@@ -288,6 +296,8 @@ pub(super) struct WireEndsJob {
     degree: BTreeMap<u64, usize>,
     owners: BTreeMap<u64, String>,
     named: BTreeSet<(i64, i64)>,
+    entries: BTreeSet<(i64, i64)>,
+    entry_index: usize,
 }
 
 impl WireEndsJob {
@@ -382,6 +392,17 @@ impl WireEndsJob {
                     }
                 }
                 5 => {
+                    if let Some(entry) = sheet.bus_entries.get(self.entry_index) {
+                        let at = entry.wire_end();
+                        self.entries.insert((at.x_nm, at.y_nm));
+                        self.entry_index += 1;
+                        *completed += 1;
+                        remaining -= 1;
+                    } else {
+                        self.subphase = 6;
+                    }
+                }
+                6 => {
                     let sheet_target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
                     let range = match self.last_junction {
                         None => sheet.junctions.range(..),
@@ -391,7 +412,7 @@ impl WireEndsJob {
                     for (&id, &at) in range.take(remaining) {
                         self.last_junction = Some(id);
                         processed += 1;
-                        check_wire_junction(sheet, sheet_target, &self.degree, &self.owners, &self.named, id, at, report);
+                        check_wire_junction(sheet, sheet_target, &self.degree, &self.owners, &self.named, &self.entries, id, at, report);
                     }
                     *completed += processed;
                     remaining -= processed;
@@ -411,6 +432,8 @@ impl WireEndsJob {
                         self.degree.clear();
                         self.owners.clear();
                         self.named.clear();
+                        self.entries.clear();
+                        self.entry_index = 0;
                         if remaining > 0 {
                             remaining -= 1;
                             *completed += 1;
@@ -424,37 +447,41 @@ impl WireEndsJob {
     }
 }
 
-impl Session {
-    /// Mark a live dangling endpoint or remove its existing intent atomically. New wire
-    /// attachments are blocked while marked; retained saved conflicts remain inspectable.
-    pub(super) fn set_wire_no_connect(&mut self, target: &WireTarget, params: &Value) -> Result<(), CommandError> {
+impl Project {
+    /// Mark a live dangling endpoint or remove its existing intent in this candidate. Returns
+    /// whether the candidate changed; an endpoint already in the requested state is unchanged.
+    /// Marking needs a wire end of degree one that no bus entry touches and room under the
+    /// project marker limit. New wire attachments are blocked while marked; retained saved
+    /// conflicts remain inspectable.
+    /// Errors leave the candidate unchanged.
+    pub(super) fn mark_wire_end(&mut self, target: &WireTarget, marked: bool) -> Result<bool, CommandError> {
         let id = target.ordinal().ok_or_else(|| CommandError::InvalidParams("Invalid wire endpoint.".into()))?;
-        let marked = params["marked"].as_bool().ok_or_else(|| CommandError::InvalidParams("marked must be a boolean".into()))?;
-        let original = self.open_project()?;
-        let index = original
+        let index = self
             .sheets
             .iter()
             .position(|sheet| sheet.junctions.contains_key(&id))
             .ok_or_else(|| CommandError::NotFound("Unknown wire endpoint.".into()))?;
-        let present = original.sheets[index].no_connect_ends.contains(&id);
-        if present == marked {
-            return Ok(());
+        if self.sheets[index].no_connect_ends.contains(&id) == marked {
+            return Ok(false);
         }
-        let mut next = original.clone();
-        next.sheet_index = index;
-        if marked && next.wire_end_degree(id) != 1 {
-            return Err(CommandError::InvalidParams("A wire no-connect mark requires a dangling wire end.".into()));
-        }
-        if marked && next.no_connect_count() >= MAX_MARKERS {
-            return Err(CommandError::CapExceeded("No-connect marker limit reached.".into()));
-        }
-        if marked {
-            Arc::make_mut(&mut next.sheet_mut().no_connect_ends).insert(id);
+        let current = std::mem::replace(&mut self.sheet_index, index);
+        // A bus entry connects the end it touches, so it is not dangling (#43).
+        let touches_entry = self.junctions.get(&id).is_some_and(|&at| self.on_bus_entry(at));
+        let checked = if marked && (self.wire_end_degree(id) != 1 || touches_entry) {
+            Err(CommandError::InvalidParams("A wire no-connect mark requires a dangling wire end.".into()))
+        } else if marked && self.no_connect_count() >= MAX_MARKERS {
+            Err(CommandError::CapExceeded("No-connect marker limit reached.".into()))
         } else {
-            Arc::make_mut(&mut next.sheet_mut().no_connect_ends).remove(&id);
-        }
-        next.sheet_index = original.sheet_index;
-        self.change(next)
+            let ends = Arc::make_mut(&mut self.sheet_mut().no_connect_ends);
+            if marked {
+                ends.insert(id);
+            } else {
+                ends.remove(&id);
+            }
+            Ok(true)
+        };
+        self.sheet_index = current;
+        checked
     }
 }
 
